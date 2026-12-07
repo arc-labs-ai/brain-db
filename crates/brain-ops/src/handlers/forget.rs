@@ -338,6 +338,23 @@ impl ForgetOverlay {
     }
 }
 
+/// The outcome of forgetting `id` in one exact generation outside a
+/// transaction, and the live memory-to-memory edges the tombstone hides.
+pub fn exact_forget_outcome(
+    reader: &ResidentSpaceUse,
+    id: MemoryId,
+    mode: ForgetMode,
+) -> Result<(ForgetOutcome, u32), OpError> {
+    ForgetOverlay {
+        mode: None,
+        tombstoned: HashSet::new(),
+        encoded: HashSet::new(),
+        linked: HashSet::new(),
+        unlinked: HashSet::new(),
+    }
+    .preview(reader, id, mode, || Ok(()))
+}
+
 fn buffered_forget_mode(buffer: &TxnBuffer, id: MemoryId) -> Option<ForgetMode> {
     buffer.tombstoned.contains(&id).then(|| {
         buffer

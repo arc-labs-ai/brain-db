@@ -22,7 +22,7 @@ use brain_protocol::envelope::request::{
     SpaceCreateRequest, TxnAbortRequest, TxnBeginRequest,
 };
 use brain_protocol::envelope::response::{
-    EncodeResponse, ErrorCodeWire, ErrorResponse, ForgetResponse, PongResponse, ResponseBody,
+    EncodeResponse, ErrorCodeWire, ErrorResponse, PongResponse, ResponseBody,
 };
 use brain_protocol::Frame;
 use tempfile::TempDir;
@@ -752,16 +752,11 @@ async fn encode_round_trips_through_shard() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn forget_of_a_memory_that_was_never_written_is_a_lenient_no_op() {
-    // FORGET is lenient: a memory that does not exist is a SUCCESSFUL no-op
-    // reporting `was_already_forgotten`, and no write is submitted for it.
-    //
-    // The id is forged, and the namespace packed into it (1) is not the
-    // connection's. Nothing consults it: a namespace lives on exactly one
-    // shard and the dispatcher routes by the caller's namespace, so with two
-    // shards running this still lands on the connection's bound shard and
-    // still answers. There is no memory-id routing to exercise — this pins
-    // the answer, not the route.
+async fn forget_without_a_served_space_is_refused_not_reported_forgotten() {
+    // A FORGET outside a transaction commits in the caller's exact space
+    // generation. This shard holds no generation custody and the space was
+    // never created, so it is refused rather than reported as already
+    // forgotten. The id is forged; the refusal comes before any lookup.
     let server = start_with_shards(2, ConnectionLimits::default()).await;
     let mut client = TcpStream::connect(server.addr).await.expect("connect");
     let space_id = *uuid::Uuid::now_v7().as_bytes();
@@ -786,28 +781,11 @@ async fn forget_of_a_memory_that_was_never_written_is_a_lenient_no_op() {
     )
     .await;
     let resp = read_one_frame(&mut client).await.expect("read forget resp");
-    let opcode = resp.header.opcode_u16();
-    assert_eq!(
-        opcode,
-        Opcode::ForgetResp.as_u16(),
-        "a FORGET of an unwritten memory is a success, not an error; got 0x{opcode:02x}"
-    );
-    let r: ForgetResponse = match ResponseBody::decode(Opcode::ForgetResp, &resp.payload).unwrap() {
-        ResponseBody::Forget(r) => r,
-        other => panic!("expected Forget, got {other:?}"),
-    };
-    assert_eq!(
-        r.memory_id, memory_id,
-        "the response echoes the id asked for"
-    );
-    assert!(
-        r.was_already_forgotten,
-        "a memory that was never written is reported as already forgotten"
-    );
-    assert_eq!(
-        r.edges_removed, 0,
-        "nothing was tombstoned, so nothing was cascaded"
-    );
+    assert_eq!(resp.header.opcode_u16(), Opcode::Error.as_u16());
+    assert!(matches!(
+        ResponseBody::decode(Opcode::Error, &resp.payload).unwrap(),
+        ResponseBody::Error(_)
+    ));
 
     server.stop().await;
 }

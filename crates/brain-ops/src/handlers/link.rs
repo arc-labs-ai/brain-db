@@ -606,6 +606,64 @@ async fn handle_unlink_in_txn(
     })
 }
 
+/// Validate a LINK's arguments and answer its stored weight.
+pub fn validated_link_weight(req: &LinkRequest) -> Result<f32, OpError> {
+    let weight = EdgeWeight::new(req.weight, EdgeKind::from(req.kind))
+        .map_err(|err| OpError::InvalidRequest(format!("LINK {err}")))?
+        .get();
+    validate_distinct_endpoints("LINK", req.source, req.target)?;
+    Ok(weight)
+}
+
+/// Validate an UNLINK's arguments.
+pub fn validate_unlink(req: &UnlinkRequest) -> Result<(), OpError> {
+    validate_distinct_endpoints("UNLINK", req.source, req.target)
+}
+
+/// Whether a LINK of two memories of one exact generation replaces an
+/// existing edge. Both endpoints must be live memories of that generation;
+/// a missing or foreign endpoint is NotFound, a forgotten one is refused.
+pub fn exact_link_replaces_edge(
+    reader: &brain_planner::executor::ResidentSpaceUse,
+    source: MemoryId,
+    kind: EdgeKind,
+    target: MemoryId,
+) -> Result<bool, OpError> {
+    let states = exact_endpoint_states(reader, source, target)?;
+    for (role, id, state) in [("source", source, states[0]), ("target", target, states[1])] {
+        match state {
+            TransactionEndpointState::Active => {}
+            TransactionEndpointState::Missing => {
+                return Err(EndpointRefusal::NotFound.into_op_error(role, id));
+            }
+            TransactionEndpointState::Forgotten => {
+                return Err(EndpointRefusal::Forgotten.into_op_error(role, id));
+            }
+        }
+    }
+    reader
+        .memory_edge_exists(source, kind, target)
+        .map_err(link_read_error)
+}
+
+/// Whether an UNLINK in one exact generation removes an edge. An edge whose
+/// endpoints are not both live memories of the generation is not the
+/// caller's to remove and answers like an absent edge.
+pub fn exact_unlink_removes_edge(
+    reader: &brain_planner::executor::ResidentSpaceUse,
+    source: MemoryId,
+    kind: EdgeKind,
+    target: MemoryId,
+) -> Result<bool, OpError> {
+    let owned = exact_endpoint_states(reader, source, target)?
+        .iter()
+        .all(|state| *state == TransactionEndpointState::Active);
+    Ok(owned
+        && reader
+            .memory_edge_exists(source, kind, target)
+            .map_err(link_read_error)?)
+}
+
 /// An edge joins two memories, so its endpoints must differ.
 ///
 /// Every edge kind reads as a claim about one memory relative to another —

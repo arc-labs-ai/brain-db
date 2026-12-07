@@ -374,6 +374,13 @@ pub fn prepare_native_space_create(
     })
 }
 
+/// Check a native request's permission and target namespace against the
+/// authenticated, effective caller, as [`dispatch`] does before any work.
+pub fn authorize_native_request(caller: &RequestCaller, req: &RequestBody) -> Result<(), OpError> {
+    enforce_permission(caller, req)?;
+    enforce_namespace(caller, req)
+}
+
 /// Result of dispatching a single wire request.
 ///
 /// `Single` carries the one response body for ops that finish in a

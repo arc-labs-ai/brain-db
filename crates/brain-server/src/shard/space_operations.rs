@@ -24,10 +24,13 @@ use brain_ops::write::{Phase, SpaceEncodeIntent, SpaceEncodeRequestKey, Write, W
 use brain_ops::writer::{
     wal_map::space_encode_to_wal_payload, ChannelWalSink, WalSink, WalSinkError,
 };
-use brain_ops::{OpError, OpsContext, RealWriterHandle, RedbCommittedWatermark, RequestCaller};
+use brain_ops::{
+    NativeSingleOperation, OpError, OpsContext, RealWriterHandle, RedbCommittedWatermark,
+    RequestCaller, SingleOperationMember,
+};
 use brain_planner::executor::context::NamespaceStores;
 use brain_planner::executor::{ResidentSpaceRecords, ResidentSpaceRecordsError, ResidentSpaceUse};
-use brain_protocol::envelope::response::{TxnAbortResponse, TxnCommitResponse};
+use brain_protocol::envelope::response::{ResponseBody, TxnAbortResponse, TxnCommitResponse};
 use brain_protocol::ops::memory::{RecallRequest, RecallResponseFrame};
 use brain_protocol::{
     EncodeRequest, EncodeResponse, MemoryInspectRequest, MemoryInspectResponse,
@@ -128,15 +131,31 @@ struct PendingSpaceTransaction {
     ready: ReadySpace,
     admission: u64,
     transaction_id: [u8; 16],
-    authority: TxnAuthority,
-    store: Arc<brain_ops::TxnStore>,
-    operations_applied: u32,
-    committed_at_unix_nanos: u64,
+    settlement: TransactionSettlement,
     lexical: Vec<LexicalChange>,
 }
 
-enum PreparedSpaceTransaction {
-    Replay(TxnCommitResponse),
+/// How a committed space transaction answers its caller.
+enum TransactionSettlement {
+    /// TXN_COMMIT: the scoped transaction is marked committed in its store.
+    Scoped {
+        authority: TxnAuthority,
+        store: Arc<brain_ops::TxnStore>,
+        operations_applied: u32,
+        committed_at_unix_nanos: u64,
+    },
+    /// A single operation answers what its preview decided.
+    Single(ResponseBody),
+}
+
+enum SettledTransaction {
+    Scoped(TxnCommitResponse),
+    Single(ResponseBody),
+}
+
+/// A transaction either answers without a write or appends its WAL record.
+enum PreparedSpaceTransaction<R> {
+    Replay(R),
     Append { record: WalRecord, admission: u64 },
 }
 
@@ -534,10 +553,12 @@ impl SpaceOperations {
                                 ready,
                                 admission,
                                 transaction_id,
-                                authority,
-                                store,
-                                operations_applied,
-                                committed_at_unix_nanos,
+                                settlement: TransactionSettlement::Scoped {
+                                    authority,
+                                    store,
+                                    operations_applied,
+                                    committed_at_unix_nanos,
+                                },
                                 lexical,
                             });
                         Ok(PreparedSpaceTransaction::Append { record, admission })
@@ -550,6 +571,126 @@ impl SpaceOperations {
             PreparedSpaceTransaction::Replay(response) => return Ok(response),
             PreparedSpaceTransaction::Append { record, admission } => (record, admission),
         };
+        match self.append_space_transaction(record, admission).await? {
+            SettledTransaction::Scoped(response) => Ok(response),
+            SettledTransaction::Single(_) => Err(OpError::Internal(
+                "transaction commit settled as a single operation".into(),
+            )),
+        }
+    }
+
+    /// Commit a FORGET, LINK or UNLINK outside a transaction in the caller's
+    /// exact generation, as a one-operation transaction named by its request
+    /// ID. The WAL record is synced before the generation applies it and
+    /// before the answer; a retry of a committed request answers without a
+    /// second write, and the same request ID with different inputs is a
+    /// conflict.
+    pub async fn single_operation(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        operation: NativeSingleOperation,
+    ) -> Result<ResponseBody, OpError> {
+        require_scope(&caller)?;
+        let owner = Arc::clone(&self);
+        let staged = glommio::executor()
+            .spawn_blocking(move || owner.stage_single_operation(&caller, &operation))
+            .await?;
+        let (record, admission) = match staged {
+            PreparedSpaceTransaction::Replay(response) => return Ok(response),
+            PreparedSpaceTransaction::Append { record, admission } => (record, admission),
+        };
+        match self.append_space_transaction(record, admission).await? {
+            SettledTransaction::Single(response) => Ok(response),
+            SettledTransaction::Scoped(_) => Err(OpError::Internal(
+                "single operation settled as a transaction commit".into(),
+            )),
+        }
+    }
+
+    /// Decide a single operation against the generation and stage its
+    /// one-member transaction, all under the owner lock so no other owner
+    /// write interleaves between the decision and the commit.
+    fn stage_single_operation(
+        &self,
+        caller: &RequestCaller,
+        single: &NativeSingleOperation,
+    ) -> Result<PreparedSpaceTransaction<ResponseBody>, OpError> {
+        let mut owner_state = self.owner.try_lock().ok_or_else(owner_busy)?;
+        let namespace = self.authenticated_namespace(&owner_state, caller)?;
+        let catalog = self.stores.catalog();
+        let transaction_id = single.transaction_id();
+        let ready = self.ready_for(&mut owner_state, namespace, caller.space_id)?;
+        let identity = ready.resident.identity();
+        let operation = ready.resident.try_acquire(identity).map_err(unavailable)?;
+        let one_member = |at_unix_nanos: u64, member: SingleOperationMember| {
+            let mut lexical = Vec::new();
+            let member = space_transaction_member(
+                identity,
+                namespace,
+                member.operation(),
+                catalog,
+                None,
+                &mut lexical,
+            )?;
+            let payload = SpaceTransactionPayload::new_group(
+                identity,
+                transaction_id,
+                at_unix_nanos,
+                vec![member],
+            )
+            .map_err(unavailable)?;
+            Ok::<_, OpError>((payload, lexical))
+        };
+        if let Some(receipt) = operation
+            .transaction_receipt(transaction_id)
+            .map_err(unavailable)?
+        {
+            let committed_at = receipt.committed_at_unix_nanos();
+            let (expected, _) = one_member(committed_at, single.member_at(committed_at))?;
+            if *blake3::hash(&expected.encode_to_bytes()).as_bytes() != receipt.payload_digest() {
+                return Err(OpError::Conflict(
+                    "request_id was used with different inputs".into(),
+                ));
+            }
+            return Ok(PreparedSpaceTransaction::Replay(
+                single.replay_response(committed_at),
+            ));
+        }
+        let committed_at_unix_nanos = now_unix_nanos()?;
+        let (response, member) = single
+            .preview(&operation, committed_at_unix_nanos)?
+            .into_parts();
+        let Some(member) = member else {
+            return Ok(PreparedSpaceTransaction::Replay(response));
+        };
+        let admission = owner_state
+            .last_admission
+            .checked_add(1)
+            .ok_or_else(|| OpError::PermanentFault("space admission sequence exhausted".into()))?;
+        let (payload, lexical) = one_member(committed_at_unix_nanos, member)?;
+        let record = payload.wal_record();
+        let ready = take_ready(&mut owner_state.state);
+        owner_state.last_admission = admission;
+        owner_state.state = ResidentState::PendingTransaction(PendingSpaceTransaction {
+            operation,
+            keys: None,
+            payload,
+            ready,
+            admission,
+            transaction_id: *transaction_id.0.as_bytes(),
+            settlement: TransactionSettlement::Single(response),
+            lexical,
+        });
+        Ok(PreparedSpaceTransaction::Append { record, admission })
+    }
+
+    /// Sync a staged transaction's WAL record, apply it to the pinned
+    /// generation, and publish its keyword-index changes once committed.
+    async fn append_space_transaction(
+        self: &Arc<Self>,
+        record: WalRecord,
+        admission: u64,
+    ) -> Result<SettledTransaction, OpError> {
         let outcome = self.wal.append(record).await;
         #[cfg(feature = "wal-crash-test-hooks")]
         if let (Some(marker), Ok(lsn)) = (&self.wal_sync_marker, &outcome) {
@@ -559,12 +700,12 @@ impl SpaceOperations {
                 glommio::timer::sleep(std::time::Duration::from_secs(60)).await;
             }
         }
-        let owner = Arc::clone(&self);
-        let (response, lexical) = glommio::executor()
+        let owner = Arc::clone(self);
+        let (settled, lexical) = glommio::executor()
             .spawn_blocking(move || owner.finish_space_transaction(admission, outcome))
             .await?;
         self.lexical.publish_all(lexical, None).await;
-        Ok(response)
+        Ok(settled)
     }
 
     /// Settle the pending transaction. A committed transaction also answers
@@ -573,7 +714,7 @@ impl SpaceOperations {
         &self,
         admission: u64,
         outcome: Result<Lsn, WalSinkError>,
-    ) -> Result<(TxnCommitResponse, Vec<LexicalChange>), OpError> {
+    ) -> Result<(SettledTransaction, Vec<LexicalChange>), OpError> {
         let mut owner = self.owner.lock();
         if !matches!(&owner.state, ResidentState::PendingTransaction(pending) if pending.admission == admission)
         {
@@ -592,10 +733,7 @@ impl SpaceOperations {
             payload,
             ready,
             transaction_id,
-            authority,
-            store,
-            operations_applied,
-            committed_at_unix_nanos,
+            settlement,
             lexical,
             ..
         } = pending;
@@ -629,33 +767,41 @@ impl SpaceOperations {
         match apply {
             Ok(_) => {
                 self.watermark.commit(lsn.raw(), lsn.raw());
-                if store
-                    .mark_scoped_committed(
-                        transaction_id,
-                        &authority,
-                        brain_ops::handlers::txn::TxnFinalCommit {
+                let settled = match settlement {
+                    TransactionSettlement::Scoped {
+                        authority,
+                        store,
+                        operations_applied,
+                        committed_at_unix_nanos,
+                    } => {
+                        if store
+                            .mark_scoped_committed(
+                                transaction_id,
+                                &authority,
+                                brain_ops::handlers::txn::TxnFinalCommit {
+                                    committed_at_unix_nanos,
+                                    operations_applied,
+                                },
+                            )
+                            .is_err()
+                        {
+                            owner.state = ResidentState::Faulted(FaultedSpace {
+                                ready,
+                                request_id: RequestId(uuid::Uuid::from_bytes(transaction_id)),
+                                lsn: Some(lsn),
+                            });
+                            return Err(owner_faulted());
+                        }
+                        SettledTransaction::Scoped(TxnCommitResponse {
+                            txn_id: transaction_id,
                             committed_at_unix_nanos,
                             operations_applied,
-                        },
-                    )
-                    .is_err()
-                {
-                    owner.state = ResidentState::Faulted(FaultedSpace {
-                        ready,
-                        request_id: RequestId(uuid::Uuid::from_bytes(transaction_id)),
-                        lsn: Some(lsn),
-                    });
-                    return Err(owner_faulted());
-                }
+                        })
+                    }
+                    TransactionSettlement::Single(response) => SettledTransaction::Single(response),
+                };
                 owner.state = ResidentState::Ready(ready);
-                Ok((
-                    TxnCommitResponse {
-                        txn_id: transaction_id,
-                        committed_at_unix_nanos,
-                        operations_applied,
-                    },
-                    lexical,
-                ))
+                Ok((settled, lexical))
             }
             Err(error) => {
                 owner.state = ResidentState::Faulted(FaultedSpace {
@@ -1270,7 +1416,7 @@ impl SpaceOperations {
                     }
                     ResidentState::PendingTransaction(pending) => {
                         tracing::error!(
-                            space = %pending.authority.space().0,
+                            space = %pending.payload.identity().space().0,
                             transaction_id = %uuid::Uuid::from_bytes(pending.transaction_id),
                             "space owner closed with an unresolved transaction"
                         );
@@ -2108,135 +2254,14 @@ fn space_transaction_payload(
     let mut members = Vec::with_capacity(buffer.ops_count() as usize);
     let mut lexical = Vec::new();
     for operation in buffer.ordered_operations()? {
-        let member = match operation {
-            brain_ops::handlers::txn::TxnBufferOperation::Encode(encode) => {
-                if encode.space_id != identity.space() || !encode.edges.is_empty() {
-                    return Err(OpError::InvalidRequest(
-                        "transaction ENCODE contains a foreign space or unsupported inline edges"
-                            .into(),
-                    ));
-                }
-                let request_id = RequestId(uuid::Uuid::from_bytes(encode.request_id));
-                let write = Write::single(
-                    WriteId::from_request(request_id, identity.space()),
-                    identity.space(),
-                    Phase::UpsertMemory {
-                        id: encode.memory_id,
-                        text: encode.text.clone(),
-                        vector: Box::new(encode.vector),
-                        kind: encode.kind,
-                        salience: brain_core::Salience::new(encode.salience_initial),
-                        session_id: encode.session_id,
-                        subject: encode.subject,
-                        tier: encode.tier,
-                        created_at_unix_nanos: encode.created_at_unix_nanos,
-                        occurred_at_unix_nanos: encode.occurred_at_unix_nanos,
-                        arena_slot: encode.memory_id.slot(),
-                        embedding_model_fp: encode.fingerprint,
-                        content_hash: None,
-                        deduplicate: false,
-                    },
-                )
-                .with_namespace(namespace)
-                .with_request_hash(encode.request_hash);
-                lexical.extend(LexicalChange::of_write(&write));
-                let intent = SpaceEncodeIntent::new(identity, catalog, request_id, write)
-                    .map_err(unavailable)?;
-                let keys = keys.ok_or_else(|| {
-                    OpError::InvalidRequest(
-                        "transaction ENCODE is missing its generation payload key".into(),
-                    )
-                })?;
-                let payload = space_encode_to_wal_payload(&intent, keys).map_err(unavailable)?;
-                SpaceTransactionOperation::encode(payload).map_err(unavailable)?
-            }
-            brain_ops::handlers::txn::TxnBufferOperation::Forget(forget) => {
-                if forget.space_id != identity.space() {
-                    return Err(OpError::InvalidRequest(
-                        "transaction FORGET belongs to another space".into(),
-                    ));
-                }
-                let (mode, tombstone) = match forget.mode {
-                    brain_protocol::envelope::request::ForgetMode::Soft => (
-                        brain_storage::wal::payload::ForgetMode::Soft,
-                        brain_ops::write::phase::TombstoneMode::Soft,
-                    ),
-                    brain_protocol::envelope::request::ForgetMode::Hard => (
-                        brain_storage::wal::payload::ForgetMode::Hard,
-                        brain_ops::write::phase::TombstoneMode::Hard,
-                    ),
-                };
-                lexical.extend(LexicalChange::from_phase(
-                    namespace,
-                    identity.space(),
-                    &Phase::Tombstone {
-                        target: brain_ops::write::TombstoneTarget::Memory {
-                            id: forget.memory_id,
-                            mode: tombstone,
-                        },
-                        reason: 1,
-                        at_unix_nanos: forget.created_at_unix_nanos,
-                    },
-                ));
-                SpaceTransactionOperation::forget(
-                    ForgetPayload {
-                        memory_id: forget.memory_id,
-                        request_id: RequestId(uuid::Uuid::from_bytes(forget.request_id)),
-                        space_id: forget.space_id,
-                        namespace_id: namespace,
-                        mode,
-                        reason: ForgetReason::ClientRequest,
-                    },
-                    forget.request_hash,
-                    forget.created_at_unix_nanos,
-                )
-                .map_err(unavailable)?
-            }
-            brain_ops::handlers::txn::TxnBufferOperation::Link(link) => {
-                if link.space_id != identity.space() {
-                    return Err(OpError::InvalidRequest(
-                        "transaction LINK belongs to another space".into(),
-                    ));
-                }
-                SpaceTransactionOperation::link(
-                    LinkPayload {
-                        source: brain_core::NodeRef::Memory(link.source),
-                        target: brain_core::NodeRef::Memory(link.target),
-                        edge_kind: brain_core::EdgeKindRef::Builtin(link.kind),
-                        weight: link.weight,
-                        origin: brain_core::EdgeOrigin::Explicit,
-                        space_id: link.space_id,
-                        namespace_id: namespace,
-                    },
-                    RequestId(uuid::Uuid::from_bytes(link.request_id)),
-                    link.request_hash,
-                    link.created_at_unix_nanos,
-                )
-                .map_err(unavailable)?
-            }
-            brain_ops::handlers::txn::TxnBufferOperation::Unlink(unlink) => {
-                if unlink.space_id != identity.space() {
-                    return Err(OpError::InvalidRequest(
-                        "transaction UNLINK belongs to another space".into(),
-                    ));
-                }
-                SpaceTransactionOperation::unlink(
-                    UnlinkPayload {
-                        source: brain_core::NodeRef::Memory(unlink.source),
-                        target: brain_core::NodeRef::Memory(unlink.target),
-                        edge_kind: brain_core::EdgeKindRef::Builtin(unlink.kind),
-                        edge_seq: 0,
-                        space_id: unlink.space_id,
-                        namespace_id: namespace,
-                    },
-                    RequestId(uuid::Uuid::from_bytes(unlink.request_id)),
-                    unlink.request_hash,
-                    unlink.created_at_unix_nanos,
-                )
-                .map_err(unavailable)?
-            }
-        };
-        members.push(member);
+        members.push(space_transaction_member(
+            identity,
+            namespace,
+            operation,
+            catalog,
+            keys,
+            &mut lexical,
+        )?);
     }
 
     let payload = SpaceTransactionPayload::new_group(
@@ -2247,6 +2272,146 @@ fn space_transaction_payload(
     )
     .map_err(unavailable)?;
     Ok((payload, lexical))
+}
+
+/// One operation's exact-space WAL member. The lexical changes it makes once
+/// committed are appended to `lexical`.
+fn space_transaction_member(
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    operation: brain_ops::handlers::txn::TxnBufferOperation<'_>,
+    catalog: &brain_storage::NamespaceCatalog,
+    keys: Option<&GenerationPayloadKey>,
+    lexical: &mut Vec<LexicalChange>,
+) -> Result<SpaceTransactionOperation, OpError> {
+    Ok(match operation {
+        brain_ops::handlers::txn::TxnBufferOperation::Encode(encode) => {
+            if encode.space_id != identity.space() || !encode.edges.is_empty() {
+                return Err(OpError::InvalidRequest(
+                    "transaction ENCODE contains a foreign space or unsupported inline edges"
+                        .into(),
+                ));
+            }
+            let request_id = RequestId(uuid::Uuid::from_bytes(encode.request_id));
+            let write = Write::single(
+                WriteId::from_request(request_id, identity.space()),
+                identity.space(),
+                Phase::UpsertMemory {
+                    id: encode.memory_id,
+                    text: encode.text.clone(),
+                    vector: Box::new(encode.vector),
+                    kind: encode.kind,
+                    salience: brain_core::Salience::new(encode.salience_initial),
+                    session_id: encode.session_id,
+                    subject: encode.subject,
+                    tier: encode.tier,
+                    created_at_unix_nanos: encode.created_at_unix_nanos,
+                    occurred_at_unix_nanos: encode.occurred_at_unix_nanos,
+                    arena_slot: encode.memory_id.slot(),
+                    embedding_model_fp: encode.fingerprint,
+                    content_hash: None,
+                    deduplicate: false,
+                },
+            )
+            .with_namespace(namespace)
+            .with_request_hash(encode.request_hash);
+            lexical.extend(LexicalChange::of_write(&write));
+            let intent = SpaceEncodeIntent::new(identity, catalog, request_id, write)
+                .map_err(unavailable)?;
+            let keys = keys.ok_or_else(|| {
+                OpError::InvalidRequest(
+                    "transaction ENCODE is missing its generation payload key".into(),
+                )
+            })?;
+            let payload = space_encode_to_wal_payload(&intent, keys).map_err(unavailable)?;
+            SpaceTransactionOperation::encode(payload).map_err(unavailable)?
+        }
+        brain_ops::handlers::txn::TxnBufferOperation::Forget(forget) => {
+            if forget.space_id != identity.space() {
+                return Err(OpError::InvalidRequest(
+                    "transaction FORGET belongs to another space".into(),
+                ));
+            }
+            let (mode, tombstone) = match forget.mode {
+                brain_protocol::envelope::request::ForgetMode::Soft => (
+                    brain_storage::wal::payload::ForgetMode::Soft,
+                    brain_ops::write::phase::TombstoneMode::Soft,
+                ),
+                brain_protocol::envelope::request::ForgetMode::Hard => (
+                    brain_storage::wal::payload::ForgetMode::Hard,
+                    brain_ops::write::phase::TombstoneMode::Hard,
+                ),
+            };
+            lexical.extend(LexicalChange::from_phase(
+                namespace,
+                identity.space(),
+                &Phase::Tombstone {
+                    target: brain_ops::write::TombstoneTarget::Memory {
+                        id: forget.memory_id,
+                        mode: tombstone,
+                    },
+                    reason: 1,
+                    at_unix_nanos: forget.created_at_unix_nanos,
+                },
+            ));
+            SpaceTransactionOperation::forget(
+                ForgetPayload {
+                    memory_id: forget.memory_id,
+                    request_id: RequestId(uuid::Uuid::from_bytes(forget.request_id)),
+                    space_id: forget.space_id,
+                    namespace_id: namespace,
+                    mode,
+                    reason: ForgetReason::ClientRequest,
+                },
+                forget.request_hash,
+                forget.created_at_unix_nanos,
+            )
+            .map_err(unavailable)?
+        }
+        brain_ops::handlers::txn::TxnBufferOperation::Link(link) => {
+            if link.space_id != identity.space() {
+                return Err(OpError::InvalidRequest(
+                    "transaction LINK belongs to another space".into(),
+                ));
+            }
+            SpaceTransactionOperation::link(
+                LinkPayload {
+                    source: brain_core::NodeRef::Memory(link.source),
+                    target: brain_core::NodeRef::Memory(link.target),
+                    edge_kind: brain_core::EdgeKindRef::Builtin(link.kind),
+                    weight: link.weight,
+                    origin: brain_core::EdgeOrigin::Explicit,
+                    space_id: link.space_id,
+                    namespace_id: namespace,
+                },
+                RequestId(uuid::Uuid::from_bytes(link.request_id)),
+                link.request_hash,
+                link.created_at_unix_nanos,
+            )
+            .map_err(unavailable)?
+        }
+        brain_ops::handlers::txn::TxnBufferOperation::Unlink(unlink) => {
+            if unlink.space_id != identity.space() {
+                return Err(OpError::InvalidRequest(
+                    "transaction UNLINK belongs to another space".into(),
+                ));
+            }
+            SpaceTransactionOperation::unlink(
+                UnlinkPayload {
+                    source: brain_core::NodeRef::Memory(unlink.source),
+                    target: brain_core::NodeRef::Memory(unlink.target),
+                    edge_kind: brain_core::EdgeKindRef::Builtin(unlink.kind),
+                    edge_seq: 0,
+                    space_id: unlink.space_id,
+                    namespace_id: namespace,
+                },
+                RequestId(uuid::Uuid::from_bytes(unlink.request_id)),
+                unlink.request_hash,
+                unlink.created_at_unix_nanos,
+            )
+            .map_err(unavailable)?
+        }
+    })
 }
 
 fn owner_busy() -> OpError {

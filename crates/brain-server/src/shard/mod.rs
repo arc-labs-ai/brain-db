@@ -6341,6 +6341,20 @@ async fn shard_main_loop(
                             (*ops).clone()
                         };
                         let out = match *req {
+                            // A memory write outside a transaction commits in
+                            // the caller's exact generation or not at all.
+                            single
+                                if brain_ops::NativeMemoryWrite::of(&single)
+                                    == brain_ops::NativeMemoryWrite::SingleOperation =>
+                            {
+                                match brain_ops::NativeSingleOperation::prepare(&caller, single) {
+                                    Ok(single) => space_operations
+                                        .single_operation(caller, single)
+                                        .await
+                                        .map(brain_ops::DispatchOutcome::single),
+                                    Err(error) => Err(error),
+                                }
+                            }
                             RequestBody::Encode(request) => space_operations
                                 .encode(caller, request, &ops, writer)
                                 .await
