@@ -24,6 +24,7 @@ pub fn attach_recall_overlay(
     inputs: &mut ExactRecallInputs<'_>,
 ) -> Result<(), OpError> {
     store.with_scoped_buffer(txn_id, authority, |buf| {
+        inputs.attach_txn_overlay();
         let mut encodes: Vec<_> = buf.encodes.iter().collect();
         encodes.sort_by_key(|encode| encode.memory_id);
         for encode in encodes {

@@ -67,6 +67,12 @@ impl<'a> ExactRecallInputs<'a> {
         }
     }
 
+    /// Marks the input as belonging to a transaction, even while its buffer holds no entries.
+    /// A plan with the transaction-overlay step validates only against inputs carrying an overlay.
+    pub fn attach_txn_overlay(&mut self) {
+        self.overlay_mut();
+    }
+
     fn overlay_mut(&mut self) -> &mut RecallTxnOverlay {
         self.overlay.get_or_insert_with(RecallTxnOverlay::default)
     }
@@ -1516,6 +1522,61 @@ mod tests {
             memory_id_for_hydration(RankedItemId::Memory(MemoryId::from_raw(1))),
             Ok(_)
         ));
+    }
+
+    #[test]
+    fn overlay_recall_with_empty_buffer_matches_committed() {
+        let (bound, scope) = physical_scope();
+        let budget = OperatorBudget::new(200, 200, 200, 200);
+        let query_budget = || QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000));
+        let ranked = || {
+            PhysicalPlan::fuse(
+                vec![
+                    plan_leaf(&bound, scope, AccessStrategy::GenerationPostings),
+                    plan_leaf(
+                        &bound,
+                        scope,
+                        AccessStrategy::ExactVectorScan { row_cap: 100 },
+                    ),
+                ],
+                NonZeroU32::MIN,
+                budget,
+                crate::query::Estimate::Unknown,
+            )
+            .expect("two lane fuse")
+        };
+        let committed_plan = production_shape(ranked());
+        let overlaid_plan = production_shape(PhysicalPlan::unary(
+            ranked(),
+            UnaryOperator::TxnOverlay,
+            budget,
+            crate::query::Estimate::Unknown,
+        ));
+
+        let committed = RecallPipeline::validate(&committed_plan, &recall_inputs(), query_budget())
+            .expect("committed plan validates");
+        let mut inputs = recall_inputs();
+        inputs.attach_txn_overlay();
+        assert!(inputs.overlay.as_ref().is_some_and(|o| o.entries == 0));
+        let overlaid = RecallPipeline::validate(&overlaid_plan, &inputs, query_budget())
+            .expect("empty overlay validates against the overlay plan");
+
+        let lanes = |pipeline: &RecallPipeline<'_>| {
+            fusion_lanes(
+                pipeline,
+                vec![super::ranked(MemoryId::from_raw(2), 0.8)],
+                vec![super::ranked(MemoryId::from_raw(1), 0.9)],
+            )
+            .into_iter()
+            .map(|(retriever, items)| {
+                (
+                    retriever,
+                    items.iter().map(|item| item.id).collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(lanes(&overlaid), lanes(&committed));
     }
 
     #[test]
