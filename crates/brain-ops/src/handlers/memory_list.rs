@@ -51,6 +51,33 @@ pub async fn handle_memory_list(
     req: MemoryListRequest,
     ctx: &OpsContext,
 ) -> Result<MemoryListResponseFrame, OpError> {
+    let scope = RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
+    let store = ctx.executor.tenant_store()?;
+    let rtxn = store
+        .read_txn()
+        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
+    let texts = TextReader::open(&rtxn, store.subject_keys(), scope)
+        .map_err(|e| OpError::Internal(format!("open texts: {e}")))?;
+    memory_list_in(&rtxn, scope, req, |row| {
+        texts
+            .get_string(row.memory_id())
+            .map_err(|e| OpError::Internal(format!("text read: {e}")))
+    })
+}
+
+/// MEMORY_LIST answered from `rtxn` for a caller in `scope`: one keyset page
+/// of the scope's memory timeline. `text_of` opens one listed row's text.
+///
+/// # Errors
+/// `InvalidRequest` or `InvalidField` for a limit, sort, axis, filter or
+/// cursor the listing does not serve; the refusal of `text_of` for a text
+/// that does not open; `Internal` on a storage failure.
+pub fn memory_list_in(
+    rtxn: &redb::ReadTransaction,
+    scope: RowScope,
+    req: MemoryListRequest,
+    mut text_of: impl FnMut(&MemoryMetadata) -> Result<Option<String>, OpError>,
+) -> Result<MemoryListResponseFrame, OpError> {
     if req.limit == 0 || req.limit > MAX_LIMIT {
         return Err(OpError::InvalidRequest(format!(
             "limit must be in 1..={MAX_LIMIT}"
@@ -114,15 +141,8 @@ pub async fn handle_memory_list(
         Some(decode_cursor(&req.cursor, &req, &filter_sig)?)
     };
 
-    let scope = RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
-
-    let store = ctx.executor.tenant_store()?;
-    let rtxn = store
-        .read_txn()
-        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-
     let page = memory_timeline_page(
-        &rtxn,
+        rtxn,
         scope,
         descending,
         after_key.as_ref().map(|k| k.as_slice()),
@@ -130,9 +150,6 @@ pub async fn handle_memory_list(
         &filter,
     )
     .map_err(|e| OpError::Internal(format!("memory timeline scan: {e}")))?;
-
-    let texts = TextReader::open(&rtxn, store.subject_keys(), scope)
-        .map_err(|e| OpError::Internal(format!("open texts: {e}")))?;
 
     let mut items: Vec<MemoryListItem> = Vec::with_capacity(page.rows.len());
     let mut fill = PageBudget::for_response(req.limit as usize).start();
@@ -145,12 +162,9 @@ pub async fn handle_memory_list(
         // An unreadable text refuses the page. A listing that rendered an
         // erased subject's memory with an empty body would report the row as
         // present and contentless, which is not what a destroyed key means.
-        let text = texts
-            .get_string(brain_core::MemoryId::from_be_bytes(row.memory_id_bytes))
-            .map_err(|e| OpError::Internal(format!("text read: {e}")))?
-            .unwrap_or_default();
+        let text = text_of(row)?.unwrap_or_default();
         let (statement_count, entity_count, relation_count) =
-            graph_counts(&rtxn, scope, row.memory_id_bytes);
+            graph_counts(rtxn, scope, row.memory_id_bytes);
         let mut item = row_to_item(row, text);
         item.statement_count = statement_count;
         item.entity_count = entity_count;

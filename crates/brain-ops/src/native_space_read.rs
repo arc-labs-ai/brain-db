@@ -1,36 +1,45 @@
-//! Where a native STATEMENT_GET, _HISTORY or _LIST is answered.
+//! Where a native read of the caller's memories and claims is answered.
 //!
-//! A claim lives in its space's exact generation, so the caller's
-//! generation answers every read of the caller's claims, in that
-//! generation's own `(namespace, space)`.
+//! A memory or claim of a created space lives in that space's exact
+//! generation, so the caller's generation answers MEMORY_LIST and every
+//! STATEMENT_GET, _HISTORY and _LIST, in that generation's own
+//! `(namespace, space)`. Entities and relations are written to the namespace
+//! store, so ENTITY_*, RELATION_* and GRAPH_FETCH read there.
 
-use brain_metadata::RowScope;
+use brain_core::SubjectId;
+use brain_metadata::tables::memory::MemoryMetadata;
+use brain_metadata::{GenerationKeyError, RowScope, SubjectDataKeys, TextReader};
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
-use brain_protocol::{StatementGetRequest, StatementHistoryRequest, StatementListRequest};
+use brain_protocol::{
+    MemoryListRequest, StatementGetRequest, StatementHistoryRequest, StatementListRequest,
+};
 
 use crate::dispatch::{authorize_native_request, RequestCaller};
 use crate::error::OpError;
+use crate::handlers::memory_list::memory_list_in;
 use crate::handlers::statement::{statement_get_in, statement_history_in, statement_list_in};
 
-/// An authorized statement read of the caller's claims.
+/// An authorized read of the caller's memories or claims.
 #[derive(Clone, Debug)]
-pub struct NativeClaimRead(ClaimRead);
+pub struct NativeSpaceRead(SpaceRead);
 
 #[derive(Clone, Debug)]
-enum ClaimRead {
-    Get(StatementGetRequest),
-    History(StatementHistoryRequest),
-    List(StatementListRequest),
+enum SpaceRead {
+    MemoryList(MemoryListRequest),
+    StatementGet(StatementGetRequest),
+    StatementHistory(StatementHistoryRequest),
+    StatementList(StatementListRequest),
 }
 
-impl NativeClaimRead {
+impl NativeSpaceRead {
     /// Whether the caller's exact generation answers `body`. Every request
     /// kind has one answer; a new kind must choose.
     #[must_use]
     pub fn serves(body: &RequestBody) -> bool {
         match body {
-            RequestBody::StatementGet(_)
+            RequestBody::MemoryList(_)
+            | RequestBody::StatementGet(_)
             | RequestBody::StatementHistory(_)
             | RequestBody::StatementList(_) => true,
             RequestBody::Hello(_)
@@ -43,7 +52,6 @@ impl NativeClaimRead {
             | RequestBody::Forget(_)
             | RequestBody::Link(_)
             | RequestBody::Unlink(_)
-            | RequestBody::MemoryList(_)
             | RequestBody::MemoryInspect(_)
             | RequestBody::GraphFetch(_)
             | RequestBody::Subscribe(_)
@@ -119,38 +127,88 @@ impl NativeClaimRead {
     pub fn prepare(caller: &RequestCaller, body: RequestBody) -> Result<Self, OpError> {
         authorize_native_request(caller, &body)?;
         Ok(Self(match body {
-            RequestBody::StatementGet(request) => ClaimRead::Get(request),
-            RequestBody::StatementHistory(request) => ClaimRead::History(request),
-            RequestBody::StatementList(request) => ClaimRead::List(request),
-            _ => {
-                return Err(OpError::InvalidRequest(
-                    "a claim read is a STATEMENT_GET, STATEMENT_HISTORY or STATEMENT_LIST".into(),
-                ))
-            }
+            RequestBody::MemoryList(request) => SpaceRead::MemoryList(request),
+            RequestBody::StatementGet(request) => SpaceRead::StatementGet(request),
+            RequestBody::StatementHistory(request) => SpaceRead::StatementHistory(request),
+            RequestBody::StatementList(request) => SpaceRead::StatementList(request),
+            _ => return Err(OpError::InvalidRequest(
+                "a space read is a MEMORY_LIST, STATEMENT_GET, STATEMENT_HISTORY or STATEMENT_LIST"
+                    .into(),
+            )),
         }))
     }
 
     /// Answer from one read transaction of the generation that owns `scope`.
+    /// `keys` loads the generation's payload key of one memory subject.
     ///
     /// # Errors
-    /// The statement read's refusal: NotFound for an absent or foreign
-    /// statement, InvalidRequest for a bad limit, cursor or predicate.
-    pub fn read(
+    /// The read's refusal: NotFound for an absent or foreign statement,
+    /// InvalidRequest for a bad limit, cursor, filter or predicate, and
+    /// Internal for a listed memory whose text does not open.
+    pub fn read<K: SubjectDataKeys>(
         self,
         txn: &redb::ReadTransaction,
         scope: RowScope,
+        keys: impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
     ) -> Result<ResponseBody, OpError> {
         Ok(match self.0 {
-            ClaimRead::Get(request) => {
+            SpaceRead::MemoryList(request) => {
+                let mut texts = GenerationTexts::new(txn, scope, keys);
+                ResponseBody::MemoryList(memory_list_in(txn, scope, request, |row| {
+                    texts.text_of(row)
+                })?)
+            }
+            SpaceRead::StatementGet(request) => {
                 ResponseBody::StatementGet(statement_get_in(txn, scope, request)?)
             }
-            ClaimRead::History(request) => {
+            SpaceRead::StatementHistory(request) => {
                 ResponseBody::StatementHistory(statement_history_in(txn, scope, request)?)
             }
-            ClaimRead::List(request) => {
+            SpaceRead::StatementList(request) => {
                 ResponseBody::StatementList(statement_list_in(txn, scope, request)?)
             }
         })
+    }
+}
+
+/// Memory texts of one generation, each opened under its own subject's
+/// payload key. Consecutive rows of one subject share one loaded key.
+struct GenerationTexts<'t, K, F> {
+    txn: &'t redb::ReadTransaction,
+    scope: RowScope,
+    keys: F,
+    loaded: Option<(Option<SubjectId>, K)>,
+}
+
+impl<'t, K, F> GenerationTexts<'t, K, F>
+where
+    K: SubjectDataKeys,
+    F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+{
+    fn new(txn: &'t redb::ReadTransaction, scope: RowScope, keys: F) -> Self {
+        Self {
+            txn,
+            scope,
+            keys,
+            loaded: None,
+        }
+    }
+
+    /// A text that exists and does not open refuses: an erased subject's
+    /// memory is never listed as present and empty.
+    fn text_of(&mut self, row: &MemoryMetadata) -> Result<Option<String>, OpError> {
+        let subject = row.subject();
+        let key = match &mut self.loaded {
+            Some((loaded, key)) if *loaded == subject => key,
+            slot => {
+                let key = (self.keys)(subject)
+                    .map_err(|e| OpError::Internal(format!("text key: {e}")))?;
+                &mut slot.insert((subject, key)).1
+            }
+        };
+        TextReader::open(self.txn, Some(&*key), self.scope)
+            .and_then(|texts| texts.get_string_of_row(row))
+            .map_err(|e| OpError::Internal(format!("text read: {e}")))
     }
 }
 

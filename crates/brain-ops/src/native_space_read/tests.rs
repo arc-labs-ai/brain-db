@@ -1,6 +1,9 @@
 use super::*;
 use brain_core::{NamespaceId, SpaceId};
-use brain_protocol::MemoryInspectRequest;
+use brain_metadata::InMemoryEntityKeys;
+use brain_protocol::{
+    MemoryInspectRequest, MemoryListDirWire, MemoryListSortWire, MemoryListTimeAxisWire,
+};
 
 fn caller(permissions: u32) -> RequestCaller {
     RequestCaller::from_scope(
@@ -46,18 +49,42 @@ fn list(limit: u32) -> RequestBody {
     })
 }
 
+fn memory_list(limit: u32) -> RequestBody {
+    RequestBody::MemoryList(MemoryListRequest {
+        sort: MemoryListSortWire::Created,
+        dir: MemoryListDirWire::Desc,
+        limit,
+        cursor: Vec::new(),
+        kinds: Vec::new(),
+        include_tombstoned: false,
+        time_axis: MemoryListTimeAxisWire::Created,
+        from_unix_nanos: 0,
+        to_unix_nanos: 0,
+        salience_min: 0.0,
+        salience_max: 1.0,
+        text_contains: String::new(),
+        act_as: None,
+    })
+}
+
+/// A generation key source that holds no key.
+fn no_keys(_: Option<SubjectId>) -> Result<InMemoryEntityKeys, GenerationKeyError> {
+    Err(GenerationKeyError::ScopeMismatch)
+}
+
 #[test]
-fn statement_reads_are_served_by_the_exact_generation() {
-    assert!(NativeClaimRead::serves(&get()));
-    assert!(NativeClaimRead::serves(&history()));
-    assert!(NativeClaimRead::serves(&list(10)));
-    assert!(!NativeClaimRead::serves(&RequestBody::MemoryInspect(
+fn memory_and_statement_reads_are_served_by_the_exact_generation() {
+    assert!(NativeSpaceRead::serves(&memory_list(10)));
+    assert!(NativeSpaceRead::serves(&get()));
+    assert!(NativeSpaceRead::serves(&history()));
+    assert!(NativeSpaceRead::serves(&list(10)));
+    assert!(!NativeSpaceRead::serves(&RequestBody::MemoryInspect(
         MemoryInspectRequest {
             memory_id: 1,
             act_as: None,
         }
     )));
-    assert!(!NativeClaimRead::serves(&RequestBody::StatementTombstone(
+    assert!(!NativeSpaceRead::serves(&RequestBody::StatementTombstone(
         brain_protocol::StatementTombstoneRequest {
             statement_id: [4; 16],
             reason: 0,
@@ -71,9 +98,11 @@ fn statement_reads_are_served_by_the_exact_generation() {
 #[test]
 fn statement_read_requires_the_recall_permission() {
     let bits = brain_metadata::api_keys::bits::ENCODE;
-    let error = NativeClaimRead::prepare(&caller(bits), get()).unwrap_err();
-    assert!(matches!(error, OpError::Unauthorized(_)), "{error:?}");
-    let error = NativeClaimRead::prepare(
+    for body in [get(), memory_list(10)] {
+        let error = NativeSpaceRead::prepare(&caller(bits), body).unwrap_err();
+        assert!(matches!(error, OpError::Unauthorized(_)), "{error:?}");
+    }
+    let error = NativeSpaceRead::prepare(
         &caller(brain_metadata::api_keys::bits::FULL),
         RequestBody::MemoryInspect(MemoryInspectRequest {
             memory_id: 1,
@@ -85,25 +114,38 @@ fn statement_read_requires_the_recall_permission() {
 }
 
 #[test]
-fn statement_reads_of_a_generation_without_claims_find_nothing() {
+fn reads_of_an_empty_generation_find_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let db = brain_metadata::MetadataDb::open(dir.path().join("records.redb")).unwrap();
     let txn = db.read_txn().unwrap();
     let scope = RowScope::new(NamespaceId::from(3u32), SpaceId::from([7u8; 16]));
     let prepare = |body| {
-        NativeClaimRead::prepare(&caller(brain_metadata::api_keys::bits::FULL), body).unwrap()
+        NativeSpaceRead::prepare(&caller(brain_metadata::api_keys::bits::FULL), body).unwrap()
     };
 
     for body in [get(), history()] {
-        let error = prepare(body).read(&txn, scope).unwrap_err();
+        let error = prepare(body).read(&txn, scope, no_keys).unwrap_err();
         assert!(matches!(error, OpError::NotFound { .. }), "{error:?}");
     }
-    let ResponseBody::StatementList(page) = prepare(list(10)).read(&txn, scope).unwrap() else {
+    let ResponseBody::StatementList(page) = prepare(list(10)).read(&txn, scope, no_keys).unwrap()
+    else {
         panic!("a STATEMENT_LIST answers a list page");
     };
     assert!(page.items.is_empty());
     assert!(page.next_cursor.is_empty());
 
-    let error = prepare(list(0)).read(&txn, scope).unwrap_err();
+    let error = prepare(list(0)).read(&txn, scope, no_keys).unwrap_err();
+    assert!(matches!(error, OpError::InvalidRequest(_)), "{error:?}");
+
+    let ResponseBody::MemoryList(page) =
+        prepare(memory_list(10)).read(&txn, scope, no_keys).unwrap()
+    else {
+        panic!("a MEMORY_LIST answers a list page");
+    };
+    assert!(page.items.is_empty());
+    assert!(page.next_cursor.is_empty());
+    let error = prepare(memory_list(0))
+        .read(&txn, scope, no_keys)
+        .unwrap_err();
     assert!(matches!(error, OpError::InvalidRequest(_)), "{error:?}");
 }
