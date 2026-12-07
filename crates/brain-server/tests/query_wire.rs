@@ -578,9 +578,14 @@ async fn query_explain_enforces_effective_scope() {
     };
     let mut query = text_only_query("explain scope");
     query.limit = u32::MAX;
-    expect_error(
+    // The service principal's own space was never created.
+    let never_created = expect_error(
         round_trip(&mut client, 1, explain(query.clone(), None)).await,
-        ErrorCodeWire::Internal,
+        ErrorCodeWire::InvalidArgument,
+    );
+    assert!(
+        never_created.message.starts_with("space not found"),
+        "{never_created:?}"
     );
     let (opcode, body) = round_trip(
         &mut client,
