@@ -6,7 +6,7 @@ use crate::recall_limits::{
 };
 use crate::retrieval::fusion::DEFAULT_K;
 
-use super::super::logical::LogicalPlan;
+use super::super::logical::{ClaimCell, ClaimLookup, LogicalPlan};
 use super::super::RowPredicateSummary;
 use super::{
     AccessStrategy, BoundQuery, Estimate, OperatorBudget, PhysicalPlan, PhysicalPlanError,
@@ -22,6 +22,51 @@ pub enum ExactRecallPlan {
     Empty(QueryScope),
     /// All access leaves read the same authorized generation.
     Pipeline(PhysicalPlan),
+    /// A declared claim cell answered beside the ranked pipeline, which may select no rows.
+    Claimed(ClaimedRecall),
+}
+
+/// Ranked pipeline plus the claim lane, which is answer data and never a fusion input.
+#[derive(Debug, Eq, PartialEq)]
+pub struct ClaimedRecall {
+    ranked: Option<PhysicalPlan>,
+    claim: ClaimLane,
+}
+
+/// Claim access leaf and the cell it reads, bounded by the claim row cap.
+#[derive(Debug, Eq, PartialEq)]
+pub struct ClaimLane {
+    leaf: PhysicalPlan,
+    cell: ClaimCell,
+}
+
+impl ClaimLane {
+    #[must_use]
+    pub fn leaf(&self) -> &PhysicalPlan {
+        &self.leaf
+    }
+
+    #[must_use]
+    pub fn cell(&self) -> &ClaimCell {
+        &self.cell
+    }
+
+    #[must_use]
+    pub fn row_limit(&self) -> u64 {
+        self.leaf.budget().rows()
+    }
+}
+
+impl ClaimedRecall {
+    #[must_use]
+    pub fn ranked(&self) -> Option<&PhysicalPlan> {
+        self.ranked.as_ref()
+    }
+
+    #[must_use]
+    pub fn claim(&self) -> &ClaimLane {
+        &self.claim
+    }
 }
 
 impl ExactRecallPlan {
@@ -30,6 +75,7 @@ impl ExactRecallPlan {
         match self {
             Self::Empty(scope) => *scope,
             Self::Pipeline(plan) => plan.scope(),
+            Self::Claimed(claimed) => claimed.claim.leaf.scope(),
         }
     }
 
@@ -38,6 +84,15 @@ impl ExactRecallPlan {
         match self {
             Self::Empty(_) => None,
             Self::Pipeline(plan) => Some(plan),
+            Self::Claimed(claimed) => claimed.ranked(),
+        }
+    }
+
+    #[must_use]
+    pub fn claim(&self) -> Option<&ClaimLane> {
+        match self {
+            Self::Claimed(claimed) => Some(&claimed.claim),
+            Self::Empty(_) | Self::Pipeline(_) => None,
         }
     }
 }
@@ -69,6 +124,8 @@ pub enum UnsupportedShape {
     UnsupportedPredicate,
     #[error("operator is not a retrieval lane")]
     NotARetrievalLane,
+    #[error("claim lookup is answer data beside the ranked pipeline, not a ranked lane")]
+    ClaimInsideRanked,
     #[error("transaction overlay must cover the whole ranked pipeline, not one lane")]
     OverlayInsideLane,
 }
@@ -79,63 +136,102 @@ impl PhysicalPlan {
         bound: &BoundQuery,
         logical: &LogicalPlan,
     ) -> Result<ExactRecallPlan, ExactRecallLoweringError> {
-        if logical.scope() != bound.scope() {
+        Self::lower_exact_recall_with_claims(bound, logical, None)
+    }
+
+    /// Lowers the ranked pipeline and, beside it, the claim lane for a declared cell.
+    pub fn lower_exact_recall_with_claims(
+        bound: &BoundQuery,
+        logical: &LogicalPlan,
+        claim: Option<&ClaimLookup>,
+    ) -> Result<ExactRecallPlan, ExactRecallLoweringError> {
+        let ranked = lower_ranked(bound, logical)?;
+        let Some(claim) = claim else {
+            return Ok(match ranked {
+                Some(plan) => ExactRecallPlan::Pipeline(plan),
+                None => ExactRecallPlan::Empty(bound.scope()),
+            });
+        };
+        if claim.scope() != bound.scope() {
             return Err(PhysicalPlanError::ScopeMismatch.into());
         }
-        if matches!(logical, LogicalPlan::Empty(_)) {
-            return Ok(ExactRecallPlan::Empty(bound.scope()));
-        }
-        let LogicalPlan::Hydrate(hydrate) = logical else {
-            return Err(invalid_shape(logical, UnsupportedShape::ExpectedHydrate));
-        };
-        let LogicalPlan::Limit(limit) = hydrate.input() else {
-            return Err(invalid_shape(
-                hydrate.input(),
-                UnsupportedShape::ExpectedLimit,
-            ));
-        };
-        let (ranked_input, overlay) = match limit.input() {
-            LogicalPlan::TxnOverlay(overlay) => (overlay.input(), true),
-            ranked => (ranked, false),
-        };
-        let ranked = match ranked_input {
-            LogicalPlan::Fuse(fuse) => lower_fusion(bound, fuse.inputs())?,
-            lane => {
-                if matches!(lane, LogicalPlan::TxnOverlay(_)) {
-                    return Err(invalid_shape(lane, UnsupportedShape::OverlayInsideLane));
-                }
-                Some(rank_single_lane(lower_lane(bound, lane)?.0))
-            }
-        };
-        let Some(ranked) = ranked else {
-            return Ok(ExactRecallPlan::Empty(bound.scope()));
-        };
-        let candidates = limit.limit().get() as u64;
-        let ranked = if overlay {
-            PhysicalPlan::unary(
-                ranked,
-                UnaryOperator::TxnOverlay,
-                OperatorBudget::new(TXN_OVERLAY_ENTRIES as u64, TXN_OVERLAY_ENTRIES as u64, 0, 0),
-                Estimate::Unknown,
-            )
-        } else {
-            ranked
-        };
-        let limited = PhysicalPlan::unary(
+        let leaf = PhysicalPlan::leaf(
+            bound,
+            bound.scope(),
+            AccessStrategy::Claim,
+            OperatorBudget::new(CLAIM_ROWS as u64, CLAIM_ROWS as u64, 0, 0),
+            Estimate::Unknown,
+        )?;
+        Ok(ExactRecallPlan::Claimed(ClaimedRecall {
             ranked,
-            UnaryOperator::Limit(limit.limit()),
-            OperatorBudget::new(0, candidates, 0, 0),
-            Estimate::Unknown,
-        );
-        Ok(ExactRecallPlan::Pipeline(PhysicalPlan::unary(
-            limited,
-            UnaryOperator::Hydrate {
-                include_edges: hydrate.include_edges(),
+            claim: ClaimLane {
+                leaf,
+                cell: claim.cell().clone(),
             },
-            OperatorBudget::new(candidates, candidates, TEXT_BYTES, RETURNED_EDGES),
-            Estimate::Unknown,
-        )))
+        }))
     }
+}
+
+fn lower_ranked(
+    bound: &BoundQuery,
+    logical: &LogicalPlan,
+) -> Result<Option<PhysicalPlan>, ExactRecallLoweringError> {
+    if logical.scope() != bound.scope() {
+        return Err(PhysicalPlanError::ScopeMismatch.into());
+    }
+    if matches!(logical, LogicalPlan::Empty(_)) {
+        return Ok(None);
+    }
+    let LogicalPlan::Hydrate(hydrate) = logical else {
+        return Err(invalid_shape(logical, UnsupportedShape::ExpectedHydrate));
+    };
+    let LogicalPlan::Limit(limit) = hydrate.input() else {
+        return Err(invalid_shape(
+            hydrate.input(),
+            UnsupportedShape::ExpectedLimit,
+        ));
+    };
+    let (ranked_input, overlay) = match limit.input() {
+        LogicalPlan::TxnOverlay(overlay) => (overlay.input(), true),
+        ranked => (ranked, false),
+    };
+    let ranked = match ranked_input {
+        LogicalPlan::Fuse(fuse) => lower_fusion(bound, fuse.inputs())?,
+        lane => {
+            if matches!(lane, LogicalPlan::TxnOverlay(_)) {
+                return Err(invalid_shape(lane, UnsupportedShape::OverlayInsideLane));
+            }
+            Some(rank_single_lane(lower_lane(bound, lane)?.0))
+        }
+    };
+    let Some(ranked) = ranked else {
+        return Ok(None);
+    };
+    let candidates = limit.limit().get() as u64;
+    let ranked = if overlay {
+        PhysicalPlan::unary(
+            ranked,
+            UnaryOperator::TxnOverlay,
+            OperatorBudget::new(TXN_OVERLAY_ENTRIES as u64, TXN_OVERLAY_ENTRIES as u64, 0, 0),
+            Estimate::Unknown,
+        )
+    } else {
+        ranked
+    };
+    let limited = PhysicalPlan::unary(
+        ranked,
+        UnaryOperator::Limit(limit.limit()),
+        OperatorBudget::new(0, candidates, 0, 0),
+        Estimate::Unknown,
+    );
+    Ok(Some(PhysicalPlan::unary(
+        limited,
+        UnaryOperator::Hydrate {
+            include_edges: hydrate.include_edges(),
+        },
+        OperatorBudget::new(candidates, candidates, TEXT_BYTES, RETURNED_EDGES),
+        Estimate::Unknown,
+    )))
 }
 
 fn lower_fusion(
@@ -248,12 +344,11 @@ fn lower_lane(
                 GRAPH_EDGE_ENTRIES as u64,
             ),
         ),
-        LogicalPlan::ClaimLookup(_) => (
-            AccessStrategy::Claim,
-            OperatorBudget::new(CLAIM_ROWS as u64, CLAIM_ROWS as u64, 0, 0),
-        ),
         LogicalPlan::Filter(_) => {
             return Err(invalid_shape(leaf, UnsupportedShape::UnsupportedPredicate));
+        }
+        LogicalPlan::ClaimLookup(_) => {
+            return Err(invalid_shape(leaf, UnsupportedShape::ClaimInsideRanked));
         }
         _ => return Err(invalid_shape(leaf, UnsupportedShape::NotARetrievalLane)),
     };

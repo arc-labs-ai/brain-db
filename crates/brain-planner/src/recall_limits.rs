@@ -8,5 +8,6 @@ pub const GRAPH_SEEDS: usize = 3;
 pub const GRAPH_DEPTH: usize = 1;
 pub const GRAPH_FANOUT: usize = 200;
 pub const GRAPH_EDGE_ENTRIES: usize = RETURNED_EDGES as usize;
-pub const CLAIM_ROWS: usize = 256;
+/// Rows one declared cell may hold for claim recall; equal to the cell read cap.
+pub const CLAIM_ROWS: usize = crate::resolution::CELL_ROW_CAP;
 pub const TXN_OVERLAY_ENTRIES: usize = 4096;

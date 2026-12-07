@@ -6,7 +6,8 @@ use brain_storage::{NamespaceUuid, SpaceIdentity};
 use uuid::Uuid;
 
 use super::super::super::logical::{
-    AnnTopK, ClaimLookup, Filter, Fuse, GraphExpand, Hydrate, LexicalTopK, Limit, TxnOverlay,
+    AnnTopK, ClaimCell, ClaimLookup, Filter, Fuse, GraphExpand, Hydrate, LexicalTopK, Limit,
+    TxnOverlay,
 };
 use super::super::RowPredicateSummary;
 use super::*;
@@ -141,10 +142,9 @@ fn lowering_preserves_scope_on_every_leaf() {
 }
 
 #[test]
-fn lowering_builds_graph_claim_overlay_lanes() {
+fn lowering_builds_graph_overlay_lanes() {
     let bound = bound(3, None);
     let graph = LogicalPlan::GraphExpand(GraphExpand::new(lexical(&bound), 1, 1).unwrap());
-    let claim = LogicalPlan::ClaimLookup(ClaimLookup::new(&bound, 1).unwrap());
     let overlay = LogicalPlan::TxnOverlay(TxnOverlay::new(lexical(&bound)).unwrap());
 
     let graph_outcome =
@@ -162,22 +162,6 @@ fn lowering_builds_graph_claim_overlay_lanes() {
     let graph_lane = unary(graph_ranked, UnaryOperator::SingleLaneRrf { rrf_k: RRF_K });
     access(graph_lane, AccessStrategy::Graph);
     assert_eq!(graph_lane.budget().fanout(), GRAPH_EDGE_ENTRIES as u64);
-
-    let claim_outcome =
-        PhysicalPlan::lower_exact_recall(&bound, &hydrate_ranked(&bound, claim)).unwrap();
-    let claim_plan = claim_outcome.pipeline().unwrap();
-    let claim_ranked = unary(
-        unary(
-            &claim_plan,
-            UnaryOperator::Hydrate {
-                include_edges: true,
-            },
-        ),
-        UnaryOperator::Limit(bound.limit()),
-    );
-    let claim_lane = unary(claim_ranked, UnaryOperator::SingleLaneRrf { rrf_k: RRF_K });
-    access(claim_lane, AccessStrategy::Claim);
-    assert_eq!(claim_lane.budget().rows(), CLAIM_ROWS as u64);
 
     let overlay_outcome =
         PhysicalPlan::lower_exact_recall(&bound, &hydrate_ranked(&bound, overlay)).unwrap();
@@ -201,12 +185,11 @@ fn lowering_builds_graph_claim_overlay_lanes() {
 }
 
 #[test]
-fn lowering_fuses_four_lanes() {
+fn lowering_fuses_three_ranked_lanes() {
     let bound = bound(3, Some(384));
     let graph = LogicalPlan::GraphExpand(GraphExpand::new(lexical(&bound), 1, 1).unwrap());
-    let claim = LogicalPlan::ClaimLookup(ClaimLookup::new(&bound, 1).unwrap());
     let vector = LogicalPlan::AnnTopK(AnnTopK::new(&bound, 384, 12).unwrap());
-    let lanes = vec![vector, lexical(&bound), graph, claim];
+    let lanes = vec![vector, lexical(&bound), graph];
     let logical = hydrate_ranked(&bound, LogicalPlan::Fuse(Fuse::new(lanes).unwrap()));
     let outcome = PhysicalPlan::lower_exact_recall(&bound, &logical).unwrap();
     let plan = outcome.pipeline().unwrap();
@@ -222,10 +205,10 @@ fn lowering_fuses_four_lanes() {
     let PhysicalPlan::Fuse(fuse) = ranked else {
         panic!("expected four-lane fusion");
     };
-    assert_eq!(fuse.inputs().len(), 4);
+    assert_eq!(fuse.inputs().len(), 3);
     assert_eq!(fuse.rrf_k().get(), DEFAULT_K);
-    let [vector, lexical_lane, graph_lane, claim_lane] = fuse.inputs() else {
-        panic!("expected four lanes");
+    let [vector, lexical_lane, graph_lane] = fuse.inputs() else {
+        panic!("expected three lanes");
     };
     access(
         vector,
@@ -233,16 +216,13 @@ fn lowering_fuses_four_lanes() {
     );
     access(lexical_lane, AccessStrategy::GenerationPostings);
     access(graph_lane, AccessStrategy::Graph);
-    access(claim_lane, AccessStrategy::Claim);
 
     let graph = LogicalPlan::GraphExpand(GraphExpand::new(lexical(&bound), 1, 1).unwrap());
-    let claim = LogicalPlan::ClaimLookup(ClaimLookup::new(&bound, 1).unwrap());
     let overlay_fuse = LogicalPlan::Fuse(
         Fuse::new(vec![
             LogicalPlan::AnnTopK(AnnTopK::new(&bound, 384, 12).unwrap()),
             lexical(&bound),
             graph,
-            claim,
         ])
         .unwrap(),
     );
@@ -261,9 +241,9 @@ fn lowering_fuses_four_lanes() {
     );
     let overlay_node = unary(ranked, UnaryOperator::TxnOverlay);
     let PhysicalPlan::Fuse(fuse) = overlay_node else {
-        panic!("expected overlay over four-lane fusion");
+        panic!("expected overlay over three-lane fusion");
     };
-    assert_eq!(fuse.inputs().len(), 4);
+    assert_eq!(fuse.inputs().len(), 3);
     assert_eq!(fuse.rrf_k().get(), DEFAULT_K);
     assert_eq!(
         unary_budget(ranked, UnaryOperator::TxnOverlay).candidates(),
@@ -493,5 +473,61 @@ fn lowering_unsupported_shape_keeps_cause() {
     assert_eq!(
         PhysicalPlan::lower_exact_recall(&bound, &hydrate_ranked(&bound, duplicate)),
         Err(ExactRecallLoweringError::InvalidFusionInputs)
+    );
+}
+
+fn declared_cell() -> ClaimCell {
+    ClaimCell::new([7; 16], "ns:name").unwrap()
+}
+
+#[test]
+fn lowering_keeps_claim_lane_outside_fusion() {
+    let bound = bound(3, Some(384));
+    let claim = ClaimLookup::new(&bound, declared_cell()).unwrap();
+    let graph = LogicalPlan::GraphExpand(GraphExpand::new(lexical(&bound), 1, 1).unwrap());
+    let lanes = vec![
+        LogicalPlan::AnnTopK(AnnTopK::new(&bound, 384, 12).unwrap()),
+        lexical(&bound),
+        graph,
+    ];
+    let logical = hydrate_ranked(&bound, LogicalPlan::Fuse(Fuse::new(lanes).unwrap()));
+
+    let plain = PhysicalPlan::lower_exact_recall(&bound, &logical).unwrap();
+    let claimed =
+        PhysicalPlan::lower_exact_recall_with_claims(&bound, &logical, Some(&claim)).unwrap();
+    assert_eq!(claimed.pipeline(), plain.pipeline());
+    let mut strategies = Vec::new();
+    visit(claimed.pipeline().unwrap(), &mut |node| {
+        if let PhysicalPlan::Access(access) = node {
+            strategies.push(access.strategy());
+        }
+    });
+    assert_eq!(strategies.len(), 3);
+    assert!(!strategies.contains(&AccessStrategy::Claim));
+
+    let lane = claimed.claim().expect("claim lane beside the pipeline");
+    access(lane.leaf(), AccessStrategy::Claim);
+    assert_eq!(lane.cell(), &declared_cell());
+    assert_eq!(lane.row_limit(), CLAIM_ROWS as u64);
+    assert_eq!(lane.leaf().scope(), bound.scope());
+
+    let pruned = hydrate_ranked(
+        &bound,
+        LogicalPlan::Filter(
+            Filter::new(lexical(&bound), RowPredicateSummary::Contradictory).unwrap(),
+        ),
+    )
+    .rewrite(NonZeroUsize::new(2).unwrap());
+    let only = PhysicalPlan::lower_exact_recall_with_claims(&bound, &pruned, Some(&claim)).unwrap();
+    assert!(only.pipeline().is_none());
+    assert_eq!(only.claim().unwrap().cell(), &declared_cell());
+
+    let in_fusion = Fuse::new(vec![
+        lexical(&bound),
+        LogicalPlan::ClaimLookup(ClaimLookup::new(&bound, declared_cell()).unwrap()),
+    ]);
+    assert_eq!(
+        in_fusion,
+        Err(crate::query::logical::LogicalPlanError::IncompatibleInput { operator: "Fuse" })
     );
 }

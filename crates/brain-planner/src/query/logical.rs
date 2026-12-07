@@ -57,10 +57,18 @@ pub struct GraphExpand {
     fanout: NonZeroUsize,
 }
 
+/// The `(subject, predicate)` cell a caller declared for claim recall.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimCell {
+    subject: [u8; 16],
+    predicate: String,
+}
+
+/// Claim lane answer data: every row of one declared cell, outside ranked fusion.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ClaimLookup {
     scope: QueryScope,
-    k: NonZeroUsize,
+    cell: ClaimCell,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -128,6 +136,12 @@ pub enum LogicalPlanError {
     IncompatibleInput { operator: &'static str },
     #[error("logical operator is unsupported")]
     Unsupported,
+    #[error("claim subject must not be nil")]
+    NilClaimSubject,
+    #[error("claim predicate must be a \"namespace:name\" qualified name")]
+    MalformedClaimPredicate,
+    #[error("claim cell holds more than {limit} rows")]
+    ClaimCellOverCap { limit: usize },
     #[error("{parameter} must be positive")]
     ZeroBound { parameter: &'static str },
     #[error("{parameter} {actual} exceeds limit {limit}")]
@@ -163,6 +177,7 @@ enum OutputShape {
     Empty,
     Rows,
     Ranked,
+    Claims,
     Hydrated,
 }
 
@@ -194,10 +209,10 @@ impl LogicalPlan {
             Self::AnnTopK(_)
             | Self::LexicalTopK(_)
             | Self::GraphExpand(_)
-            | Self::ClaimLookup(_)
             | Self::Fuse(_)
             | Self::Rerank(_)
             | Self::Diversify(_) => OutputShape::Ranked,
+            Self::ClaimLookup(_) => OutputShape::Claims,
             Self::Hydrate(_) => OutputShape::Hydrated,
             Self::Limit(node) => node.input.output_shape(),
         }
@@ -225,7 +240,10 @@ impl Filter {
         input: LogicalPlan,
         predicate: RowPredicateSummary,
     ) -> Result<Self, LogicalPlanError> {
-        if input.output_shape() == OutputShape::Hydrated {
+        if matches!(
+            input.output_shape(),
+            OutputShape::Hydrated | OutputShape::Claims
+        ) {
             return Err(LogicalPlanError::IncompatibleInput { operator: "Filter" });
         }
         Ok(Self {
@@ -365,13 +383,57 @@ impl GraphExpand {
     }
 }
 
+impl ClaimCell {
+    pub fn new(subject: [u8; 16], predicate: &str) -> Result<Self, LogicalPlanError> {
+        if subject == [0; 16] {
+            return Err(LogicalPlanError::NilClaimSubject);
+        }
+        let well_formed = predicate.split_once(':').is_some_and(|(namespace, name)| {
+            brain_core::validate_namespace_name(namespace).is_ok()
+                && brain_protocol::schema::validator::validate_predicate_name(name).is_ok()
+        });
+        if !well_formed {
+            return Err(LogicalPlanError::MalformedClaimPredicate);
+        }
+        Ok(Self {
+            subject,
+            predicate: predicate.to_owned(),
+        })
+    }
+
+    pub fn subject(&self) -> &[u8; 16] {
+        &self.subject
+    }
+
+    pub fn predicate(&self) -> &str {
+        &self.predicate
+    }
+}
+
 impl ClaimLookup {
-    pub fn new(bound: &BoundQuery, k: usize) -> Result<Self, LogicalPlanError> {
-        bound_dimension(bound)?;
+    pub fn new(bound: &BoundQuery, cell: ClaimCell) -> Result<Self, LogicalPlanError> {
         Ok(Self {
             scope: bound.scope(),
-            k: checked_bound("k", k, recall_limits::CLAIM_ROWS)?,
+            cell,
         })
+    }
+
+    pub fn cell(&self) -> &ClaimCell {
+        &self.cell
+    }
+
+    pub fn scope(&self) -> QueryScope {
+        self.scope
+    }
+
+    /// Admits one cell read: a read that hit the row cap is refused, never truncated.
+    pub fn admit_cell_read(&self, truncated: bool) -> Result<(), LogicalPlanError> {
+        if truncated {
+            return Err(LogicalPlanError::ClaimCellOverCap {
+                limit: recall_limits::CLAIM_ROWS,
+            });
+        }
+        Ok(())
     }
 }
 

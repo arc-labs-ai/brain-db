@@ -124,25 +124,44 @@ fn fuse_rejects_children_from_different_scopes() {
 fn logical_constructors_accept_valid_graph_claim_txn() {
     let query = bound(1, Some("cue"), None);
     assert!(GraphExpand::new(lexical(&query), 1, 1).is_ok());
-    assert!(ClaimLookup::new(&query, 1).is_ok());
-    assert!(ClaimLookup::new(&query, crate::recall_limits::CLAIM_ROWS).is_ok());
+    assert!(ClaimLookup::new(&query, ClaimCell::new([1; 16], "ns:name").unwrap()).is_ok());
     assert!(TxnOverlay::new(lexical(&query)).is_ok());
 }
 
 #[test]
-fn claim_lookup_refuses_zero_or_over_limit_k() {
-    let query = bound(1, Some("cue"), None);
+fn claim_lookup_requires_declared_cell() {
     assert_eq!(
-        ClaimLookup::new(&query, 0),
-        Err(LogicalPlanError::ZeroBound { parameter: "k" })
+        ClaimCell::new([0; 16], "ns:name"),
+        Err(LogicalPlanError::NilClaimSubject)
     );
-    let limit = crate::recall_limits::CLAIM_ROWS;
+    for predicate in ["", "name", ":name", "ns:", "ns:na me", "ns:a:b", "ns name"] {
+        assert_eq!(
+            ClaimCell::new([1; 16], predicate),
+            Err(LogicalPlanError::MalformedClaimPredicate),
+            "{predicate:?}"
+        );
+    }
+    let cell = ClaimCell::new([1; 16], "ns:name").unwrap();
+    assert_eq!(cell.subject(), &[1; 16]);
+    assert_eq!(cell.predicate(), "ns:name");
+    let query = bound(1, None, None);
+    let lookup = ClaimLookup::new(&query, cell).unwrap();
+    assert_eq!(lookup.scope(), query.scope());
+}
+
+#[test]
+fn claim_cap_refuses_over_limit() {
     assert_eq!(
-        ClaimLookup::new(&query, limit + 1),
-        Err(LogicalPlanError::BoundTooLarge {
-            parameter: "k",
-            actual: limit + 1,
-            limit,
+        crate::recall_limits::CLAIM_ROWS,
+        crate::resolution::CELL_ROW_CAP
+    );
+    let query = bound(1, None, None);
+    let lookup = ClaimLookup::new(&query, ClaimCell::new([1; 16], "ns:name").unwrap()).unwrap();
+    assert_eq!(lookup.admit_cell_read(false), Ok(()));
+    assert_eq!(
+        lookup.admit_cell_read(true),
+        Err(LogicalPlanError::ClaimCellOverCap {
+            limit: crate::recall_limits::CLAIM_ROWS
         })
     );
 }

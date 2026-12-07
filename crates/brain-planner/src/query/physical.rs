@@ -196,4 +196,6 @@ mod tests;
 
 #[path = "lower.rs"]
 mod lower;
-pub use lower::{ExactRecallLoweringError, ExactRecallPlan, UnsupportedShape};
+pub use lower::{
+    ClaimLane, ClaimedRecall, ExactRecallLoweringError, ExactRecallPlan, UnsupportedShape,
+};
