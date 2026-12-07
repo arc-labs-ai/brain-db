@@ -103,15 +103,58 @@ impl PublishedSpaceRecords {
         }
         let read = db.read_txn().map_err(transient)?;
         verify_space_transaction_state_with_effects(
-            &read,
-            Some(self.generation()),
-            identity,
-            namespace,
-            lsn,
+            TransactionProof {
+                read: &read,
+                generation: Some(self.generation()),
+                identity,
+                namespace,
+                lsn,
+                keys,
+            },
             transaction,
             effects,
-            keys,
         )
+    }
+}
+
+/// The committed redb state a pending repair checks one WAL group against,
+/// and the exact generation, owner and keys that group was written under.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct TransactionProof<'a> {
+    read: &'a redb::ReadTransaction,
+    generation: Option<&'a PinnedSpaceGeneration>,
+    identity: brain_storage::SpaceIdentity,
+    namespace: NamespaceId,
+    lsn: Lsn,
+    keys: Option<&'a dyn SubjectDataKeys>,
+}
+
+/// What later members of the same transaction did to an ENCODE's memory.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum EncodeFate {
+    Live,
+    Forgotten,
+    Erased,
+}
+
+#[cfg(target_os = "linux")]
+impl EncodeFate {
+    fn of(forget_state: Option<&(u64, Option<u64>)>) -> Self {
+        match forget_state {
+            None => Self::Live,
+            Some((_, None)) => Self::Forgotten,
+            Some((_, Some(_))) => Self::Erased,
+        }
+    }
+
+    fn forgotten(self) -> bool {
+        !matches!(self, Self::Live)
+    }
+
+    fn erased(self) -> bool {
+        matches!(self, Self::Erased)
     }
 }
 
@@ -128,28 +171,33 @@ fn verify_space_transaction_state(
 ) -> Result<(), MetadataSinkError> {
     let effects = project_space_transaction(transaction, identity, namespace)?;
     verify_space_transaction_state_with_effects(
-        read,
-        generation,
-        identity,
-        namespace,
-        lsn,
+        TransactionProof {
+            read,
+            generation,
+            identity,
+            namespace,
+            lsn,
+            keys,
+        },
         transaction,
         &effects,
-        keys,
     )
 }
 
 #[cfg(target_os = "linux")]
 fn verify_space_transaction_state_with_effects(
-    read: &redb::ReadTransaction,
-    generation: Option<&PinnedSpaceGeneration>,
-    identity: brain_storage::SpaceIdentity,
-    namespace: NamespaceId,
-    lsn: Lsn,
+    proof: TransactionProof<'_>,
     transaction: &SpaceTransactionPayload,
     effects: &SpaceTransactionEffects,
-    keys: Option<&dyn SubjectDataKeys>,
 ) -> Result<(), MetadataSinkError> {
+    let TransactionProof {
+        read,
+        generation,
+        identity,
+        namespace,
+        lsn,
+        keys,
+    } = proof;
     let expected_receipt = SpaceTxnReceipt::from_transaction(identity, lsn, transaction)
         .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
     let receipt = read_space_txn_receipt_for_repair(read, identity, transaction.transaction_id())
@@ -175,24 +223,13 @@ fn verify_space_transaction_state_with_effects(
                 let body = record
                     .body_for(identity, namespace)
                     .map_err(|error| MetadataSinkError::ScopeMismatch(error.to_string()))?;
-                let forget_state = effects.forgotten.get(&body.memory_id);
-                let forgotten = forget_state.is_some();
-                let erased = forget_state.is_some_and(|(_, hard_at)| hard_at.is_some());
-                verify_transaction_encode(
-                    read,
-                    generation.ok_or_else(|| {
-                        MetadataSinkError::Corruption(
-                            "pending repair ENCODE proof is missing its pinned generation".into(),
-                        )
-                    })?,
-                    identity,
-                    namespace,
-                    lsn,
-                    record,
-                    keys,
-                    forgotten,
-                    erased,
-                )?;
+                let fate = EncodeFate::of(effects.forgotten.get(&body.memory_id));
+                let generation = generation.ok_or_else(|| {
+                    MetadataSinkError::Corruption(
+                        "pending repair ENCODE proof is missing its pinned generation".into(),
+                    )
+                })?;
+                verify_transaction_encode(proof, generation, record, fate)?;
             }
             SpaceTransactionOperationPayload::Link(_)
             | SpaceTransactionOperationPayload::Unlink(_)
@@ -389,16 +426,21 @@ fn encode_stage_record(body: &EncodePayload, lsn: u64) -> EncodeStageRecord {
 
 #[cfg(target_os = "linux")]
 fn verify_transaction_encode(
-    read: &redb::ReadTransaction,
+    proof: TransactionProof<'_>,
     generation: &PinnedSpaceGeneration,
-    identity: brain_storage::SpaceIdentity,
-    namespace: NamespaceId,
-    lsn: Lsn,
     record: &SpaceEncodePayload,
-    keys: Option<&dyn SubjectDataKeys>,
-    forgotten: bool,
-    erased: bool,
+    fate: EncodeFate,
 ) -> Result<(), MetadataSinkError> {
+    let TransactionProof {
+        read,
+        identity,
+        namespace,
+        lsn,
+        keys,
+        ..
+    } = proof;
+    let forgotten = fate.forgotten();
+    let erased = fate.erased();
     let body = record
         .body_for(identity, namespace)
         .map_err(|error| MetadataSinkError::ScopeMismatch(error.to_string()))?;
@@ -451,18 +493,17 @@ fn verify_transaction_encode(
         expected_row.session_id,
         expected_row.memory_id_bytes,
     );
-    if !forgotten {
-        if read
+    if !forgotten
+        && read
             .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
             .map_err(transient)?
             .get(timeline_key.as_slice())
             .map_err(transient)?
             .is_none()
-        {
-            return Err(MetadataSinkError::Corruption(
-                "pending repair requires the committed ENCODE timeline index".into(),
-            ));
-        }
+    {
+        return Err(MetadataSinkError::Corruption(
+            "pending repair requires the committed ENCODE timeline index".into(),
+        ));
     }
     if !erased {
         let key = keys.ok_or_else(|| {
@@ -576,8 +617,9 @@ fn verify_transaction_encode(
                 ));
             }
             let mut lanes = [0.0f32; brain_core::VECTOR_DIM];
-            for (lane, bytes) in lanes.iter_mut().zip(plaintext.chunks_exact(4)) {
-                *lane = f32::from_le_bytes(bytes.try_into().expect("four-byte vector lane"));
+            let (lane_bytes, _) = plaintext.as_chunks::<4>();
+            for (lane, bytes) in lanes.iter_mut().zip(lane_bytes) {
+                *lane = f32::from_le_bytes(*bytes);
             }
             Some(lanes)
         };

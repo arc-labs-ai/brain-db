@@ -175,7 +175,7 @@ enum TransactionSettlement {
 
 enum SettledTransaction {
     Scoped(TxnCommitResponse),
-    Single(ResponseBody),
+    Single(Box<ResponseBody>),
 }
 
 /// A transaction either answers without a write or appends its WAL record.
@@ -625,7 +625,7 @@ impl SpaceOperations {
             PreparedSpaceTransaction::Append { record, admission } => (record, admission),
         };
         match self.append_space_transaction(record, admission).await? {
-            SettledTransaction::Single(response) => Ok(response),
+            SettledTransaction::Single(response) => Ok(*response),
             SettledTransaction::Scoped(_) => Err(OpError::Internal(
                 "single operation settled as a transaction commit".into(),
             )),
@@ -823,7 +823,9 @@ impl SpaceOperations {
                             operations_applied,
                         })
                     }
-                    TransactionSettlement::Single(response) => SettledTransaction::Single(response),
+                    TransactionSettlement::Single(response) => {
+                        SettledTransaction::Single(Box::new(response))
+                    }
                 };
                 owner.state = ResidentState::Ready(ready);
                 Ok((settled, lexical))

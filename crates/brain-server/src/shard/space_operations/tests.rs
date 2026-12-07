@@ -495,7 +495,6 @@ async fn native_space_create_refuses_missing_or_damaged_custody() {
         .join(paths.uuid().to_string())
         .join("spaces");
     drop(brain_crypto::FileReplica::new(&replica_path).unwrap());
-    drop(placements);
     drop(control);
     drop(catalog);
     drop(shared);

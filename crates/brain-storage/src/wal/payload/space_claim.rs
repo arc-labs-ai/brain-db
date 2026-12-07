@@ -118,7 +118,7 @@ impl SpaceClaim {
         if predicate.is_empty()
             || predicate
                 .split_once(':')
-                .map_or(true, |(a, b)| a.is_empty() || b.is_empty())
+                .is_none_or(|(a, b)| a.is_empty() || b.is_empty())
         {
             return Err(SpaceClaimPayloadError::InvalidPredicate);
         }

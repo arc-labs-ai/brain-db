@@ -563,7 +563,7 @@ fn resident_recall_execution_error(
         QueryExecutionError::Interrupted(cause) => OpError::RecallInterrupted(cause),
         QueryExecutionError::ScopeMismatch | QueryExecutionError::StaleSnapshot { .. } => {
             OpError::RecallInvariant {
-                scope,
+                scope: Box::new(scope),
                 source: error,
             }
         }
@@ -3742,7 +3742,7 @@ mod tests {
                     scope: actual,
                     source,
                 } => {
-                    assert_eq!(*actual, scope);
+                    assert_eq!(**actual, scope);
                     assert!(error
                         .source()
                         .unwrap()

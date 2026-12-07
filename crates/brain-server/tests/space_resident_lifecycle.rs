@@ -6782,9 +6782,11 @@ fn active_original_and_existing_decisions_return_current_owned_sibling_rows() {
     );
     assert!(matches!(
         operation.read_active_creation(second_original),
-        Err(ResidentSpaceRecordsError::Registration(
-            SpaceRegistrationError::Records(SpaceRecordsError::WrongGeneration)
-        ))
+        Err(ResidentSpaceRecordsError::Registration(ref error))
+            if matches!(
+                **error,
+                SpaceRegistrationError::Records(SpaceRecordsError::WrongGeneration)
+            )
     ));
     assert_eq!(
         other.read_active_creation(second_original).unwrap().1,
@@ -6822,21 +6824,27 @@ fn active_generation_binding_and_inode_are_checked_before_missing_receipt() {
         match fault {
             0 => assert!(matches!(
                 result,
-                Err(ResidentSpaceRecordsError::Registration(
-                    SpaceRegistrationError::Records(SpaceRecordsError::WrongGeneration)
-                ))
+                Err(ResidentSpaceRecordsError::Registration(ref error))
+                    if matches!(
+                        **error,
+                        SpaceRegistrationError::Records(SpaceRecordsError::WrongGeneration)
+                    )
             )),
             1 => assert!(matches!(
                 result,
-                Err(ResidentSpaceRecordsError::Registration(
-                    SpaceRegistrationError::Records(SpaceRecordsError::KeyBindingMismatch)
-                ))
+                Err(ResidentSpaceRecordsError::Registration(ref error))
+                    if matches!(
+                        **error,
+                        SpaceRegistrationError::Records(SpaceRecordsError::KeyBindingMismatch)
+                    )
             )),
             2 => assert!(matches!(
                 result,
-                Err(ResidentSpaceRecordsError::Registration(
-                    SpaceRegistrationError::Records(SpaceRecordsError::FileEvidenceMismatch)
-                ))
+                Err(ResidentSpaceRecordsError::Registration(ref error))
+                    if matches!(
+                        **error,
+                        SpaceRegistrationError::Records(SpaceRecordsError::FileEvidenceMismatch)
+                    )
             )),
             _ => unreachable!(),
         }
@@ -6866,27 +6874,35 @@ fn active_missing_malformed_or_mismatched_result_never_returns_foreign_row() {
         match fault {
             0 | 2 => assert!(matches!(
                 result,
-                Err(ResidentSpaceRecordsError::Registration(
-                    SpaceRegistrationError::MissingResult
-                ))
+                Err(ResidentSpaceRecordsError::Registration(ref error))
+                    if matches!(
+                        **error,
+                        SpaceRegistrationError::MissingResult
+                    )
             )),
             1 => assert!(matches!(
                 result,
-                Err(ResidentSpaceRecordsError::Registration(
-                    SpaceRegistrationError::ReceiptFormat
-                ))
+                Err(ResidentSpaceRecordsError::Registration(ref error))
+                    if matches!(
+                        **error,
+                        SpaceRegistrationError::ReceiptFormat
+                    )
             )),
             3 => assert!(matches!(
                 result,
-                Err(ResidentSpaceRecordsError::Registration(
-                    SpaceRegistrationError::RowMismatch
-                ))
+                Err(ResidentSpaceRecordsError::Registration(ref error))
+                    if matches!(
+                        **error,
+                        SpaceRegistrationError::RowMismatch
+                    )
             )),
             5 => assert!(matches!(
                 result,
-                Err(ResidentSpaceRecordsError::Registration(
-                    SpaceRegistrationError::ReceiptMismatch
-                ))
+                Err(ResidentSpaceRecordsError::Registration(ref error))
+                    if matches!(
+                        **error,
+                        SpaceRegistrationError::ReceiptMismatch
+                    )
             )),
             _ => unreachable!(),
         }

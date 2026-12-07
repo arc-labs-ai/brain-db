@@ -87,7 +87,7 @@ pub enum OpError {
 
     #[error("internal error: resident RECALL invariant failed: {source}")]
     RecallInvariant {
-        scope: SpaceIdentity,
+        scope: Box<SpaceIdentity>,
         #[source]
         source: QueryExecutionError,
     },

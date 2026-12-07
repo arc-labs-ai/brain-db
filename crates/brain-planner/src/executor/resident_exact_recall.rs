@@ -125,7 +125,7 @@ impl<'a> ExactRecallInputs<'a> {
         let next = overlay
             .entries
             .checked_add(count)
-            .ok_or_else(|| overlay_refusal())?;
+            .ok_or_else(overlay_refusal)?;
         if next > TXN_OVERLAY_ENTRIES {
             return Err(overlay_refusal());
         }
@@ -415,14 +415,14 @@ impl RecallTxnOverlay {
     fn vector_candidates(
         &self,
         context: &ExecutionContext<'_>,
-        model: [u8; 16],
-        query_vector: &[f32; VECTOR_DIM],
-        threshold: f32,
+        lane: &SemanticLane<'_>,
         accepts: &impl Fn(&MemoryMetadata) -> bool,
-        ceiling: u64,
         out: &mut Vec<RankedItem>,
         mut work: Option<&mut LaneWork>,
     ) -> RecallResult<()> {
+        let (model, query_vector) = lane.vector;
+        let threshold = lane.threshold;
+        let ceiling = lane.budget.candidates();
         for (id, pending) in &self.encodes {
             let (row, vector) = (&pending.row, &pending.vector);
             context.check()?;
@@ -872,6 +872,8 @@ struct SemanticLane<'a> {
     row_cap: u64,
     budget: OperatorBudget,
     vector: QueryVector<'a>,
+    /// A candidate is retained only when its cosine score reaches this value.
+    threshold: f32,
 }
 
 struct RecallPipeline<'a> {
@@ -883,6 +885,55 @@ struct RecallPipeline<'a> {
     include_edges: bool,
     graph_budget: Option<OperatorBudget>,
     hydration: OperatorBudget,
+    /// The caller's cap on edges returned across all hits; hydration applies the lower of it and the plan's.
+    returned_edges: u64,
+}
+
+/// One read phase of a recall: the deadline-checked context, the pinned snapshot, and its memory table.
+#[derive(Clone, Copy)]
+struct RecallRead<'a> {
+    context: &'a ExecutionContext<'a>,
+    snapshot: &'a RecordsPhaseSnapshot<'a>,
+    table: &'a MemoryTable,
+}
+
+/// The payload key for the current row's subject. Rows sharing a subject reuse the key fetched
+/// for the first of them; a change of subject fetches the next.
+struct RecallKeys<'f, K, F> {
+    fetch: &'f mut F,
+    last: Option<(Option<SubjectId>, K)>,
+}
+
+impl<'f, K, F> RecallKeys<'f, K, F>
+where
+    K: SubjectDataKeys,
+    F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+{
+    fn new(fetch: &'f mut F) -> Self {
+        Self { fetch, last: None }
+    }
+
+    fn for_subject(
+        &mut self,
+        context: &ExecutionContext<'_>,
+        subject: Option<SubjectId>,
+    ) -> RecallResult<&K> {
+        context.check()?;
+        if self
+            .last
+            .as_ref()
+            .is_none_or(|(previous, _)| *previous != subject)
+        {
+            let key = (self.fetch)(subject).map_err(ResidentSpaceRecordsError::from)?;
+            context.check()?;
+            self.last = Some((subject, key));
+        }
+        Ok(&self
+            .last
+            .as_ref()
+            .expect("payload key acquired for the current subject")
+            .1)
+    }
 }
 
 impl<'a> RecallPipeline<'a> {
@@ -980,6 +1031,7 @@ impl<'a> RecallPipeline<'a> {
                         vector: inputs
                             .vector
                             .ok_or(QueryExecutionError::InvalidRecallPlan)?,
+                        threshold: inputs.threshold,
                     });
                 }
                 AccessStrategy::Graph if graph_budget.is_none() => {
@@ -1017,6 +1069,7 @@ impl<'a> RecallPipeline<'a> {
             include_edges,
             graph_budget,
             hydration,
+            returned_edges: inputs.limits.returned_edges,
         })
     }
 }
@@ -1153,14 +1206,18 @@ fn enforce_ceiling(count: u64, ceiling: u64) -> Result<(), QueryBudgetError> {
 impl ResidentSpaceUse {
     fn expand_graph(
         &self,
-        context: &ExecutionContext<'_>,
-        txn: &redb::ReadTransaction,
-        table: &MemoryTable,
+        read: RecallRead<'_>,
         direct: &[FusedItem],
         accepts: &impl Fn(&MemoryMetadata) -> bool,
         limits: GraphWalkLimits,
         overlay: Option<&RecallTxnOverlay>,
     ) -> RecallResult<(Vec<(MemoryId, usize)>, u64)> {
+        let RecallRead {
+            context,
+            snapshot,
+            table,
+        } = read;
+        let txn = snapshot.txn;
         let direct_ids: HashSet<_> = direct
             .iter()
             .filter_map(|item| match item.id {
@@ -1410,7 +1467,12 @@ impl ResidentSpaceUse {
                         }
                     }
 
-                    let mut last_key = None;
+                    let read = RecallRead {
+                        context: &context,
+                        snapshot,
+                        table: &table,
+                    };
+                    let mut payload_keys = RecallKeys::new(&mut keys);
                     let mut semantic = Vec::new();
                     if let Some(lane) = &pipeline.semantic {
                         let start = metrics.is_some().then(Instant::now);
@@ -1428,25 +1490,18 @@ impl ResidentSpaceUse {
                             .into());
                         }
                         semantic = self.scan_recall_vectors(
-                            &context,
-                            snapshot,
-                            &table,
+                            read,
                             lane,
-                            inputs.threshold,
                             &accepts,
-                            &mut keys,
-                            &mut last_key,
+                            &mut payload_keys,
                             work.as_mut(),
                         )?;
                         if let Some(overlay) = inputs.overlay.as_ref() {
                             let overlay_start = metrics.is_some().then(Instant::now);
                             overlay.vector_candidates(
                                 &context,
-                                lane.vector.0,
-                                lane.vector.1,
-                                inputs.threshold,
+                                lane,
                                 &accepts,
-                                lane.budget.candidates(),
                                 &mut semantic,
                                 work.as_mut(),
                             )?;
@@ -1491,9 +1546,7 @@ impl ResidentSpaceUse {
                     if let Some(graph_budget) = pipeline.graph_budget {
                         let graph_start = metrics.is_some().then(Instant::now);
                         let (graph_items, edge_entries) = self.expand_graph(
-                            &context,
-                            txn,
-                            &table,
+                            read,
                             &ranks,
                             &accepts,
                             GraphWalkLimits::new(graph_budget, inputs.limits),
@@ -1607,15 +1660,11 @@ impl ResidentSpaceUse {
                         metrics.limit = Some(observation(0, rows, 0, 0, elapsed));
                     }
                     self.hydrate_recall(
-                        &context,
-                        snapshot,
-                        &table,
+                        read,
                         &pipeline,
                         inputs.overlay.as_ref(),
-                        inputs.limits,
                         ranks,
-                        &mut keys,
-                        &mut last_key,
+                        &mut payload_keys,
                         metrics.as_mut(),
                     )
                 })?;
@@ -1716,19 +1765,25 @@ impl ResidentSpaceUse {
         Ok(outcome)
     }
 
-    fn scan_recall_vectors<K: SubjectDataKeys>(
+    fn scan_recall_vectors<K, F>(
         &self,
-        context: &ExecutionContext<'_>,
-        snapshot: &RecordsPhaseSnapshot<'_>,
-        table: &MemoryTable,
+        read: RecallRead<'_>,
         lane: &SemanticLane<'_>,
-        threshold: f32,
         accepts: &impl Fn(&MemoryMetadata) -> bool,
-        keys: &mut impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
-        last_key: &mut Option<(Option<SubjectId>, K)>,
+        keys: &mut RecallKeys<'_, K, F>,
         mut work: Option<&mut LaneWork>,
-    ) -> RecallResult<Vec<RankedItem>> {
+    ) -> RecallResult<Vec<RankedItem>>
+    where
+        K: SubjectDataKeys,
+        F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    {
+        let RecallRead {
+            context,
+            snapshot,
+            table,
+        } = read;
         let (model, vector) = lane.vector;
+        let threshold = lane.threshold;
         let mut candidates = Vec::new();
         context.check()?;
         for (offset, entry) in table
@@ -1757,7 +1812,7 @@ impl ResidentSpaceUse {
                 continue;
             }
 
-            let row_keys = recall_key(context, row.subject(), keys, last_key)?;
+            let row_keys = keys.for_subject(context, row.subject())?;
             let candidate = brain_metadata::memory_frames::read_generation_memory_frame(
                 self.records.pin.generation(),
                 snapshot.txn,
@@ -1782,26 +1837,31 @@ impl ResidentSpaceUse {
         Ok(candidates)
     }
 
-    fn hydrate_recall<K: SubjectDataKeys>(
+    fn hydrate_recall<K, F>(
         &self,
-        context: &ExecutionContext<'_>,
-        snapshot: &RecordsPhaseSnapshot<'_>,
-        table: &MemoryTable,
+        read: RecallRead<'_>,
         pipeline: &RecallPipeline<'_>,
         overlay: Option<&RecallTxnOverlay>,
-        limits: RecallLimits,
         ranks: Vec<FusedItem>,
-        keys: &mut impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
-        last_key: &mut Option<(Option<SubjectId>, K)>,
+        keys: &mut RecallKeys<'_, K, F>,
         metrics: Option<&mut ExactRecallMetrics>,
-    ) -> RecallResult<Vec<ResidentMemoryHit>> {
+    ) -> RecallResult<Vec<ResidentMemoryHit>>
+    where
+        K: SubjectDataKeys,
+        F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    {
+        let RecallRead {
+            context,
+            snapshot,
+            table,
+        } = read;
         let started = metrics.is_some().then(Instant::now);
         let budget = pipeline.hydration;
         let count = ranks.len() as u64;
         enforce_ceiling(count, budget.rows().min(budget.candidates()))?;
         let mut hits = Vec::with_capacity(ranks.len());
         let mut text_allowance = budget.bytes();
-        let edge_limit = budget.fanout().min(limits.returned_edges);
+        let edge_limit = budget.fanout().min(pipeline.returned_edges);
         let mut edge_allowance = edge_limit;
         const EDGE_ENTRY_LIMIT: u64 = 16_384;
         let mut edge_entries_left = EDGE_ENTRY_LIMIT;
@@ -1829,7 +1889,7 @@ impl ResidentSpaceUse {
             let text = if let Some((_, text)) = pending {
                 text.to_owned()
             } else {
-                let row_keys = recall_key(context, row.subject(), keys, last_key)?;
+                let row_keys = keys.for_subject(context, row.subject())?;
                 self.read_text(snapshot.txn, &row, row_keys)?
                     .unwrap_or_default()
             };
@@ -1939,27 +1999,6 @@ fn admit_fusion(
     }
     context.check()?;
     Ok(())
-}
-
-fn recall_key<'a, K: SubjectDataKeys>(
-    context: &ExecutionContext<'_>,
-    subject: Option<SubjectId>,
-    keys: &mut impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
-    last: &'a mut Option<(Option<SubjectId>, K)>,
-) -> RecallResult<&'a K> {
-    context.check()?;
-    if last
-        .as_ref()
-        .is_none_or(|(previous, _)| *previous != subject)
-    {
-        let key = keys(subject).map_err(ResidentSpaceRecordsError::from)?;
-        context.check()?;
-        *last = Some((subject, key));
-    }
-    Ok(&last
-        .as_ref()
-        .expect("payload key acquired for the current subject")
-        .1)
 }
 
 pub fn ranked(id: MemoryId, score: f32) -> RankedItem {

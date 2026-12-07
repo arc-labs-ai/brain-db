@@ -50,14 +50,14 @@ impl Rewriter {
                 let width = limit
                     .saturating_mul(self.fusion_window)
                     .min(NonZeroUsize::new(MAX_LOGICAL_K).expect("positive candidate cap"));
-                self.unary(input, Some(width), |input| {
+                self.unary(*input, Some(width), |input| {
                     Limit(super::Limit { input, limit })
                 })
             }
             Hydrate(super::Hydrate {
                 input,
                 include_edges,
-            }) => self.unary(input, lane_k, |input| {
+            }) => self.unary(*input, lane_k, |input| {
                 Hydrate(super::Hydrate {
                     input,
                     include_edges,
@@ -67,7 +67,7 @@ impl Rewriter {
                 input,
                 depth,
                 fanout,
-            }) => self.unary(input, lane_k, |input| {
+            }) => self.unary(*input, lane_k, |input| {
                 GraphExpand(super::GraphExpand {
                     input,
                     depth,
@@ -75,9 +75,9 @@ impl Rewriter {
                 })
             }),
             Rerank(super::Rerank { input, k }) => {
-                self.unary(input, lane_k, |input| Rerank(super::Rerank { input, k }))
+                self.unary(*input, lane_k, |input| Rerank(super::Rerank { input, k }))
             }
-            Diversify(super::Diversify { input, k }) => self.unary(input, lane_k, |input| {
+            Diversify(super::Diversify { input, k }) => self.unary(*input, lane_k, |input| {
                 Diversify(super::Diversify { input, k })
             }),
             Empty(_) | ScopeScan(_) | ClaimLookup(_) | TxnOverlay(_) => plan,
@@ -86,11 +86,11 @@ impl Rewriter {
 
     fn unary(
         &self,
-        input: Box<LogicalPlan>,
+        input: LogicalPlan,
         lane_k: Option<NonZeroUsize>,
         wrap: impl FnOnce(Box<LogicalPlan>) -> LogicalPlan,
     ) -> LogicalPlan {
-        match self.plan(*input, lane_k) {
+        match self.plan(input, lane_k) {
             empty @ LogicalPlan::Empty(_) => empty,
             input => wrap(Box::new(input)),
         }

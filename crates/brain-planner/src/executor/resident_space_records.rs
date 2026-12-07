@@ -77,9 +77,9 @@ pub enum ResidentSpaceRecordsError {
     #[error(transparent)]
     Metadata(#[from] MetadataDbError),
     #[error(transparent)]
-    Registry(#[from] RegistryError),
+    Registry(Box<RegistryError>),
     #[error(transparent)]
-    Registration(#[from] SpaceRegistrationError),
+    Registration(Box<SpaceRegistrationError>),
     #[error(transparent)]
     EncodeReceipt(#[from] SpaceEncodeReceiptError),
     #[error(transparent)]
@@ -123,6 +123,18 @@ pub enum ResidentSpaceRecordsError {
     ZeroMemoryEdgeLimit,
     #[error("space search index: {0}")]
     SearchIndex(String),
+}
+
+impl From<RegistryError> for ResidentSpaceRecordsError {
+    fn from(error: RegistryError) -> Self {
+        Self::Registry(Box::new(error))
+    }
+}
+
+impl From<SpaceRegistrationError> for ResidentSpaceRecordsError {
+    fn from(error: SpaceRegistrationError) -> Self {
+        Self::Registration(Box::new(error))
+    }
 }
 
 pub struct ResidentMemoryInspection<A> {
