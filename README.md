@@ -159,6 +159,75 @@ provider's vector space is the one the arena is already bound to.
 The full operator guide — sizing, upgrade and rollback, backup, minting the
 first API key — is [`DEPLOY.md`](DEPLOY.md).
 
+### Monitoring
+
+The `monitoring` profile runs a local observability stack beside Brain: Alloy
+collects, Prometheus stores metrics, Loki stores container logs, Tempo stores
+traces, Pyroscope stores CPU profiles, and Grafana shows them. It is off by
+default. Every port it publishes is bound to the loopback, and every person
+who runs it sees only their own local Brain.
+
+Set a nonblank `GRAFANA_ADMIN_PASSWORD` in `.env` first; Grafana refuses to
+start without it. Then start Brain with the six monitoring services:
+
+```bash
+docker compose --profile monitoring up -d brain alloy prometheus grafana tempo loki pyroscope
+```
+
+Stop only the monitoring services and leave Brain running:
+
+```bash
+docker compose --profile monitoring stop alloy prometheus grafana tempo loki pyroscope
+```
+
+| Service | Local address | Access |
+|---|---|---|
+| Grafana | <http://127.0.0.1:3030> | User `admin`, password `GRAFANA_ADMIN_PASSWORD` |
+| Prometheus | <http://127.0.0.1:9095> | Metrics and alerts |
+| Alloy UI | <http://127.0.0.1:12345> | Collector status |
+| Alloy OTLP | `127.0.0.1:4317` (gRPC), `127.0.0.1:4318` (HTTP) | Trace ingestion |
+
+Grafana provisions two dashboard folders: **Brain**, from
+`config/monitoring/dashboards`, and **Infrastructure**, from
+`config/monitoring/grafana/dashboards`. Prometheus loads its alert rules from
+`config/monitoring/alerts`.
+
+- Alloy scrapes `brain:9091/metrics` on the Compose network, so it sees the
+  `brain` service of this Compose project.
+- Loki holds the logs of every container on the Docker host. Alloy redacts
+  memory text and credentials before a line is stored.
+- Pyroscope holds `brain-server` CPU profiles. Per-thread flame graphs group by
+  the `comm` label, so each shard's executor and its blocking threads appear
+  together under `brain-shard-K-N`.
+- The Infrastructure dashboard covers the host, every container, and the
+  `brain-server` process.
+
+#### Enable Brain tracing
+
+With monitoring running, set `BRAIN_TRACING_ENABLED=true` in `.env`. For a
+tracing check, also set `BRAIN_TRACING_SAMPLER=always_on`; the default ratio
+sampler keeps `BRAIN_TRACING_SAMPLE_RATIO` of traces (0.01). Recreate Brain to
+apply the setting:
+
+```bash
+docker compose up -d --force-recreate brain
+```
+
+Brain exports traces to `http://alloy:4318/v1/traces`, and Alloy forwards them
+to Tempo. In Grafana, a trace links to its Brain log lines and CPU profile.
+
+#### Platform notes
+
+- Tested on Docker Desktop for Mac. There the host panels describe Docker's
+  Linux VM, and the network panels describe the VM's interfaces.
+- Per-container metrics (cAdvisor) need Docker's containerd socket at
+  `/run/containerd/containerd.sock`. On native Linux it may be elsewhere; edit
+  the `alloy` service's bind mount to match.
+- eBPF CPU profiling needs a kernel with eBPF support and a privileged Alloy
+  container.
+- When one collector cannot start, Alloy reports it on its UI and the rest of
+  the stack still works.
+
 ---
 
 ## The concepts

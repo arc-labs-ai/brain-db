@@ -46,6 +46,13 @@ services:
       # the endpoint cannot be asked — an arena bound to a guess would accept
       # another model's vectors for the life of the data set.
       BRAIN_EMBED_OPENAI_KEY: ${BRAIN_EMBED_OPENAI_KEY:?set BRAIN_EMBED_OPENAI_KEY in .env}
+      # OTLP trace export to the monitoring profile's Alloy. Off unless
+      # BRAIN_TRACING_ENABLED=true.
+      BRAIN__MONITORING__TRACING__ENABLED: "${BRAIN_TRACING_ENABLED:-false}"
+      BRAIN__MONITORING__TRACING__ENDPOINT: "http://alloy:4318/v1/traces"
+      BRAIN__MONITORING__TRACING__SAMPLER: "${BRAIN_TRACING_SAMPLER:-ratio}"
+      BRAIN__MONITORING__TRACING__SAMPLE_RATIO: "${BRAIN_TRACING_SAMPLE_RATIO:-0.01}"
+      BRAIN__MONITORING__TRACING__SERVICE_NAME: "brain-server"
     volumes:
       # Durable state (WAL, arena, redb) and, under it, the keystore holding
       # every space and subject key. Memory text is sealed with no plaintext
@@ -75,6 +82,168 @@ services:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9091/readyz"]
     stop_grace_period: 30s
 
+  # ── Local monitoring (opt-in via `--profile monitoring`) ────────────────────
+  # Metrics, logs, traces and CPU profiles of this host's Brain. Every port is
+  # bound to the loopback. See README.md, "Monitoring".
+  alloy:
+    container_name: brain-alloy
+    image: grafana/alloy:v1.22.0
+    profiles: ["monitoring"]
+    stop_grace_period: 25s
+    depends_on:
+      prometheus:
+        condition: service_started
+      loki:
+        condition: service_started
+      tempo:
+        condition: service_started
+      pyroscope:
+        condition: service_started
+    # Host-wide process, container and eBPF profile collection.
+    privileged: true
+    pid: host
+    command:
+      - run
+      - /etc/alloy
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+    ports:
+      - "127.0.0.1:12345:12345"
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+    volumes:
+      - alloy-data:/var/lib/alloy/data
+      - ./config/monitoring/alloy:/etc/alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - type: bind
+        source: /run/containerd/containerd.sock
+        target: /run/containerd/containerd.sock
+        read_only: true
+        bind:
+          create_host_path: false
+      # cAdvisor reads the host root and sysfs.
+      - /:/rootfs:ro
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/host/root:ro
+    healthcheck:
+      test:
+        - CMD
+        - /bin/bash
+        - -ec
+        - |
+          exec 3<>/dev/tcp/127.0.0.1/12345
+          printf 'GET /-/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3
+          read -r status <&3
+          [[ "$$status" == "HTTP/1.1 200 "* ]]
+      interval: 10s
+      timeout: 3s
+      start_period: 30s
+
+  prometheus:
+    container_name: brain-prometheus
+    image: prom/prometheus:v3.16.0
+    profiles: ["monitoring"]
+    stop_grace_period: 25s
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.enable-remote-write-receiver
+    ports:
+      - "127.0.0.1:9095:9090"
+    volumes:
+      - prometheus-data:/prometheus
+      - ./config/monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./config/monitoring/alerts:/etc/prometheus/rules:ro
+    healthcheck:
+      test: ["CMD", "/bin/promtool", "check", "ready", "--url=http://127.0.0.1:9090"]
+      interval: 10s
+      timeout: 3s
+      start_period: 30s
+
+  grafana:
+    container_name: brain-grafana
+    image: grafana/grafana:13.3.2
+    profiles: ["monitoring"]
+    stop_grace_period: 25s
+    # Grafana refuses to start without an admin password.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -z "$${GF_SECURITY_ADMIN_PASSWORD}" ]; then
+          echo "GRAFANA_ADMIN_PASSWORD is not set; set it in .env" >&2
+          exit 1
+        fi
+        exec /run.sh "$$@"
+      - grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:-}"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+    ports:
+      - "127.0.0.1:3030:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./config/monitoring/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./config/monitoring/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./config/monitoring/dashboards:/var/lib/grafana/dashboards/brain:ro
+      - ./config/monitoring/grafana/dashboards:/var/lib/grafana/dashboards/infrastructure:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 3s
+      start_period: 30s
+
+  tempo:
+    container_name: brain-tempo
+    image: grafana/tempo:3.1.1
+    profiles: ["monitoring"]
+    stop_grace_period: 25s
+    command: ["-config.file=/etc/tempo/tempo.yaml"]
+    volumes:
+      - tempo-data:/var/tempo
+      - ./config/monitoring/tempo/tempo.yaml:/etc/tempo/tempo.yaml:ro
+    # The distroless Tempo image has no HTTP probe executable.
+
+  loki:
+    container_name: brain-loki
+    image: grafana/loki:3.7.11
+    profiles: ["monitoring"]
+    stop_grace_period: 25s
+    command: ["-config.file=/etc/loki/loki.yaml"]
+    volumes:
+      - loki-data:/loki
+      - ./config/monitoring/loki/loki.yaml:/etc/loki/loki.yaml:ro
+    # The distroless Loki image has no HTTP probe executable.
+
+  pyroscope:
+    container_name: brain-pyroscope
+    image: grafana/pyroscope:2.5.0
+    profiles: ["monitoring"]
+    stop_grace_period: 25s
+    command: ["-config.file=/etc/pyroscope/pyroscope.yaml"]
+    volumes:
+      - pyroscope-data:/data
+      - ./config/monitoring/pyroscope/pyroscope.yaml:/etc/pyroscope/pyroscope.yaml:ro
+    healthcheck:
+      test: ["CMD", "/usr/bin/profilecli", "ready", "--url=http://127.0.0.1:4040"]
+      interval: 10s
+      timeout: 3s
+      start_period: 30s
+
 volumes:
   brain-data:
   brain-destruction-log:
+  alloy-data:
+  prometheus-data:
+  grafana-data:
+  tempo-data:
+  loki-data:
+  pyroscope-data:

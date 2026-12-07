@@ -1,0 +1,29 @@
+otelcol.receiver.otlp "ingress_traces" {
+	grpc {
+		endpoint = "0.0.0.0:4317"
+	}
+
+	http {
+		endpoint = "0.0.0.0:4318"
+	}
+
+	output {
+		traces = [otelcol.processor.batch.tempo_traces.input]
+	}
+}
+
+otelcol.processor.batch "tempo_traces" {
+	output {
+		traces = [otelcol.exporter.otlp.tempo_traces.input]
+	}
+}
+
+otelcol.exporter.otlp "tempo_traces" {
+	client {
+		endpoint = "tempo:4317"
+
+		tls {
+			insecure = true
+		}
+	}
+}

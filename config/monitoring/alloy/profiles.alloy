@@ -1,0 +1,39 @@
+discovery.process "brain_profiles" {
+	discover_config {
+		cwd          = false
+		commandline  = false
+		uid          = false
+		username     = false
+		container_id = false
+	}
+}
+
+discovery.relabel "brain_profiles" {
+	targets = discovery.process.brain_profiles.targets
+
+	rule {
+		action        = "keep"
+		source_labels = ["__meta_process_exe"]
+		regex         = "(.*/)?brain-server"
+	}
+
+	rule {
+		target_label = "service_name"
+		replacement  = "brain-server"
+	}
+}
+
+pyroscope.ebpf "brain_profiles" {
+	targets     = discovery.relabel.brain_profiles.output
+	forward_to  = [pyroscope.write.brain_profiles.receiver]
+	sample_rate = 19
+	lazy_mode   = true
+	comm        = "label"
+	demangle    = "simplified"
+}
+
+pyroscope.write "brain_profiles" {
+	endpoint {
+		url = "http://pyroscope:4040"
+	}
+}

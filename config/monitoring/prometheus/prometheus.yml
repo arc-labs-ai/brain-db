@@ -1,0 +1,15 @@
+global:
+  evaluation_interval: 30s
+
+storage:
+  tsdb:
+    retention:
+      time: 30d
+
+rule_files:
+  - /etc/prometheus/rules/brain-rules.yml
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

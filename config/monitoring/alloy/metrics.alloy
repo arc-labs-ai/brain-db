@@ -1,0 +1,157 @@
+prometheus.scrape "brain_metrics" {
+	targets = [{
+		"__address__" = "brain:9091",
+		"instance"    = "brain",
+	}]
+	job_name        = "brain-server"
+	metrics_path    = "/metrics"
+	scrape_interval = "15s"
+	forward_to      = [prometheus.remote_write.monitoring_metrics.receiver]
+}
+
+prometheus.exporter.self "alloy_metrics" { }
+
+discovery.relabel "alloy_metrics" {
+	targets = prometheus.exporter.self.alloy_metrics.targets
+
+	rule {
+		target_label = "job"
+		replacement  = "alloy"
+	}
+
+	rule {
+		target_label = "instance"
+		replacement  = "docker-vm"
+	}
+}
+
+prometheus.scrape "alloy_metrics" {
+	targets         = discovery.relabel.alloy_metrics.output
+	scrape_interval = "15s"
+	forward_to      = [prometheus.remote_write.monitoring_metrics.receiver]
+}
+
+prometheus.exporter.unix "host_metrics" {
+	procfs_path        = "/host/proc"
+	sysfs_path         = "/host/sys"
+	rootfs_path        = "/host/root"
+	disable_collectors = ["netdev"]
+}
+
+discovery.relabel "host_metrics" {
+	targets = prometheus.exporter.unix.host_metrics.targets
+
+	rule {
+		target_label = "job"
+		replacement  = "host"
+	}
+
+	rule {
+		target_label = "instance"
+		replacement  = "docker-vm"
+	}
+}
+
+prometheus.scrape "host_metrics" {
+	targets         = discovery.relabel.host_metrics.output
+	scrape_interval = "15s"
+	forward_to      = [prometheus.remote_write.monitoring_metrics.receiver]
+}
+
+prometheus.exporter.unix "vm_network_metrics" {
+	procfs_path    = "/host/proc/1"
+	set_collectors = ["netdev"]
+}
+
+discovery.relabel "vm_network_metrics" {
+	targets = prometheus.exporter.unix.vm_network_metrics.targets
+
+	rule {
+		target_label = "job"
+		replacement  = "host"
+	}
+
+	rule {
+		target_label = "instance"
+		replacement  = "docker-vm"
+	}
+
+	rule {
+		target_label = "netns"
+		replacement  = "vm"
+	}
+}
+
+prometheus.scrape "vm_network_metrics" {
+	targets         = discovery.relabel.vm_network_metrics.output
+	scrape_interval = "15s"
+	forward_to      = [prometheus.remote_write.monitoring_metrics.receiver]
+}
+
+prometheus.exporter.cadvisor "container_metrics" {
+	containerd_host           = "/run/containerd/containerd.sock"
+	docker_host               = "unix:///var/run/docker.sock"
+	docker_only               = true
+	disable_root_cgroup_stats = true
+	store_container_labels    = false
+	enabled_metrics           = ["cpu", "memory", "diskIO", "network"]
+	housekeeping_interval     = "15s"
+	max_housekeeping_interval = "15s"
+}
+
+discovery.relabel "container_metrics" {
+	targets = prometheus.exporter.cadvisor.container_metrics.targets
+
+	rule {
+		target_label = "job"
+		replacement  = "cadvisor"
+	}
+
+	rule {
+		target_label = "instance"
+		replacement  = "docker-vm"
+	}
+}
+
+prometheus.scrape "container_metrics" {
+	targets         = discovery.relabel.container_metrics.output
+	scrape_interval = "15s"
+	forward_to      = [prometheus.remote_write.monitoring_metrics.receiver]
+}
+
+prometheus.exporter.process "brain_process_metrics" {
+	procfs_path    = "/host/proc"
+	track_children = false
+	track_threads  = true
+
+	matcher {
+		name = "brain-server"
+		comm = ["brain-server"]
+	}
+}
+
+discovery.relabel "brain_process_metrics" {
+	targets = prometheus.exporter.process.brain_process_metrics.targets
+
+	rule {
+		target_label = "job"
+		replacement  = "process"
+	}
+
+	rule {
+		target_label = "instance"
+		replacement  = "docker-vm"
+	}
+}
+
+prometheus.scrape "brain_process_metrics" {
+	targets         = discovery.relabel.brain_process_metrics.output
+	scrape_interval = "30s"
+	forward_to      = [prometheus.remote_write.monitoring_metrics.receiver]
+}
+
+prometheus.remote_write "monitoring_metrics" {
+	endpoint {
+		url = "http://prometheus:9090/api/v1/write"
+	}
+}
