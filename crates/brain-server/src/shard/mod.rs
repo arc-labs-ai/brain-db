@@ -3742,6 +3742,16 @@ impl RecoverySinks for ShardRecoverySinks {
             .apply_transaction(&self.stores, lsn, record)
     }
 
+    fn apply_space_claim(
+        &self,
+        _lsn: brain_storage::wal::record::Lsn,
+        _record: &brain_storage::wal::payload::SpaceClaimPayload,
+    ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        Err(brain_storage::recovery::MetadataSinkError::ScopeMismatch(
+            "exact space claim replay is not implemented yet".into(),
+        ))
+    }
+
     fn namespace_sink(
         &self,
         namespace: brain_core::NamespaceId,
@@ -4069,6 +4079,7 @@ impl WalReplyDisposition {
                 WalRecordKind::Reclaim
                     | WalRecordKind::SpaceEncode
                     | WalRecordKind::SpaceTransaction
+                    | WalRecordKind::SpaceClaim
             ) {
                 disposition = Self::MustReplay;
             }
@@ -6368,6 +6379,16 @@ async fn shard_main_loop(
                                 .map(|response| brain_ops::DispatchOutcome::single(
                                     brain_protocol::envelope::response::ResponseBody::Recall(response),
                                 )),
+                            RequestBody::StatementCreate(request)
+                                if space_operations.serves_exact_spaces() =>
+                            {
+                                space_operations
+                                    .write_claim(caller, request)
+                                    .await
+                                    .map(|response| brain_ops::DispatchOutcome::single(
+                                        brain_protocol::envelope::response::ResponseBody::StatementCreate(response),
+                                    ))
+                            }
                             RequestBody::SpaceCreate(request) => space_operations
                                 .create(caller, request)
                                 .await

@@ -7,13 +7,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use brain_core::{
-    MemoryId, NamespaceId, RequestId, SessionId, SpaceId, SubjectId, TrustTier, VECTOR_DIM,
+    MemoryId, NamespaceId, RequestId, SessionId, SpaceId, StatementId, StatementKind, SubjectId,
+    TrustTier, VECTOR_DIM,
 };
 use brain_crypto::{FileReplica, GenerationBindingId, KeyPersistenceError, KeystoreError};
 use brain_metadata::{
     select_active_space, tables::memory::MemorySubject, GenerationKeyError, GenerationPayloadKey,
-    GenerationRootKeys, PlacementState, PublishedSpaceRecords, SpaceEncodeReceipt, SpacePlacement,
-    SpacePlacements, SpaceProvisionOutcome, SpacePublicationContinuation, SpaceRecordsError,
+    GenerationRootKeys, PlacementState, PublishedSpaceRecords, SpaceClaim as GenerationClaim,
+    SpaceClaimCorruption, SpaceClaimError, SpaceEncodeReceipt, SpacePlacement, SpacePlacements,
+    SpaceProvisionOutcome, SpacePublicationContinuation, SpaceRecordsError,
     SpaceRepairJournalError, SpaceRepairTarget, StagedSpaceRegistration,
 };
 use brain_ops::handlers::encode::{encode_ack, PreparedNativeEncode, ValidatedNativeEncode};
@@ -28,14 +30,16 @@ use brain_planner::executor::{ResidentSpaceRecords, ResidentSpaceRecordsError, R
 use brain_protocol::envelope::response::{TxnAbortResponse, TxnCommitResponse};
 use brain_protocol::ops::memory::{RecallRequest, RecallResponseFrame};
 use brain_protocol::{
-    EncodeRequest, EncodeResponse, MemoryInspectRequest, MemoryInspectResponse, SpaceCreateRequest,
-    SpaceCreateResponse, WaitMode,
+    EncodeRequest, EncodeResponse, EvidenceRefWire, MemoryInspectRequest, MemoryInspectResponse,
+    SpaceCreateRequest, SpaceCreateResponse, StatementCreateRequest, StatementCreateResponse,
+    StatementObjectWire, StatementValueWire, WaitMode,
 };
 use brain_protocol::{TxnBeginRequest, TxnBeginResponse};
 use brain_storage::wal::{
     payload::{
-        ForgetPayload, ForgetReason, LinkPayload, SpaceEncodeEffects, SpaceEncodePayload,
-        SpaceTransactionOperation, SpaceTransactionPayload, UnlinkPayload,
+        ForgetPayload, ForgetReason, LinkPayload, SpaceClaim as WalClaim, SpaceClaimPayload,
+        SpaceEncodeEffects, SpaceEncodePayload, SpaceTransactionOperation, SpaceTransactionPayload,
+        UnlinkPayload,
     },
     Lsn, WalRecord,
 };
@@ -96,6 +100,7 @@ enum ResidentState {
     Ready(ReadySpace),
     Pending(PendingEncode),
     PendingTransaction(PendingSpaceTransaction),
+    PendingClaim(PendingClaim),
     Faulted(FaultedSpace),
     RepairFaulted,
 }
@@ -115,6 +120,24 @@ struct PendingEncode {
     payload: SpaceEncodePayload,
     ready: ReadySpace,
     admission: EncodeAdmission,
+}
+
+// Release the counted use before the resident engine and custody.
+struct PendingClaim {
+    operation: ResidentSpaceUse,
+    claim: GenerationClaim,
+    ready: ReadySpace,
+    admission: u64,
+    request_id: RequestId,
+}
+
+enum PreparedClaim {
+    Repeat(StatementCreateResponse),
+    Append {
+        admission: u64,
+        record: WalRecord,
+        response: StatementCreateResponse,
+    },
 }
 
 struct PendingSpaceTransaction {
@@ -1245,6 +1268,12 @@ impl SpaceOperations {
                             "space owner closed with an unresolved ENCODE"
                         );
                     }
+                    ResidentState::PendingClaim(pending) => {
+                        tracing::error!(
+                            request_id = %pending.request_id.0,
+                            "space owner closed with an unresolved claim"
+                        );
+                    }
                     ResidentState::PendingTransaction(pending) => {
                         tracing::error!(
                             space = %pending.authority.space().0,
@@ -1515,6 +1544,164 @@ impl SpaceOperations {
         }
     }
 
+    /// True when this shard serves spaces from exact generations.
+    pub fn serves_exact_spaces(&self) -> bool {
+        self.custody.is_some()
+    }
+
+    /// Serve a standalone STATEMENT_CREATE as a generation claim. The WAL record is durable
+    /// before the response, and a failed apply faults the owner until replay reconciles it.
+    pub async fn write_claim(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        request: StatementCreateRequest,
+    ) -> Result<StatementCreateResponse, OpError> {
+        caller.require(brain_metadata::api_keys::bits::ENCODE, "GRAPH_WRITE")?;
+        require_scope(&caller)?;
+        if request.act_as.is_some() {
+            return Err(OpError::InvalidRequest(
+                "act_as is not supported on exact-space STATEMENT_CREATE".into(),
+            ));
+        }
+        let owner = self.clone();
+        let prepared = glommio::executor()
+            .spawn_blocking(move || owner.stage_claim(&caller, request))
+            .await?;
+        let (admission, record, response) = match prepared {
+            PreparedClaim::Repeat(response) => return Ok(response),
+            PreparedClaim::Append {
+                admission,
+                record,
+                response,
+            } => (admission, record, response),
+        };
+        let outcome = self.wal.append(record).await;
+        glommio::executor()
+            .spawn_blocking(move || self.finish_claim(admission, outcome))
+            .await?;
+        Ok(response)
+    }
+
+    fn stage_claim(
+        &self,
+        caller: &RequestCaller,
+        request: StatementCreateRequest,
+    ) -> Result<PreparedClaim, OpError> {
+        let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
+        let namespace = self.authenticated_namespace(&owner, caller)?;
+        let ready = self.ready_for(&mut owner, namespace, caller.space_id)?;
+        let identity = ready.resident.identity();
+        let operation = ready.resident.try_acquire(identity).map_err(unavailable)?;
+        let request_id = RequestId::from(request.request_id);
+        if request.request_id == [0; 16] {
+            return Err(OpError::InvalidRequest(
+                "STATEMENT_CREATE requires a nonzero request_id".into(),
+            ));
+        }
+        let digest = claim_request_digest(&request);
+        if let Some(receipt) = operation.claim_receipt(request_id).map_err(unavailable)? {
+            if receipt.request_digest() == digest {
+                return Ok(PreparedClaim::Repeat(claim_response(
+                    receipt.statement_id(),
+                )));
+            }
+            return Err(OpError::Conflict(
+                "STATEMENT_CREATE request_id was used with different inputs".into(),
+            ));
+        }
+        let statement_id = StatementId::new();
+        let (payload, claim) = claim_from_request(
+            &request,
+            identity,
+            namespace,
+            digest,
+            statement_id,
+            now_unix_nanos()?,
+        )?;
+        operation.check_claim(&claim).map_err(claim_error)?;
+        let admission = owner
+            .last_admission
+            .checked_add(1)
+            .ok_or_else(|| OpError::PermanentFault("space admission sequence exhausted".into()))?;
+        let record = payload.wal_record();
+        let ready = take_ready(&mut owner.state);
+        owner.last_admission = admission;
+        owner.state = ResidentState::PendingClaim(PendingClaim {
+            operation,
+            claim,
+            ready,
+            admission,
+            request_id,
+        });
+        Ok(PreparedClaim::Append {
+            admission,
+            record,
+            response: claim_response(statement_id),
+        })
+    }
+
+    fn finish_claim(
+        &self,
+        admission: u64,
+        outcome: Result<Lsn, WalSinkError>,
+    ) -> Result<(), OpError> {
+        let mut owner = self.owner.lock();
+        if !matches!(&owner.state, ResidentState::PendingClaim(pending) if pending.admission == admission)
+        {
+            return Err(OpError::Internal(
+                "claim completion does not match the pending admission".into(),
+            ));
+        }
+        let ResidentState::PendingClaim(pending) =
+            std::mem::replace(&mut owner.state, ResidentState::Empty)
+        else {
+            unreachable!("verified pending claim while holding its lock");
+        };
+        let PendingClaim {
+            operation,
+            claim,
+            ready,
+            request_id,
+            ..
+        } = pending;
+        let (lsn, result) = match outcome {
+            Ok(lsn) => {
+                let result = operation.commit_claim(ready.placement, lsn, &claim);
+                (Some(lsn), result.map_err(|error| {
+                    tracing::error!(wal_lsn = lsn.raw(), error = %error, "synced space claim needs replay reconciliation");
+                    owner_faulted()
+                }))
+            }
+            Err(error) => {
+                tracing::error!(error = %error, "space claim WAL disposition is unresolved");
+                let refusal = match error {
+                    WalSinkError::StorageFaulted { detail } => {
+                        OpError::ShardStorageFaulted { detail }
+                    }
+                    _ => owner_faulted(),
+                };
+                (None, Err(refusal))
+            }
+        };
+        drop(operation);
+        match result {
+            Ok(receipt) => {
+                self.watermark
+                    .commit(receipt.lsn().raw(), receipt.lsn().raw());
+                owner.state = ResidentState::Ready(ready);
+                Ok(())
+            }
+            Err(error) => {
+                owner.state = ResidentState::Faulted(FaultedSpace {
+                    ready,
+                    request_id,
+                    lsn,
+                });
+                Err(error)
+            }
+        }
+    }
+
     fn with_recall_resident<T>(
         &self,
         caller: &RequestCaller,
@@ -1572,9 +1759,9 @@ impl SpaceOperations {
         caller: &RequestCaller,
     ) -> Result<NamespaceId, OpError> {
         match &owner.state {
-            ResidentState::Pending(_) | ResidentState::PendingTransaction(_) => {
-                return Err(owner_busy())
-            }
+            ResidentState::Pending(_)
+            | ResidentState::PendingTransaction(_)
+            | ResidentState::PendingClaim(_) => return Err(owner_busy()),
             ResidentState::Faulted(_) | ResidentState::RepairFaulted => return Err(owner_faulted()),
             ResidentState::Empty | ResidentState::Ready(_) => {}
         }
@@ -2113,6 +2300,150 @@ fn space_transaction_payload(
 
     SpaceTransactionPayload::new_group(identity, transaction_id, committed_at_unix_nanos, members)
         .map_err(unavailable)
+}
+
+fn claim_response(statement_id: StatementId) -> StatementCreateResponse {
+    let id = statement_id.to_bytes();
+    StatementCreateResponse {
+        statement_id: id,
+        auto_superseded: [0; 16],
+        chain_root: id,
+    }
+}
+
+fn claim_error(error: ResidentSpaceRecordsError) -> OpError {
+    match error {
+        ResidentSpaceRecordsError::Claim(SpaceClaimError::InvalidClaim(invalid)) => {
+            OpError::InvalidRequest(invalid.to_string())
+        }
+        ResidentSpaceRecordsError::Claim(SpaceClaimError::EvidenceNotFound(memory)) => {
+            OpError::NotFound {
+                what: "evidence memory",
+                detail: format!("memory {} is not active in this space", memory.raw()),
+            }
+        }
+        ResidentSpaceRecordsError::Claim(SpaceClaimError::Corruption(
+            SpaceClaimCorruption::ConflictingRepeat,
+        )) => {
+            OpError::Conflict("STATEMENT_CREATE request_id was used with different inputs".into())
+        }
+        other => unavailable(other),
+    }
+}
+
+/// Builds the WAL payload and the generation claim from one request; validity `0` is absent.
+fn claim_from_request(
+    request: &StatementCreateRequest,
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    digest: [u8; 32],
+    statement_id: StatementId,
+    created_at_unix_nanos: u64,
+) -> Result<(SpaceClaimPayload, GenerationClaim), OpError> {
+    let invalid = |field: &str, detail: &dyn std::fmt::Display| {
+        OpError::InvalidRequest(format!("STATEMENT_CREATE {field}: {detail}"))
+    };
+    let kind = brain_protocol::statement_kind_from_wire(request.kind);
+    if kind == StatementKind::Event {
+        return Err(invalid("kind", &"Event claims are not supported"));
+    }
+    if request.event_at_unix_nanos != 0 {
+        return Err(invalid(
+            "event_at_unix_nanos",
+            &"only Event kind may set event_at_unix_nanos",
+        ));
+    }
+    let EvidenceRefWire::Inline(ids) = &request.evidence;
+    let evidence: Vec<MemoryId> = ids.iter().map(|id| MemoryId::from_be_bytes(*id)).collect();
+    let optional = |value: u64| (value != 0).then_some(value);
+    let wal_claim = WalClaim::new(
+        statement_id,
+        kind,
+        request.subject,
+        request.predicate.clone(),
+        brain_protocol::statement_object_from_wire(&request.object),
+        request.confidence,
+        request.extractor_id,
+        request.schema_version,
+        request.session_id,
+        optional(request.valid_from_unix_nanos),
+        optional(request.valid_to_unix_nanos),
+        None,
+        evidence,
+    )
+    .map_err(|error| invalid("claim", &error))?;
+    let payload = SpaceClaimPayload::new(
+        identity,
+        RequestId::from(request.request_id),
+        digest,
+        created_at_unix_nanos,
+        wal_claim,
+    )
+    .map_err(|error| invalid("claim", &error))?;
+    let claim = GenerationClaim::from_wal(identity, namespace, &payload)
+        .map_err(|error| claim_error(error.into()))?;
+    Ok((payload, claim))
+}
+
+/// Digest of the request content that a repeated request id must reproduce; the minted
+/// statement id is not part of it.
+fn claim_request_digest(request: &StatementCreateRequest) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"space_claim:");
+    hasher.update(&[request.kind.as_storage_byte()]);
+    hasher.update(&request.subject);
+    hasher.update(&(request.predicate.len() as u32).to_le_bytes());
+    hasher.update(request.predicate.as_bytes());
+    hasher.update(&[request.object.discriminant()]);
+    match &request.object {
+        StatementObjectWire::EntityRef(id) | StatementObjectWire::StatementRef(id) => {
+            hasher.update(id);
+        }
+        StatementObjectWire::MemoryRef(id) => {
+            hasher.update(id);
+        }
+        StatementObjectWire::Value(value) => match value {
+            StatementValueWire::Text(text) => {
+                hasher.update(b"T");
+                hasher.update(&(text.len() as u32).to_le_bytes());
+                hasher.update(text.as_bytes());
+            }
+            StatementValueWire::Integer(value) => {
+                hasher.update(b"I");
+                hasher.update(&value.to_le_bytes());
+            }
+            StatementValueWire::Float(value) => {
+                hasher.update(b"F");
+                hasher.update(&value.to_le_bytes());
+            }
+            StatementValueWire::Bool(value) => {
+                hasher.update(b"B");
+                hasher.update(&[u8::from(*value)]);
+            }
+            StatementValueWire::UnixNanos(value) => {
+                hasher.update(b"N");
+                hasher.update(&value.to_le_bytes());
+            }
+            StatementValueWire::Blob(bytes) => {
+                hasher.update(b"L");
+                hasher.update(&(bytes.len() as u32).to_le_bytes());
+                hasher.update(bytes);
+            }
+        },
+    }
+    hasher.update(&request.confidence.to_le_bytes());
+    hasher.update(&request.extractor_id.to_le_bytes());
+    hasher.update(&request.valid_from_unix_nanos.to_le_bytes());
+    hasher.update(&request.valid_to_unix_nanos.to_le_bytes());
+    hasher.update(&request.event_at_unix_nanos.to_le_bytes());
+    hasher.update(&request.schema_version.to_le_bytes());
+    hasher.update(&request.session_id.to_le_bytes());
+    let EvidenceRefWire::Inline(ids) = &request.evidence;
+    hasher.update(&(ids.len() as u32).to_le_bytes());
+    for id in ids {
+        hasher.update(id);
+    }
+    *hasher.finalize().as_bytes()
 }
 
 fn owner_busy() -> OpError {

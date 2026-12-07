@@ -22,7 +22,8 @@ use brain_core::{
     MAX_SLOT_INDEX, VECTOR_DIM,
 };
 use brain_metadata::{
-    read_space_encode_receipt, read_space_txn_receipt,
+    commit_space_claim, read_space_claim_receipt, read_space_encode_receipt,
+    read_space_txn_receipt,
     registry::{self, RegistryError},
     tables::edge::{
         list_memory_edges_from, list_memory_edges_to, visit_memory_incident_edges, EdgeKey,
@@ -34,9 +35,9 @@ use brain_metadata::{
     tables::space::SpaceMetadata,
     ActiveSpaceProvision, ActiveSpaceRequest, ArtifactReader, ContentHitRequest,
     GenerationKeyError, MemoryPayloadError, MetadataDb, MetadataDbError, PublishedSpaceRecords,
-    RowScope, SpaceEncodeReceipt, SpaceEncodeReceiptError, SpacePlacement, SpaceRecordsError,
-    SpaceRegistrationError, SpaceTxnReceipt, SpaceTxnReceiptError, SubjectDataKeys, SubjectId,
-    TextReader,
+    RowScope, SpaceClaim, SpaceClaimError, SpaceClaimReceipt, SpaceEncodeReceipt,
+    SpaceEncodeReceiptError, SpacePlacement, SpaceRecordsError, SpaceRegistrationError,
+    SpaceTxnReceipt, SpaceTxnReceiptError, SubjectDataKeys, SubjectId, TextReader,
 };
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::{
@@ -85,6 +86,8 @@ pub enum ResidentSpaceRecordsError {
     TransactionReceipt(#[from] SpaceTxnReceiptError),
     #[error(transparent)]
     EncodeCommit(#[from] MetadataSinkError),
+    #[error(transparent)]
+    Claim(#[from] SpaceClaimError),
     #[error(transparent)]
     Schema(#[from] brain_metadata::schema::declared::ExactSchemaReadError),
     #[error("slot {slot} is outside the 48-bit memory identifier range")]
@@ -477,6 +480,46 @@ impl ResidentSpaceUse {
             self.records.namespace,
             request_id,
         )?)
+    }
+
+    /// Look up the request in this generation's claim receipt table.
+    pub fn claim_receipt(
+        &self,
+        request_id: RequestId,
+    ) -> Result<Option<SpaceClaimReceipt>, ResidentSpaceRecordsError> {
+        let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
+        Ok(read_space_claim_receipt(
+            &txn,
+            self.identity(),
+            self.records.namespace,
+            request_id,
+        )?)
+    }
+
+    /// Refuses a claim that its generation would refuse at commit, and writes nothing.
+    pub fn check_claim(&self, claim: &SpaceClaim) -> Result<(), ResidentSpaceRecordsError> {
+        let txn = self.records.db.write_txn().map_err(MetadataDbError::from)?;
+        brain_metadata::apply_space_claim_in_txn(&txn, claim, Lsn(1))?;
+        Ok(())
+    }
+
+    /// Apply a synced standalone claim in one write transaction of the held generation.
+    /// The caller retains lifecycle custody through the commit.
+    pub fn commit_claim(
+        &self,
+        active: SpacePlacement,
+        lsn: Lsn,
+        claim: &SpaceClaim,
+    ) -> Result<SpaceClaimReceipt, ResidentSpaceRecordsError> {
+        let txn = self.records.db.write_txn().map_err(MetadataDbError::from)?;
+        self.records.pin.require_encode_owner(
+            &self.records.db,
+            &txn,
+            self.records.namespace,
+            active,
+        )?;
+        let outcome = commit_space_claim(txn, claim, lsn)?;
+        Ok(*outcome.receipt())
     }
 
     /// Look up a terminal transaction response in this exact records store.

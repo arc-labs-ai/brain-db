@@ -7,7 +7,10 @@ use brain_core::{
     EntityId, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, NamespaceId, RequestId, SessionId,
     Statement, StatementId, StatementKind, StatementObject, SubjectRef, INLINE_EVIDENCE_CAP,
 };
-use brain_storage::{wal::Lsn, SpaceIdentity};
+use brain_storage::{
+    wal::{payload::SpaceClaimPayload, Lsn},
+    SpaceIdentity,
+};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 use crate::schema::predicate::{predicate_intern_or_get, PredicateOpError};
@@ -76,6 +79,10 @@ pub enum SpaceClaimError {
     Table(#[from] redb::TableError),
     #[error("redb storage: {0}")]
     Storage(#[from] redb::StorageError),
+    #[error("redb commit: {0}")]
+    Commit(#[from] redb::CommitError),
+    #[error("claim predicate {0:?} is not a qualified name")]
+    PredicateName(String),
 }
 
 /// A caller-declared claim whose evidence belongs to one generation owner.
@@ -174,6 +181,41 @@ impl SpaceClaim {
     }
 }
 
+impl SpaceClaim {
+    /// Rebuilds the claim a WAL record carries for the generation that owns `identity`.
+    /// An absent validity start is the epoch.
+    pub fn from_wal(
+        identity: SpaceIdentity,
+        namespace: NamespaceId,
+        payload: &SpaceClaimPayload,
+    ) -> Result<Self, SpaceClaimError> {
+        let claim = payload.claim();
+        let (predicate_namespace, predicate_name) = claim
+            .predicate()
+            .split_once(':')
+            .ok_or_else(|| SpaceClaimError::PredicateName(claim.predicate().to_owned()))?;
+        Self::new(
+            identity,
+            namespace,
+            payload.request_id(),
+            payload.request_hash(),
+            claim.statement_id(),
+            EntityId::from_bytes(claim.subject()),
+            predicate_namespace.to_owned(),
+            predicate_name.to_owned(),
+            claim.kind(),
+            claim.object().clone(),
+            claim.confidence(),
+            claim.evidence().to_vec(),
+            claim.valid_from_unix_nanos().unwrap_or(0),
+            claim.valid_to_unix_nanos(),
+            ExtractorId::from(claim.extractor_id()),
+            SessionId(claim.session_id()),
+            payload.created_at_unix_nanos(),
+        )
+    }
+}
+
 /// Durable binding between a claim request and its generation row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpaceClaimReceipt {
@@ -214,6 +256,31 @@ impl SpaceClaimReceipt {
 pub enum SpaceClaimOutcome {
     Inserted(SpaceClaimReceipt),
     ExactRepeat(SpaceClaimReceipt),
+}
+
+impl SpaceClaimOutcome {
+    pub fn receipt(&self) -> &SpaceClaimReceipt {
+        match self {
+            Self::Inserted(receipt) | Self::ExactRepeat(receipt) => receipt,
+        }
+    }
+}
+
+/// Applies the claim, advances the generation's next LSN past `lsn`, and commits `txn` as one
+/// atomic step. A refusal commits nothing.
+pub fn commit_space_claim(
+    txn: WriteTransaction,
+    claim: &SpaceClaim,
+    lsn: Lsn,
+) -> Result<SpaceClaimOutcome, SpaceClaimError> {
+    let outcome = apply_space_claim_in_txn(&txn, claim, lsn)?;
+    {
+        let mut table = txn.open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)?;
+        let current = table.get(&())?.map_or(0, |value| value.value());
+        table.insert(&(), &lsn.raw().saturating_add(1).max(current))?;
+    }
+    txn.commit()?;
+    Ok(outcome)
 }
 
 /// A refusal writes nothing even if the caller commits; evidence must be resident and active in this generation, and a different claim under a recorded request id is corruption.
