@@ -424,6 +424,24 @@ impl ResidentSpaceUse {
         RecordsPhaseSnapshot::read(&self.records.db, map_error, read)
     }
 
+    /// Hold one read transaction of this generation's statement rows, scoped
+    /// to the generation's own namespace and space.
+    pub fn with_statement_snapshot<T, E>(
+        &self,
+        map_error: impl FnOnce(ResidentSpaceRecordsError) -> E,
+        read: impl FnOnce(&redb::ReadTransaction, RowScope) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let txn = self
+            .records
+            .db
+            .read_txn()
+            .map_err(|error| map_error(MetadataDbError::from(error).into()))?;
+        read(
+            &txn,
+            RowScope::new(self.records.namespace, self.identity().space()),
+        )
+    }
+
     pub fn with_memory_snapshot<T, E>(
         &self,
         anchor: MemoryId,

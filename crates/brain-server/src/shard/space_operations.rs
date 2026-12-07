@@ -1427,6 +1427,23 @@ impl SpaceOperations {
             .await
     }
 
+    /// Serve a STATEMENT_GET, _HISTORY or _LIST from the caller's exact generation, in that
+    /// generation's own namespace and space.
+    pub async fn read_claims(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        read: brain_ops::NativeClaimRead,
+    ) -> Result<brain_protocol::envelope::response::ResponseBody, OpError> {
+        glommio::executor()
+            .spawn_blocking(move || {
+                self.with_resident(&caller, |resident, _, _| {
+                    resident
+                        .with_statement_snapshot(unavailable, |txn, scope| read.read(txn, scope))
+                })
+            })
+            .await
+    }
+
     /// Close resources on the blocking owner after dispatch admission drains.
     pub async fn close(self: Arc<Self>) {
         glommio::executor()
@@ -1798,12 +1815,13 @@ impl SpaceOperations {
         }
     }
 
-    /// Refuse a statement operation that would address a claim by id. A claim lives in its
-    /// generation and is readable only through RECALL; no statement-store operation reaches it.
+    /// Refuse a statement edit addressed to a claim by id. A claim lives in its generation, which
+    /// serves STATEMENT_GET, STATEMENT_LIST, STATEMENT_HISTORY and RECALL; no statement-store edit
+    /// reaches it.
     #[must_use]
     pub fn refuse_statement_operation(operation: &'static str) -> OpError {
         OpError::InvalidRequest(format!(
-            "{operation} is not supported on an exact space: its statements are readable only through RECALL"
+            "{operation} is not supported on an exact space: its claims are read through STATEMENT_GET, STATEMENT_LIST, STATEMENT_HISTORY and RECALL"
         ))
     }
 

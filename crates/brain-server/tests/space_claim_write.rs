@@ -688,7 +688,7 @@ async fn claim_write_stores_the_authenticated_writer() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn statement_ops_refused_on_exact_space() {
+async fn statement_edits_refused_on_exact_space() {
     let fixture = Fixture::start().await;
     let space = [0xB0u8; 16];
     let mut client = fixture.client(space, true).await;
@@ -696,11 +696,6 @@ async fn statement_ops_refused_on_exact_space() {
     let request_id = *uuid::Uuid::now_v7().as_bytes();
     let id = created(create_claim(&mut client, 5, claim_request(memory, request_id)).await);
 
-    let get = RequestBody::StatementGet(brain_protocol::StatementGetRequest {
-        statement_id: id,
-        follow_supersession: false,
-        act_as: None,
-    });
     let supersede = RequestBody::StatementSupersede(brain_protocol::StatementSupersedeRequest {
         old_statement_id: id,
         new_statement: claim_request(memory, *uuid::Uuid::now_v7().as_bytes()),
@@ -715,7 +710,6 @@ async fn statement_ops_refused_on_exact_space() {
         act_as: None,
     });
     for (stream_id, operation, body) in [
-        (7, "STATEMENT_GET", get),
         (9, "STATEMENT_SUPERSEDE", supersede),
         (11, "STATEMENT_TOMBSTONE", tombstone),
     ] {
@@ -739,4 +733,138 @@ async fn statement_ops_refused_on_exact_space() {
         1,
         "the refusals wrote no record"
     );
+}
+
+fn get_claim(id: [u8; 16]) -> RequestBody {
+    RequestBody::StatementGet(brain_protocol::StatementGetRequest {
+        statement_id: id,
+        follow_supersession: false,
+        act_as: None,
+    })
+}
+
+fn claim_history(anchor: [u8; 16]) -> RequestBody {
+    RequestBody::StatementHistory(brain_protocol::StatementHistoryRequest {
+        anchor_id: anchor,
+        include_tombstoned: false,
+        limit: 10,
+        cursor: Vec::new(),
+        act_as: None,
+    })
+}
+
+fn list_claims(subject: [u8; 16], predicate: &str) -> RequestBody {
+    RequestBody::StatementList(brain_protocol::StatementListRequest {
+        subject,
+        predicate: predicate.into(),
+        kind: 0,
+        min_confidence: 0.0,
+        time_range_start_unix_nanos: 0,
+        time_range_end_unix_nanos: 0,
+        only_current: false,
+        include_tombstoned: false,
+        limit: 10,
+        cursor: Vec::new(),
+        act_as: None,
+    })
+}
+
+async fn listed(client: &mut TcpStream, stream_id: u32, request: RequestBody) -> Vec<[u8; 16]> {
+    match round_trip(client, stream_id, request).await {
+        (opcode, ResponseBody::StatementList(page))
+            if opcode == Opcode::StatementListResp.as_u16() =>
+        {
+            page.items.iter().map(|item| item.statement_id).collect()
+        }
+        (opcode, body) => panic!("STATEMENT_LIST failed: opcode={opcode} body={body:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claim_reads_serve_the_exact_generation() {
+    let fixture = Fixture::start().await;
+    let (space, sibling) = ([0xB1u8; 16], [0xB2u8; 16]);
+    let mut client = fixture.client(space, true).await;
+    let memory = encode(&mut client, 3, "the user drinks tea every morning").await;
+    let mut request = claim_request(memory, *uuid::Uuid::now_v7().as_bytes());
+    request.schema_version = 5;
+    request.session_id = 9;
+    let id = created(create_claim(&mut client, 5, request).await);
+
+    let (opcode, body) = round_trip(&mut client, 7, get_claim(id)).await;
+    let ResponseBody::StatementGet(got) = body else {
+        panic!("STATEMENT_GET failed: opcode={opcode} body={body:?}");
+    };
+    assert_eq!(opcode, Opcode::StatementGetResp.as_u16());
+    assert!(!got.returned_via_supersession);
+    let view = got.statement;
+    assert_eq!(view.statement_id, id);
+    assert_eq!(view.schema_version, 5, "schema_version round-trips");
+    assert_eq!(view.subject, [0x31; 16]);
+    assert_eq!(view.predicate, "facts:likes");
+    assert_eq!(
+        view.object,
+        StatementObjectWire::Value(StatementValueWire::Text("tea".into()))
+    );
+    assert_eq!(view.chain_root, id);
+
+    assert_eq!(
+        listed(&mut client, 9, list_claims([0x31; 16], "")).await,
+        vec![id]
+    );
+    assert_eq!(
+        listed(&mut client, 11, list_claims([0; 16], "facts:likes")).await,
+        vec![id]
+    );
+    assert_eq!(
+        listed(&mut client, 13, list_claims([0x31; 16], "facts:likes")).await,
+        vec![id],
+        "the (subject, predicate) cell lists the claim"
+    );
+    assert!(listed(&mut client, 15, list_claims([0x32; 16], ""))
+        .await
+        .is_empty());
+
+    let (opcode, body) = round_trip(&mut client, 17, claim_history(id)).await;
+    let ResponseBody::StatementHistory(history) = body else {
+        panic!("STATEMENT_HISTORY failed: opcode={opcode} body={body:?}");
+    };
+    assert_eq!(history.chain_root, id);
+    assert_eq!(history.total_versions, 1);
+    assert_eq!(
+        history
+            .items
+            .iter()
+            .map(|item| item.statement_id)
+            .collect::<Vec<_>>(),
+        vec![id]
+    );
+
+    let mut other = fixture.client(sibling, true).await;
+    let missing = error_of(round_trip(&mut other, 3, get_claim(id)).await);
+    assert_eq!(
+        missing.category,
+        brain_protocol::shared::enums::ErrorCategoryWire::NotFound as u8,
+        "{missing:?}"
+    );
+    let missing = error_of(round_trip(&mut other, 5, claim_history(id)).await);
+    assert_eq!(
+        missing.category,
+        brain_protocol::shared::enums::ErrorCategoryWire::NotFound as u8,
+        "{missing:?}"
+    );
+    assert!(listed(&mut other, 7, list_claims([0x31; 16], ""))
+        .await
+        .is_empty());
+    assert!(listed(&mut other, 9, list_claims([0; 16], "facts:likes"))
+        .await
+        .is_empty());
+    assert!(
+        listed(&mut other, 11, list_claims([0x31; 16], "facts:likes"))
+            .await
+            .is_empty()
+    );
+
+    drop((client, other));
+    fixture.server.stop().await;
 }

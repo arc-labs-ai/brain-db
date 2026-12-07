@@ -6391,11 +6391,17 @@ async fn shard_main_loop(
                                         brain_protocol::envelope::response::ResponseBody::StatementCreate(response),
                                     ))
                             }
-                            RequestBody::StatementGet(_) => Err(
-                                space_operations::SpaceOperations::refuse_statement_operation(
-                                    "STATEMENT_GET",
-                                ),
-                            ),
+                            // A read of the caller's claims is answered by
+                            // the caller's exact generation.
+                            read if brain_ops::NativeClaimRead::serves(&read) => {
+                                match brain_ops::NativeClaimRead::prepare(&caller, read) {
+                                    Ok(read) => space_operations
+                                        .read_claims(caller, read)
+                                        .await
+                                        .map(brain_ops::DispatchOutcome::single),
+                                    Err(error) => Err(error),
+                                }
+                            }
                             RequestBody::StatementSupersede(_) => Err(
                                 space_operations::SpaceOperations::refuse_statement_operation(
                                     "STATEMENT_SUPERSEDE",
