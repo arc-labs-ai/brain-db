@@ -8,8 +8,15 @@ otelcol.receiver.otlp "ingress_traces" {
 	}
 
 	output {
-		traces = [otelcol.processor.batch.tempo_traces.input]
+		// This receiver drops OTLP logs. The Docker log pipeline in logs.alloy sends container logs to Loki.
+		logs    = []
+		metrics = [otelcol.exporter.prometheus.otlp_metrics.input]
+		traces  = [otelcol.processor.batch.tempo_traces.input]
 	}
+}
+
+otelcol.exporter.prometheus "otlp_metrics" {
+	forward_to = [prometheus.remote_write.monitoring_metrics.receiver]
 }
 
 otelcol.processor.batch "tempo_traces" {

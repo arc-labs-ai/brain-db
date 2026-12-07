@@ -16,3 +16,21 @@ accepts the following values.
 
 The [telemetry timer guards](../../crates/brain-telemetry/src/timer.rs)
 apply the stage and per-poll timing tiers.
+
+## Gateway → Brain (Phase 4)
+
+The `Gateway → Brain` dashboard (`dashboards/gateway-brain.json`, uid
+`arc-gateway-brain`) follows one call from the gateway into Brain. It shows
+the call history from ClickHouse `analytics.analytics_events` in the Calls
+table, and the gateway's Brain client metrics (job `gateway`, scraped from
+`arc-gateway:9092`): requests in flight, request rate and duration, engine
+calls, pool acquisitions and credential cache, summed over all gateway pools.
+Each call links to its gateway trace by request id and to Brain traces in
+Tempo.
+
+The Calls table and the gateway panels need the work-tree root stack, which
+runs the gateway (`arc-gateway`) and ClickHouse (`arc-clickhouse`). In this
+repository's standalone stack they show no data.
+
+The Brain-traces link is approximate: it searches Brain traces with the same
+namespace, operation and time window as the call, not an exact request id.

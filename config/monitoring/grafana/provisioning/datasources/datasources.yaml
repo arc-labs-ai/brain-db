@@ -21,7 +21,7 @@ datasources:
         spanStartTimeShift: '-30s'
         spanEndTimeShift: '30s'
         customQuery: true
-        query: '{container="brain"} | trace_id="$${__trace.traceId}"'
+        query: '{container=~"brain|arc-gateway"} | trace_id="$${__trace.traceId}"'
       tracesToProfiles:
         datasourceUid: pyroscope
         tags:
@@ -51,3 +51,17 @@ datasources:
     access: proxy
     url: http://pyroscope:4040
     editable: false
+
+  - name: ClickHouse
+    uid: clickhouse
+    type: grafana-clickhouse-datasource
+    access: proxy
+    editable: false
+    jsonData:
+      host: arc-clickhouse
+      port: 9000
+      protocol: native
+      defaultDatabase: '$CLICKHOUSE_DB'
+      username: '$CLICKHOUSE_USER'
+    secureJsonData:
+      password: '$CLICKHOUSE_PASSWORD'

@@ -186,9 +186,13 @@ services:
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
       GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
       GF_ANALYTICS_REPORTING_ENABLED: "false"
-      GF_PLUGINS_PREINSTALL_DISABLED: "true"
-      # Grafana loads only the datasources provisioned here: prometheus, tempo, loki, grafana-pyroscope-datasource.
-      GF_PLUGINS_DISABLE_PLUGINS: "cloudwatch,elasticsearch,grafana-postgresql-datasource,influxdb,jaeger,mssql,mysql,opentsdb,stackdriver,zipkin"
+      GF_PLUGINS_PREINSTALL: "grafana-clickhouse-datasource@4.25.0"
+      GF_PLUGINS_PREINSTALL_AUTO_UPDATE: "false"
+      # Grafana loads only the datasources provisioned here: prometheus, tempo, loki, grafana-pyroscope-datasource, grafana-clickhouse-datasource.
+      GF_PLUGINS_DISABLE_PLUGINS: "cloudwatch,elasticsearch,grafana-advisor-app,grafana-exploretraces-app,grafana-lokiexplore-app,grafana-metricsdrilldown-app,grafana-postgresql-datasource,grafana-pyroscope-app,influxdb,jaeger,mssql,mysql,opentsdb,stackdriver,zipkin"
+      CLICKHOUSE_DB: "${CLICKHOUSE_DB:-}"
+      CLICKHOUSE_USER: "${CLICKHOUSE_USER:-}"
+      CLICKHOUSE_PASSWORD: "${CLICKHOUSE_PASSWORD:-}"
     ports:
       - "127.0.0.1:3030:3000"
     volumes:

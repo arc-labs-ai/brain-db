@@ -9,6 +9,14 @@ prometheus.scrape "brain_metrics" {
 	forward_to      = [prometheus.remote_write.monitoring_metrics.receiver]
 }
 
+prometheus.scrape "gateway_metrics" {
+	targets         = [{"__address__" = "arc-gateway:9092"}]
+	job_name        = "gateway"
+	metrics_path    = "/metrics"
+	scrape_interval = "15s"
+	forward_to      = [prometheus.remote_write.monitoring_metrics.receiver]
+}
+
 prometheus.exporter.self "alloy_metrics" { }
 
 discovery.relabel "alloy_metrics" {
