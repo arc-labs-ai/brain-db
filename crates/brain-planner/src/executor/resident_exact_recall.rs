@@ -28,6 +28,9 @@ use super::*;
 
 const CHECKPOINT_INTERVAL: usize = 64;
 const TRACE_SAMPLE: usize = 64;
+/// Decoded vector frames one RECALL may keep for reuse. The plaintext lives only
+/// for that RECALL; frames beyond the bound are decoded again on demand.
+const RECALL_FRAME_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 type RecallResult<T> = Result<T, QueryExecutionError>;
 type MemoryTable = redb::ReadOnlyTable<[u8; 16], MemoryMetadata>;
@@ -813,6 +816,18 @@ impl RecallLaneMetrics {
     pub fn rows_scored(&self) -> u64 {
         self.work.rows_scored
     }
+    /// Segment descriptors opened or reopened by this lane.
+    pub fn segment_opens(&self) -> u64 {
+        self.work.segment_opens
+    }
+    /// Frames authenticated and decoded by this lane.
+    pub fn frame_decodes(&self) -> u64 {
+        self.work.frame_decodes
+    }
+    /// Vector reads this lane served from an already decoded frame.
+    pub fn cache_hits(&self) -> u64 {
+        self.work.cache_hits
+    }
     pub fn predicate_evaluations(&self) -> u64 {
         self.work.predicate.evaluations()
     }
@@ -831,6 +846,9 @@ struct LaneWork {
     dead_rows: u64,
     frame_opens: u64,
     rows_scored: u64,
+    segment_opens: u64,
+    frame_decodes: u64,
+    cache_hits: u64,
     predicate: PredicateWork,
     confidence_rejections: u64,
 }
@@ -851,6 +869,12 @@ impl LaneWork {
         self.confidence_rejections = self
             .confidence_rejections
             .saturating_add(u64::from(!retained));
+    }
+
+    fn record_frame_reads(&mut self, reads: FrameReadWork) {
+        self.segment_opens = self.segment_opens.saturating_add(reads.segment_opens());
+        self.frame_decodes = self.frame_decodes.saturating_add(reads.frame_decodes());
+        self.cache_hits = self.cache_hits.saturating_add(reads.cache_hits());
     }
 
     fn finish(
@@ -1784,57 +1808,62 @@ impl ResidentSpaceUse {
         } = read;
         let (model, vector) = lane.vector;
         let threshold = lane.threshold;
-        let mut candidates = Vec::new();
         context.check()?;
-        for (offset, entry) in table
-            .iter()
-            .map_err(ResidentSpaceRecordsError::from)?
-            .enumerate()
-        {
-            if offset % CHECKPOINT_INTERVAL == 0 {
-                context.check()?;
-            }
-            let (id, value) = entry.map_err(ResidentSpaceRecordsError::from)?;
-            let id = MemoryId::from_be_bytes(id.value());
-            let row = value.value();
-            self.check_search_row(id, &row)?;
-            if let Some(work) = work.as_deref_mut() {
-                work.visit_vector_row(row.is_active());
-            }
-            if !row.is_active() || row.embedding_model_fp != model {
-                continue;
-            }
-            let accepted = match work.as_deref_mut() {
-                Some(work) => work.predicate.evaluate(|| accepts(&row)),
-                None => accepts(&row),
-            };
-            if !accepted {
-                continue;
-            }
+        let (scan, reads) = self.with_frame_reader(
+            snapshot.txn,
+            RECALL_FRAME_CACHE_BYTES,
+            |reader| -> RecallResult<Vec<RankedItem>> {
+                let mut candidates = Vec::new();
+                for (offset, entry) in table
+                    .iter()
+                    .map_err(ResidentSpaceRecordsError::from)?
+                    .enumerate()
+                {
+                    if offset % CHECKPOINT_INTERVAL == 0 {
+                        context.check()?;
+                    }
+                    let (id, value) = entry.map_err(ResidentSpaceRecordsError::from)?;
+                    let id = MemoryId::from_be_bytes(id.value());
+                    let row = value.value();
+                    self.check_search_row(id, &row)?;
+                    if let Some(work) = work.as_deref_mut() {
+                        work.visit_vector_row(row.is_active());
+                    }
+                    if !row.is_active() || row.embedding_model_fp != model {
+                        continue;
+                    }
+                    let accepted = match work.as_deref_mut() {
+                        Some(work) => work.predicate.evaluate(|| accepts(&row)),
+                        None => accepts(&row),
+                    };
+                    if !accepted {
+                        continue;
+                    }
 
-            let row_keys = keys.for_subject(context, row.subject())?;
-            let candidate = brain_metadata::memory_frames::read_generation_memory_frame(
-                self.records.pin.generation(),
-                snapshot.txn,
-                self.records.namespace,
-                &row,
-                row_keys,
-            )
-            .map_err(ResidentSpaceRecordsError::from)?;
-            context.check()?;
-            if let Some(candidate) = candidate {
-                let score = crate::vsa::cosine(vector, &candidate);
-                let retained = score.is_finite() && score > 0.0 && score >= threshold;
-                if let Some(work) = work.as_deref_mut() {
-                    work.score_vector_row(retained);
+                    let row_keys = keys.for_subject(context, row.subject())?;
+                    let candidate = reader
+                        .read(&row, row_keys)
+                        .map_err(ResidentSpaceRecordsError::from)?;
+                    context.check()?;
+                    if let Some(candidate) = candidate {
+                        let score = crate::vsa::cosine(vector, &candidate);
+                        let retained = score.is_finite() && score > 0.0 && score >= threshold;
+                        if let Some(work) = work.as_deref_mut() {
+                            work.score_vector_row(retained);
+                        }
+                        if retained {
+                            enforce_ceiling(candidates.len() as u64 + 1, lane.budget.candidates())?;
+                            candidates.push(ranked(id, score.min(1.0)));
+                        }
+                    }
                 }
-                if retained {
-                    enforce_ceiling(candidates.len() as u64 + 1, lane.budget.candidates())?;
-                    candidates.push(ranked(id, score.min(1.0)));
-                }
-            }
+                Ok(candidates)
+            },
+        );
+        if let Some(work) = work {
+            work.record_frame_reads(reads);
         }
-        Ok(candidates)
+        scan
     }
 
     fn hydrate_recall<K, F>(

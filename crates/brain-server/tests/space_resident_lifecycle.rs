@@ -7497,3 +7497,247 @@ fn overlay_recall_claims_drop_evidence_the_transaction_forgot() {
     assert_eq!(cites.len(), 3);
     assert_eq!(dropped, 0);
 }
+
+const FRAME_RECALL_MODEL: u8 = 6;
+
+/// Seed rows sealed under the space payload key, one frame per group, so a
+/// group of several rows lands in a single multi-row frame.
+fn put_recall_vector_frames(
+    fixture: &Fixture,
+    published: &Published,
+    keys: &dyn SubjectDataKeys,
+    groups: &[Vec<(MemoryId, RecallVector)>],
+) {
+    use brain_metadata::{memory_vector_pointer_put, SealedUnder, VectorPointer};
+    use brain_storage::frames::pipeline::FrameAppender;
+    use brain_storage::frames::writer::FrameKey;
+
+    let (db, pin) = fixture.pin(published).open_clean_pinned(cache()).unwrap();
+    let scope = brain_metadata::RowScope::new(
+        NamespaceId::from(LOCAL_NAMESPACE),
+        published.paths.identity().space(),
+    );
+    let crypto = brain_metadata::FrameCrypto::new(scope, keys);
+    let key = FrameKey {
+        space: scope.space(),
+        subject: None,
+    };
+    let mut appender = FrameAppender::open(
+        pin.generation().frame_paths().unwrap(),
+        scope.space(),
+        "memory_embedding",
+    )
+    .unwrap();
+    let txn = db.write_txn().unwrap();
+    let mut placements = Vec::new();
+    for group in groups {
+        for (id, vector) in group {
+            let mut row = resident_memory_row(published, *id, FRAME_RECALL_MODEL);
+            row.text_size = 3;
+            txn.open_table(MEMORIES_TABLE)
+                .unwrap()
+                .insert(id.to_be_bytes(), &row)
+                .unwrap();
+            let keying = MemoryKeying::of_row(scope, &row).unwrap();
+            put_text_keyed(&txn, Some(keys), &keying, *id, b"row").unwrap();
+            placements.extend(appender.push(&crypto, key, id.raw(), *vector).unwrap());
+        }
+        placements.extend(appender.flush(&crypto).unwrap());
+    }
+    for placement in placements {
+        let pointer = VectorPointer::new(
+            placement.segment,
+            placement.frame_offset,
+            placement.row_index,
+            SealedUnder::Space,
+        )
+        .unwrap();
+        memory_vector_pointer_put(&txn, MemoryId::from_raw(placement.row_id), pointer).unwrap();
+    }
+    txn.commit().unwrap();
+    drop(db);
+    drop(pin);
+}
+
+/// Descriptors this process holds on anything under `dir`.
+fn descriptors_under(dir: &std::path::Path) -> usize {
+    let dir = fs::canonicalize(dir).unwrap();
+    fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|entry| fs::read_link(entry.unwrap().path()).ok())
+        .filter(|target| target.starts_with(&dir))
+        .count()
+}
+
+#[test]
+fn exact_recall_opens_each_segment_once_and_decodes_each_frame_once() {
+    const SINGLE_ROWS: u64 = 40;
+    const GROUPED_ROWS: u64 = 4;
+
+    let fixture = Fixture::new();
+    let published = fixture.publish_fresh(2);
+    let identity = published.paths.identity();
+    let keys = InMemoryEntityKeys::new([8; 32]);
+    let query_vector = recall_unit_vector();
+    let vector_for = |slot: u64| {
+        let mut vector = query_vector;
+        vector[1] = slot as f32 / 10.0;
+        vector
+    };
+    let mut groups: Vec<_> = (1..=SINGLE_ROWS)
+        .map(|slot| vec![(recall_id(slot), vector_for(slot))])
+        .collect();
+    groups.push(
+        (SINGLE_ROWS + 1..=SINGLE_ROWS + GROUPED_ROWS)
+            .map(|slot| (recall_id(slot), vector_for(slot)))
+            .collect(),
+    );
+    put_recall_vector_frames(&fixture, &published, &keys, &groups);
+    let frames = groups.len() as u64;
+    let seeded = SINGLE_ROWS + GROUPED_ROWS;
+
+    // The pre-change per-row read returns exactly what was written.
+    {
+        let (db, pin) = fixture.pin(&published).open_clean_pinned(cache()).unwrap();
+        let txn = db.read_txn().unwrap();
+        let table = txn.open_table(MEMORIES_TABLE).unwrap();
+        for slot in 1..=seeded {
+            let row = table
+                .get(recall_id(slot).to_be_bytes())
+                .unwrap()
+                .unwrap()
+                .value();
+            let read = read_generation_memory_frame(
+                pin.generation(),
+                &txn,
+                NamespaceId::from(LOCAL_NAMESPACE),
+                &row,
+                &keys,
+            )
+            .unwrap();
+            assert_eq!(read, Some(vector_for(slot)));
+        }
+    }
+
+    let cosine = |vector: &RecallVector| {
+        let dot: f32 = vector.iter().zip(&query_vector).map(|(a, b)| a * b).sum();
+        let norm: f32 = vector.iter().map(|value| value * value).sum::<f32>().sqrt();
+        dot / norm
+    };
+    let expected_order = |extra: Option<(MemoryId, RecallVector)>| {
+        let mut scored: Vec<_> = (1..=seeded)
+            .map(|slot| (recall_id(slot), cosine(&vector_for(slot))))
+            .chain(extra.map(|(id, vector)| (id, cosine(&vector))))
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        scored
+    };
+
+    let query = RecallFixtureQuery {
+        vector: Some(([FRAME_RECALL_MODEL; 16], &query_vector)),
+        limit: 50,
+        ..RecallFixtureQuery::lexical("")
+    };
+    let plan = query.plan(identity);
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+    // Hits arrive in score order; the lane's candidates carry the scores.
+    let recall =
+        |operation: &ResidentSpaceUse, expected: &[(MemoryId, f32)]| -> (u64, u64, u64, u64) {
+            let (hits, metrics) = query
+                .execute(operation, &plan, |_| true, recall_keys)
+                .unwrap()
+                .into_parts();
+            let ids: Vec<_> = hits
+                .into_iter()
+                .map(|hit| hit.into_parts().0.memory_id())
+                .collect();
+            let expected_ids: Vec<_> = expected.iter().map(|(id, _)| *id).collect();
+            assert_eq!(ids, expected_ids);
+            let metrics = metrics.unwrap();
+            let lane = metrics.semantic().unwrap();
+            assert_eq!(lane.candidates().len(), expected.len());
+            for (candidate, (id, score)) in lane.candidates().iter().zip(expected) {
+                assert_eq!(candidate.id, RankedItemId::Memory(*id));
+                assert!((candidate.score - score).abs() < 1e-4);
+            }
+            (
+                lane.segment_opens(),
+                lane.frame_decodes(),
+                lane.cache_hits(),
+                lane.frame_opens(),
+            )
+        };
+
+    let expected = expected_order(None);
+    // Every frame decodes once; the three trailing rows of the grouped frame
+    // are served from it.
+    assert_eq!(
+        recall(&operation, &expected),
+        (1, frames, GROUPED_ROWS - 1, seeded)
+    );
+    // The held descriptor serves the next RECALL without reopening.
+    assert_eq!(
+        recall(&operation, &expected),
+        (0, frames, GROUPED_ROWS - 1, seeded)
+    );
+
+    // A row appended to the live segment is visible to the next RECALL, which
+    // extends its index over the held descriptor instead of reopening.
+    let appended = MemoryId::pack(LOCAL_NAMESPACE, 0, 1);
+    let payload = resident_encode_payload(identity, appended, &keys, "appended", [20; 32]);
+    operation
+        .commit_encode(published.active, Lsn(11), &payload, &keys)
+        .unwrap();
+    let expected = expected_order(Some((appended, RESIDENT_ENCODE_VECTOR)));
+    assert_eq!(expected.len() as u64, seeded + 1);
+    let (opens, decodes, hits, scored) = recall(&operation, &expected);
+    assert_eq!(opens, 0);
+    assert_eq!(
+        (decodes, hits, scored),
+        (frames + 1, GROUPED_ROWS - 1, seeded + 1)
+    );
+}
+
+#[test]
+fn exact_recall_releases_segment_descriptors_when_the_resident_closes() {
+    let fixture = Fixture::new();
+    let published = fixture.publish_fresh(2);
+    let identity = published.paths.identity();
+    let keys = InMemoryEntityKeys::new([8; 32]);
+    let vector = recall_unit_vector();
+    let groups: Vec<_> = (1..=3)
+        .map(|slot| vec![(recall_id(slot), vector)])
+        .collect();
+    put_recall_vector_frames(&fixture, &published, &keys, &groups);
+    let query = RecallFixtureQuery {
+        vector: Some(([FRAME_RECALL_MODEL; 16], &vector)),
+        ..RecallFixtureQuery::lexical("")
+    };
+    let plan = query.plan(identity);
+    let vectors = published.paths.vectors();
+    assert_eq!(descriptors_under(&vectors), 0);
+
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+    query
+        .execute(&operation, &plan, |_| true, recall_keys)
+        .unwrap();
+    assert!(
+        descriptors_under(&vectors) > 0,
+        "the resident holds its segment"
+    );
+    drop(operation);
+    assert!(resident.begin_close().try_close().is_ok());
+    assert_eq!(descriptors_under(&vectors), 0);
+
+    let resident = fixture.open(&published);
+    let operation = resident.try_acquire(identity).unwrap();
+    query
+        .execute(&operation, &plan, |_| true, recall_keys)
+        .unwrap();
+    assert!(descriptors_under(&vectors) > 0);
+    drop(operation);
+    drop(resident);
+    assert_eq!(descriptors_under(&vectors), 0);
+}

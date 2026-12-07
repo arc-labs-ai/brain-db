@@ -18,12 +18,13 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use brain_core::{
-    EdgeKind, EdgeKindRef, MemoryId, NamespaceId, NodeRef, RequestId, SlotIndex, TxnId,
+    EdgeKind, EdgeKindRef, MemoryId, NamespaceId, NodeRef, RequestId, SlotIndex, SpaceId, TxnId,
     MAX_SLOT_INDEX, VECTOR_DIM,
 };
 use brain_metadata::{
-    commit_space_claim, read_space_claim_receipt, read_space_encode_receipt,
-    read_space_txn_receipt,
+    commit_space_claim,
+    memory_frames::GenerationFrameReader,
+    read_space_claim_receipt, read_space_encode_receipt, read_space_txn_receipt,
     registry::{self, RegistryError},
     tables::edge::{
         list_memory_edges_from, list_memory_edges_to, visit_memory_incident_edges, EdgeKey,
@@ -39,6 +40,8 @@ use brain_metadata::{
     SpaceEncodeReceiptError, SpacePlacement, SpaceRecordsError, SpaceRegistrationError,
     SpaceTxnReceipt, SpaceTxnReceiptError, SubjectDataKeys, SubjectId, TextReader,
 };
+use brain_storage::frames::SegmentHandles;
+use brain_storage::layout::SpacePaths;
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::{
     payload::{SpaceEncodePayload, SpaceTransactionPayload},
@@ -47,6 +50,7 @@ use brain_storage::wal::{
 use brain_storage::{
     GenerationFileIdentity, NamespaceCatalog, SpaceGenerationPaths, SpaceIdentity,
 };
+use parking_lot::Mutex;
 use redb::{ReadableTable, ReadableTableMetadata};
 
 use super::{SpaceUseDrain, SpaceUseGate, SpaceUsePermit, SpaceUsePermitError};
@@ -165,9 +169,82 @@ impl<A> ResidentMemoryInspection<A> {
     }
 }
 
-// Declaration order closes the engine before its independent descriptor pin.
+/// Segment descriptors one resident generation holds for its lifetime.
+///
+/// Segments open on first read and stay open across reads, bounded by the
+/// machine's per-resident handle and index budgets. The lock is held only
+/// inside a synchronous read and never across an await.
+struct FrameHandles(Mutex<SegmentHandles>);
+
+impl FrameHandles {
+    fn new(paths: SpacePaths, space: SpaceId) -> Self {
+        let bounds = brain_core::bounds::active();
+        let index_budget = usize::try_from(bounds.segment_index_bytes).unwrap_or(usize::MAX);
+        Self(Mutex::new(SegmentHandles::new(
+            paths,
+            space,
+            bounds.segment_handles_per_resident,
+            index_budget,
+        )))
+    }
+
+    /// Revalidate the held segments once, then run `read` over one reader.
+    /// The work is reported whether or not `read` succeeds.
+    fn with_reader<T, E>(
+        &self,
+        rtxn: &redb::ReadTransaction,
+        scope: RowScope,
+        cache_budget_bytes: usize,
+        read: impl FnOnce(&mut GenerationFrameReader<'_, '_>) -> Result<T, E>,
+    ) -> (Result<T, E>, FrameReadWork) {
+        let mut handles = self.0.lock();
+        let opens_before = handles.opens();
+        let mut scan = handles.scan();
+        let mut reader = GenerationFrameReader::new(&mut scan, rtxn, scope, cache_budget_bytes);
+        let result = read(&mut reader);
+        let (decodes, hits) = (reader.decodes(), reader.hits());
+        drop(reader);
+        drop(scan);
+        let work = FrameReadWork {
+            segment_opens: handles.opens() - opens_before,
+            frame_decodes: decodes,
+            cache_hits: hits,
+        };
+        (result, work)
+    }
+}
+
+/// What one frame-reading phase cost: descriptors opened or reopened,
+/// frames authenticated and decoded, and reads served from a decoded frame.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FrameReadWork {
+    segment_opens: u64,
+    frame_decodes: u64,
+    cache_hits: u64,
+}
+
+impl FrameReadWork {
+    #[must_use]
+    pub const fn segment_opens(&self) -> u64 {
+        self.segment_opens
+    }
+
+    #[must_use]
+    pub const fn frame_decodes(&self) -> u64 {
+        self.frame_decodes
+    }
+
+    #[must_use]
+    pub const fn cache_hits(&self) -> u64 {
+        self.cache_hits
+    }
+}
+
+// Declaration order closes the engine, then the segment descriptors, before
+// the independent descriptor pin that anchors both.
 struct Records {
     db: MetadataDb,
+    frames: FrameHandles,
     pin: PublishedSpaceRecords,
     namespace: NamespaceId,
 }
@@ -224,8 +301,19 @@ impl ResidentSpaceRecords {
         }
         let gate = SpaceUseGate::new(identity, operation_capacity)?;
         let (db, pin) = open(published)?;
+        let frames = FrameHandles::new(
+            pin.generation()
+                .frame_paths()
+                .map_err(SpaceRecordsError::from)?,
+            identity.space(),
+        );
         Ok(Self {
-            records: Arc::new(Records { db, pin, namespace }),
+            records: Arc::new(Records {
+                db,
+                frames,
+                pin,
+                namespace,
+            }),
             gate,
         })
     }
@@ -452,6 +540,22 @@ impl ResidentSpaceUse {
             &txn,
             RowScope::new(self.records.namespace, self.identity().space()),
         )
+    }
+
+    /// Run `read` over this generation's held segment handles, revalidated
+    /// once for the call. Frames decode at most once per call while their rows
+    /// fit `cache_budget_bytes`. Concurrent calls on one resident take turns.
+    /// The counters are returned even when `read` fails.
+    pub fn with_frame_reader<T, E>(
+        &self,
+        rtxn: &redb::ReadTransaction,
+        cache_budget_bytes: usize,
+        read: impl FnOnce(&mut GenerationFrameReader<'_, '_>) -> Result<T, E>,
+    ) -> (Result<T, E>, FrameReadWork) {
+        let scope = RowScope::new(self.records.namespace, self.identity().space());
+        self.records
+            .frames
+            .with_reader(rtxn, scope, cache_budget_bytes, read)
     }
 
     pub fn with_memory_snapshot<T, E>(
@@ -749,14 +853,8 @@ impl ResidentSpaceUse {
         keys: &dyn SubjectDataKeys,
     ) -> Result<(Option<String>, Option<[f32; VECTOR_DIM]>), ResidentSpaceRecordsError> {
         let text = self.read_text(txn, row, keys)?;
-        let vector = brain_metadata::memory_frames::read_generation_memory_frame(
-            self.records.pin.generation(),
-            txn,
-            self.records.namespace,
-            row,
-            keys,
-        )?;
-        Ok((text, vector))
+        let (vector, _) = self.with_frame_reader(txn, 0, |reader| reader.read(row, keys));
+        Ok((text, vector?))
     }
 
     fn read_text(
