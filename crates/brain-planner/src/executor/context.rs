@@ -1153,7 +1153,9 @@ mod namespace_stores_tests {
         let targets = stores.sweep_targets();
         assert_eq!(targets.len(), 1);
         assert!(Arc::ptr_eq(&targets[0], &opened));
-        assert_eq!(stores.unopened(), [NamespaceId::SYSTEM, ids[1], ids[2]]);
+        // The reserved system namespace is never cataloged, so it is never
+        // among the cataloged-but-unopened namespaces.
+        assert_eq!(stores.unopened(), [ids[1], ids[2]]);
 
         let second = stores.get(ids[1]).unwrap();
         let system = stores.get(NamespaceId::SYSTEM).unwrap();
