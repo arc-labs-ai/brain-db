@@ -39,7 +39,11 @@ use crate::{NamespaceUuid, SpaceIdentity, SpaceLayoutError};
 
 use super::record::MAX_PAYLOAD;
 
+mod space_claim;
 mod space_transaction;
+pub use space_claim::{
+    SpaceClaim, SpaceClaimPayload, SpaceClaimPayloadError, MAX_SPACE_CLAIM_EVIDENCE,
+};
 pub use space_transaction::{
     SpaceTransactionOperation, SpaceTransactionOperationPayload, SpaceTransactionPayload,
     SpaceTransactionPayloadError,
@@ -901,6 +905,7 @@ impl WalPayload {
             WalRecordKind::Encode => Self::Encode(decode_encode(&mut r)?),
             WalRecordKind::SpaceEncode => return Err(WalPayloadError::ExactSpaceDispatch),
             WalRecordKind::SpaceTransaction => return Err(WalPayloadError::ExactSpaceDispatch),
+            WalRecordKind::SpaceClaim => return Err(WalPayloadError::ExactSpaceDispatch),
             WalRecordKind::Forget => Self::Forget(decode_forget(&mut r)?),
             WalRecordKind::Link => Self::Link(decode_link(&mut r)?),
             WalRecordKind::Unlink => Self::Unlink(decode_unlink(&mut r)?),
