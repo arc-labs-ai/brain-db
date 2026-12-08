@@ -1,12 +1,12 @@
-//! Where a native read of the caller's memories, claims and typed graph is
-//! answered.
+//! Where a native read of the caller's memories, claims, typed graph and
+//! sessions is answered.
 //!
-//! A memory, claim, entity or relation of a created space lives in that
-//! space's exact generation, so the caller's generation answers MEMORY_LIST,
-//! every STATEMENT_GET, _HISTORY and _LIST, ENTITY_GET, _LIST and
-//! ENTITY_TYPE_LIST, an ENTITY_RESOLVE that does not create, GRAPH_FETCH, and
-//! every RELATION_GET, _LIST_FROM, _LIST_TO and _TRAVERSE, in that
-//! generation's own `(namespace, space)`.
+//! A memory, claim, entity, relation or session of a created space lives in
+//! that space's exact generation, so the caller's generation answers
+//! MEMORY_LIST, every STATEMENT_GET, _HISTORY and _LIST, ENTITY_GET, _LIST and
+//! ENTITY_TYPE_LIST, an ENTITY_RESOLVE that does not create, GRAPH_FETCH,
+//! every RELATION_GET, _LIST_FROM, _LIST_TO and _TRAVERSE, SESSION_LIST and
+//! MATERIALIZE_PROCEDURAL, in that generation's own `(namespace, space)`.
 //!
 //! A space's ENTITY_RESOLVE answers from the exact, alias and trigram tiers;
 //! a candidate none of them match is NotFound.
@@ -17,9 +17,9 @@ use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
     EntityGetRequest, EntityListRequest, EntityResolveRequest, EntityTypeListRequest,
-    GraphFetchRequest, MemoryListRequest, RelationGetRequest, RelationListFromRequest,
-    RelationListToRequest, RelationTraverseRequest, StatementGetRequest, StatementHistoryRequest,
-    StatementListRequest,
+    GraphFetchRequest, MaterializeProceduralRequest, MemoryListRequest, RelationGetRequest,
+    RelationListFromRequest, RelationListToRequest, RelationTraverseRequest, SessionListRequest,
+    StatementGetRequest, StatementHistoryRequest, StatementListRequest,
 };
 
 use crate::dispatch::{authorize_native_request, RequestCaller};
@@ -29,12 +29,15 @@ use crate::handlers::entity::{
 };
 use crate::handlers::graph_fetch::graph_fetch_in;
 use crate::handlers::memory_list::memory_list_in;
+use crate::handlers::procedural::materialize_procedural_in;
 use crate::handlers::relation::{
     relation_get_in, relation_list_from_in, relation_list_to_in, relation_traverse_in,
 };
+use crate::handlers::session::session_list_in;
 use crate::handlers::statement::{statement_get_in, statement_history_in, statement_list_in};
 
-/// An authorized read of the caller's memories, claims or typed graph.
+/// An authorized read of the caller's memories, claims, typed graph or
+/// sessions.
 #[derive(Clone, Debug)]
 pub struct NativeSpaceRead(SpaceRead);
 
@@ -55,6 +58,8 @@ enum SpaceRead {
     RelationListFrom(RelationListFromRequest),
     RelationListTo(RelationListToRequest),
     RelationTraverse(RelationTraverseRequest),
+    SessionList(SessionListRequest),
+    MaterializeProcedural(MaterializeProceduralRequest),
 }
 
 impl NativeSpaceRead {
@@ -74,7 +79,9 @@ impl NativeSpaceRead {
             | RequestBody::RelationGet(_)
             | RequestBody::RelationListFrom(_)
             | RequestBody::RelationListTo(_)
-            | RequestBody::RelationTraverse(_) => true,
+            | RequestBody::RelationTraverse(_)
+            | RequestBody::SessionList(_)
+            | RequestBody::MaterializeProcedural(_) => true,
             RequestBody::EntityResolve(request) => !request.allow_create,
             RequestBody::Hello(_)
             | RequestBody::Auth(_)
@@ -126,12 +133,10 @@ impl NativeSpaceRead {
             | RequestBody::ExtractorList(_)
             | RequestBody::QueryExplain(_)
             | RequestBody::QueryTrace(_)
-            | RequestBody::MaterializeProcedural(_)
             | RequestBody::SpaceCreate(_)
             | RequestBody::SpaceList(_)
             | RequestBody::SpaceDelete(_)
             | RequestBody::SessionCreate(_)
-            | RequestBody::SessionList(_)
             | RequestBody::SessionDelete(_)
             | RequestBody::LlmCredentialPut(_)
             | RequestBody::LlmCredentialGet(_)
@@ -169,12 +174,16 @@ impl NativeSpaceRead {
             RequestBody::RelationListFrom(request) => SpaceRead::RelationListFrom(request),
             RequestBody::RelationListTo(request) => SpaceRead::RelationListTo(request),
             RequestBody::RelationTraverse(request) => SpaceRead::RelationTraverse(request),
+            RequestBody::SessionList(request) => SpaceRead::SessionList(request),
+            RequestBody::MaterializeProcedural(request) => {
+                SpaceRead::MaterializeProcedural(request)
+            }
             _ => {
                 return Err(OpError::InvalidRequest(
                     "a space read is a MEMORY_LIST, a STATEMENT_GET, _HISTORY or _LIST, an \
                      ENTITY_GET, _LIST or ENTITY_TYPE_LIST, an ENTITY_RESOLVE without \
-                     allow_create, a GRAPH_FETCH, or a RELATION_GET, _LIST_FROM, _LIST_TO or \
-                     _TRAVERSE"
+                     allow_create, a GRAPH_FETCH, a RELATION_GET, _LIST_FROM, _LIST_TO or \
+                     _TRAVERSE, a SESSION_LIST, or a MATERIALIZE_PROCEDURAL"
                         .into(),
                 ))
             }
@@ -188,7 +197,8 @@ impl NativeSpaceRead {
     /// # Errors
     /// The read's refusal: NotFound for an absent or foreign statement,
     /// entity or relation, InvalidRequest for a bad limit, cursor, filter,
-    /// predicate or candidate name, and Internal for a listed memory whose text does not open.
+    /// predicate, candidate name or procedural request, and Internal for a listed memory whose
+    /// text does not open or an unreadable session registry.
     pub fn read(
         self,
         txn: &redb::ReadTransaction,
@@ -242,6 +252,12 @@ impl NativeSpaceRead {
             }
             SpaceRead::RelationTraverse(request) => {
                 ResponseBody::RelationTraverse(relation_traverse_in(txn, scope, keys, request)?)
+            }
+            SpaceRead::SessionList(request) => {
+                ResponseBody::SessionList(session_list_in(txn, scope, request)?)
+            }
+            SpaceRead::MaterializeProcedural(request) => {
+                ResponseBody::MaterializeProcedural(materialize_procedural_in(txn, scope, request)?)
             }
         })
     }

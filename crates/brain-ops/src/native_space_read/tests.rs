@@ -462,3 +462,135 @@ fn entity_resolve_answers_from_the_generation_and_stops_at_its_wall() {
         .unwrap_err();
     assert!(matches!(error, OpError::InvalidRequest(_)), "{error:?}");
 }
+
+fn session_list(limit: u32) -> RequestBody {
+    RequestBody::SessionList(SessionListRequest {
+        limit,
+        act_as: None,
+    })
+}
+
+fn materialize(top_k: u32) -> RequestBody {
+    RequestBody::MaterializeProcedural(MaterializeProceduralRequest {
+        space_id: [0; 16],
+        session_filter: None,
+        top_k,
+        min_confidence: 0.0,
+        categories: Vec::new(),
+        request_id: [9; 16],
+        act_as: None,
+    })
+}
+
+#[test]
+fn session_list_reads_its_own_scope_and_is_bounded() {
+    use crate::handlers::limits::SESSION_LIST_MAX_LIMIT;
+    use brain_metadata::registry::keys::InMemorySpaceKeys;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+    let keys = InMemorySpaceKeys::new();
+    let wtxn = db.write_txn().unwrap();
+    let namespace =
+        brain_metadata::namespace::namespace_intern_or_get(&wtxn, "session_fixture", 1).unwrap();
+    let scope = RowScope::new(namespace, SpaceId::from([7u8; 16]));
+    let sibling = RowScope::new(namespace, SpaceId::from([8u8; 16]));
+    for session in 1..=(SESSION_LIST_MAX_LIMIT as u64 + 1) {
+        brain_metadata::session_create(
+            &wtxn,
+            &keys,
+            scope.namespace_id,
+            scope.space_id_bytes,
+            session,
+            session,
+            None,
+        )
+        .unwrap();
+    }
+    brain_metadata::session_create(
+        &wtxn,
+        &keys,
+        sibling.namespace_id,
+        sibling.space_id_bytes,
+        77,
+        5,
+        None,
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+
+    let txn = db.read_txn().unwrap();
+    let entity_keys = fixture_entity_keys();
+    assert!(NativeSpaceRead::serves(&session_list(0)));
+    let read = |limit, scope| {
+        let ResponseBody::SessionList(page) = prepare(session_list(limit))
+            .read(&txn, scope, &entity_keys)
+            .unwrap()
+        else {
+            panic!("a SESSION_LIST answers a session page");
+        };
+        page
+    };
+
+    let unbounded = read(0, scope);
+    assert_eq!(unbounded.space_id, [7u8; 16]);
+    assert_eq!(unbounded.sessions.len(), SESSION_LIST_MAX_LIMIT);
+    assert_eq!(
+        unbounded.sessions[0].session_id,
+        SESSION_LIST_MAX_LIMIT as u64 + 1,
+        "newest first"
+    );
+    assert_eq!(read(u32::MAX, scope).sessions.len(), SESSION_LIST_MAX_LIMIT);
+    assert_eq!(read(2, scope).sessions.len(), 2);
+
+    let foreign = read(0, sibling);
+    assert_eq!(foreign.space_id, [8u8; 16]);
+    assert_eq!(
+        foreign
+            .sessions
+            .iter()
+            .map(|s| s.session_id)
+            .collect::<Vec<_>>(),
+        vec![77]
+    );
+}
+
+#[test]
+fn materialize_procedural_reads_its_own_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+    let txn = db.read_txn().unwrap();
+    let keys = fixture_entity_keys();
+    assert!(NativeSpaceRead::serves(&materialize(0)));
+    let ResponseBody::MaterializeProcedural(block) = prepare(materialize(0))
+        .read(&txn, own_scope(), &keys)
+        .unwrap()
+    else {
+        panic!("a MATERIALIZE_PROCEDURAL answers a system block");
+    };
+    assert!(block.statement_ids.is_empty());
+    assert_eq!(block.total_candidates, 0);
+}
+
+#[test]
+fn materialize_procedural_refuses_what_the_namespace_path_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+    let txn = db.read_txn().unwrap();
+    let keys = fixture_entity_keys();
+    let error = prepare(materialize(1_000))
+        .read(&txn, own_scope(), &keys)
+        .unwrap_err();
+    assert!(matches!(error, OpError::InvalidRequest(_)), "{error:?}");
+    let RequestBody::MaterializeProcedural(mut request) = materialize(0) else {
+        unreachable!()
+    };
+    request.session_filter = Some(vec![7]);
+    let error = prepare(RequestBody::MaterializeProcedural(request))
+        .read(&txn, own_scope(), &keys)
+        .unwrap_err();
+    assert!(
+        matches!(&error, OpError::InvalidRequest(message) if message.contains("session_filter")),
+        "{error:?}"
+    );
+}

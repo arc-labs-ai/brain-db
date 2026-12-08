@@ -110,6 +110,10 @@ pub const MEMORY_LIST_KINDS_MAX_ENTRIES: usize = 64;
 /// Policy limit on entries per space list request.
 pub const SPACE_LIST_MAX_LIMIT: usize = 1000;
 
+/// Policy limit on sessions one exact space's SESSION_LIST returns; a limit
+/// of 0 reads this many.
+pub const SESSION_LIST_MAX_LIMIT: usize = 1000;
+
 /// Maximum bytes in one uploaded schema document.
 ///
 /// Policy. The framing and WAL ceilings that also bound an upload sit sixteen

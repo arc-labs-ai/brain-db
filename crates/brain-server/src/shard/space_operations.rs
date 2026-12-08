@@ -1591,7 +1591,7 @@ impl SpaceOperations {
             .await
     }
 
-    /// Serve a memory, claim or graph read from the caller's exact generation,
+    /// Serve a memory, claim, graph or session read from the caller's exact generation,
     /// in that generation's own namespace and space.
     pub async fn read_space(
         self: Arc<Self>,
@@ -1993,16 +1993,6 @@ impl SpaceOperations {
         }
     }
 
-    /// Refuse a statement edit addressed to a claim by id. A claim lives in its generation, which
-    /// serves STATEMENT_GET, STATEMENT_LIST, STATEMENT_HISTORY and RECALL; no statement-store edit
-    /// reaches it.
-    #[must_use]
-    pub fn refuse_statement_operation(operation: &'static str) -> OpError {
-        OpError::InvalidRequest(format!(
-            "{operation} is not supported on an exact space: its claims are read through STATEMENT_GET, STATEMENT_LIST, STATEMENT_HISTORY and RECALL"
-        ))
-    }
-
     /// Serve a STATEMENT_CREATE as a claim of the caller's generation. The WAL record is durable
     /// before the response, and a failed apply faults the owner until replay reconciles it.
     /// A claim is read only through its declared cell, so it has no keyword-index document.
@@ -2161,22 +2151,6 @@ impl SpaceOperations {
                 Err(error)
             }
         }
-    }
-
-    /// Refuse a request whose namespace-store effect would leave the exact
-    /// generation untouched while reporting success.
-    #[must_use]
-    pub fn refuse_exact_space_operation(operation: &'static str) -> OpError {
-        OpError::InvalidRequest(format!("{operation} is not supported on an exact space"))
-    }
-
-    /// Refuse a graph edit no exact generation records. A space's graph is
-    /// written by extraction, ENTITY_CREATE and RELATION_CREATE only.
-    #[must_use]
-    pub fn refuse_graph_operation(operation: &'static str) -> OpError {
-        OpError::InvalidRequest(format!(
-            "{operation} is not supported on an exact space: its graph is written by extraction, ENTITY_CREATE and RELATION_CREATE"
-        ))
     }
 
     /// Serve an ENTITY_CREATE or RELATION_CREATE as a request-origin derivation of the caller's

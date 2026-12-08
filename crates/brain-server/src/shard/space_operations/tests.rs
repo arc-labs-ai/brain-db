@@ -1719,8 +1719,9 @@ async fn exact_space_refuses_namespace_writes_that_skip_its_generation() {
         assert!(
             matches!(
                 &outcome,
-                Err(DispatchError::Op(OpError::InvalidRequest(message)))
-                    if message.starts_with(name)
+                Err(DispatchError::Op(OpError::ExactSpaceUnsupported(refusal)))
+                    if refusal.operation() == name
+                        && refusal.to_string().starts_with(name)
             ),
             "{name}: {outcome:?}"
         );
@@ -1765,6 +1766,321 @@ async fn exact_space_refuses_namespace_writes_that_skip_its_generation() {
         Err(error) => panic!("{error}"),
     };
     assert_eq!(rows, 0, "no memory reaches the namespace store");
+}
+
+/// Every native verb that no exact generation answered before is either
+/// answered by the caller's generation or refused, through the production
+/// dispatch entry point; a caller with no space keeps the namespace route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exact_space_routes_every_remaining_native_verb() {
+    use super::super::{spawn_shard, DispatchError, ShardSpawnConfig};
+    use brain_ops::DispatchOutcome;
+    use brain_protocol::envelope::request::{
+        ObservationInput, PlanBudget, PlanRequest, PlanState, ReasonRequest,
+    };
+    use brain_protocol::{RequestBody, ResponseBody};
+    use redb::{ReadableDatabase, ReadableTableMetadata};
+
+    let fixture = Fixture::new();
+    let caller = fixture.caller(fixture.first, None);
+    let creator = fixture.caller(fixture.first, Some(SubjectId::from_bytes([9; 16])));
+    let nil_caller = RequestCaller::from_scope(
+        SpaceId::NIL,
+        [7; 16],
+        [8; 16],
+        NAMESPACE.into(),
+        brain_metadata::api_keys::bits::ENCODE | brain_metadata::api_keys::bits::RECALL,
+    );
+    let Fixture {
+        _root: root,
+        stores,
+        keys,
+        paths,
+        first,
+        ..
+    } = fixture;
+    drop(stores);
+    let embedder = Arc::new(NativeFixtureEmbedder::default());
+    let mut config = ShardSpawnConfig::new(root.path(), embedder)
+        .with_fixture_key_sources()
+        .with_generation_custody(Some(keys))
+        .with_fixture_extractor_drain_disabled();
+    config.rerank.enabled = false;
+    let (handle, joiner) = spawn_shard(0, config).unwrap();
+    let DispatchOutcome::Single(ResponseBody::Encode(inserted)) = handle
+        .dispatch_op(
+            RequestBody::Encode(EncodeRequest {
+                text: TEXT.into(),
+                session_id: 9,
+                request_id: [60; 16],
+                txn_id: None,
+                occurred_at_unix_nanos: Some(81),
+                act_as: None,
+                wait: WaitMode::Ack,
+                allow_duplicates: false,
+            }),
+            caller.clone(),
+            tracing::Span::none(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected exact ENCODE acknowledgment");
+    };
+
+    let plan = RequestBody::Plan(PlanRequest {
+        start: PlanState::ByMemoryId(inserted.memory_id),
+        goal: PlanState::ByText("goal".into()),
+        budget: PlanBudget {
+            max_steps: 4,
+            max_wall_time_ms: 100,
+            max_branches_explored: 8,
+        },
+        strategy_hint: None,
+        session_filter: None,
+        request_id: None,
+        txn_id: None,
+        trace: false,
+        act_as: None,
+    });
+    let refused = [
+        ("PLAN", plan.clone()),
+        (
+            "REASON",
+            RequestBody::Reason(ReasonRequest {
+                observation: ObservationInput::ByMemoryId(inserted.memory_id),
+                depth: 1,
+                confidence_threshold: 0.5,
+                session_filter: None,
+                max_inferences: 4,
+                budget_wall_time_ms: 100,
+                request_id: None,
+                txn_id: None,
+                trace: false,
+                act_as: None,
+            }),
+        ),
+        (
+            "QUERY_TRACE",
+            RequestBody::QueryTrace(brain_protocol::QueryTraceRequest {
+                query: brain_protocol::QueryRequest {
+                    text: "café".into(),
+                    entity_anchor: None,
+                    kind_filter: Vec::new(),
+                    predicate_filter: Vec::new(),
+                    session_filter: None,
+                    time_filter: None,
+                    as_of_record_time_unix_nanos: None,
+                    confidence_min: None,
+                    include_tombstoned: false,
+                    include_superseded: false,
+                    limit: 10,
+                    retrievers: brain_protocol::RetrieverSelectionWire::Auto,
+                    fusion_config: None,
+                    request_id: [61; 16],
+                },
+                act_as: None,
+            }),
+        ),
+        (
+            "SESSION_CREATE",
+            RequestBody::SessionCreate(brain_protocol::SessionCreateRequest {
+                session_id: 11,
+                title: Some("refused".into()),
+                request_id: [62; 16],
+                act_as: None,
+            }),
+        ),
+        (
+            "ADMIN_LIST_MERGE_PROPOSALS",
+            RequestBody::AdminListMergeProposals(brain_protocol::AdminListMergeProposalsRequest {
+                limit: 10,
+            }),
+        ),
+        (
+            "ADMIN_APPROVE_MERGE",
+            RequestBody::AdminApproveMerge(brain_protocol::AdminApproveMergeRequest {
+                proposal_id: [63; 16],
+                request_id: [64; 16],
+            }),
+        ),
+        (
+            "ADMIN_REJECT_MERGE",
+            RequestBody::AdminRejectMerge(brain_protocol::AdminRejectMergeRequest {
+                proposal_id: [63; 16],
+                request_id: [65; 16],
+            }),
+        ),
+        (
+            "ADMIN_LIST_PENDING_CONTRADICTIONS",
+            RequestBody::AdminListPendingContradictions(
+                brain_protocol::AdminListPendingContradictionsRequest { limit: 10 },
+            ),
+        ),
+    ];
+    for (name, request) in refused {
+        let outcome = handle
+            .dispatch_op(request, caller.clone(), tracing::Span::none())
+            .await;
+        assert!(
+            matches!(
+                &outcome,
+                Err(DispatchError::Op(OpError::ExactSpaceUnsupported(refusal)))
+                    if refusal.operation() == name
+            ),
+            "{name}: {outcome:?}"
+        );
+    }
+
+    let session_list = RequestBody::SessionList(brain_protocol::SessionListRequest {
+        limit: 0,
+        act_as: None,
+    });
+    let DispatchOutcome::Single(ResponseBody::SessionList(sessions)) = handle
+        .dispatch_op(session_list.clone(), caller.clone(), tracing::Span::none())
+        .await
+        .unwrap()
+    else {
+        panic!("an exact space's SESSION_LIST answers its sessions");
+    };
+    assert_eq!(sessions.space_id, first.space().0.into_bytes());
+    let listed: Vec<_> = sessions
+        .sessions
+        .iter()
+        .map(|session| (session.session_id, session.memory_count))
+        .collect();
+    assert_eq!(
+        listed,
+        [(9, 1)],
+        "the generation's session, not a refused one"
+    );
+
+    // A behavior claim about one entity of the generation, materialized by
+    // naming that entity as the subject.
+    let DispatchOutcome::Single(ResponseBody::EntityTypeList(types)) = handle
+        .dispatch_op(
+            RequestBody::EntityTypeList(brain_protocol::EntityTypeListRequest { act_as: None }),
+            creator.clone(),
+            tracing::Span::none(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("ENTITY_TYPE_LIST answers a type list");
+    };
+    let concept = types
+        .items
+        .iter()
+        .find(|item| item.type_qname.ends_with(":Concept"))
+        .unwrap()
+        .entity_type_id;
+    let DispatchOutcome::Single(ResponseBody::EntityCreate(behaving)) = handle
+        .dispatch_op(
+            RequestBody::EntityCreate(brain_protocol::EntityCreateRequest {
+                entity_type_id: concept,
+                canonical_name: "Assistant".into(),
+                aliases: Vec::new(),
+                attributes_blob: Vec::new(),
+                session_id: 9,
+                request_id: [68; 16],
+                act_as: None,
+            }),
+            creator,
+            tracing::Span::none(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("ENTITY_CREATE answers an entity id");
+    };
+    let DispatchOutcome::Single(ResponseBody::StatementCreate(claim)) = handle
+        .dispatch_op(
+            RequestBody::StatementCreate(brain_protocol::StatementCreateRequest {
+                kind: brain_protocol::StatementKindWire::Preference,
+                subject: behaving.entity_id,
+                predicate: "brain:behavior_prefers".into(),
+                object: brain_protocol::StatementObjectWire::Value(
+                    brain_protocol::StatementValueWire::Text("use bullets".into()),
+                ),
+                confidence: 0.8,
+                evidence: brain_protocol::EvidenceRefWire::Inline(vec![inserted
+                    .memory_id
+                    .to_be_bytes()]),
+                extractor_id: 0,
+                valid_from_unix_nanos: 0,
+                valid_to_unix_nanos: 0,
+                event_at_unix_nanos: 0,
+                schema_version: 0,
+                session_id: 9,
+                request_id: [66; 16],
+                act_as: None,
+            }),
+            caller.clone(),
+            tracing::Span::none(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("STATEMENT_CREATE commits a claim of the generation");
+    };
+    let DispatchOutcome::Single(ResponseBody::MaterializeProcedural(block)) = handle
+        .dispatch_op(
+            RequestBody::MaterializeProcedural(brain_protocol::MaterializeProceduralRequest {
+                space_id: behaving.entity_id,
+                session_filter: None,
+                top_k: 0,
+                min_confidence: 0.0,
+                categories: Vec::new(),
+                request_id: [67; 16],
+                act_as: None,
+            }),
+            caller.clone(),
+            tracing::Span::none(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("an exact space's MATERIALIZE_PROCEDURAL answers its behaviors");
+    };
+    assert_eq!(block.statement_ids, [claim.statement_id]);
+    assert!(block.system_block.contains("use bullets"), "{block:?}");
+
+    let DispatchOutcome::Single(ResponseBody::SessionList(nil_sessions)) = handle
+        .dispatch_op(session_list, nil_caller.clone(), tracing::Span::none())
+        .await
+        .unwrap()
+    else {
+        panic!("a caller with no space lists the namespace store's sessions");
+    };
+    assert_eq!(nil_sessions.space_id, [0; 16]);
+    assert!(nil_sessions.sessions.is_empty());
+    let nil_plan = handle
+        .dispatch_op(plan, nil_caller, tracing::Span::none())
+        .await;
+    assert!(
+        !matches!(
+            &nil_plan,
+            Err(DispatchError::Op(OpError::ExactSpaceUnsupported(_)))
+        ),
+        "a caller with no space keeps the namespace route: {nil_plan:?}"
+    );
+
+    drop(handle);
+    tokio::task::spawn_blocking(move || joiner.join())
+        .await
+        .unwrap()
+        .unwrap();
+    let namespace = redb::Database::open(paths.metadata_db()).unwrap();
+    let txn = namespace.begin_read().unwrap();
+    let rows = match txn.open_table(brain_metadata::tables::session::SESSIONS_TABLE) {
+        Ok(table) => table.len().unwrap(),
+        Err(redb::TableError::TableDoesNotExist(_)) => 0,
+        Err(error) => panic!("{error}"),
+    };
+    assert_eq!(
+        rows, 0,
+        "a refused SESSION_CREATE writes no namespace-store session"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

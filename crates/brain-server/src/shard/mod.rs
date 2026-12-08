@@ -4056,20 +4056,6 @@ enum WalReplyDisposition {
 }
 
 /// The operation name a refused exact-space graph edit reports.
-fn graph_edit_name(request: &RequestBody) -> &'static str {
-    match request {
-        RequestBody::EntityUpdate(_) => "ENTITY_UPDATE",
-        RequestBody::EntityRename(_) => "ENTITY_RENAME",
-        RequestBody::EntityMerge(_) => "ENTITY_MERGE",
-        RequestBody::EntityUnmerge(_) => "ENTITY_UNMERGE",
-        RequestBody::EntityTombstone(_) => "ENTITY_TOMBSTONE",
-        RequestBody::EntityResolve(_) => "ENTITY_RESOLVE",
-        RequestBody::RelationSupersede(_) => "RELATION_SUPERSEDE",
-        RequestBody::RelationTombstone(_) => "RELATION_TOMBSTONE",
-        _ => "this graph edit",
-    }
-}
-
 fn native_transaction_id(request: &RequestBody) -> Option<[u8; 16]> {
     match request {
         RequestBody::Forget(request) => request.txn_id,
@@ -6413,7 +6399,16 @@ async fn shard_main_loop(
                 let cancellable = is_cancellable_read(&req);
                 admit_and_spawn(permit_rx.clone(), permit_tx.clone(), move || {
                     dispatch_reply(reply_tx, cancellable, "DispatchOp", async move {
-                        let authorized_ops = if let Some(txn_id) = native_transaction_id(&req) {
+                        // One decision per request: an exact space's request is
+                        // answered by its owner, buffered in its transaction,
+                        // served from namespace-wide state, or refused before any
+                        // store is touched.
+                        let route = brain_ops::NativeRoute::of(&req, caller.space_id);
+                        let transaction = match route {
+                            brain_ops::NativeRoute::Refused(_) => None,
+                            _ => native_transaction_id(&req),
+                        };
+                        let authorized_ops = if let Some(txn_id) = transaction {
                             let (authority, reader) = space_operations
                                 .clone()
                                 .authorize_transaction_request_with_reader(
@@ -6429,188 +6424,139 @@ async fn shard_main_loop(
                         } else {
                             (*ops).clone()
                         };
-                        let out = match *req {
-                            // A memory write outside a transaction, or a
-                            // claim, commits in the caller's exact generation
-                            // or not at all.
-                            single
-                                if brain_ops::NativeMemoryWrite::of(&single)
-                                    == brain_ops::NativeMemoryWrite::SingleOperation =>
-                            {
-                                match brain_ops::NativeSingleOperation::prepare(&caller, single) {
-                                    Ok(single) => space_operations
-                                        .single_operation(caller, single)
-                                        .await
-                                        .map(brain_ops::DispatchOutcome::single),
-                                    Err(error) => Err(error),
-                                }
+                        let out = match route {
+                            brain_ops::NativeRoute::Refused(refusal) => {
+                                Err(OpError::ExactSpaceUnsupported(refusal))
                             }
-                            claim
-                                if brain_ops::NativeMemoryWrite::of(&claim)
-                                    == brain_ops::NativeMemoryWrite::Claim =>
-                            {
-                                space_operations
-                                    .write_claim(caller, claim)
-                                    .await
-                                    .map(|response| brain_ops::DispatchOutcome::single(
-                                        brain_protocol::envelope::response::ResponseBody::StatementCreate(response),
-                                    ))
+                            brain_ops::NativeRoute::Transaction => {
+                                brain_ops::dispatch::dispatch(*req, caller, &authorized_ops).await
                             }
-                            graph
-                                if brain_ops::NativeMemoryWrite::of(&graph)
-                                    == brain_ops::NativeMemoryWrite::Graph =>
-                            {
-                                space_operations
-                                    .write_graph(caller, graph)
-                                    .await
-                                    .map(brain_ops::DispatchOutcome::single)
-                            }
-                            edit
-                                if brain_ops::NativeMemoryWrite::of(&edit)
-                                    == brain_ops::NativeMemoryWrite::Unsupported =>
-                            {
-                                Err(space_operations::SpaceOperations::refuse_graph_operation(
-                                    graph_edit_name(&edit),
-                                ))
-                            }
-                            // A read of the caller's memories, claims or graph
-                            // is answered by the caller's exact generation.
-                            read if brain_ops::NativeSpaceRead::serves(&read) => {
-                                match brain_ops::NativeSpaceRead::prepare(&caller, read) {
-                                    Ok(read) => space_operations
-                                        .read_space(caller, read)
-                                        .await
-                                        .map(brain_ops::DispatchOutcome::single),
-                                    Err(error) => Err(error),
-                                }
-                            }
-                            RequestBody::StatementSupersede(_) => Err(
-                                space_operations::SpaceOperations::refuse_statement_operation(
-                                    "STATEMENT_SUPERSEDE",
-                                ),
-                            ),
-                            RequestBody::SpaceDelete(_) if caller.space_id != brain_core::SpaceId::NIL => Err(
-                                space_operations::SpaceOperations::refuse_exact_space_operation(
-                                    "SPACE_DELETE",
-                                ),
-                            ),
-                            RequestBody::SessionDelete(_) if caller.space_id != brain_core::SpaceId::NIL => Err(
-                                space_operations::SpaceOperations::refuse_exact_space_operation(
-                                    "SESSION_DELETE",
-                                ),
-                            ),
-                            RequestBody::EncodeVectorDirect(_) if caller.space_id != brain_core::SpaceId::NIL => Err(
-                                space_operations::SpaceOperations::refuse_exact_space_operation(
-                                    "ENCODE_VECTOR_DIRECT",
-                                ),
-                            ),
-                            RequestBody::StatementTombstone(_) => Err(
-                                space_operations::SpaceOperations::refuse_statement_operation(
-                                    "STATEMENT_TOMBSTONE",
-                                ),
-                            ),
-                            RequestBody::StatementRetract(_) => Err(
-                                space_operations::SpaceOperations::refuse_statement_operation(
-                                    "STATEMENT_RETRACT",
-                                ),
-                            ),
-                            RequestBody::StatementVoid(_) => Err(
-                                space_operations::SpaceOperations::refuse_statement_operation(
-                                    "STATEMENT_VOID",
-                                ),
-                            ),
-                            RequestBody::StatementResolveConflict(_) => Err(
-                                space_operations::SpaceOperations::refuse_statement_operation(
-                                    "STATEMENT_RESOLVE_CONFLICT",
-                                ),
-                            ),
-                            RequestBody::StatementRetier(_) => Err(
-                                space_operations::SpaceOperations::refuse_statement_operation(
-                                    "STATEMENT_RETIER",
-                                ),
-                            ),
-                            RequestBody::Encode(request) => space_operations
-                                .encode(caller, request, &ops, writer)
-                                .await
-                                .map(|response| brain_ops::DispatchOutcome::single(
-                                    brain_protocol::envelope::response::ResponseBody::Encode(response),
-                                )),
-                            RequestBody::MemoryInspect(request) => space_operations
-                                .inspect(caller, request)
-                                .await
-                                .map(|response| brain_ops::DispatchOutcome::single(
-                                    brain_protocol::envelope::response::ResponseBody::MemoryInspect(response),
-                                )),
-                            RequestBody::QueryExplain(request) => space_operations
-                                .explain(
-                                    caller,
-                                    request,
-                                    query_deadline_at.expect("QUERY_EXPLAIN has a dispatch deadline"),
-                                )
-                                .await
-                                .map(|response| brain_ops::DispatchOutcome::single(
-                                    brain_protocol::envelope::response::ResponseBody::QueryExplain(response),
-                                )),
-                            RequestBody::Recall(request) => space_operations
-                                .recall(
-                                    caller,
-                                    request,
-                                    &authorized_ops,
-                                    query_deadline_at.expect("RECALL has a dispatch deadline"),
-                                )
-                                .await
-                                .map(|response| brain_ops::DispatchOutcome::single(
-                                    brain_protocol::envelope::response::ResponseBody::Recall(response),
-                                )),
-                            RequestBody::SpaceCreate(request) => space_operations
-                                .create(caller, request)
-                                .await
-                                .map(|response| brain_ops::DispatchOutcome::single(
-                                    brain_protocol::envelope::response::ResponseBody::SpaceCreate(response),
-                                )),
-                            RequestBody::TxnBegin(request) => space_operations
-                                .begin_transaction(caller, request, &ops.txn_store)
-                                .await
-                                .map(|response| brain_ops::DispatchOutcome::single(
-                                    brain_protocol::envelope::response::ResponseBody::TxnBegin(response),
-                                )),
-                            RequestBody::TxnCommit(request) => space_operations
-                                .commit_transaction(
-                                    caller,
-                                    request.txn_id,
-                                    Arc::clone(&ops.txn_store),
-                                )
-                                .await
-                                .map(|response| brain_ops::DispatchOutcome::single(
-                                    brain_protocol::envelope::response::ResponseBody::TxnCommit(response),
-                                )),
-                            RequestBody::TxnAbort(request) => space_operations
-                                .abort_transaction(
-                                    caller,
-                                    request.txn_id,
-                                    Arc::clone(&ops.txn_store),
-                                )
-                                .await
-                                .map(|response| brain_ops::DispatchOutcome::single(
-                                    brain_protocol::envelope::response::ResponseBody::TxnAbort(response),
-                                )),
-                            other => {
-                                let buffered_transaction_operation = matches!(
-                                    &other,
-                                    RequestBody::Forget(_)
-                                        | RequestBody::Link(_)
-                                        | RequestBody::Unlink(_)
-                                );
-                                if native_transaction_id(&other).is_some()
-                                    && !buffered_transaction_operation
-                                {
+                            brain_ops::NativeRoute::Namespace => {
+                                if native_transaction_id(&req).is_some() {
                                     Err(OpError::InvalidRequest(
                                         "this transaction operation has no exact-generation WAL representation".into(),
                                     ))
                                 } else {
-                                    brain_ops::dispatch::dispatch(other, caller, &authorized_ops).await
+                                    brain_ops::dispatch::dispatch(*req, caller, &authorized_ops).await
                                 }
                             }
+                            brain_ops::NativeRoute::Owner => match *req {
+                                // A memory write outside a transaction, or a
+                                // claim, commits in the caller's exact generation
+                                // or not at all.
+                                single
+                                    if brain_ops::NativeMemoryWrite::of(&single)
+                                        == brain_ops::NativeMemoryWrite::SingleOperation =>
+                                {
+                                    match brain_ops::NativeSingleOperation::prepare(&caller, single) {
+                                        Ok(single) => space_operations
+                                            .single_operation(caller, single)
+                                            .await
+                                            .map(brain_ops::DispatchOutcome::single),
+                                        Err(error) => Err(error),
+                                    }
+                                }
+                                claim
+                                    if brain_ops::NativeMemoryWrite::of(&claim)
+                                        == brain_ops::NativeMemoryWrite::Claim =>
+                                {
+                                    space_operations
+                                        .write_claim(caller, claim)
+                                        .await
+                                        .map(|response| brain_ops::DispatchOutcome::single(
+                                            brain_protocol::envelope::response::ResponseBody::StatementCreate(response),
+                                        ))
+                                }
+                                graph
+                                    if brain_ops::NativeMemoryWrite::of(&graph)
+                                        == brain_ops::NativeMemoryWrite::Graph =>
+                                {
+                                    space_operations
+                                        .write_graph(caller, graph)
+                                        .await
+                                        .map(brain_ops::DispatchOutcome::single)
+                                }
+                                // A read of the caller's memories, claims, graph or sessions
+                                // is answered by the caller's exact generation.
+                                read if brain_ops::NativeSpaceRead::serves(&read) => {
+                                    match brain_ops::NativeSpaceRead::prepare(&caller, read) {
+                                        Ok(read) => space_operations
+                                            .read_space(caller, read)
+                                            .await
+                                            .map(brain_ops::DispatchOutcome::single),
+                                        Err(error) => Err(error),
+                                    }
+                                }
+                                RequestBody::Encode(request) => space_operations
+                                    .encode(caller, request, &ops, writer)
+                                    .await
+                                    .map(|response| brain_ops::DispatchOutcome::single(
+                                        brain_protocol::envelope::response::ResponseBody::Encode(response),
+                                    )),
+                                RequestBody::MemoryInspect(request) => space_operations
+                                    .inspect(caller, request)
+                                    .await
+                                    .map(|response| brain_ops::DispatchOutcome::single(
+                                        brain_protocol::envelope::response::ResponseBody::MemoryInspect(response),
+                                    )),
+                                RequestBody::QueryExplain(request) => space_operations
+                                    .explain(
+                                        caller,
+                                        request,
+                                        query_deadline_at.expect("QUERY_EXPLAIN has a dispatch deadline"),
+                                    )
+                                    .await
+                                    .map(|response| brain_ops::DispatchOutcome::single(
+                                        brain_protocol::envelope::response::ResponseBody::QueryExplain(response),
+                                    )),
+                                RequestBody::Recall(request) => space_operations
+                                    .recall(
+                                        caller,
+                                        request,
+                                        &authorized_ops,
+                                        query_deadline_at.expect("RECALL has a dispatch deadline"),
+                                    )
+                                    .await
+                                    .map(|response| brain_ops::DispatchOutcome::single(
+                                        brain_protocol::envelope::response::ResponseBody::Recall(response),
+                                    )),
+                                RequestBody::SpaceCreate(request) => space_operations
+                                    .create(caller, request)
+                                    .await
+                                    .map(|response| brain_ops::DispatchOutcome::single(
+                                        brain_protocol::envelope::response::ResponseBody::SpaceCreate(response),
+                                    )),
+                                RequestBody::TxnBegin(request) => space_operations
+                                    .begin_transaction(caller, request, &ops.txn_store)
+                                    .await
+                                    .map(|response| brain_ops::DispatchOutcome::single(
+                                        brain_protocol::envelope::response::ResponseBody::TxnBegin(response),
+                                    )),
+                                RequestBody::TxnCommit(request) => space_operations
+                                    .commit_transaction(
+                                        caller,
+                                        request.txn_id,
+                                        Arc::clone(&ops.txn_store),
+                                    )
+                                    .await
+                                    .map(|response| brain_ops::DispatchOutcome::single(
+                                        brain_protocol::envelope::response::ResponseBody::TxnCommit(response),
+                                    )),
+                                RequestBody::TxnAbort(request) => space_operations
+                                    .abort_transaction(
+                                        caller,
+                                        request.txn_id,
+                                        Arc::clone(&ops.txn_store),
+                                    )
+                                    .await
+                                    .map(|response| brain_ops::DispatchOutcome::single(
+                                        brain_protocol::envelope::response::ResponseBody::TxnAbort(response),
+                                    )),
+                                other => Err(OpError::Internal(format!(
+                                    "{:?} has no exact space owner route",
+                                    other.opcode()
+                                ))),
+                            },
                         };
                         // Zero the arena slot only after a direct hard FORGET
                         // commits. The slot/version check prevents erasing a
@@ -8183,8 +8129,9 @@ mod tests {
             assert!(
                 matches!(
                     &refused,
-                    Err(DispatchError::Op(OpError::InvalidRequest(message)))
-                        if message.starts_with(name)
+                    Err(DispatchError::Op(OpError::ExactSpaceUnsupported(refusal)))
+                        if refusal.operation() == name
+                            && refusal.to_string().starts_with(name)
                 ),
                 "{name}: {refused:?}"
             );

@@ -22,6 +22,8 @@ use brain_planner::query::ExactRecallLoweringError;
 use brain_planner::{ExecError, PlanError, WriterError};
 use brain_storage::SpaceIdentity;
 
+use crate::native_route::ExactSpaceRefusal;
+
 /// Why a space refused a write as backpressure. Every cause answers
 /// [`ErrorCode::Overloaded`] with a retry hint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +74,12 @@ pub enum OpError {
     /// — malformed or invalid request.
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+
+    /// — a request no exact generation answers, refused before any store is
+    /// read or written. The client fixes it by not sending it for an exact
+    /// space.
+    #[error("invalid request: {0}")]
+    ExactSpaceUnsupported(ExactSpaceRefusal),
 
     /// — an invalid request whose offending input is known by name.
     ///
@@ -449,6 +457,7 @@ impl OpError {
     pub fn error_code(&self) -> ErrorCode {
         match self {
             Self::InvalidRequest(_)
+            | Self::ExactSpaceUnsupported(_)
             | Self::InvalidField { .. }
             | Self::TooManyMemories
             | Self::SchemaConflict { .. } => ErrorCode::InvalidRequest,
@@ -547,6 +556,7 @@ impl OpError {
             )),
             Self::ExecError(ExecError::WriterFailed(writer)) => writer_server_detail(writer),
             Self::InvalidRequest(_)
+            | Self::ExactSpaceUnsupported(_)
             | Self::InvalidField { .. }
             | Self::NotFound { .. }
             | Self::SupersessionChainCycle { .. }

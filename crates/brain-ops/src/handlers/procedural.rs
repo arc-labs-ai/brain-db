@@ -74,6 +74,30 @@ pub async fn handle_materialize_procedural(
     req: MaterializeProceduralRequest,
     ctx: &OpsContext,
 ) -> Result<MaterializeProceduralResponse, OpError> {
+    let rtxn = ctx
+        .executor
+        .tenant_store()?
+        .read_txn()
+        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
+    materialize_procedural_in(
+        &rtxn,
+        brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space),
+        req,
+    )
+}
+
+/// Materialize the behaviors `scope` stores, read from one transaction.
+/// An all-zero `space_id` names `scope`'s own space as the subject; rows of
+/// any other scope are never read.
+///
+/// # Errors
+/// `InvalidRequest` for a session filter or an out-of-range `top_k`,
+/// `min_confidence` or category; the store's error for a failed read.
+pub fn materialize_procedural_in(
+    rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
+    req: MaterializeProceduralRequest,
+) -> Result<MaterializeProceduralResponse, OpError> {
     // ── Validation ────────────────────────────────────────────────
     // Materialization serves the space's behaviors. Evidence sessions belong
     // to memories; requests for session-scoped behaviors are refused.
@@ -118,7 +142,7 @@ pub async fn handle_materialize_procedural(
     // SpaceId::NIL which won't have any procedural statements stored
     // against it — the renderer returns an empty block in that case.
     let space_bytes = if req.space_id == [0u8; 16] {
-        ctx.executor.caller_space.0.into_bytes()
+        scope.space_id_bytes
     } else {
         req.space_id
     };
@@ -136,12 +160,6 @@ pub async fn handle_materialize_procedural(
     };
 
     let (matched_rows, total_candidates) = {
-        let rtxn = ctx
-            .executor
-            .tenant_store()?
-            .read_txn()
-            .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-
         // Resolve the procedural predicates that exist in the registry.
         // Missing rows are skipped — they're a deployment-config story
         // (the operator hasn't seeded the system schema), not a
@@ -151,7 +169,7 @@ pub async fn handle_materialize_procedural(
             if !category_matches(name, categories_set) {
                 continue;
             }
-            match predicate_lookup_by_qname(&rtxn, DeclScope::base(BEHAVIOR_NAMESPACE), name)
+            match predicate_lookup_by_qname(rtxn, DeclScope::base(BEHAVIOR_NAMESPACE), name)
                 .map_err(OpError::from)?
             {
                 Some(p) => {
@@ -194,15 +212,7 @@ pub async fn handle_materialize_procedural(
                 // sort + cap across the union below.
                 limit: TOP_K_MAX as usize,
             };
-            let rows = statement_list(
-                &rtxn,
-                brain_metadata::RowScope::new(
-                    ctx.executor.caller_namespace,
-                    ctx.executor.caller_space,
-                ),
-                &filter,
-            )
-            .map_err(OpError::from)?;
+            let rows = statement_list(rtxn, scope, &filter).map_err(OpError::from)?;
             for row in rows {
                 if row.tombstoned {
                     continue;
@@ -237,7 +247,7 @@ pub async fn handle_materialize_procedural(
         for s in hits {
             let predicate_name = match procedural_ids.get(&s.predicate) {
                 Some(name) => name.clone(),
-                None => match predicate_get(&rtxn, s.predicate).map_err(OpError::from)? {
+                None => match predicate_get(rtxn, s.predicate).map_err(OpError::from)? {
                     Some(p) => p.name,
                     None => continue,
                 },
@@ -702,6 +712,40 @@ mod handler_tests {
             assert_eq!(category.statement_ids, vec![ids[1]]);
             assert_eq!(category.total_candidates, 1);
             assert!(!category.trimmed_by_budget);
+        });
+    }
+
+    #[test]
+    fn materialize_procedural_in_reads_only_its_own_scope() {
+        run_in_glommio(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let fixture = keyed_ops_context_for_tests(Arc::new(NoEmbedding), dir.path());
+            let ids = seed_behaviors(&fixture.ctx);
+            let store = fixture.ctx.executor.tenant_store().unwrap();
+            let rtxn = store.read_txn().unwrap();
+            let own = RowScope::new(
+                fixture.ctx.executor.caller_namespace,
+                fixture.ctx.executor.caller_space,
+            );
+            let response = materialize_procedural_in(&rtxn, own, request()).unwrap();
+            assert_eq!(response.statement_ids, ids);
+
+            let sibling = RowScope::new(
+                fixture.ctx.executor.caller_namespace,
+                brain_core::SpaceId::from([0x5a; 16]),
+            );
+            let mut req = request();
+            req.space_id = fixture.ctx.executor.caller_space.0.into_bytes();
+            let foreign = materialize_procedural_in(&rtxn, sibling, req).unwrap();
+            assert!(foreign.statement_ids.is_empty());
+            assert_eq!(foreign.total_candidates, 0);
+
+            let mut req = request();
+            req.top_k = TOP_K_MAX + 1;
+            assert!(matches!(
+                materialize_procedural_in(&rtxn, own, req),
+                Err(OpError::InvalidRequest(_))
+            ));
         });
     }
 }

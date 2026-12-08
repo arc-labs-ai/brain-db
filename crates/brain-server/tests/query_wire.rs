@@ -621,36 +621,31 @@ async fn query_explain_enforces_effective_scope() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn query_trace_returns_execution_block() {
+async fn query_trace_is_refused_on_an_exact_space() {
     let server = start(1).await;
     let mut client = TcpStream::connect(server.data_plane_addr)
         .await
         .expect("connect");
     complete_handshake(&mut client, &server.token).await;
 
-    let (opcode, body) = round_trip(
-        &mut client,
-        1,
-        RequestBody::QueryTrace(QueryTraceRequest {
-            query: text_only_query("budget pushback"),
-            act_as: None,
-        }),
-    )
-    .await;
-    assert_eq!(opcode, Opcode::QueryTraceResp.as_u16());
-    match body {
-        ResponseBody::QueryTrace(r) => {
-            assert!(r.trace_text.contains("PLAN:"));
-            assert!(
-                r.trace_text.contains("EXECUTION:"),
-                "trace text should contain EXECUTION block — got: {}",
-                r.trace_text,
-            );
-            assert!(r.trace_text.contains("TOTAL LATENCY"));
-            assert!(r.total_latency_ms >= 0.0);
-        }
-        other => panic!("expected QueryTraceResp, got {other:?}"),
-    }
+    let error = expect_error(
+        round_trip(
+            &mut client,
+            1,
+            RequestBody::QueryTrace(QueryTraceRequest {
+                query: text_only_query("budget pushback"),
+                act_as: None,
+            }),
+        )
+        .await,
+        ErrorCodeWire::InvalidArgument,
+    );
+    assert!(
+        error
+            .message
+            .contains("QUERY_TRACE is not supported on an exact space"),
+        "{error:?}"
+    );
 
     server.stop().await;
 }
