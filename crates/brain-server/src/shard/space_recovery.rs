@@ -11,6 +11,7 @@ use brain_metadata::{
     read_space_derivation_receipt, read_space_encode_receipt,
     recovery::memory::{SpaceRangeRefusal, SpaceTransactionEffects},
     select_active_space,
+    space_stats::StatsReconcile,
     tables::{
         extraction_queue::EXTRACTION_QUEUE_TABLE, memory::MEMORIES_TABLE,
         statement::STATEMENTS_TABLE,
@@ -273,11 +274,15 @@ impl SpaceRecovery {
         self.ensure_owner(stores, range.identity, range.namespace, last)
             .map_err(|source| refused(last, source))?;
         let mut current = self.current.borrow_mut();
-        current
+        let generation = current
             .as_mut()
-            .expect("ensure_owner installs the exact generation")
+            .expect("ensure_owner installs the exact generation");
+        generation
             .verify_range(&range)
-            .map_err(|refusal| refused(refusal.lsn(), refusal.into_source()))
+            .map_err(|refusal| refused(refusal.lsn(), refusal.into_source()))?;
+        generation
+            .reconcile_stats()
+            .map_err(|source| refused(last, source))
     }
 
     /// Replays one standalone claim into the generation that owns it. The
@@ -655,6 +660,21 @@ impl ReplayGeneration {
                 transaction,
             )?,
         };
+        Ok(())
+    }
+
+    /// Bring the space's stats index into line with its verified rows. A
+    /// rebuild is a repair: one WARN naming the space.
+    fn reconcile_stats(&self) -> Result<(), MetadataSinkError> {
+        let outcome = self.pin.reconcile_space_stats(&self.db, self.namespace)?;
+        if outcome == StatsReconcile::Rebuilt {
+            tracing::warn!(
+                target: "brain_server::shard",
+                namespace = self.namespace.raw(),
+                space = %self.pin.identity().space().0,
+                "space stats rebuilt from memory rows",
+            );
+        }
         Ok(())
     }
 

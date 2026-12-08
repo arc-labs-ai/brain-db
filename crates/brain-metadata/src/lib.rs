@@ -49,6 +49,7 @@ mod space_forget_cascade;
 mod space_placement;
 mod space_repair_journal;
 pub mod space_schema;
+pub mod space_stats;
 mod space_txn_receipt;
 pub mod space_usage;
 pub mod statement;

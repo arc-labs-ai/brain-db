@@ -157,6 +157,8 @@ pub enum SpacePurgeError {
     Storage(#[from] redb::StorageError),
     #[error("redb table error: {0}")]
     Table(#[from] redb::TableError),
+    #[error("space stats: {0}")]
+    Stats(#[from] crate::space_stats::SpaceStatsError),
     #[error("memory vector pointer: {0}")]
     VectorPointer(#[from] crate::tables::vector_pointer::VectorPointerOpError),
     #[error("hype vectors: {0}")]
@@ -283,6 +285,10 @@ pub fn space_purge(
     report.entities = purge_entities(wtxn, space_id, &entity_ids)?;
 
     purge_scoped_indexes(wtxn, namespace_id, space_id)?;
+    crate::space_stats::purge_space_stats(
+        wtxn,
+        crate::tables::scope::RowScope::from_bytes(namespace_id, space_id),
+    )?;
     purge_audit_trail(wtxn, namespace_id, space_id)?;
     purge_fingerprints(wtxn, space_id)?;
     report.declarations = purge_declarations(wtxn, namespace_id, space_id)?;
@@ -2293,6 +2299,55 @@ mod tests {
         .expect("purge");
         wtxn.commit().expect("commit purge");
         report
+    }
+
+    #[test]
+    fn purge_drops_space_stats() {
+        use crate::space_stats::{record_transition, StatsBudget, StatsImage, SPACE_STATS_TABLE};
+
+        let (_dir, db) = open_db();
+        let ns = 10;
+        let (doomed, sibling) = ([1; 16], [2; 16]);
+        let wtxn = db.write_txn().expect("write txn");
+        for (slot, space) in [(1, doomed), (2, sibling)] {
+            space_create(&wtxn, db.space_keys(), ns, space, "s".into(), T0, None)
+                .expect("create space");
+            let row = MemoryMetadata::new_active(
+                MemoryId::pack(ns, slot, 1),
+                NamespaceId::from(ns),
+                SpaceId::from(space),
+                SessionId(4),
+                slot,
+                1,
+                None,
+                brain_core::TrustTier::Observed,
+                MemoryKind::Episodic,
+                [0; 16],
+                0.5,
+                0,
+                T0,
+            );
+            record_transition(
+                &wtxn,
+                &StatsBudget::PER_SPACE,
+                None,
+                Some(StatsImage::of(&row)),
+            )
+            .expect("stats");
+        }
+        wtxn.commit().expect("commit seed");
+
+        purge(&db, ns, doomed);
+
+        let rtxn = db.read_txn().expect("read txn");
+        let stats = rtxn.open_table(SPACE_STATS_TABLE).unwrap();
+        let spaces: Vec<[u8; 16]> = stats
+            .iter()
+            .unwrap()
+            .map(|entry| entry.unwrap().0.value().1)
+            .collect();
+        // The sibling keeps its header, three cardinalities and three containers.
+        assert_eq!(spaces, vec![sibling; 7]);
     }
 
     #[test]

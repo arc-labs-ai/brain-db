@@ -9,6 +9,7 @@ use redb::ReadableTable;
 use crate::cascade::DEFAULT_CASCADE_CONFIDENCE_THRESHOLD;
 use crate::db::MetadataDb;
 use crate::registry::{drop_session_memory, drop_space_memory};
+use crate::space_stats::{record_transition, StatsBudget, StatsImage};
 use crate::statement::evidence::{
     read_statement_evidence_entries_w, remove_evidence_memory, rescore_after_evidence_removal,
 };
@@ -57,12 +58,14 @@ impl MetadataDb {
                         row.space_id_bytes,
                         row.session_id,
                         row.is_active(),
+                        StatsImage::of(&row),
                     )
                 });
                 mems.remove(&key).map_err(transient)?;
                 scope
             };
-            if let Some((namespace_id, space_id_bytes, session_id, was_active)) = scope {
+            if let Some((namespace_id, space_id_bytes, session_id, was_active, image)) = scope {
+                record_transition(&wtxn, &StatsBudget::PER_SPACE, Some(image), None)?;
                 memory_scope_index_remove(&wtxn, namespace_id, space_id_bytes, key)
                     .map_err(transient)?;
                 drop_space_memory(&wtxn, namespace_id, space_id_bytes, was_active)

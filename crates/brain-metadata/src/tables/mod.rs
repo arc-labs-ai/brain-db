@@ -189,6 +189,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     use worker_checkpoints::WORKER_CHECKPOINTS_TABLE;
 
     let _ = wtxn.open_table(SPACES_TABLE)?;
+    crate::space_stats::materialize(wtxn)?;
     let _ = wtxn.open_table(MEMORY_VECTOR_POINTERS_TABLE)?;
     vector_pointer::materialize_vector_placement_tables(wtxn)?;
     let _ = wtxn.open_table(EXTRACTOR_AUDIT_TABLE)?;

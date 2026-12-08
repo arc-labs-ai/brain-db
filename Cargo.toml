@@ -144,6 +144,8 @@ jsonschema = { version = "0.18", default-features = false }
 
 # Storage / indexing
 redb = "5"
+# Per-space stats: one roaring container per (dimension, key, slot >> 16) row.
+roaring = { version = "0.11.4", default-features = false, features = ["std"] }
 hnsw_rs = "0.3"
 # Lexical retrieval. We opt out of the default
 # `stopwords` feature because the retrieval contract binds "no stop-word

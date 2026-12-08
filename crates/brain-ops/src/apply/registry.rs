@@ -33,6 +33,7 @@ fn space_purge_err(e: SpacePurgeError) -> ApplyError {
         | SpacePurgeError::Residency(_)
         | SpacePurgeError::Storage(_)
         | SpacePurgeError::Table(_)
+        | SpacePurgeError::Stats(_)
         | SpacePurgeError::VectorPointer(_)
         | SpacePurgeError::Hype(_)
         | SpacePurgeError::StatementQuestion(_)

@@ -62,6 +62,7 @@ use {
 };
 
 use crate::db::MetadataDb;
+use crate::space_stats::{record_transition, StatsBudget, StatsImage};
 use crate::tables::edge::{self, zero_disambiguator, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::entity_mention::{SubjectDataKeys, SubjectId};
 use crate::tables::fingerprint::{
@@ -1988,13 +1989,20 @@ impl MetadataDb {
                 ));
             }
         }
-        let memory_is_new = {
+        let displaced = {
             let mut t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
             let displaced = t
                 .insert(&memory_id.to_be_bytes(), &mem)
                 .map_err(transient)?;
-            displaced.is_none()
+            displaced.map(|row| StatsImage::of(&row.value()))
         };
+        let memory_is_new = displaced.is_none();
+        record_transition(
+            wtxn,
+            &StatsBudget::PER_SPACE,
+            displaced,
+            Some(StatsImage::of(&mem)),
+        )?;
 
         copy_encode_text(wtxn, memory_id, row_subject.is_some(), sealed_text)?;
         // idempotency — populated from the WAL payload so a retry
@@ -2395,8 +2403,15 @@ impl MetadataDb {
                 } else {
                     SpaceMemoryState::SoftForgotten
                 };
+                let before = StatsImage::of(&mem);
                 transition.apply(&mut mem);
                 t.insert(&key, &mem).map_err(transient)?;
+                record_transition(
+                    wtxn,
+                    &StatsBudget::PER_SPACE,
+                    Some(before),
+                    Some(StatsImage::of(&mem)),
+                )?;
                 if was_active {
                     crate::registry::tombstone_space_memory(
                         wtxn,
@@ -2655,9 +2670,16 @@ impl MetadataDb {
                         };
                         let was_active = mem.flags & flags::ACTIVE != 0;
                         restored = !was_active;
+                        let before = StatsImage::of(&mem);
                         mem.flags |= flags::ACTIVE;
                         mem.tombstoned_at_unix_nanos = None;
                         t.insert(&key, &mem).map_err(transient)?;
+                        record_transition(
+                            wtxn,
+                            &StatsBudget::PER_SPACE,
+                            Some(before),
+                            Some(StatsImage::of(&mem)),
+                        )?;
                         if !was_active {
                             crate::registry::restore_space_memory(
                                 wtxn,
@@ -2757,8 +2779,15 @@ impl MetadataDb {
                 let mut t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
                 let existing = t.get(&key).map_err(transient)?.map(|a| a.value());
                 if let Some(mut mem) = existing {
+                    let before = StatsImage::of(&mem);
                     mem.kind = memory_kind_to_u8(p.new_kind);
                     t.insert(&key, &mem).map_err(transient)?;
+                    record_transition(
+                        &wtxn,
+                        &StatsBudget::PER_SPACE,
+                        Some(before),
+                        Some(StatsImage::of(&mem)),
+                    )?;
                 }
             }
             // No RequestId in UpdateKindPayload — skip idempotency table.
@@ -2796,6 +2825,7 @@ impl MetadataDb {
                             mem.session_id,
                             mem.memory_id_bytes,
                         );
+                        let before = StatsImage::of(&mem);
                         mem.session_id = p.new_session_id.raw();
                         let new_key = space_timeline_key(
                             mem.namespace_id,
@@ -2805,6 +2835,12 @@ impl MetadataDb {
                             mem.memory_id_bytes,
                         );
                         t.insert(&key, &mem).map_err(transient)?;
+                        record_transition(
+                            &wtxn,
+                            &StatsBudget::PER_SPACE,
+                            Some(before),
+                            Some(StatsImage::of(&mem)),
+                        )?;
                         Some((old_key, new_key))
                     }
                     None => None,

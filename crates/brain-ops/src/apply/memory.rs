@@ -5,6 +5,7 @@
 use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId};
 use brain_metadata::extraction::queue::ExtractionQueueError;
 use brain_metadata::registry::RegistryError;
+use brain_metadata::space_stats::{record_transition, SpaceStatsError, StatsBudget, StatsImage};
 use brain_metadata::tables::memory::{
     space_timeline_key, MemoryMetadata, MemoryScopeIndexError, MEMORIES_BY_SPACE_TIMELINE_TABLE,
     MEMORIES_TABLE,
@@ -96,12 +97,16 @@ pub fn apply_upsert_memory(
 
     // Memory row.
     let memory_is_new = {
+        let after = StatsImage::of(&row);
         let mut memories_t = wtxn
             .open_table(MEMORIES_TABLE)
             .map_err(|e| ApplyError::storage("open MEMORIES", &e))?;
         let displaced = memories_t
             .insert(&id.to_be_bytes(), row)
-            .map_err(|e| ApplyError::storage("MEMORIES insert", &e))?;
+            .map_err(|e| ApplyError::storage("MEMORIES insert", &e))?
+            .map(|old| StatsImage::of(&old.value()));
+        drop(memories_t);
+        record_stats(wtxn, displaced, after)?;
         displaced.is_none()
     };
 
@@ -326,12 +331,16 @@ pub fn apply_tombstone_memory(
 
     // Persist the tombstone-stamped row.
     {
+        let after = StatsImage::of(&row);
         let mut memories_t = wtxn
             .open_table(MEMORIES_TABLE)
             .map_err(|e| ApplyError::storage("open MEMORIES", &e))?;
-        memories_t
+        let displaced = memories_t
             .insert(&id.to_be_bytes(), row)
-            .map_err(|e| ApplyError::storage("MEMORIES insert (tombstone)", &e))?;
+            .map_err(|e| ApplyError::storage("MEMORIES insert (tombstone)", &e))?
+            .map(|old| StatsImage::of(&old.value()));
+        drop(memories_t);
+        record_stats(wtxn, displaced, after)?;
     }
     if was_active {
         brain_metadata::registry::tombstone_space_memory(wtxn, namespace_id, space_bytes).map_err(
@@ -495,12 +504,32 @@ fn write_memory(
     id: MemoryId,
     row: MemoryMetadata,
 ) -> Result<(), ApplyError> {
+    let after = StatsImage::of(&row);
     let mut t = wtxn
         .open_table(MEMORIES_TABLE)
         .map_err(|e| ApplyError::storage("open MEMORIES", &e))?;
-    t.insert(&id.to_be_bytes(), row)
-        .map_err(|e| ApplyError::storage("MEMORIES insert", &e))?;
-    Ok(())
+    let displaced = t
+        .insert(&id.to_be_bytes(), row)
+        .map_err(|e| ApplyError::storage("MEMORIES insert", &e))?
+        .map(|old| StatsImage::of(&old.value()));
+    drop(t);
+    record_stats(wtxn, displaced, after)
+}
+
+/// Move the memory's slot between its space's stats bitmaps in the same
+/// transaction as the row write.
+fn record_stats(
+    wtxn: &WriteTransaction,
+    before: Option<StatsImage>,
+    after: StatsImage,
+) -> Result<(), ApplyError> {
+    record_transition(wtxn, &StatsBudget::PER_SPACE, before, Some(after)).map_err(|e| match e {
+        SpaceStatsError::Storage(_)
+        | SpaceStatsError::Table(_)
+        | SpaceStatsError::Transaction(_)
+        | SpaceStatsError::Commit(_) => ApplyError::storage_opaque("space stats", e),
+        other => ApplyError::Metadata(other.to_string()),
+    })
 }
 
 fn space_id_bytes(a: SpaceId) -> [u8; 16] {
