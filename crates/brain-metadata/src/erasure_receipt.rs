@@ -505,11 +505,30 @@ fn storage<E: std::fmt::Display>(what: &str, error: E) -> ReceiptError {
 }
 
 impl ReceiptLog {
-    /// Create or open the receipt chain, refusing an unstamped non-empty file or a stale format.
+    /// The page cache one namespace's chain grows to before redb evicts. A
+    /// chain is opened for one append or one verification and closed after
+    /// it, and an append touches the head and the pages it writes, so 256 KiB
+    /// — sixty-four pages — holds every page one operation reads.
+    pub const CACHE_BYTES: usize = 256 * 1024;
+
+    /// Create or open the receipt chain with [`Self::CACHE_BYTES`] of page
+    /// cache, refusing an unstamped non-empty file or a stale format.
     ///
     /// # Errors
     /// Returns [`ReceiptError::Format`] for a missing or unsupported stamp on a non-empty chain, [`ReceiptError::Io`] for filesystem faults, and [`ReceiptError::Storage`] for redb faults.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ReceiptError> {
+        Self::open_with_cache(path, Self::CACHE_BYTES)
+    }
+
+    /// Create or open the receipt chain with `cache_bytes` of page cache, on
+    /// the same terms as [`Self::open`].
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_with_cache(
+        path: impl AsRef<Path>,
+        cache_bytes: usize,
+    ) -> Result<Self, ReceiptError> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|source| ReceiptError::Io {
@@ -517,7 +536,10 @@ impl ReceiptLog {
                 source,
             })?;
         }
-        let db = Database::create(&path).map_err(|e| storage("opening database", e))?;
+        let db = Database::builder()
+            .set_cache_size(cache_bytes)
+            .create(&path)
+            .map_err(|e| storage("opening database", e))?;
         let stamped = {
             let txn = db.begin_read().map_err(|e| storage("beginning read", e))?;
             match txn.open_table(RECEIPT_META_TABLE) {
@@ -1010,6 +1032,38 @@ mod tests {
         assert!(text.contains("provider endpoints: not stated"));
         assert!(!text.contains("provider endpoints: none"), "an unstated endpoint set must not render as an empty one: nobody told the receipt, which is a different claim from no endpoint holding a copy");
     }
+    /// The chain's page cache is the one redb enforces: a cache far below
+    /// the workload evicts, and the same workload at redb's default does not.
+    #[test]
+    fn the_configured_cache_is_the_one_redb_enforces() {
+        use crate::page_cache::eviction_probe;
+        const TINY: usize = 64 * 1024;
+        const WORKLOAD: u64 = 2 * 1024 * 1024;
+        let dir = tempdir().unwrap();
+        let log =
+            ReceiptLog::open_with_cache(dir.path().join(ERASURE_RECEIPTS_FILE), TINY).unwrap();
+        assert_eq!(
+            eviction_probe::control_evictions(&dir.path().join("control.redb"), WORKLOAD),
+            0
+        );
+        assert!(eviction_probe::evictions_after_writing(&log.db, WORKLOAD) > 0);
+    }
+
+    /// `open` passes [`ReceiptLog::CACHE_BYTES`]: a workload eight times that
+    /// size evicts through it.
+    #[test]
+    fn open_runs_with_the_documented_cache() {
+        use crate::page_cache::eviction_probe;
+        const { assert!(ReceiptLog::CACHE_BYTES < 1024 * 1024 * 1024) };
+        let (dir, log, _signer) = log();
+        let workload = 8 * ReceiptLog::CACHE_BYTES as u64;
+        assert_eq!(
+            eviction_probe::control_evictions(&dir.path().join("control.redb"), workload),
+            0
+        );
+        assert!(eviction_probe::evictions_after_writing(&log.db, workload) > 0);
+    }
+
     #[test]
     fn the_head_of_an_empty_chain_is_the_genesis_position() {
         let (_d, log, _signer) = log();

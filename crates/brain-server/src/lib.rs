@@ -336,6 +336,24 @@ pub fn run() -> ExitCode {
         );
     }
 
+    // Every consumer this boot sizes reserves its bytes against one budget
+    // over the sensed ceiling, and a ceiling that cannot hold them refuses the
+    // boot naming the consumer. The grants are held until the process exits.
+    let boot_memory = match machine::reserve_boot_memory(available, brain_core::bounds::active()) {
+        Ok(memory) => memory,
+        Err(refusal) => {
+            tracing::error!(
+                consumer = refusal.consumer().as_str(),
+                requested_bytes = refusal.requested(),
+                available_bytes = refusal.available(),
+                "refusing to start: this machine cannot hold the memory its sized consumers \
+                 would reach"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    boot_memory.log_summary();
+
     // The per-space graphs divide one budget per shard. A machine that would
     // not say what it has runs on the fallback, and the retriever raises any
     // budget too small to hold a single graph-bearing space.
@@ -391,7 +409,9 @@ pub fn run() -> ExitCode {
             available_bytes = available,
             "embedding cache sized against this machine"
         );
-        linux_main::run(cfg, embed_cache, log_handle, config_path, boot_started)
+        let exit = linux_main::run(cfg, embed_cache, log_handle, config_path, boot_started);
+        drop(boot_memory);
+        exit
     }
 
     #[cfg(not(target_os = "linux"))]

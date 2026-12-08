@@ -33,6 +33,58 @@ pub fn llm_cache_bytes() -> usize {
     usize::try_from(brain_core::bounds::active().llm_page_cache_bytes).unwrap_or(usize::MAX)
 }
 
+/// Drives pages through a store's redb cache and reads redb's own eviction
+/// counter, so a store's test can prove the size it opened with is the size
+/// redb enforces. The counter is behind redb's `cache_metrics` feature, which
+/// this crate enables for its test build only.
+#[cfg(test)]
+pub mod eviction_probe {
+    use redb::{Database, ReadableDatabase, TableDefinition};
+
+    /// Scratch table written beside the store's own tables.
+    const BALLAST: TableDefinition<u64, &[u8]> = TableDefinition::new("cache_probe_ballast");
+
+    /// One redb page per row.
+    const ROW_BYTES: usize = 4096;
+    const ROWS_PER_BATCH: u64 = 256;
+
+    /// Write `bytes` of ballast through `db` in committed batches and return
+    /// how many pages redb evicted while doing it.
+    ///
+    /// # Panics
+    /// On any redb fault: this is a test fixture.
+    #[must_use]
+    pub fn evictions_after_writing(db: &Database, bytes: u64) -> u64 {
+        let rows = bytes.div_ceil(ROW_BYTES as u64);
+        let before = db.cache_stats().evictions();
+        let mut key = 0;
+        while key < rows {
+            let wtxn = db.begin_write().expect("begin write");
+            {
+                let mut table = wtxn.open_table(BALLAST).expect("open ballast");
+                for _ in 0..ROWS_PER_BATCH.min(rows - key) {
+                    let value = [u8::try_from(key % 251).expect("fits a byte"); ROW_BYTES];
+                    table.insert(key, value.as_slice()).expect("insert");
+                    key += 1;
+                }
+            }
+            wtxn.commit().expect("commit");
+        }
+        db.cache_stats().evictions() - before
+    }
+
+    /// The same ballast through a database at redb's unconfigured 1 GiB:
+    /// the control that proves the workload alone does not evict.
+    ///
+    /// # Panics
+    /// On any redb fault: this is a test fixture.
+    #[must_use]
+    pub fn control_evictions(path: &std::path::Path, bytes: u64) -> u64 {
+        let db = Database::create(path).expect("open control");
+        evictions_after_writing(&db, bytes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

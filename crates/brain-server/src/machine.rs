@@ -43,36 +43,36 @@ pub const DERIVATION_MEMORY_PERCENT: u64 = 10;
 /// ring size, and a process under it cannot bring up a single shard.
 pub const MIN_LOCKED_MEMORY_BYTES: u64 = 512 * 1024;
 
-/// The share of the sensed ceiling the metadata page caches may occupy, summed
-/// over every shard.
+/// The share of the sensed ceiling every redb page cache in the process may
+/// occupy together: each shard's metadata database and LLM response database,
+/// split by [`metadata_cache_share_for`] and [`llm_cache_share_for`].
 ///
-/// Fifteen percent — half as much again as derivation's tenth, and for the
-/// opposite reason. A redb page cache is not a reservation: redb allocates
-/// nothing at open and grows the cache as pages are touched, so this figure is
-/// the point at which eviction starts rather than a block of memory taken out
-/// of circulation. On a machine larger than the data it will never be reached;
-/// on a machine smaller than the data it is the only thing that stops the
-/// cache growing until the kernel intervenes. That asymmetry — costs nothing
-/// when generous, saves the process when tight — is what earns it the larger
-/// share. Derivation's tenth has to be reserved whether or not it is used,
-/// because admission hands it out in advance.
+/// Twenty percent — twice derivation's tenth, and for the opposite reason. A
+/// redb page cache is not a reservation: redb allocates nothing at open and
+/// grows the cache as pages are touched, so this figure is the point at which
+/// eviction starts rather than a block of memory taken out of circulation. On
+/// a machine larger than the data it will never be reached; on a machine
+/// smaller than the data it is the only thing that stops the cache growing
+/// until the kernel intervenes. That asymmetry — costs nothing when generous,
+/// saves the process when tight — is what earns it the larger share.
+/// Derivation's tenth has to be reserved whether or not it is used, because
+/// admission hands it out in advance.
 ///
-/// Fifteen percent is the *process* allowance; each shard opens its own
-/// metadata database and receives this divided by the shard count. Nine shards
-/// in a 512 MiB container get ~8.5 MiB each, which is what redb's unconfigured
-/// 1 GiB per shard was really asking the kernel for.
-pub const METADATA_CACHE_MEMORY_PERCENT: u64 = 15;
-
-/// The share of the sensed ceiling the LLM response caches may occupy, summed
-/// over every shard.
+/// Three quarters go to the metadata caches and one quarter to the LLM
+/// response caches. The LLM response database is consulted once per derivation
+/// and a miss costs an LLM round trip already measured in seconds, so the
+/// marginal value of a larger cache is small where the metadata cache's is
+/// large. Each half is divided by the shard count, because every shard opens
+/// one of each: nine shards in a 512 MiB container get ~8.5 MiB of metadata
+/// cache each, which is what redb's unconfigured 1 GiB per shard was really
+/// asking the kernel for.
 ///
-/// A third of what the metadata cache gets. This database is consulted once per
-/// derivation and a miss costs an LLM round trip already measured in seconds,
-/// so the marginal value of a larger cache is small where the metadata cache's
-/// is large. It is sized at all only because it is the *other* database every
-/// shard opens, and an unsized one beside a sized one would leave the
-/// per-shard multiplication only half fixed.
-pub const LLM_CACHE_MEMORY_PERCENT: u64 = 5;
+/// The stores that open with a fixed cache — [`brain_metadata::ApiKeyDb`],
+/// [`brain_metadata::erasure_receipt::ReceiptLog`], and the per-namespace
+/// aid and credential stores — are not carved from this share: each carries
+/// its own documented constant, and [`reserve_boot_memory`] reserves them
+/// beside it.
+pub const REDB_CACHE_MEMORY_PERCENT: u64 = 20;
 
 /// The share of the sensed ceiling the lexical index writers may occupy,
 /// summed over every writer in the process.
@@ -173,8 +173,7 @@ pub const MIN_EMBED_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 /// compile time rather than discovered under memory pressure.
 const _: () = assert!(
     DERIVATION_MEMORY_PERCENT
-        + METADATA_CACHE_MEMORY_PERCENT
-        + LLM_CACHE_MEMORY_PERCENT
+        + REDB_CACHE_MEMORY_PERCENT
         + TEXT_WRITER_HEAP_MEMORY_PERCENT
         + EMBED_CACHE_MEMORY_PERCENT
         + SPACE_GRAPH_MEMORY_PERCENT
@@ -260,14 +259,21 @@ fn share_for(available_bytes: Option<u64>, percent: u64) -> Option<u64> {
 /// box too small for the fraction to clear the floor.
 #[must_use]
 pub fn metadata_cache_share_for(available_bytes: Option<u64>) -> Option<u64> {
-    share_for(available_bytes, METADATA_CACHE_MEMORY_PERCENT)
+    redb_cache_share_for(available_bytes).map(|share| share / 4 * 3)
 }
 
 /// The LLM response page caches' share, on the same terms, floored at
 /// [`brain_core::bounds::MIN_LLM_PAGE_CACHE_BYTES`].
 #[must_use]
 pub fn llm_cache_share_for(available_bytes: Option<u64>) -> Option<u64> {
-    share_for(available_bytes, LLM_CACHE_MEMORY_PERCENT)
+    redb_cache_share_for(available_bytes).map(|share| share / 4)
+}
+
+/// Bytes every machine-sized redb page cache may occupy together: the
+/// metadata and LLM response caches of every shard.
+#[must_use]
+pub fn redb_cache_share_for(available_bytes: Option<u64>) -> Option<u64> {
+    share_for(available_bytes, REDB_CACHE_MEMORY_PERCENT)
 }
 
 /// Bytes the lexical index writers may occupy, summed over every writer in
@@ -290,6 +296,111 @@ pub fn text_writer_heap_share_for(available_bytes: Option<u64>) -> Option<u64> {
 #[must_use]
 pub fn space_graph_share_for(available_bytes: Option<u64>) -> Option<u64> {
     share_for(available_bytes, SPACE_GRAPH_MEMORY_PERCENT)
+}
+
+/// Every machine-derived consumer's reservation against the process's
+/// [`brain_core::MemoryBudget`], held for the life of the process.
+///
+/// Built once at boot from the sensed ceiling and the resolved sizing table.
+/// Each grant returns its bytes when this value drops, at shutdown.
+#[derive(Debug)]
+pub struct BootMemory {
+    budget: brain_core::MemoryBudget,
+    grants: Vec<brain_core::CacheGrant>,
+}
+
+impl BootMemory {
+    /// Bytes every boot reservation holds together.
+    #[must_use]
+    pub fn reserved_bytes(&self) -> u64 {
+        self.grants.iter().map(brain_core::CacheGrant::bytes).sum()
+    }
+
+    /// The one boot line: the ceiling, each consumer's reservation, what is
+    /// left, and the cache each per-namespace store opens with, which the
+    /// budget does not reserve.
+    pub fn log_summary(&self) {
+        use brain_core::CacheConsumer as C;
+        let budget = &self.budget;
+        tracing::info!(
+            ceiling_bytes = budget.ceiling().bytes(),
+            ceiling_sensed = budget.ceiling().bytes().is_some(),
+            reserved_bytes = budget.reserved_bytes(),
+            headroom_bytes = budget.headroom_bytes(),
+            derivation_in_flight_bytes = budget.reserved_by(C::DerivationInFlight),
+            metadata_page_caches_bytes = budget.reserved_by(C::MetadataPageCaches),
+            llm_response_page_caches_bytes = budget.reserved_by(C::LlmResponsePageCaches),
+            text_writer_heaps_bytes = budget.reserved_by(C::TextWriterHeaps),
+            embedding_cache_bytes = budget.reserved_by(C::EmbeddingCache),
+            api_keys_page_cache_bytes = budget.reserved_by(C::ApiKeysPageCache),
+            erasure_receipts_page_cache_bytes = budget.reserved_by(C::ErasureReceiptsPageCache),
+            aids_page_cache_bytes_per_store = AIDS_STORE_CACHE_BYTES,
+            llm_credentials_page_cache_bytes_per_store = LLM_CREDENTIALS_STORE_CACHE_BYTES,
+            "memory budget reserved"
+        );
+    }
+}
+
+/// One space's aid store cache, as the budget counts it.
+pub const AIDS_STORE_CACHE_BYTES: u64 = brain_metadata::AidsCache::CACHE_BYTES as u64;
+
+/// One namespace's credential store cache, as the budget counts it.
+pub const LLM_CREDENTIALS_STORE_CACHE_BYTES: u64 =
+    brain_metadata::llm_credential::LlmCredentialDb::CACHE_BYTES as u64;
+
+/// Reserve every consumer this boot sizes against one budget over
+/// `available_bytes`.
+///
+/// The consumers are the derivation budget, every shard's metadata and LLM
+/// response page caches, every lexical writer heap, the embedding cache, the
+/// API key store and the erasure receipt chain (open for one append at a
+/// time). The per-namespace aid and credential stores are not reserved: how
+/// many are open follows the namespaces the shards serve, which nothing bounds
+/// yet, so the boot summary reports each store's cache size instead.
+///
+/// # Errors
+/// The first [`brain_core::CacheRefusal`]: a sensed ceiling that cannot hold
+/// what this boot would promise. An unsensed ceiling never refuses.
+pub fn reserve_boot_memory(
+    available_bytes: Option<u64>,
+    bounds: &brain_core::bounds::MachineBounds,
+) -> Result<BootMemory, brain_core::CacheRefusal> {
+    use brain_core::CacheConsumer as C;
+    let shards = u64::try_from(bounds.shards.max(1)).unwrap_or(u64::MAX);
+    let writers = u64::try_from(bounds.text_writers_per_shard).unwrap_or(u64::MAX);
+    let consumers = [
+        (C::DerivationInFlight, bounds.derivation_budget_bytes),
+        (
+            C::MetadataPageCaches,
+            bounds.metadata_page_cache_bytes.saturating_mul(shards),
+        ),
+        (
+            C::LlmResponsePageCaches,
+            bounds.llm_page_cache_bytes.saturating_mul(shards),
+        ),
+        (
+            C::TextWriterHeaps,
+            bounds
+                .text_writer_heap_bytes
+                .saturating_mul(writers)
+                .saturating_mul(shards),
+        ),
+        (C::EmbeddingCache, embed_cache_for(available_bytes)),
+        (
+            C::ApiKeysPageCache,
+            brain_metadata::ApiKeyDb::CACHE_BYTES as u64,
+        ),
+        (
+            C::ErasureReceiptsPageCache,
+            brain_metadata::erasure_receipt::ReceiptLog::CACHE_BYTES as u64,
+        ),
+    ];
+    let budget = brain_core::MemoryBudget::from_sensed(available_bytes);
+    let grants = consumers
+        .into_iter()
+        .map(|(consumer, bytes)| budget.reserve(consumer, bytes))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(BootMemory { budget, grants })
 }
 
 /// What the sizing resolver reads about this machine.
@@ -1200,11 +1311,11 @@ mod tests {
     fn an_implausible_ceiling_does_not_overflow_the_cache_size() {
         assert_eq!(
             metadata_cache_share_for(Some(u64::MAX)),
-            Some((u64::MAX / 100) * METADATA_CACHE_MEMORY_PERCENT)
+            Some((u64::MAX / 100) * REDB_CACHE_MEMORY_PERCENT / 4 * 3)
         );
         assert_eq!(
             llm_cache_share_for(Some(u64::MAX)),
-            Some((u64::MAX / 100) * LLM_CACHE_MEMORY_PERCENT),
+            Some((u64::MAX / 100) * REDB_CACHE_MEMORY_PERCENT / 4),
         );
     }
 
@@ -1214,7 +1325,7 @@ mod tests {
         assert!(llm_cache_share_for(Some(eight_gib)) < metadata_cache_share_for(Some(eight_gib)));
         assert_eq!(
             resolved(Some(eight_gib), 1).llm_page_cache_bytes,
-            eight_gib / 100 * LLM_CACHE_MEMORY_PERCENT
+            eight_gib / 100 * REDB_CACHE_MEMORY_PERCENT / 4
         );
     }
 
@@ -1225,26 +1336,103 @@ mod tests {
         const { assert!(SHARD_BLOCKING_THREADS >= 2) }
     }
 
+    /// Every consumer this boot sizes, reserved against one budget, fits
+    /// inside the machine — floors included — and leaves room for at least one
+    /// namespace's aid and credential stores per shard. The sum is checked
+    /// against the consumers counted one by one, so a consumer the boot
+    /// reservation forgets fails here rather than under memory pressure.
     #[test]
     fn the_shares_together_fit_inside_the_machine() {
-        // The compile-time assertion covers the percentages; this covers the
-        // bytes a real shard count actually produces, floors included.
+        use brain_core::CacheConsumer as C;
         let gib = 1024 * 1024 * 1024;
         let writers_per_shard = u64::try_from(brain_core::bounds::TEXT_WRITERS_PER_SHARD)
             .expect("a plausible writer count");
         for shards in [1_u64, 2, 4, 9, 16] {
             let count = usize::try_from(shards).expect("a plausible shard count");
             let bounds = resolved(Some(gib), count);
+            let boot = reserve_boot_memory(Some(gib), &bounds)
+                .unwrap_or_else(|refusal| panic!("{shards} shards: {refusal}"));
             let promised = bounds.derivation_budget_bytes
                 + bounds.metadata_page_cache_bytes * shards
                 + bounds.llm_page_cache_bytes * shards
                 + bounds.text_writer_heap_bytes * shards * writers_per_shard
-                + embed_cache_for(Some(gib));
+                + embed_cache_for(Some(gib))
+                + brain_metadata::ApiKeyDb::CACHE_BYTES as u64
+                + brain_metadata::erasure_receipt::ReceiptLog::CACHE_BYTES as u64;
+            assert_eq!(
+                boot.reserved_bytes(),
+                promised,
+                "{shards} shards: the boot reservation counts every consumer"
+            );
             assert!(
                 promised < gib,
                 "{shards} shards promise {promised} of a {gib}-byte machine"
             );
+            let namespace_stores: Vec<_> = (0..shards)
+                .flat_map(|_| {
+                    [
+                        boot.budget
+                            .reserve(C::AidsPageCaches, AIDS_STORE_CACHE_BYTES),
+                        boot.budget.reserve(
+                            C::LlmCredentialsPageCaches,
+                            LLM_CREDENTIALS_STORE_CACHE_BYTES,
+                        ),
+                    ]
+                })
+                .collect::<Result<_, _>>()
+                .unwrap_or_else(|refusal| panic!("{shards} shards: {refusal}"));
+            assert!(boot.budget.reserved_bytes() < gib);
+            drop(namespace_stores);
+            assert_eq!(boot.budget.reserved_bytes(), promised);
         }
+    }
+
+    /// A machine whose floors alone exceed it is refused at boot, naming the
+    /// consumer that did not fit, rather than promised memory it does not
+    /// have.
+    #[test]
+    fn a_machine_too_small_for_its_consumers_refuses_naming_one() {
+        // 512 MiB across sixteen shards: the caches and derivation fit, and
+        // thirty-two writers at tantivy's 15 MB floor do not.
+        let small = 512 * MIB;
+        let bounds = resolved(Some(small), 16);
+        let refusal = reserve_boot_memory(Some(small), &bounds)
+            .expect_err("sixteen shards' writer heaps at their floor exceed 512 MiB");
+        assert_eq!(
+            refusal.consumer(),
+            brain_core::CacheConsumer::TextWriterHeaps
+        );
+        assert_eq!(
+            refusal.requested(),
+            bounds.text_writer_heap_bytes
+                * 16
+                * u64::try_from(brain_core::bounds::TEXT_WRITERS_PER_SHARD).expect("count")
+        );
+        assert!(refusal.available() < refusal.requested());
+    }
+
+    /// A machine that would not say what it has is sized on its floors and
+    /// never refused: there is nothing to refuse against.
+    #[test]
+    fn an_unsensed_machine_reserves_without_refusing() {
+        let bounds = resolved(None, 64);
+        let boot = reserve_boot_memory(None, &bounds).expect("an unsensed ceiling grants");
+        assert_eq!(boot.budget.headroom_bytes(), None);
+        assert_eq!(boot.reserved_bytes(), boot.budget.reserved_bytes());
+    }
+
+    /// Every redb cache the machine sizes comes from one share, split three
+    /// to one between the metadata and LLM response caches.
+    #[test]
+    fn the_metadata_and_llm_caches_split_one_redb_share() {
+        let eight_gib = 8 * GIB;
+        let redb = redb_cache_share_for(Some(eight_gib)).expect("sensed");
+        assert_eq!(
+            metadata_cache_share_for(Some(eight_gib)).expect("sensed")
+                + llm_cache_share_for(Some(eight_gib)).expect("sensed"),
+            redb
+        );
+        assert_eq!(redb_cache_share_for(None), None);
     }
 
     #[test]

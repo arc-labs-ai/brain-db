@@ -178,8 +178,9 @@ impl std::fmt::Debug for LlmCredentialDb {
 }
 
 impl LlmCredentialDb {
-    /// Open (or create) the credential file, materializing its table so every
-    /// read path can open it without a missing-table fallback.
+    /// Open (or create) the credential file with [`Self::CACHE_BYTES`] of page
+    /// cache, materializing its table so every read path can open it without
+    /// a missing-table fallback.
     ///
     /// Refuses a store whose credentials are sealed under an earlier
     /// authenticated encoding. This file is its own redb database and is not
@@ -194,11 +195,33 @@ impl LlmCredentialDb {
     /// bound to another sealed-payload format; [`LlmCredentialError`] when
     /// the file cannot be opened or initialized.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LlmCredentialError> {
+        Self::open_with_cache(path, Self::CACHE_BYTES)
+    }
+
+    /// The page cache one namespace's credential store grows to before redb
+    /// evicts. A store holds a handful of sealed rows — one per scope and
+    /// purpose — and one is open per namespace a shard has served, so 256 KiB
+    /// (sixty-four pages) holds every row resident at the smallest figure that
+    /// multiplies safely by the namespaces.
+    pub const CACHE_BYTES: usize = 256 * 1024;
+
+    /// Open (or create) the credential file with `cache_bytes` of page cache,
+    /// on the same terms as [`Self::open`].
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_with_cache(
+        path: impl AsRef<Path>,
+        cache_bytes: usize,
+    ) -> Result<Self, LlmCredentialError> {
         let path = path.as_ref().to_path_buf();
-        let db = Database::create(&path).map_err(|source| LlmCredentialError::Open {
-            path: path.clone(),
-            source,
-        })?;
+        let db = Database::builder()
+            .set_cache_size(cache_bytes)
+            .create(&path)
+            .map_err(|source| LlmCredentialError::Open {
+                path: path.clone(),
+                source,
+            })?;
         let wtxn = db.begin_write()?;
         {
             let _ = wtxn.open_table(LLM_CREDENTIALS_TABLE)?;
@@ -494,6 +517,33 @@ mod tests {
     const NOW: u64 = 1_700_000_000_000_000_000;
     const CHAT: CredentialPurpose = CredentialPurpose::Chat;
     const EMBEDDING: CredentialPurpose = CredentialPurpose::Embedding;
+
+    /// The credential store's page cache is the one redb enforces: a cache
+    /// far below the workload evicts, the same workload at redb's default
+    /// does not, and `open` runs with [`LlmCredentialDb::CACHE_BYTES`].
+    #[test]
+    fn the_configured_cache_is_the_one_redb_enforces() {
+        use crate::page_cache::eviction_probe;
+        const TINY: usize = 64 * 1024;
+        const WORKLOAD: u64 = 2 * 1024 * 1024;
+        const { assert!(LlmCredentialDb::CACHE_BYTES < 1024 * 1024 * 1024) };
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            eviction_probe::control_evictions(&dir.path().join("control.redb"), WORKLOAD),
+            0
+        );
+        let tiny =
+            LlmCredentialDb::open_with_cache(dir.path().join("tiny.redb"), TINY).expect("open");
+        assert!(eviction_probe::evictions_after_writing(&tiny.db, WORKLOAD) > 0);
+        let documented =
+            LlmCredentialDb::open(dir.path().join("llm_credentials.redb")).expect("open");
+        assert!(
+            eviction_probe::evictions_after_writing(
+                &documented.db,
+                8 * LlmCredentialDb::CACHE_BYTES as u64
+            ) > 0
+        );
+    }
 
     struct Fixture {
         db: LlmCredentialDb,

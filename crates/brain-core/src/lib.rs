@@ -27,6 +27,7 @@ pub mod bounds;
 pub mod edges;
 pub mod error;
 pub mod ids;
+mod memory_budget;
 pub mod migration;
 mod namespace_name;
 pub mod nodes;
@@ -35,6 +36,7 @@ pub mod retrieval_config;
 pub mod truth;
 pub mod worker_state;
 
+pub use memory_budget::{CacheConsumer, CacheGrant, CacheRefusal, Ceiling, MemoryBudget};
 pub use retrieval_config::RetrievalTuning;
 
 pub use edges::{

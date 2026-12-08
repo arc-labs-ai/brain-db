@@ -1,6 +1,5 @@
 //! Admin erasure and holds against the shard's namespace stores and key trees.
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -27,7 +26,9 @@ use crate::shard::ShardHandle;
 pub(crate) struct StoreSubjectEraser {
     shards: Arc<Vec<ShardHandle>>,
     keys: Option<Arc<KeystoreKeySources>>,
-    receipts: Mutex<HashMap<PathBuf, ReceiptLog>>,
+    /// Serialises receipt appends. A chain is opened for one append and
+    /// closed after it, so no namespace's chain stays open between erasures.
+    receipt_appends: Mutex<()>,
 }
 
 struct NamespaceStore {
@@ -56,7 +57,7 @@ impl StoreSubjectEraser {
         Self {
             shards,
             keys,
-            receipts: Mutex::new(HashMap::new()),
+            receipt_appends: Mutex::new(()),
         }
     }
 
@@ -227,16 +228,10 @@ impl SubjectEraser for StoreSubjectEraser {
         }
         let signer = self.keys()?.signer().map_err(|e| failed("signer", e))?;
         // One append at a time keeps the receipt's predecessor and sequence
-        // bound to the chain head that the append extends.
-        let mut receipts = self.receipts.lock();
-        if !receipts.contains_key(&store.receipt_path) {
-            let log =
-                ReceiptLog::open(&store.receipt_path).map_err(|e| failed("receipt open", e))?;
-            receipts.insert(store.receipt_path.clone(), log);
-        }
-        let log = receipts
-            .get(&store.receipt_path)
-            .ok_or_else(|| failed("receipt", "namespace receipt chain is not open"))?;
+        // bound to the chain head that the append extends. The chain is
+        // closed when `log` drops, before the guard releases.
+        let _append = self.receipt_appends.lock();
+        let log = ReceiptLog::open(&store.receipt_path).map_err(|e| failed("receipt open", e))?;
         log.append(draft, &signer)
             .map_err(|e| failed("receipt append", e))
     }
@@ -420,6 +415,82 @@ mod tests {
             poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx).is_pending())).await,
             "erasure must wait while the worker permit is held"
         );
+    }
+
+    fn receipt_draft(subject: SubjectId, space: [u8; 16]) -> ReceiptDraft {
+        ReceiptDraft {
+            kind: brain_metadata::erasure_receipt::ReceiptKind::Phase1,
+            namespace: NAMESPACE.into(),
+            subject_bytes: subject.to_bytes(),
+            spaces: vec![space],
+            destroyed_key_ids: vec![],
+            destruction_seqs: vec![],
+            counts: brain_metadata::erasure_receipt::ErasureCounts::default(),
+            issued_at_unix_ms: 1_700_000_000_000,
+            phase2_deadline_unix_ms: 1_700_000_000_001,
+            endpoints: vec![],
+            endpoints_stated: true,
+        }
+    }
+
+    /// An appended receipt leaves its chain closed, so the receipt handles a
+    /// process holds stay at most one however many namespaces have erased; a
+    /// chain held open elsewhere refuses the append at "receipt open" and the
+    /// next append, once it is free, extends the same chain.
+    #[tokio::test]
+    async fn a_receipt_append_leaves_the_chain_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let keystore = KeystoreConfig {
+            dir: Some(dir.path().join("keystore")),
+            replica_dir: Some(dir.path().join("destruction-log")),
+            signing_seed: None,
+        };
+        let sources = Arc::new(keys::open(&keystore, dir.path(), None).unwrap());
+        let config = ShardSpawnConfig::new(dir.path().join("shard"), Arc::new(FixedDispatcher))
+            .with_key_sources(sources.clone())
+            .with_generation_custody(Some(sources.clone()));
+        let (shard, joiner) = spawn_shard(0, config).unwrap();
+        let subject = SubjectId::from_bytes([0x2b; 16]);
+        let (space, _memory) = encode_in_space(&shard, "receipts", subject).await;
+
+        {
+            let eraser = StoreSubjectEraser::new(Arc::new(vec![shard.clone()]), Some(sources));
+            let path = eraser.namespace(NAMESPACE).unwrap().receipt_path;
+
+            let first = eraser
+                .emit_receipt(NAMESPACE, receipt_draft(subject, space))
+                .unwrap();
+            assert_eq!(first.receipt.seq, 1);
+            let reopened = ReceiptLog::open(&path).expect("the append closed the chain");
+            assert_eq!(reopened.head().unwrap().0, 1);
+
+            let refused = eraser.emit_receipt(NAMESPACE, receipt_draft(subject, space));
+            assert!(
+                matches!(
+                    refused,
+                    Err(EraseError::Failed {
+                        stage: "receipt open",
+                        ..
+                    })
+                ),
+                "a chain held elsewhere refuses the append: {refused:?}"
+            );
+            drop(reopened);
+
+            let second = eraser
+                .emit_receipt(NAMESPACE, receipt_draft(subject, space))
+                .unwrap();
+            assert_eq!(second.receipt.seq, 2);
+            assert_eq!(second.receipt.prev, first.receipt.hash());
+            assert_eq!(ReceiptLog::open(&path).unwrap().head().unwrap().0, 2);
+        }
+
+        drop(shard);
+        tokio::task::spawn_blocking(move || joiner.join())
+            .in_current_span()
+            .await
+            .expect("blocking join")
+            .expect("shard joins cleanly");
     }
 
     #[tokio::test]
