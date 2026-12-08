@@ -2831,18 +2831,24 @@ mod derivation {
             let limit = NonZeroUsize::new(4).unwrap();
             assert!(matches!(
                 owner.clone().derivation_targets(limit).await,
-                Err(SpaceDerivationPortError::Busy)
+                Err(SpaceDerivationPortError::QueueFull {
+                    retry_after_ms: 1000
+                })
             ));
             assert!(matches!(
                 owner.clone().derivation_inputs(first, limit).await,
-                Err(SpaceDerivationPortError::Busy)
+                Err(SpaceDerivationPortError::QueueFull {
+                    retry_after_ms: 1000
+                })
             ));
             assert!(matches!(
                 owner
                     .clone()
                     .commit_derivation(first, fixture.memory(1), extracted_graph())
                     .await,
-                Err(SpaceDerivationPortError::Busy)
+                Err(SpaceDerivationPortError::QueueFull {
+                    retry_after_ms: 1000
+                })
             ));
             deliver(message, &owner, Lsn(3));
             write.await.unwrap();

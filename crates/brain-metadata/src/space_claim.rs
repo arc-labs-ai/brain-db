@@ -1862,9 +1862,9 @@ mod tests {
         );
     }
 
-    /// An undeclared predicate on a multi-valued kind keeps every value its
-    /// writers state at one tier. Tier is decided before cardinality, so a
-    /// higher-tier claim still supersedes in such a cell.
+    /// An undeclared predicate on a multi-valued kind keeps every distinct
+    /// value its writers state, at any tiers: tier orders only two claims
+    /// naming one object in such a cell.
     #[test]
     fn undeclared_fact_cell_stays_multi_valued() {
         let (_dir, db, identity, namespace, _scope, evidence) = fixture();

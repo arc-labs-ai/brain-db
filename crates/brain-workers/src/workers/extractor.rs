@@ -60,8 +60,8 @@ use super::hype_refresh::{
     RefreshBudget, RefreshCycle, RefreshSchedule, RefreshTurn, TurnEnd, TurnReport,
 };
 use super::space_derivation::{
-    plan_space_graph, SpaceDerivationInput, SpaceDerivationPort, SpaceDerivationPortError,
-    SpaceDerivationTarget, SPACE_TARGETS_PER_CYCLE,
+    plan_space_graph, DerivationMemberOutcome, SpaceDerivationCommitted, SpaceDerivationInput,
+    SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationTarget, SPACE_TARGETS_PER_CYCLE,
 };
 use crate::workers::hype::{HypeCallBudget, HypeGenOutcome, HypeGenerator, HypeInterruption};
 use brain_core::{
@@ -100,6 +100,7 @@ use brain_metadata::tables::predicate::{PREDICATES_TABLE, PREDICATE_EMBEDDINGS_T
 use brain_metadata::tables::relation::RELATION_TYPE_EMBEDDINGS_TABLE;
 use brain_metadata::{
     entity_get_inside_wtxn, hype_has_vectors, pipeline_has_extracted, resolution_audit_write,
+    MAX_DERIVATIONS_PER_RECORD,
 };
 use brain_metadata::{llm_spend_add, tables::llm_spend::llm_spend_stage};
 use brain_ops::apply::encode_helpers::{
@@ -318,6 +319,8 @@ pub struct ExtractorWorker {
     /// `classifier_progress` and kept apart from it because the namespace
     /// sweep prunes every cursor its own stores do not queue.
     space_classifier_progress: Mutex<ClassifierProgressState>,
+    /// When each space whose write queue was full may be reached again.
+    space_backoff: Mutex<SpaceBackoff>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -525,6 +528,7 @@ impl ExtractorWorker {
             rebuild_deps: None,
             space_derivation: None,
             space_classifier_progress: Mutex::new(ClassifierProgressState::new(progress_capacity)),
+            space_backoff: Mutex::new(SpaceBackoff::default()),
         }
     }
 
@@ -898,19 +902,23 @@ struct SpacePhaseReport {
     settled: usize,
     abandoned: usize,
     /// Memories left queued for a later cycle by the classifier budget, the
-    /// deadline or shutdown.
+    /// deadline, shutdown, or a batch the owner committed only in part.
     deferred: usize,
     /// Memories left queued until their retry is due.
     backing_off: usize,
     statements: u32,
     dropped_items: u32,
-    /// The owner was serving a foreground request; the phase ended early.
-    busy: bool,
+    /// Commit batches sent to the owner.
+    batches: usize,
+    /// A space's write queue was full; the phase ended early.
+    queue_full: bool,
+    /// The longest retry hint a full queue answered, in milliseconds.
+    max_retry_after_ms: u32,
 }
 
 impl SpacePhaseReport {
     fn log(&self, phase_ms: u64) {
-        if self.spaces == 0 && !self.busy {
+        if self.spaces == 0 && !self.queue_full {
             return;
         }
         debug!(
@@ -922,10 +930,17 @@ impl SpacePhaseReport {
             backing_off = self.backing_off,
             statements = self.statements,
             dropped_items = self.dropped_items,
-            busy = self.busy,
+            batches = self.batches,
+            queue_full = self.queue_full,
+            max_retry_after_ms = self.max_retry_after_ms,
             phase_ms,
             "extractor space phase",
         );
+    }
+
+    fn note_queue_full(&mut self, retry_after_ms: u32) {
+        self.queue_full = true;
+        self.max_retry_after_ms = self.max_retry_after_ms.max(retry_after_ms);
     }
 
     fn note_port_error(
@@ -934,7 +949,9 @@ impl SpacePhaseReport {
         target: Option<SpaceDerivationTarget>,
     ) {
         match error {
-            SpaceDerivationPortError::Busy => self.busy = true,
+            SpaceDerivationPortError::QueueFull { retry_after_ms } => {
+                self.note_queue_full(*retry_after_ms)
+            }
             SpaceDerivationPortError::SpaceGone => {}
             SpaceDerivationPortError::Refused(_) | SpaceDerivationPortError::Unavailable(_) => {
                 warn!(
@@ -949,8 +966,78 @@ impl SpacePhaseReport {
     }
 }
 
-/// The phase ends for this cycle: the owner is serving a foreground request.
-struct OwnerBusy;
+/// The most spaces whose full write queue the extractor remembers.
+const SPACE_BACKOFF_CAPACITY: usize = 4096;
+
+/// When the exact-space owner may next be reached after it answered
+/// `QueueFull`: per space for a load or a commit, and for the whole phase
+/// when the pending-space listing was refused.
+///
+/// Holds at most [`SPACE_BACKOFF_CAPACITY`] spaces. A space added at capacity
+/// first drops every expired entry, then the entry due soonest.
+#[derive(Default)]
+struct SpaceBackoff {
+    phase_due_unix_nanos: u64,
+    spaces: HashMap<SpaceDerivationTarget, u64>,
+}
+
+impl SpaceBackoff {
+    fn phase_due(&self, now: u64) -> bool {
+        now >= self.phase_due_unix_nanos
+    }
+
+    fn defer_phase(&mut self, now: u64, retry_after_ms: u32) {
+        self.phase_due_unix_nanos = due_after(now, retry_after_ms);
+    }
+
+    /// Whether `target` may be reached at `now`; an elapsed entry is removed.
+    fn space_due(&mut self, target: SpaceDerivationTarget, now: u64) -> bool {
+        match self.spaces.get(&target) {
+            Some(&due) if due > now => false,
+            Some(_) => {
+                self.spaces.remove(&target);
+                true
+            }
+            None => true,
+        }
+    }
+
+    fn defer_space(&mut self, target: SpaceDerivationTarget, now: u64, retry_after_ms: u32) {
+        if !self.spaces.contains_key(&target) && self.spaces.len() >= SPACE_BACKOFF_CAPACITY {
+            self.spaces.retain(|_, due| *due > now);
+            if self.spaces.len() >= SPACE_BACKOFF_CAPACITY {
+                let soonest = self
+                    .spaces
+                    .iter()
+                    .min_by_key(|(_, due)| **due)
+                    .map(|(space, _)| *space);
+                if let Some(soonest) = soonest {
+                    self.spaces.remove(&soonest);
+                }
+            }
+        }
+        self.spaces.insert(target, due_after(now, retry_after_ms));
+    }
+}
+
+/// `now` plus a retry hint of at least one millisecond.
+fn due_after(now: u64, retry_after_ms: u32) -> u64 {
+    now.saturating_add(u64::from(retry_after_ms.max(1)).saturating_mul(1_000_000))
+}
+
+/// The phase ends for this cycle: a space's write queue is full.
+struct SpaceQueueFull {
+    retry_after_ms: u32,
+}
+
+/// Whether a space's drain goes on after a commit batch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpaceDrain {
+    Continue,
+    /// The space is gone, or the owner took only part of a batch; the rest
+    /// of the space's queue waits for a later cycle.
+    Stop,
+}
 
 /// What the pipeline decided for one exact-space memory.
 enum SpaceVerdict {
@@ -969,9 +1056,12 @@ enum SpaceVerdict {
 ///
 /// The owner is reached only through `port`, between pipeline runs: the
 /// pipeline of a micro-batch completes before any of its memories is
-/// committed, and micro-batches run one after another. A busy owner ends the
-/// phase; the next cycle waits on its wake hint or interval before trying
-/// again.
+/// committed, and micro-batches run one after another. Each micro-batch's
+/// settled memories are committed in batches of at most
+/// [`MAX_DERIVATIONS_PER_RECORD`]. A full write queue ends the
+/// phase, and that space is not reached again before its retry hint has
+/// passed; a refused pending-space listing holds back the whole phase the
+/// same way.
 async fn run_space_phase(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
@@ -985,12 +1075,18 @@ async fn run_space_phase(
     let Some(targets_limit) = NonZeroUsize::new(SPACE_TARGETS_PER_CYCLE) else {
         return report;
     };
-    if budget == 0 || stop() {
+    if budget == 0 || stop() || !worker.space_backoff.lock().phase_due(now_unix_nanos()) {
         return report;
     }
     let targets = match port.pending_spaces(targets_limit).await {
         Ok(targets) => targets,
         Err(error) => {
+            if let SpaceDerivationPortError::QueueFull { retry_after_ms } = error {
+                worker
+                    .space_backoff
+                    .lock()
+                    .defer_phase(now_unix_nanos(), retry_after_ms);
+            }
             report.note_port_error(&error, None);
             return report;
         }
@@ -999,6 +1095,13 @@ async fn run_space_phase(
     for target in targets {
         if stop() || remaining == 0 {
             break;
+        }
+        if !worker
+            .space_backoff
+            .lock()
+            .space_due(target, now_unix_nanos())
+        {
+            continue;
         }
         report.spaces += 1;
         let drained = drain_space(
@@ -1014,8 +1117,12 @@ async fn run_space_phase(
         .await;
         match drained {
             Ok(used) => remaining = remaining.saturating_sub(used),
-            Err(OwnerBusy) => {
-                report.busy = true;
+            Err(SpaceQueueFull { retry_after_ms }) => {
+                worker
+                    .space_backoff
+                    .lock()
+                    .defer_space(target, now_unix_nanos(), retry_after_ms);
+                report.note_queue_full(retry_after_ms);
                 break;
             }
         }
@@ -1035,7 +1142,7 @@ async fn drain_space(
     micro_batch: usize,
     deadline: CycleDeadline,
     report: &mut SpacePhaseReport,
-) -> Result<usize, OwnerBusy> {
+) -> Result<usize, SpaceQueueFull> {
     let scan = remaining
         .saturating_mul(EXTRACTION_QUEUE_OVERDRAIN_FACTOR)
         .min(EXTRACTION_QUEUE_MAX_SCAN);
@@ -1044,7 +1151,9 @@ async fn drain_space(
     };
     let inputs = match port.load(target, scan).await {
         Ok(inputs) => inputs,
-        Err(SpaceDerivationPortError::Busy) => return Err(OwnerBusy),
+        Err(SpaceDerivationPortError::QueueFull { retry_after_ms }) => {
+            return Err(SpaceQueueFull { retry_after_ms })
+        }
         Err(error) => {
             report.note_port_error(&error, Some(target));
             if matches!(error, SpaceDerivationPortError::SpaceGone) {
@@ -1087,6 +1196,7 @@ async fn drain_space(
             continue;
         }
         let verdicts = derive_space_chunk(worker, ctx, target, chunk, deadline).await;
+        let mut settles: Vec<SpaceSettle<'_>> = Vec::with_capacity(chunk.len());
         for (input, verdict) in chunk.iter().zip(verdicts) {
             match verdict {
                 SpaceVerdict::Deferred => report.deferred += 1,
@@ -1096,14 +1206,16 @@ async fn drain_space(
                     dropped,
                 } => {
                     report.dropped_items = report.dropped_items.saturating_add(dropped);
-                    let committed = commit_space_settlement(
-                        worker, ctx, port, target, input, settlement, report,
-                    )
-                    .await?;
-                    if !committed {
-                        return Ok(due.len());
-                    }
+                    settles.push((input, settlement));
                 }
+            }
+        }
+        while !settles.is_empty() {
+            let rest = settles.split_off(settles.len().min(MAX_DERIVATIONS_PER_RECORD));
+            let batch = std::mem::replace(&mut settles, rest);
+            let drain = commit_space_batch(worker, ctx, port, target, batch, report).await?;
+            if drain == SpaceDrain::Stop {
+                return Ok(due.len());
             }
         }
     }
@@ -1320,116 +1432,210 @@ fn space_verdict(
     }
 }
 
-/// Commit one memory's settlement and fan its statements out to the space's
-/// lexical index.
+/// A memory the pipeline settled, waiting for its commit.
+type SpaceSettle<'a> = (
+    &'a SpaceDerivationInput,
+    brain_metadata::DerivationSettlement,
+);
+
+/// Commit up to [`MAX_DERIVATIONS_PER_RECORD`] settlements of
+/// one space as one batch, and fan each committed memory's statements out to
+/// the space's lexical index.
 ///
-/// A refused graph is replaced by an abandonment carrying the refusal. An
-/// unavailable owner backs the memory off, and abandons it once its retry
-/// budget is spent. Returns `false` when the space is gone, so the rest of
-/// its batch is not committed.
-async fn commit_space_settlement(
+/// - A refused graph is replaced by an abandonment carrying the refusal, and
+///   the abandonments go to the owner as a follow-up batch.
+/// - A refused abandonment, or an unavailable owner, backs the member off; a
+///   member whose retry budget is spent is abandoned in the follow-up batch.
+/// - A full write queue ends the phase with the owner's retry hint.
+/// - A gone space, or an answer covering only part of the batch, stops the
+///   space's drain; the unanswered members stay queued.
+async fn commit_space_batch(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
     port: &dyn SpaceDerivationPort,
     target: SpaceDerivationTarget,
-    input: &SpaceDerivationInput,
-    settlement: brain_metadata::DerivationSettlement,
+    members: Vec<SpaceSettle<'_>>,
     report: &mut SpacePhaseReport,
-) -> Result<bool, OwnerBusy> {
-    let memory_id = input.memory_id();
-    let mut settlement = settlement;
-    loop {
-        let abandoning = match &settlement {
-            brain_metadata::DerivationSettlement::Abandoned { reason } => Some(reason.clone()),
-            brain_metadata::DerivationSettlement::Graph(_) => None,
-        };
-        let failure = match port.commit(target, memory_id, settlement).await {
-            Ok(committed) => {
-                clear_apply_failure(&mut worker.apply_failures.lock(), memory_id);
-                worker
-                    .space_classifier_progress
-                    .lock()
-                    .complete(ClassifierProgressScope::new(
-                        target.namespace(),
-                        target.space(),
-                        memory_id,
-                    ));
-                let counts = committed.counts();
-                report.settled += 1;
-                report.statements = report.statements.saturating_add(counts.statements);
-                for document in committed.into_documents() {
-                    ctx.ops
-                        .lexical
-                        .publish(
-                            brain_ops::index::text_indexer::LexicalChange::StatementIndexed {
-                                namespace: target.namespace(),
-                                document,
-                            },
-                            None,
-                        )
-                        .await;
-                }
-                let (status, reason) = match abandoning {
-                    Some(reason) => {
-                        report.abandoned += 1;
-                        (StageAuditStatus::Failed, reason)
-                    }
-                    None => (StageAuditStatus::Succeeded, String::new()),
-                };
-                let counts = ExtractorItemCounts {
-                    entities: counts.entities,
-                    statements: counts.statements,
-                    relations: counts.relations,
-                    mention_edges: counts.mentions,
-                    ..ExtractorItemCounts::zero()
-                };
-                publish_extracted_graph(ctx, memory_id, target.space(), counts, status, reason)
-                    .await;
-                return Ok(true);
-            }
-            Err(SpaceDerivationPortError::Busy) => return Err(OwnerBusy),
-            Err(SpaceDerivationPortError::SpaceGone) => return Ok(false),
-            Err(failure) => failure,
-        };
-        let refused_graph =
-            matches!(failure, SpaceDerivationPortError::Refused(_)) && abandoning.is_none();
-        let exhausted = refused_graph
-            || matches!(
-                note_apply_failure(
-                    &mut worker.apply_failures.lock(),
-                    memory_id,
-                    now_unix_nanos(),
-                    false,
-                    worker.retry_policy.max_apply_attempts_per_memory,
-                ),
-                ApplyRetryVerdict::Abandon { .. }
-            );
-        let abandon_next = exhausted && abandoning.is_none();
-        warn!(
-            target: "brain_workers::extractor",
-            memory_id = %format_args!("{:032x}", u128::from(memory_id)),
-            space = %target.space().0,
-            error = %failure,
-            abandoning = abandon_next,
-            "exact-space derivation commit failed",
-        );
-        if !abandon_next {
-            if exhausted {
-                // An abandonment the owner cannot take restarts the ladder,
-                // so the memory still waits before its next attempt.
-                note_apply_failure(
-                    &mut worker.apply_failures.lock(),
-                    memory_id,
-                    now_unix_nanos(),
-                    false,
-                    worker.retry_policy.max_apply_attempts_per_memory,
-                );
-            }
-            report.backing_off += 1;
-            return Ok(true);
+) -> Result<SpaceDrain, SpaceQueueFull> {
+    let mut round = members;
+    while !round.is_empty() {
+        let mut inputs = Vec::with_capacity(round.len());
+        let mut abandoning = Vec::with_capacity(round.len());
+        let mut settlements = Vec::with_capacity(round.len());
+        for (input, settlement) in round {
+            abandoning.push(match &settlement {
+                brain_metadata::DerivationSettlement::Abandoned { reason } => Some(reason.clone()),
+                brain_metadata::DerivationSettlement::Graph(_) => None,
+            });
+            settlements.push((input.memory_id(), settlement));
+            inputs.push(input);
         }
-        settlement = abandoned(failure.to_string());
+        report.batches += 1;
+        let mut next = Vec::new();
+        match port.commit_batch(target, settlements).await {
+            Ok(outcomes) => {
+                let answered = outcomes.len().min(inputs.len());
+                for ((input, abandoning), outcome) in inputs.iter().zip(abandoning).zip(outcomes) {
+                    match outcome {
+                        DerivationMemberOutcome::Committed(committed) => {
+                            settle_committed(
+                                worker,
+                                ctx,
+                                target,
+                                input.memory_id(),
+                                abandoning,
+                                committed,
+                                report,
+                            )
+                            .await;
+                        }
+                        DerivationMemberOutcome::Refused(reason) => {
+                            let failure = SpaceDerivationPortError::Refused(reason);
+                            if let Some(settlement) = commit_failed(
+                                worker,
+                                target,
+                                input.memory_id(),
+                                abandoning.is_some(),
+                                &failure,
+                                report,
+                            ) {
+                                next.push((*input, settlement));
+                            }
+                        }
+                    }
+                }
+                if answered < inputs.len() {
+                    report.deferred += inputs.len() - answered;
+                    return Ok(SpaceDrain::Stop);
+                }
+            }
+            Err(SpaceDerivationPortError::QueueFull { retry_after_ms }) => {
+                return Err(SpaceQueueFull { retry_after_ms })
+            }
+            Err(SpaceDerivationPortError::SpaceGone) => return Ok(SpaceDrain::Stop),
+            Err(failure) => {
+                for (input, abandoning) in inputs.iter().zip(&abandoning) {
+                    if let Some(settlement) = commit_failed(
+                        worker,
+                        target,
+                        input.memory_id(),
+                        abandoning.is_some(),
+                        &failure,
+                        report,
+                    ) {
+                        next.push((*input, settlement));
+                    }
+                }
+            }
+        }
+        round = next;
     }
+    Ok(SpaceDrain::Continue)
+}
+
+/// Record one committed memory: its retry and classifier state are cleared,
+/// its statements reach the lexical index and its stage is announced.
+async fn settle_committed(
+    worker: &ExtractorWorker,
+    ctx: &WorkerContext,
+    target: SpaceDerivationTarget,
+    memory_id: MemoryId,
+    abandoning: Option<String>,
+    committed: SpaceDerivationCommitted,
+    report: &mut SpacePhaseReport,
+) {
+    clear_apply_failure(&mut worker.apply_failures.lock(), memory_id);
+    worker
+        .space_classifier_progress
+        .lock()
+        .complete(ClassifierProgressScope::new(
+            target.namespace(),
+            target.space(),
+            memory_id,
+        ));
+    let counts = committed.counts();
+    report.settled += 1;
+    report.statements = report.statements.saturating_add(counts.statements);
+    for document in committed.into_documents() {
+        ctx.ops
+            .lexical
+            .publish(
+                brain_ops::index::text_indexer::LexicalChange::StatementIndexed {
+                    namespace: target.namespace(),
+                    document,
+                },
+                None,
+            )
+            .await;
+    }
+    let (status, reason) = match abandoning {
+        Some(reason) => {
+            report.abandoned += 1;
+            (StageAuditStatus::Failed, reason)
+        }
+        None => (StageAuditStatus::Succeeded, String::new()),
+    };
+    let counts = ExtractorItemCounts {
+        entities: counts.entities,
+        statements: counts.statements,
+        relations: counts.relations,
+        mention_edges: counts.mentions,
+        ..ExtractorItemCounts::zero()
+    };
+    publish_extracted_graph(ctx, memory_id, target.space(), counts, status, reason).await;
+}
+
+/// Decide what follows a member the owner did not commit. Returns the
+/// abandonment to commit next, or `None` when the member stays queued and
+/// backs off.
+///
+/// A refused graph is abandoned at once. Any other failure spends one retry;
+/// a graph whose budget is spent is abandoned, and an abandonment the owner
+/// cannot take restarts the ladder so the memory still waits before its next
+/// attempt.
+fn commit_failed(
+    worker: &ExtractorWorker,
+    target: SpaceDerivationTarget,
+    memory_id: MemoryId,
+    abandoning: bool,
+    failure: &SpaceDerivationPortError,
+    report: &mut SpacePhaseReport,
+) -> Option<brain_metadata::DerivationSettlement> {
+    let refused_graph = matches!(failure, SpaceDerivationPortError::Refused(_)) && !abandoning;
+    let exhausted = refused_graph
+        || matches!(
+            note_apply_failure(
+                &mut worker.apply_failures.lock(),
+                memory_id,
+                now_unix_nanos(),
+                false,
+                worker.retry_policy.max_apply_attempts_per_memory,
+            ),
+            ApplyRetryVerdict::Abandon { .. }
+        );
+    let abandon_next = exhausted && !abandoning;
+    warn!(
+        target: "brain_workers::extractor",
+        memory_id = %format_args!("{:032x}", u128::from(memory_id)),
+        space = %target.space().0,
+        error = %failure,
+        abandoning = abandon_next,
+        "exact-space derivation commit failed",
+    );
+    if abandon_next {
+        return Some(abandoned(failure.to_string()));
+    }
+    if exhausted {
+        note_apply_failure(
+            &mut worker.apply_failures.lock(),
+            memory_id,
+            now_unix_nanos(),
+            false,
+            worker.retry_policy.max_apply_attempts_per_memory,
+        );
+    }
+    report.backing_off += 1;
+    None
 }
 
 /// An abandonment whose reason fits a derivation record.
@@ -16607,7 +16813,7 @@ define kind audit_entry {
     /// The exact-space phase against a fake owner port.
     mod space_drain {
         use std::cell::{Cell, RefCell};
-        use std::collections::VecDeque;
+        use std::collections::{HashMap, VecDeque};
         use std::num::NonZeroUsize;
         use std::rc::Rc;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16619,18 +16825,27 @@ define kind audit_entry {
             EntityMention, ExtractedItem, ExtractionContext, ExtractionFailureClass,
             ExtractionResult, Extractor, ExtractorRegistry,
         };
-        use brain_metadata::{DerivationSettlement, DerivedCounts, SubjectId};
+        use brain_metadata::{
+            DerivationSettlement, DerivedCounts, SubjectId, MAX_DERIVATIONS_PER_RECORD,
+        };
 
-        use super::super::{run_space_phase, CycleDeadline, ExtractorWorker, SpacePhaseReport};
+        use super::super::{
+            run_space_phase, CycleDeadline, ExtractorWorker, SpaceBackoff, SpacePhaseReport,
+            SPACE_BACKOFF_CAPACITY,
+        };
         use crate::context::WorkerContext;
         use crate::worker::Worker;
         use crate::workers::space_derivation::{
-            PortFuture, SpaceDerivationCommitted, SpaceDerivationInput, SpaceDerivationPort,
-            SpaceDerivationPortError, SpaceDerivationTarget,
+            DerivationMemberOutcome, PortFuture, SpaceDerivationCommitted, SpaceDerivationInput,
+            SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationTarget,
         };
 
         fn target() -> SpaceDerivationTarget {
             SpaceDerivationTarget::new(NamespaceId::from(7), SpaceId::from([0x5A; 16]))
+        }
+
+        fn other() -> SpaceDerivationTarget {
+            SpaceDerivationTarget::new(NamespaceId::from(7), SpaceId::from([0x6B; 16]))
         }
 
         fn input(slot: u64) -> SpaceDerivationInput {
@@ -16646,26 +16861,46 @@ define kind audit_entry {
             )
         }
 
+        fn queue_full(retry_after_ms: u32) -> SpaceDerivationPortError {
+            SpaceDerivationPortError::QueueFull { retry_after_ms }
+        }
+
+        /// One member of a commit batch as the fake owner received it.
+        #[derive(Clone, Debug, PartialEq)]
+        struct Member {
+            memory_id: MemoryId,
+            abandoned: Option<String>,
+            entities: usize,
+        }
+
+        fn graph_member(slot: u64) -> Member {
+            Member {
+                memory_id: MemoryId::pack(7, slot, 1),
+                abandoned: None,
+                entities: 2,
+            }
+        }
+
         /// What the fake owner was asked, in order.
         #[derive(Clone, Debug, PartialEq)]
         enum Call {
             Pending,
             Load(SpaceDerivationTarget),
-            Commit {
-                memory_id: MemoryId,
-                abandoned: Option<String>,
-                entities: usize,
-            },
+            CommitBatch(SpaceDerivationTarget, Vec<Member>),
         }
 
         /// An owner holding one queue per target. A committed memory leaves
-        /// its queue; scripted answers replace the next commits' outcomes.
+        /// its queue. Scripted answers replace the next calls' outcomes: a
+        /// batch error, a member refusal, or an answer covering only the
+        /// first members of the next batch.
         struct FakePort {
             targets: Vec<SpaceDerivationTarget>,
             queues: RefCell<Vec<(SpaceDerivationTarget, Vec<SpaceDerivationInput>)>>,
             pending_answer: RefCell<Option<SpaceDerivationPortError>>,
             load_answers: RefCell<VecDeque<SpaceDerivationPortError>>,
             commit_answers: RefCell<VecDeque<SpaceDerivationPortError>>,
+            member_refusals: RefCell<HashMap<MemoryId, String>>,
+            answer_limit: Cell<Option<usize>>,
             calls: RefCell<Vec<Call>>,
             pipeline_running: Arc<AtomicBool>,
             calls_during_pipeline: Cell<usize>,
@@ -16682,6 +16917,8 @@ define kind audit_entry {
                     pending_answer: RefCell::new(None),
                     load_answers: RefCell::new(VecDeque::new()),
                     commit_answers: RefCell::new(VecDeque::new()),
+                    member_refusals: RefCell::new(HashMap::new()),
+                    answer_limit: Cell::new(None),
                     calls: RefCell::new(Vec::new()),
                     pipeline_running,
                     calls_during_pipeline: Cell::new(0),
@@ -16700,18 +16937,35 @@ define kind audit_entry {
                 self.calls.borrow().clone()
             }
 
-            fn commits(&self) -> Vec<(MemoryId, Option<String>, usize)> {
+            fn take_calls(&self) -> Vec<Call> {
+                std::mem::take(&mut *self.calls.borrow_mut())
+            }
+
+            fn batches(&self) -> Vec<Vec<Member>> {
                 self.calls()
                     .into_iter()
                     .filter_map(|call| match call {
-                        Call::Commit {
-                            memory_id,
-                            abandoned,
-                            entities,
-                        } => Some((memory_id, abandoned, entities)),
+                        Call::CommitBatch(_, members) => Some(members),
                         _ => None,
                     })
                     .collect()
+            }
+
+            fn commits(&self) -> Vec<(MemoryId, Option<String>, usize)> {
+                self.batches()
+                    .into_iter()
+                    .flatten()
+                    .map(|m| (m.memory_id, m.abandoned, m.entities))
+                    .collect()
+            }
+
+            fn queued(&self, target: SpaceDerivationTarget) -> Vec<MemoryId> {
+                self.queues
+                    .borrow()
+                    .iter()
+                    .find(|(t, _)| *t == target)
+                    .map(|(_, q)| q.iter().map(SpaceDerivationInput::memory_id).collect())
+                    .unwrap_or_default()
             }
         }
 
@@ -16749,36 +17003,58 @@ define kind audit_entry {
                 })
             }
 
-            fn commit(
+            fn commit_batch(
                 &self,
                 target: SpaceDerivationTarget,
-                memory_id: MemoryId,
-                settlement: DerivationSettlement,
-            ) -> PortFuture<'_, SpaceDerivationCommitted> {
+                settlements: Vec<(MemoryId, DerivationSettlement)>,
+            ) -> PortFuture<'_, Vec<DerivationMemberOutcome>> {
                 Box::pin(async move {
-                    let (abandoned, entities) = match &settlement {
-                        DerivationSettlement::Abandoned { reason } => (Some(reason.clone()), 0),
-                        DerivationSettlement::Graph(graph) => (None, graph.entities().len()),
-                    };
-                    self.record(Call::Commit {
-                        memory_id,
-                        abandoned,
-                        entities,
-                    });
+                    let members: Vec<Member> = settlements
+                        .iter()
+                        .map(|(memory_id, settlement)| {
+                            let (abandoned, entities) = match settlement {
+                                DerivationSettlement::Abandoned { reason } => {
+                                    (Some(reason.clone()), 0)
+                                }
+                                DerivationSettlement::Graph(graph) => {
+                                    (None, graph.entities().len())
+                                }
+                            };
+                            Member {
+                                memory_id: *memory_id,
+                                abandoned,
+                                entities,
+                            }
+                        })
+                        .collect();
+                    self.record(Call::CommitBatch(target, members.clone()));
                     if let Some(answer) = self.commit_answers.borrow_mut().pop_front() {
                         return Err(answer);
                     }
-                    let mut queues = self.queues.borrow_mut();
-                    if let Some((_, queue)) = queues.iter_mut().find(|(t, _)| *t == target) {
-                        queue.retain(|input| input.memory_id() != memory_id);
+                    let answered = self.answer_limit.take().unwrap_or(members.len());
+                    let mut outcomes = Vec::with_capacity(answered);
+                    for member in members.into_iter().take(answered) {
+                        if let Some(reason) =
+                            self.member_refusals.borrow_mut().remove(&member.memory_id)
+                        {
+                            outcomes.push(DerivationMemberOutcome::Refused(reason));
+                            continue;
+                        }
+                        let mut queues = self.queues.borrow_mut();
+                        if let Some((_, queue)) = queues.iter_mut().find(|(t, _)| *t == target) {
+                            queue.retain(|input| input.memory_id() != member.memory_id);
+                        }
+                        outcomes.push(DerivationMemberOutcome::Committed(
+                            SpaceDerivationCommitted::new(
+                                DerivedCounts {
+                                    entities: u32::try_from(member.entities).unwrap(),
+                                    ..DerivedCounts::default()
+                                },
+                                Vec::new(),
+                            ),
+                        ));
                     }
-                    Ok(SpaceDerivationCommitted::new(
-                        DerivedCounts {
-                            entities: u32::try_from(entities).unwrap(),
-                            ..DerivedCounts::default()
-                        },
-                        Vec::new(),
-                    ))
+                    Ok(outcomes)
                 })
             }
         }
@@ -16940,52 +17216,201 @@ define kind audit_entry {
             assert_eq!(port.commits().len(), 4);
         }
 
-        /// A busy owner ends the phase on the spot: nothing after the busy
-        /// answer is attempted in the same cycle, neither the batch's other
-        /// memories nor the next space.
+        /// A micro-batch's settled memories go to the owner in batches of at
+        /// most one derivation record's members, in queue order.
         #[test]
-        fn space_drain_busy_stops_the_phase_without_retrying() {
+        fn space_drain_commits_a_micro_batch_in_record_sized_batches() {
             let env = setup(brain_core::ExtractorKind::Pattern, None);
-            let other = SpaceDerivationTarget::new(NamespaceId::from(7), SpaceId::from([0x6B; 16]));
+            let count = MAX_DERIVATIONS_PER_RECORD as u64 + 4;
             let port = FakePort::new(
                 env.running.clone(),
+                vec![(target(), (1..=count).map(input).collect())],
+            );
+            let report = phase(&env, &port, 64, 64);
+            assert_eq!(report.settled, count as usize);
+            assert_eq!(report.batches, 2);
+            let sizes: Vec<usize> = port.batches().iter().map(Vec::len).collect();
+            assert_eq!(sizes, vec![MAX_DERIVATIONS_PER_RECORD, 4]);
+            let ids: Vec<MemoryId> = port.commits().iter().map(|(id, _, _)| *id).collect();
+            let expected: Vec<MemoryId> =
+                (1..=count).map(|slot| MemoryId::pack(7, slot, 1)).collect();
+            assert_eq!(ids, expected);
+            assert!(port.queued(target()).is_empty());
+        }
+
+        /// A full write queue ends the phase on the spot: nothing after the
+        /// full answer is attempted in the same cycle, neither another batch
+        /// nor the next space.
+        #[test]
+        fn space_drain_queue_full_stops_the_phase_without_retrying() {
+            let queues = || {
                 vec![
                     (target(), vec![input(1), input(2), input(3)]),
-                    (other, vec![input(4)]),
-                ],
-            );
-            port.commit_answers
-                .borrow_mut()
-                .push_back(SpaceDerivationPortError::Busy);
+                    (other(), vec![input(4)]),
+                ]
+            };
+
+            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let port = FakePort::new(env.running.clone(), queues());
+            port.commit_answers.borrow_mut().push_back(queue_full(250));
             let report = phase(&env, &port, 32, 8);
-            assert!(report.busy);
+            assert!(report.queue_full);
+            assert_eq!(report.max_retry_after_ms, 250);
             assert_eq!(report.settled, 0);
             assert_eq!(
                 port.calls(),
                 vec![
                     Call::Pending,
                     Call::Load(target()),
-                    Call::Commit {
-                        memory_id: MemoryId::pack(7, 1, 1),
-                        abandoned: None,
-                        entities: 2,
-                    },
+                    Call::CommitBatch(
+                        target(),
+                        vec![graph_member(1), graph_member(2), graph_member(3)]
+                    ),
                 ],
             );
 
-            port.calls.borrow_mut().clear();
-            *port.pending_answer.borrow_mut() = Some(SpaceDerivationPortError::Busy);
+            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let port = FakePort::new(env.running.clone(), queues());
+            *port.pending_answer.borrow_mut() = Some(queue_full(250));
             let report = phase(&env, &port, 32, 8);
-            assert!(report.busy);
+            assert!(report.queue_full);
             assert_eq!(port.calls(), vec![Call::Pending]);
 
-            port.calls.borrow_mut().clear();
-            port.load_answers
-                .borrow_mut()
-                .push_back(SpaceDerivationPortError::Busy);
+            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let port = FakePort::new(env.running.clone(), queues());
+            port.load_answers.borrow_mut().push_back(queue_full(250));
             let report = phase(&env, &port, 32, 8);
-            assert!(report.busy);
+            assert!(report.queue_full);
+            assert_eq!(report.max_retry_after_ms, 250);
             assert_eq!(port.calls(), vec![Call::Pending, Call::Load(target())]);
+        }
+
+        /// A space whose queue was full is skipped until its retry hint has
+        /// passed while other spaces drain, and is retried once it has.
+        #[test]
+        fn space_drain_backs_off_a_full_space_for_its_retry_hint_then_retries() {
+            let retry_after_ms = 400;
+            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![
+                    (target(), vec![input(1), input(2)]),
+                    (other(), vec![input(4)]),
+                ],
+            );
+            port.commit_answers
+                .borrow_mut()
+                .push_back(queue_full(retry_after_ms));
+            let before_full = Instant::now();
+            let report = phase(&env, &port, 32, 8);
+            let after_full = Instant::now();
+            assert!(report.queue_full);
+            assert_eq!(
+                port.take_calls(),
+                vec![
+                    Call::Pending,
+                    Call::Load(target()),
+                    Call::CommitBatch(target(), vec![graph_member(1), graph_member(2)]),
+                ],
+            );
+
+            let report = phase(&env, &port, 32, 8);
+            assert!(
+                before_full.elapsed() < Duration::from_millis(u64::from(retry_after_ms)),
+                "the second phase ran inside the retry hint",
+            );
+            assert!(!report.queue_full);
+            assert_eq!(report.settled, 1);
+            assert_eq!(
+                port.take_calls(),
+                vec![
+                    Call::Pending,
+                    Call::Load(other()),
+                    Call::CommitBatch(other(), vec![graph_member(4)]),
+                ],
+                "the full space is not reached before its retry hint",
+            );
+
+            std::thread::sleep(
+                Duration::from_millis(u64::from(retry_after_ms))
+                    .saturating_sub(after_full.elapsed())
+                    + Duration::from_millis(20),
+            );
+            let report = phase(&env, &port, 32, 8);
+            assert_eq!(report.settled, 2);
+            assert_eq!(
+                port.take_calls(),
+                vec![
+                    Call::Pending,
+                    Call::Load(target()),
+                    Call::CommitBatch(target(), vec![graph_member(1), graph_member(2)]),
+                    Call::Load(other()),
+                ],
+            );
+            assert!(port.queued(target()).is_empty());
+        }
+
+        /// A refused pending-space listing holds back the whole phase until
+        /// its retry hint has passed.
+        #[test]
+        fn space_drain_full_listing_holds_back_the_phase_for_its_retry_hint() {
+            let retry_after_ms = 400;
+            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
+            *port.pending_answer.borrow_mut() = Some(queue_full(retry_after_ms));
+            let before_full = Instant::now();
+            let report = phase(&env, &port, 32, 8);
+            let after_full = Instant::now();
+            assert!(report.queue_full);
+            assert_eq!(port.take_calls(), vec![Call::Pending]);
+
+            let report = phase(&env, &port, 32, 8);
+            assert!(before_full.elapsed() < Duration::from_millis(u64::from(retry_after_ms)));
+            assert_eq!(report.settled, 0);
+            assert!(
+                port.take_calls().is_empty(),
+                "no call inside the retry hint"
+            );
+
+            std::thread::sleep(
+                Duration::from_millis(u64::from(retry_after_ms))
+                    .saturating_sub(after_full.elapsed())
+                    + Duration::from_millis(20),
+            );
+            let report = phase(&env, &port, 32, 8);
+            assert_eq!(report.settled, 1);
+            assert_eq!(port.commits().len(), 1);
+        }
+
+        /// The remembered full spaces stay within their capacity: an elapsed
+        /// entry is dropped first, then the one due soonest.
+        #[test]
+        fn space_drain_backoff_map_is_bounded() {
+            let space = |i: usize| {
+                let mut bytes = [0u8; 16];
+                bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                SpaceDerivationTarget::new(NamespaceId::from(7), SpaceId::from(bytes))
+            };
+            let now = 1_000_000_000_000;
+            let mut backoff = SpaceBackoff::default();
+            for i in 0..SPACE_BACKOFF_CAPACITY {
+                backoff.defer_space(space(i), now, 1_000 + i as u32);
+            }
+            backoff.defer_space(space(SPACE_BACKOFF_CAPACITY), now, 5_000_000);
+            assert_eq!(backoff.spaces.len(), SPACE_BACKOFF_CAPACITY);
+            assert!(
+                backoff.space_due(space(0), now),
+                "the soonest entry was dropped"
+            );
+            assert!(!backoff.space_due(space(1), now));
+            assert!(!backoff.space_due(space(SPACE_BACKOFF_CAPACITY), now));
+
+            let later = now + 1_000 * 1_000_000 + 10 * 1_000_000;
+            backoff.defer_space(space(SPACE_BACKOFF_CAPACITY + 1), later, 1_000);
+            // Spaces 1..=10 have elapsed; the new space takes one of their places.
+            assert_eq!(backoff.spaces.len(), SPACE_BACKOFF_CAPACITY - 10 + 1);
+            assert!(backoff.space_due(space(5), later));
+            assert!(!backoff.space_due(space(20), later));
         }
 
         /// A transient LLM failure leaves the memory queued and backs it off:
@@ -17020,24 +17445,28 @@ define kind audit_entry {
             assert!(port.commits().is_empty());
         }
 
-        /// An owner that cannot take the commit backs the memory off as well.
+        /// An owner that cannot take a batch backs off every member of it.
         #[test]
         fn space_drain_unavailable_owner_backs_off() {
             let env = setup(brain_core::ExtractorKind::Pattern, None);
-            let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![(target(), vec![input(1), input(2)])],
+            );
             port.commit_answers
                 .borrow_mut()
                 .push_back(SpaceDerivationPortError::Unavailable("wal full".into()));
             let report = phase(&env, &port, 32, 8);
-            assert_eq!(report.backing_off, 1);
+            assert_eq!(report.backing_off, 2);
             assert_eq!(report.settled, 0);
             let report = phase(&env, &port, 32, 8);
             assert_eq!(report.settled, 0);
-            assert_eq!(port.commits().len(), 1, "the memory waits for its retry");
+            assert_eq!(port.commits().len(), 2, "the memories wait for their retry");
         }
 
         /// A permanent LLM failure settles the memory as abandoned, and a
-        /// refused graph is replaced by an abandonment naming the refusal.
+        /// refused member's graph is replaced by an abandonment naming the
+        /// refusal in a follow-up batch, while the rest of its batch commits.
         #[test]
         fn space_drain_permanent_failure_commits_abandoned() {
             let env = setup(
@@ -17052,19 +17481,60 @@ define kind audit_entry {
             assert!(commits[0].1.as_deref().is_some_and(|r| !r.is_empty()));
 
             let env = setup(brain_core::ExtractorKind::Pattern, None);
-            let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(2)])]);
-            port.commit_answers
-                .borrow_mut()
-                .push_back(SpaceDerivationPortError::Refused("entity type".into()));
-            let report = phase(&env, &port, 32, 8);
-            assert_eq!(report.abandoned, 1);
-            let commits = port.commits();
-            assert_eq!(commits.len(), 2);
-            assert_eq!(commits[0].1, None);
-            assert_eq!(
-                commits[1].1.as_deref(),
-                Some("space derivation refused: entity type")
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![(target(), vec![input(2), input(3)])],
             );
+            port.member_refusals
+                .borrow_mut()
+                .insert(MemoryId::pack(7, 2, 1), "entity type".into());
+            let report = phase(&env, &port, 32, 8);
+            assert_eq!(report.settled, 2);
+            assert_eq!(report.abandoned, 1);
+            assert_eq!(report.batches, 2);
+            assert_eq!(
+                port.batches(),
+                vec![
+                    vec![graph_member(2), graph_member(3)],
+                    vec![Member {
+                        memory_id: MemoryId::pack(7, 2, 1),
+                        abandoned: Some("space derivation refused: entity type".into()),
+                        entities: 0,
+                    }],
+                ],
+            );
+            assert!(port.queued(target()).is_empty());
+        }
+
+        /// An answer covering only part of a batch commits those members and
+        /// ends the space's drain for the cycle: the rest of that batch and
+        /// the later micro-batches stay queued, and the next cycle commits
+        /// them.
+        #[test]
+        fn space_drain_partial_answer_leaves_the_rest_queued() {
+            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![(target(), vec![input(1), input(2), input(3)])],
+            );
+            port.answer_limit.set(Some(1));
+            let report = phase(&env, &port, 32, 2);
+            assert_eq!(report.settled, 1);
+            assert_eq!(report.deferred, 1);
+            assert_eq!(
+                port.batches(),
+                vec![vec![graph_member(1), graph_member(2)]],
+                "the next micro-batch is not committed after a partial answer",
+            );
+            assert_eq!(
+                port.queued(target()),
+                vec![MemoryId::pack(7, 2, 1), MemoryId::pack(7, 3, 1)],
+            );
+
+            let report = phase(&env, &port, 32, 2);
+            assert_eq!(report.settled, 2);
+            assert!(port.queued(target()).is_empty());
+            assert_eq!(port.commits().len(), 4);
         }
     }
 }

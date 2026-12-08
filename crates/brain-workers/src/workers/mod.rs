@@ -52,9 +52,9 @@ pub mod temporal_edge;
 pub mod wal_retention;
 
 pub use space_derivation::{
-    plan_space_graph, PlannedSpaceGraph, PortFuture, SpaceDerivationCommitted,
-    SpaceDerivationInput, SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationTarget,
-    SPACE_TARGETS_PER_CYCLE,
+    plan_space_graph, DerivationMemberOutcome, PlannedSpaceGraph, PortFuture,
+    SpaceDerivationCommitted, SpaceDerivationInput, SpaceDerivationPort, SpaceDerivationPortError,
+    SpaceDerivationTarget, SPACE_TARGETS_PER_CYCLE,
 };
 
 /// A row's owning tenant scope: `(namespace_id, space_id_bytes)`.

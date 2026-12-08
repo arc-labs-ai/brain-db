@@ -14,6 +14,8 @@ use super::{SpaceEdit, SpaceEditAnswer, SpaceEditCorruption, SpaceEditError, Spa
 const RECEIPTS: TableDefinition<&[u8; 16], &[u8]> = TableDefinition::new("__space_edit_receipts");
 const TAG: [u8; 4] = *b"BEDT";
 const HEADER_LEN: usize = 4 + 48 + 4 + 16 + 32 + 8 + 1;
+/// The longest stored answer: an entity merge.
+const ANSWER_MAX_LEN: usize = 1 + 3 * 16 + 3 * 4;
 
 /// Durable binding between an edit request and what it answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,14 +70,17 @@ pub fn read_space_edit_receipt(
     request_id: RequestId,
 ) -> Result<Option<SpaceEditReceipt>, SpaceEditError> {
     let key: [u8; 16] = request_id.into();
-    match txn.open_table(RECEIPTS) {
-        Ok(table) => table
-            .get(&key)?
-            .map(|row| decode(row.value(), identity, namespace, request_id))
-            .transpose(),
-        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+    let table = txn.open_table(RECEIPTS)?;
+    let row = table.get(&key)?;
+    row.map(|row| decode(row.value(), identity, namespace, request_id))
+        .transpose()
+}
+
+/// Creates the receipt table, so a read transaction finds it on a store no
+/// edit has reached yet.
+pub fn materialize_space_edit_receipts(txn: &WriteTransaction) -> Result<(), redb::TableError> {
+    txn.open_table(RECEIPTS)?;
+    Ok(())
 }
 
 /// The stored answer when `edit`'s request id is already on record with the
@@ -110,7 +115,7 @@ pub fn write(
     answer: &SpaceEditAnswer,
 ) -> Result<(), SpaceEditError> {
     let origin = &edit.origin;
-    let mut bytes = Vec::with_capacity(HEADER_LEN + 53);
+    let mut bytes = Vec::with_capacity(HEADER_LEN + ANSWER_MAX_LEN);
     bytes.extend_from_slice(&TAG);
     bytes.extend_from_slice(origin.identity.namespace().as_bytes());
     bytes.extend_from_slice(origin.identity.space().0.as_bytes());
@@ -194,5 +199,18 @@ fn answers(kind: SpaceEditKind, answer: &SpaceEditAnswer) -> bool {
         SpaceEditKind::Void => matches!(answer, A::Voided { .. } | A::AlreadyVoided { .. }),
         SpaceEditKind::ResolveConflict => matches!(answer, A::ConflictResolved { .. }),
         SpaceEditKind::Retier => matches!(answer, A::Retiered { .. } | A::AlreadyAtTier { .. }),
+        SpaceEditKind::EntityUpdate => matches!(answer, A::EntityUpdated { .. }),
+        SpaceEditKind::EntityRename => matches!(answer, A::EntityRenamed { .. }),
+        SpaceEditKind::EntityMerge => matches!(answer, A::EntityMerged { .. }),
+        SpaceEditKind::EntityUnmerge => matches!(answer, A::EntityUnmerged { .. }),
+        SpaceEditKind::EntityTombstone => matches!(
+            answer,
+            A::EntityTombstoned { .. } | A::EntityAlreadyTombstoned { .. }
+        ),
+        SpaceEditKind::RelationSupersede => matches!(answer, A::RelationSuperseded { .. }),
+        SpaceEditKind::RelationTombstone => matches!(
+            answer,
+            A::RelationTombstoned { .. } | A::RelationAlreadyTombstoned { .. }
+        ),
     }
 }

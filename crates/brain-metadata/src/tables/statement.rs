@@ -616,7 +616,9 @@ pub struct StatementMetadata {
     /// inferred from the text.
     pub polarity: u8,
     /// Provenance tier; see [`crate::statement::resolve::tier_to_byte`]. A
-    /// higher tier wins a resolution outright.
+    /// higher tier wins outright in a single-valued cell and between two claims
+    /// naming one object; claims naming different objects of a multi-valued
+    /// cell coexist whatever their tiers.
     pub tier: u8,
     /// Stable identifier of the key that wrote the claim. Two claims carrying
     /// one `writer_key_id` are one channel, which is what the resolution

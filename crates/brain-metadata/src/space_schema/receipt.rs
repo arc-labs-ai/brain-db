@@ -1,0 +1,186 @@
+//! `__space_schema_receipts`: one row per committed schema request.
+//!
+//! Key: the request id. Value: `TAG | identity (48) | namespace u32 |
+//! request id (16) | digest (32) | lsn u64 | mode u8 | version u32`.
+
+use brain_core::{NamespaceId, RequestId};
+use brain_storage::wal::Lsn;
+use brain_storage::SpaceIdentity;
+use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
+
+use super::{
+    SpaceSchemaCorruption, SpaceSchemaError, SpaceSchemaModeKind, SpaceSchemaOrigin,
+    SpaceSchemaRequest,
+};
+
+pub const RECEIPTS: TableDefinition<&[u8; 16], &[u8]> =
+    TableDefinition::new("__space_schema_receipts");
+const TAG: [u8; 4] = *b"BSSR";
+const LEN: usize = 4 + 48 + 4 + 16 + 32 + 8 + 1 + 4;
+
+/// Durable binding between a schema request and the version it created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpaceSchemaReceipt {
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    request_id: RequestId,
+    request_digest: [u8; 32],
+    lsn: Lsn,
+    mode: SpaceSchemaModeKind,
+    version: u32,
+}
+
+impl SpaceSchemaReceipt {
+    #[must_use]
+    pub fn identity(&self) -> SpaceIdentity {
+        self.identity
+    }
+    #[must_use]
+    pub fn namespace(&self) -> NamespaceId {
+        self.namespace
+    }
+    #[must_use]
+    pub fn request_id(&self) -> RequestId {
+        self.request_id
+    }
+    #[must_use]
+    pub fn request_digest(&self) -> [u8; 32] {
+        self.request_digest
+    }
+    /// The LSN of the record that first committed the request.
+    #[must_use]
+    pub fn lsn(&self) -> Lsn {
+        self.lsn
+    }
+    #[must_use]
+    pub fn mode(&self) -> SpaceSchemaModeKind {
+        self.mode
+    }
+    /// The schema version the request created.
+    #[must_use]
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+}
+
+/// Reads a schema receipt only when its owner and request key match the
+/// supplied identity.
+pub fn read_space_schema_receipt(
+    txn: &ReadTransaction,
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    request_id: RequestId,
+) -> Result<Option<SpaceSchemaReceipt>, SpaceSchemaError> {
+    let key: [u8; 16] = request_id.into();
+    match txn.open_table(RECEIPTS) {
+        Ok(table) => table
+            .get(&key)?
+            .map(|row| decode(row.value(), identity, namespace, request_id))
+            .transpose(),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The version `request` created when its request id is already on record
+/// with the same digest and mode; any other content under that id is
+/// corruption.
+pub fn repeat_version(
+    txn: &WriteTransaction,
+    request: &SpaceSchemaRequest,
+) -> Result<Option<u32>, SpaceSchemaError> {
+    let origin = &request.origin;
+    let key: [u8; 16] = origin.request_id.into();
+    let table = txn.open_table(RECEIPTS)?;
+    let Some(row) = table.get(&key)? else {
+        return Ok(None);
+    };
+    let receipt = decode(
+        row.value(),
+        origin.identity,
+        origin.namespace,
+        origin.request_id,
+    )?;
+    if receipt.request_digest != origin.request_digest || receipt.mode != request.mode.kind() {
+        return Err(SpaceSchemaCorruption::ConflictingRepeat.into());
+    }
+    Ok(Some(receipt.version))
+}
+
+/// Records that `request` committed at `lsn`, creating `version`.
+pub fn write(
+    txn: &WriteTransaction,
+    request: &SpaceSchemaRequest,
+    lsn: Lsn,
+    version: u32,
+) -> Result<(), SpaceSchemaError> {
+    let origin: &SpaceSchemaOrigin = &request.origin;
+    let mut bytes = Vec::with_capacity(LEN);
+    bytes.extend_from_slice(&TAG);
+    bytes.extend_from_slice(origin.identity.namespace().as_bytes());
+    bytes.extend_from_slice(origin.identity.space().0.as_bytes());
+    bytes.extend_from_slice(origin.identity.generation().as_bytes());
+    bytes.extend_from_slice(&origin.namespace.raw().to_be_bytes());
+    bytes.extend_from_slice(&<[u8; 16]>::from(origin.request_id));
+    bytes.extend_from_slice(&origin.request_digest);
+    bytes.extend_from_slice(&lsn.raw().to_be_bytes());
+    bytes.push(request.mode.kind().as_u8());
+    bytes.extend_from_slice(&version.to_be_bytes());
+    let key: [u8; 16] = origin.request_id.into();
+    let mut table = txn.open_table(RECEIPTS)?;
+    table.insert(&key, bytes.as_slice())?;
+    Ok(())
+}
+
+fn decode(
+    bytes: &[u8],
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    request_id: RequestId,
+) -> Result<SpaceSchemaReceipt, SpaceSchemaError> {
+    let encoding = SpaceSchemaCorruption::ReceiptEncoding;
+    let Ok(row) = <&[u8; LEN]>::try_from(bytes) else {
+        return Err(encoding.into());
+    };
+    if row[..4] != TAG {
+        return Err(encoding.into());
+    }
+    let field = |range: std::ops::Range<usize>| &row[range];
+    let uuid =
+        |range| uuid::Uuid::from_bytes(field(range).try_into().expect("fixed receipt range"));
+    let owner = SpaceIdentity::new(
+        brain_storage::NamespaceUuid::from_bytes(
+            field(4..20).try_into().expect("fixed receipt range"),
+        ),
+        brain_core::SpaceId(uuid(20..36)),
+        uuid(36..52),
+    )
+    .map_err(|_| encoding)?;
+    let stored_namespace = NamespaceId::from(u32::from_be_bytes(
+        field(52..56).try_into().expect("fixed receipt range"),
+    ));
+    if owner != identity || stored_namespace != namespace {
+        return Err(SpaceSchemaCorruption::WrongOwner.into());
+    }
+    if field(56..72) != <[u8; 16]>::from(request_id).as_slice() {
+        return Err(SpaceSchemaCorruption::RequestKeyMismatch.into());
+    }
+    let request_digest: [u8; 32] = field(72..104).try_into().expect("fixed receipt range");
+    let lsn = Lsn(u64::from_be_bytes(
+        field(104..112).try_into().expect("fixed receipt range"),
+    ));
+    let mode = SpaceSchemaModeKind::from_u8(row[112]).ok_or(encoding)?;
+    let version = u32::from_be_bytes(field(113..117).try_into().expect("fixed receipt range"));
+    if lsn.raw() == 0 || request_digest == [0; 32] || version == 0 {
+        return Err(encoding.into());
+    }
+    Ok(SpaceSchemaReceipt {
+        identity: owner,
+        namespace: stored_namespace,
+        request_id,
+        request_digest,
+        lsn,
+        mode,
+        version,
+    })
+}

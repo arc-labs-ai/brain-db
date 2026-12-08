@@ -200,6 +200,61 @@ pub trait RecoverySinks {
         ))
     }
 
+    /// Commit one space edit through its exact generation owner.
+    fn apply_space_edit(
+        &self,
+        _lsn: crate::wal::record::Lsn,
+        _record: &crate::wal::payload::SpaceEditPayload,
+    ) -> Result<(), MetadataSinkError> {
+        Err(MetadataSinkError::ScopeMismatch(
+            "exact space edit recovery owner is unavailable".into(),
+        ))
+    }
+
+    /// Commit one space schema change through its exact generation owner.
+    fn apply_space_schema(
+        &self,
+        _lsn: crate::wal::record::Lsn,
+        _record: &crate::wal::payload::SpaceSchemaPayload,
+    ) -> Result<(), MetadataSinkError> {
+        Err(MetadataSinkError::ScopeMismatch(
+            "exact space schema recovery owner is unavailable".into(),
+        ))
+    }
+
+    /// Commit one batch of space usage feedback through its exact generation owner.
+    fn apply_space_usage(
+        &self,
+        _lsn: crate::wal::record::Lsn,
+        _record: &crate::wal::payload::SpaceUsagePayload,
+    ) -> Result<(), MetadataSinkError> {
+        Err(MetadataSinkError::ScopeMismatch(
+            "exact space usage recovery owner is unavailable".into(),
+        ))
+    }
+
+    /// Commit one batch of derived memory links through its exact generation owner.
+    fn apply_space_link(
+        &self,
+        _lsn: crate::wal::record::Lsn,
+        _record: &crate::wal::payload::SpaceLinkPayload,
+    ) -> Result<(), MetadataSinkError> {
+        Err(MetadataSinkError::ScopeMismatch(
+            "exact space link recovery owner is unavailable".into(),
+        ))
+    }
+
+    /// Commit one batch of sealed entity vectors through its exact generation owner.
+    fn apply_space_entity_vectors(
+        &self,
+        _lsn: crate::wal::record::Lsn,
+        _record: &crate::wal::payload::SpaceEntityVectorsPayload,
+    ) -> Result<(), MetadataSinkError> {
+        Err(MetadataSinkError::ScopeMismatch(
+            "exact space entity vectors recovery owner is unavailable".into(),
+        ))
+    }
+
     /// The store that owns `namespace`'s rows — the one a tenant read of that
     /// namespace resolves through.
     ///
@@ -512,6 +567,15 @@ impl RecoverySinks for RoutedInMemorySinks {
 // Errors + report.
 // ---------------------------------------------------------------------------
 
+/// Why a space link or space entity vectors payload did not decode; the variant names the kind.
+#[derive(thiserror::Error, Debug)]
+pub enum SpaceIndexPayloadError {
+    #[error(transparent)]
+    Link(#[from] crate::wal::payload::SpaceLinkPayloadError),
+    #[error(transparent)]
+    EntityVectors(#[from] crate::wal::payload::SpaceEntityVectorsPayloadError),
+}
+
 #[derive(thiserror::Error, Debug)]
 pub enum RecoveryError {
     #[error("WAL read error: {0}")]
@@ -555,6 +619,27 @@ pub enum RecoveryError {
         lsn: u64,
         #[source]
         source: crate::wal::payload::SpaceDerivationPayloadError,
+    },
+
+    #[error("space request of kind 0x{kind:02X} at LSN {lsn} has an invalid WAL envelope")]
+    InvalidSpaceRequestEnvelope { lsn: u64, kind: u8 },
+
+    #[error("space request of kind 0x{kind:02X} decode error at LSN {lsn}: {source}")]
+    SpaceRequestDecode {
+        lsn: u64,
+        kind: u8,
+        #[source]
+        source: crate::wal::payload::SpaceRequestPayloadError,
+    },
+
+    #[error("space index record of kind 0x{kind:02X} at LSN {lsn} has an invalid WAL envelope")]
+    InvalidSpaceIndexEnvelope { lsn: u64, kind: u8 },
+
+    #[error("space index record decode error at LSN {lsn}: {source}")]
+    SpaceIndexDecode {
+        lsn: u64,
+        #[source]
+        source: SpaceIndexPayloadError,
     },
 
     #[error("WAL starts at LSN {found}, past the first unresolved LSN {expected}")]
@@ -915,6 +1000,30 @@ pub fn recover(
             continue;
         }
 
+        if replay_space_request(sinks, &record, active_txn.is_some())? {
+            records_replayed += 1;
+            advance_tail(
+                &reader,
+                lsn,
+                &mut last_good_lsn,
+                &mut good_tail_offset,
+                &mut good_tail_segment_seq,
+            );
+            continue;
+        }
+
+        if replay_space_index(sinks, &record, active_txn.is_some())? {
+            records_replayed += 1;
+            advance_tail(
+                &reader,
+                lsn,
+                &mut last_good_lsn,
+                &mut good_tail_offset,
+                &mut good_tail_segment_seq,
+            );
+            continue;
+        }
+
         // Subscribe-replay change-feed events ride the WAL under the same
         // record kinds as the durable write records, distinguished only by
         // this flag. They are not state mutations — the durable record
@@ -1105,6 +1214,105 @@ pub fn recover(
         },
         allocator,
     ))
+}
+
+/// Applies a space edit, schema or usage record through its exact generation owner, and answers
+/// `false` for any other kind. A record inside a legacy transaction, a flagged record and a
+/// frame whose space differs from its payload are refused before any sink is called.
+fn replay_space_request(
+    sinks: &dyn RecoverySinks,
+    record: &WalRecord,
+    in_legacy_txn: bool,
+) -> Result<bool, RecoveryError> {
+    let applied = match record.kind {
+        WalRecordKind::SpaceEdit => {
+            sinks.apply_space_edit(record.lsn, &exact_space_request(record, in_legacy_txn)?)
+        }
+        WalRecordKind::SpaceSchema => {
+            sinks.apply_space_schema(record.lsn, &exact_space_request(record, in_legacy_txn)?)
+        }
+        WalRecordKind::SpaceUsage => {
+            sinks.apply_space_usage(record.lsn, &exact_space_request(record, in_legacy_txn)?)
+        }
+        _ => return Ok(false),
+    };
+    applied.map_err(|source| RecoveryError::SinkError {
+        lsn: record.lsn.raw(),
+        source,
+    })?;
+    Ok(true)
+}
+
+fn exact_space_request<R: crate::wal::payload::SpaceRequestRecord>(
+    record: &WalRecord,
+    in_legacy_txn: bool,
+) -> Result<crate::wal::payload::SpaceRequestPayload<R>, RecoveryError> {
+    use crate::wal::payload::{SpaceRequestPayload, SpaceRequestPayloadError as E};
+
+    let lsn = record.lsn.raw();
+    let kind = record.kind.as_u8();
+    if in_legacy_txn || record.flags != 0 {
+        return Err(RecoveryError::InvalidSpaceRequestEnvelope { lsn, kind });
+    }
+    SpaceRequestPayload::from_wal_record(record).map_err(|source| match source {
+        E::WrongKind(_) | E::Flags(_) | E::SpaceMismatch => {
+            RecoveryError::InvalidSpaceRequestEnvelope { lsn, kind }
+        }
+        source => RecoveryError::SpaceRequestDecode { lsn, kind, source },
+    })
+}
+
+/// Applies a space link or space entity vectors record through its exact generation owner, and
+/// answers `false` for any other kind. A record inside a legacy transaction, a flagged record and
+/// a frame whose space differs from its payload are refused before any sink is called.
+fn replay_space_index(
+    sinks: &dyn RecoverySinks,
+    record: &WalRecord,
+    in_legacy_txn: bool,
+) -> Result<bool, RecoveryError> {
+    use crate::wal::payload::{
+        SpaceEntityVectorsPayload, SpaceEntityVectorsPayloadError as V, SpaceLinkPayload,
+        SpaceLinkPayloadError as L,
+    };
+
+    let lsn = record.lsn.raw();
+    let kind = record.kind.as_u8();
+    let envelope = || RecoveryError::InvalidSpaceIndexEnvelope { lsn, kind };
+    let applied = match record.kind {
+        WalRecordKind::SpaceLink => {
+            if in_legacy_txn {
+                return Err(envelope());
+            }
+            let payload =
+                SpaceLinkPayload::from_wal_record(record).map_err(|source| match source {
+                    L::WrongKind(_) | L::Flags(_) | L::SpaceMismatch => envelope(),
+                    source => RecoveryError::SpaceIndexDecode {
+                        lsn,
+                        source: source.into(),
+                    },
+                })?;
+            sinks.apply_space_link(record.lsn, &payload)
+        }
+        WalRecordKind::SpaceEntityVectors => {
+            if in_legacy_txn {
+                return Err(envelope());
+            }
+            let payload =
+                SpaceEntityVectorsPayload::from_wal_record(record).map_err(
+                    |source| match source {
+                        V::WrongKind(_) | V::Flags(_) | V::SpaceMismatch => envelope(),
+                        source => RecoveryError::SpaceIndexDecode {
+                            lsn,
+                            source: source.into(),
+                        },
+                    },
+                )?;
+            sinks.apply_space_entity_vectors(record.lsn, &payload)
+        }
+        _ => return Ok(false),
+    };
+    applied.map_err(|source| RecoveryError::SinkError { lsn, source })?;
+    Ok(true)
 }
 
 /// Advance the durably-good tail to the record the reader just yielded.
@@ -1492,6 +1700,8 @@ mod tests {
         exact_claims: std::cell::RefCell<Vec<(u64, brain_core::StatementId)>>,
         exact_derivations:
             std::cell::RefCell<Vec<(u64, crate::wal::payload::SpaceDerivationOrigin)>>,
+        exact_requests: std::cell::RefCell<Vec<(u64, WalRecordKind, RequestId)>>,
+        exact_indexes: std::cell::RefCell<Vec<(u64, WalRecordKind, [u8; 16])>>,
         unresolved: Option<u64>,
     }
 
@@ -1507,6 +1717,8 @@ mod tests {
                 exact_transactions: std::cell::RefCell::new(Vec::new()),
                 exact_claims: std::cell::RefCell::new(Vec::new()),
                 exact_derivations: std::cell::RefCell::new(Vec::new()),
+                exact_requests: std::cell::RefCell::new(Vec::new()),
+                exact_indexes: std::cell::RefCell::new(Vec::new()),
                 unresolved: None,
             }
         }
@@ -1604,6 +1816,71 @@ mod tests {
             self.exact_derivations
                 .borrow_mut()
                 .push((lsn.raw(), record.origin()));
+            Ok(())
+        }
+
+        fn apply_space_edit(
+            &self,
+            lsn: Lsn,
+            record: &crate::wal::payload::SpaceEditPayload,
+        ) -> Result<(), MetadataSinkError> {
+            self.exact_requests.borrow_mut().push((
+                lsn.raw(),
+                WalRecordKind::SpaceEdit,
+                record.request_id(),
+            ));
+            Ok(())
+        }
+
+        fn apply_space_schema(
+            &self,
+            lsn: Lsn,
+            record: &crate::wal::payload::SpaceSchemaPayload,
+        ) -> Result<(), MetadataSinkError> {
+            self.exact_requests.borrow_mut().push((
+                lsn.raw(),
+                WalRecordKind::SpaceSchema,
+                record.request_id(),
+            ));
+            Ok(())
+        }
+
+        fn apply_space_usage(
+            &self,
+            lsn: Lsn,
+            record: &crate::wal::payload::SpaceUsagePayload,
+        ) -> Result<(), MetadataSinkError> {
+            self.exact_requests.borrow_mut().push((
+                lsn.raw(),
+                WalRecordKind::SpaceUsage,
+                record.request_id(),
+            ));
+            Ok(())
+        }
+
+        fn apply_space_link(
+            &self,
+            lsn: Lsn,
+            record: &crate::wal::payload::SpaceLinkPayload,
+        ) -> Result<(), MetadataSinkError> {
+            self.exact_indexes.borrow_mut().push((
+                lsn.raw(),
+                WalRecordKind::SpaceLink,
+                record.batch(),
+            ));
+            Ok(())
+        }
+
+        fn apply_space_entity_vectors(
+            &self,
+            lsn: Lsn,
+            record: &crate::wal::payload::SpaceEntityVectorsPayload,
+        ) -> Result<(), MetadataSinkError> {
+            self.exact_indexes.borrow_mut().push((
+                lsn.raw(),
+                WalRecordKind::SpaceEntityVectors,
+                record.batch(),
+            ));
             Ok(())
         }
 
@@ -1866,6 +2143,456 @@ mod tests {
         ));
         assert!(sinks.exact_derivations.borrow().is_empty());
         assert!(sinks.applied().is_empty());
+    }
+
+    const SPACE_REQUEST_KINDS: [WalRecordKind; 3] = [
+        WalRecordKind::SpaceEdit,
+        WalRecordKind::SpaceSchema,
+        WalRecordKind::SpaceUsage,
+    ];
+
+    /// One space request record of `kind`, request id `rid(request)`.
+    fn space_request_record(kind: WalRecordKind, request: u8) -> WalRecord {
+        use crate::wal::payload::{SpaceEditPayload, SpaceSchemaPayload, SpaceUsagePayload};
+        let identity = crate::SpaceIdentity::new(
+            crate::NamespaceUuid::from_bytes(uuid(1)),
+            aid(2),
+            uuid::Uuid::from_bytes(uuid(2)),
+        )
+        .unwrap();
+        let namespace = brain_core::NamespaceId::from(FIXTURE_NAMESPACE);
+        let body = vec![0xBB; 24];
+        match kind {
+            WalRecordKind::SpaceEdit => {
+                SpaceEditPayload::new(identity, namespace, rid(request), 10, body)
+                    .unwrap()
+                    .wal_record()
+            }
+            WalRecordKind::SpaceSchema => {
+                SpaceSchemaPayload::new(identity, namespace, rid(request), 10, body)
+                    .unwrap()
+                    .wal_record()
+            }
+            WalRecordKind::SpaceUsage => {
+                SpaceUsagePayload::new(identity, namespace, rid(request), 10, body)
+                    .unwrap()
+                    .wal_record()
+            }
+            other => panic!("{other:?} is not a space request kind"),
+        }
+    }
+
+    fn assert_nothing_applied(sinks: &Sinks) {
+        assert!(sinks.exact_indexes.borrow().is_empty());
+        assert!(sinks.exact_requests.borrow().is_empty());
+        assert!(sinks.exact_derivations.borrow().is_empty());
+        assert!(sinks.exact_claims.borrow().is_empty());
+        assert!(sinks.exact.borrow().is_empty());
+        assert!(sinks.applied().is_empty());
+    }
+
+    #[test]
+    fn space_request_recovery_dispatches_each_kind_once_to_its_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = fresh_wal_dir(&dir);
+        let mut arena = fresh_arena(&dir, 2);
+        write_via_wal(
+            &wal,
+            vec![
+                space_request_record(WalRecordKind::SpaceEdit, 21),
+                space_request_record(WalRecordKind::SpaceSchema, 22),
+                space_request_record(WalRecordKind::SpaceUsage, 23),
+            ],
+        );
+        let sinks = Sinks::new();
+        let (report, _) = recover(&mut arena, &wal, uuid(1), &sinks).unwrap();
+        assert_eq!(
+            *sinks.exact_requests.borrow(),
+            [
+                (1, WalRecordKind::SpaceEdit, rid(21)),
+                (2, WalRecordKind::SpaceSchema, rid(22)),
+                (3, WalRecordKind::SpaceUsage, rid(23)),
+            ]
+        );
+        assert!(sinks.exact_derivations.borrow().is_empty());
+        assert!(sinks.exact_claims.borrow().is_empty());
+        assert!(sinks.exact.borrow().is_empty());
+        assert!(sinks.applied().is_empty());
+        assert_eq!(report.records_replayed, 3);
+    }
+
+    #[test]
+    fn space_request_recovery_default_sink_refuses() {
+        for kind in SPACE_REQUEST_KINDS {
+            let dir = tempfile::tempdir().unwrap();
+            let wal = fresh_wal_dir(&dir);
+            let mut arena = fresh_arena(&dir, 2);
+            write_via_wal(&wal, vec![space_request_record(kind, 21)]);
+            let sinks = RoutedInMemorySinks::new();
+            let result = recover(&mut arena, &wal, uuid(1), &sinks);
+            assert!(
+                matches!(
+                    result,
+                    Err(RecoveryError::SinkError {
+                        lsn: 1,
+                        source: MetadataSinkError::ScopeMismatch(_)
+                    })
+                ),
+                "{kind:?} gave {result:?}"
+            );
+            assert!(sinks.applied_everywhere().is_empty());
+        }
+    }
+
+    #[test]
+    fn space_request_recovery_rejects_identity_mismatch() {
+        for kind in SPACE_REQUEST_KINDS {
+            let dir = tempfile::tempdir().unwrap();
+            let wal = fresh_wal_dir(&dir);
+            let mut arena = fresh_arena(&dir, 2);
+            let mut record = space_request_record(kind, 21);
+            record.space_id_lo64 ^= 1;
+            write_via_wal(&wal, vec![record]);
+            let sinks = Sinks::new();
+            let result = recover(&mut arena, &wal, uuid(1), &sinks);
+            assert!(
+                matches!(
+                    result,
+                    Err(RecoveryError::InvalidSpaceRequestEnvelope { lsn: 1, kind: k })
+                        if k == kind.as_u8()
+                ),
+                "{kind:?} gave {result:?}"
+            );
+            assert_nothing_applied(&sinks);
+        }
+    }
+
+    #[test]
+    fn space_request_recovery_rejects_flags() {
+        for kind in SPACE_REQUEST_KINDS {
+            let dir = tempfile::tempdir().unwrap();
+            let wal = fresh_wal_dir(&dir);
+            let mut arena = fresh_arena(&dir, 2);
+            let mut record = space_request_record(kind, 21);
+            record.flags = FLAG_SUBSCRIBE_EVENT;
+            write_via_wal(&wal, vec![record]);
+            let sinks = Sinks::new();
+            let result = recover(&mut arena, &wal, uuid(1), &sinks);
+            assert!(
+                matches!(
+                    result,
+                    Err(RecoveryError::InvalidSpaceRequestEnvelope { lsn: 1, kind: k })
+                        if k == kind.as_u8()
+                ),
+                "{kind:?} gave {result:?}"
+            );
+            assert_nothing_applied(&sinks);
+        }
+    }
+
+    #[test]
+    fn space_request_recovery_rejects_legacy_txn_member() {
+        for kind in SPACE_REQUEST_KINDS {
+            let dir = tempfile::tempdir().unwrap();
+            let wal = fresh_wal_dir(&dir);
+            let mut arena = fresh_arena(&dir, 2);
+            let begin = WalRecord::from_typed(
+                Lsn(1),
+                0,
+                10,
+                0xCAFE,
+                &WalPayload::TxnBegin(TxnBeginPayload {
+                    txn_id: tid(88),
+                    expected_record_count: 1,
+                }),
+            );
+            let mut request = space_request_record(kind, 21);
+            request.lsn = Lsn(2);
+            write_via_segment(&wal, &[begin, request]);
+            let sinks = Sinks::new();
+            let result = recover(&mut arena, &wal, uuid(1), &sinks);
+            assert!(
+                matches!(
+                    result,
+                    Err(RecoveryError::InvalidSpaceRequestEnvelope { lsn: 2, kind: k })
+                        if k == kind.as_u8()
+                ),
+                "{kind:?} gave {result:?}"
+            );
+            assert_nothing_applied(&sinks);
+        }
+    }
+
+    #[test]
+    fn space_request_recovery_rejects_undecodable_payload() {
+        for kind in SPACE_REQUEST_KINDS {
+            let dir = tempfile::tempdir().unwrap();
+            let wal = fresh_wal_dir(&dir);
+            let mut arena = fresh_arena(&dir, 2);
+            let mut record = space_request_record(kind, 21);
+            record.payload = vec![0; 5];
+            write_via_wal(&wal, vec![record]);
+            let sinks = Sinks::new();
+            let result = recover(&mut arena, &wal, uuid(1), &sinks);
+            assert!(
+                matches!(
+                    result,
+                    Err(RecoveryError::SpaceRequestDecode { lsn: 1, kind: k, .. })
+                        if k == kind.as_u8()
+                ),
+                "{kind:?} gave {result:?}"
+            );
+            assert_nothing_applied(&sinks);
+        }
+    }
+
+    #[test]
+    fn space_request_recovery_rejects_another_kinds_payload() {
+        // A schema payload framed as an edit: the markers differ, so it never decodes.
+        let dir = tempfile::tempdir().unwrap();
+        let wal = fresh_wal_dir(&dir);
+        let mut arena = fresh_arena(&dir, 2);
+        let mut record = space_request_record(WalRecordKind::SpaceEdit, 21);
+        record.payload = space_request_record(WalRecordKind::SpaceSchema, 21).payload;
+        write_via_wal(&wal, vec![record]);
+        let sinks = Sinks::new();
+        assert!(matches!(
+            recover(&mut arena, &wal, uuid(1), &sinks),
+            Err(RecoveryError::SpaceRequestDecode {
+                lsn: 1,
+                kind: 0x6B,
+                source: crate::wal::payload::SpaceRequestPayloadError::Marker,
+            })
+        ));
+        assert_nothing_applied(&sinks);
+    }
+
+    /// One space index record of `kind`, batch id `uuid(batch)`.
+    fn space_index_record(kind: WalRecordKind, batch: u8) -> WalRecord {
+        use crate::wal::payload::{SpaceEntityVectorsPayload, SpaceLinkPayload};
+        let identity = crate::SpaceIdentity::new(
+            crate::NamespaceUuid::from_bytes(uuid(1)),
+            aid(2),
+            uuid::Uuid::from_bytes(uuid(2)),
+        )
+        .unwrap();
+        let namespace = brain_core::NamespaceId::from(FIXTURE_NAMESPACE);
+        let body = vec![0xCC; 24];
+        match kind {
+            WalRecordKind::SpaceLink => {
+                SpaceLinkPayload::new(identity, namespace, uuid(batch), 10, body)
+                    .unwrap()
+                    .wal_record()
+            }
+            WalRecordKind::SpaceEntityVectors => {
+                SpaceEntityVectorsPayload::new(identity, namespace, uuid(batch), 10, body)
+                    .unwrap()
+                    .wal_record()
+            }
+            other => panic!("{other:?} is not a space index kind"),
+        }
+    }
+
+    fn assert_space_index_dispatched_once(kind: WalRecordKind) {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = fresh_wal_dir(&dir);
+        let mut arena = fresh_arena(&dir, 2);
+        let other = match kind {
+            WalRecordKind::SpaceLink => WalRecordKind::SpaceEntityVectors,
+            _ => WalRecordKind::SpaceLink,
+        };
+        write_via_wal(
+            &wal,
+            vec![
+                space_index_record(kind, 31),
+                space_index_record(other, 32),
+                space_index_record(kind, 33),
+            ],
+        );
+        let sinks = Sinks::new();
+        let (report, _) = recover(&mut arena, &wal, uuid(1), &sinks).unwrap();
+        assert_eq!(
+            *sinks.exact_indexes.borrow(),
+            [
+                (1, kind, uuid(31)),
+                (2, other, uuid(32)),
+                (3, kind, uuid(33))
+            ]
+        );
+        assert!(sinks.exact_requests.borrow().is_empty());
+        assert!(sinks.exact_derivations.borrow().is_empty());
+        assert!(sinks.exact_claims.borrow().is_empty());
+        assert!(sinks.exact.borrow().is_empty());
+        assert!(sinks.applied().is_empty());
+        assert_eq!(report.records_replayed, 3);
+    }
+
+    fn assert_space_index_default_sink_refuses(kind: WalRecordKind) {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = fresh_wal_dir(&dir);
+        let mut arena = fresh_arena(&dir, 2);
+        write_via_wal(&wal, vec![space_index_record(kind, 31)]);
+        let sinks = RoutedInMemorySinks::new();
+        let result = recover(&mut arena, &wal, uuid(1), &sinks);
+        assert!(
+            matches!(
+                result,
+                Err(RecoveryError::SinkError {
+                    lsn: 1,
+                    source: MetadataSinkError::ScopeMismatch(_)
+                })
+            ),
+            "{kind:?} gave {result:?}"
+        );
+        assert!(sinks.applied_everywhere().is_empty());
+    }
+
+    /// Recovers `records` and asserts an invalid envelope of `kind` at `lsn` with nothing applied.
+    fn assert_space_index_envelope_refused(kind: WalRecordKind, lsn: u64, records: &[WalRecord]) {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = fresh_wal_dir(&dir);
+        let mut arena = fresh_arena(&dir, 2);
+        write_via_segment(&wal, records);
+        let sinks = Sinks::new();
+        let result = recover(&mut arena, &wal, uuid(1), &sinks);
+        assert!(
+            matches!(
+                result,
+                Err(RecoveryError::InvalidSpaceIndexEnvelope { lsn: l, kind: k })
+                    if l == lsn && k == kind.as_u8()
+            ),
+            "{kind:?} gave {result:?}"
+        );
+        assert_nothing_applied(&sinks);
+    }
+
+    fn assert_space_index_identity_mismatch_refused(kind: WalRecordKind) {
+        let mut record = space_index_record(kind, 31);
+        record.lsn = Lsn(1);
+        record.space_id_lo64 ^= 1;
+        assert_space_index_envelope_refused(kind, 1, &[record]);
+    }
+
+    fn assert_space_index_flags_refused(kind: WalRecordKind) {
+        let mut record = space_index_record(kind, 31);
+        record.lsn = Lsn(1);
+        record.flags = FLAG_SUBSCRIBE_EVENT;
+        assert_space_index_envelope_refused(kind, 1, &[record]);
+    }
+
+    fn assert_space_index_legacy_txn_member_refused(kind: WalRecordKind) {
+        let begin = WalRecord::from_typed(
+            Lsn(1),
+            0,
+            10,
+            0xCAFE,
+            &WalPayload::TxnBegin(TxnBeginPayload {
+                txn_id: tid(88),
+                expected_record_count: 1,
+            }),
+        );
+        let mut record = space_index_record(kind, 31);
+        record.lsn = Lsn(2);
+        assert_space_index_envelope_refused(kind, 2, &[begin, record]);
+    }
+
+    /// The other index kind's payload framed as `kind`: the markers differ, so it never decodes.
+    fn assert_space_index_foreign_payload_refused(kind: WalRecordKind) {
+        let other = match kind {
+            WalRecordKind::SpaceLink => WalRecordKind::SpaceEntityVectors,
+            _ => WalRecordKind::SpaceLink,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let wal = fresh_wal_dir(&dir);
+        let mut arena = fresh_arena(&dir, 2);
+        let mut record = space_index_record(kind, 31);
+        record.payload = space_index_record(other, 31).payload;
+        write_via_wal(&wal, vec![record]);
+        let sinks = Sinks::new();
+        let result = recover(&mut arena, &wal, uuid(1), &sinks);
+        let decoded_as_kind = match (&result, kind) {
+            (
+                Err(RecoveryError::SpaceIndexDecode {
+                    lsn: 1,
+                    source:
+                        SpaceIndexPayloadError::Link(crate::wal::payload::SpaceLinkPayloadError::Marker),
+                }),
+                WalRecordKind::SpaceLink,
+            ) => true,
+            (
+                Err(RecoveryError::SpaceIndexDecode {
+                    lsn: 1,
+                    source:
+                        SpaceIndexPayloadError::EntityVectors(
+                            crate::wal::payload::SpaceEntityVectorsPayloadError::Marker,
+                        ),
+                }),
+                WalRecordKind::SpaceEntityVectors,
+            ) => true,
+            _ => false,
+        };
+        assert!(decoded_as_kind, "{kind:?} gave {result:?}");
+        assert_nothing_applied(&sinks);
+    }
+
+    #[test]
+    fn space_link_recovery_dispatches_each_record_once_to_its_sink() {
+        assert_space_index_dispatched_once(WalRecordKind::SpaceLink);
+    }
+
+    #[test]
+    fn space_link_recovery_default_sink_refuses() {
+        assert_space_index_default_sink_refuses(WalRecordKind::SpaceLink);
+    }
+
+    #[test]
+    fn space_link_recovery_rejects_identity_mismatch() {
+        assert_space_index_identity_mismatch_refused(WalRecordKind::SpaceLink);
+    }
+
+    #[test]
+    fn space_link_recovery_rejects_flags() {
+        assert_space_index_flags_refused(WalRecordKind::SpaceLink);
+    }
+
+    #[test]
+    fn space_link_recovery_rejects_legacy_txn_member() {
+        assert_space_index_legacy_txn_member_refused(WalRecordKind::SpaceLink);
+    }
+
+    #[test]
+    fn space_link_recovery_rejects_another_kinds_payload() {
+        assert_space_index_foreign_payload_refused(WalRecordKind::SpaceLink);
+    }
+
+    #[test]
+    fn space_entity_vectors_recovery_dispatches_each_record_once_to_its_sink() {
+        assert_space_index_dispatched_once(WalRecordKind::SpaceEntityVectors);
+    }
+
+    #[test]
+    fn space_entity_vectors_recovery_default_sink_refuses() {
+        assert_space_index_default_sink_refuses(WalRecordKind::SpaceEntityVectors);
+    }
+
+    #[test]
+    fn space_entity_vectors_recovery_rejects_identity_mismatch() {
+        assert_space_index_identity_mismatch_refused(WalRecordKind::SpaceEntityVectors);
+    }
+
+    #[test]
+    fn space_entity_vectors_recovery_rejects_flags() {
+        assert_space_index_flags_refused(WalRecordKind::SpaceEntityVectors);
+    }
+
+    #[test]
+    fn space_entity_vectors_recovery_rejects_legacy_txn_member() {
+        assert_space_index_legacy_txn_member_refused(WalRecordKind::SpaceEntityVectors);
+    }
+
+    #[test]
+    fn space_entity_vectors_recovery_rejects_another_kinds_payload() {
+        assert_space_index_foreign_payload_refused(WalRecordKind::SpaceEntityVectors);
     }
 
     #[test]

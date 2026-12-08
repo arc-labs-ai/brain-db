@@ -1,9 +1,12 @@
 //! The extractor's port to the exact-space owner, and the mapping from one
 //! memory's extracted items to the graph its derivation record carries.
 //!
-//! The owner reads the pending queue of a space generation, and commits one
-//! derivation per memory. Every LLM and pipeline step runs between those
-//! calls, so the owner is never held while a model or classifier works.
+//! The owner reads the pending queue of a space generation, and commits the
+//! derivations of up to [`MAX_DERIVATIONS_PER_RECORD`] memories per batch.
+//! Every LLM and pipeline step runs between those calls, so the owner is
+//! never held while a model or classifier works.
+//!
+//! [`MAX_DERIVATIONS_PER_RECORD`]: brain_metadata::MAX_DERIVATIONS_PER_RECORD
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -148,8 +151,10 @@ impl SpaceDerivationCommitted {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SpaceDerivationPortError {
-    #[error("space owner is busy")]
-    Busy,
+    /// The space's write queue admits no more work now; nothing was read or
+    /// written, and the same call can be admitted after `retry_after_ms`.
+    #[error("space write queue is full; retry after {retry_after_ms} ms")]
+    QueueFull { retry_after_ms: u32 },
     #[error("space no longer exists")]
     SpaceGone,
     #[error("space derivation refused: {0}")]
@@ -158,11 +163,28 @@ pub enum SpaceDerivationPortError {
     Unavailable(String),
 }
 
+/// What the owner did with one member of a derivation batch.
+#[derive(Debug)]
+pub enum DerivationMemberOutcome {
+    Committed(SpaceDerivationCommitted),
+    /// The member's derivation was refused and nothing of it was written;
+    /// the other members are unaffected.
+    Refused(String),
+}
+
 /// The exact-space owner as the extractor sees it.
 ///
-/// `Busy` means the owner is serving a foreground request; the caller ends
-/// its space work for the cycle. `load` returning no input means the space's
-/// queue is drained and its pending hint is cleared.
+/// - `QueueFull` from any call means the space's write queue is full; the
+///   caller ends its space work and does not reach that space again before
+///   `retry_after_ms` has passed.
+/// - `load` returning no input means the space's queue is drained and its
+///   pending hint is cleared.
+/// - `commit_batch` takes 1..=[`MAX_DERIVATIONS_PER_RECORD`] distinct memories
+///   of one space and answers one outcome per member, in input order. An
+///   error commits no member. An answer shorter than the batch commits only
+///   the members it answers; the rest stay queued.
+///
+/// [`MAX_DERIVATIONS_PER_RECORD`]: brain_metadata::MAX_DERIVATIONS_PER_RECORD
 pub trait SpaceDerivationPort {
     fn pending_spaces(&self, limit: NonZeroUsize) -> PortFuture<'_, Vec<SpaceDerivationTarget>>;
     fn load(
@@ -170,12 +192,11 @@ pub trait SpaceDerivationPort {
         target: SpaceDerivationTarget,
         limit: NonZeroUsize,
     ) -> PortFuture<'_, Vec<SpaceDerivationInput>>;
-    fn commit(
+    fn commit_batch(
         &self,
         target: SpaceDerivationTarget,
-        memory_id: MemoryId,
-        settlement: DerivationSettlement,
-    ) -> PortFuture<'_, SpaceDerivationCommitted>;
+        settlements: Vec<(MemoryId, DerivationSettlement)>,
+    ) -> PortFuture<'_, Vec<DerivationMemberOutcome>>;
 }
 
 /// A derivation graph planned from extracted items, and how many items it left out.

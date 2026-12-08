@@ -1,7 +1,7 @@
 //! What an edit answers, and its stored form in the edit's receipt.
 
 use brain_core::truth::TrustTier;
-use brain_core::{StatementId, TombstoneReason};
+use brain_core::{EntityId, MergeId, RelationId, StatementId, TombstoneReason};
 
 use crate::statement::resolve::{tier_from_byte, tier_to_byte};
 
@@ -50,6 +50,45 @@ pub enum SpaceEditAnswer {
     },
     /// The claim already sat at `tier`; nothing changed.
     AlreadyAtTier { id: StatementId, tier: TrustTier },
+    /// `spellings` spellings were recorded as mentions of the entity.
+    EntityUpdated { id: EntityId, spellings: u32 },
+    /// The entity's identity moved to the new spelling.
+    EntityRenamed { id: EntityId },
+    /// `merged` now redirects to `survivor` under the audit `merge_id`;
+    /// `proposals_removed` merge proposals naming `merged` were removed.
+    EntityMerged {
+        survivor: EntityId,
+        merged: EntityId,
+        merge_id: MergeId,
+        statements_rerouted: u32,
+        relations_rerouted: u32,
+        proposals_removed: u32,
+    },
+    /// `restored` stands on its own again, apart from `survivor`.
+    EntityUnmerged {
+        restored: EntityId,
+        survivor: EntityId,
+    },
+    /// The entity left resolution; `proposals_removed` merge proposals naming
+    /// it were removed.
+    EntityTombstoned {
+        id: EntityId,
+        proposals_removed: u32,
+    },
+    /// The entity was already tombstoned; nothing changed.
+    EntityAlreadyTombstoned { id: EntityId },
+    /// `new` replaced `old`; `version` is its place in the chain rooted at
+    /// `chain_root`.
+    RelationSuperseded {
+        old: RelationId,
+        new: RelationId,
+        chain_root: RelationId,
+        version: u32,
+    },
+    /// The relation was retired.
+    RelationTombstoned { id: RelationId },
+    /// The relation was already retired; nothing changed.
+    RelationAlreadyTombstoned { id: RelationId },
 }
 
 const SUPERSEDED: u8 = 1;
@@ -61,10 +100,21 @@ const ALREADY_VOIDED: u8 = 6;
 const CONFLICT_RESOLVED: u8 = 7;
 const RETIERED: u8 = 8;
 const ALREADY_AT_TIER: u8 = 9;
+const ENTITY_UPDATED: u8 = 10;
+const ENTITY_RENAMED: u8 = 11;
+const ENTITY_MERGED: u8 = 12;
+const ENTITY_UNMERGED: u8 = 13;
+const ENTITY_TOMBSTONED: u8 = 14;
+const ENTITY_ALREADY_TOMBSTONED: u8 = 15;
+const RELATION_SUPERSEDED: u8 = 16;
+const RELATION_TOMBSTONED: u8 = 17;
+const RELATION_ALREADY_TOMBSTONED: u8 = 18;
 
 /// Appends the stored form of `answer` to `out`.
 pub fn encode(answer: &SpaceEditAnswer, out: &mut Vec<u8>) {
     let id = |out: &mut Vec<u8>, id: &StatementId| out.extend_from_slice(&id.to_bytes());
+    let raw = |out: &mut Vec<u8>, bytes: [u8; 16]| out.extend_from_slice(&bytes);
+    let count = |out: &mut Vec<u8>, n: u32| out.extend_from_slice(&n.to_be_bytes());
     match answer {
         SpaceEditAnswer::Superseded {
             old,
@@ -127,6 +177,68 @@ pub fn encode(answer: &SpaceEditAnswer, out: &mut Vec<u8>) {
             id(out, s);
             out.push(tier_to_byte(*tier));
         }
+        SpaceEditAnswer::EntityUpdated { id: e, spellings } => {
+            out.push(ENTITY_UPDATED);
+            raw(out, e.to_bytes());
+            count(out, *spellings);
+        }
+        SpaceEditAnswer::EntityRenamed { id: e } => {
+            out.push(ENTITY_RENAMED);
+            raw(out, e.to_bytes());
+        }
+        SpaceEditAnswer::EntityMerged {
+            survivor,
+            merged,
+            merge_id,
+            statements_rerouted,
+            relations_rerouted,
+            proposals_removed,
+        } => {
+            out.push(ENTITY_MERGED);
+            raw(out, survivor.to_bytes());
+            raw(out, merged.to_bytes());
+            raw(out, merge_id.to_bytes());
+            count(out, *statements_rerouted);
+            count(out, *relations_rerouted);
+            count(out, *proposals_removed);
+        }
+        SpaceEditAnswer::EntityUnmerged { restored, survivor } => {
+            out.push(ENTITY_UNMERGED);
+            raw(out, restored.to_bytes());
+            raw(out, survivor.to_bytes());
+        }
+        SpaceEditAnswer::EntityTombstoned {
+            id: e,
+            proposals_removed,
+        } => {
+            out.push(ENTITY_TOMBSTONED);
+            raw(out, e.to_bytes());
+            count(out, *proposals_removed);
+        }
+        SpaceEditAnswer::EntityAlreadyTombstoned { id: e } => {
+            out.push(ENTITY_ALREADY_TOMBSTONED);
+            raw(out, e.to_bytes());
+        }
+        SpaceEditAnswer::RelationSuperseded {
+            old,
+            new,
+            chain_root,
+            version,
+        } => {
+            out.push(RELATION_SUPERSEDED);
+            raw(out, old.to_bytes());
+            raw(out, new.to_bytes());
+            raw(out, chain_root.to_bytes());
+            count(out, *version);
+        }
+        SpaceEditAnswer::RelationTombstoned { id: r } => {
+            out.push(RELATION_TOMBSTONED);
+            raw(out, r.to_bytes());
+        }
+        SpaceEditAnswer::RelationAlreadyTombstoned { id: r } => {
+            out.push(RELATION_ALREADY_TOMBSTONED);
+            raw(out, r.to_bytes());
+        }
     }
 }
 
@@ -168,6 +280,44 @@ pub fn decode(bytes: &[u8]) -> Option<SpaceEditAnswer> {
             id: reader.id()?,
             tier: tier_from_byte(reader.u8()?)?,
         },
+        ENTITY_UPDATED => SpaceEditAnswer::EntityUpdated {
+            id: EntityId::from_bytes(reader.raw()?),
+            spellings: reader.u32()?,
+        },
+        ENTITY_RENAMED => SpaceEditAnswer::EntityRenamed {
+            id: EntityId::from_bytes(reader.raw()?),
+        },
+        ENTITY_MERGED => SpaceEditAnswer::EntityMerged {
+            survivor: EntityId::from_bytes(reader.raw()?),
+            merged: EntityId::from_bytes(reader.raw()?),
+            merge_id: MergeId::from_bytes(reader.raw()?),
+            statements_rerouted: reader.u32()?,
+            relations_rerouted: reader.u32()?,
+            proposals_removed: reader.u32()?,
+        },
+        ENTITY_UNMERGED => SpaceEditAnswer::EntityUnmerged {
+            restored: EntityId::from_bytes(reader.raw()?),
+            survivor: EntityId::from_bytes(reader.raw()?),
+        },
+        ENTITY_TOMBSTONED => SpaceEditAnswer::EntityTombstoned {
+            id: EntityId::from_bytes(reader.raw()?),
+            proposals_removed: reader.u32()?,
+        },
+        ENTITY_ALREADY_TOMBSTONED => SpaceEditAnswer::EntityAlreadyTombstoned {
+            id: EntityId::from_bytes(reader.raw()?),
+        },
+        RELATION_SUPERSEDED => SpaceEditAnswer::RelationSuperseded {
+            old: RelationId::from_bytes(reader.raw()?),
+            new: RelationId::from_bytes(reader.raw()?),
+            chain_root: RelationId::from_bytes(reader.raw()?),
+            version: reader.u32()?,
+        },
+        RELATION_TOMBSTONED => SpaceEditAnswer::RelationTombstoned {
+            id: RelationId::from_bytes(reader.raw()?),
+        },
+        RELATION_ALREADY_TOMBSTONED => SpaceEditAnswer::RelationAlreadyTombstoned {
+            id: RelationId::from_bytes(reader.raw()?),
+        },
         _ => return None,
     };
     reader.0.is_empty().then_some(answer)
@@ -190,8 +340,12 @@ impl Reader<'_> {
         self.take::<4>().map(u32::from_be_bytes)
     }
 
+    /// A non-nil 16-byte id.
+    fn raw(&mut self) -> Option<[u8; 16]> {
+        self.take::<16>().filter(|bytes| *bytes != [0; 16])
+    }
+
     fn id(&mut self) -> Option<StatementId> {
-        let bytes = self.take::<16>()?;
-        (bytes != [0; 16]).then(|| StatementId::from_bytes(bytes))
+        self.raw().map(StatementId::from_bytes)
     }
 }

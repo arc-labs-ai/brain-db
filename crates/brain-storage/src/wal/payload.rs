@@ -41,6 +41,9 @@ use super::record::MAX_PAYLOAD;
 
 mod space_claim;
 mod space_derivation;
+mod space_edit;
+mod space_entity_vectors;
+mod space_link;
 mod space_transaction;
 pub use space_claim::{
     ClaimWriter, SpaceClaim, SpaceClaimPayload, SpaceClaimPayloadError, MAX_SPACE_CLAIM_EVIDENCE,
@@ -48,6 +51,15 @@ pub use space_claim::{
 pub use space_derivation::{
     SpaceDerivationOrigin, SpaceDerivationPayload, SpaceDerivationPayloadError,
 };
+pub use space_edit::{
+    SpaceEditPayload, SpaceEditRecord, SpaceRequestPayload, SpaceRequestPayloadError,
+    SpaceRequestRecord, SpaceSchemaPayload, SpaceSchemaRecord, SpaceUsagePayload, SpaceUsageRecord,
+    MAX_SPACE_EDIT_BODY, MAX_SPACE_SCHEMA_BODY, MAX_SPACE_USAGE_BODY,
+};
+pub use space_entity_vectors::{
+    SpaceEntityVectorsPayload, SpaceEntityVectorsPayloadError, MAX_SPACE_ENTITY_VECTORS_BODY,
+};
+pub use space_link::{SpaceLinkPayload, SpaceLinkPayloadError, MAX_SPACE_LINK_BODY};
 pub use space_transaction::{
     DerivationRequeuePayload, DerivationRequeueSelector, SpaceTransactionOperation,
     SpaceTransactionOperationPayload, SpaceTransactionPayload, SpaceTransactionPayloadError,
@@ -912,6 +924,11 @@ impl WalPayload {
             WalRecordKind::SpaceTransaction => return Err(WalPayloadError::ExactSpaceDispatch),
             WalRecordKind::SpaceClaim => return Err(WalPayloadError::ExactSpaceDispatch),
             WalRecordKind::SpaceDerivation => return Err(WalPayloadError::ExactSpaceDispatch),
+            WalRecordKind::SpaceLink => return Err(WalPayloadError::ExactSpaceDispatch),
+            WalRecordKind::SpaceEntityVectors => return Err(WalPayloadError::ExactSpaceDispatch),
+            WalRecordKind::SpaceEdit => return Err(WalPayloadError::ExactSpaceDispatch),
+            WalRecordKind::SpaceSchema => return Err(WalPayloadError::ExactSpaceDispatch),
+            WalRecordKind::SpaceUsage => return Err(WalPayloadError::ExactSpaceDispatch),
             WalRecordKind::Forget => Self::Forget(decode_forget(&mut r)?),
             WalRecordKind::Link => Self::Link(decode_link(&mut r)?),
             WalRecordKind::Unlink => Self::Unlink(decode_unlink(&mut r)?),

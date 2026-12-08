@@ -273,6 +273,11 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     let _ = wtxn.open_table(TEXTS_TABLE)?;
     let _ = wtxn.open_table(WORKER_CHECKPOINTS_TABLE)?;
     let _ = wtxn.open_table(COUNTER_RECONCILE_CURSOR_TABLE)?;
+    crate::space_edit::materialize_space_edit_receipts(wtxn)?;
+    crate::entity::duplicates::materialize_merge_proposal_tables(wtxn)?;
+    crate::space_schema::materialize_space_schema_tables(wtxn)?;
+    crate::space_link::materialize_space_link_tables(wtxn)?;
+    crate::space_work_hint::materialize_work_pending_table(wtxn)?;
     Ok(())
 }
 
@@ -310,5 +315,57 @@ mod tests {
             brain_core::EntityId::new(),
         );
         assert_eq!(table.range(lo..=hi).unwrap().count(), 0);
+    }
+
+    /// Edit receipts and merge proposals are read on a read transaction with
+    /// no missing-table fallback, so a freshly materialized store holds both,
+    /// empty.
+    #[test]
+    fn materialize_creates_the_edit_receipt_and_merge_proposal_tables() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = super::fresh_db(&dir);
+        let rtxn = db.begin_read().unwrap();
+        let identity = brain_storage::SpaceIdentity::new(
+            brain_storage::NamespaceUuid::allocate(),
+            brain_core::SpaceId::new(),
+            uuid::Uuid::now_v7(),
+        )
+        .unwrap();
+        let receipt = crate::space_edit::read_space_edit_receipt(
+            &rtxn,
+            identity,
+            brain_core::NamespaceId::from(7),
+            brain_core::RequestId::new(),
+        )
+        .unwrap();
+        assert!(receipt.is_none());
+        let proposals =
+            crate::entity::merge_proposals_of(&rtxn, brain_core::EntityId::new()).unwrap();
+        assert!(proposals.is_empty());
+    }
+
+    /// The link queue, link receipts and work hints are read on a read
+    /// transaction with no missing-table fallback, so a freshly materialized
+    /// store holds all three, empty.
+    #[test]
+    fn materialize_creates_the_link_and_work_hint_tables() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = super::fresh_db(&dir);
+        let rtxn = db.begin_read().unwrap();
+        assert!(crate::link_queue(&rtxn, 8).unwrap().is_empty());
+        let identity = brain_storage::SpaceIdentity::new(
+            brain_storage::NamespaceUuid::allocate(),
+            brain_core::SpaceId::new(),
+            uuid::Uuid::now_v7(),
+        )
+        .unwrap();
+        assert!(crate::read_space_link_receipt(&rtxn, identity, [7; 16])
+            .unwrap()
+            .is_none());
+        let space = brain_core::SpaceId::new();
+        assert!(crate::work_pending_get(&rtxn, space).unwrap().is_none());
+        assert!(crate::work_pending_list(&rtxn, None, None, 8)
+            .unwrap()
+            .is_empty());
     }
 }

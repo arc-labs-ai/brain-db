@@ -46,11 +46,13 @@ mod space_derivation_hint;
 pub mod space_edit;
 mod space_encode_receipt;
 mod space_forget_cascade;
+mod space_link;
 mod space_placement;
 mod space_repair_journal;
 pub mod space_schema;
 mod space_txn_receipt;
 pub mod space_usage;
+mod space_work_hint;
 pub mod statement;
 pub mod storage_version;
 pub mod system_schema;
@@ -252,6 +254,14 @@ pub use space_forget_cascade::{
     apply_space_forget_cascade, revert_space_forget, SpaceForgetCascade, SpaceForgetCascadeError,
     SpaceForgetRevert, SpaceForgetTransition, SpaceMemoryState,
 };
+pub use space_link::{
+    apply_space_link_in_txn, check_space_link, commit_space_link, link_queue, link_queue_enqueue,
+    read_space_link_receipt, AutoEdgePolicy, FollowedLink, LinkFailure, LinkStageOutcome,
+    SimilarLink, SourceLinks, SourceSettlement, SpaceLinkApplied, SpaceLinkBatch,
+    SpaceLinkCorruption, SpaceLinkError, SpaceLinkInvalid, SpaceLinkOutcome, SpaceLinkPolicy,
+    SpaceLinkReceipt, TemporalEdgePolicy, MAX_FOLLOWED_BY_OUT, MAX_LINK_SOURCES,
+    MAX_SIMILAR_PER_SOURCE, MAX_SIMILAR_TO_DEGREE,
+};
 pub use space_placement::{
     CreatePlacement, PlacementCorruption, PlacementError, PlacementState, RecordsEvidence,
     ReservePlacement, SpacePlacement, SpacePlacementPage, SpacePlacements,
@@ -262,6 +272,11 @@ pub use space_repair_journal::{
 pub use space_txn_receipt::{
     insert_space_txn_receipt, read_space_txn_receipt, SpaceTxnReceipt, SpaceTxnReceiptError,
     SpaceTxnReceiptInsert, MAX_SPACE_TXN_RECEIPTS,
+};
+pub use space_work_hint::{
+    derivation_backlog_add, derivation_backlog_set, work_pending_clear, work_pending_forget_space,
+    work_pending_get, work_pending_list, work_pending_mark, SpaceWork, SpaceWorkHint,
+    SpaceWorkHintError,
 };
 pub use statement::{
     allocate_evidence_overflow, evidence_overflow_load, evidence_overflow_put,

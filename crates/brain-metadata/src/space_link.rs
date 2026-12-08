@@ -1,0 +1,1896 @@
+//! Generation-local derived memory edges: similarity (`SimilarTo`) and
+//! temporal succession (`FollowedBy`), settled together for a batch of queued
+//! memories as one record with an idempotency receipt.
+//!
+//! A record is planned against a snapshot and applied against the current
+//! generation state. Apply writes an edge only when both endpoints are active
+//! memories of the record's space with the same subject and every degree cap
+//! still holds, so the rows a record leaves are a function of the state it is
+//! applied to and the record alone.
+
+use std::collections::HashSet;
+
+use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NamespaceId, NodeRef};
+use brain_storage::{wal::Lsn, SpaceIdentity};
+use redb::{ReadTransaction, ReadableTable, Table, TableDefinition, WriteTransaction};
+
+use crate::tables::edge::{
+    derived_by, link, origin as edge_origin, range_bounds, zero_disambiguator, EdgeData, EdgeKey,
+    EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE,
+};
+use crate::tables::memory::{space_timeline_key, MemoryMetadata, MEMORIES_TABLE};
+use crate::tables::scope::RowScope;
+
+/// The most sources one record settles.
+pub const MAX_LINK_SOURCES: usize = 32;
+/// The most similarity peers one source names.
+pub const MAX_SIMILAR_PER_SOURCE: usize = 8;
+/// The most `SimilarTo` edges any memory holds; apply enforces it on both
+/// endpoints.
+pub const MAX_SIMILAR_TO_DEGREE: usize = 16;
+/// The most outgoing `FollowedBy` edges any memory holds; apply enforces it on
+/// the predecessor.
+pub const MAX_FOLLOWED_BY_OUT: usize = 4;
+
+const QUEUE: TableDefinition<[u8; 16], u64> = TableDefinition::new("__space_link_queue");
+const RECEIPTS: TableDefinition<[u8; 16], &[u8]> = TableDefinition::new("__space_link_receipts");
+const RECEIPT_TAG: [u8; 4] = *b"BLNK";
+const RECEIPT_LEN: usize = 4 + 48 + 4 + 16 + 32 + 8 + 2 + 4 + 4;
+const DIGEST_DOMAIN: &[u8] = b"brain:space-link:v1";
+const BODY_VERSION: u8 = 1;
+/// The LSN a check applies under. A check is rolled back, so its receipt never
+/// persists.
+const CHECK_LSN: Lsn = Lsn(1);
+
+const OUTCOME_LINKED: u8 = 0;
+const OUTCOME_EMPTY: u8 = 1;
+const OUTCOME_SPACE_TOO_LARGE: u8 = 2;
+const OUTCOME_NO_VECTOR: u8 = 3;
+const OUTCOME_DISABLED: u8 = 4;
+
+#[derive(Debug, PartialEq, thiserror::Error)]
+pub enum SpaceLinkInvalid {
+    #[error("links require a user namespace")]
+    SystemNamespace,
+    #[error("link time must be nonzero")]
+    ZeroTime,
+    #[error("link batch id must be non-nil")]
+    NilBatch,
+    #[error("a link batch requires at least one source")]
+    EmptyBatch,
+    #[error("a link batch of {len} sources exceeds {MAX_LINK_SOURCES}")]
+    TooManySources { len: usize },
+    #[error("memory {:032x} is a source more than once", .0.raw())]
+    DuplicateSource(MemoryId),
+    #[error("link memory ids must be non-nil")]
+    NilMemory,
+    #[error("memory {:032x} belongs to another namespace", .0.raw())]
+    ForeignMemory(MemoryId),
+    #[error("memory {:032x} links to itself", .0.raw())]
+    SelfEdge(MemoryId),
+    #[error("peer {:032x} is named more than once", .0.raw())]
+    DuplicatePeer(MemoryId),
+    #[error("{len} similarity peers exceed {MAX_SIMILAR_PER_SOURCE}")]
+    TooManySimilar { len: usize },
+    #[error("a stage outcome is Linked exactly when it carries links")]
+    OutcomeMismatch,
+    #[error("link weight must be finite and in (0, 1]")]
+    Weight,
+    #[error("auto-edge top_k must be in 1..={MAX_SIMILAR_PER_SOURCE}")]
+    TopK,
+    #[error("auto-edge threshold must be finite and in (0, 1]")]
+    Threshold,
+    #[error("temporal window must be positive and fit in nanoseconds")]
+    Window,
+    #[error("temporal weight_min must be finite and in (0, 1)")]
+    WeightMin,
+    #[error("temporal topical threshold must be finite and in [0, 1]")]
+    Topical,
+    #[error("link body encoding is invalid")]
+    BodyEncoding,
+}
+
+/// Stored link data is corrupt or names another owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SpaceLinkCorruption {
+    #[error("link batch was repeated with different content")]
+    ConflictingRepeat,
+    #[error("link batch belongs to another owner")]
+    WrongOwner,
+    #[error("link receipt encoding is invalid")]
+    ReceiptEncoding,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SpaceLinkError {
+    #[error("invalid link batch: {0}")]
+    Invalid(#[from] SpaceLinkInvalid),
+    #[error("space link corruption: {0}")]
+    Corruption(#[from] SpaceLinkCorruption),
+    #[error("space link requires the actual WAL sequence number")]
+    MissingLsn,
+    #[error("edge operation: {0}")]
+    Edge(#[from] EdgeOpError),
+    #[error("redb table: {0}")]
+    Table(#[from] redb::TableError),
+    #[error("redb storage: {0}")]
+    Storage(#[from] redb::StorageError),
+    #[error("redb commit: {0}")]
+    Commit(#[from] redb::CommitError),
+}
+
+// ---------------------------------------------------------------------------
+// Policy.
+// ---------------------------------------------------------------------------
+
+/// Similarity linking: the `top_k` nearest memories scoring at least
+/// `threshold`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AutoEdgePolicy {
+    top_k: usize,
+    threshold: f32,
+}
+
+impl AutoEdgePolicy {
+    pub fn new(top_k: usize, threshold: f32) -> Result<Self, SpaceLinkInvalid> {
+        if !(1..=MAX_SIMILAR_PER_SOURCE).contains(&top_k) {
+            return Err(SpaceLinkInvalid::TopK);
+        }
+        if !(threshold.is_finite() && threshold > 0.0 && threshold <= 1.0) {
+            return Err(SpaceLinkInvalid::Threshold);
+        }
+        Ok(Self { top_k, threshold })
+    }
+    pub fn top_k(&self) -> usize {
+        self.top_k
+    }
+    pub fn threshold(&self) -> f32 {
+        self.threshold
+    }
+}
+
+/// Temporal linking: the nearest earlier memory within `window`, weighted by
+/// linear decay from 1 at no gap to `weight_min` at the window's end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TemporalEdgePolicy {
+    window_nanos: u64,
+    weight_min: f32,
+    topical: f32,
+    cross_session: bool,
+}
+
+impl TemporalEdgePolicy {
+    pub fn new(
+        window_secs: u64,
+        weight_min: f32,
+        topical: f32,
+        cross_session: bool,
+    ) -> Result<Self, SpaceLinkInvalid> {
+        let window_nanos = window_secs
+            .checked_mul(1_000_000_000)
+            .filter(|w| *w > 0)
+            .ok_or(SpaceLinkInvalid::Window)?;
+        if !(weight_min.is_finite() && weight_min > 0.0 && weight_min < 1.0) {
+            return Err(SpaceLinkInvalid::WeightMin);
+        }
+        if !(topical.is_finite() && (0.0..=1.0).contains(&topical)) {
+            return Err(SpaceLinkInvalid::Topical);
+        }
+        Ok(Self {
+            window_nanos,
+            weight_min,
+            topical,
+            cross_session,
+        })
+    }
+    pub fn window_nanos(&self) -> u64 {
+        self.window_nanos
+    }
+    pub fn weight_min(&self) -> f32 {
+        self.weight_min
+    }
+    pub fn topical(&self) -> f32 {
+        self.topical
+    }
+    pub fn cross_session(&self) -> bool {
+        self.cross_session
+    }
+
+    /// The weight of a predecessor `gap_nanos` earlier, or `None` beyond the
+    /// window. The result lies in `[weight_min, 1]`.
+    pub fn weight_at(&self, gap_nanos: u64) -> Option<f32> {
+        if gap_nanos > self.window_nanos {
+            return None;
+        }
+        let fraction = gap_nanos as f64 / self.window_nanos as f64;
+        let weight = 1.0 - (1.0 - f64::from(self.weight_min)) * fraction;
+        Some((weight as f32).clamp(self.weight_min, 1.0))
+    }
+}
+
+/// Both stages' settings. A disabled stage (`None`) settles every source
+/// `Empty`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpaceLinkPolicy {
+    auto: Option<AutoEdgePolicy>,
+    temporal: Option<TemporalEdgePolicy>,
+}
+
+impl SpaceLinkPolicy {
+    pub fn new(auto: Option<AutoEdgePolicy>, temporal: Option<TemporalEdgePolicy>) -> Self {
+        Self { auto, temporal }
+    }
+    pub fn auto(&self) -> Option<&AutoEdgePolicy> {
+        self.auto.as_ref()
+    }
+    pub fn temporal(&self) -> Option<&TemporalEdgePolicy> {
+        self.temporal.as_ref()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Value types.
+// ---------------------------------------------------------------------------
+
+/// Why a stage produced no link for a source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkFailure {
+    /// The space holds more memories than the similarity index admits.
+    SpaceTooLarge,
+    /// The source has no usable vector.
+    NoVector,
+    /// The stage is disabled; it reports as `Empty`.
+    Disabled,
+}
+
+/// One stage's result for one source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkStageOutcome {
+    Linked,
+    Empty,
+    Failed(LinkFailure),
+}
+
+impl LinkStageOutcome {
+    fn to_byte(self) -> u8 {
+        match self {
+            Self::Linked => OUTCOME_LINKED,
+            Self::Empty => OUTCOME_EMPTY,
+            Self::Failed(LinkFailure::SpaceTooLarge) => OUTCOME_SPACE_TOO_LARGE,
+            Self::Failed(LinkFailure::NoVector) => OUTCOME_NO_VECTOR,
+            Self::Failed(LinkFailure::Disabled) => OUTCOME_DISABLED,
+        }
+    }
+
+    fn from_byte(byte: u8) -> Option<Self> {
+        Some(match byte {
+            OUTCOME_LINKED => Self::Linked,
+            OUTCOME_EMPTY => Self::Empty,
+            OUTCOME_SPACE_TOO_LARGE => Self::Failed(LinkFailure::SpaceTooLarge),
+            OUTCOME_NO_VECTOR => Self::Failed(LinkFailure::NoVector),
+            OUTCOME_DISABLED => Self::Failed(LinkFailure::Disabled),
+            _ => return None,
+        })
+    }
+
+    /// `Linked` becomes `Empty` when apply wrote nothing.
+    fn settle(self, written: u32) -> Self {
+        match self {
+            Self::Linked if written == 0 => Self::Empty,
+            other => other,
+        }
+    }
+}
+
+fn require_weight(weight: f32) -> Result<f32, SpaceLinkInvalid> {
+    if weight.is_finite() && weight > 0.0 && weight <= 1.0 {
+        Ok(weight)
+    } else {
+        Err(SpaceLinkInvalid::Weight)
+    }
+}
+
+fn require_memory(id: MemoryId) -> Result<MemoryId, SpaceLinkInvalid> {
+    if id.is_null() {
+        Err(SpaceLinkInvalid::NilMemory)
+    } else {
+        Ok(id)
+    }
+}
+
+/// A similarity peer with its weight in `(0, 1]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SimilarLink {
+    peer: MemoryId,
+    weight: f32,
+}
+
+impl SimilarLink {
+    pub fn new(peer: MemoryId, weight: f32) -> Result<Self, SpaceLinkInvalid> {
+        Ok(Self {
+            peer: require_memory(peer)?,
+            weight: require_weight(weight)?,
+        })
+    }
+    pub fn peer(&self) -> MemoryId {
+        self.peer
+    }
+    pub fn weight(&self) -> f32 {
+        self.weight
+    }
+}
+
+/// A temporal predecessor with its weight in `(0, 1]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FollowedLink {
+    predecessor: MemoryId,
+    weight: f32,
+}
+
+impl FollowedLink {
+    pub fn new(predecessor: MemoryId, weight: f32) -> Result<Self, SpaceLinkInvalid> {
+        Ok(Self {
+            predecessor: require_memory(predecessor)?,
+            weight: require_weight(weight)?,
+        })
+    }
+    pub fn predecessor(&self) -> MemoryId {
+        self.predecessor
+    }
+    pub fn weight(&self) -> f32 {
+        self.weight
+    }
+}
+
+/// The planned links of one queued memory. Each stage's outcome is `Linked`
+/// exactly when that stage carries links; peers are distinct and never the
+/// source.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SourceLinks {
+    source: MemoryId,
+    auto: LinkStageOutcome,
+    similar: Vec<SimilarLink>,
+    temporal: LinkStageOutcome,
+    followed: Option<FollowedLink>,
+}
+
+impl SourceLinks {
+    pub fn new(
+        source: MemoryId,
+        auto: LinkStageOutcome,
+        similar: Vec<SimilarLink>,
+        temporal: LinkStageOutcome,
+        followed: Option<FollowedLink>,
+    ) -> Result<Self, SpaceLinkInvalid> {
+        require_memory(source)?;
+        if similar.len() > MAX_SIMILAR_PER_SOURCE {
+            return Err(SpaceLinkInvalid::TooManySimilar { len: similar.len() });
+        }
+        if (auto == LinkStageOutcome::Linked) == similar.is_empty()
+            || (temporal == LinkStageOutcome::Linked) == followed.is_none()
+        {
+            return Err(SpaceLinkInvalid::OutcomeMismatch);
+        }
+        let mut seen = HashSet::with_capacity(similar.len());
+        for link in &similar {
+            if link.peer == source {
+                return Err(SpaceLinkInvalid::SelfEdge(source));
+            }
+            if !seen.insert(link.peer) {
+                return Err(SpaceLinkInvalid::DuplicatePeer(link.peer));
+            }
+        }
+        if followed.is_some_and(|f| f.predecessor == source) {
+            return Err(SpaceLinkInvalid::SelfEdge(source));
+        }
+        Ok(Self {
+            source,
+            auto,
+            similar,
+            temporal,
+            followed,
+        })
+    }
+
+    /// A source with nothing to link: both stages `Empty`.
+    pub fn empty(source: MemoryId) -> Result<Self, SpaceLinkInvalid> {
+        Self::new(
+            source,
+            LinkStageOutcome::Empty,
+            Vec::new(),
+            LinkStageOutcome::Empty,
+            None,
+        )
+    }
+
+    pub fn source(&self) -> MemoryId {
+        self.source
+    }
+    pub fn auto(&self) -> LinkStageOutcome {
+        self.auto
+    }
+    pub fn similar(&self) -> &[SimilarLink] {
+        &self.similar
+    }
+    pub fn temporal(&self) -> LinkStageOutcome {
+        self.temporal
+    }
+    pub fn followed(&self) -> Option<&FollowedLink> {
+        self.followed.as_ref()
+    }
+
+    fn memories(&self) -> impl Iterator<Item = MemoryId> + '_ {
+        std::iter::once(self.source)
+            .chain(self.similar.iter().map(|l| l.peer))
+            .chain(self.followed.iter().map(|f| f.predecessor))
+    }
+}
+
+/// One record: 1..=[`MAX_LINK_SOURCES`] distinct sources of one space, every
+/// memory in the record's user namespace.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpaceLinkBatch {
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    batch: [u8; 16],
+    derived_at_unix_nanos: u64,
+    sources: Vec<SourceLinks>,
+}
+
+impl SpaceLinkBatch {
+    pub fn new(
+        identity: SpaceIdentity,
+        namespace: NamespaceId,
+        batch: [u8; 16],
+        derived_at_unix_nanos: u64,
+        sources: Vec<SourceLinks>,
+    ) -> Result<Self, SpaceLinkInvalid> {
+        if namespace.is_system() {
+            return Err(SpaceLinkInvalid::SystemNamespace);
+        }
+        if batch == [0; 16] {
+            return Err(SpaceLinkInvalid::NilBatch);
+        }
+        if derived_at_unix_nanos == 0 {
+            return Err(SpaceLinkInvalid::ZeroTime);
+        }
+        if sources.is_empty() {
+            return Err(SpaceLinkInvalid::EmptyBatch);
+        }
+        if sources.len() > MAX_LINK_SOURCES {
+            return Err(SpaceLinkInvalid::TooManySources { len: sources.len() });
+        }
+        let mut seen = HashSet::with_capacity(sources.len());
+        for source in &sources {
+            if !seen.insert(source.source) {
+                return Err(SpaceLinkInvalid::DuplicateSource(source.source));
+            }
+            if let Some(foreign) = source.memories().find(|m| m.namespace() != namespace) {
+                return Err(SpaceLinkInvalid::ForeignMemory(foreign));
+            }
+        }
+        Ok(Self {
+            identity,
+            namespace,
+            batch,
+            derived_at_unix_nanos,
+            sources,
+        })
+    }
+
+    pub fn identity(&self) -> SpaceIdentity {
+        self.identity
+    }
+    pub fn namespace(&self) -> NamespaceId {
+        self.namespace
+    }
+    pub fn batch(&self) -> [u8; 16] {
+        self.batch
+    }
+    pub fn derived_at_unix_nanos(&self) -> u64 {
+        self.derived_at_unix_nanos
+    }
+    pub fn sources(&self) -> &[SourceLinks] {
+        &self.sources
+    }
+
+    /// The canonical plaintext body: version, then each source with its
+    /// outcomes, peers and predecessor, big-endian, in record order.
+    pub fn encode_body(&self) -> Vec<u8> {
+        let per_source = 16 + 2 + MAX_SIMILAR_PER_SOURCE * 20 + 2 + 20;
+        let mut out = Vec::with_capacity(3 + self.sources.len() * per_source);
+        out.push(BODY_VERSION);
+        out.extend_from_slice(&(self.sources.len() as u16).to_be_bytes());
+        for source in &self.sources {
+            out.extend_from_slice(&source.source.to_be_bytes());
+            out.push(source.auto.to_byte());
+            out.push(source.similar.len() as u8);
+            for link in &source.similar {
+                out.extend_from_slice(&link.peer.to_be_bytes());
+                out.extend_from_slice(&link.weight.to_bits().to_be_bytes());
+            }
+            out.push(source.temporal.to_byte());
+            match source.followed {
+                None => out.push(0),
+                Some(f) => {
+                    out.push(1);
+                    out.extend_from_slice(&f.predecessor.to_be_bytes());
+                    out.extend_from_slice(&f.weight.to_bits().to_be_bytes());
+                }
+            }
+        }
+        out
+    }
+
+    /// Decodes a body written by [`Self::encode_body`]; any other byte string,
+    /// including a non-canonical spelling of a valid batch, is refused.
+    pub fn decode(
+        identity: SpaceIdentity,
+        namespace: NamespaceId,
+        batch: [u8; 16],
+        derived_at_unix_nanos: u64,
+        body: &[u8],
+    ) -> Result<Self, SpaceLinkInvalid> {
+        let bad = || SpaceLinkInvalid::BodyEncoding;
+        let mut r = Reader::new(body);
+        if r.u8().ok_or_else(bad)? != BODY_VERSION {
+            return Err(bad());
+        }
+        let count = usize::from(r.u16().ok_or_else(bad)?);
+        if count > MAX_LINK_SOURCES {
+            return Err(SpaceLinkInvalid::TooManySources { len: count });
+        }
+        let mut sources = Vec::with_capacity(count);
+        for _ in 0..count {
+            let source = r.memory().ok_or_else(bad)?;
+            let auto = LinkStageOutcome::from_byte(r.u8().ok_or_else(bad)?).ok_or_else(bad)?;
+            let peers = usize::from(r.u8().ok_or_else(bad)?);
+            if peers > MAX_SIMILAR_PER_SOURCE {
+                return Err(SpaceLinkInvalid::TooManySimilar { len: peers });
+            }
+            let mut similar = Vec::with_capacity(peers);
+            for _ in 0..peers {
+                let peer = r.memory().ok_or_else(bad)?;
+                similar.push(SimilarLink::new(peer, r.f32().ok_or_else(bad)?)?);
+            }
+            let temporal = LinkStageOutcome::from_byte(r.u8().ok_or_else(bad)?).ok_or_else(bad)?;
+            let followed = match r.u8().ok_or_else(bad)? {
+                0 => None,
+                1 => {
+                    let predecessor = r.memory().ok_or_else(bad)?;
+                    Some(FollowedLink::new(predecessor, r.f32().ok_or_else(bad)?)?)
+                }
+                _ => return Err(bad()),
+            };
+            sources.push(SourceLinks::new(source, auto, similar, temporal, followed)?);
+        }
+        if !r.is_empty() {
+            return Err(bad());
+        }
+        let decoded = Self::new(identity, namespace, batch, derived_at_unix_nanos, sources)?;
+        if decoded.encode_body() != body {
+            return Err(bad());
+        }
+        Ok(decoded)
+    }
+
+    fn scope(&self) -> RowScope {
+        RowScope::new(self.namespace, self.identity.space())
+    }
+
+    fn digest(&self) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(DIGEST_DOMAIN);
+        hasher.update(&identity_bytes(self.identity));
+        hasher.update(&self.namespace.raw().to_be_bytes());
+        hasher.update(&self.batch);
+        hasher.update(&self.derived_at_unix_nanos.to_be_bytes());
+        hasher.update(&self.encode_body());
+        *hasher.finalize().as_bytes()
+    }
+}
+
+/// What apply did for one source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceSettlement {
+    source: MemoryId,
+    auto: LinkStageOutcome,
+    similar_written: u32,
+    temporal: LinkStageOutcome,
+    followed_written: u32,
+    stale: bool,
+}
+
+impl SourceSettlement {
+    pub fn source(&self) -> MemoryId {
+        self.source
+    }
+    /// The planned similarity outcome; `Linked` only when an edge was written.
+    pub fn auto(&self) -> LinkStageOutcome {
+        self.auto
+    }
+    /// Similarity edges written for this source, each counted once although
+    /// it is stored in both directions.
+    pub fn similar_written(&self) -> u32 {
+        self.similar_written
+    }
+    /// The planned temporal outcome; `Linked` only when the edge was written.
+    pub fn temporal(&self) -> LinkStageOutcome {
+        self.temporal
+    }
+    pub fn followed_written(&self) -> u32 {
+        self.followed_written
+    }
+    /// True when the source was no longer active or no longer queued, so
+    /// nothing was written for it.
+    pub fn is_stale(&self) -> bool {
+        self.stale
+    }
+}
+
+/// Durable binding between a batch id and what its record applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpaceLinkReceipt {
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    batch: [u8; 16],
+    digest: [u8; 32],
+    lsn: Lsn,
+    sources: u16,
+    similar: u32,
+    followed: u32,
+}
+
+impl SpaceLinkReceipt {
+    pub fn identity(&self) -> SpaceIdentity {
+        self.identity
+    }
+    pub fn namespace(&self) -> NamespaceId {
+        self.namespace
+    }
+    pub fn batch(&self) -> [u8; 16] {
+        self.batch
+    }
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+    pub fn lsn(&self) -> Lsn {
+        self.lsn
+    }
+    pub fn sources(&self) -> u16 {
+        self.sources
+    }
+    pub fn similar(&self) -> u32 {
+        self.similar
+    }
+    pub fn followed(&self) -> u32 {
+        self.followed
+    }
+}
+
+/// `Applied` wrote the record; `ExactRepeat` found the same record already
+/// applied and wrote nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpaceLinkOutcome {
+    Applied(SpaceLinkReceipt),
+    ExactRepeat(SpaceLinkReceipt),
+}
+
+impl SpaceLinkOutcome {
+    pub fn receipt(&self) -> &SpaceLinkReceipt {
+        match self {
+            Self::Applied(r) | Self::ExactRepeat(r) => r,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpaceLinkApplied {
+    outcome: SpaceLinkOutcome,
+    settlements: Vec<SourceSettlement>,
+}
+
+impl SpaceLinkApplied {
+    pub fn outcome(&self) -> &SpaceLinkOutcome {
+        &self.outcome
+    }
+    /// One settlement per source in record order; empty for an exact repeat.
+    pub fn settlements(&self) -> &[SourceSettlement] {
+        &self.settlements
+    }
+    pub fn into_settlements(self) -> Vec<SourceSettlement> {
+        self.settlements
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Queue.
+// ---------------------------------------------------------------------------
+
+/// Creates the link queue and receipt tables in `wtxn`, so a read
+/// transaction finds them on a fresh generation.
+pub fn materialize_space_link_tables(wtxn: &WriteTransaction) -> Result<(), redb::TableError> {
+    wtxn.open_table(QUEUE)?;
+    wtxn.open_table(RECEIPTS)?;
+    Ok(())
+}
+
+/// Queues `memory` for linking. Returns `true` only when the row is new; a
+/// queued memory keeps its original instant.
+pub fn link_queue_enqueue(
+    txn: &WriteTransaction,
+    memory: MemoryId,
+    enqueued_at_unix_nanos: u64,
+) -> Result<bool, SpaceLinkError> {
+    let mut queue = txn.open_table(QUEUE)?;
+    let key = memory.to_be_bytes();
+    if queue.get(key)?.is_some() {
+        return Ok(false);
+    }
+    queue.insert(key, enqueued_at_unix_nanos)?;
+    Ok(true)
+}
+
+/// At most `limit` queued memories in memory-id order.
+pub fn link_queue(txn: &ReadTransaction, limit: usize) -> Result<Vec<MemoryId>, SpaceLinkError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let queue = txn.open_table(QUEUE)?;
+    let mut out = Vec::with_capacity(limit.min(MAX_LINK_SOURCES));
+    for entry in queue.iter()? {
+        let (key, _) = entry?;
+        out.push(MemoryId::from_be_bytes(key.value()));
+        if out.len() == limit {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Apply.
+// ---------------------------------------------------------------------------
+
+/// Applies `batch` inside `db_txn` under a placeholder LSN. The caller rolls
+/// `db_txn` back; the result shows what a commit would settle against the
+/// same state.
+pub fn check_space_link(
+    db_txn: &WriteTransaction,
+    batch: &SpaceLinkBatch,
+) -> Result<SpaceLinkApplied, SpaceLinkError> {
+    apply_space_link_in_txn(db_txn, batch, CHECK_LSN)
+}
+
+/// Applies the record, advances the generation's next LSN past `lsn`, and
+/// commits `txn` as one atomic step. A refusal commits nothing.
+pub fn commit_space_link(
+    txn: WriteTransaction,
+    batch: &SpaceLinkBatch,
+    lsn: Lsn,
+) -> Result<SpaceLinkApplied, SpaceLinkError> {
+    let applied = apply_space_link_in_txn(&txn, batch, lsn)?;
+    advance_next_lsn(&txn, lsn)?;
+    txn.commit()?;
+    Ok(applied)
+}
+
+/// Writes the record's surviving edges, removes every source's queue row and
+/// writes the receipt in `txn`, settling sources in record order and each
+/// source's peers in record order. A refusal leaves the caller's transaction
+/// unusable for commit: the caller drops it. Repeating a recorded batch with
+/// the same content writes nothing; with different content it is corruption.
+pub fn apply_space_link_in_txn(
+    txn: &WriteTransaction,
+    batch: &SpaceLinkBatch,
+    lsn: Lsn,
+) -> Result<SpaceLinkApplied, SpaceLinkError> {
+    if lsn.raw() == 0 {
+        return Err(SpaceLinkError::MissingLsn);
+    }
+    let digest = batch.digest();
+    let stored = {
+        let receipts = txn.open_table(RECEIPTS)?;
+        let stored = receipts
+            .get(batch.batch)?
+            .map(|v| decode_receipt(v.value(), batch.identity, batch.batch))
+            .transpose()?;
+        stored
+    };
+    if let Some(receipt) = stored {
+        if receipt.namespace != batch.namespace {
+            return Err(SpaceLinkCorruption::WrongOwner.into());
+        }
+        if receipt.digest == digest {
+            return Ok(SpaceLinkApplied {
+                outcome: SpaceLinkOutcome::ExactRepeat(receipt),
+                settlements: Vec::new(),
+            });
+        }
+        return Err(SpaceLinkCorruption::ConflictingRepeat.into());
+    }
+
+    let scope = batch.scope();
+    let memories = txn.open_table(MEMORIES_TABLE)?;
+    let mut queue = txn.open_table(QUEUE)?;
+    let mut edges = txn.open_table(EDGES_TABLE)?;
+    let mut reverse = txn.open_table(EDGES_REVERSE_TABLE)?;
+    let mut settlements = Vec::with_capacity(batch.sources.len());
+    let (mut similar_total, mut followed_total) = (0u32, 0u32);
+    for planned in &batch.sources {
+        let queued = queue.remove(planned.source.to_be_bytes())?.is_some();
+        let source = active_memory(&memories, scope, planned.source)?;
+        let Some(source) = source.filter(|_| queued) else {
+            settlements.push(SourceSettlement {
+                source: planned.source,
+                auto: LinkStageOutcome::Empty,
+                similar_written: 0,
+                temporal: LinkStageOutcome::Empty,
+                followed_written: 0,
+                stale: true,
+            });
+            continue;
+        };
+        let mut similar_written = 0u32;
+        for similar in &planned.similar {
+            let Some(peer) = active_memory(&memories, scope, similar.peer)? else {
+                continue;
+            };
+            if peer.subject() != source.subject()
+                || edge_exists(&edges, planned.source, EdgeKind::SimilarTo, similar.peer)?
+                || at_cap(
+                    &edges,
+                    planned.source,
+                    EdgeKind::SimilarTo,
+                    MAX_SIMILAR_TO_DEGREE,
+                )?
+                || at_cap(
+                    &edges,
+                    similar.peer,
+                    EdgeKind::SimilarTo,
+                    MAX_SIMILAR_TO_DEGREE,
+                )?
+            {
+                continue;
+            }
+            let data = EdgeData::new(
+                similar.weight,
+                edge_origin::AUTO_DERIVED,
+                derived_by::SIMILARITY_WORKER,
+                batch.derived_at_unix_nanos,
+            );
+            link(
+                &mut edges,
+                &mut reverse,
+                NodeRef::Memory(planned.source),
+                EdgeKindRef::Builtin(EdgeKind::SimilarTo),
+                NodeRef::Memory(similar.peer),
+                zero_disambiguator(),
+                &data,
+            )?;
+            similar_written += 1;
+        }
+        let mut followed_written = 0u32;
+        if let Some(followed) = planned.followed {
+            let predecessor = active_memory(&memories, scope, followed.predecessor)?;
+            let eligible = match predecessor {
+                Some(predecessor) => {
+                    predecessor.subject() == source.subject()
+                        && timeline_key(&predecessor) < timeline_key(&source)
+                        && !edge_exists(
+                            &edges,
+                            followed.predecessor,
+                            EdgeKind::FollowedBy,
+                            planned.source,
+                        )?
+                        && !at_cap(
+                            &edges,
+                            followed.predecessor,
+                            EdgeKind::FollowedBy,
+                            MAX_FOLLOWED_BY_OUT,
+                        )?
+                }
+                None => false,
+            };
+            if eligible {
+                let data = EdgeData::new(
+                    followed.weight,
+                    edge_origin::AUTO_DERIVED,
+                    derived_by::TEMPORAL_WORKER,
+                    batch.derived_at_unix_nanos,
+                );
+                link(
+                    &mut edges,
+                    &mut reverse,
+                    NodeRef::Memory(followed.predecessor),
+                    EdgeKindRef::Builtin(EdgeKind::FollowedBy),
+                    NodeRef::Memory(planned.source),
+                    zero_disambiguator(),
+                    &data,
+                )?;
+                followed_written = 1;
+            }
+        }
+        similar_total += similar_written;
+        followed_total += followed_written;
+        settlements.push(SourceSettlement {
+            source: planned.source,
+            auto: planned.auto.settle(similar_written),
+            similar_written,
+            temporal: planned.temporal.settle(followed_written),
+            followed_written,
+            stale: false,
+        });
+    }
+    drop((memories, queue, edges, reverse));
+
+    let receipt = SpaceLinkReceipt {
+        identity: batch.identity,
+        namespace: batch.namespace,
+        batch: batch.batch,
+        digest,
+        lsn,
+        sources: batch.sources.len() as u16,
+        similar: similar_total,
+        followed: followed_total,
+    };
+    txn.open_table(RECEIPTS)?
+        .insert(batch.batch, encode_receipt(receipt).as_slice())?;
+    Ok(SpaceLinkApplied {
+        outcome: SpaceLinkOutcome::Applied(receipt),
+        settlements,
+    })
+}
+
+/// Reads a link receipt only when its owner matches `identity`.
+pub fn read_space_link_receipt(
+    txn: &ReadTransaction,
+    identity: SpaceIdentity,
+    batch: [u8; 16],
+) -> Result<Option<SpaceLinkReceipt>, SpaceLinkError> {
+    txn.open_table(RECEIPTS)?
+        .get(batch)?
+        .map(|v| decode_receipt(v.value(), identity, batch))
+        .transpose()
+}
+
+/// Moves the generation's next LSN past `lsn`; it never moves back.
+fn advance_next_lsn(txn: &WriteTransaction, lsn: Lsn) -> Result<(), SpaceLinkError> {
+    let mut table = txn.open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)?;
+    let current = table.get(&())?.map_or(0, |value| value.value());
+    table.insert(&(), &lsn.raw().saturating_add(1).max(current))?;
+    Ok(())
+}
+
+/// An active memory row of this scope, or `None` when it is absent, inactive
+/// or owned by another scope.
+fn active_memory(
+    memories: &impl ReadableTable<[u8; 16], MemoryMetadata>,
+    scope: RowScope,
+    id: MemoryId,
+) -> Result<Option<MemoryMetadata>, SpaceLinkError> {
+    let row = memories.get(&id.to_be_bytes())?.map(|r| r.value());
+    Ok(row.filter(|r| {
+        r.namespace_id == scope.namespace_id
+            && r.space_id_bytes == scope.space_id_bytes
+            && r.is_active()
+    }))
+}
+
+fn timeline_key(row: &MemoryMetadata) -> [u8; crate::tables::memory::SPACE_TIMELINE_KEY_LEN] {
+    space_timeline_key(
+        row.namespace_id,
+        row.space_id_bytes,
+        row.created_at_unix_nanos,
+        row.session_id,
+        row.memory_id_bytes,
+    )
+}
+
+fn edge_exists(
+    edges: &Table<'_, &[u8], EdgeData>,
+    from: MemoryId,
+    kind: EdgeKind,
+    to: MemoryId,
+) -> Result<bool, SpaceLinkError> {
+    let key = EdgeKey {
+        from: NodeRef::Memory(from),
+        kind: EdgeKindRef::Builtin(kind),
+        to: NodeRef::Memory(to),
+        disambiguator: zero_disambiguator(),
+    };
+    Ok(edges.get(key.encode().as_slice())?.is_some())
+}
+
+/// Whether `from` already holds `cap` outgoing `kind` edges. Reads at most
+/// `cap` index entries.
+fn at_cap(
+    edges: &Table<'_, &[u8], EdgeData>,
+    from: MemoryId,
+    kind: EdgeKind,
+    cap: usize,
+) -> Result<bool, SpaceLinkError> {
+    let (lo, hi) = range_bounds(NodeRef::Memory(from), Some(EdgeKindRef::Builtin(kind)));
+    let mut held = 0usize;
+    for entry in edges.range(lo.as_slice()..=hi.as_slice())?.take(cap) {
+        entry?;
+        held += 1;
+    }
+    Ok(held >= cap)
+}
+
+// ---------------------------------------------------------------------------
+// Receipts.
+// ---------------------------------------------------------------------------
+
+fn identity_bytes(identity: SpaceIdentity) -> [u8; 48] {
+    let mut out = [0u8; 48];
+    out[..16].copy_from_slice(identity.namespace().as_bytes());
+    out[16..32].copy_from_slice(identity.space().0.as_bytes());
+    out[32..].copy_from_slice(identity.generation().as_bytes());
+    out
+}
+
+fn encode_receipt(receipt: SpaceLinkReceipt) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(RECEIPT_LEN);
+    bytes.extend_from_slice(&RECEIPT_TAG);
+    bytes.extend_from_slice(&identity_bytes(receipt.identity));
+    bytes.extend_from_slice(&receipt.namespace.raw().to_be_bytes());
+    bytes.extend_from_slice(&receipt.batch);
+    bytes.extend_from_slice(&receipt.digest);
+    bytes.extend_from_slice(&receipt.lsn.raw().to_be_bytes());
+    bytes.extend_from_slice(&receipt.sources.to_be_bytes());
+    bytes.extend_from_slice(&receipt.similar.to_be_bytes());
+    bytes.extend_from_slice(&receipt.followed.to_be_bytes());
+    bytes
+}
+
+fn decode_receipt(
+    bytes: &[u8],
+    identity: SpaceIdentity,
+    batch: [u8; 16],
+) -> Result<SpaceLinkReceipt, SpaceLinkError> {
+    let corrupt = || SpaceLinkError::from(SpaceLinkCorruption::ReceiptEncoding);
+    if bytes.len() != RECEIPT_LEN || bytes[..4] != RECEIPT_TAG {
+        return Err(corrupt());
+    }
+    let mut r = Reader::new(&bytes[4..]);
+    let mut id = || r.array::<16>().ok_or_else(corrupt);
+    let owner = SpaceIdentity::new(
+        brain_storage::NamespaceUuid::from_bytes(id()?),
+        brain_core::SpaceId(uuid::Uuid::from_bytes(id()?)),
+        uuid::Uuid::from_bytes(id()?),
+    )
+    .map_err(|_| corrupt())?;
+    if owner != identity {
+        return Err(SpaceLinkCorruption::WrongOwner.into());
+    }
+    let namespace = NamespaceId::from(r.u32().ok_or_else(corrupt)?);
+    if r.array::<16>().ok_or_else(corrupt)? != batch {
+        return Err(corrupt());
+    }
+    let digest = r.array::<32>().ok_or_else(corrupt)?;
+    let lsn = Lsn(r.u64().ok_or_else(corrupt)?);
+    let sources = r.u16().ok_or_else(corrupt)?;
+    let similar = r.u32().ok_or_else(corrupt)?;
+    let followed = r.u32().ok_or_else(corrupt)?;
+    if lsn.raw() == 0 || sources == 0 || usize::from(sources) > MAX_LINK_SOURCES {
+        return Err(corrupt());
+    }
+    Ok(SpaceLinkReceipt {
+        identity: owner,
+        namespace,
+        batch,
+        digest,
+        lsn,
+        sources,
+        similar,
+        followed,
+    })
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes }
+    }
+    fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let (head, rest) = self.bytes.split_first_chunk::<N>()?;
+        self.bytes = rest;
+        Some(*head)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        self.array::<1>().map(|[b]| b)
+    }
+    fn u16(&mut self) -> Option<u16> {
+        self.array().map(u16::from_be_bytes)
+    }
+    fn u32(&mut self) -> Option<u32> {
+        self.array().map(u32::from_be_bytes)
+    }
+    fn u64(&mut self) -> Option<u64> {
+        self.array().map(u64::from_be_bytes)
+    }
+    fn f32(&mut self) -> Option<f32> {
+        self.u32().map(f32::from_bits)
+    }
+    fn memory(&mut self) -> Option<MemoryId> {
+        self.array().map(MemoryId::from_be_bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tables::entity_mention::SubjectId;
+    use crate::tables::memory::{flags, MemorySubject};
+    use brain_core::{MemoryKind, SessionId, SpaceId, TrustTier};
+    use brain_storage::NamespaceUuid;
+
+    const NAMESPACE: NamespaceId = NamespaceId(7);
+    const ALICE: SubjectId = SubjectId::from_bytes([0x22; 16]);
+    const BOB: SubjectId = SubjectId::from_bytes([0x23; 16]);
+    const AT: u64 = 1_700_000_000_000_000_000;
+    const DERIVED_AT: u64 = AT + 5_000;
+
+    fn identity() -> SpaceIdentity {
+        SpaceIdentity::new(
+            NamespaceUuid::from_bytes([1; 16]),
+            SpaceId::from([8; 16]),
+            uuid::Uuid::from_bytes([0x17; 16]),
+        )
+        .unwrap()
+    }
+
+    fn other_identity() -> SpaceIdentity {
+        SpaceIdentity::new(
+            NamespaceUuid::from_bytes([1; 16]),
+            SpaceId::from([9; 16]),
+            uuid::Uuid::from_bytes([0x18; 16]),
+        )
+        .unwrap()
+    }
+
+    fn mem(slot: u64) -> MemoryId {
+        MemoryId::pack(NAMESPACE.raw(), slot, 1)
+    }
+
+    struct Seed {
+        slot: u64,
+        subject: Option<SubjectId>,
+        space: SpaceId,
+        created_at: u64,
+        active: bool,
+        queued: bool,
+    }
+
+    fn seed(slot: u64) -> Seed {
+        Seed {
+            slot,
+            subject: Some(ALICE),
+            space: identity().space(),
+            created_at: AT + slot,
+            active: true,
+            queued: true,
+        }
+    }
+
+    fn put(db: &crate::MetadataDb, seeds: &[Seed]) {
+        let txn = db.write_txn().unwrap();
+        {
+            let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
+            for s in seeds {
+                let mut row = MemoryMetadata::new_active(
+                    mem(s.slot),
+                    NAMESPACE,
+                    s.space,
+                    SessionId(4),
+                    s.slot,
+                    1,
+                    s.subject.map(|x| MemorySubject::new(x).unwrap()),
+                    TrustTier::Observed,
+                    MemoryKind::Episodic,
+                    [0; 16],
+                    0.5,
+                    0,
+                    s.created_at,
+                );
+                if !s.active {
+                    row.flags &= !flags::ACTIVE;
+                }
+                memories.insert(&mem(s.slot).to_be_bytes(), row).unwrap();
+            }
+        }
+        for s in seeds.iter().filter(|s| s.queued) {
+            link_queue_enqueue(&txn, mem(s.slot), s.created_at).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    fn open(dir: &tempfile::TempDir, name: &str) -> crate::MetadataDb {
+        crate::MetadataDb::open(dir.path().join(name)).unwrap()
+    }
+
+    fn fixture(seeds: &[Seed]) -> (tempfile::TempDir, crate::MetadataDb) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&dir, "records.redb");
+        put(&db, seeds);
+        (dir, db)
+    }
+
+    fn similar(peers: &[(u64, f32)]) -> Vec<SimilarLink> {
+        peers
+            .iter()
+            .map(|(slot, w)| SimilarLink::new(mem(*slot), *w).unwrap())
+            .collect()
+    }
+
+    fn source(slot: u64, peers: &[(u64, f32)], followed: Option<(u64, f32)>) -> SourceLinks {
+        let auto = if peers.is_empty() {
+            LinkStageOutcome::Empty
+        } else {
+            LinkStageOutcome::Linked
+        };
+        let temporal = if followed.is_some() {
+            LinkStageOutcome::Linked
+        } else {
+            LinkStageOutcome::Empty
+        };
+        SourceLinks::new(
+            mem(slot),
+            auto,
+            similar(peers),
+            temporal,
+            followed.map(|(p, w)| FollowedLink::new(mem(p), w).unwrap()),
+        )
+        .unwrap()
+    }
+
+    fn batch(id: u8, sources: Vec<SourceLinks>) -> SpaceLinkBatch {
+        SpaceLinkBatch::new(identity(), NAMESPACE, [id; 16], DERIVED_AT, sources).unwrap()
+    }
+
+    fn commit(db: &crate::MetadataDb, b: &SpaceLinkBatch, lsn: u64) -> SpaceLinkApplied {
+        commit_space_link(db.write_txn().unwrap(), b, Lsn(lsn)).unwrap()
+    }
+
+    fn edge(db: &crate::MetadataDb, from: u64, kind: EdgeKind, to: u64) -> Option<EdgeData> {
+        let key = EdgeKey {
+            from: NodeRef::Memory(mem(from)),
+            kind: EdgeKindRef::Builtin(kind),
+            to: NodeRef::Memory(mem(to)),
+            disambiguator: zero_disambiguator(),
+        };
+        let rtxn = db.read_txn().unwrap();
+        let table = rtxn.open_table(EDGES_TABLE).unwrap();
+        let row = table
+            .get(key.encode().as_slice())
+            .unwrap()
+            .map(|v| v.value());
+        row
+    }
+
+    fn degree(db: &crate::MetadataDb, slot: u64, kind: EdgeKind) -> u64 {
+        let rtxn = db.read_txn().unwrap();
+        crate::tables::edge::list_memory_edges_from(&rtxn, mem(slot), Some(kind), 0)
+            .unwrap()
+            .total
+    }
+
+    fn rows(rtxn: &ReadTransaction, table: TableDefinition<&[u8], EdgeData>) -> usize {
+        rtxn.open_table(table).unwrap().iter().unwrap().count()
+    }
+
+    fn queued(db: &crate::MetadataDb) -> Vec<MemoryId> {
+        link_queue(&db.read_txn().unwrap(), usize::MAX).unwrap()
+    }
+
+    #[test]
+    fn space_link_apply_writes_both_directions_and_settles_the_queue_in_one_txn() {
+        let (_dir, db) = fixture(&[seed(1), seed(2), seed(3)]);
+        let b = batch(0xB1, vec![source(2, &[(1, 0.9)], Some((1, 0.8)))]);
+        let applied = commit(&db, &b, 40);
+
+        let SpaceLinkOutcome::Applied(receipt) = *applied.outcome() else {
+            panic!("expected Applied, got {:?}", applied.outcome());
+        };
+        assert_eq!(receipt.lsn(), Lsn(40));
+        assert_eq!(
+            (receipt.sources(), receipt.similar(), receipt.followed()),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            applied.settlements(),
+            &[SourceSettlement {
+                source: mem(2),
+                auto: LinkStageOutcome::Linked,
+                similar_written: 1,
+                temporal: LinkStageOutcome::Linked,
+                followed_written: 1,
+                stale: false,
+            }]
+        );
+
+        let rtxn = db.read_txn().unwrap();
+        // SimilarTo stored both ways, each with its reverse row: four rows;
+        // FollowedBy one forward and one reverse row.
+        assert_eq!(rows(&rtxn, EDGES_TABLE), 3);
+        assert_eq!(rows(&rtxn, EDGES_REVERSE_TABLE), 3);
+        drop(rtxn);
+        let similar = edge(&db, 2, EdgeKind::SimilarTo, 1).unwrap();
+        assert_eq!(edge(&db, 1, EdgeKind::SimilarTo, 2).unwrap(), similar);
+        assert_eq!(
+            similar,
+            EdgeData::new(
+                0.9,
+                edge_origin::AUTO_DERIVED,
+                derived_by::SIMILARITY_WORKER,
+                DERIVED_AT
+            )
+        );
+        assert_eq!(
+            edge(&db, 1, EdgeKind::FollowedBy, 2).unwrap(),
+            EdgeData::new(
+                0.8,
+                edge_origin::AUTO_DERIVED,
+                derived_by::TEMPORAL_WORKER,
+                DERIVED_AT
+            )
+        );
+        assert!(edge(&db, 2, EdgeKind::FollowedBy, 1).is_none());
+        assert_eq!(queued(&db), vec![mem(1), mem(3)]);
+
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            read_space_link_receipt(&rtxn, identity(), [0xB1; 16]).unwrap(),
+            Some(receipt)
+        );
+        assert_eq!(
+            rtxn.open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)
+                .unwrap()
+                .get(&())
+                .unwrap()
+                .unwrap()
+                .value(),
+            41
+        );
+        assert_eq!(
+            read_space_link_receipt(&rtxn, identity(), [0xB2; 16]).unwrap(),
+            None
+        );
+        assert!(matches!(
+            read_space_link_receipt(&rtxn, other_identity(), [0xB1; 16]),
+            Err(SpaceLinkError::Corruption(SpaceLinkCorruption::WrongOwner))
+        ));
+    }
+
+    #[test]
+    fn space_link_exact_repeat_writes_nothing_and_a_conflicting_repeat_is_corruption() {
+        let (_dir, db) = fixture(&[seed(1), seed(2), seed(3)]);
+        let b = batch(0xB1, vec![source(2, &[(1, 0.9)], None)]);
+        let first = commit(&db, &b, 40);
+        // Re-queue the source: an exact repeat must still write nothing.
+        put(&db, &[seed(2)]);
+        let repeat = commit(&db, &b, 41);
+        assert_eq!(
+            repeat.outcome(),
+            &SpaceLinkOutcome::ExactRepeat(*first.outcome().receipt())
+        );
+        assert!(repeat.settlements().is_empty());
+        assert_eq!(queued(&db), vec![mem(1), mem(2), mem(3)]);
+
+        let conflicting = batch(0xB1, vec![source(2, &[(3, 0.9)], None)]);
+        let err = commit_space_link(db.write_txn().unwrap(), &conflicting, Lsn(42)).unwrap_err();
+        assert!(matches!(
+            err,
+            SpaceLinkError::Corruption(SpaceLinkCorruption::ConflictingRepeat)
+        ));
+        assert!(edge(&db, 2, EdgeKind::SimilarTo, 3).is_none());
+
+        let foreign = SpaceLinkBatch::new(
+            other_identity(),
+            NAMESPACE,
+            [0xB1; 16],
+            DERIVED_AT,
+            vec![source(2, &[(1, 0.9)], None)],
+        )
+        .unwrap();
+        assert!(matches!(
+            commit_space_link(db.write_txn().unwrap(), &foreign, Lsn(43)).unwrap_err(),
+            SpaceLinkError::Corruption(SpaceLinkCorruption::WrongOwner)
+        ));
+        assert!(matches!(
+            commit_space_link(db.write_txn().unwrap(), &b, Lsn(0)).unwrap_err(),
+            SpaceLinkError::MissingLsn
+        ));
+    }
+
+    #[test]
+    fn space_link_inactive_or_unqueued_source_is_stale_and_writes_no_edge() {
+        let mut forgotten = seed(2);
+        forgotten.active = false;
+        let mut unqueued = seed(3);
+        unqueued.queued = false;
+        let (_dir, db) = fixture(&[seed(1), forgotten, unqueued, seed(4)]);
+        let b = batch(
+            0xB1,
+            vec![
+                source(2, &[(1, 0.9)], Some((1, 0.9))),
+                source(3, &[(1, 0.9)], Some((1, 0.9))),
+                source(5, &[(1, 0.9)], None),
+            ],
+        );
+        let applied = commit(&db, &b, 40);
+        let stale: Vec<_> = applied
+            .settlements()
+            .iter()
+            .map(|s| {
+                (
+                    s.source(),
+                    s.is_stale(),
+                    s.auto(),
+                    s.temporal(),
+                    s.similar_written(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            stale,
+            [2, 3, 5].map(|slot| (
+                mem(slot),
+                true,
+                LinkStageOutcome::Empty,
+                LinkStageOutcome::Empty,
+                0
+            ))
+        );
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            rtxn.open_table(EDGES_TABLE)
+                .map(|t| t.iter().unwrap().count())
+                .unwrap_or(0),
+            0
+        );
+        drop(rtxn);
+        // The forgotten source's queue row is settled; the others stay.
+        assert_eq!(queued(&db), vec![mem(1), mem(4)]);
+    }
+
+    #[test]
+    fn space_link_drops_peers_of_another_subject_space_or_state() {
+        let mut bob = seed(2);
+        bob.subject = Some(BOB);
+        let mut nobody = seed(3);
+        nobody.subject = None;
+        let mut forgotten = seed(4);
+        forgotten.active = false;
+        let mut sibling = seed(5);
+        sibling.space = other_identity().space();
+        let late = seed(9);
+        let (_dir, db) = fixture(&[
+            seed(1),
+            bob,
+            nobody,
+            forgotten,
+            sibling,
+            seed(6),
+            late,
+            seed(8),
+        ]);
+        let b = batch(
+            0xB1,
+            vec![
+                source(
+                    8,
+                    &[(2, 0.9), (3, 0.9), (4, 0.9), (5, 0.9), (7, 0.9), (6, 0.9)],
+                    // A later memory is not a predecessor.
+                    Some((9, 0.9)),
+                ),
+                // An earlier predecessor of another subject.
+                source(6, &[], Some((2, 0.9))),
+            ],
+        );
+        let applied = commit(&db, &b, 40);
+        let s = applied.settlements();
+        assert_eq!(s[0].similar_written(), 1);
+        assert_eq!(s[0].auto(), LinkStageOutcome::Linked);
+        assert_eq!(s[0].temporal(), LinkStageOutcome::Empty);
+        assert_eq!(s[1].temporal(), LinkStageOutcome::Empty);
+        assert_eq!(s[1].auto(), LinkStageOutcome::Empty);
+        assert!(edge(&db, 8, EdgeKind::SimilarTo, 6).is_some());
+        for peer in [2, 3, 4, 5, 7] {
+            assert!(edge(&db, 8, EdgeKind::SimilarTo, peer).is_none(), "{peer}");
+        }
+        assert!(edge(&db, 9, EdgeKind::FollowedBy, 8).is_none());
+        assert!(edge(&db, 2, EdgeKind::FollowedBy, 6).is_none());
+
+        // A memory of no subject links only to memories of no subject.
+        let mut nobody_too = seed(10);
+        nobody_too.subject = None;
+        put(&db, &[nobody_too]);
+        let b = batch(
+            0xB2,
+            vec![source(10, &[(3, 0.7), (1, 0.7)], Some((3, 0.5)))],
+        );
+        let applied = commit(&db, &b, 41);
+        assert_eq!(applied.settlements()[0].similar_written(), 1);
+        assert!(edge(&db, 10, EdgeKind::SimilarTo, 3).is_some());
+        assert!(edge(&db, 3, EdgeKind::FollowedBy, 10).is_some());
+    }
+
+    #[test]
+    fn space_link_degree_caps_hold_on_both_endpoints_across_records() {
+        const HUB: u64 = 1;
+        let seeds: Vec<Seed> = (1..=40).map(seed).collect();
+        let (_dir, db) = fixture(&seeds);
+        // Sixteen records, one per source, each linking to the hub.
+        for (i, slot) in (2..=17u64).enumerate() {
+            let applied = commit(
+                &db,
+                &batch(0x10 + i as u8, vec![source(slot, &[(HUB, 0.9)], None)]),
+                40 + i as u64,
+            );
+            assert_eq!(applied.settlements()[0].similar_written(), 1);
+        }
+        assert_eq!(degree(&db, HUB, EdgeKind::SimilarTo), 16);
+        // The hub as peer: refused at the peer endpoint, the other peer kept.
+        let applied = commit(
+            &db,
+            &batch(0x30, vec![source(18, &[(HUB, 0.9), (19, 0.9)], None)]),
+            60,
+        );
+        assert_eq!(applied.settlements()[0].similar_written(), 1);
+        assert!(edge(&db, 18, EdgeKind::SimilarTo, HUB).is_none());
+        // The hub as source: refused at the source endpoint.
+        let applied = commit(&db, &batch(0x31, vec![source(HUB, &[(20, 0.9)], None)]), 61);
+        assert_eq!(applied.settlements()[0].similar_written(), 0);
+        assert_eq!(applied.settlements()[0].auto(), LinkStageOutcome::Empty);
+        assert!(edge(&db, 20, EdgeKind::SimilarTo, HUB).is_none());
+        assert_eq!(degree(&db, HUB, EdgeKind::SimilarTo), 16);
+        assert_eq!(degree(&db, 20, EdgeKind::SimilarTo), 0);
+
+        // FollowedBy: at most four successors per predecessor, inside one record too.
+        let sources: Vec<SourceLinks> =
+            (21..=26).map(|s| source(s, &[], Some((20, 0.6)))).collect();
+        let applied = commit(&db, &batch(0x32, sources), 62);
+        let written: Vec<u32> = applied
+            .settlements()
+            .iter()
+            .map(SourceSettlement::followed_written)
+            .collect();
+        assert_eq!(written, vec![1, 1, 1, 1, 0, 0]);
+        assert_eq!(
+            degree(&db, 20, EdgeKind::FollowedBy),
+            MAX_FOLLOWED_BY_OUT as u64
+        );
+        assert_eq!(applied.outcome().receipt().followed(), 4);
+    }
+
+    fn dump(db: &crate::MetadataDb) -> Vec<(String, Vec<u8>, Vec<u8>)> {
+        let rtxn = db.read_txn().unwrap();
+        let mut out = Vec::new();
+        for (name, table) in [("edges", EDGES_TABLE), ("reverse", EDGES_REVERSE_TABLE)] {
+            for entry in rtxn.open_table(table).unwrap().iter().unwrap() {
+                let (k, v) = entry.unwrap();
+                let v = v.value();
+                let mut value = v.weight.to_bits().to_be_bytes().to_vec();
+                value.extend([v.origin, v.derived_by]);
+                value.extend(v.created_at_unix_nanos.to_be_bytes());
+                out.push((name.into(), k.value().to_vec(), value));
+            }
+        }
+        for entry in rtxn.open_table(QUEUE).unwrap().iter().unwrap() {
+            let (k, v) = entry.unwrap();
+            out.push((
+                "queue".into(),
+                k.value().to_vec(),
+                v.value().to_be_bytes().to_vec(),
+            ));
+        }
+        for entry in rtxn.open_table(RECEIPTS).unwrap().iter().unwrap() {
+            let (k, v) = entry.unwrap();
+            out.push(("receipt".into(), k.value().to_vec(), v.value().to_vec()));
+        }
+        let lsn = rtxn
+            .open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)
+            .unwrap()
+            .get(&())
+            .unwrap()
+            .unwrap()
+            .value();
+        out.push(("next_lsn".into(), Vec::new(), lsn.to_be_bytes().to_vec()));
+        out
+    }
+
+    #[test]
+    fn space_link_apply_to_a_copy_of_the_db_leaves_identical_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut forgotten = seed(4);
+        forgotten.active = false;
+        {
+            let db = open(&dir, "a.redb");
+            put(
+                &db,
+                &[seed(1), seed(2), seed(3), forgotten, seed(5), seed(6)],
+            );
+        }
+        std::fs::copy(dir.path().join("a.redb"), dir.path().join("b.redb")).unwrap();
+        let records = [
+            batch(
+                0xC1,
+                vec![
+                    source(2, &[(1, 0.91), (3, 0.88)], Some((1, 0.7))),
+                    source(3, &[(1, 0.86), (2, 0.88)], Some((2, 0.95))),
+                ],
+            ),
+            batch(
+                0xC2,
+                vec![source(5, &[(4, 0.9), (6, 0.87)], Some((4, 0.6)))],
+            ),
+            batch(0xC3, vec![source(6, &[(5, 0.87)], Some((5, 0.99)))]),
+        ];
+        let mut settled = Vec::new();
+        for name in ["a.redb", "b.redb"] {
+            let db = open(&dir, name);
+            let mut results = Vec::new();
+            for (i, record) in records.iter().enumerate() {
+                results.push(commit(&db, record, 100 + i as u64));
+            }
+            // Replaying the whole sequence again is an exact repeat each time.
+            for (i, record) in records.iter().enumerate() {
+                let again = commit(&db, record, 200 + i as u64);
+                assert!(matches!(again.outcome(), SpaceLinkOutcome::ExactRepeat(_)));
+            }
+            settled.push((results, dump(&db)));
+        }
+        let (a, b) = (&settled[0], &settled[1]);
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.1, b.1);
+        assert!(a.1.iter().any(|(t, _, _)| t == "edges"));
+        // The pair 2-3 was linked by its first source; the second found it.
+        assert_eq!(a.0[0].settlements()[1].similar_written(), 1);
+    }
+
+    #[test]
+    fn space_link_check_matches_commit_and_persists_nothing() {
+        let (_dir, db) = fixture(&[seed(1), seed(2)]);
+        let b = batch(0xB1, vec![source(2, &[(1, 0.9)], Some((1, 0.9)))]);
+        let txn = db.write_txn().unwrap();
+        let checked = check_space_link(&txn, &b).unwrap();
+        drop(txn);
+        assert!(edge(&db, 2, EdgeKind::SimilarTo, 1).is_none());
+        assert_eq!(queued(&db), vec![mem(1), mem(2)]);
+        let committed = commit(&db, &b, 40);
+        assert_eq!(checked.settlements(), committed.settlements());
+    }
+
+    #[test]
+    fn space_link_queue_keeps_the_first_instant_and_lists_bounded() {
+        let (_dir, db) = fixture(&[]);
+        assert!(queued(&db).is_empty());
+        let txn = db.write_txn().unwrap();
+        assert!(link_queue_enqueue(&txn, mem(3), 10).unwrap());
+        assert!(!link_queue_enqueue(&txn, mem(3), 20).unwrap());
+        assert!(link_queue_enqueue(&txn, mem(1), 30).unwrap());
+        txn.commit().unwrap();
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            rtxn.open_table(QUEUE)
+                .unwrap()
+                .get(mem(3).to_be_bytes())
+                .unwrap()
+                .unwrap()
+                .value(),
+            10
+        );
+        assert_eq!(link_queue(&rtxn, 1).unwrap(), vec![mem(1)]);
+        assert_eq!(link_queue(&rtxn, 8).unwrap(), vec![mem(1), mem(3)]);
+        assert!(link_queue(&rtxn, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn space_link_body_round_trips_and_refuses_any_other_bytes() {
+        let b = SpaceLinkBatch::new(
+            identity(),
+            NAMESPACE,
+            [0xB1; 16],
+            DERIVED_AT,
+            vec![
+                source(2, &[(1, 0.9), (3, 1.0)], Some((1, 0.25))),
+                SourceLinks::new(
+                    mem(4),
+                    LinkStageOutcome::Failed(LinkFailure::SpaceTooLarge),
+                    Vec::new(),
+                    LinkStageOutcome::Failed(LinkFailure::Disabled),
+                    None,
+                )
+                .unwrap(),
+                SourceLinks::new(
+                    mem(5),
+                    LinkStageOutcome::Failed(LinkFailure::NoVector),
+                    Vec::new(),
+                    LinkStageOutcome::Empty,
+                    None,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let body = b.encode_body();
+        let decode = |bytes: &[u8]| {
+            SpaceLinkBatch::decode(identity(), NAMESPACE, [0xB1; 16], DERIVED_AT, bytes)
+        };
+        assert_eq!(decode(&body).unwrap(), b);
+
+        let mut trailing = body.clone();
+        trailing.push(0);
+        assert_eq!(decode(&trailing), Err(SpaceLinkInvalid::BodyEncoding));
+        assert_eq!(
+            decode(&body[..body.len() - 1]),
+            Err(SpaceLinkInvalid::BodyEncoding)
+        );
+        assert_eq!(decode(&[]), Err(SpaceLinkInvalid::BodyEncoding));
+        let mut version = body.clone();
+        version[0] = 2;
+        assert_eq!(decode(&version), Err(SpaceLinkInvalid::BodyEncoding));
+        let mut outcome = body.clone();
+        outcome[3 + 16] = 9;
+        assert_eq!(decode(&outcome), Err(SpaceLinkInvalid::BodyEncoding));
+        let mut nan = body.clone();
+        let weight_at = 3 + 16 + 2 + 16;
+        nan[weight_at..weight_at + 4].copy_from_slice(&f32::NAN.to_bits().to_be_bytes());
+        assert_eq!(decode(&nan), Err(SpaceLinkInvalid::Weight));
+        let mut zero_sources = vec![BODY_VERSION];
+        zero_sources.extend(0u16.to_be_bytes());
+        assert_eq!(decode(&zero_sources), Err(SpaceLinkInvalid::EmptyBatch));
+        // The digest binds the header fields as well as the body.
+        let other_time =
+            SpaceLinkBatch::decode(identity(), NAMESPACE, [0xB1; 16], DERIVED_AT + 1, &body)
+                .unwrap();
+        assert_ne!(other_time.digest(), b.digest());
+    }
+
+    #[test]
+    fn space_link_constructors_refuse_every_invalid_value() {
+        use SpaceLinkInvalid as E;
+        let ok = || vec![source(2, &[(1, 0.9)], None)];
+        let new = |ns, id, at, sources| SpaceLinkBatch::new(identity(), ns, id, at, sources);
+        assert_eq!(
+            new(NamespaceId::SYSTEM, [1; 16], 1, ok()),
+            Err(E::SystemNamespace)
+        );
+        assert_eq!(new(NAMESPACE, [0; 16], 1, ok()), Err(E::NilBatch));
+        assert_eq!(new(NAMESPACE, [1; 16], 0, ok()), Err(E::ZeroTime));
+        assert_eq!(new(NAMESPACE, [1; 16], 1, Vec::new()), Err(E::EmptyBatch));
+        let many: Vec<SourceLinks> = (1..=33).map(|s| source(s, &[], None)).collect();
+        assert_eq!(
+            new(NAMESPACE, [1; 16], 1, many),
+            Err(E::TooManySources { len: 33 })
+        );
+        assert_eq!(
+            new(
+                NAMESPACE,
+                [1; 16],
+                1,
+                vec![source(2, &[], None), source(2, &[], None)]
+            ),
+            Err(E::DuplicateSource(mem(2)))
+        );
+        let foreign = MemoryId::pack(8, 1, 1);
+        let with_foreign_peer = SourceLinks::new(
+            mem(2),
+            LinkStageOutcome::Linked,
+            vec![SimilarLink::new(foreign, 0.9).unwrap()],
+            LinkStageOutcome::Empty,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            new(NAMESPACE, [1; 16], 1, vec![with_foreign_peer]),
+            Err(E::ForeignMemory(foreign))
+        );
+
+        assert_eq!(
+            SimilarLink::new(MemoryId::from_raw(0), 0.5),
+            Err(E::NilMemory)
+        );
+        for w in [0.0, -0.0, -0.5, 1.01, f32::NAN, f32::INFINITY] {
+            assert_eq!(SimilarLink::new(mem(1), w), Err(E::Weight), "{w}");
+            assert_eq!(FollowedLink::new(mem(1), w), Err(E::Weight), "{w}");
+        }
+        assert_eq!(
+            FollowedLink::new(MemoryId::from_raw(0), 0.5),
+            Err(E::NilMemory)
+        );
+
+        let src = |auto, peers: &[(u64, f32)], temporal, followed: Option<(u64, f32)>| {
+            SourceLinks::new(
+                mem(2),
+                auto,
+                similar(peers),
+                temporal,
+                followed.map(|(p, w)| FollowedLink::new(mem(p), w).unwrap()),
+            )
+        };
+        use LinkStageOutcome::{Empty, Linked};
+        assert_eq!(src(Linked, &[], Empty, None), Err(E::OutcomeMismatch));
+        assert_eq!(
+            src(Empty, &[(1, 0.9)], Empty, None),
+            Err(E::OutcomeMismatch)
+        );
+        assert_eq!(src(Empty, &[], Linked, None), Err(E::OutcomeMismatch));
+        assert_eq!(
+            src(Empty, &[], Empty, Some((1, 0.9))),
+            Err(E::OutcomeMismatch)
+        );
+        assert_eq!(
+            src(Linked, &[(2, 0.9)], Empty, None),
+            Err(E::SelfEdge(mem(2)))
+        );
+        assert_eq!(
+            src(Empty, &[], Linked, Some((2, 0.9))),
+            Err(E::SelfEdge(mem(2)))
+        );
+        assert_eq!(
+            src(Linked, &[(1, 0.9), (1, 0.8)], Empty, None),
+            Err(E::DuplicatePeer(mem(1)))
+        );
+        let nine: Vec<(u64, f32)> = (10..19).map(|s| (s, 0.9)).collect();
+        assert_eq!(
+            src(Linked, &nine, Empty, None),
+            Err(E::TooManySimilar { len: 9 })
+        );
+        assert_eq!(SourceLinks::empty(MemoryId::from_raw(0)), Err(E::NilMemory));
+
+        assert_eq!(AutoEdgePolicy::new(0, 0.85), Err(E::TopK));
+        assert_eq!(AutoEdgePolicy::new(9, 0.85), Err(E::TopK));
+        for t in [0.0, 1.5, f32::NAN] {
+            assert_eq!(AutoEdgePolicy::new(5, t), Err(E::Threshold));
+        }
+        let auto = AutoEdgePolicy::new(MAX_SIMILAR_PER_SOURCE, 1.0).unwrap();
+        assert_eq!((auto.top_k(), auto.threshold()), (8, 1.0));
+        assert_eq!(TemporalEdgePolicy::new(0, 0.1, 0.4, false), Err(E::Window));
+        assert_eq!(
+            TemporalEdgePolicy::new(u64::MAX, 0.1, 0.4, false),
+            Err(E::Window)
+        );
+        for w in [0.0, 1.0, f32::NAN] {
+            assert_eq!(
+                TemporalEdgePolicy::new(1800, w, 0.4, false),
+                Err(E::WeightMin)
+            );
+        }
+        for t in [-0.1, 1.1, f32::NAN] {
+            assert_eq!(
+                TemporalEdgePolicy::new(1800, 0.1, t, false),
+                Err(E::Topical)
+            );
+        }
+    }
+
+    #[test]
+    fn space_link_temporal_weight_decays_linearly_inside_the_window() {
+        let policy = TemporalEdgePolicy::new(1800, 0.1, 0.4, true).unwrap();
+        let window = policy.window_nanos();
+        assert_eq!(window, 1_800_000_000_000);
+        assert_eq!(policy.weight_at(0), Some(1.0));
+        assert_eq!(policy.weight_at(window), Some(0.1));
+        let half = policy.weight_at(window / 2).unwrap();
+        assert!((half - 0.55).abs() < 1e-6, "{half}");
+        assert_eq!(policy.weight_at(window + 1), None);
+        let both = SpaceLinkPolicy::new(None, Some(policy));
+        assert!(both.auto().is_none());
+        assert_eq!(both.temporal(), Some(&policy));
+        assert!(policy.cross_session());
+        // Every weight the policy yields is a valid followed weight.
+        for gap in [0, 1, window / 3, window] {
+            FollowedLink::new(mem(1), policy.weight_at(gap).unwrap()).unwrap();
+        }
+    }
+}

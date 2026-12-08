@@ -4,8 +4,9 @@
 //! An open dispute in a single-valued cell takes precedence over the ladder.
 //! Otherwise, overlapping claims enter [`brain_core::resolve_claims`].
 //! Refinement is a rung inside that ladder, not a gate in front of it, so a
-//! correction at a higher tier wins outright instead of being filed as
-//! evidence for the claim it corrects.
+//! correction at a higher tier wins a single-valued cell outright instead of
+//! being filed as evidence for the claim it corrects. In a multi-valued cell
+//! a different object at any tier is admitted beside the values already there.
 //!
 //! A write therefore has one of five endings, and each of them changes the
 //! cell:
@@ -42,11 +43,12 @@ use crate::tables::contradiction::{
     contest_index_key, contradiction_outcome, ContestIndexKey, ContradictionAudit,
     STATEMENT_CONTRADICTION_AUDIT_TABLE,
 };
-use crate::tables::merge::{CellResettle, CurrencyReroute};
+use crate::tables::merge::{CellResettle, CurrencyReroute, EvidenceFold};
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
     cell_index_bounds, metadata_from_statement, statement_from_metadata, subject_kind_byte,
-    StatementMetadata, STATEMENTS_BY_CELL_TABLE, STATEMENTS_TABLE,
+    EvidenceEntryRow, StatementMetadata, STATEMENTS_BY_CELL_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
+    STATEMENTS_TABLE,
 };
 
 use super::crud::{flip_by_subject_to_noncurrent, insert_new_statement};
@@ -689,64 +691,110 @@ fn retire(
     Ok(())
 }
 
-/// Record the incoming claim as evidence for the claim it re-asserts.
+/// Record the incoming claim as evidence for the claim it re-asserts, and
+/// return what changed on it, or `None` when every entry was already there.
 ///
 /// Evidence is keyed on `(source_group, memory_id)`. Independent credentials
 /// citing one memory contribute separate entries and raise confidence through
 /// noisy-OR. Repeated citations under one credential contribute once, regardless
 /// of the delegated end user or extractor, and move neither confidence nor
-/// recency.
+/// recency. The merged list is stored inline up to `INLINE_EVIDENCE_CAP`
+/// entries and in one overflow row beyond it, and every memory a new entry
+/// cites indexes the target claim, so a FORGET of that memory reaches it.
 fn fold_evidence_into(
     wtxn: &WriteTransaction,
     target: StatementId,
     incoming: &Statement,
     now_unix_nanos: u64,
-) -> Result<(), StatementOpError> {
+) -> Result<Option<EvidenceFold>, StatementOpError> {
     let mut m: StatementMetadata = {
         let t = wtxn.open_table(STATEMENTS_TABLE)?;
         let row: Option<StatementMetadata> = t.get(&target.to_bytes())?.map(|g| g.value());
         row.ok_or(StatementOpError::NotFound(target))?
     };
+    let scope = m.scope();
     let prior_reference = statement_from_metadata(&m)
         .ok_or(StatementOpError::DecodeFailed)?
         .evidence;
-    let mut existing = super::evidence::read_evidence_entries_w(wtxn, m.scope(), &prior_reference)?;
+    let mut existing = super::evidence::read_evidence_entries_w(wtxn, scope, &prior_reference)?;
     let incoming_entries =
-        super::evidence::read_evidence_entries_w(wtxn, m.scope(), &incoming.evidence)?;
+        super::evidence::read_evidence_entries_w(wtxn, scope, &incoming.evidence)?;
 
     let known = |e: &EvidenceEntry, set: &[EvidenceEntry]| set.iter().any(|k| k.key() == e.key());
-    let mut appended = false;
+    let mut appended: Vec<EvidenceEntry> = Vec::new();
     for e in incoming_entries {
         if !known(&e, &existing) {
             existing.push(e);
-            appended = true;
+            appended.push(e);
         }
     }
-    if !appended {
-        return Ok(());
+    if appended.is_empty() {
+        return Ok(None);
     }
 
+    let confidence_before = m.confidence;
+    let mut folded = restore_evidence(wtxn, &mut m, existing, &prior_reference, now_unix_nanos)?;
+    super::crud::recompute_confidence_from_evidence(wtxn, scope, &mut folded, now_unix_nanos)?;
+    store_confidence(wtxn, &mut m, folded.confidence)?;
+    {
+        let mut t = wtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE)?;
+        for e in &appended {
+            t.insert(
+                &(
+                    scope.namespace_id,
+                    scope.space_id_bytes,
+                    e.memory_id.to_be_bytes(),
+                    m.statement_id_bytes,
+                ),
+                &(),
+            )?;
+        }
+    }
+    Ok(Some(EvidenceFold {
+        into_bytes: m.statement_id_bytes,
+        added: appended.iter().map(EvidenceEntryRow::from_entry).collect(),
+        confidence_before,
+        confidence_after: m.confidence,
+    }))
+}
+
+/// Point the claim row `m` at `entries` as its whole evidence list, releasing
+/// the overflow row `prior_reference` named when the new list no longer
+/// cites it. Returns the claim with its new evidence reference; the row is
+/// updated in memory and written by the caller.
+fn restore_evidence(
+    wtxn: &WriteTransaction,
+    m: &mut StatementMetadata,
+    entries: Vec<EvidenceEntry>,
+    prior_reference: &brain_core::EvidenceRef,
+    pack_at_unix_nanos: u64,
+) -> Result<Statement, StatementOpError> {
+    let scope = m.scope();
     let reference =
-        super::evidence::pack_evidence_entries(wtxn, m.scope(), existing.clone(), now_unix_nanos)?;
-    // A fold only ever grows the list, so an already-spilled claim spills
-    // again under a fresh id. The row the claim cited is no longer cited by
-    // anything once the new reference is stamped, and nothing else reaches it:
-    // leaving it behind is an overflow row no statement names.
-    if reference != prior_reference {
-        super::evidence::reclaim_evidence_overflow(wtxn, m.scope(), &prior_reference)?;
+        super::evidence::pack_evidence_entries(wtxn, scope, entries, pack_at_unix_nanos)?;
+    if &reference != prior_reference {
+        super::evidence::reclaim_evidence_overflow(wtxn, scope, prior_reference)?;
     }
-    let mut folded = statement_from_metadata(&m).ok_or(StatementOpError::DecodeFailed)?;
-    folded.evidence = reference;
-    super::crud::recompute_confidence_from_evidence(wtxn, m.scope(), &mut folded, now_unix_nanos)?;
-
-    let old_confidence = m.confidence;
-    let rebuilt = metadata_from_statement(&folded, m.scope());
+    let mut s = statement_from_metadata(m).ok_or(StatementOpError::DecodeFailed)?;
+    s.evidence = reference;
+    let rebuilt = metadata_from_statement(&s, scope);
     m.evidence_inline = rebuilt.evidence_inline;
     m.evidence_overflow_id_bytes = rebuilt.evidence_overflow_id_bytes;
-    m.confidence = folded.confidence;
+    Ok(s)
+}
+
+/// Write the claim row `m` with `confidence`, re-keying its predicate-index
+/// entry when it is current and the confidence moved.
+fn store_confidence(
+    wtxn: &WriteTransaction,
+    m: &mut StatementMetadata,
+    confidence: f32,
+) -> Result<(), StatementOpError> {
+    let old_confidence = m.confidence;
+    m.confidence = confidence;
     {
         let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
-        t.insert(&m.statement_id_bytes, &m)?;
+        t.insert(&m.statement_id_bytes, &*m)?;
     }
     if m.is_current() && (old_confidence - m.confidence).abs() > f32::EPSILON {
         super::crud::rekey_predicate_index(
@@ -838,23 +886,26 @@ pub(super) fn load_current_cell(
 /// Re-resolve the survivor cell `(subject, predicate)` after an entity merge
 /// brought the claims named in `arrived` into it.
 ///
-/// Runs [`brain_core::resolve_claim_set`] over each kind of a single-valued
-/// cell in which claims that arrived meet claims that were already there,
-/// grouped into runs of overlapping world-time intervals: two claims over
-/// disjoint intervals are not two values of one cell at one time. A
-/// multi-valued cell, and a group whose claims all arrived or were all
-/// already there, is left as it stands, because the write path resolved it.
+/// Runs [`brain_core::resolve_claim_set`] over each kind of the cell in which
+/// claims that arrived meet claims that were already there, grouped into runs
+/// of overlapping world-time intervals: two claims over disjoint intervals
+/// are not two values of one cell at one time. A group whose claims all
+/// arrived or were all already there is left as it stands, because the write
+/// path resolved it.
 ///
 /// A claim the set defeats is `Superseded` by a claim that holds the cell
 /// against it, its world-time interval closed at the holder's `valid_from`;
 /// an implied claim is treated the same, as the write path treats a row the
 /// incoming finer claim implies. A claim a contest reaches is `Contested`,
 /// and the cell's contest row opens under [`contest_audit_id`] of the first
-/// such claim, or widens the row already open. Two rows naming one object
-/// both stay current.
+/// such claim, or widens the row already open. Of two current rows naming one
+/// object at one tier, the later-recorded one folds into the earlier one: it
+/// is `Superseded` by it with its world-time interval left open, and its
+/// evidence joins the earlier row's.
 ///
-/// Returns the diff an unmerge needs to restore every moved claim and the
-/// contest row exactly, or `None` when nothing moved.
+/// Returns the diff an unmerge needs to restore every moved claim, every
+/// folded evidence list and the contest row exactly, or `None` when nothing
+/// moved.
 pub fn cell_resettle(
     wtxn: &WriteTransaction,
     scope: RowScope,
@@ -898,20 +949,18 @@ pub fn cell_resettle(
         );
     }
     let mut claims: Vec<CurrencyReroute> = Vec::new();
+    let mut folds: Vec<EvidenceFold> = Vec::new();
     let mut contested: Vec<StatementId> = Vec::new();
     let mut opening: Option<StatementId> = None;
     for (kind, group) in by_kind {
         let kind_single =
             crate::schema::kind::kind_supersedes_w(wtxn, StatementKind::from_u8(kind))?;
-        if !predicate_facts(kind_single, &pred).single_valued() {
-            continue;
-        }
+        let facts = predicate_facts(kind_single, &pred);
         for run in overlapping_runs(group) {
             let arrivals = run.iter().filter(|c| arrived.contains(&c.id)).count();
             if arrivals == 0 || arrivals == run.len() {
                 continue;
             }
-            let facts = predicate_facts(kind_single, &pred);
             let verdict = match &declared {
                 Ok(h) => settle_run(&run, &facts, h, now_unix_nanos),
                 Err(_) => settle_run(&run, &facts, &NoHierarchy, now_unix_nanos),
@@ -960,6 +1009,27 @@ pub fn cell_resettle(
                             now_unix_nanos,
                         )?;
                     }
+                    Settled::Folded { into } => {
+                        if claim.currency != Currency::Current {
+                            continue;
+                        }
+                        let into = run[into].id;
+                        claims.push(currency_reroute(claim, Currency::Superseded));
+                        // The value did not change, so its world-time interval
+                        // stays open on the row that no longer carries it.
+                        retire(
+                            wtxn,
+                            scope,
+                            claim.id,
+                            Currency::Superseded,
+                            Some(into),
+                            None,
+                            now_unix_nanos,
+                        )?;
+                        if let Some(fold) = fold_evidence_into(wtxn, into, claim, now_unix_nanos)? {
+                            folds.push(fold);
+                        }
+                    }
                 }
             }
         }
@@ -985,6 +1055,7 @@ pub fn cell_resettle(
         claims,
         contest_written: u8::from(contest_written),
         contest_before,
+        folds,
     }))
 }
 
@@ -994,7 +1065,8 @@ pub fn cell_resettle(
 /// still in the state the merge put it in, and the contest row returns to its
 /// recorded prior only while it is still open: a claim or a contest an
 /// operation moved since the merge is that operation's, and restoring over it
-/// would undo a correction.
+/// would undo a correction. Every entry a fold added is removed from the
+/// claim it was folded into (see [`unfold_evidence`]).
 pub fn cell_resettle_revert(
     wtxn: &WriteTransaction,
     scope: RowScope,
@@ -1018,6 +1090,9 @@ pub fn cell_resettle_revert(
                 }
             }
         }
+    }
+    for fold in resettle.folds.iter().rev() {
+        unfold_evidence(wtxn, scope, fold)?;
     }
     for c in resettle.claims.iter().rev() {
         let found: Option<StatementMetadata> = {
@@ -1067,6 +1142,61 @@ pub fn cell_resettle_revert(
     Ok(())
 }
 
+/// Remove from the claim `fold` grew every entry the fold added, and drop the
+/// evidence-index rows of memories it no longer cites. Its confidence returns
+/// to the value before the fold while it still holds the value the fold
+/// left; a confidence moved since is recomputed over the remaining entries at
+/// the claim's extraction instant. A claim that is gone, or that no longer
+/// carries an added entry, keeps what it has.
+fn unfold_evidence(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    fold: &EvidenceFold,
+) -> Result<(), StatementOpError> {
+    let found: Option<StatementMetadata> = {
+        let t = wtxn.open_table(STATEMENTS_TABLE)?;
+        let row = t.get(&fold.into_bytes)?.map(|g| g.value());
+        row
+    };
+    let Some(mut m) = found else {
+        return Ok(());
+    };
+    if m.scope() != scope {
+        return Ok(());
+    }
+    let prior_reference = statement_from_metadata(&m)
+        .ok_or(StatementOpError::DecodeFailed)?
+        .evidence;
+    let mut entries = super::evidence::read_evidence_entries_w(wtxn, scope, &prior_reference)?;
+    let added: Vec<EvidenceEntry> = fold.added.iter().map(EvidenceEntryRow::to_entry).collect();
+    let before = entries.len();
+    entries.retain(|e| !added.iter().any(|a| a.key() == e.key()));
+    if entries.len() == before {
+        return Ok(());
+    }
+    let pack_at = m.extracted_at_unix_nanos;
+    let mut restored = restore_evidence(wtxn, &mut m, entries.clone(), &prior_reference, pack_at)?;
+    if m.confidence.to_bits() == fold.confidence_after.to_bits() {
+        restored.confidence = fold.confidence_before;
+    } else {
+        super::crud::recompute_confidence_from_evidence(wtxn, scope, &mut restored, pack_at)?;
+    }
+    store_confidence(wtxn, &mut m, restored.confidence)?;
+    let mut t = wtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE)?;
+    for a in &added {
+        if entries.iter().any(|e| e.memory_id == a.memory_id) {
+            continue;
+        }
+        t.remove(&(
+            scope.namespace_id,
+            scope.space_id_bytes,
+            a.memory_id.to_be_bytes(),
+            m.statement_id_bytes,
+        ))?;
+    }
+    Ok(())
+}
+
 /// Where one claim of a run stands after the run is resolved as a set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Settled {
@@ -1077,6 +1207,14 @@ enum Settled {
     /// A claim of the run holds the cell against it; `by` names the run index
     /// of the claim that does, preferring one left current.
     Defeated { by: Option<usize> },
+    /// It names the same object at the same tier as the earlier-recorded
+    /// current claim at run index `into`, and folds into it.
+    Folded { into: usize },
+}
+
+/// The order claims were recorded in: extraction instant, then id.
+fn record_order(s: &Statement) -> (u64, [u8; 16]) {
+    (s.extracted_at_unix_nanos, s.id.to_bytes())
 }
 
 fn settle_run<H: Refinement>(
@@ -1085,11 +1223,18 @@ fn settle_run<H: Refinement>(
     hierarchy: &H,
     now_unix_nanos: u64,
 ) -> Vec<Settled> {
+    // An open contest covers the whole cell of a single-valued predicate and
+    // the objects its members name in a multi-valued one.
+    let prior_scope = if facts.single_valued() {
+        ContestScope::Cell
+    } else {
+        ContestScope::Object
+    };
     let members: Vec<CellMember<'_>> = run
         .iter()
         .map(|s| CellMember {
             claim: claim_of(s),
-            contested: (s.currency == Currency::Contested).then_some(ContestScope::Cell),
+            contested: (s.currency == Currency::Contested).then_some(prior_scope),
         })
         .collect();
     let verdict = brain_core::resolve_claim_set(&members, facts, hierarchy, now_unix_nanos);
@@ -1106,12 +1251,30 @@ fn settle_run<H: Refinement>(
             Outcome::Holds(Side::Left) | Outcome::Implies(Side::Left)
         )
     };
+    // Every row of a `one_claim` group is paired with every other, so each
+    // later row names the group's earliest row.
+    let mut folded_into: Vec<Option<usize>> = vec![None; run.len()];
+    for &(i, j) in &verdict.one_claim {
+        let (earlier, later) = if record_order(&run[i]) <= record_order(&run[j]) {
+            (i, j)
+        } else {
+            (j, i)
+        };
+        let replace = folded_into[later]
+            .is_none_or(|prev| record_order(&run[earlier]) < record_order(&run[prev]));
+        if replace {
+            folded_into[later] = Some(earlier);
+        }
+    }
     verdict
         .standings
         .iter()
         .enumerate()
         .map(|(i, standing)| match standing {
-            Standing::Current => Settled::Stands,
+            Standing::Current => match folded_into[i] {
+                Some(into) => Settled::Folded { into },
+                None => Settled::Stands,
+            },
             Standing::Contested(_) => Settled::Contested,
             Standing::Displaced | Standing::Implied => {
                 let standing_holder = (0..run.len())
@@ -1710,8 +1873,8 @@ mod tests {
     use crate::statement::crud::{statement_create, statement_get};
     use crate::test_support as resident_memory;
     use brain_core::{
-        Entity, EntityType, EvidenceRef, ExtractorId, Polarity, PredicateId, SessionId,
-        StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
+        Entity, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, Polarity, PredicateId,
+        SessionId, StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
     };
 
     const T0: u64 = 1_700_000_000_000_000_000;
@@ -2544,6 +2707,198 @@ mod tests {
             .any(|e| e.source_group == alice.source_group()));
         assert!(entries.iter().any(|e| e.source_group == bob.source_group()));
         assert!((load(&db, first.id).confidence - 0.84).abs() < 1e-6);
+    }
+
+    /// A folded citation of a memory the claim did not cite indexes the claim
+    /// under that memory, so a FORGET of the memory reaches the claim.
+    #[test]
+    fn a_folded_citation_indexes_the_claim_it_joins() {
+        let (_dir, db) = open_db();
+        let subj = make_entity(&db, "ada");
+        let pred = intern_multi(&db, "indexed_fold");
+        let writer = WriterChannel::first_party(1);
+
+        let first = claim_citing(&db, subj, pred, "berlin", writer, 7, 0);
+        write(&db, &first, T0);
+        let again = claim_citing(&db, subj, pred, "berlin", writer, 8, 0);
+        assert_eq!(write(&db, &again, T0 + 1), first.id);
+
+        let rtxn = db.read_txn().unwrap();
+        let index = rtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE).unwrap();
+        let scope = test_scope();
+        for slot in [7, 8] {
+            let memory = brain_core::MemoryId::pack(1, slot, 0);
+            assert!(
+                index
+                    .get(&(
+                        scope.namespace_id,
+                        scope.space_id_bytes,
+                        memory.to_be_bytes(),
+                        first.id.to_bytes(),
+                    ))
+                    .unwrap()
+                    .is_some(),
+                "memory {slot} must index the claim that cites it"
+            );
+        }
+    }
+
+    // ── tier and cardinality ─────────────────────────────────────────────
+
+    /// A higher-tier claim naming a different object of a multi-valued cell
+    /// is admitted beside the value already there, which stays current.
+    #[test]
+    fn a_higher_tier_value_is_admitted_beside_a_multi_valued_value() {
+        let (_dir, db) = open_db();
+        let subj = make_entity(&db, "ada");
+        let pred = intern_multi(&db, "speaks_tiered");
+        let observed = claim(subj, pred, "german", TrustTier::Observed, backend());
+        let asserted = claim(subj, pred, "french", TrustTier::Asserted, backend());
+        assert_eq!(create(&db, &observed, T0), CellEnding::Admitted);
+        assert_eq!(create(&db, &asserted, T0 + 1), CellEnding::Admitted);
+        let weaker = claim(subj, pred, "dutch", TrustTier::Reported, backend());
+        assert_eq!(create(&db, &weaker, T0 + 2), CellEnding::Admitted);
+        for id in [observed.id, asserted.id, weaker.id] {
+            assert_eq!(load(&db, id).currency, Currency::Current, "{id:?}");
+        }
+    }
+
+    // ── a merged cell holding one object twice ───────────────────────────
+
+    /// Two current rows naming one object at one tier, as an entity merge
+    /// leaves them, fold: the later-recorded row is superseded by the earlier
+    /// one with its interval left open, and the earlier row carries the union
+    /// of both evidence lists — each `(source_group, memory_id)` once, inline
+    /// up to `INLINE_EVIDENCE_CAP` and spilled past it. Record order decides,
+    /// not which row arrived. The unmerge removes exactly what the fold added.
+    #[test]
+    fn same_object_folds_and_merges_evidence() {
+        for (single, name) in [(true, "fold_single"), (false, "fold_multi")] {
+            let (_dir, db) = open_db();
+            let scope = test_scope();
+            let subj = make_entity(&db, "ada");
+            let pred = intern(&db, name, single);
+            let writer = backend();
+
+            let wtxn = db.write_txn().unwrap();
+            let memories: Vec<brain_core::MemoryId> = (1..=9u64)
+                .map(|slot| {
+                    resident_memory::write_memory(
+                        &wtxn,
+                        scope,
+                        brain_core::MemoryId::pack(1, slot, 0),
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let citing = |slots: &[usize]| {
+                let entries: Vec<EvidenceEntry> = slots
+                    .iter()
+                    .map(|i| {
+                        EvidenceEntry::from_parts(
+                            memories[*i],
+                            writer.source_group(),
+                            0.6,
+                            T0,
+                            ExtractorId::from(0),
+                        )
+                    })
+                    .collect();
+                EvidenceRef::inline_from_slice(&entries)
+            };
+            let mut earlier = claim(subj, pred, "berlin", TrustTier::Observed, writer);
+            earlier.evidence = citing(&[0, 1, 2, 3, 4]);
+            let mut later = claim(subj, pred, "berlin", TrustTier::Observed, writer);
+            later.evidence = citing(&[3, 4, 5, 6, 7, 8]);
+            later.extracted_at_unix_nanos = T0 + 1;
+            insert_current(&wtxn, scope, SessionId::DEFAULT, &earlier, T0).unwrap();
+            insert_current(&wtxn, scope, SessionId::DEFAULT, &later, T0 + 1).unwrap();
+            wtxn.commit().unwrap();
+            let earlier_before = load(&db, earlier.id);
+            let later_before = load(&db, later.id);
+
+            let wtxn = db.write_txn().unwrap();
+            let resettle = cell_resettle(&wtxn, scope, subj, pred, &[earlier.id], T0 + 2)
+                .unwrap()
+                .expect("the fold moved a claim");
+            wtxn.commit().unwrap();
+
+            let kept = load(&db, earlier.id);
+            let folded = load(&db, later.id);
+            assert_eq!(kept.currency, Currency::Current, "{name}");
+            assert_eq!(folded.currency, Currency::Superseded, "{name}");
+            assert_eq!(folded.superseded_by, Some(earlier.id), "{name}");
+            assert_eq!(
+                folded.valid_to_unix_nanos, None,
+                "{name}: the value did not end"
+            );
+            assert!(
+                matches!(kept.evidence, EvidenceRef::Overflow(_)),
+                "{name}: nine entries exceed the inline cap and spill"
+            );
+            let entries = entries_of(&db, earlier.id);
+            let keys: std::collections::BTreeSet<_> = entries.iter().map(|e| e.key()).collect();
+            assert_eq!(entries.len(), 9, "{name}: the union of both lists");
+            assert_eq!(keys.len(), 9, "{name}: each key once");
+            assert!(
+                kept.confidence > earlier_before.confidence,
+                "{name}: corroboration raised confidence"
+            );
+            assert_eq!(resettle.folds.len(), 1, "{name}");
+            assert_eq!(
+                resettle.folds[0].added.len(),
+                4,
+                "{name}: only the entries the earlier row lacked"
+            );
+            {
+                let rtxn = db.read_txn().unwrap();
+                let index = rtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE).unwrap();
+                for m in &memories {
+                    assert!(
+                        index
+                            .get(&(
+                                scope.namespace_id,
+                                scope.space_id_bytes,
+                                m.to_be_bytes(),
+                                earlier.id.to_bytes(),
+                            ))
+                            .unwrap()
+                            .is_some(),
+                        "{name}: every cited memory indexes the kept claim"
+                    );
+                }
+            }
+
+            let wtxn = db.write_txn().unwrap();
+            cell_resettle_revert(&wtxn, scope, subj, &resettle).unwrap();
+            wtxn.commit().unwrap();
+            assert_eq!(load(&db, earlier.id), earlier_before, "{name}");
+            assert_eq!(load(&db, later.id), later_before, "{name}");
+            let rtxn = db.read_txn().unwrap();
+            assert_eq!(
+                redb::ReadableTableMetadata::len(
+                    &rtxn
+                        .open_table(crate::tables::statement::EVIDENCE_OVERFLOW_TABLE)
+                        .unwrap()
+                )
+                .unwrap(),
+                0,
+                "{name}: the spilled list is released"
+            );
+            let index = rtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE).unwrap();
+            for (i, m) in memories.iter().enumerate() {
+                let cited = index
+                    .get(&(
+                        scope.namespace_id,
+                        scope.space_id_bytes,
+                        m.to_be_bytes(),
+                        earlier.id.to_bytes(),
+                    ))
+                    .unwrap()
+                    .is_some();
+                assert_eq!(cited, i < 5, "{name}: memory {i} index after unmerge");
+            }
+        }
     }
 
     // ── the fold over several current claims ─────────────────────────────

@@ -19,8 +19,8 @@
 //! Proposals live in `__space_merge_proposals`, at most
 //! [`MAX_PROPOSALS_PER_ENTITY`] per proposed entity, with a reverse index by
 //! candidate so a merge or tombstone of either side removes its rows with
-//! [`merge_proposals_remove_entity`]. The merge and tombstone paths do not
-//! call it yet.
+//! [`merge_proposals_remove_entity`]. A space edit's merge and tombstone call
+//! it in the same transaction.
 
 use std::collections::HashSet;
 
@@ -369,11 +369,7 @@ fn is_untyped_concept(
     rtxn: &ReadTransaction,
     type_id: EntityTypeId,
 ) -> Result<bool, EntityOpError> {
-    let types = match rtxn.open_table(ENTITY_TYPES_TABLE) {
-        Ok(types) => types,
-        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
-        Err(error) => return Err(error.into()),
-    };
+    let types = rtxn.open_table(ENTITY_TYPES_TABLE)?;
     let row = types.get(&type_id.raw())?.map(|g| g.value());
     Ok(row.is_some_and(|row| row.name == UNTYPED_CONCEPT))
 }
@@ -381,6 +377,14 @@ fn is_untyped_concept(
 // ---------------------------------------------------------------------------
 // Merge proposals.
 // ---------------------------------------------------------------------------
+
+/// Creates both proposal tables, so a read transaction finds them on a store
+/// no proposal has reached yet.
+pub fn materialize_merge_proposal_tables(wtxn: &WriteTransaction) -> Result<(), redb::TableError> {
+    wtxn.open_table(PROPOSALS)?;
+    wtxn.open_table(PROPOSALS_BY_CANDIDATE)?;
+    Ok(())
+}
 
 /// Record that `new_entity` may duplicate `proposal.candidate`.
 ///
@@ -436,11 +440,7 @@ pub fn merge_proposals_of(
     rtxn: &ReadTransaction,
     new_entity: EntityId,
 ) -> Result<Vec<MergeProposal>, MergeProposalError> {
-    let table = match rtxn.open_table(PROPOSALS) {
-        Ok(table) => table,
-        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
+    let table = rtxn.open_table(PROPOSALS)?;
     let new_bytes = new_entity.to_bytes();
     let mut out = Vec::new();
     for entry in table
