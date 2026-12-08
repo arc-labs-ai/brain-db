@@ -19,7 +19,7 @@ use brain_metadata::tables::memory::{
 };
 use brain_metadata::{FrameCrypto, MetadataDb, RowScope, SealedUnder, VectorPointer};
 use brain_ops::index::semantic_retriever::{install_space_graph_budget, BrainSemanticRetriever};
-use brain_planner::executor::context::{FixtureKeySources, NamespaceStores};
+use brain_planner::executor::context::{FixtureKeySources, NamespaceStores, QueryCue, QueryCues};
 use brain_planner::executor::{execute_reason, ExecutorContext, WriterError, WriterHandle};
 use brain_planner::plan::common::SessionScope;
 use brain_planner::plan::path::{EvidenceResponseStep, TraversalStep};
@@ -354,9 +354,16 @@ fn scoped_search(c: &mut Criterion) {
             None,
             stores.clone(),
         ));
+        let mut cues = QueryCues::new();
+        cues.insert(
+            CUE.to_owned(),
+            QueryCue::new(embedder.fingerprint(), query.to_vec()).unwrap(),
+        )
+        .unwrap();
         let ctx = ExecutorContext::new(embedder, shared.clone(), stores, Arc::new(ReadOnly))
             .with_space_vectors(Rc::new(FrameReadPath))
-            .with_semantic_retriever(retriever.clone());
+            .with_semantic_retriever(retriever.clone())
+            .with_query_cues(cues);
         let mut graph = HnswIndex::with_capacity_hint(params, published).unwrap();
         populate(&ctx, &mut graph, published);
         shared.swap(graph);

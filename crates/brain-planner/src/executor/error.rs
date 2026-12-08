@@ -43,6 +43,34 @@ pub enum ExecError {
     #[error("unsupported at execute-time: {0}")]
     Unsupported(&'static str),
 
+    /// The handler did not prepare a query cue for the request text. The
+    /// executor never embeds, so every text a request searches by must
+    /// arrive with its cue. The text is carried for the server log; the
+    /// message names only its length.
+    #[error("no query cue prepared for the {} byte request text", text.len())]
+    QueryCueMissing { text: String },
+
+    /// The prepared cue was produced by a different embedding model than
+    /// the one the space's vectors came from, so its similarity to them
+    /// is meaningless. Fingerprints are 16 bytes, rendered as lowercase
+    /// hex; the message names only the text length.
+    #[error(
+        "query cue for the {} byte request text was embedded by model {} but the space holds model {}",
+        text.len(),
+        hex16(cue),
+        hex16(space)
+    )]
+    QueryCueModelMismatch {
+        text: String,
+        cue: [u8; 16],
+        space: [u8; 16],
+    },
+
+    /// A query cue failed construction: empty text, or a vector whose
+    /// length is not `VECTOR_DIM`.
+    #[error("invalid query cue: {reason}")]
+    QueryCueInvalid { reason: String },
+
     /// Catch-all for internal bookkeeping errors that don't have a
     /// dedicated variant yet.
     #[error("internal executor error: {0}")]
@@ -60,5 +88,48 @@ pub enum ExecError {
 impl From<brain_metadata::MetadataDbError> for ExecError {
     fn from(error: brain_metadata::MetadataDbError) -> Self {
         Self::MetadataReadFailed(error.to_string())
+    }
+}
+
+fn hex16(bytes: &[u8; 16]) -> String {
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(32), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ExecError;
+
+    #[test]
+    fn query_cue_errors_name_models_and_lengths_but_not_the_text() {
+        let missing = ExecError::QueryCueMissing {
+            text: "secret words".into(),
+        }
+        .to_string();
+        assert_eq!(
+            missing,
+            "no query cue prepared for the 12 byte request text"
+        );
+
+        let mismatch = ExecError::QueryCueModelMismatch {
+            text: "secret words".into(),
+            cue: [0xab; 16],
+            space: [0x01; 16],
+        }
+        .to_string();
+        assert!(mismatch.contains(&"ab".repeat(16)));
+        assert!(mismatch.contains(&"01".repeat(16)));
+        assert!(!mismatch.contains("secret"));
+
+        let invalid = ExecError::QueryCueInvalid {
+            reason: "empty text".into(),
+        }
+        .to_string();
+        assert_eq!(invalid, "invalid query cue: empty text");
     }
 }

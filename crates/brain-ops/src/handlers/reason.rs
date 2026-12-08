@@ -21,7 +21,8 @@ use brain_core::MemoryId;
 use brain_metadata::TextReader;
 use brain_planner::{
     execute_reason_stream, plan_reason_inner, InferenceKind as InternalInferenceKind,
-    InferenceStep, ReasonStatus, ReasonTrace as InternalReasonTrace,
+    InferenceStep, InferenceStream, InferenceStreamTerminal, ReasonStatus,
+    ReasonTrace as InternalReasonTrace,
     ReasonTraceEdgeCandidate as InternalReasonTraceEdgeCandidate,
     ReasonTraceWalk as InternalReasonTraceWalk,
 };
@@ -38,6 +39,7 @@ use crate::error::OpError;
 use crate::state::txn_lens::build_executor_with_lens;
 
 use super::limits::{check_byte_len, check_entry_count, REASONING_TEXT_MAX_BYTES};
+use super::plan::{prepare_query_cues, CuePreparation};
 use super::query::MAX_SESSION_FILTER;
 
 pub async fn handle_reason(
@@ -59,9 +61,32 @@ pub async fn handle_reason(
     }
     let trace_requested = req.trace;
 
-    let plan = plan_reason_inner(&req, &ctx.planner_ctx)?;
-    let exec_ctx = build_executor_with_lens(ctx, req.txn_id)?;
-    let stream = execute_reason_stream(plan, &exec_ctx, trace_requested).await?;
+    let mut plan = plan_reason_inner(&req, &ctx.planner_ctx)?;
+    let texts: Vec<&str> = match &plan.observation {
+        ObservationInput::ByText(text) => vec![text.as_str()],
+        ObservationInput::ByMemoryId(_) => Vec::new(),
+    };
+    let prepared =
+        prepare_query_cues(&ctx.executor.embedder, &texts, plan.budget_wall_time_ms).await?;
+    let stream = match prepared {
+        CuePreparation::BudgetExhausted => InferenceStream {
+            steps: Vec::new(),
+            terminal: InferenceStreamTerminal {
+                status: ReasonStatus::BudgetExhausted,
+                confidence: 0.0,
+                steps_emitted: 0,
+                trace: None,
+            },
+        },
+        CuePreparation::Ready {
+            cues,
+            remaining_wall_ms,
+        } => {
+            plan.budget_wall_time_ms = remaining_wall_ms;
+            let exec_ctx = build_executor_with_lens(ctx, req.txn_id)?.with_query_cues(cues);
+            execute_reason_stream(plan, &exec_ctx, trace_requested).await?
+        }
+    };
 
     let mut frames: Vec<ReasonResponseFrame> = Vec::with_capacity(stream.steps.len() + 2);
     let had_steps = !stream.steps.is_empty();

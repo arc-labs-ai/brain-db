@@ -16,17 +16,19 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
+    time::{Duration, Instant},
 };
 
 use brain_core::{EdgeKind, MemoryId, MemoryKind, SessionId, SpaceId};
-use brain_embed::{Dispatcher, VECTOR_DIM};
+use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
 use brain_index::{IndexParams, SharedHnsw, SpaceVectorSource};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::MetadataDb;
 use brain_ops::handlers::limits::REASONING_TEXT_MAX_BYTES;
+use brain_ops::handlers::plan::{prepare_query_cues, CuePreparation};
 use brain_ops::test_support::run_in_glommio;
 use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext};
-use brain_planner::SharedMetadataDb;
+use brain_planner::{ExecError, SharedMetadataDb};
 use brain_protocol::envelope::request::{
     EdgeKindWire, LinkRequest, ObservationInput, PlanBudget, PlanRequest, PlanState, ReasonRequest,
     RequestBody,
@@ -810,5 +812,184 @@ fn plan_by_text_overlapping_endpoints_returns_start_to_goal_path() {
         assert_ne!(best[1].transition_kind, TransitionKind::Initial);
         assert_eq!(best[0].estimated_distance_to_goal, 1.0);
         assert_eq!(best[1].estimated_distance_to_goal, 0.0);
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 9. Text cues are embedded before execution, under the wall budget.
+// ---------------------------------------------------------------------------
+
+/// A network-style embedder whose answer never arrives.
+struct NeverDispatcher;
+
+impl Dispatcher for NeverDispatcher {
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(std::future::pending())
+    }
+    fn embed_batch<'a>(&'a self, _: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(std::future::pending())
+    }
+    fn query_prefix(&self) -> &str {
+        ""
+    }
+    fn occupies_calling_thread(&self) -> bool {
+        false
+    }
+    fn fingerprint(&self) -> [u8; 16] {
+        [0; 16]
+    }
+}
+
+/// A provider that rejects every call.
+struct RejectingDispatcher;
+
+impl Dispatcher for RejectingDispatcher {
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async { Err(EmbedError::ProviderAuth { provider: "test" }) })
+    }
+    fn embed_batch<'a>(&'a self, _: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async { Err(EmbedError::ProviderAuth { provider: "test" }) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
+    }
+    fn occupies_calling_thread(&self) -> bool {
+        false
+    }
+    fn fingerprint(&self) -> [u8; 16] {
+        [0; 16]
+    }
+}
+
+/// A CPU-style embedder that takes `EMBED_MS` per pass.
+struct SlowDispatcher(Arc<AtomicUsize>);
+
+const EMBED_MS: u64 = 80;
+
+impl Dispatcher for SlowDispatcher {
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            std::thread::sleep(Duration::from_millis(EMBED_MS));
+            Ok([0.0; VECTOR_DIM])
+        })
+    }
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            std::thread::sleep(Duration::from_millis(EMBED_MS));
+            Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+        })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
+    }
+    fn fingerprint(&self) -> [u8; 16] {
+        [0; 16]
+    }
+}
+
+fn text_plan_request(wall_ms: u32) -> PlanRequest {
+    let mut req = plan_request(MemoryId::from_raw(1), MemoryId::from_raw(2), 4);
+    req.start = PlanState::ByText("release".into());
+    req.goal = PlanState::ByText("customer handoff".into());
+    req.budget.max_wall_time_ms = wall_ms;
+    req
+}
+
+#[test]
+fn plan_text_cue_timeout_is_budget_exhausted() {
+    run_in_glommio(|| async {
+        let fix = build_fixture_with_dispatcher(2, &[], Arc::new(NeverDispatcher)).await;
+        let started = Instant::now();
+        let frames = unwrap_plan_stream(
+            dispatch(
+                RequestBody::Plan(text_plan_request(50)),
+                brain_ops::RequestCaller::for_tests(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(50) && elapsed < Duration::from_secs(5),
+            "the wall budget bounds the embed: {elapsed:?}"
+        );
+        assert_eq!(frames.len(), 1, "only the terminal frame: nothing executed");
+        assert!(frames[0].is_final);
+        assert!(frames[0].steps.is_empty());
+        assert!(frames[0].trace.is_none());
+        assert_eq!(frames[0].plan_status, Some(WirePlanStatus::BudgetExhausted));
+    })
+}
+
+#[test]
+fn plan_text_cue_embed_error_maps_as_before() {
+    run_in_glommio(|| async {
+        let fix = build_fixture_with_dispatcher(2, &[], Arc::new(RejectingDispatcher)).await;
+        let err = dispatch(
+            RequestBody::Plan(text_plan_request(1_000)),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OpError::ExecError(ExecError::EmbedFailed(EmbedError::ProviderAuth {
+                    provider: "test"
+                }))
+            ),
+            "expected the executor's embed failure, got {err:?}"
+        );
+        assert_eq!(err.error_code(), ErrorCode::InternalError);
+    })
+}
+
+#[test]
+fn text_cue_embed_time_is_charged_to_the_wall_budget() {
+    run_in_glommio(|| async {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let embedder: Arc<dyn Dispatcher> = Arc::new(SlowDispatcher(calls.clone()));
+
+        let prepared = prepare_query_cues(
+            &embedder,
+            &["release", "customer handoff", "release"],
+            1_000,
+        )
+        .await
+        .unwrap();
+        let CuePreparation::Ready {
+            cues,
+            remaining_wall_ms,
+        } = prepared
+        else {
+            panic!("an 80 ms embed fits a 1000 ms budget");
+        };
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one batch pass");
+        assert_eq!(cues.len(), 2, "one cue per distinct text");
+        assert!(cues.get("release").is_some());
+        assert!(cues.get("customer handoff").is_some());
+        assert!(
+            remaining_wall_ms <= 1_000 - EMBED_MS as u32,
+            "embed time not charged: {remaining_wall_ms} ms left"
+        );
+
+        let prepared = prepare_query_cues(&embedder, &[], 1_000).await.unwrap();
+        let CuePreparation::Ready {
+            cues,
+            remaining_wall_ms,
+        } = prepared
+        else {
+            panic!("no text needs no embed");
+        };
+        assert!(cues.is_empty());
+        assert_eq!(
+            remaining_wall_ms, 1_000,
+            "nothing embedded, nothing charged"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     })
 }

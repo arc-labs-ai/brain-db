@@ -764,3 +764,75 @@ fn reason_analogical_fit_populates_trace_and_can_tag_inference_kind() {
         );
     })
 }
+
+// ---------------------------------------------------------------------------
+// Text observation cue embedded before execution, under the wall budget.
+// ---------------------------------------------------------------------------
+
+/// A network-style embedder whose answer never arrives.
+struct NeverDispatcher;
+
+impl Dispatcher for NeverDispatcher {
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(std::future::pending())
+    }
+    fn embed_batch<'a>(&'a self, _: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(std::future::pending())
+    }
+    fn query_prefix(&self) -> &str {
+        ""
+    }
+    fn occupies_calling_thread(&self) -> bool {
+        false
+    }
+    fn fingerprint(&self) -> [u8; 16] {
+        [0; 16]
+    }
+}
+
+#[test]
+fn reason_text_cue_timeout_is_budget_exhausted() {
+    run_in_glommio(|| async {
+        let fix = build_fixture_with_dispatcher(2, &[], Arc::new(NeverDispatcher)).await;
+        let mut req = reason_req_traced(
+            ObservationInput::ByText("the release is blocked".into()),
+            2,
+            5,
+            true,
+        );
+        req.budget_wall_time_ms = 50;
+        let started = std::time::Instant::now();
+        let frames = unwrap_reason_stream(
+            dispatch(
+                RequestBody::Reason(req),
+                brain_ops::RequestCaller::for_tests(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(50)
+                && elapsed < std::time::Duration::from_secs(5),
+            "the wall budget bounds the embed: {elapsed:?}"
+        );
+        let terminal = frames.last().expect("terminal frame");
+        assert!(terminal.is_final);
+        assert_eq!(
+            terminal.reason_status,
+            Some(WireReasonStatus::BudgetExhausted)
+        );
+        assert!(terminal.trace.is_none(), "nothing executed, nothing traced");
+        let inferences: Vec<_> = frames
+            .iter()
+            .filter(|f| !f.is_final)
+            .flat_map(|f| &f.inferences)
+            .collect();
+        assert_eq!(inferences.len(), 1, "the claim is echoed without evidence");
+        assert_eq!(inferences[0].claim, "the release is blocked");
+        assert!(inferences[0].supporting_memories.is_empty());
+        assert!(inferences[0].contradicting_memories.is_empty());
+        assert_eq!(inferences[0].confidence, 0.0);
+    })
+}

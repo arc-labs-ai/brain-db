@@ -14,11 +14,16 @@
 //! regardless of how much the executor produced.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use brain_core::{EdgeKind, MemoryId};
+use brain_embed::Dispatcher;
 use brain_metadata::TextReader;
+use brain_planner::executor::context::{QueryCue, QueryCues};
 use brain_planner::{
-    execute_path_stream, plan_path_inner, Path, PathFrame, PlanExecutionMetadata, PlanStatus,
+    execute_path_stream, plan_path_inner, ExecError, Path, PathFrame, PathStream,
+    PathStreamTerminal, PlanExecutionMetadata, PlanStatus,
     PlanTraceDirection as InternalPlanTraceDirection,
     PlanTraceMeetingPoint as InternalPlanTraceMeetingPoint, PlanTraceNode as InternalPlanTraceNode,
 };
@@ -30,6 +35,7 @@ use brain_protocol::envelope::response::{
 };
 
 use crate::context::OpsContext;
+use crate::embedding::{embed_query_batch_reactor_safe, embed_query_reactor_safe};
 use crate::error::OpError;
 use crate::state::txn_lens::build_executor_with_lens;
 
@@ -50,9 +56,34 @@ pub async fn handle_plan(
     }
 
     let trace_requested = req.trace;
-    let plan = plan_path_inner(&req, &ctx.planner_ctx)?;
-    let exec_ctx = build_executor_with_lens(ctx, req.txn_id)?;
-    let stream = execute_path_stream(plan, &exec_ctx, trace_requested).await?;
+    let mut plan = plan_path_inner(&req, &ctx.planner_ctx)?;
+    let texts: Vec<&str> = [&plan.start, &plan.goal]
+        .into_iter()
+        .filter_map(|state| match state {
+            PlanState::ByText(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let prepared =
+        prepare_query_cues(&ctx.executor.embedder, &texts, plan.budget.max_wall_time_ms).await?;
+    let stream = match prepared {
+        CuePreparation::BudgetExhausted => PathStream {
+            paths: Vec::new(),
+            terminal: PathStreamTerminal {
+                status: PlanStatus::BudgetExhausted,
+                paths_emitted: 0,
+                trace: None,
+            },
+        },
+        CuePreparation::Ready {
+            cues,
+            remaining_wall_ms,
+        } => {
+            plan.budget.max_wall_time_ms = remaining_wall_ms;
+            let exec_ctx = build_executor_with_lens(ctx, req.txn_id)?.with_query_cues(cues);
+            execute_path_stream(plan, &exec_ctx, trace_requested).await?
+        }
+    };
 
     let mut frames: Vec<PlanResponseFrame> = Vec::with_capacity(stream.paths.len() + 1);
     for path_frame in stream.paths {
@@ -73,6 +104,80 @@ pub async fn handle_plan(
         trace,
     });
     Ok(frames)
+}
+
+/// A request's text cues after embedding them under its wall budget.
+pub enum CuePreparation {
+    /// Every distinct text has its cue; `remaining_wall_ms` is the wall budget
+    /// left for execution once the embedding time is charged.
+    Ready {
+        cues: QueryCues,
+        remaining_wall_ms: u32,
+    },
+    /// The wall budget ran out before the cues were embedded; nothing executes.
+    BudgetExhausted,
+}
+
+/// Embeds each distinct text once with `embedder` as a query, without blocking the
+/// shard's reactor, and charges the time taken to `wall_budget_ms`. One text is a
+/// single query embed and several are one batch pass. With no text the budget is
+/// returned whole and the embedder is not called. An embed that outlives the budget
+/// is `BudgetExhausted`; a provider failure is `ExecError::EmbedFailed`.
+pub async fn prepare_query_cues(
+    embedder: &Arc<dyn Dispatcher>,
+    texts: &[&str],
+    wall_budget_ms: u32,
+) -> Result<CuePreparation, OpError> {
+    let mut distinct: Vec<String> = Vec::with_capacity(texts.len());
+    for text in texts {
+        if !distinct.iter().any(|seen| seen == text) {
+            distinct.push((*text).to_owned());
+        }
+    }
+    if distinct.is_empty() {
+        return Ok(CuePreparation::Ready {
+            cues: QueryCues::new(),
+            remaining_wall_ms: wall_budget_ms,
+        });
+    }
+
+    let wall_budget = Duration::from_millis(u64::from(wall_budget_ms));
+    let started = Instant::now();
+    let embedded = glommio::timer::timeout(wall_budget, async {
+        let vectors = match distinct.as_slice() {
+            [text] => embed_query_reactor_safe(embedder, text)
+                .await
+                .map(|vector| vec![vector]),
+            _ => embed_query_batch_reactor_safe(embedder, distinct.clone()).await,
+        };
+        Ok::<_, glommio::GlommioError<()>>(vectors)
+    })
+    .await;
+    let Ok(vectors) = embedded else {
+        return Ok(CuePreparation::BudgetExhausted);
+    };
+    let vectors = vectors.map_err(ExecError::EmbedFailed)?;
+    let remaining = wall_budget.saturating_sub(started.elapsed());
+    if vectors.len() != distinct.len() {
+        return Err(ExecError::QueryCueInvalid {
+            reason: format!(
+                "embedder returned {} vectors for {} texts",
+                vectors.len(),
+                distinct.len()
+            ),
+        }
+        .into());
+    }
+
+    let fingerprint = embedder.fingerprint();
+    let mut cues = QueryCues::new();
+    for (text, vector) in distinct.into_iter().zip(vectors) {
+        cues.insert(text, QueryCue::new(fingerprint, vector.to_vec())?)?;
+    }
+    Ok(CuePreparation::Ready {
+        cues,
+        remaining_wall_ms: u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX),
+    })
 }
 
 fn path_frame_to_wire(frame: PathFrame) -> PlanResponseFrame {

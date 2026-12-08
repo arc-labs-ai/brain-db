@@ -394,6 +394,9 @@ impl OpError {
                 | ExecError::IndexSearchFailed(_)
                 | ExecError::MetadataReadFailed(_)
                 | ExecError::Unsupported(_)
+                | ExecError::QueryCueMissing { .. }
+                | ExecError::QueryCueModelMismatch { .. }
+                | ExecError::QueryCueInvalid { .. }
                 | ExecError::Internal(_) => ErrorCode::InternalError,
                 ExecError::MemoryNotFound { .. } => ErrorCode::MemoryNotFound,
                 ExecError::WriterFailed(WriterError::NotFound { what, .. }) => not_found_code(what),
@@ -583,6 +586,26 @@ mod tests {
 
         assert_eq!(executor_error.error_code(), ErrorCode::Overloaded);
         assert_eq!(handler_error.error_code(), ErrorCode::Overloaded);
+    }
+
+    #[test]
+    fn exec_error_query_cue_variants_map_to_codes() {
+        let variants = [
+            ExecError::QueryCueMissing { text: "q".into() },
+            ExecError::QueryCueModelMismatch {
+                text: "q".into(),
+                cue: [1; 16],
+                space: [2; 16],
+            },
+            ExecError::QueryCueInvalid {
+                reason: "empty text".into(),
+            },
+        ];
+        for variant in variants {
+            let error = OpError::from(variant);
+            assert_eq!(error.error_code(), ErrorCode::InternalError, "{error}");
+            assert_eq!(error.server_detail(), None, "{error}");
+        }
     }
 
     #[test]

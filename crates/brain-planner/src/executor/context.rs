@@ -114,6 +114,115 @@ pub trait NamespaceKeySources: Send + Sync {
     ) -> Result<NamespaceKeys, NamespaceKeyError>;
 }
 
+/// A prepared embedding for one exact query text.
+#[derive(Clone)]
+pub struct QueryCue {
+    fingerprint: [u8; 16],
+    vector: [f32; VECTOR_DIM],
+}
+
+impl QueryCue {
+    /// Builds a cue from the embedding model's fingerprint and its vector; refuses a
+    /// vector that is not exactly `VECTOR_DIM` finite components with `QueryCueInvalid`.
+    pub fn new(fingerprint: [u8; 16], vector: Vec<f32>) -> Result<Self, super::error::ExecError> {
+        let vector: [f32; VECTOR_DIM] =
+            vector
+                .try_into()
+                .map_err(|_| super::error::ExecError::QueryCueInvalid {
+                    reason: format!("expected {VECTOR_DIM} vector components"),
+                })?;
+        if vector.iter().any(|component| !component.is_finite()) {
+            return Err(super::error::ExecError::QueryCueInvalid {
+                reason: "vector contains a non-finite component".into(),
+            });
+        }
+        Ok(Self {
+            fingerprint,
+            vector,
+        })
+    }
+
+    /// The fingerprint of the model that produced the vector.
+    #[must_use]
+    pub fn fingerprint(&self) -> &[u8; 16] {
+        &self.fingerprint
+    }
+
+    /// The prepared embedding vector.
+    #[must_use]
+    pub fn vector(&self) -> &[f32; VECTOR_DIM] {
+        &self.vector
+    }
+}
+
+/// Request-scoped prepared query embeddings keyed by their exact text.
+#[derive(Clone, Default)]
+pub struct QueryCues {
+    cues: HashMap<String, QueryCue>,
+}
+
+impl QueryCues {
+    /// An empty set of cues.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Stores the cue for its exact text, replacing any earlier cue for the same text;
+    /// refuses empty text with `QueryCueInvalid`.
+    pub fn insert(&mut self, text: String, cue: QueryCue) -> Result<(), super::error::ExecError> {
+        if text.is_empty() {
+            return Err(super::error::ExecError::QueryCueInvalid {
+                reason: "empty text".into(),
+            });
+        }
+        self.cues.insert(text, cue);
+        Ok(())
+    }
+
+    /// The cue prepared for this exact text, or `None` when none was prepared.
+    #[must_use]
+    pub fn get(&self, text: &str) -> Option<&QueryCue> {
+        self.cues.get(text)
+    }
+
+    /// The number of prepared cues.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.cues.len()
+    }
+
+    /// Whether no cue was prepared.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.cues.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod query_cue_tests {
+    use super::{QueryCue, VECTOR_DIM};
+    use crate::executor::error::ExecError;
+
+    #[test]
+    fn query_cue_rejects_wrong_vector_length() {
+        assert!(matches!(
+            QueryCue::new([0; 16], vec![0.0]),
+            Err(ExecError::QueryCueInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn query_cue_rejects_non_finite_components() {
+        let mut vector = vec![0.0; VECTOR_DIM];
+        vector[0] = f32::NAN;
+        assert!(matches!(
+            QueryCue::new([0; 16], vector),
+            Err(ExecError::QueryCueInvalid { .. })
+        ));
+    }
+}
+
 /// A [`NamespaceKeySources`] that hands every namespace the in-process fixture
 /// key sources.
 ///
@@ -753,6 +862,8 @@ pub struct ExecutorContext {
     /// as `Arc<dyn BackfillControl>` (not the concrete type) to avoid a
     /// back-dependency on `brain-workers`.
     pub backfill_handle: Option<Rc<dyn BackfillControl>>,
+    /// Prepared embeddings for the request's text cues; `None` refuses every text cue.
+    query_cues: Option<Arc<QueryCues>>,
 }
 
 impl ExecutorContext {
@@ -764,6 +875,36 @@ impl ExecutorContext {
     /// deliberately, and the two are not interchangeable.
     pub fn tenant_store(&self) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
         self.stores.get(self.caller_namespace)
+    }
+
+    /// The prepared vector for this exact query text. Refuses with `QueryCueMissing`
+    /// when no cue was prepared for the text, and with `QueryCueModelMismatch` when the
+    /// cue's model is not the space's embedding model; never embeds.
+    pub fn query_cue(&self, text: &str) -> Result<[f32; VECTOR_DIM], super::error::ExecError> {
+        let cue = self
+            .query_cues
+            .as_deref()
+            .and_then(|cues| cues.get(text))
+            .ok_or_else(|| super::error::ExecError::QueryCueMissing {
+                text: text.to_owned(),
+            })?;
+        let space = self.embedder.fingerprint();
+        if *cue.fingerprint() != space {
+            return Err(super::error::ExecError::QueryCueModelMismatch {
+                text: text.to_owned(),
+                cue: *cue.fingerprint(),
+                space,
+            });
+        }
+        Ok(*cue.vector())
+    }
+
+    /// Attaches the request's prepared query cues; text cues the executor reads must
+    /// be present here, since the executor never embeds text itself.
+    #[must_use]
+    pub fn with_query_cues(mut self, cues: QueryCues) -> Self {
+        self.query_cues = Some(Arc::new(cues));
+        self
     }
 
     /// The `(namespace, space)` scope every row this request may read or write
@@ -798,6 +939,7 @@ impl ExecutorContext {
             space_vectors: None,
             backfill_handle: None,
             semantic: None,
+            query_cues: None,
         }
     }
 
