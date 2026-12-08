@@ -173,7 +173,7 @@ fn lowering_builds_graph_overlay_lanes() {
     let overlay_plan = overlay_outcome.pipeline().unwrap();
     let overlay_ranked = unary(
         unary(
-            &overlay_plan,
+            overlay_plan,
             UnaryOperator::Hydrate {
                 include_edges: true,
             },
@@ -200,7 +200,7 @@ fn lowering_fuses_three_ranked_lanes() {
     let plan = outcome.pipeline().unwrap();
     let ranked = unary(
         unary(
-            &plan,
+            plan,
             UnaryOperator::Hydrate {
                 include_edges: true,
             },

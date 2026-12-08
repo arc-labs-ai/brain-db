@@ -1,8 +1,10 @@
 //! Relation wire-op smoke.
 //!
-//! Drives `RELATION_CREATE / _GET / _SUPERSEDE / _TOMBSTONE /
-//! _LIST_FROM / _LIST_TO / _TRAVERSE` through the full data-plane
-//! stack.
+//! Drives `RELATION_CREATE / _GET / _LIST_FROM / _LIST_TO / _TRAVERSE`
+//! through the full data-plane stack into the caller's created space. A
+//! space's relation cites memories active in that space as its evidence and
+//! carries no properties; RELATION_SUPERSEDE and RELATION_TOMBSTONE are
+//! refused there and change nothing.
 //!
 //! Linux-only via `target_os = "linux"`.
 
@@ -17,9 +19,9 @@ use brain_protocol::envelope::response::{ErrorCodeWire, ResponseBody};
 use brain_protocol::EvidenceRefWire;
 use brain_protocol::Frame;
 use brain_protocol::{
-    EntityCreateRequest, RelationCreateRequest, RelationGetRequest, RelationListFromRequest,
-    RelationListToRequest, RelationSupersedeRequest, RelationTombstoneRequest,
-    RelationTraverseRequest,
+    EncodeRequest, EntityCreateRequest, RelationCreateRequest, RelationGetRequest,
+    RelationListFromRequest, RelationListToRequest, RelationSupersedeRequest,
+    RelationTombstoneRequest, RelationTraverseRequest, RelationView, SpaceCreateRequest,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -28,7 +30,7 @@ use brain_server::config;
 
 mod support_harness;
 
-use support_harness::start;
+use support_harness::{start_with_real_keystore, Server};
 
 const FLAG_EOS: u8 = 1 << 7;
 const PERSON_TYPE_ID: u32 = 1;
@@ -117,6 +119,78 @@ async fn round_trip(
     (resp_opcode, body)
 }
 
+/// Register the default caller's namespace on the shard before it boots.
+fn prepare_namespace(data_dir: &std::path::Path) {
+    let shard_root = data_dir.join("0");
+    brain_storage::ensure_dirs(&shard_root).expect("shard directories");
+    let db =
+        brain_metadata::MetadataDb::open(shard_root.join("metadata.redb")).expect("shard registry");
+    let txn = db.write_txn().expect("write namespace");
+    brain_metadata::namespace::namespace_intern_or_get(&txn, "test", 1)
+        .expect("register test namespace");
+    txn.commit().expect("commit namespace");
+}
+
+/// A created space for the default caller and one active memory in it, which
+/// the relations of a test cite as their evidence.
+struct Space {
+    server: Server,
+    client: TcpStream,
+    memory: u128,
+}
+
+/// Boot one shard on real key material, create the default caller's space
+/// and write one memory into it.
+async fn start_in_space() -> Space {
+    let data_dir = tempfile::tempdir().expect("tmp");
+    prepare_namespace(data_dir.path());
+    let mut server = start_with_real_keystore(data_dir.path()).await;
+    server._data_dir = Some(data_dir);
+    let mut client = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect");
+    complete_handshake(&mut client, &server.token).await;
+    let (opcode, body) = round_trip(
+        &mut client,
+        97,
+        RequestBody::SpaceCreate(SpaceCreateRequest {
+            metadata: None,
+            request_id: rid(),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(&body, ResponseBody::SpaceCreate(created)
+            if opcode == Opcode::SpaceCreateResp.as_u16() && created.created),
+        "SPACE_CREATE failed: {body:?}"
+    );
+    let (opcode, body) = round_trip(
+        &mut client,
+        99,
+        RequestBody::Encode(EncodeRequest {
+            text: "the quarterly planning notes were filed".into(),
+            session_id: 0,
+            request_id: rid(),
+            txn_id: None,
+            occurred_at_unix_nanos: None,
+            act_as: None,
+            wait: brain_protocol::WaitMode::Ack,
+            allow_duplicates: false,
+        }),
+    )
+    .await;
+    let memory = match body {
+        ResponseBody::Encode(r) if opcode == Opcode::EncodeResp.as_u16() => r.memory_id,
+        other => panic!("ENCODE failed: {other:?}"),
+    };
+    Space {
+        server,
+        client,
+        memory,
+    }
+}
+
 async fn make_entity(client: &mut TcpStream, stream_id: u32, name: &str) -> [u8; 16] {
     let (_, body) = round_trip(
         client,
@@ -142,13 +216,27 @@ fn rid() -> [u8; 16] {
     *uuid::Uuid::now_v7().as_bytes()
 }
 
-fn create_request(relation_type: &str, from: [u8; 16], to: [u8; 16]) -> RelationCreateRequest {
+fn evidence(memories: &[u128]) -> EvidenceRefWire {
+    EvidenceRefWire::Inline(
+        memories
+            .iter()
+            .map(|id| brain_core::MemoryId::from_raw(*id).to_be_bytes())
+            .collect(),
+    )
+}
+
+fn create_request(
+    relation_type: &str,
+    from: [u8; 16],
+    to: [u8; 16],
+    memory: u128,
+) -> RelationCreateRequest {
     RelationCreateRequest {
         relation_type: relation_type.into(),
         from_entity: from,
         to_entity: to,
         properties_blob: Vec::new(),
-        evidence: EvidenceRefWire::Inline(vec![]),
+        evidence: evidence(&[memory]),
         extractor_id: 0,
         confidence: 0.9,
         valid_from_unix_nanos: 0,
@@ -159,51 +247,204 @@ fn create_request(relation_type: &str, from: [u8; 16], to: [u8; 16]) -> Relation
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+async fn create_relation(
+    client: &mut TcpStream,
+    stream_id: u32,
+    request: RelationCreateRequest,
+) -> [u8; 16] {
+    let (op, body) = round_trip(client, stream_id, RequestBody::RelationCreate(request)).await;
+    match body {
+        ResponseBody::RelationCreate(r) if op == Opcode::RelationCreateResp.as_u16() => {
+            r.relation_id
+        }
+        other => panic!("expected RelationCreateResp, got {other:?}"),
+    }
+}
 
-#[tokio::test(flavor = "current_thread")]
-async fn create_asymmetric_round_trips() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
-
-    let a = make_entity(&mut client, 1, "A-asym").await;
-    let b = make_entity(&mut client, 3, "B-asym").await;
-
-    let properties = b"since=2024-03-01";
-    let mut request = create_request("brain:related_to", a, b);
-    request.properties_blob = properties.to_vec();
-    let (op, body) = round_trip(&mut client, 5, RequestBody::RelationCreate(request)).await;
-    assert_eq!(op, Opcode::RelationCreateResp.as_u16());
-    let rel_id = match body {
-        ResponseBody::RelationCreate(r) => r.relation_id,
-        other => panic!("{other:?}"),
-    };
-
+async fn get_relation(
+    client: &mut TcpStream,
+    stream_id: u32,
+    relation_id: [u8; 16],
+) -> RelationView {
     let (_, body) = round_trip(
-        &mut client,
-        7,
+        client,
+        stream_id,
         RequestBody::RelationGet(RelationGetRequest {
-            relation_id: rel_id,
+            relation_id,
             follow_supersession: false,
             act_as: None,
         }),
     )
     .await;
     match body {
-        ResponseBody::RelationGet(r) => {
-            assert_eq!(r.relation.relation_id, rel_id);
-            assert_eq!(r.relation.relation_type, "brain:related_to");
-            assert_eq!(r.relation.from_entity, a);
-            assert_eq!(r.relation.to_entity, b);
-            assert_eq!(r.relation.version, 1);
-            assert_eq!(r.relation.properties_blob, properties);
-            assert!(!r.relation.tombstoned);
+        ResponseBody::RelationGet(r) => r.relation,
+        other => panic!("expected RelationGetResp, got {other:?}"),
+    }
+}
+
+fn list_from(from_entity: [u8; 16], include_history: bool) -> RequestBody {
+    RequestBody::RelationListFrom(RelationListFromRequest {
+        from_entity,
+        relation_type_filter: String::new(),
+        time_range_start_unix_nanos: 0,
+        time_range_end_unix_nanos: 0,
+        include_superseded: include_history,
+        include_tombstoned: include_history,
+        limit: 100,
+        cursor: Vec::new(),
+        act_as: None,
+    })
+}
+
+fn traverse(start_entity: [u8; 16], relation_types: Vec<String>, max_depth: u32) -> RequestBody {
+    RequestBody::RelationTraverse(RelationTraverseRequest {
+        start_entity,
+        relation_types,
+        direction: 0, // Outgoing
+        max_depth,
+        max_nodes: 100,
+        time_at_unix_nanos: 0,
+        include_superseded: false,
+        request_id: rid(),
+        act_as: None,
+    })
+}
+
+fn tombstone(relation_id: [u8; 16]) -> RequestBody {
+    RequestBody::RelationTombstone(RelationTombstoneRequest {
+        relation_id,
+        reason: 2,
+        reason_message: "test tombstone".into(),
+        request_id: rid(),
+        act_as: None,
+    })
+}
+
+/// An error with `code` whose message contains `needle`.
+fn assert_error(op: u16, body: ResponseBody, code: ErrorCodeWire, needle: &str) {
+    assert_eq!(op, Opcode::Error.as_u16(), "{body:?}");
+    match body {
+        ResponseBody::Error(e) => {
+            assert_eq!(e.code, code as u16, "{e:?}");
+            assert!(e.message.contains(needle), "expected {needle:?} in {e:?}");
         }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// An InvalidArgument refusal of one named request field.
+fn assert_field_error(op: u16, body: ResponseBody, needle: &str, field: &str) {
+    assert_eq!(op, Opcode::Error.as_u16(), "{body:?}");
+    match body {
+        ResponseBody::Error(e) => {
+            assert_eq!(e.code, ErrorCodeWire::InvalidArgument as u16, "{e:?}");
+            assert!(e.message.contains(needle), "expected {needle:?} in {e:?}");
+            assert_eq!(
+                e.details.as_ref().and_then(|d| d.field.as_deref()),
+                Some(field),
+                "{e:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A graph edit an exact space does not record.
+fn assert_refused_on_space(op: u16, body: ResponseBody, operation: &str) {
+    assert_error(
+        op,
+        body,
+        ErrorCodeWire::InvalidArgument,
+        &format!("{operation} is not supported on an exact space"),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+/// An asymmetric relation (`brain:reports_to`) round-trips with its evidence;
+/// relation properties are refused on a space and write nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn create_asymmetric_round_trips_and_properties_are_refused() {
+    let Space {
+        server,
+        mut client,
+        memory,
+    } = start_in_space().await;
+
+    let a = make_entity(&mut client, 1, "A-asym").await;
+    let b = make_entity(&mut client, 3, "B-asym").await;
+
+    let mut with_properties = create_request("brain:reports_to", a, b, memory);
+    with_properties.properties_blob = b"since=2024-03-01".to_vec();
+    let (op, body) = round_trip(&mut client, 5, RequestBody::RelationCreate(with_properties)).await;
+    assert_error(
+        op,
+        body,
+        ErrorCodeWire::InvalidArgument,
+        "RELATION_CREATE properties are not supported on an exact space",
+    );
+    let (_, body) = round_trip(&mut client, 7, list_from(a, true)).await;
+    match body {
+        ResponseBody::RelationListFrom(r) => assert!(r.items.is_empty(), "{r:?}"),
+        other => panic!("{other:?}"),
+    }
+
+    let rel_id = create_relation(
+        &mut client,
+        9,
+        create_request("brain:reports_to", a, b, memory),
+    )
+    .await;
+    let relation = get_relation(&mut client, 11, rel_id).await;
+    assert_eq!(relation.relation_id, rel_id);
+    assert_eq!(relation.relation_type, "brain:reports_to");
+    assert_eq!(relation.from_entity, a);
+    assert_eq!(relation.to_entity, b);
+    assert_eq!(relation.version, 1);
+    assert!(relation.properties_blob.is_empty());
+    assert!(!relation.tombstoned);
+
+    server.stop().await;
+}
+
+/// A relation cites at least one active memory of its space: an empty
+/// evidence list is refused, a cited memory that was never written is refused
+/// on the `evidence` field, and neither writes anything.
+#[tokio::test(flavor = "current_thread")]
+async fn create_with_no_or_unknown_evidence_is_refused() {
+    let Space {
+        server,
+        mut client,
+        memory: _,
+    } = start_in_space().await;
+    let a = make_entity(&mut client, 1, "A-noev").await;
+    let b = make_entity(&mut client, 3, "B-noev").await;
+
+    let mut empty = create_request("brain:related_to", a, b, 0);
+    empty.evidence = EvidenceRefWire::Inline(vec![]);
+    let (op, body) = round_trip(&mut client, 5, RequestBody::RelationCreate(empty)).await;
+    assert_field_error(op, body, "evidence count", "evidence");
+
+    let never_written: u128 = 0xdead_beef;
+    let unknown = create_request("brain:related_to", a, b, never_written);
+    let (op, body) = round_trip(&mut client, 7, RequestBody::RelationCreate(unknown)).await;
+    assert_eq!(op, Opcode::Error.as_u16(), "{body:?}");
+    match body {
+        ResponseBody::Error(e) => {
+            assert_eq!(e.code, ErrorCodeWire::InvalidArgument as u16, "{e:?}");
+            assert_eq!(
+                e.details.and_then(|details| details.field).as_deref(),
+                Some("evidence")
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let (_, body) = round_trip(&mut client, 9, list_from(a, true)).await;
+    match body {
+        ResponseBody::RelationListFrom(r) => assert!(r.items.is_empty(), "{r:?}"),
         other => panic!("{other:?}"),
     }
 
@@ -212,71 +453,52 @@ async fn create_asymmetric_round_trips() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn create_validates_interval_before_writing() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let Space {
+        server,
+        mut client,
+        memory,
+    } = start_in_space().await;
     let a = make_entity(&mut client, 1, "A-interval").await;
     let b = make_entity(&mut client, 3, "B-interval").await;
 
-    let mut inverted = create_request("brain:related_to", a, b);
+    let mut inverted = create_request("brain:related_to", a, b, memory);
     inverted.valid_from_unix_nanos = 200;
     inverted.valid_to_unix_nanos = 100;
     let (op, body) = round_trip(&mut client, 5, RequestBody::RelationCreate(inverted)).await;
     assert_invalid_interval(op, body);
 
-    let (_, body) = round_trip(
-        &mut client,
-        7,
-        RequestBody::RelationListFrom(RelationListFromRequest {
-            from_entity: a,
-            relation_type_filter: String::new(),
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
-            include_superseded: true,
-            include_tombstoned: true,
-            limit: 100,
-            cursor: Vec::new(),
-            act_as: None,
-        }),
-    )
-    .await;
+    let (_, body) = round_trip(&mut client, 7, list_from(a, true)).await;
     match body {
         ResponseBody::RelationListFrom(r) => assert!(r.items.is_empty()),
         other => panic!("{other:?}"),
     }
 
-    let c = make_entity(&mut client, 9, "C-interval").await;
-    for (stream_id, target, from, to) in [(11, b, 100, 100), (15, c, 100, 200)] {
-        let mut request = create_request("brain:related_to", a, target);
-        request.valid_from_unix_nanos = from;
-        request.valid_to_unix_nanos = to;
-        let (op, body) =
-            round_trip(&mut client, stream_id, RequestBody::RelationCreate(request)).await;
-        assert_eq!(op, Opcode::RelationCreateResp.as_u16());
-        let relation_id = match body {
-            ResponseBody::RelationCreate(r) => r.relation_id,
-            other => panic!("{other:?}"),
-        };
-        let (_, body) = round_trip(
-            &mut client,
-            stream_id + 2,
-            RequestBody::RelationGet(RelationGetRequest {
-                relation_id,
-                follow_supersession: false,
-                act_as: None,
-            }),
-        )
-        .await;
-        match body {
-            ResponseBody::RelationGet(r) => {
-                assert_eq!(r.relation.valid_from_unix_nanos, from);
-                assert_eq!(r.relation.valid_to_unix_nanos, to);
-            }
-            other => panic!("{other:?}"),
-        }
+    // A space's relation holds over a non-empty interval: one that starts
+    // where it ends is refused and writes nothing.
+    let mut empty = create_request("brain:related_to", a, b, memory);
+    empty.valid_from_unix_nanos = 100;
+    empty.valid_to_unix_nanos = 100;
+    let (op, body) = round_trip(&mut client, 9, RequestBody::RelationCreate(empty)).await;
+    assert_field_error(
+        op,
+        body,
+        "validity interval is empty",
+        "valid_to_unix_nanos",
+    );
+    let (_, body) = round_trip(&mut client, 11, list_from(a, true)).await;
+    match body {
+        ResponseBody::RelationListFrom(r) => assert!(r.items.is_empty()),
+        other => panic!("{other:?}"),
     }
+
+    let c = make_entity(&mut client, 13, "C-interval").await;
+    let mut request = create_request("brain:related_to", a, c, memory);
+    request.valid_from_unix_nanos = 100;
+    request.valid_to_unix_nanos = 200;
+    let relation_id = create_relation(&mut client, 15, request).await;
+    let relation = get_relation(&mut client, 17, relation_id).await;
+    assert_eq!(relation.valid_from_unix_nanos, 100);
+    assert_eq!(relation.valid_to_unix_nanos, 200);
 
     server.stop().await;
 }
@@ -297,11 +519,11 @@ fn assert_invalid_interval(op: u16, body: ResponseBody) {
 
 #[tokio::test(flavor = "current_thread")]
 async fn create_unknown_relation_type_returns_error() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let Space {
+        server,
+        mut client,
+        memory,
+    } = start_in_space().await;
     let a = make_entity(&mut client, 1, "A-unk").await;
     let b = make_entity(&mut client, 3, "B-unk").await;
 
@@ -309,35 +531,48 @@ async fn create_unknown_relation_type_returns_error() {
         &mut client,
         5,
         // The seeded `brain:` namespace is strict, so an undeclared relation
-        // type there is rejected — a no-schema user namespace would intern it.
-        RequestBody::RelationCreate(create_request("brain:does_not_exist", a, b)),
+        // type there is rejected.
+        RequestBody::RelationCreate(create_request("brain:does_not_exist", a, b, memory)),
     )
     .await;
-    assert_eq!(op, Opcode::Error.as_u16());
-    match body {
-        ResponseBody::Error(e) => assert!(e.message.to_lowercase().contains("relation type")),
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(
+        op,
+        Opcode::Error.as_u16(),
+        "an undeclared relation type in the strict brain: namespace is refused: {body:?}"
+    );
+    assert_field_error(op, body, "relation type", "relation_type");
+
+    // The refusal registered no type: a declared one still writes.
+    let declared = create_relation(
+        &mut client,
+        7,
+        create_request("brain:related_to", a, b, memory),
+    )
+    .await;
+    assert_eq!(
+        get_relation(&mut client, 9, declared).await.relation_type,
+        "brain:related_to"
+    );
     server.stop().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn create_unknown_endpoint_returns_error() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let Space {
+        server,
+        mut client,
+        memory,
+    } = start_in_space().await;
 
     let (op, body) = round_trip(
         &mut client,
         1,
-        RequestBody::RelationCreate(create_request("brain:related_to", rid(), rid())),
+        RequestBody::RelationCreate(create_request("brain:related_to", rid(), rid(), memory)),
     )
     .await;
     assert_eq!(op, Opcode::Error.as_u16());
     match body {
-        ResponseBody::Error(e) => assert!(e.message.to_lowercase().contains("entity")),
+        ResponseBody::Error(e) => assert!(e.message.to_lowercase().contains("entity"), "{e:?}"),
         other => panic!("{other:?}"),
     }
     server.stop().await;
@@ -345,11 +580,11 @@ async fn create_unknown_endpoint_returns_error() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn create_symmetric_canonicalises() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let Space {
+        server,
+        mut client,
+        memory,
+    } = start_in_space().await;
     let a = make_entity(&mut client, 1, "A-sym").await;
     let b = make_entity(&mut client, 3, "B-sym").await;
 
@@ -357,67 +592,47 @@ async fn create_symmetric_canonicalises() {
     let (caller_from, caller_to) = if a > b { (a, b) } else { (b, a) };
     let (canonical_from, canonical_to) = if a < b { (a, b) } else { (b, a) };
 
-    let (_, body) = round_trip(
+    let rel_id = create_relation(
         &mut client,
         5,
-        RequestBody::RelationCreate(create_request("brain:co_authored", caller_from, caller_to)),
+        create_request("brain:co_authored", caller_from, caller_to, memory),
     )
     .await;
-    let rel_id = match body {
-        ResponseBody::RelationCreate(r) => r.relation_id,
-        other => panic!("{other:?}"),
-    };
-
-    let (_, body) = round_trip(
-        &mut client,
-        7,
-        RequestBody::RelationGet(RelationGetRequest {
-            relation_id: rel_id,
-            follow_supersession: false,
-            act_as: None,
-        }),
-    )
-    .await;
-    match body {
-        ResponseBody::RelationGet(r) => {
-            assert_eq!(r.relation.from_entity, canonical_from);
-            assert_eq!(r.relation.to_entity, canonical_to);
-            assert_eq!(r.relation.flags & 1, 1, "is_symmetric flag set");
-            assert!(r.relation.properties_blob.is_empty());
-        }
-        other => panic!("{other:?}"),
-    }
+    let relation = get_relation(&mut client, 7, rel_id).await;
+    assert_eq!(relation.from_entity, canonical_from);
+    assert_eq!(relation.to_entity, canonical_to);
+    assert_eq!(relation.flags & 1, 1, "is_symmetric flag set");
+    assert!(relation.properties_blob.is_empty());
     server.stop().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn create_many_to_one_auto_supersedes() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let Space {
+        server,
+        mut client,
+        memory,
+    } = start_in_space().await;
     let priya = make_entity(&mut client, 1, "priya").await;
     let alice = make_entity(&mut client, 3, "alice").await;
     let bob = make_entity(&mut client, 5, "bob").await;
 
     // First relation: priya reports_to alice.
-    let (_, _) = round_trip(
+    create_relation(
         &mut client,
         7,
-        RequestBody::RelationCreate(create_request("brain:reports_to", priya, alice)),
+        create_request("brain:reports_to", priya, alice, memory),
     )
     .await;
 
     // Second relation: priya reports_to bob — auto-supersedes the
     // first (ManyToOne on `from` side).
-    let (op, _) = round_trip(
+    create_relation(
         &mut client,
         9,
-        RequestBody::RelationCreate(create_request("brain:reports_to", priya, bob)),
+        create_request("brain:reports_to", priya, bob, memory),
     )
     .await;
-    assert_eq!(op, Opcode::RelationCreateResp.as_u16());
 
     // List from priya with current_only — exactly one current.
     let (_, body) = round_trip(
@@ -438,7 +653,7 @@ async fn create_many_to_one_auto_supersedes() {
     .await;
     match body {
         ResponseBody::RelationListFrom(r) => {
-            assert_eq!(r.items.len(), 1, "current_only sees one");
+            assert_eq!(r.items.len(), 1, "current_only sees one: {r:?}");
             assert_eq!(r.items[0].to_entity, bob);
             assert_eq!(r.items[0].version, 2, "version bumped via auto-supersede");
         }
@@ -450,11 +665,11 @@ async fn create_many_to_one_auto_supersedes() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn get_missing_returns_error() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let Space {
+        server,
+        mut client,
+        memory: _,
+    } = start_in_space().await;
 
     let (op, body) = round_trip(
         &mut client,
@@ -469,67 +684,66 @@ async fn get_missing_returns_error() {
     assert_eq!(op, Opcode::Error.as_u16());
     match body {
         ResponseBody::Error(e) => {
-            assert_eq!(e.code, ErrorCodeWire::InvalidArgument as u16);
-            assert!(e.message.to_lowercase().contains("relation"));
+            assert_eq!(e.code, ErrorCodeWire::InvalidArgument as u16, "{e:?}");
+            assert!(e.message.to_lowercase().contains("relation"), "{e:?}");
         }
         other => panic!("{other:?}"),
     }
     server.stop().await;
 }
 
+/// RELATION_SUPERSEDE is refused on a space, whatever its replacement, and
+/// the relation stays current at version 1.
 #[tokio::test(flavor = "current_thread")]
-async fn supersede_explicit_returns_new_id_and_version() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+async fn supersede_is_refused_and_the_relation_stays_current() {
+    let Space {
+        server,
+        mut client,
+        memory,
+    } = start_in_space().await;
     let a = make_entity(&mut client, 1, "a-sup").await;
     let b = make_entity(&mut client, 3, "b-sup").await;
 
-    let (_, body) = round_trip(
+    let old_id = create_relation(
         &mut client,
         5,
-        RequestBody::RelationCreate(create_request("brain:related_to", a, b)),
+        create_request("brain:related_to", a, b, memory),
     )
     .await;
-    let old_id = match body {
-        ResponseBody::RelationCreate(r) => r.relation_id,
-        other => panic!("{other:?}"),
-    };
+    let before = get_relation(&mut client, 7, old_id).await;
 
-    let mut inverted = create_request("brain:related_to", a, b);
+    let mut inverted = create_request("brain:related_to", a, b, memory);
     inverted.valid_from_unix_nanos = 200;
     inverted.valid_to_unix_nanos = 100;
-    let (op, body) = round_trip(
-        &mut client,
-        7,
-        RequestBody::RelationSupersede(RelationSupersedeRequest {
-            old_relation_id: old_id,
-            new_relation: inverted,
-            request_id: rid(),
-            act_as: None,
-        }),
-    )
-    .await;
-    assert_invalid_interval(op, body);
+    for (stream_id, new_relation) in [
+        (9, inverted),
+        (13, create_request("brain:related_to", a, b, memory)),
+    ] {
+        let (op, body) = round_trip(
+            &mut client,
+            stream_id,
+            RequestBody::RelationSupersede(RelationSupersedeRequest {
+                old_relation_id: old_id,
+                new_relation,
+                request_id: rid(),
+                act_as: None,
+            }),
+        )
+        .await;
+        assert_refused_on_space(op, body, "RELATION_SUPERSEDE");
+        assert_eq!(
+            get_relation(&mut client, stream_id + 2, old_id).await,
+            before
+        );
+    }
+    assert_eq!(before.version, 1);
+    assert_eq!(before.superseded_by, [0; 16]);
 
-    let (op, body) = round_trip(
-        &mut client,
-        9,
-        RequestBody::RelationSupersede(RelationSupersedeRequest {
-            old_relation_id: old_id,
-            new_relation: create_request("brain:related_to", a, b),
-            request_id: rid(),
-            act_as: None,
-        }),
-    )
-    .await;
-    assert_eq!(op, Opcode::RelationSupersedeResp.as_u16());
+    let (_, body) = round_trip(&mut client, 17, list_from(a, true)).await;
     match body {
-        ResponseBody::RelationSupersede(r) => {
-            assert_eq!(r.version, 2);
-            assert_ne!(r.new_relation_id, old_id);
+        ResponseBody::RelationListFrom(r) => {
+            assert_eq!(r.items.len(), 1, "no successor was written: {r:?}");
+            assert_eq!(r.items[0].relation_id, old_id);
         }
         other => panic!("{other:?}"),
     }
@@ -537,84 +751,40 @@ async fn supersede_explicit_returns_new_id_and_version() {
     server.stop().await;
 }
 
+/// RELATION_TOMBSTONE is refused on a space; the relation stays current and
+/// listed.
 #[tokio::test(flavor = "current_thread")]
-async fn tombstone_flips_current_state() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+async fn tombstone_is_refused_and_the_relation_stays_current() {
+    let Space {
+        server,
+        mut client,
+        memory,
+    } = start_in_space().await;
     let a = make_entity(&mut client, 1, "a-tomb").await;
     let b = make_entity(&mut client, 3, "b-tomb").await;
 
-    let (_, body) = round_trip(
+    let rel_id = create_relation(
         &mut client,
         5,
-        RequestBody::RelationCreate(create_request("brain:related_to", a, b)),
+        create_request("brain:related_to", a, b, memory),
     )
     .await;
-    let rel_id = match body {
-        ResponseBody::RelationCreate(r) => r.relation_id,
-        other => panic!("{other:?}"),
-    };
+    let before = get_relation(&mut client, 7, rel_id).await;
 
-    let (op, _) = round_trip(
-        &mut client,
-        7,
-        RequestBody::RelationTombstone(RelationTombstoneRequest {
-            relation_id: rel_id,
-            reason: 2,
-            reason_message: "test".into(),
-            request_id: rid(),
-            act_as: None,
-        }),
-    )
-    .await;
-    assert_eq!(op, Opcode::RelationTombstoneResp.as_u16());
+    let (op, body) = round_trip(&mut client, 9, tombstone(rel_id)).await;
+    assert_refused_on_space(op, body, "RELATION_TOMBSTONE");
 
-    // list_from with default (current_only) excludes.
-    let (_, body) = round_trip(
-        &mut client,
-        9,
-        RequestBody::RelationListFrom(RelationListFromRequest {
-            from_entity: a,
-            relation_type_filter: String::new(),
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
-            include_superseded: false,
-            include_tombstoned: false,
-            limit: 100,
-            cursor: Vec::new(),
-            act_as: None,
-        }),
-    )
-    .await;
-    match body {
-        ResponseBody::RelationListFrom(r) => assert!(r.items.is_empty()),
-        other => panic!("{other:?}"),
-    }
+    let after = get_relation(&mut client, 11, rel_id).await;
+    assert!(!after.tombstoned);
+    assert_eq!(after, before);
 
-    // include_tombstoned sees it.
-    let (_, body) = round_trip(
-        &mut client,
-        11,
-        RequestBody::RelationListFrom(RelationListFromRequest {
-            from_entity: a,
-            relation_type_filter: String::new(),
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
-            include_superseded: true,
-            include_tombstoned: true,
-            limit: 100,
-            cursor: Vec::new(),
-            act_as: None,
-        }),
-    )
-    .await;
+    // list_from with default (current_only) still includes it.
+    let (_, body) = round_trip(&mut client, 13, list_from(a, false)).await;
     match body {
         ResponseBody::RelationListFrom(r) => {
-            assert_eq!(r.items.len(), 1);
-            assert!(r.items[0].tombstoned);
+            assert_eq!(r.items.len(), 1, "{r:?}");
+            assert_eq!(r.items[0].relation_id, rel_id);
+            assert!(!r.items[0].tombstoned);
         }
         other => panic!("{other:?}"),
     }
@@ -624,25 +794,27 @@ async fn tombstone_flips_current_state() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn list_to_filters_by_type() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let Space {
+        server,
+        mut client,
+        memory,
+    } = start_in_space().await;
     let a = make_entity(&mut client, 1, "a-lt").await;
     let b = make_entity(&mut client, 3, "b-lt").await;
     let c = make_entity(&mut client, 5, "c-lt").await;
 
-    round_trip(
+    create_relation(
         &mut client,
         7,
-        RequestBody::RelationCreate(create_request("brain:related_to", a, b)),
+        create_request("brain:related_to", a, b, memory),
     )
     .await;
-    let mut request = create_request("brain:reports_to", c, b);
-    request.properties_blob = b"since=2024-03-01".to_vec();
-    let (op, _) = round_trip(&mut client, 9, RequestBody::RelationCreate(request)).await;
-    assert_eq!(op, Opcode::RelationCreateResp.as_u16());
+    create_relation(
+        &mut client,
+        9,
+        create_request("brain:reports_to", c, b, memory),
+    )
+    .await;
 
     let (_, body) = round_trip(
         &mut client,
@@ -662,7 +834,7 @@ async fn list_to_filters_by_type() {
     .await;
     match body {
         ResponseBody::RelationListTo(r) => {
-            assert_eq!(r.items.len(), 1);
+            assert_eq!(r.items.len(), 1, "{r:?}");
             assert_eq!(r.items[0].from_entity, c);
             assert!(r.items[0].properties_blob.is_empty());
         }
@@ -674,37 +846,22 @@ async fn list_to_filters_by_type() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn traverse_one_hop() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let Space {
+        server,
+        mut client,
+        memory,
+    } = start_in_space().await;
     let a = make_entity(&mut client, 1, "a-tr1").await;
     let b = make_entity(&mut client, 3, "b-tr1").await;
 
-    round_trip(
+    create_relation(
         &mut client,
         5,
-        RequestBody::RelationCreate(create_request("brain:related_to", a, b)),
+        create_request("brain:reports_to", a, b, memory),
     )
     .await;
 
-    let (op, body) = round_trip(
-        &mut client,
-        7,
-        RequestBody::RelationTraverse(RelationTraverseRequest {
-            start_entity: a,
-            relation_types: vec![],
-            direction: 0, // Outgoing
-            max_depth: 3,
-            max_nodes: 100,
-            time_at_unix_nanos: 0,
-            include_superseded: false,
-            request_id: rid(),
-            act_as: None,
-        }),
-    )
-    .await;
+    let (op, body) = round_trip(&mut client, 7, traverse(a, vec![], 3)).await;
     assert_eq!(op, Opcode::RelationTraverseResp.as_u16());
     match body {
         ResponseBody::RelationTraverse(r) => {
@@ -718,136 +875,83 @@ async fn traverse_one_hop() {
     server.stop().await;
 }
 
+/// A two-hop chain is walked to depth 2; tombstoning its root edge is
+/// refused on a space, so the chain stays walkable.
 #[tokio::test(flavor = "current_thread")]
 async fn traverse_two_hop() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let Space {
+        server,
+        mut client,
+        memory,
+    } = start_in_space().await;
 
     let a = make_entity(&mut client, 1, "a-tr2").await;
     let b = make_entity(&mut client, 3, "b-tr2").await;
     let c = make_entity(&mut client, 5, "c-tr2").await;
 
-    // A → B and B → C via brain:related_to (asymmetric chain).
-    let (_, body) = round_trip(
+    // A → B and B → C via brain:reports_to (asymmetric chain).
+    let ab = create_relation(
         &mut client,
         7,
-        RequestBody::RelationCreate(create_request("brain:related_to", a, b)),
+        create_request("brain:reports_to", a, b, memory),
     )
     .await;
-    let ab = match body {
-        ResponseBody::RelationCreate(r) => r.relation_id,
-        other => panic!("{other:?}"),
-    };
-    round_trip(
+    create_relation(
         &mut client,
         9,
-        RequestBody::RelationCreate(create_request("brain:related_to", b, c)),
+        create_request("brain:reports_to", b, c, memory),
     )
     .await;
 
     // Traverse from A with depth 2 → 2 paths (A→B at depth 1, A→B→C at depth 2).
+    let assert_two_paths = |op: u16, body: ResponseBody| {
+        assert_eq!(op, Opcode::RelationTraverseResp.as_u16());
+        match body {
+            ResponseBody::RelationTraverse(r) => {
+                assert_eq!(r.total_paths, 2, "expected 2 paths from A with depth 2");
+                let depths: Vec<u32> = r
+                    .paths
+                    .iter()
+                    .map(|p| p.steps.last().unwrap().depth)
+                    .collect();
+                assert!(depths.contains(&1));
+                assert!(depths.contains(&2));
+            }
+            other => panic!("{other:?}"),
+        }
+    };
     let (op, body) = round_trip(
         &mut client,
         11,
-        RequestBody::RelationTraverse(RelationTraverseRequest {
-            start_entity: a,
-            relation_types: vec!["brain:related_to".into()],
-            direction: 0,
-            max_depth: 2,
-            max_nodes: 100,
-            time_at_unix_nanos: 0,
-            include_superseded: false,
-            request_id: rid(),
-            act_as: None,
-        }),
+        traverse(a, vec!["brain:reports_to".into()], 2),
     )
     .await;
-    assert_eq!(op, Opcode::RelationTraverseResp.as_u16());
-    match body {
-        ResponseBody::RelationTraverse(r) => {
-            assert_eq!(r.total_paths, 2, "expected 2 paths from A with depth 2");
-            let depths: Vec<u32> = r
-                .paths
-                .iter()
-                .map(|p| p.steps.last().unwrap().depth)
-                .collect();
-            assert!(depths.contains(&1));
-            assert!(depths.contains(&2));
-        }
-        other => panic!("{other:?}"),
-    }
+    assert_two_paths(op, body);
 
-    // Tombstone the root edge A→B.
-    let (op, _) = round_trip(
-        &mut client,
-        13,
-        RequestBody::RelationTombstone(RelationTombstoneRequest {
-            relation_id: ab,
-            reason: 2,
-            reason_message: "test tombstone".into(),
-            request_id: rid(),
-            act_as: None,
-        }),
-    )
-    .await;
-    assert_eq!(op, Opcode::RelationTombstoneResp.as_u16());
+    let (op, body) = round_trip(&mut client, 13, tombstone(ab)).await;
+    assert_refused_on_space(op, body, "RELATION_TOMBSTONE");
 
-    // Re-traverse from A → 0 paths: the tombstoned root edge breaks the
-    // chain and B→C is unreachable under the default current-only view.
-    let (_, body) = round_trip(
+    let (op, body) = round_trip(
         &mut client,
         15,
-        RequestBody::RelationTraverse(RelationTraverseRequest {
-            start_entity: a,
-            relation_types: vec!["brain:related_to".into()],
-            direction: 0,
-            max_depth: 2,
-            max_nodes: 100,
-            time_at_unix_nanos: 0,
-            include_superseded: false,
-            request_id: rid(),
-            act_as: None,
-        }),
+        traverse(a, vec!["brain:reports_to".into()], 2),
     )
     .await;
-    match body {
-        ResponseBody::RelationTraverse(r) => {
-            assert_eq!(r.total_paths, 0, "tombstoned root edge breaks traversal");
-        }
-        other => panic!("{other:?}"),
-    }
+    assert_two_paths(op, body);
 
     server.stop().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn traverse_invalid_depth_returns_error() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let Space {
+        server,
+        mut client,
+        memory: _,
+    } = start_in_space().await;
     let a = make_entity(&mut client, 1, "a-d").await;
 
-    let (op, _) = round_trip(
-        &mut client,
-        3,
-        RequestBody::RelationTraverse(RelationTraverseRequest {
-            start_entity: a,
-            relation_types: vec![],
-            direction: 0,
-            max_depth: 0, // invalid
-            max_nodes: 100,
-            time_at_unix_nanos: 0,
-            include_superseded: false,
-            request_id: rid(),
-            act_as: None,
-        }),
-    )
-    .await;
+    let (op, _) = round_trip(&mut client, 3, traverse(a, vec![], 0)).await;
     assert_eq!(op, Opcode::Error.as_u16());
     server.stop().await;
 }

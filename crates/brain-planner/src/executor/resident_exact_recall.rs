@@ -2506,10 +2506,7 @@ mod tests {
             memory_id_for_hydration(items[0].id),
             Err(QueryExecutionError::InvalidRecallPlan)
         ));
-        assert!(matches!(
-            memory_id_for_hydration(RankedItemId::Memory(MemoryId::from_raw(1))),
-            Ok(_)
-        ));
+        assert!(memory_id_for_hydration(RankedItemId::Memory(MemoryId::from_raw(1))).is_ok());
     }
 
     #[test]
@@ -2605,27 +2602,25 @@ mod tests {
         )
         .is_ok());
 
-        for strategy in [AccessStrategy::Claim] {
-            let ranked = PhysicalPlan::fuse(
-                vec![
-                    plan_leaf(&bound, scope, AccessStrategy::GenerationPostings),
-                    plan_leaf(&bound, scope, strategy),
-                ],
-                NonZeroU32::MIN,
-                budget,
-                crate::query::Estimate::Unknown,
-            )
-            .expect("two lane fuse");
-            let plan = production_shape(ranked);
-            assert!(matches!(
-                RecallPipeline::validate(
-                    &plan,
-                    &recall_inputs(),
-                    QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000))
-                ),
-                Err(QueryExecutionError::InvalidRecallPlan)
-            ));
-        }
+        let ranked = PhysicalPlan::fuse(
+            vec![
+                plan_leaf(&bound, scope, AccessStrategy::GenerationPostings),
+                plan_leaf(&bound, scope, AccessStrategy::Claim),
+            ],
+            NonZeroU32::MIN,
+            budget,
+            crate::query::Estimate::Unknown,
+        )
+        .expect("two lane fuse");
+        let plan = production_shape(ranked);
+        assert!(matches!(
+            RecallPipeline::validate(
+                &plan,
+                &recall_inputs(),
+                QueryBudget::new(OperatorBudget::new(1000, 1000, 1000, 1000))
+            ),
+            Err(QueryExecutionError::InvalidRecallPlan)
+        ));
 
         let single = PhysicalPlan::unary(
             plan_leaf(&bound, scope, AccessStrategy::GenerationPostings),
@@ -2681,6 +2676,31 @@ mod tests {
             .map(|(retriever, _)| *retriever)
             .collect::<Vec<_>>(),
             [Retriever::Semantic, Retriever::Lexical]
+        );
+    }
+
+    /// Two hits that swap ranks across the semantic and lexical lanes tie on
+    /// RRF; the higher semantic cosine goes first whatever the ids.
+    #[test]
+    fn a_fused_score_tie_orders_by_semantic_cosine() {
+        let near = MemoryId::from_raw(2);
+        let far = MemoryId::from_raw(1);
+        let mut semantic = vec![super::ranked(far, 0.841), super::ranked(near, 0.977)];
+        let mut lexical = vec![super::ranked(near, 0.4), super::ranked(far, 0.6)];
+        order_lane(&mut semantic);
+        order_lane(&mut lexical);
+        let fused = fuse_rrf(
+            &[
+                (Retriever::Semantic, semantic),
+                (Retriever::Lexical, lexical),
+            ],
+            30,
+            &PerRetrieverWeights::default(),
+        );
+        assert_eq!(fused[0].fused_score, fused[1].fused_score);
+        assert_eq!(
+            fused.iter().map(|item| item.id).collect::<Vec<_>>(),
+            [RankedItemId::Memory(near), RankedItemId::Memory(far)]
         );
     }
 }

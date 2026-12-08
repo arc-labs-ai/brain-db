@@ -11,7 +11,7 @@
 //!   `0x23..=0x25` are the three currency-moving statement operations
 //!   (§6c): resolve-conflict, retroactive invalidation and re-tier.
 //! - **0x60..=0x63** — registry kinds (space / session), also opaque-bodied.
-//! - **0x64..=0x66** — typed memory lifecycle and space generation records.
+//! - **0x64..=0x68** — typed memory lifecycle and space generation records.
 //! - **128..** — reserved for v2+ (incompatible format).
 //!
 //! opaque-body bodies are treated as opaque `Vec<u8>` payloads by
@@ -111,6 +111,9 @@ pub enum WalRecordKind {
     SpaceTransaction = 0x66,
     /// A caller-declared claim scoped to one physical generation.
     SpaceClaim = 0x67,
+    /// One memory's derived graph, or one requested graph write, scoped to one physical
+    /// generation.
+    SpaceDerivation = 0x68,
 }
 
 impl WalRecordKind {
@@ -161,6 +164,7 @@ impl WalRecordKind {
             0x65 => Self::SpaceEncode,
             0x66 => Self::SpaceTransaction,
             0x67 => Self::SpaceClaim,
+            0x68 => Self::SpaceDerivation,
             _ => return None,
         })
     }
@@ -227,6 +231,7 @@ pub const ALL_KINDS: &[WalRecordKind] = &[
     WalRecordKind::SpaceEncode,
     WalRecordKind::SpaceTransaction,
     WalRecordKind::SpaceClaim,
+    WalRecordKind::SpaceDerivation,
 ];
 
 #[cfg(test)]
@@ -280,6 +285,7 @@ mod tests {
         assert_eq!(WalRecordKind::SpaceEncode.as_u8(), 0x65);
         assert_eq!(WalRecordKind::SpaceTransaction.as_u8(), 0x66);
         assert_eq!(WalRecordKind::SpaceClaim.as_u8(), 0x67);
+        assert_eq!(WalRecordKind::SpaceDerivation.as_u8(), 0x68);
     }
 
     #[test]
@@ -298,7 +304,7 @@ mod tests {
         assert_eq!(WalRecordKind::from_u8(0x26), None);
         assert_eq!(WalRecordKind::from_u8(0x41), None); // extractor toggle removed
         assert_eq!(WalRecordKind::from_u8(0x52), None); // beyond 0x51 stage-completed
-        assert_eq!(WalRecordKind::from_u8(0x68), None);
+        assert_eq!(WalRecordKind::from_u8(0x69), None);
         assert_eq!(WalRecordKind::from_u8(128), None); // reserved for v2+
         assert_eq!(WalRecordKind::from_u8(255), None);
     }
@@ -310,8 +316,8 @@ mod tests {
         let seen: std::collections::HashSet<u8> = ALL_KINDS.iter().map(|k| k.as_u8()).collect();
         assert_eq!(
             seen.len(),
-            40,
-            "14 substrate + 18 graph + 4 registry + 3 typed memory kinds"
+            41,
+            "14 substrate + 18 graph + 4 registry + 5 typed memory and space kinds"
         );
         for v in [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
             assert!(
@@ -321,7 +327,7 @@ mod tests {
         }
         for v in [
             0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x30, 0x31,
-            0x32, 0x40, 0x50, 0x51, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67,
+            0x32, 0x40, 0x50, 0x51, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
         ] {
             assert!(
                 seen.contains(&v),

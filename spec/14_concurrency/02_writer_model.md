@@ -199,9 +199,9 @@ receiver disappears. Successful primary teardown and aid-cache cleanup commit
 the LSN together from the writer's perspective; recovery finishes interrupted
 decisions on restart.
 
-Reclaim, RestoreMemory and memory Tombstone submissions share a per-memory
-lifecycle set. The reservation is acquired before WAL append, after cached
-successful retry lookup. New Restore/Forget contention returns Conflict
+Reclaim and memory Tombstone submissions share a per-memory lifecycle set.
+The reservation is acquired before WAL append, after cached successful retry
+lookup. New Forget contention returns Conflict
 without appending; reclaim contention skips the candidate. A reclaim retains
 its lifecycle entry conservatively from the start of append on cancellation
 or failure, even if WAL durability is uncertain. No database transaction or

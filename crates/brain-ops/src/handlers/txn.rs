@@ -1114,6 +1114,26 @@ impl TxnStore {
         })
     }
 
+    /// The exact generation authority pinned at begin for an active
+    /// transaction owned by `connection_id`. Every other transaction, and an
+    /// unknown id, is `TxnNotFound`.
+    pub fn scoped_authority_for_connection(
+        &self,
+        txn_id: TxnId,
+        connection_id: [u8; 16],
+    ) -> Result<TxnAuthority, OpError> {
+        let mut entries = self.entries.lock();
+        let now = self.clock.monotonic_now();
+        entries.sweep(now);
+        entries.update(txn_id, |entry| {
+            entry
+                .authority()
+                .filter(|_| txn_owned_by(entry.connection_id(), connection_id))
+                .cloned()
+                .ok_or(OpError::TxnNotFound)
+        })
+    }
+
     #[cfg(test)]
     fn sweep_at(&self, now: Instant) -> usize {
         self.entries.lock().sweep(now)

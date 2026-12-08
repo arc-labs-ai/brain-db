@@ -303,6 +303,19 @@ impl NamespaceGenerationCustody {
     pub fn parts_mut(&mut self) -> (&mut GenerationKeystore<Arc<FileReplica>>, &KeyRing) {
         (&mut self.keystore, &self.ring)
     }
+
+    /// Hand the sole keystore writer and the deployment ring to their shared
+    /// owner.
+    #[must_use]
+    pub fn into_parts(
+        self,
+    ) -> (
+        NamespaceUuid,
+        GenerationKeystore<Arc<FileReplica>>,
+        Arc<KeyRing>,
+    ) {
+        (self.namespace, self.keystore, self.ring)
+    }
 }
 
 /// One namespace's two key sources, kept so a second resolution hands back

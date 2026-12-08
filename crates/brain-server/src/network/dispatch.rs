@@ -1392,7 +1392,7 @@ fn error_frame_from_op_error(opcode: Opcode, stream_id: u32, e: &OpError) -> Fra
         OpCode::RelationTypeNotInSchema => (ErrorCode::RelationTypeNotInSchema, None),
         OpCode::CardinalityViolation => (ErrorCode::CardinalityViolation, None),
         OpCode::LlmCredentialMissing => (ErrorCode::LlmCredentialMissing, None),
-        OpCode::Overloaded => (ErrorCode::Overloaded, Some(1000)),
+        OpCode::Overloaded => (ErrorCode::Overloaded, e.retry_after_ms()),
         OpCode::ShardStorageFaulted => (ErrorCode::ShardStorageFaulted, None),
         OpCode::PermanentFault => (ErrorCode::UnrecoverableInternal, None),
         OpCode::QueryTimeout => (ErrorCode::QueryTimeout, None),
@@ -2860,6 +2860,34 @@ mod tests {
         };
         assert_eq!(error.code, ErrorCodeWire::Overloaded as u16);
         assert_eq!(error.retry_after_ms, Some(1000));
+    }
+
+    /// A space write refused as backpressure reaches the wire as Overloaded
+    /// carrying the space's own retry estimate, not the default hint.
+    #[test]
+    fn space_backpressure_carries_retry_after() {
+        use brain_ops::error::{BackpressureCause, OpError};
+
+        for (cause, retry) in [
+            (BackpressureCause::QueueFull, 250),
+            (BackpressureCause::QueueDeadline, 40),
+            (BackpressureCause::ResidencyFull, 3_000),
+            (BackpressureCause::Busy, 1000),
+        ] {
+            let refused = OpError::SpaceWriteBackpressure {
+                cause,
+                retry_after_ms: std::num::NonZeroU32::new(retry).unwrap(),
+            };
+            let frame = error_frame_from_op_error(Opcode::EncodeReq, 9, &refused);
+            let ResponseBody::Error(error) =
+                ResponseBody::decode(Opcode::Error, &frame.payload).unwrap()
+            else {
+                panic!("expected an overload error");
+            };
+            assert_eq!(error.code, ErrorCodeWire::Overloaded as u16, "{cause:?}");
+            assert_eq!(error.retry_after_ms, Some(retry), "{cause:?}");
+            assert_eq!(error.message, refused.to_string());
+        }
     }
 
     /// FIX (1): a still-active route survives the terminal churn of *other*

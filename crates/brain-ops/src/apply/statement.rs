@@ -256,7 +256,8 @@ fn predicate_op_err(ctx: &'static str, e: PredicateOpError) -> ApplyError {
 }
 
 /// Missing rows are `NotFound` tagged "statement", "predicate", "subject entity",
-/// "evidence memory", or "entity". Tombstoned entities use "entity".
+/// or "entity". Tombstoned entities use "entity". Evidence that is not an
+/// active memory of the space is the caller's input, so it is `InvalidRequest`.
 /// Object type mismatches, merged entities, and duplicate names are refused
 /// as `StatementObjectTypeMismatch`, `EntityMergeConflict`, and `NameTaken`.
 /// Invalid shapes, subject types, kind constraints, and entity type or name
@@ -280,10 +281,10 @@ fn statement_op_err(ctx: &'static str, e: StatementOpError) -> ApplyError {
             what: "subject entity",
             detail,
         },
-        E::UnknownEvidenceMemory(_) => ApplyError::NotFound {
-            what: "evidence memory",
-            detail,
-        },
+        E::UnknownEvidenceMemory(memory) => ApplyError::InvalidRequest(format!(
+            "{ctx}: evidence memory not found: memory {} is not active in this space",
+            memory.raw()
+        )),
         E::UnknownObjectEntity(_)
         | E::EntityOp(EntityOpError::NotFound(_) | EntityOpError::Tombstoned(_)) => {
             ApplyError::NotFound {
@@ -470,16 +471,16 @@ mod classifier_tests {
                 ..
             }
         ));
-        assert!(matches!(
-            statement_op_err(
-                "create",
-                StatementOpError::UnknownEvidenceMemory(MemoryId::from_raw(41)),
+        match statement_op_err(
+            "create",
+            StatementOpError::UnknownEvidenceMemory(MemoryId::from_raw(41)),
+        ) {
+            ApplyError::InvalidRequest(detail) => assert_eq!(
+                detail,
+                "create: evidence memory not found: memory 41 is not active in this space"
             ),
-            ApplyError::NotFound {
-                what: "evidence memory",
-                ..
-            }
-        ));
+            other => panic!("expected an invalid request, got {other:?}"),
+        }
         assert!(matches!(
             statement_op_err(
                 "tombstone",

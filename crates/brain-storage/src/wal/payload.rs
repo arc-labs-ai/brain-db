@@ -40,13 +40,17 @@ use crate::{NamespaceUuid, SpaceIdentity, SpaceLayoutError};
 use super::record::MAX_PAYLOAD;
 
 mod space_claim;
+mod space_derivation;
 mod space_transaction;
 pub use space_claim::{
     ClaimWriter, SpaceClaim, SpaceClaimPayload, SpaceClaimPayloadError, MAX_SPACE_CLAIM_EVIDENCE,
 };
+pub use space_derivation::{
+    SpaceDerivationOrigin, SpaceDerivationPayload, SpaceDerivationPayloadError,
+};
 pub use space_transaction::{
-    SpaceTransactionOperation, SpaceTransactionOperationPayload, SpaceTransactionPayload,
-    SpaceTransactionPayloadError,
+    DerivationRequeuePayload, DerivationRequeueSelector, SpaceTransactionOperation,
+    SpaceTransactionOperationPayload, SpaceTransactionPayload, SpaceTransactionPayloadError,
 };
 
 /// Opaque 16-byte fingerprint of an embedding model.
@@ -166,11 +170,12 @@ pub struct SpaceEncodeEffects {
 }
 
 impl SpaceEncodeEffects {
-    /// Every exact insert commits one durable extraction and HyPE obligation.
+    /// Every exact insert commits one durable extraction obligation. Exact spaces have no HyPE
+    /// consumer, so no exact insert promises HyPE.
     pub const fn extraction(has_active_schema: bool) -> Self {
         Self {
             has_active_schema,
-            stages: 0x0c,
+            stages: 1 << SpaceEncodeStage::Extractor as u8,
         }
     }
     pub fn new(
@@ -363,7 +368,7 @@ impl SpaceEncodePayload {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SpaceEncodePayloadError {
-    #[error("space ENCODE requires exactly extraction and HyPE stages and a boolean schema flag")]
+    #[error("space ENCODE requires exactly the extraction stage and a boolean schema flag")]
     InvalidEffects,
     #[error("space ENCODE salience must be finite and within [0, 1]")]
     InvalidSalience,
@@ -906,6 +911,7 @@ impl WalPayload {
             WalRecordKind::SpaceEncode => return Err(WalPayloadError::ExactSpaceDispatch),
             WalRecordKind::SpaceTransaction => return Err(WalPayloadError::ExactSpaceDispatch),
             WalRecordKind::SpaceClaim => return Err(WalPayloadError::ExactSpaceDispatch),
+            WalRecordKind::SpaceDerivation => return Err(WalPayloadError::ExactSpaceDispatch),
             WalRecordKind::Forget => Self::Forget(decode_forget(&mut r)?),
             WalRecordKind::Link => Self::Link(decode_link(&mut r)?),
             WalRecordKind::Unlink => Self::Unlink(decode_unlink(&mut r)?),
@@ -3448,15 +3454,15 @@ mod tests {
     #[test]
     fn space_encode_wal_effects_are_bounded_canonical_and_strict() {
         use SpaceEncodeStage::*;
-        let effects = SpaceEncodeEffects::new(true, [Hype, Extractor]).unwrap();
-        assert_eq!(effects.stages().collect::<Vec<_>>(), [Extractor, Hype]);
-        assert!(SpaceEncodeEffects::new(false, [Hype, Hype]).is_err());
+        let effects = SpaceEncodeEffects::new(true, [Extractor]).unwrap();
+        assert_eq!(effects.stages().collect::<Vec<_>>(), [Extractor]);
+        assert!(SpaceEncodeEffects::new(false, [Extractor, Extractor]).is_err());
         for invalid in [
             vec![],
-            vec![Extractor],
             vec![Hype],
-            vec![Extractor, Hype, AutoEdge],
-            vec![Extractor, Hype, TemporalEdge],
+            vec![Extractor, Hype],
+            vec![Extractor, AutoEdge],
+            vec![Extractor, TemporalEdge],
         ] {
             assert!(SpaceEncodeEffects::new(false, invalid).is_err());
         }
@@ -3467,11 +3473,11 @@ mod tests {
         let bytes = payload.encode_to_bytes();
         assert_eq!(SpaceEncodePayload::decode(&bytes).unwrap(), payload);
         for (schema, stages) in [
-            (2, 12),
+            (2, 4),
             (0, 0),
-            (0, 4),
+            (0, 12),
             (0, 8),
-            (0, 13),
+            (0, 5),
             (1, 14),
             (1, 15),
             (0, 16),
@@ -3485,7 +3491,35 @@ mod tests {
                 Err(SpaceEncodePayloadError::InvalidEffects)
             ));
         }
-        assert_eq!(SpaceEncodeEffects::extraction(false).encoded(), [0, 12]);
+        assert_eq!(SpaceEncodeEffects::extraction(false).encoded(), [0, 4]);
+    }
+
+    #[test]
+    fn space_encode_effects_queue_extraction_only() {
+        for schema in [false, true] {
+            let effects = SpaceEncodeEffects::extraction(schema);
+            assert_eq!(
+                effects.stages().collect::<Vec<_>>(),
+                [SpaceEncodeStage::Extractor]
+            );
+            assert_eq!(effects.encoded(), [u8::from(schema), 0x04]);
+            assert_eq!(
+                SpaceEncodeEffects::from_encoded(u8::from(schema), 0x04).unwrap(),
+                effects
+            );
+            assert!(matches!(
+                SpaceEncodeEffects::from_encoded(u8::from(schema), 0x0c),
+                Err(SpaceEncodePayloadError::InvalidEffects)
+            ));
+        }
+        let (identity, body) = space_encode_fixture();
+        let payload = SpaceEncodePayload::new(identity, NATIVE_ENCODE_REQUEST, body).unwrap();
+        assert_eq!(payload.effects(), SpaceEncodeEffects::extraction(false));
+        let decoded = SpaceEncodePayload::decode(&payload.encode_to_bytes()).unwrap();
+        assert_eq!(
+            decoded.effects().stages().collect::<Vec<_>>(),
+            [SpaceEncodeStage::Extractor]
+        );
     }
 
     #[test]

@@ -51,7 +51,10 @@ use super::ops::{
     set_mention_archived, subject_mention_key_page, teardown_resolver_indexes, EntityOpError,
     MentionResidency,
 };
-use crate::tables::entity::{flags, EntityMetadata, ENTITIES_TABLE, ENTITY_BY_TYPE_TABLE};
+use crate::tables::entity::{
+    flags, merged_from_bounds, EntityMetadata, ENTITIES_TABLE, ENTITY_BY_TYPE_TABLE,
+    ENTITY_MERGED_FROM_TABLE,
+};
 use crate::tables::entity_mention::{
     citations_for_mention_bounds, relations_of_subject_bounds, EntityKeys, SubjectId,
     SubjectKeyState, ENTITY_MENTION_CITATIONS_TABLE, NO_NAME_TAG, RELATIONS_BY_SUBJECT_TABLE,
@@ -315,9 +318,40 @@ pub fn entity_forget_memory(
     scope: RowScope,
     memory_id: MemoryId,
 ) -> Result<ForgetReport, EntityOpError> {
+    let (mut report, touched) = archive_memory_citations(wtxn, scope, memory_id)?;
+    for entity in touched {
+        if !has_name(wtxn, keys, entity, MentionResidency::Live)? {
+            report.unnamed.push(entity);
+        }
+    }
+    Ok(report)
+}
+
+/// The archive half of [`entity_forget_memory`], without the unnamed-entity
+/// report: the memory's citations and the relation rows it evidenced move
+/// to the archive, restorable by [`entity_forget_revert`]. It reads no key,
+/// so the report's `unnamed` list is always empty.
+///
+/// Like [`entity_forget_memory`] it must run before the relation cascade
+/// removes the memory's `RELATION_BY_EVIDENCE` entries.
+///
+/// # Errors
+/// Storage errors.
+pub fn entity_archive_memory(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    memory_id: MemoryId,
+) -> Result<ForgetReport, EntityOpError> {
+    archive_memory_citations(wtxn, scope, memory_id).map(|(report, _)| report)
+}
+
+fn archive_memory_citations(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    memory_id: MemoryId,
+) -> Result<(ForgetReport, Vec<EntityId>), EntityOpError> {
     let mut report = ForgetReport::default();
     let mut touched: Vec<EntityId> = Vec::new();
-
     for (entity, key) in memory_mention_keys(wtxn, scope, memory_id)? {
         if set_mention_archived(wtxn, scope, key, true)? {
             report.archived_mentions += 1;
@@ -331,13 +365,7 @@ pub fn entity_forget_memory(
             report.archived_relations += 1;
         }
     }
-
-    for entity in touched {
-        if !has_name(wtxn, keys, entity, MentionResidency::Live)? {
-            report.unnamed.push(entity);
-        }
-    }
-    Ok(report)
+    Ok((report, touched))
 }
 
 /// Undo a `FORGET` inside its grace window: the archived mentions and
@@ -656,7 +684,9 @@ pub enum Collected {
     /// its statements and relations onto the survivor, so the merged row
     /// is named by mentions and cited by nothing — and collecting it
     /// would stop the merged id resolving and leave the unmerge with no
-    /// row to restore from.
+    /// row to restore from. A **merge survivor** is kept too: every
+    /// entity merged into it redirects to its row, and its
+    /// `entity_merged_from` rows name it.
     KeptUnnamed,
     /// A mention is still recoverable, so the entity still has a name.
     /// Residency is not recoverability: an archived mention counts here.
@@ -665,9 +695,11 @@ pub enum Collected {
 
 /// Test one entity row for collection and act on the answer.
 ///
-/// Three things keep a row: a recoverable mention, a merge redirect out
-/// of it, and a readable citation of it. A row with none of the three is
-/// collected and its id stops resolving.
+/// Four things keep a row: a recoverable mention, a merge redirect out
+/// of it, an entity merged into it, and a readable citation of it. A row
+/// with none of the four is collected and its id stops resolving, so
+/// collection never leaves an `entity_merged_from` row naming a missing
+/// entity.
 ///
 /// # Errors
 /// Storage errors.
@@ -689,6 +721,9 @@ pub fn try_collect(
     // survivor, so the citation test below answers for the survivor and
     // never for this row.
     if row.merged_into_bytes.is_some() {
+        return Ok(Collected::KeptUnnamed);
+    }
+    if has_merged_from(wtxn, scope, entity_id)? {
         return Ok(Collected::KeptUnnamed);
     }
     if entity_is_cited_inside_wtxn(wtxn, scope, entity_id)? {
@@ -741,6 +776,18 @@ fn collect(
         t.remove(&row.entity_id_bytes)?;
     }
     Ok(())
+}
+
+/// Whether any entity was merged directly into `survivor` in `scope`.
+fn has_merged_from(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    survivor: EntityId,
+) -> Result<bool, EntityOpError> {
+    let t = wtxn.open_table(ENTITY_MERGED_FROM_TABLE)?;
+    let (lo, hi) = merged_from_bounds(scope, survivor);
+    let first = t.range(lo..=hi)?.next().transpose()?.is_some();
+    Ok(first)
 }
 
 fn has_name(

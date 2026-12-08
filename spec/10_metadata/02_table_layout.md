@@ -255,7 +255,7 @@ There is **no name → id lookup table**, because `session_id` is a client-chose
 
 `spaces` is the matching registry one tier up: `(namespace_id, space_id) → SpaceMetadata`, so one namespace's spaces are contiguous and `SPACE_LIST` is a range scan over the 4-byte namespace prefix. The row carries the original structured space string — the 16-byte `space_id` is a non-invertible `UUIDv5` of it, so the registry row is the only place the string survives.
 
-Both registries are **derived, recomputable view state**: every row summarizes memory and graph data that stays authoritative. A write upserts the space and session rows in the *same* redb transaction as the memory, so the registry cannot drift from the data on a crash, and WAL recovery replays the same helper. The denormalized counts are display-only and are corrected by the counter-reconciliation worker.
+Both registries are **derived, recomputable view state**: every row summarizes memory and graph data that stays authoritative. `SPACE_CREATE` creates the space row before any write; a write upserts the session row and updates both rows' counts in the *same* redb transaction as the memory, so the registry cannot drift from the data on a crash, and WAL recovery replays the same helper. The denormalized counts are display-only and are corrected by the counter-reconciliation worker.
 
 ## 11. Idempotency table TTL
 

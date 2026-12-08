@@ -739,7 +739,7 @@ mod tests {
         assert_eq!(restored, expected);
         assert_eq!(
             restored.queued_stages().collect::<Vec<_>>(),
-            [SpaceEncodeStage::Extractor, SpaceEncodeStage::Hype]
+            [SpaceEncodeStage::Extractor]
         );
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("records.redb");
@@ -764,7 +764,7 @@ mod tests {
             (KIND, 255),
             (EFFECTS.start, 2),
             (EFFECTS.start + 1, 0),
-            (EFFECTS.start + 1, 4),
+            (EFFECTS.start + 1, 12),
             (EFFECTS.start + 1, 8),
             (EFFECTS.start + 1, 13),
             (EFFECTS.start + 1, 16),

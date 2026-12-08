@@ -65,6 +65,9 @@ fn map_overlay_error(error: QueryExecutionError) -> OpError {
         QueryExecutionError::Records(
             cause @ brain_planner::executor::ResidentSpaceRecordsError::SearchBudget { .. },
         ) => OpError::RecallQuota(cause),
+        QueryExecutionError::Records(cause) => OpError::space_records(cause, |cause| {
+            OpError::RecallPlan(QueryExecutionError::Records(cause))
+        }),
         error => OpError::RecallPlan(error),
     }
 }
@@ -167,6 +170,29 @@ mod tests {
         let mut inputs = ExactRecallInputs::new("cue", None, 0.0);
         overlay_buffer(buf, &mut inputs).unwrap();
         inputs.pending_edges_from(id(from))
+    }
+
+    #[test]
+    fn recall_overlay_admission_refusal_is_backpressure() {
+        use brain_planner::executor::{ResidentSpaceRecordsError, SpaceUsePermitError};
+
+        let busy = map_overlay_error(QueryExecutionError::Records(
+            ResidentSpaceRecordsError::Admission(SpaceUsePermitError::AtCapacity),
+        ));
+        assert!(
+            matches!(
+                busy,
+                OpError::SpaceWriteBackpressure {
+                    cause: crate::error::BackpressureCause::Busy,
+                    ..
+                }
+            ),
+            "{busy:?}"
+        );
+        let fault = map_overlay_error(QueryExecutionError::Records(
+            ResidentSpaceRecordsError::InvalidWalCursor,
+        ));
+        assert!(matches!(fault, OpError::RecallPlan(_)), "{fault:?}");
     }
 
     #[test]

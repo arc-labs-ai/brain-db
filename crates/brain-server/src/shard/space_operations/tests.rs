@@ -307,6 +307,9 @@ async fn native_space_create_dispatch_publishes_distinct_sibling_generations() {
     let replay = create(first_new, "native-create-a", [44; 16])
         .await
         .unwrap();
+    let existing = create(first_new, "native-create-a", [46; 16])
+        .await
+        .unwrap();
     let second_response = create(second_new, "native-create-b", [45; 16])
         .await
         .unwrap();
@@ -319,9 +322,17 @@ async fn native_space_create_dispatch_publishes_distinct_sibling_generations() {
     };
     let first_response = response(first_response);
     let replay = response(replay);
+    let existing = response(existing);
     let second_response = response(second_response);
     assert!(first_response.created);
-    assert!(!replay.created);
+    // A retry of the creating request answers what the original answered; a
+    // different request for the same space finds it existing.
+    assert_eq!(replay, first_response);
+    assert!(!existing.created);
+    assert_eq!(
+        existing.created_at_unix_nanos,
+        first_response.created_at_unix_nanos
+    );
     assert!(second_response.created);
     assert_eq!(first_response.space, "native-create-a");
     assert_eq!(second_response.space, "native-create-b");
@@ -752,6 +763,74 @@ fn txn_owner_authority_pins_active_generation_before_admission() {
             store.validate_active(denied_txn, connection_id),
             Err(brain_ops::OpError::TxnNotFound)
         ));
+        owner.close().await;
+    });
+}
+
+#[test]
+fn txn_begun_with_act_as_commits_and_aborts_under_the_begin_scope() {
+    use brain_ops::TxnStore;
+    use brain_protocol::TxnBeginRequest;
+
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, _) = fixture.owner();
+        let store = Arc::new(TxnStore::new());
+        let connection_id = [0xa1; 16];
+        let delegated = fixture
+            .caller(fixture.first, None)
+            .with_session_id(connection_id);
+        // The connection's own key: another namespace, no exact space here.
+        let connection = RequestCaller::from_scope(
+            SpaceId::from([0xa2; 16]),
+            [7; 16],
+            [8; 16],
+            FOREIGN_NAMESPACE.into(),
+            brain_metadata::api_keys::bits::ENCODE,
+        )
+        .with_session_id(connection_id);
+        let other_connection = connection.clone().with_session_id([0xa4; 16]);
+        for txn_id in [[0xa3; 16], [0xa5; 16]] {
+            owner
+                .clone()
+                .begin_transaction(
+                    delegated.clone(),
+                    TxnBeginRequest {
+                        txn_id,
+                        timeout_seconds: 30,
+                        act_as: None,
+                    },
+                    &store,
+                )
+                .await
+                .unwrap();
+        }
+
+        let aborted = [0xa3; 16];
+        assert!(owner
+            .clone()
+            .abort_transaction(other_connection.clone(), aborted, Arc::clone(&store))
+            .await
+            .is_err());
+        owner
+            .clone()
+            .abort_transaction(connection.clone(), aborted, Arc::clone(&store))
+            .await
+            .expect("the beginning connection aborts under the delegated scope");
+
+        let committed = [0xa5; 16];
+        assert!(owner
+            .clone()
+            .commit_transaction(other_connection, committed, Arc::clone(&store))
+            .await
+            .is_err());
+        let response = owner
+            .clone()
+            .commit_transaction(connection, committed, Arc::clone(&store))
+            .await
+            .expect("the beginning connection commits under the delegated scope");
+        assert_eq!(response.txn_id, committed);
+        assert_eq!(response.operations_applied, 0);
         owner.close().await;
     });
 }
@@ -1552,6 +1631,143 @@ impl brain_embed::Dispatcher for NativeFixtureEmbedder {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exact_space_refuses_namespace_writes_that_skip_its_generation() {
+    use super::super::{spawn_shard, DispatchError, ShardSpawnConfig};
+    use brain_embed::Dispatcher;
+    use brain_ops::DispatchOutcome;
+    use brain_protocol::{RequestBody, ResponseBody};
+    use redb::{ReadableDatabase, ReadableTableMetadata};
+
+    let fixture = Fixture::new();
+    let caller = fixture.caller(fixture.first, None);
+    let Fixture {
+        _root: root,
+        stores,
+        keys,
+        paths,
+        first,
+        ..
+    } = fixture;
+    drop(stores);
+    let embedder = Arc::new(NativeFixtureEmbedder::default());
+    let mut config = ShardSpawnConfig::new(root.path(), embedder.clone())
+        .with_fixture_key_sources()
+        .with_generation_custody(Some(keys))
+        .with_fixture_extractor_drain_disabled();
+    config.rerank.enabled = false;
+    let (handle, joiner) = spawn_shard(0, config).unwrap();
+    let encode = EncodeRequest {
+        text: TEXT.into(),
+        session_id: 9,
+        request_id: [50; 16],
+        txn_id: None,
+        occurred_at_unix_nanos: Some(81),
+        act_as: None,
+        wait: WaitMode::Ack,
+        allow_duplicates: false,
+    };
+    let DispatchOutcome::Single(ResponseBody::Encode(inserted)) = handle
+        .dispatch_op(
+            RequestBody::Encode(encode),
+            caller.clone(),
+            tracing::Span::none(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected exact ENCODE acknowledgment");
+    };
+
+    let refused = [
+        (
+            "SPACE_DELETE",
+            RequestBody::SpaceDelete(brain_protocol::SpaceDeleteRequest {
+                request_id: [51; 16],
+                act_as: None,
+            }),
+        ),
+        (
+            "SESSION_DELETE",
+            RequestBody::SessionDelete(brain_protocol::SessionDeleteRequest {
+                session_id: 9,
+                hard: true,
+                request_id: [52; 16],
+                act_as: None,
+            }),
+        ),
+        (
+            "ENCODE_VECTOR_DIRECT",
+            RequestBody::EncodeVectorDirect(brain_protocol::EncodeVectorDirectRequest {
+                text: "a vector written beside the generation".into(),
+                vector: vec![0.5; brain_core::VECTOR_DIM],
+                model_fingerprint: embedder.fingerprint(),
+                session_id: 9,
+                kind: brain_protocol::MemoryKindWire::Semantic,
+                salience_hint: 0.5,
+                edges: Vec::new(),
+                request_id: [53; 16],
+                txn_id: None,
+                deduplicate: false,
+                act_as: None,
+            }),
+        ),
+    ];
+    for (name, request) in refused {
+        let outcome = handle
+            .dispatch_op(request, caller.clone(), tracing::Span::none())
+            .await;
+        assert!(
+            matches!(
+                &outcome,
+                Err(DispatchError::Op(OpError::InvalidRequest(message)))
+                    if message.starts_with(name)
+            ),
+            "{name}: {outcome:?}"
+        );
+    }
+    let DispatchOutcome::Single(ResponseBody::MemoryInspect(visible)) = handle
+        .dispatch_op(
+            RequestBody::MemoryInspect(MemoryInspectRequest {
+                memory_id: inserted.memory_id,
+                act_as: None,
+            }),
+            caller,
+            tracing::Span::none(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("the space's memory outlives the refused deletes");
+    };
+    assert_eq!(visible.text, TEXT);
+    drop(handle);
+    tokio::task::spawn_blocking(move || joiner.join())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let shard_root = root.path().join("0");
+    let records = SpaceGenerationPaths::new(&shard_root, &paths, first).unwrap();
+    let generation = redb::Database::open(records.records()).unwrap();
+    let txn = generation.begin_read().unwrap();
+    assert_eq!(
+        txn.open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
+            .unwrap()
+            .len()
+            .unwrap(),
+        1
+    );
+    let namespace = redb::Database::open(paths.metadata_db()).unwrap();
+    let txn = namespace.begin_read().unwrap();
+    let rows = match txn.open_table(brain_metadata::tables::memory::MEMORIES_TABLE) {
+        Ok(table) => table.len().unwrap(),
+        Err(redb::TableError::TableDoesNotExist(_)) => 0,
+        Err(error) => panic!("{error}"),
+    };
+    assert_eq!(rows, 0, "no memory reaches the namespace store");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wal() {
     use super::super::{spawn_shard, DispatchError, ShardSpawnConfig};
     use brain_embed::Dispatcher;
@@ -1614,10 +1830,12 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
     forbidden.namespace = FOREIGN_NAMESPACE.into();
     assert!(dispatch(request.clone(), forbidden).await.is_err());
     let mut txn = request.clone();
+    // A transaction id never begun is refused before anything is embedded
+    // or buffered.
     txn.txn_id = Some([11; 16]);
     assert!(matches!(
         dispatch(txn, caller.clone()).await,
-        Err(DispatchError::Op(OpError::InvalidRequest(_)))
+        Err(DispatchError::Op(OpError::TxnNotFound))
     ));
     let mut derived = request.clone();
     derived.wait = WaitMode::Derived;
@@ -1651,10 +1869,7 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
     assert_eq!(inserted.session_id, request.session_id);
     assert_eq!(inserted.embedding_model_fp, embedder.fingerprint());
     assert!(inserted.has_active_schema);
-    assert_eq!(
-        inserted.pending_stages,
-        [StageKind::Extractor, StageKind::Hype]
-    );
+    assert_eq!(inserted.pending_stages, [StageKind::Extractor]);
     assert!(!inserted.was_deduplicated);
     assert!(inserted.trace.is_none());
     let DispatchOutcome::Single(ResponseBody::Encode(repeated)) =
@@ -1896,6 +2111,81 @@ fn only_a_missing_placement_is_refused_as_a_space_that_was_never_created() {
             OpError::NamespaceStorageUnavailable { detail } if detail == expected
         ));
     }
+}
+
+/// A space whose operation lane is full is backpressure for an operator
+/// write: it waits for the lane, and answers space write backpressure when it
+/// never frees.
+#[test]
+fn operator_writes_on_a_full_space_wait_and_answer_space_busy() {
+    use brain_storage::wal::payload::DerivationRequeueSelector;
+
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let namespace = fixture.namespace;
+        let space = fixture.first.space();
+        let memory = fixture.memory(1);
+        let holder = owner.clone();
+        let hold = move || {
+            let mut state = holder.owner.lock();
+            let ready = holder.ready_for(&mut state, namespace, space).unwrap();
+            ready
+                .resident
+                .try_acquire(ready.resident.identity())
+                .unwrap()
+        };
+        let held = glommio::executor().spawn_blocking(hold.clone()).await;
+        let error = owner
+            .clone()
+            .restore_memory(NAMESPACE.into(), space, memory)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                OpError::SpaceWriteBackpressure {
+                    cause: brain_ops::BackpressureCause::Busy,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(error.error_code(), brain_ops::error::ErrorCode::Overloaded);
+        drop(held);
+
+        let held = glommio::executor().spawn_blocking(hold.clone()).await;
+        glommio::spawn_local(async move {
+            glommio::timer::sleep(Duration::from_millis(50)).await;
+            drop(held);
+        })
+        .detach();
+        assert_eq!(
+            owner
+                .clone()
+                .restore_memory(NAMESPACE.into(), space, memory)
+                .await
+                .unwrap(),
+            brain_ops::AdminRestoreOutcome::NotFound
+        );
+
+        let held = glommio::executor().spawn_blocking(hold).await;
+        glommio::spawn_local(async move {
+            glommio::timer::sleep(Duration::from_millis(50)).await;
+            drop(held);
+        })
+        .detach();
+        assert_eq!(
+            owner
+                .clone()
+                .requeue_derivations(NAMESPACE.into(), space, DerivationRequeueSelector::All)
+                .await
+                .unwrap(),
+            SpaceRequeueOutcome::Requeued(SpaceRequeueReport::default())
+        );
+        assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+        owner.close().await;
+    });
 }
 
 #[test]
@@ -2248,4 +2538,387 @@ fn shared_resident_admission_canceled_pending_future_keeps_replay_obligation() {
         owner.clone().close().await;
         assert_eq!(owner.watermark.load(), 0);
     });
+}
+
+mod derivation {
+    use super::*;
+    use brain_metadata::{DerivedStatement, QualifiedName};
+    use brain_protocol::envelope::request::RequestBody;
+
+    const SUBJECT: [u8; 16] = [9; 16];
+
+    fn subject_caller(fixture: &Fixture, identity: SpaceIdentity) -> RequestCaller {
+        fixture.caller(identity, Some(SubjectId::from_bytes(SUBJECT)))
+    }
+
+    fn target(fixture: &Fixture, identity: SpaceIdentity) -> SpaceDerivationTarget {
+        SpaceDerivationTarget::new(fixture.namespace, identity.space())
+    }
+
+    async fn encode(
+        fixture: &Fixture,
+        owner: &Arc<SpaceOperations>,
+        drain: &flume::Receiver<WalAppendMessage>,
+        slot: u64,
+        lsn: u64,
+    ) {
+        let caller = subject_caller(fixture, fixture.first);
+        let request = RequestId::from([slot as u8; 16]);
+        let intent = fixture.intent(fixture.first, &caller, slot, request, 11);
+        let write = glommio::spawn_local(owner.clone().persist_encode(caller, intent));
+        let message = drain.recv_async().await.unwrap();
+        deliver(message, owner, Lsn(lsn));
+        write.await.unwrap();
+    }
+
+    async fn read(
+        owner: &Arc<SpaceOperations>,
+        caller: &RequestCaller,
+        body: RequestBody,
+    ) -> ResponseBody {
+        let read = brain_ops::NativeSpaceRead::prepare(caller, body).unwrap();
+        owner
+            .clone()
+            .read_space(caller.clone(), read)
+            .await
+            .unwrap()
+    }
+
+    async fn concept_type(owner: &Arc<SpaceOperations>, caller: &RequestCaller) -> u32 {
+        let ResponseBody::EntityTypeList(types) = read(
+            owner,
+            caller,
+            RequestBody::EntityTypeList(brain_protocol::EntityTypeListRequest { act_as: None }),
+        )
+        .await
+        else {
+            panic!("ENTITY_TYPE_LIST answers a type list");
+        };
+        types
+            .items
+            .iter()
+            .find(|item| item.type_qname.ends_with(":Concept"))
+            .unwrap_or_else(|| panic!("the generation resolves Concept: {:?}", types.items))
+            .entity_type_id
+    }
+
+    async fn entity_names(
+        owner: &Arc<SpaceOperations>,
+        caller: &RequestCaller,
+        entity_type_id: u32,
+    ) -> Vec<(EntityId, Option<String>)> {
+        let ResponseBody::EntityList(list) = read(
+            owner,
+            caller,
+            RequestBody::EntityList(brain_protocol::EntityListRequest {
+                entity_type_id,
+                name_prefix: String::new(),
+                mention_count_min: 0,
+                include_tombstoned: false,
+                include_merged: false,
+                limit: 100,
+                cursor: Vec::new(),
+                act_as: None,
+            }),
+        )
+        .await
+        else {
+            panic!("ENTITY_LIST answers an entity list");
+        };
+        list.items
+            .into_iter()
+            .map(|item| {
+                (
+                    EntityId::from(item.entity.entity_id),
+                    item.entity.canonical_name,
+                )
+            })
+            .collect()
+    }
+
+    fn extracted_graph() -> DerivationSettlement {
+        let entity = brain_metadata::DerivedEntity::new(
+            EntityId::new(),
+            QualifiedName::parse("brain:Organization-unknown").unwrap(),
+            "Acme Corporation".into(),
+            Vec::new(),
+            0.9,
+        )
+        .unwrap();
+        let statement = DerivedStatement::new(
+            StatementId::new(),
+            StatementKind::Fact,
+            DerivedNode::Derived(0),
+            QualifiedName::parse("test:located_in").unwrap(),
+            brain_metadata::DerivedObject::Text("Springfield".into()),
+            0.8,
+            ExtractorId::from(1),
+            false,
+            None,
+        )
+        .unwrap();
+        DerivationSettlement::Graph(
+            DerivedGraph::new(vec![entity], vec![statement], Vec::new()).unwrap(),
+        )
+    }
+
+    #[test]
+    fn derivation_commit_fills_the_space_graph_and_leaves_the_sibling_empty() {
+        let fixture = Fixture::new();
+        run_on_shard(move || async move {
+            let (owner, drain) = fixture.owner();
+            encode(&fixture, &owner, &drain, 1, 1).await;
+            let first = target(&fixture, fixture.first);
+            let limit = NonZeroUsize::new(4).unwrap();
+            assert_eq!(
+                owner.clone().derivation_targets(limit).await.unwrap(),
+                [first]
+            );
+
+            let inputs = owner.clone().derivation_inputs(first, limit).await.unwrap();
+            let [input] = inputs.as_slice() else {
+                panic!("one queued memory, got {}", inputs.len());
+            };
+            assert_eq!(input.memory_id(), fixture.memory(1));
+            assert_eq!(&**input.text(), TEXT);
+            assert_eq!(input.subject(), Some(SubjectId::from_bytes(SUBJECT)));
+            assert_eq!(input.namespace_name(), NAMESPACE);
+
+            let commit = glommio::spawn_local(owner.clone().commit_derivation(
+                first,
+                fixture.memory(1),
+                extracted_graph(),
+            ));
+            let message = drain.recv_async().await.unwrap();
+            let [record] = message.records.as_slice() else {
+                panic!("a derivation issues one WAL record");
+            };
+            assert_eq!(record.kind, WalRecordKind::SpaceDerivation);
+            deliver(message, &owner, Lsn(2));
+            let committed = commit.await.unwrap();
+            assert_eq!(committed.counts().entities, 1);
+            assert_eq!(committed.counts().statements, 1);
+            let documents = committed.into_documents();
+            assert_eq!(documents.len(), 1);
+            assert_eq!(documents[0].subject_name, "Acme Corporation");
+            assert_eq!(owner.watermark.load(), 2);
+
+            let caller = subject_caller(&fixture, fixture.first);
+            let concept = concept_type(&owner, &caller).await;
+            let names = entity_names(&owner, &caller, concept).await;
+            assert_eq!(names.len(), 1, "{names:?}");
+            assert_eq!(names[0].1.as_deref(), Some("Acme Corporation"));
+            let sibling = subject_caller(&fixture, fixture.sibling);
+            assert!(entity_names(&owner, &sibling, concept).await.is_empty());
+
+            // The drained space reports no input and loses its hint.
+            assert!(owner
+                .clone()
+                .derivation_inputs(first, limit)
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(owner
+                .clone()
+                .derivation_targets(limit)
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+            owner.close().await;
+        });
+    }
+
+    #[test]
+    fn derivation_targets_reload_the_durable_hint_after_restart() {
+        let fixture = Fixture::new();
+        run_on_shard(move || async move {
+            let (owner, drain) = fixture.owner();
+            encode(&fixture, &owner, &drain, 1, 1).await;
+            owner.close().await;
+            let (reopened, _drain) = fixture.owner();
+            let limit = NonZeroUsize::new(4).unwrap();
+            assert_eq!(
+                reopened.clone().derivation_targets(limit).await.unwrap(),
+                [target(&fixture, fixture.first)]
+            );
+            reopened.close().await;
+        });
+    }
+
+    #[test]
+    fn derivation_backlog_counts_queued_memories_through_restart() {
+        let fixture = Fixture::new();
+        run_on_shard(move || async move {
+            let (owner, drain) = fixture.owner();
+            assert_eq!(owner.derivation_backlog().depth(), 0);
+            encode(&fixture, &owner, &drain, 1, 1).await;
+            encode(&fixture, &owner, &drain, 2, 2).await;
+            assert_eq!(owner.derivation_backlog().depth(), 2);
+            owner.close().await;
+
+            let (reopened, drain) = fixture.owner();
+            assert_eq!(reopened.derivation_backlog().depth(), 0);
+            let rebuild = Arc::clone(&reopened);
+            glommio::executor()
+                .spawn_blocking(move || rebuild.rebuild_derivation_backlog())
+                .await;
+            assert_eq!(reopened.derivation_backlog().depth(), 2);
+            assert!(reopened.derivation_backlog().complete());
+
+            let first = target(&fixture, fixture.first);
+            let commit = glommio::spawn_local(reopened.clone().commit_derivation(
+                first,
+                fixture.memory(1),
+                extracted_graph(),
+            ));
+            let message = drain.recv_async().await.unwrap();
+            deliver(message, &reopened, Lsn(3));
+            commit.await.unwrap();
+            assert_eq!(reopened.derivation_backlog().depth(), 1);
+            reopened.close().await;
+        });
+    }
+
+    #[test]
+    fn derivation_is_busy_while_a_claim_is_pending() {
+        let fixture = Fixture::new();
+        run_on_shard(move || async move {
+            let (owner, drain) = fixture.owner();
+            encode(&fixture, &owner, &drain, 1, 1).await;
+            let creator = subject_caller(&fixture, fixture.first);
+            let concept = concept_type(&owner, &creator).await;
+            let create = glommio::spawn_local(owner.clone().write_graph(
+                creator,
+                RequestBody::EntityCreate(brain_protocol::EntityCreateRequest {
+                    entity_type_id: concept,
+                    canonical_name: "Bob Smith".into(),
+                    aliases: Vec::new(),
+                    attributes_blob: Vec::new(),
+                    session_id: 0,
+                    request_id: [4; 16],
+                    act_as: None,
+                }),
+            ));
+            deliver(drain.recv_async().await.unwrap(), &owner, Lsn(2));
+            let ResponseBody::EntityCreate(subject) = create.await.unwrap() else {
+                panic!("ENTITY_CREATE answers an entity id");
+            };
+            let caller = fixture.caller(fixture.first, None);
+            let claim = RequestBody::StatementCreate(brain_protocol::StatementCreateRequest {
+                kind: brain_protocol::StatementKindWire::Fact,
+                subject: subject.entity_id,
+                predicate: "test:predicate".into(),
+                object: brain_protocol::StatementObjectWire::Value(
+                    brain_protocol::StatementValueWire::Text("value".into()),
+                ),
+                confidence: 0.9,
+                evidence: brain_protocol::EvidenceRefWire::Inline(vec![fixture
+                    .memory(1)
+                    .to_be_bytes()]),
+                extractor_id: 0,
+                valid_from_unix_nanos: 0,
+                valid_to_unix_nanos: 0,
+                event_at_unix_nanos: 0,
+                schema_version: 0,
+                session_id: 0,
+                request_id: [3; 16],
+                act_as: None,
+            });
+            let write = glommio::spawn_local(owner.clone().write_claim(caller, claim));
+            let message = drain.recv_async().await.unwrap();
+            let first = target(&fixture, fixture.first);
+            let limit = NonZeroUsize::new(4).unwrap();
+            assert!(matches!(
+                owner.clone().derivation_targets(limit).await,
+                Err(SpaceDerivationPortError::Busy)
+            ));
+            assert!(matches!(
+                owner.clone().derivation_inputs(first, limit).await,
+                Err(SpaceDerivationPortError::Busy)
+            ));
+            assert!(matches!(
+                owner
+                    .clone()
+                    .commit_derivation(first, fixture.memory(1), extracted_graph())
+                    .await,
+                Err(SpaceDerivationPortError::Busy)
+            ));
+            deliver(message, &owner, Lsn(3));
+            write.await.unwrap();
+            assert_eq!(
+                owner.clone().derivation_targets(limit).await.unwrap(),
+                [first]
+            );
+            owner.close().await;
+        });
+    }
+
+    #[test]
+    fn derivation_of_entity_create_is_idempotent_and_read_back() {
+        let fixture = Fixture::new();
+        run_on_shard(move || async move {
+            let (owner, drain) = fixture.owner();
+            let caller = subject_caller(&fixture, fixture.first);
+            let concept = concept_type(&owner, &caller).await;
+            let create = |name: &str| {
+                RequestBody::EntityCreate(brain_protocol::EntityCreateRequest {
+                    entity_type_id: concept,
+                    canonical_name: name.into(),
+                    aliases: Vec::new(),
+                    attributes_blob: Vec::new(),
+                    session_id: 0,
+                    request_id: [4; 16],
+                    act_as: None,
+                })
+            };
+            let write = glommio::spawn_local(
+                owner
+                    .clone()
+                    .write_graph(caller.clone(), create("Bob Smith")),
+            );
+            let message = drain.recv_async().await.unwrap();
+            deliver(message, &owner, Lsn(1));
+            let ResponseBody::EntityCreate(created) = write.await.unwrap() else {
+                panic!("ENTITY_CREATE answers an entity id");
+            };
+            let ResponseBody::EntityCreate(repeat) = owner
+                .clone()
+                .write_graph(caller.clone(), create("Bob Smith"))
+                .await
+                .unwrap()
+            else {
+                panic!("a repeated ENTITY_CREATE answers an entity id");
+            };
+            assert_eq!(repeat.entity_id, created.entity_id);
+            assert!(matches!(
+                owner
+                    .clone()
+                    .write_graph(caller.clone(), create("Alice"))
+                    .await,
+                Err(OpError::Conflict(_))
+            ));
+            assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+            let names = entity_names(&owner, &caller, concept).await;
+            assert_eq!(
+                names,
+                [(EntityId::from(created.entity_id), Some("Bob Smith".into()))]
+            );
+            let sibling = subject_caller(&fixture, fixture.sibling);
+            assert!(entity_names(&owner, &sibling, concept).await.is_empty());
+
+            // Without a subject no graph row can be sealed.
+            let anonymous = fixture.caller(fixture.first, None);
+            let mut refused = create("Carol");
+            if let RequestBody::EntityCreate(request) = &mut refused {
+                request.request_id = [5; 16];
+            }
+            assert!(matches!(
+                owner.clone().write_graph(anonymous, refused).await,
+                Err(OpError::InvalidRequest(_))
+            ));
+            assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+            owner.close().await;
+        });
+    }
 }

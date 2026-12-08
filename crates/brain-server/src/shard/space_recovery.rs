@@ -7,12 +7,18 @@ use std::sync::Arc;
 use brain_core::{NamespaceId, SubjectId};
 use brain_crypto::GenerationBindingId;
 use brain_metadata::{
-    commit_space_claim, read_space_claim_receipt, read_space_encode_receipt,
+    commit_space_claim, commit_space_derivation, read_space_claim_receipt,
+    read_space_derivation_receipt, read_space_encode_receipt,
     recovery::memory::{SpaceRangeRefusal, SpaceTransactionEffects},
     select_active_space,
-    tables::{memory::MEMORIES_TABLE, statement::STATEMENTS_TABLE},
-    GenerationRootKeys, MetadataDb, PlacementState, PublishedSpaceRecords, SpaceClaim,
-    SpaceClaimCorruption, SpaceClaimError, SpaceEncodeReceipt, SpacePlacement, SpaceRepairIntent,
+    tables::{
+        extraction_queue::EXTRACTION_QUEUE_TABLE, memory::MEMORIES_TABLE,
+        statement::STATEMENTS_TABLE,
+    },
+    DerivationOrigin, EntityOpError, ExtractionQueueError, GenerationRootKeys, MentionKeyError,
+    MetadataDb, PlacementState, PredicateOpError, PublishedSpaceRecords, RelationOpError,
+    RelationTypeOpError, SpaceClaim, SpaceClaimCorruption, SpaceClaimError, SpaceDerivation,
+    SpaceDerivationError, SpaceEncodeReceipt, SpacePlacement, SpaceRepairIntent,
     SpaceRepairJournal, SpaceRepairJournalError, SpaceRepairTarget, SubjectDataKeys,
 };
 use brain_planner::executor::context::NamespaceStores;
@@ -23,8 +29,8 @@ use brain_storage::recovery::{
 };
 use brain_storage::wal::{
     payload::{
-        SpaceClaimPayload, SpaceEncodePayload, SpaceTransactionOperationPayload,
-        SpaceTransactionPayload,
+        SpaceClaimPayload, SpaceDerivationOrigin, SpaceDerivationPayload, SpaceEncodePayload,
+        SpaceTransactionOperationPayload, SpaceTransactionPayload,
     },
     record::Lsn,
     WalReader,
@@ -302,6 +308,22 @@ impl SpaceRecovery {
             .apply_claim(lsn, record)
     }
 
+    /// Replays one derivation into the generation that owns it, through the
+    /// same apply as the live owner. The record's local namespace owns it.
+    pub fn apply_derivation(
+        &self,
+        stores: &NamespaceStores,
+        lsn: Lsn,
+        record: &SpaceDerivationPayload,
+    ) -> Result<(), MetadataSinkError> {
+        self.ensure_owner(stores, record.identity(), record.local_namespace(), lsn)?;
+        let mut current = self.current.borrow_mut();
+        current
+            .as_mut()
+            .expect("ensure_owner installs the exact generation")
+            .apply_derivation(lsn, record)
+    }
+
     fn ensure_owner(
         &self,
         stores: &NamespaceStores,
@@ -459,17 +481,22 @@ impl ReplayGeneration {
             record.request_id(),
         )
         .map_err(|error| self.claim_refusal(lsn, error))?;
+        let stored = receipt
+            .filter(|receipt| {
+                receipt.request_digest() == record.request_hash()
+                    && receipt.statement_id() == record.claim().statement_id()
+                    && receipt.lsn() == lsn
+            })
+            .map(|receipt| receipt.stored_statement_id());
         let statements = txn.open_table(STATEMENTS_TABLE).map_err(unavailable)?;
-        let row_present = statements
-            .get(&record.claim().statement_id().to_bytes())
-            .map_err(unavailable)?
-            .is_some();
-        let matches = receipt.is_some_and(|receipt| {
-            receipt.request_digest() == record.request_hash()
-                && receipt.statement_id() == record.claim().statement_id()
-                && receipt.lsn() == lsn
-        });
-        if !matches || !row_present {
+        let row_present = match stored {
+            Some(stored) => statements
+                .get(&stored.to_bytes())
+                .map_err(unavailable)?
+                .is_some(),
+            None => false,
+        };
+        if !row_present {
             return Err(scope(format!(
                 "pending repair requires exact committed claim evidence in generation {} at lsn {}",
                 self.pin.identity().generation(),
@@ -504,6 +531,80 @@ impl ReplayGeneration {
             | SpaceClaimError::EvidenceNotFound(_) => MetadataSinkError::Corruption(detail),
             _ => MetadataSinkError::ScopeMismatch(detail),
         }
+    }
+
+    /// Opens the sealed body under this generation's entity keys and commits
+    /// it at the record's LSN. Under a pending repair the committed receipt is
+    /// verified instead, and nothing is written.
+    fn apply_derivation(
+        &mut self,
+        lsn: Lsn,
+        record: &SpaceDerivationPayload,
+    ) -> Result<(), MetadataSinkError> {
+        if let Some(ceiling) = self.verify_through {
+            if lsn.raw() > ceiling.raw() {
+                return Err(scope("WAL record exceeds its pending space repair ceiling"));
+            }
+            return self.verify_derivation(lsn, record);
+        }
+        let identity = self.pin.identity();
+        let refused = |error| derivation_refusal(identity, lsn, error);
+        let (keystore, ring) = self.custody.parts_mut();
+        let root = GenerationRootKeys::new(identity, keystore, ring).map_err(scope)?;
+        let keys = root.entity_keys(self.binding).map_err(scope)?;
+        let derivation = SpaceDerivation::open(
+            identity,
+            self.namespace,
+            derivation_origin(record.origin()),
+            record.subject().map(SubjectId::from_bytes),
+            record.derived_at_unix_nanos(),
+            record.sealed_body(),
+            &keys,
+        )
+        .map_err(refused)?;
+        let txn = self.db.write_txn().map_err(unavailable)?;
+        self.pin
+            .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
+        commit_space_derivation(txn, &derivation, &keys, lsn).map_err(refused)?;
+        Ok(())
+    }
+
+    /// A derivation inside a pending repair must already hold its receipt at
+    /// the record's LSN, and an extraction origin's queue row must be settled.
+    fn verify_derivation(
+        &self,
+        lsn: Lsn,
+        record: &SpaceDerivationPayload,
+    ) -> Result<(), MetadataSinkError> {
+        let identity = self.pin.identity();
+        let origin = derivation_origin(record.origin());
+        let txn = self.db.read_txn().map_err(unavailable)?;
+        let receipt = read_space_derivation_receipt(&txn, identity, origin)
+            .map_err(|error| derivation_refusal(identity, lsn, error))?;
+        let queue_settled = match origin {
+            DerivationOrigin::Extraction { memory_id } => {
+                match txn.open_table(EXTRACTION_QUEUE_TABLE) {
+                    Ok(queue) => queue
+                        .get(memory_id.to_be_bytes())
+                        .map_err(unavailable)?
+                        .is_none(),
+                    Err(redb::TableError::TableDoesNotExist(_)) => true,
+                    Err(error) => return Err(unavailable(error)),
+                }
+            }
+            DerivationOrigin::Request { .. } => true,
+        };
+        let matches = receipt.is_some_and(|receipt| {
+            receipt.identity() == identity && receipt.origin() == origin && receipt.lsn() == lsn
+        });
+        if !matches || !queue_settled {
+            return Err(scope(format!(
+                "pending repair requires exact committed derivation evidence in generation {} at lsn {}",
+                identity.generation(),
+                lsn.raw()
+            )));
+        }
+        Ok(())
     }
 
     fn apply_transaction(
@@ -627,6 +728,79 @@ impl ReplayGeneration {
             ));
         }
         Ok(())
+    }
+}
+
+fn derivation_origin(origin: SpaceDerivationOrigin) -> DerivationOrigin {
+    match origin {
+        SpaceDerivationOrigin::Extraction { memory_id } => {
+            DerivationOrigin::Extraction { memory_id }
+        }
+        SpaceDerivationOrigin::Request {
+            request_id,
+            request_hash,
+        } => DerivationOrigin::Request {
+            request_id,
+            request_digest: request_hash,
+        },
+    }
+}
+
+/// Storage faults are transient. A record the generation cannot apply as
+/// written (a conflicting repeat, a missing entity or evidence memory, an
+/// unreadable body) is corruption. A record whose keys are gone or whose
+/// contents are invalid for this owner does not belong to it.
+fn derivation_refusal(
+    identity: brain_storage::SpaceIdentity,
+    lsn: Lsn,
+    error: SpaceDerivationError,
+) -> MetadataSinkError {
+    let detail = format!(
+        "space derivation at lsn {} refused by generation {}: {error}",
+        lsn.raw(),
+        identity.generation()
+    );
+    match error {
+        SpaceDerivationError::Table(_)
+        | SpaceDerivationError::Storage(_)
+        | SpaceDerivationError::Commit(_)
+        | SpaceDerivationError::Queue(
+            ExtractionQueueError::Storage(_) | ExtractionQueueError::Table(_),
+        )
+        | SpaceDerivationError::Entity(EntityOpError::Storage(_) | EntityOpError::Table(_))
+        | SpaceDerivationError::Statement(
+            brain_metadata::statement::StatementOpError::Storage(_)
+            | brain_metadata::statement::StatementOpError::Table(_),
+        )
+        | SpaceDerivationError::Relation(RelationOpError::Storage(_) | RelationOpError::Table(_))
+        | SpaceDerivationError::Predicate(
+            PredicateOpError::Storage(_) | PredicateOpError::Table(_),
+        )
+        | SpaceDerivationError::RelationType(
+            RelationTypeOpError::Storage(_) | RelationTypeOpError::Table(_),
+        )
+        | SpaceDerivationError::Edge(
+            brain_metadata::tables::edge::EdgeOpError::Storage(_)
+            | brain_metadata::tables::edge::EdgeOpError::Table(_),
+        ) => MetadataSinkError::Transient(detail),
+        SpaceDerivationError::Seal(
+            MentionKeyError::NoSubjectKey
+            | MentionKeyError::NoSpaceKey
+            | MentionKeyError::KnowledgeBaseSubject
+            | MentionKeyError::SubjectScopeMismatch,
+        )
+        | SpaceDerivationError::Invalid(_)
+        | SpaceDerivationError::MissingLsn => MetadataSinkError::ScopeMismatch(detail),
+        SpaceDerivationError::Seal(_)
+        | SpaceDerivationError::Corruption(_)
+        | SpaceDerivationError::EvidenceNotFound(_)
+        | SpaceDerivationError::EntityNotFound(_)
+        | SpaceDerivationError::Entity(_)
+        | SpaceDerivationError::Statement(_)
+        | SpaceDerivationError::Relation(_)
+        | SpaceDerivationError::Predicate(_)
+        | SpaceDerivationError::RelationType(_)
+        | SpaceDerivationError::Edge(_) => MetadataSinkError::Corruption(detail),
     }
 }
 
@@ -1930,6 +2104,41 @@ mod tests {
     const CLAIM_REQUEST: RequestId = RequestId(uuid::Uuid::from_bytes([0x31; 16]));
     const CLAIM_DIGEST: [u8; 32] = [0x32; 32];
     const CLAIM_LSN: Lsn = Lsn(2);
+    /// The claim subject every claim fixture creates in its space.
+    const CLAIM_SUBJECT: brain_core::EntityId = brain_core::EntityId::from_bytes([0x33; 16]);
+
+    /// Seeds the fixture target with its first encode and the claim subject.
+    fn seed_claim_target(
+        fixture: &Fixture,
+        payload: &SpaceEncodePayload,
+    ) -> (MetadataDb, PublishedSpaceRecords) {
+        let (db, pin) = seed_fixture_target(fixture, payload);
+        let scope = brain_metadata::RowScope::from_bytes(
+            fixture.namespace.raw(),
+            payload.identity().space().into(),
+        );
+        let entity = brain_core::Entity::new_active(
+            CLAIM_SUBJECT,
+            brain_core::EntityType::PERSON_ID,
+            "priya".to_owned(),
+            brain_metadata::normalize_name("priya"),
+            1,
+        );
+        let txn = db.write_txn().unwrap();
+        brain_metadata::entity::ops::entity_put_named(
+            &txn,
+            &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+            scope,
+            &entity,
+            Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+            brain_core::SessionId::DEFAULT,
+            fixture.memory(),
+            0,
+        )
+        .unwrap();
+        txn.commit().unwrap();
+        (db, pin)
+    }
 
     fn claim_payload(
         fixture: &Fixture,
@@ -1937,10 +2146,20 @@ mod tests {
         statement_id: brain_core::StatementId,
         digest: [u8; 32],
     ) -> SpaceClaimPayload {
+        request_claim_payload(fixture, identity, CLAIM_REQUEST, statement_id, digest)
+    }
+
+    fn request_claim_payload(
+        fixture: &Fixture,
+        identity: SpaceIdentity,
+        request_id: RequestId,
+        statement_id: brain_core::StatementId,
+        digest: [u8; 32],
+    ) -> SpaceClaimPayload {
         let claim = brain_storage::wal::payload::SpaceClaim::new(
             statement_id,
             brain_core::StatementKind::Fact,
-            [0x33; 16],
+            CLAIM_SUBJECT.to_bytes(),
             "facts:likes".into(),
             brain_core::StatementObject::Value(brain_core::StatementValue::Text("tea".into())),
             0.8,
@@ -1954,7 +2173,7 @@ mod tests {
             brain_storage::wal::payload::ClaimWriter::new(2, 7, 9, None, None).unwrap(),
         )
         .unwrap();
-        SpaceClaimPayload::new(identity, CLAIM_REQUEST, digest, 12, claim).unwrap()
+        SpaceClaimPayload::new(identity, request_id, digest, 12, claim).unwrap()
     }
 
     fn commit_claim(db: &MetadataDb, fixture: &Fixture, payload: &SpaceClaimPayload, lsn: Lsn) {
@@ -1989,13 +2208,64 @@ mod tests {
         let identity = encode.identity();
         let statement = brain_core::StatementId::new();
         let claim = claim_payload(&fixture, identity, statement, CLAIM_DIGEST);
-        let (db, pin) = seed_fixture_target(&fixture, &encode);
+        let (db, pin) = seed_claim_target(&fixture, &encode);
         commit_claim(&db, &fixture, &claim, CLAIM_LSN);
         drop((db, pin));
         fixture.write_wal(vec![encode.wal_record(), claim.wal_record()]);
         let before = committed_claim_state(&fixture, identity);
         assert_eq!(before.0, vec![statement.to_bytes()]);
         record_intent(&fixture, CLAIM_LSN);
+        kill_with_open_records(&fixture, None);
+
+        assert_pending_transaction_resolved(&fixture, 1).await;
+
+        assert_eq!(
+            committed_claim_state(&fixture, identity),
+            before,
+            "verification applies nothing again"
+        );
+    }
+
+    #[tokio::test]
+    async fn claim_replay_verifies_pending_repair_of_a_folded_claim() {
+        let fixture = Fixture::new();
+        let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+        let identity = encode.identity();
+        let first_statement = brain_core::StatementId::new();
+        let first = request_claim_payload(
+            &fixture,
+            identity,
+            RequestId(uuid::Uuid::from_bytes([0x35; 16])),
+            first_statement,
+            [0x36; 32],
+        );
+        let folded = claim_payload(
+            &fixture,
+            identity,
+            brain_core::StatementId::new(),
+            CLAIM_DIGEST,
+        );
+        let folded_lsn = Lsn(CLAIM_LSN.raw() + 1);
+        let (db, pin) = seed_claim_target(&fixture, &encode);
+        commit_claim(&db, &fixture, &first, CLAIM_LSN);
+        commit_claim(&db, &fixture, &folded, folded_lsn);
+        drop((db, pin));
+        fixture.write_wal(vec![
+            encode.wal_record(),
+            first.wal_record(),
+            folded.wal_record(),
+        ]);
+        let before = committed_claim_state(&fixture, identity);
+        assert_eq!(before.0, vec![first_statement.to_bytes()]);
+        assert_eq!(
+            before
+                .1
+                .as_ref()
+                .map(|receipt| receipt.stored_statement_id()),
+            Some(first_statement),
+            "the repeated claim folds into the first"
+        );
+        record_intent(&fixture, folded_lsn);
         kill_with_open_records(&fixture, None);
 
         assert_pending_transaction_resolved(&fixture, 1).await;
@@ -2028,7 +2298,7 @@ mod tests {
             };
             let committed =
                 claim_payload(&fixture, identity, committed_statement, committed_digest);
-            let (db, pin) = seed_fixture_target(&fixture, &encode);
+            let (db, pin) = seed_claim_target(&fixture, &encode);
             commit_claim(&db, &fixture, &committed, committed_lsn);
             drop((db, pin));
             fixture.write_wal(vec![encode.wal_record(), wal_claim.wal_record()]);
@@ -3238,5 +3508,277 @@ mod tests {
             pin.open_clean_pinned(CACHE),
             Err(SpaceRecordsError::RepairRequired)
         ));
+    }
+
+    mod derivation {
+        use brain_core::{ExtractorId, StatementId, StatementKind};
+        use brain_metadata::{
+            apply_space_derivation_in_txn, DerivationSettlement, DerivedGraph, DerivedNode,
+            DerivedObject, DerivedStatement, EntityKeys, QualifiedName, SpaceDerivationOutcome,
+            SpaceDerivationReceipt,
+        };
+
+        use super::*;
+
+        const DERIVED_AT: u64 = 40;
+        const DERIVATION_LSN: Lsn = Lsn(2);
+
+        /// Runs `f` against the target generation's records and entity keys.
+        fn with_generation<T>(
+            fixture: &Fixture,
+            f: impl FnOnce(SpaceIdentity, &MetadataDb, &dyn EntityKeys) -> T,
+        ) -> T {
+            let control = MetadataDb::open(fixture.paths.metadata_db()).unwrap();
+            let mut generation = fixture
+                .custody
+                .open_generation_custody_existing(&fixture.paths)
+                .unwrap();
+            let (keystore, ring) = generation.parts_mut();
+            let selected = select_active_space(
+                &control,
+                &fixture.catalog,
+                fixture.namespace,
+                SpaceId::from([DIRTY_TARGET; 16]),
+                keystore,
+                ring,
+                LIMIT,
+            )
+            .unwrap();
+            let placement = selected.placement();
+            let PlacementState::Active(evidence) = placement.state() else {
+                panic!("published fixture must have active placement");
+            };
+            let binding = GenerationBindingId::from_bytes(evidence.key_binding()).unwrap();
+            let identity = placement.intent().identity();
+            let (db, _pin) = selected.pin().unwrap().open_clean_pinned(CACHE).unwrap();
+            let root = GenerationRootKeys::new(identity, keystore, ring).unwrap();
+            let keys = root.entity_keys(binding).unwrap();
+            f(identity, &db, &keys)
+        }
+
+        fn derivation(fixture: &Fixture, identity: SpaceIdentity, text: &str) -> SpaceDerivation {
+            let statement = DerivedStatement::new(
+                StatementId::from_bytes([0x52; 16]),
+                StatementKind::Event,
+                DerivedNode::Memory,
+                QualifiedName::parse("replay:met").unwrap(),
+                DerivedObject::Text(text.into()),
+                0.7,
+                ExtractorId::from(3),
+                false,
+                Some(30),
+            )
+            .unwrap();
+            SpaceDerivation::new(
+                identity,
+                fixture.namespace,
+                DerivationOrigin::Extraction {
+                    memory_id: fixture.memory(),
+                },
+                None,
+                SessionId(2),
+                DERIVED_AT,
+                DerivationSettlement::Graph(
+                    DerivedGraph::new(Vec::new(), vec![statement], Vec::new()).unwrap(),
+                ),
+            )
+            .unwrap()
+        }
+
+        /// The WAL record the live owner would append for `text`.
+        fn derivation_payload(fixture: &Fixture, text: &str) -> SpaceDerivationPayload {
+            with_generation(fixture, |identity, _, keys| {
+                let sealed = derivation(fixture, identity, text).seal_body(keys).unwrap();
+                SpaceDerivationPayload::new(
+                    identity,
+                    fixture.namespace,
+                    SpaceDerivationOrigin::Extraction {
+                        memory_id: fixture.memory(),
+                    },
+                    None,
+                    DERIVED_AT,
+                    sealed,
+                )
+                .unwrap()
+            })
+        }
+
+        /// A target generation holding one encoded memory at LSN 1, with its
+        /// extraction queue row pending.
+        fn seeded() -> Fixture {
+            let fixture = Fixture::new();
+            let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+            drop(seed_fixture_target(&fixture, &encode));
+            fixture
+        }
+
+        fn replay(
+            fixture: &Fixture,
+            pending: Option<SpaceRepairIntent>,
+            lsn: Lsn,
+            record: &SpaceDerivationPayload,
+        ) -> Result<(), MetadataSinkError> {
+            let shared = Arc::new(MetadataDb::open(fixture.layout.metadata_db()).unwrap());
+            let stores = NamespaceStores::try_new(shared, &fixture.root.path().join("0")).unwrap();
+            let recovery = SpaceRecovery::new(fixture.custody.clone(), pending);
+            recovery.apply_derivation(&stores, lsn, record)
+        }
+
+        #[derive(Debug, PartialEq)]
+        struct DerivedState {
+            statements: Vec<[u8; 16]>,
+            queued: bool,
+            receipt: Option<SpaceDerivationReceipt>,
+        }
+
+        fn derived_state(fixture: &Fixture) -> DerivedState {
+            let memory = fixture.memory();
+            with_generation(fixture, |identity, db, _| {
+                let txn = db.read_txn().unwrap();
+                let statements = txn
+                    .open_table(STATEMENTS_TABLE)
+                    .map(|table| {
+                        table
+                            .iter()
+                            .unwrap()
+                            .map(|row| row.unwrap().0.value())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let queued = txn
+                    .open_table(EXTRACTION_QUEUE_TABLE)
+                    .unwrap()
+                    .get(memory.to_be_bytes())
+                    .unwrap()
+                    .is_some();
+                let receipt = read_space_derivation_receipt(
+                    &txn,
+                    identity,
+                    DerivationOrigin::Extraction { memory_id: memory },
+                )
+                .unwrap();
+                DerivedState {
+                    statements,
+                    queued,
+                    receipt,
+                }
+            })
+        }
+
+        #[test]
+        fn derivation_replay_applies_once() {
+            let fixture = seeded();
+            let record = derivation_payload(&fixture, "a meeting");
+            let before = derived_state(&fixture);
+            assert!(before.queued, "the encoded memory awaits derivation");
+            assert_eq!(before.receipt, None);
+
+            replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
+            let applied = derived_state(&fixture);
+            assert_eq!(applied.statements.len(), 1);
+            assert!(!applied.queued, "the queue row settles with the derivation");
+            let receipt = applied.receipt.expect("replay writes the receipt");
+            assert_eq!(receipt.lsn(), DERIVATION_LSN);
+            assert_eq!(receipt.counts().statements, 1);
+            assert!(!receipt.is_stale());
+
+            replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
+            assert_eq!(
+                derived_state(&fixture),
+                applied,
+                "a second replay writes nothing"
+            );
+        }
+
+        #[test]
+        fn derivation_replay_repeat_is_exact_repeat() {
+            let fixture = seeded();
+            let record = derivation_payload(&fixture, "a meeting");
+            replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
+            let committed = derived_state(&fixture).receipt.unwrap();
+
+            let outcome = with_generation(&fixture, |identity, db, keys| {
+                let txn = db.write_txn().unwrap();
+                let applied = apply_space_derivation_in_txn(
+                    &txn,
+                    &derivation(&fixture, identity, "a meeting"),
+                    keys,
+                    Lsn(5),
+                )
+                .unwrap();
+                *applied.outcome()
+            });
+            assert_eq!(outcome, SpaceDerivationOutcome::ExactRepeat(committed));
+        }
+
+        #[test]
+        fn derivation_replay_conflicting_digest_is_corruption() {
+            let fixture = seeded();
+            let record = derivation_payload(&fixture, "a meeting");
+            replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
+            let applied = derived_state(&fixture);
+
+            let conflicting = derivation_payload(&fixture, "a different meeting");
+            let refused = replay(&fixture, None, Lsn(3), &conflicting).unwrap_err();
+            assert!(
+                matches!(
+                    &refused,
+                    MetadataSinkError::Corruption(detail)
+                        if detail.contains("repeated with different content")
+                ),
+                "{refused:?}"
+            );
+            assert_eq!(
+                derived_state(&fixture),
+                applied,
+                "a refusal commits nothing"
+            );
+        }
+
+        #[test]
+        fn derivation_replay_verifies_pending_repair() {
+            let fixture = seeded();
+            let record = derivation_payload(&fixture, "a meeting");
+            replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
+            let committed = derived_state(&fixture);
+            let intent = record_intent(&fixture, DERIVATION_LSN);
+
+            replay(&fixture, Some(intent), DERIVATION_LSN, &record).unwrap();
+            assert_eq!(
+                derived_state(&fixture),
+                committed,
+                "verification applies nothing again"
+            );
+
+            let refused = replay(&fixture, Some(intent), Lsn(1), &record).unwrap_err();
+            let identity = committed.receipt.unwrap().identity();
+            let expected = format!(
+                "pending repair requires exact committed derivation evidence in generation {} at lsn 1",
+                identity.generation()
+            );
+            assert!(
+                matches!(&refused, MetadataSinkError::ScopeMismatch(detail) if *detail == expected),
+                "{refused:?}"
+            );
+        }
+
+        #[test]
+        fn derivation_replay_refuses_an_unsettled_pending_repair() {
+            let fixture = seeded();
+            let record = derivation_payload(&fixture, "a meeting");
+            let before = derived_state(&fixture);
+            let intent = record_intent(&fixture, DERIVATION_LSN);
+            let refused = replay(&fixture, Some(intent), DERIVATION_LSN, &record).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::ScopeMismatch(detail)
+                    if detail.starts_with("pending repair requires exact committed derivation evidence")),
+                "{refused:?}"
+            );
+            assert_eq!(
+                derived_state(&fixture),
+                before,
+                "verification writes nothing"
+            );
+        }
     }
 }

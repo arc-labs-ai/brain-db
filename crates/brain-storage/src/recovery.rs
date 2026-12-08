@@ -189,6 +189,17 @@ pub trait RecoverySinks {
         ))
     }
 
+    /// Commit one space derivation through its exact generation owner.
+    fn apply_space_derivation(
+        &self,
+        _lsn: crate::wal::record::Lsn,
+        _record: &crate::wal::payload::SpaceDerivationPayload,
+    ) -> Result<(), MetadataSinkError> {
+        Err(MetadataSinkError::ScopeMismatch(
+            "exact space derivation recovery owner is unavailable".into(),
+        ))
+    }
+
     /// The store that owns `namespace`'s rows — the one a tenant read of that
     /// namespace resolves through.
     ///
@@ -536,6 +547,16 @@ pub enum RecoveryError {
         source: crate::wal::payload::SpaceClaimPayloadError,
     },
 
+    #[error("space derivation at LSN {lsn} has an invalid WAL envelope")]
+    InvalidSpaceDerivationEnvelope { lsn: u64 },
+
+    #[error("space derivation decode error at LSN {lsn}: {source}")]
+    SpaceDerivationDecode {
+        lsn: u64,
+        #[source]
+        source: crate::wal::payload::SpaceDerivationPayloadError,
+    },
+
     #[error("WAL starts at LSN {found}, past the first unresolved LSN {expected}")]
     MissingReplayPrefix { expected: u64, found: u64 },
 
@@ -857,6 +878,31 @@ pub fn recover(
             }
             sinks
                 .apply_space_claim(record.lsn, &payload)
+                .map_err(|source| RecoveryError::SinkError { lsn, source })?;
+            records_replayed += 1;
+            advance_tail(
+                &reader,
+                lsn,
+                &mut last_good_lsn,
+                &mut good_tail_offset,
+                &mut good_tail_segment_seq,
+            );
+            continue;
+        }
+
+        if record.kind == crate::wal::kinds::WalRecordKind::SpaceDerivation {
+            use crate::wal::payload::SpaceDerivationPayload;
+
+            if active_txn.is_some() || record.flags != 0 {
+                return Err(RecoveryError::InvalidSpaceDerivationEnvelope { lsn });
+            }
+            let payload = SpaceDerivationPayload::decode(&record.payload)
+                .map_err(|source| RecoveryError::SpaceDerivationDecode { lsn, source })?;
+            if payload.identity().space().0.as_u128() as u64 != record.space_id_lo64 {
+                return Err(RecoveryError::InvalidSpaceDerivationEnvelope { lsn });
+            }
+            sinks
+                .apply_space_derivation(record.lsn, &payload)
                 .map_err(|source| RecoveryError::SinkError { lsn, source })?;
             records_replayed += 1;
             advance_tail(
@@ -1444,6 +1490,8 @@ mod tests {
         exact: std::cell::RefCell<Vec<u64>>,
         exact_transactions: std::cell::RefCell<Vec<(u64, usize)>>,
         exact_claims: std::cell::RefCell<Vec<(u64, brain_core::StatementId)>>,
+        exact_derivations:
+            std::cell::RefCell<Vec<(u64, crate::wal::payload::SpaceDerivationOrigin)>>,
         unresolved: Option<u64>,
     }
 
@@ -1458,6 +1506,7 @@ mod tests {
                 exact: std::cell::RefCell::new(Vec::new()),
                 exact_transactions: std::cell::RefCell::new(Vec::new()),
                 exact_claims: std::cell::RefCell::new(Vec::new()),
+                exact_derivations: std::cell::RefCell::new(Vec::new()),
                 unresolved: None,
             }
         }
@@ -1544,6 +1593,17 @@ mod tests {
             self.exact_claims
                 .borrow_mut()
                 .push((lsn.raw(), record.claim().statement_id()));
+            Ok(())
+        }
+
+        fn apply_space_derivation(
+            &self,
+            lsn: Lsn,
+            record: &crate::wal::payload::SpaceDerivationPayload,
+        ) -> Result<(), MetadataSinkError> {
+            self.exact_derivations
+                .borrow_mut()
+                .push((lsn.raw(), record.origin()));
             Ok(())
         }
 
@@ -1669,6 +1729,143 @@ mod tests {
         crate::wal::payload::SpaceClaimPayload::new(identity, rid(8), [9; 32], 10, claim)
             .unwrap()
             .wal_record()
+    }
+
+    fn derivation_origin() -> crate::wal::payload::SpaceDerivationOrigin {
+        crate::wal::payload::SpaceDerivationOrigin::Extraction {
+            memory_id: MemoryId::pack(FIXTURE_NAMESPACE, 9, 1),
+        }
+    }
+
+    fn exact_derivation_record() -> WalRecord {
+        let identity = crate::SpaceIdentity::new(
+            crate::NamespaceUuid::from_bytes(uuid(1)),
+            aid(2),
+            uuid::Uuid::from_bytes(uuid(2)),
+        )
+        .unwrap();
+        crate::wal::payload::SpaceDerivationPayload::new(
+            identity,
+            brain_core::NamespaceId::from(FIXTURE_NAMESPACE),
+            derivation_origin(),
+            Some([11; 16]),
+            10,
+            vec![0xAA; 32],
+        )
+        .unwrap()
+        .wal_record()
+    }
+
+    #[test]
+    fn space_derivation_recovery_dispatches_once_to_exact_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = fresh_wal_dir(&dir);
+        let mut arena = fresh_arena(&dir, 2);
+        write_via_wal(&wal, vec![exact_derivation_record()]);
+        let sinks = Sinks::new();
+        let (report, _) = recover(&mut arena, &wal, uuid(1), &sinks).unwrap();
+        assert_eq!(
+            *sinks.exact_derivations.borrow(),
+            [(1, derivation_origin())]
+        );
+        assert!(sinks.exact_claims.borrow().is_empty());
+        assert!(sinks.exact.borrow().is_empty());
+        assert!(sinks.applied().is_empty());
+        assert_eq!(report.records_replayed, 1);
+    }
+
+    #[test]
+    fn space_derivation_recovery_default_sink_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = fresh_wal_dir(&dir);
+        let mut arena = fresh_arena(&dir, 2);
+        write_via_wal(&wal, vec![exact_derivation_record()]);
+        let sinks = RoutedInMemorySinks::new();
+        assert!(matches!(
+            recover(&mut arena, &wal, uuid(1), &sinks),
+            Err(RecoveryError::SinkError {
+                lsn: 1,
+                source: MetadataSinkError::ScopeMismatch(_)
+            })
+        ));
+    }
+
+    #[test]
+    fn space_derivation_recovery_rejects_identity_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = fresh_wal_dir(&dir);
+        let mut arena = fresh_arena(&dir, 2);
+        let mut record = exact_derivation_record();
+        record.space_id_lo64 ^= 1;
+        write_via_wal(&wal, vec![record]);
+        let sinks = Sinks::new();
+        assert!(matches!(
+            recover(&mut arena, &wal, uuid(1), &sinks),
+            Err(RecoveryError::InvalidSpaceDerivationEnvelope { lsn: 1 })
+        ));
+        assert!(sinks.exact_derivations.borrow().is_empty());
+        assert!(sinks.applied().is_empty());
+    }
+
+    #[test]
+    fn space_derivation_recovery_rejects_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = fresh_wal_dir(&dir);
+        let mut arena = fresh_arena(&dir, 2);
+        let mut record = exact_derivation_record();
+        record.flags = FLAG_SUBSCRIBE_EVENT;
+        write_via_wal(&wal, vec![record]);
+        let sinks = Sinks::new();
+        assert!(matches!(
+            recover(&mut arena, &wal, uuid(1), &sinks),
+            Err(RecoveryError::InvalidSpaceDerivationEnvelope { lsn: 1 })
+        ));
+        assert!(sinks.exact_derivations.borrow().is_empty());
+        assert!(sinks.applied().is_empty());
+    }
+
+    #[test]
+    fn space_derivation_recovery_rejects_legacy_txn_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = fresh_wal_dir(&dir);
+        let mut arena = fresh_arena(&dir, 2);
+        let begin = WalRecord::from_typed(
+            Lsn(1),
+            0,
+            10,
+            0xCAFE,
+            &WalPayload::TxnBegin(TxnBeginPayload {
+                txn_id: tid(88),
+                expected_record_count: 1,
+            }),
+        );
+        let mut derivation = exact_derivation_record();
+        derivation.lsn = Lsn(2);
+        write_via_segment(&wal, &[begin, derivation]);
+        let sinks = Sinks::new();
+        assert!(matches!(
+            recover(&mut arena, &wal, uuid(1), &sinks),
+            Err(RecoveryError::InvalidSpaceDerivationEnvelope { lsn: 2 })
+        ));
+        assert!(sinks.exact_derivations.borrow().is_empty());
+        assert!(sinks.applied().is_empty());
+    }
+
+    #[test]
+    fn space_derivation_recovery_rejects_undecodable_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = fresh_wal_dir(&dir);
+        let mut arena = fresh_arena(&dir, 2);
+        let mut record = exact_derivation_record();
+        record.payload = vec![0; 5];
+        write_via_wal(&wal, vec![record]);
+        let sinks = Sinks::new();
+        assert!(matches!(
+            recover(&mut arena, &wal, uuid(1), &sinks),
+            Err(RecoveryError::SpaceDerivationDecode { lsn: 1, .. })
+        ));
+        assert!(sinks.exact_derivations.borrow().is_empty());
+        assert!(sinks.applied().is_empty());
     }
 
     #[test]

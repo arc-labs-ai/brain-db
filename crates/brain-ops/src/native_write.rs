@@ -24,7 +24,7 @@ use crate::handlers::link::{
 use crate::handlers::txn::{BufferedForget, BufferedLink, BufferedUnlink, TxnBufferOperation};
 use crate::state::idempotency::{hash_forget_request, hash_link_request, hash_unlink_request};
 
-/// The store that commits a native request's memory or claim writes.
+/// The store that commits a native request's memory, claim or graph writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeMemoryWrite {
     /// ENCODE outside a transaction: the exact space owner stages and commits it.
@@ -35,6 +35,12 @@ pub enum NativeMemoryWrite {
     /// STATEMENT_CREATE: the exact space owner commits it as a claim of the
     /// caller's generation, citing memories active in that generation.
     Claim,
+    /// ENTITY_CREATE or RELATION_CREATE: the exact space owner commits it as a
+    /// request-origin derivation of the caller's generation.
+    Graph,
+    /// A graph edit no exact generation records: it is refused, never
+    /// committed to the namespace store.
+    Unsupported,
     /// An operation buffered in an open transaction; TXN_COMMIT commits it
     /// to the transaction's exact generation.
     Buffered,
@@ -68,6 +74,21 @@ impl NativeMemoryWrite {
             RequestBody::Link(request) => single(request.txn_id),
             RequestBody::Unlink(request) => single(request.txn_id),
             RequestBody::StatementCreate(_) => Self::Claim,
+            RequestBody::EntityCreate(_) | RequestBody::RelationCreate(_) => Self::Graph,
+            RequestBody::EntityUpdate(_)
+            | RequestBody::EntityRename(_)
+            | RequestBody::EntityMerge(_)
+            | RequestBody::EntityUnmerge(_)
+            | RequestBody::EntityTombstone(_)
+            | RequestBody::RelationSupersede(_)
+            | RequestBody::RelationTombstone(_) => Self::Unsupported,
+            RequestBody::EntityResolve(request) => {
+                if request.allow_create {
+                    Self::Unsupported
+                } else {
+                    Self::None
+                }
+            }
             RequestBody::EncodeVectorDirect(_)
             | RequestBody::SessionDelete(_)
             | RequestBody::SpaceDelete(_) => Self::NamespaceStore,
@@ -93,16 +114,9 @@ impl NativeMemoryWrite {
             | RequestBody::AdminApproveMerge(_)
             | RequestBody::AdminRejectMerge(_)
             | RequestBody::AdminListPendingContradictions(_)
-            | RequestBody::EntityCreate(_)
             | RequestBody::EntityGet(_)
-            | RequestBody::EntityUpdate(_)
-            | RequestBody::EntityRename(_)
-            | RequestBody::EntityMerge(_)
-            | RequestBody::EntityUnmerge(_)
-            | RequestBody::EntityResolve(_)
             | RequestBody::EntityList(_)
             | RequestBody::EntityTypeList(_)
-            | RequestBody::EntityTombstone(_)
             | RequestBody::StatementGet(_)
             | RequestBody::StatementSupersede(_)
             | RequestBody::StatementTombstone(_)
@@ -112,10 +126,7 @@ impl NativeMemoryWrite {
             | RequestBody::StatementResolveConflict(_)
             | RequestBody::StatementVoid(_)
             | RequestBody::StatementRetier(_)
-            | RequestBody::RelationCreate(_)
             | RequestBody::RelationGet(_)
-            | RequestBody::RelationSupersede(_)
-            | RequestBody::RelationTombstone(_)
             | RequestBody::RelationListFrom(_)
             | RequestBody::RelationListTo(_)
             | RequestBody::RelationTraverse(_)

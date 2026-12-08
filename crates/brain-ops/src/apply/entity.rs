@@ -107,7 +107,8 @@ fn entity_merge_op_err(ctx: &'static str, e: EntityMergeOpError) -> ApplyError {
         | E::NotMerged(_)
         | E::LowConfidence(_)
         | E::OutOfGracePeriod
-        | E::AuditMissing(_) => {
+        | E::AuditMissing(_)
+        | E::BoundExceeded(_) => {
             ApplyError::Refused(WriteRefusal::EntityMergeConflict(format!("{ctx}: {e}")))
         }
         E::Storage(error) | E::TrigramOp(TrigramOpError::Storage(error)) => {

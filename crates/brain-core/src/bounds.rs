@@ -330,6 +330,10 @@ pub struct Probe {
     /// floor. The share rule belongs to the server's machine sensor; this is
     /// its result.
     pub space_graph_share_bytes: Option<u64>,
+    /// Bytes the per-space record stores' page caches may occupy, summed over
+    /// every shard, before any floor. The share rule belongs to the server's
+    /// machine sensor; this is its result.
+    pub space_records_cache_share_bytes: Option<u64>,
     /// Shards this deployment runs. Every per-shard bound divides the
     /// process's cores and memory by it.
     pub shards: usize,
@@ -361,6 +365,7 @@ impl Probe {
             llm_cache_share_bytes: None,
             text_writer_heap_share_bytes: None,
             space_graph_share_bytes: None,
+            space_records_cache_share_bytes: None,
             shards: 1,
             blocking_pool_width: 1,
             text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
@@ -462,6 +467,10 @@ pub struct MachineBounds {
     /// [`MachineBounds::text_writers_per_shard`] of them. Always a heap
     /// tantivy accepts.
     pub text_writer_heap_bytes: u64,
+    /// Bytes one shard's resident space record stores may hold in page cache
+    /// and per-store state, together. `0` when memory could not be sensed,
+    /// which puts every bound derived from it on its floor.
+    pub space_records_cache_share_bytes: u64,
     /// Workers the connection runtime runs.
     pub conn_worker_threads: usize,
     /// Workers provider HTTP runs.
@@ -731,6 +740,11 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
             MIN_TEXT_WRITER_HEAP_BYTES,
         )
         .min(MAX_TEXT_WRITER_HEAP_BYTES),
+        space_records_cache_share_bytes: per_unit_share(
+            probe.space_records_cache_share_bytes,
+            shards,
+            0,
+        ),
         // The connection tier is served first because it is the only one on
         // every request's path; the other two carry work that is a socket wait.
         conn_worker_threads,
@@ -828,6 +842,212 @@ pub fn check(bounds: &MachineBounds) -> Result<(), Violation> {
 }
 
 // ---------------------------------------------------------------------------
+// The per-space owner registry
+// ---------------------------------------------------------------------------
+
+const KIB: u64 = 1024;
+const MIB: u64 = 1024 * KIB;
+
+/// Fewest foreground jobs one space's write lane queues. One would turn every
+/// second writer to a space into a busy answer.
+const MIN_SPACE_LANE_DEPTH: usize = 2;
+
+/// Most foreground jobs one space's write lane queues, however wide the
+/// shard's request lane.
+const MAX_SPACE_LANE_DEPTH: usize = 64;
+
+/// Readers a space serves beyond the shard's request lane: the extractor's
+/// load, the link worker and the entity worker, with one to spare.
+const SPACE_BACKGROUND_READERS: usize = 4;
+
+/// The share of one shard's space record budget a single resident space's
+/// page cache is sized at, as a divisor.
+const SPACE_SLOT_CACHE_DIVISOR: u64 = 64;
+
+/// The smallest page cache a resident space record store runs with.
+const MIN_SPACE_SLOT_CACHE_BYTES: u64 = MIB;
+
+/// The largest page cache a resident space record store runs with.
+const MAX_SPACE_SLOT_CACHE_BYTES: u64 = 64 * MIB;
+
+/// Bytes a resident space holds beyond its page cache: open table handles,
+/// the published read state and its key caches.
+const SPACE_SLOT_OVERHEAD_BYTES: u64 = 256 * KIB;
+
+/// Fewest spaces a shard keeps resident. Two lets one space be served while
+/// another opens.
+const MIN_RESIDENT_SPACES: usize = 2;
+
+/// Most spaces a shard keeps resident, however large its budget. Each holds
+/// open files.
+const MAX_RESIDENT_SPACES: usize = 1024;
+
+/// Spaces one shard opens from cold at once.
+const SPACE_COLD_OPENS: usize = 2;
+
+/// Faulted spaces one shard remembers before it refuses to open more.
+const MAX_FAULTED_SPACES: usize = 16;
+
+/// Most spaces one shard replays at once during recovery.
+const MAX_REPLAY_SPACES: usize = 8;
+
+/// Read payload keys one resident space caches.
+const SPACE_READ_KEYS_PER_SLOT: usize = 64;
+
+/// Write payload keys one resident space caches.
+const SPACE_WRITE_KEYS_PER_SLOT: usize = 16;
+
+/// How long a foreground write may wait in a space's lane before it is
+/// answered with backpressure.
+const SPACE_LANE_MAX_WAIT_MS: u64 = 2_000;
+
+/// What one shard's per-space owner registry may hold and queue.
+///
+/// Derived from the shard's request lane and its slice of the space record
+/// cache share by [`space_registry_bounds`], and nowhere else. Every value is
+/// at or above its floor, so a registry built from it always admits a space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SpaceRegistryBounds {
+    lane_depth: usize,
+    lane_max_wait_ms: u64,
+    read_capacity: usize,
+    slot_cache_bytes: u64,
+    max_resident: usize,
+    cold_opens: usize,
+    open_waiters: usize,
+    max_faulted: usize,
+    replay_slots: usize,
+    read_keys_per_slot: usize,
+    write_keys_per_slot: usize,
+}
+
+impl SpaceRegistryBounds {
+    /// Foreground jobs one space's write lane queues. About half the shard's
+    /// request lane, so one hot space leaves the rest free for other spaces.
+    #[must_use]
+    pub fn lane_depth(&self) -> usize {
+        self.lane_depth
+    }
+
+    /// Milliseconds a foreground write may wait in a space's lane before it is
+    /// answered with backpressure.
+    #[must_use]
+    pub fn lane_max_wait_ms(&self) -> u64 {
+        self.lane_max_wait_ms
+    }
+
+    /// Concurrent readers one space admits: every request the shard can
+    /// dispatch plus the background readers, so a foreground read never finds
+    /// the space at capacity.
+    #[must_use]
+    pub fn read_capacity(&self) -> usize {
+        self.read_capacity
+    }
+
+    /// Bytes of page cache one resident space record store runs with.
+    #[must_use]
+    pub fn slot_cache_bytes(&self) -> u64 {
+        self.slot_cache_bytes
+    }
+
+    /// Bytes one resident space is charged against the shard's budget: its
+    /// page cache plus its per-store state.
+    #[must_use]
+    pub fn slot_charge_bytes(&self) -> u64 {
+        self.slot_cache_bytes + SPACE_SLOT_OVERHEAD_BYTES
+    }
+
+    /// Spaces one shard keeps resident at once.
+    #[must_use]
+    pub fn max_resident(&self) -> usize {
+        self.max_resident
+    }
+
+    /// Spaces one shard opens from cold at once.
+    #[must_use]
+    pub fn cold_opens(&self) -> usize {
+        self.cold_opens
+    }
+
+    /// Requests that may wait for a cold open to finish. One lane's worth.
+    #[must_use]
+    pub fn open_waiters(&self) -> usize {
+        self.open_waiters
+    }
+
+    /// Faulted spaces one shard remembers.
+    #[must_use]
+    pub fn max_faulted(&self) -> usize {
+        self.max_faulted
+    }
+
+    /// Spaces one shard replays at once during recovery. Never more than it
+    /// may keep resident.
+    #[must_use]
+    pub fn replay_slots(&self) -> usize {
+        self.replay_slots
+    }
+
+    /// Read payload keys one resident space caches.
+    #[must_use]
+    pub fn read_keys_per_slot(&self) -> usize {
+        self.read_keys_per_slot
+    }
+
+    /// Write payload keys one resident space caches.
+    #[must_use]
+    pub fn write_keys_per_slot(&self) -> usize {
+        self.write_keys_per_slot
+    }
+
+    /// Entries the registry's map holds at most: resident spaces, spaces
+    /// opening, requests waiting on an open, and faulted spaces.
+    #[must_use]
+    pub fn map_entries(&self) -> usize {
+        self.max_resident
+            .saturating_add(self.cold_opens)
+            .saturating_add(self.open_waiters)
+            .saturating_add(self.max_faulted)
+    }
+}
+
+/// Size one shard's per-space owner registry.
+///
+/// `requests_in_flight` is the number of requests the shard dispatches at
+/// once. The space record budget is the shard's slice of
+/// [`MachineBounds::space_records_cache_share_bytes`]: each resident space's
+/// page cache is a sixty-fourth of it, between 1 MiB and 64 MiB, and the shard
+/// keeps as many spaces resident as the budget pays for at that cache plus
+/// 256 KiB of per-store state, between 2 and 1024.
+#[must_use]
+pub fn space_registry_bounds(
+    machine: &MachineBounds,
+    requests_in_flight: usize,
+) -> SpaceRegistryBounds {
+    let share = machine.space_records_cache_share_bytes;
+    let lane_depth = (requests_in_flight / 2).clamp(MIN_SPACE_LANE_DEPTH, MAX_SPACE_LANE_DEPTH);
+    let slot_cache_bytes = (share / SPACE_SLOT_CACHE_DIVISOR)
+        .clamp(MIN_SPACE_SLOT_CACHE_BYTES, MAX_SPACE_SLOT_CACHE_BYTES);
+    let affordable = share / (slot_cache_bytes + SPACE_SLOT_OVERHEAD_BYTES);
+    let max_resident = usize::try_from(affordable)
+        .unwrap_or(usize::MAX)
+        .clamp(MIN_RESIDENT_SPACES, MAX_RESIDENT_SPACES);
+    SpaceRegistryBounds {
+        lane_depth,
+        lane_max_wait_ms: SPACE_LANE_MAX_WAIT_MS,
+        read_capacity: requests_in_flight.saturating_add(SPACE_BACKGROUND_READERS),
+        slot_cache_bytes,
+        max_resident,
+        cold_opens: SPACE_COLD_OPENS,
+        open_waiters: lane_depth,
+        max_faulted: MAX_FAULTED_SPACES,
+        replay_slots: MAX_REPLAY_SPACES.min(max_resident),
+        read_keys_per_slot: SPACE_READ_KEYS_PER_SLOT,
+        write_keys_per_slot: SPACE_WRITE_KEYS_PER_SLOT,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The process-wide value
 // ---------------------------------------------------------------------------
 
@@ -884,6 +1104,7 @@ mod tests {
             llm_cache_share_bytes: Some(memory_bytes / 100 * 5),
             text_writer_heap_share_bytes: Some(memory_bytes / 10),
             space_graph_share_bytes: Some(memory_bytes / 100 * 5),
+            space_records_cache_share_bytes: Some(memory_bytes / 100 * 10),
             shards,
             blocking_pool_width: 2,
             text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
@@ -951,6 +1172,7 @@ mod tests {
                 llm_cache_share_bytes: None,
                 text_writer_heap_share_bytes: None,
                 space_graph_share_bytes: None,
+                space_records_cache_share_bytes: None,
                 shards: 1,
                 blocking_pool_width: 1,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
@@ -1203,6 +1425,7 @@ mod tests {
                 llm_cache_share_bytes: None,
                 text_writer_heap_share_bytes: None,
                 space_graph_share_bytes: None,
+                space_records_cache_share_bytes: None,
                 shards: 9,
                 blocking_pool_width: 1,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
@@ -1303,6 +1526,7 @@ mod tests {
                 llm_cache_share_bytes: None,
                 text_writer_heap_share_bytes: None,
                 space_graph_share_bytes: None,
+                space_records_cache_share_bytes: None,
                 shards: 1,
                 blocking_pool_width: 2,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
@@ -1331,6 +1555,7 @@ mod tests {
                 llm_cache_share_bytes: None,
                 text_writer_heap_share_bytes: None,
                 space_graph_share_bytes: None,
+                space_records_cache_share_bytes: None,
                 shards: 1,
                 blocking_pool_width: 2,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
@@ -1444,6 +1669,7 @@ mod tests {
                 llm_cache_share_bytes: None,
                 text_writer_heap_share_bytes: None,
                 space_graph_share_bytes: None,
+                space_records_cache_share_bytes: None,
                 shards: 1,
                 blocking_pool_width: 1,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
@@ -1622,6 +1848,7 @@ mod tests {
             "metadata_page_cache_bytes",
             "llm_page_cache_bytes",
             "text_writer_heap_bytes",
+            "space_records_cache_share_bytes",
             "conn_worker_threads",
             "provider_worker_threads",
             "bridge_worker_threads",
@@ -1632,7 +1859,7 @@ mod tests {
         }
         assert_eq!(
             json.as_object().expect("an object").len(),
-            26,
+            27,
             "a field added to the table must be added to the report"
         );
     }
@@ -1726,6 +1953,7 @@ mod tests {
                 llm_cache_share_bytes: None,
                 text_writer_heap_share_bytes: None,
                 space_graph_share_bytes: None,
+                space_records_cache_share_bytes: None,
                 shards: 1,
                 blocking_pool_width: 1,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
@@ -1780,5 +2008,119 @@ mod tests {
                 in_flight: b.max_requests_in_flight,
             })
         );
+    }
+
+    // -----------------------------------------------------------------
+    // The per-space owner registry
+    // -----------------------------------------------------------------
+
+    fn space_registry_at(share_bytes: u64, requests_in_flight: usize) -> SpaceRegistryBounds {
+        let machine = MachineBounds {
+            space_records_cache_share_bytes: share_bytes,
+            ..consistent()
+        };
+        space_registry_bounds(&machine, requests_in_flight)
+    }
+
+    #[test]
+    fn space_registry_divides_the_shard_share_across_the_machine_shards() {
+        let memory = 24 * GIB;
+        let bounds = resolve(&probe(memory, 10, 9), &Overrides::default());
+        assert_eq!(
+            bounds.space_records_cache_share_bytes,
+            (memory / 100 * 10) / 9
+        );
+    }
+
+    #[test]
+    fn space_registry_an_unsensed_machine_lands_on_every_floor() {
+        let machine = resolve(
+            &Probe {
+                space_records_cache_share_bytes: None,
+                ..probe(8 * GIB, 4, 1)
+            },
+            &Overrides::default(),
+        );
+        assert_eq!(machine.space_records_cache_share_bytes, 0);
+        let b = space_registry_bounds(&machine, machine.requests_per_shard);
+        assert_eq!(b.slot_cache_bytes(), MIN_SPACE_SLOT_CACHE_BYTES);
+        assert_eq!(b.max_resident(), MIN_RESIDENT_SPACES);
+        assert_eq!(b.replay_slots(), MIN_RESIDENT_SPACES);
+    }
+
+    #[test]
+    fn space_registry_the_default_lane_sizes_the_space_lane_and_readers() {
+        // Fifteen dispatch permits: a hot space may queue seven, and every
+        // permit plus the four background readers may read one space at once.
+        let b = space_registry_at(GIB, requests_per_shard_for(DEFAULT_WAL_BATCH_BYTES));
+        assert_eq!(b.lane_depth(), 7);
+        assert_eq!(b.open_waiters(), 7);
+        assert_eq!(b.read_capacity(), 19);
+        assert_eq!(b.lane_max_wait_ms(), 2_000);
+        assert_eq!(b.cold_opens(), 2);
+        assert_eq!(b.max_faulted(), 16);
+        assert_eq!(b.read_keys_per_slot(), 64);
+        assert_eq!(b.write_keys_per_slot(), 16);
+    }
+
+    #[test]
+    fn space_registry_lane_depth_is_held_between_its_floor_and_cap() {
+        assert_eq!(space_registry_at(GIB, 0).lane_depth(), 2);
+        assert_eq!(space_registry_at(GIB, 2).lane_depth(), 2);
+        assert_eq!(space_registry_at(GIB, 5).lane_depth(), 2);
+        assert_eq!(space_registry_at(GIB, 30).lane_depth(), 15);
+        assert_eq!(space_registry_at(GIB, 128).lane_depth(), 64);
+        assert_eq!(space_registry_at(GIB, 4096).lane_depth(), 64);
+        assert_eq!(space_registry_at(GIB, 0).read_capacity(), 4);
+        assert_eq!(
+            space_registry_at(GIB, usize::MAX).read_capacity(),
+            usize::MAX
+        );
+    }
+
+    #[test]
+    fn space_registry_slot_cache_is_a_sixty_fourth_of_the_share_within_bounds() {
+        assert_eq!(space_registry_at(0, 15).slot_cache_bytes(), MIB);
+        assert_eq!(space_registry_at(32 * MIB, 15).slot_cache_bytes(), MIB);
+        assert_eq!(space_registry_at(128 * MIB, 15).slot_cache_bytes(), 2 * MIB);
+        assert_eq!(space_registry_at(GIB, 15).slot_cache_bytes(), 16 * MIB);
+        assert_eq!(space_registry_at(4 * GIB, 15).slot_cache_bytes(), 64 * MIB);
+        assert_eq!(space_registry_at(u64::MAX, 15).slot_cache_bytes(), 64 * MIB);
+    }
+
+    #[test]
+    fn space_registry_residency_is_what_the_share_pays_for_within_bounds() {
+        // 1 GiB pays for 1024 MiB / (16 MiB + 256 KiB) = 63 spaces.
+        let b = space_registry_at(GIB, 15);
+        assert_eq!(b.slot_charge_bytes(), 16 * MIB + 256 * 1024);
+        assert_eq!(b.max_resident(), 63);
+        assert!(b.max_resident() as u64 * b.slot_charge_bytes() <= GIB);
+        assert_eq!(b.replay_slots(), 8);
+
+        // A share too small for two spaces still keeps two resident.
+        let tiny = space_registry_at(MIB, 15);
+        assert_eq!(tiny.max_resident(), 2);
+        assert_eq!(tiny.replay_slots(), 2);
+
+        // At the 64 MiB cache ceiling the residency cap binds.
+        let huge = space_registry_at(1024 * GIB, 15);
+        assert_eq!(huge.slot_cache_bytes(), 64 * MIB);
+        assert_eq!(huge.max_resident(), 1024);
+        assert_eq!(space_registry_at(u64::MAX, 15).max_resident(), 1024);
+    }
+
+    #[test]
+    fn space_registry_replay_never_exceeds_residency() {
+        for share in [0, MIB, 3 * MIB, 8 * MIB, 64 * MIB, GIB, u64::MAX] {
+            let b = space_registry_at(share, 15);
+            assert!(b.replay_slots() <= b.max_resident(), "share {share}");
+            assert!(b.replay_slots() >= 1, "share {share}");
+        }
+    }
+
+    #[test]
+    fn space_registry_map_entries_counts_every_kind_of_entry() {
+        let b = space_registry_at(GIB, 15);
+        assert_eq!(b.map_entries(), 63 + 2 + 7 + 16);
     }
 }

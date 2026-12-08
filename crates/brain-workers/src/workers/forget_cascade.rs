@@ -56,11 +56,11 @@ use std::time::{Duration, Instant};
 
 use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_metadata::cascade::{
-    cascade_forget_to_edges, cascade_forget_to_statements, cascade_revert_forget, UndoWriteCtx,
+    cascade_forget_to_edges, cascade_forget_to_statements, UndoWriteCtx,
     DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
 };
-use brain_metadata::{entity_forget_memory, entity_forget_revert};
-use brain_ops::{ForgetCascadeJob, ForgetCascadeKind, ForgetCascadeMetrics, ForgetCascadeMode};
+use brain_metadata::entity_forget_memory;
+use brain_ops::{ForgetCascadeJob, ForgetCascadeMetrics, ForgetCascadeMode};
 use parking_lot::RwLock;
 
 use crate::workers::slot_reclaim::DEFAULT_FORGET_GRACE;
@@ -211,17 +211,14 @@ impl ForgetCascadeWorker {
                     break;
                 }
             };
-            match job.kind {
-                ForgetCascadeKind::Apply => self.apply_job(ctx, &job)?,
-                ForgetCascadeKind::Revert => self.revert_job(ctx, &job)?,
-            }
+            self.apply_job(ctx, &job)?;
             processed += 1;
         }
         Ok(processed)
     }
 
     /// Forward cascade (soft or hard). A soft FORGET journals undo records
-    /// so [`Self::revert_job`] can reverse it within grace; a hard FORGET
+    /// so an operator restore within grace can reverse it; a hard FORGET
     /// journals nothing (irreversible privacy escape hatch).
     fn apply_job(&self, ctx: &WorkerContext, job: &ForgetCascadeJob) -> Result<(), WorkerError> {
         // Use the FORGET wall-clock as `now` for the noisy-OR recompute. A
@@ -349,93 +346,6 @@ impl ForgetCascadeWorker {
         );
         Ok(())
     }
-
-    /// Revert cascade — reverse a soft FORGET by replaying its undo log.
-    /// The executor deletes each consumed undo row in-txn, so a re-run
-    /// (crash-replay or a follow-up cycle draining a large batch) is a
-    /// structural no-op.
-    fn revert_job(&self, ctx: &WorkerContext, job: &ForgetCascadeJob) -> Result<(), WorkerError> {
-        let now_ns = job.forgot_at_unix_nanos.max(1);
-        let metadata = ctx
-            .ops
-            .executor
-            .stores
-            .sweep_targets()
-            .into_iter()
-            .find(|store| {
-                store
-                    .read_txn()
-                    .ok()
-                    .and_then(|rtxn| {
-                        rtxn.open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
-                            .ok()
-                            .map(|t| t.get(&job.memory_id.to_be_bytes()).ok().flatten().is_some())
-                    })
-                    .unwrap_or(false)
-            })
-            .ok_or_else(|| {
-                WorkerError::Internal(format!("revert memory {:?} not found", job.memory_id))
-            })?;
-        let wtxn = metadata
-            .write_txn()
-            .map_err(|e| WorkerError::Internal(format!("revert write_txn: {e}")))?;
-        let scope = {
-            use redb::ReadableTable;
-            let table = wtxn
-                .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
-                .map_err(|e| WorkerError::Internal(format!("revert memory table: {e}")))?;
-            let row = table
-                .get(&job.memory_id.to_be_bytes())
-                .map_err(|e| WorkerError::Internal(format!("revert memory read: {e}")))?
-                .ok_or_else(|| {
-                    WorkerError::Internal(format!("revert memory {:?} not found", job.memory_id))
-                })?;
-            let row = row.value();
-            brain_metadata::RowScope::from_bytes(row.namespace_id, row.space_id_bytes)
-        };
-        let summary = cascade_revert_forget(&wtxn, scope, job.memory_id, now_ns, PER_JOB_BATCH_CAP)
-            .map_err(|e| WorkerError::Internal(format!("revert: {e}")))?;
-        // The archived mentions come back with the statements and
-        // relations. A restore that left them archived would hand back a
-        // live memory whose entity still renders no name derived from it
-        // — a half-restored state, inside a window whose whole promise is
-        // that the forget is reversible.
-        //
-        // After the statement and relation revert: the relation rows this
-        // un-archives are the ones the revert puts back into
-        // `RELATION_BY_EVIDENCE`. The mention set is the memory's own
-        // mention index, which the forward pass left intact.
-        let entity_report = entity_forget_revert(&wtxn, scope, job.memory_id)
-            .map_err(|e| WorkerError::Internal(format!("revert mentions: {e}")))?;
-        wtxn.commit()
-            .map_err(|e| WorkerError::Internal(format!("revert commit: {e}")))?;
-
-        self.metrics.add_revert_job_processed();
-        self.metrics
-            .add_revert_statements_reverted(summary.statements_reverted);
-        self.metrics
-            .add_revert_statements_untombstoned(summary.statements_untombstoned);
-        self.metrics
-            .add_revert_relations_reverted(summary.relations_reverted);
-        self.metrics
-            .add_revert_relations_untombstoned(summary.relations_untombstoned);
-
-        // Counts only. An entity's rendered name is tenant payload and
-        // never reaches a log.
-        tracing::debug!(
-            target: "brain_workers::forget_cascade",
-            memory_id = ?job.memory_id,
-            scanned = summary.scanned,
-            statements_reverted = summary.statements_reverted,
-            statements_untombstoned = summary.statements_untombstoned,
-            relations_reverted = summary.relations_reverted,
-            relations_untombstoned = summary.relations_untombstoned,
-            mentions_restored = entity_report.archived_mentions,
-            skipped = summary.skipped,
-            "cascade reverted",
-        );
-        Ok(())
-    }
 }
 
 impl Worker for ForgetCascadeWorker {
@@ -469,7 +379,9 @@ mod tests {
         StatementKind, StatementObject, StatementValue, SubjectRef,
     };
     use brain_core::{EntityId, ExtractorId as CoreExtractorId, MemoryId, MemoryKind, SessionId};
+    use brain_metadata::cascade::cascade_revert_forget;
     use brain_metadata::entity::ops::normalize_name;
+    use brain_metadata::entity_forget_revert;
     use brain_metadata::schema::predicate::predicate_intern;
     use brain_metadata::statement::{statement_create, statements_citing_memory};
     use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata};
@@ -680,8 +592,8 @@ mod tests {
         stmt_summary
     }
 
-    /// Drive the revert executor in-process, mirroring `revert_job`'s wtxn
-    /// shape.
+    /// Reverse a soft FORGET in-process: the statement and relation revert
+    /// from the undo journal, then the mention revert, in one transaction.
     fn drive_revert(
         db: &mut MetadataDb,
         memory_id: MemoryId,
@@ -691,7 +603,7 @@ mod tests {
         let summary =
             cascade_revert_forget(&wtxn, __ts(), memory_id, now_unix_nanos, PER_JOB_BATCH_CAP)
                 .unwrap();
-        // After the statement and relation revert, as in `revert_job`.
+        // After the statement and relation revert.
         entity_forget_revert(&wtxn, __ts(), memory_id).unwrap();
         wtxn.commit().unwrap();
         summary
@@ -850,7 +762,6 @@ mod tests {
         ForgetCascadeJob {
             memory_id,
             mode: ForgetCascadeMode::Soft,
-            kind: ForgetCascadeKind::Apply,
             forgot_at_unix_nanos: at,
         }
     }
@@ -862,7 +773,6 @@ mod tests {
         tx.send(ForgetCascadeJob {
             memory_id: MemoryId::pack(0, 1, 1),
             mode: ForgetCascadeMode::Soft,
-            kind: ForgetCascadeKind::Apply,
             forgot_at_unix_nanos: NOW,
         })
         .unwrap();
@@ -887,7 +797,6 @@ mod tests {
             ForgetCascadeJob {
                 memory_id: m,
                 mode: ForgetCascadeMode::Soft,
-                kind: ForgetCascadeKind::Apply,
                 forgot_at_unix_nanos: NOW + 1,
             },
             DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
@@ -924,7 +833,6 @@ mod tests {
             ForgetCascadeJob {
                 memory_id: m,
                 mode: ForgetCascadeMode::Soft,
-                kind: ForgetCascadeKind::Apply,
                 forgot_at_unix_nanos: NOW + 1,
             },
             DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
@@ -957,7 +865,6 @@ mod tests {
             ForgetCascadeJob {
                 memory_id: m,
                 mode: ForgetCascadeMode::Hard,
-                kind: ForgetCascadeKind::Apply,
                 forgot_at_unix_nanos: NOW + 1,
             },
             DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
@@ -991,7 +898,6 @@ mod tests {
             ForgetCascadeJob {
                 memory_id: m,
                 mode: ForgetCascadeMode::Hard,
-                kind: ForgetCascadeKind::Apply,
                 forgot_at_unix_nanos: NOW + 1,
             },
             DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
@@ -1021,7 +927,6 @@ mod tests {
             ForgetCascadeJob {
                 memory_id: m1,
                 mode: ForgetCascadeMode::Hard,
-                kind: ForgetCascadeKind::Apply,
                 forgot_at_unix_nanos: NOW + 1,
             },
             DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
@@ -1057,7 +962,6 @@ mod tests {
             ForgetCascadeJob {
                 memory_id: m,
                 mode: ForgetCascadeMode::Hard,
-                kind: ForgetCascadeKind::Apply,
                 forgot_at_unix_nanos: NOW + 1,
             },
             DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
@@ -1097,7 +1001,6 @@ mod tests {
             ForgetCascadeJob {
                 memory_id: m,
                 mode: ForgetCascadeMode::Hard,
-                kind: ForgetCascadeKind::Apply,
                 forgot_at_unix_nanos: NOW + 1,
             },
             DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
@@ -1112,7 +1015,6 @@ mod tests {
             ForgetCascadeJob {
                 memory_id: m,
                 mode: ForgetCascadeMode::Hard,
-                kind: ForgetCascadeKind::Apply,
                 forgot_at_unix_nanos: NOW + 2,
             },
             DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
@@ -1178,7 +1080,6 @@ mod tests {
             ForgetCascadeJob {
                 memory_id: m,
                 mode: ForgetCascadeMode::Hard,
-                kind: ForgetCascadeKind::Apply,
                 forgot_at_unix_nanos: NOW + 1,
             },
             DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
@@ -1212,7 +1113,6 @@ mod tests {
             ForgetCascadeJob {
                 memory_id: forgotten,
                 mode: ForgetCascadeMode::Hard,
-                kind: ForgetCascadeKind::Apply,
                 forgot_at_unix_nanos: NOW + 1,
             },
             DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
@@ -1252,7 +1152,6 @@ mod tests {
             ForgetCascadeJob {
                 memory_id: forgotten,
                 mode: ForgetCascadeMode::Hard,
-                kind: ForgetCascadeKind::Apply,
                 forgot_at_unix_nanos: NOW + 1,
             },
             DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
@@ -1328,7 +1227,6 @@ mod tests {
             ForgetCascadeJob {
                 memory_id: forgotten,
                 mode: ForgetCascadeMode::Hard,
-                kind: ForgetCascadeKind::Apply,
                 forgot_at_unix_nanos: NOW + 1,
             },
             DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,

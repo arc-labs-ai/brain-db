@@ -11,14 +11,61 @@
 //! through without manual mapping. The `error_code()` mapping
 //! collapses the inner variants to the right wire code.
 
+use std::num::NonZeroU32;
+
 use thiserror::Error;
 
-use brain_core::NamespaceId;
+use brain_core::{MemoryId, NamespaceId};
 use brain_planner::executor::writer::WriteRefusal;
 use brain_planner::executor::{QueryExecutionError, QueryInterrupted, ResidentSpaceRecordsError};
 use brain_planner::query::ExactRecallLoweringError;
 use brain_planner::{ExecError, PlanError, WriterError};
 use brain_storage::SpaceIdentity;
+
+/// Why a space refused a write as backpressure. Every cause answers
+/// [`ErrorCode::Overloaded`] with a retry hint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackpressureCause {
+    /// The space's write queue holds as many writes as it admits.
+    QueueFull,
+    /// The write would not reach the head of the space's queue before its
+    /// deadline.
+    QueueDeadline,
+    /// No space can be made resident until another is evicted.
+    ResidencyFull,
+    /// The space owner's admission lanes are full or draining.
+    Busy,
+}
+
+impl BackpressureCause {
+    /// The stable name of this cause, for the server log.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::QueueFull => "queue_full",
+            Self::QueueDeadline => "queue_deadline",
+            Self::ResidencyFull => "residency_full",
+            Self::Busy => "busy",
+        }
+    }
+
+    /// The sentence a client receives for this cause.
+    #[must_use]
+    fn client_message(self) -> &'static str {
+        match self {
+            Self::QueueFull => "overloaded: space write queue is full",
+            Self::QueueDeadline => "overloaded: space write queue cannot meet the deadline",
+            Self::ResidencyFull => "overloaded: no space residency is free",
+            Self::Busy => "overloaded: space owner is busy",
+        }
+    }
+}
+
+/// The retry hint for an Overloaded answer that carries no measured estimate.
+const DEFAULT_RETRY_AFTER_MS: u32 = 1000;
+
+/// The retry hint for a space owner whose admission lanes are busy.
+const SPACE_BUSY_RETRY_AFTER: NonZeroU32 = NonZeroU32::new(DEFAULT_RETRY_AFTER_MS).unwrap();
 
 #[derive(Debug, Error)]
 pub enum OpError {
@@ -130,6 +177,14 @@ pub enum OpError {
     /// — maps to wire `Overloaded` (`Unavailable`), which clients retry.
     #[error("overloaded: {0}")]
     Overloaded(String),
+
+    /// A space write was refused before it was admitted: nothing was read or
+    /// written, and the same request can be admitted after `retry_after_ms`.
+    #[error("{}", cause.client_message())]
+    SpaceWriteBackpressure {
+        cause: BackpressureCause,
+        retry_after_ms: NonZeroU32,
+    },
 
     #[error("overloaded: transaction store capacity reached")]
     TxnStoreFull,
@@ -322,7 +377,7 @@ pub enum ErrorCode {
 
 fn not_found_code(what: &str) -> ErrorCode {
     match what {
-        "memory" | "evidence memory" => ErrorCode::MemoryNotFound,
+        "memory" => ErrorCode::MemoryNotFound,
         "entity" | "subject entity" => ErrorCode::EntityNotFound,
         "statement" => ErrorCode::StatementNotFound,
         "subscription" => ErrorCode::SubscriptionNotFound,
@@ -341,6 +396,54 @@ fn refusal_code(refusal: &WriteRefusal) -> ErrorCode {
 }
 
 impl OpError {
+    /// A cited evidence memory that is not active in the writing space.
+    ///
+    /// The caller named the evidence, so this is a refusal of its input on the
+    /// `evidence` field, never a not-found of the write's own target.
+    #[must_use]
+    pub fn evidence_not_found(memory: MemoryId) -> OpError {
+        OpError::InvalidField {
+            field: "evidence".into(),
+            expected: Some("an active memory of this space".into()),
+            actual: Some(memory.raw().to_string()),
+            reason: format!(
+                "evidence memory not found: memory {} is not active in this space",
+                memory.raw()
+            ),
+        }
+    }
+
+    /// A resident generation's refusal: [`OpError::SpaceWriteBackpressure`]
+    /// with cause [`BackpressureCause::Busy`] when its admission lanes are
+    /// full or draining, otherwise what `other` makes of it.
+    #[must_use]
+    pub fn space_records(
+        error: ResidentSpaceRecordsError,
+        other: impl FnOnce(ResidentSpaceRecordsError) -> OpError,
+    ) -> OpError {
+        if error.is_admission_busy() {
+            OpError::SpaceWriteBackpressure {
+                cause: BackpressureCause::Busy,
+                retry_after_ms: SPACE_BUSY_RETRY_AFTER,
+            }
+        } else {
+            other(error)
+        }
+    }
+
+    /// How long a client should wait before retrying, in milliseconds: the
+    /// space's own estimate for space backpressure, the default hint for any
+    /// other Overloaded answer, and `None` for every error that is not
+    /// Overloaded.
+    #[must_use]
+    pub fn retry_after_ms(&self) -> Option<u32> {
+        match self {
+            Self::SpaceWriteBackpressure { retry_after_ms, .. } => Some(retry_after_ms.get()),
+            other if other.error_code() == ErrorCode::Overloaded => Some(DEFAULT_RETRY_AFTER_MS),
+            _ => None,
+        }
+    }
+
     /// Map this error to its wire `ErrorCode`.
     #[must_use]
     pub fn error_code(&self) -> ErrorCode {
@@ -372,9 +475,10 @@ impl OpError {
             Self::CardinalityViolation { .. } => ErrorCode::CardinalityViolation,
             Self::QuotaExceeded(_) | Self::RecallQuota(_) => ErrorCode::QuotaExceeded,
             Self::Unauthorized(_) => ErrorCode::Unauthorized,
-            Self::Overloaded(_) | Self::TxnStoreFull | Self::NamespaceTxnQuota { .. } => {
-                ErrorCode::Overloaded
-            }
+            Self::Overloaded(_)
+            | Self::SpaceWriteBackpressure { .. }
+            | Self::TxnStoreFull
+            | Self::NamespaceTxnQuota { .. } => ErrorCode::Overloaded,
             // Operator opted out of this capability — surfaces as an
             // invalid request because the client can fix it without
             // server-side intervention by dropping the opt-in flag.
@@ -434,6 +538,13 @@ impl OpError {
                 Some(detail.clone())
             }
             Self::RecallRecords(source) => Some(source.to_string()),
+            Self::SpaceWriteBackpressure {
+                cause,
+                retry_after_ms,
+            } => Some(format!(
+                "space write backpressure: cause {}, retry_after_ms {retry_after_ms}",
+                cause.as_str()
+            )),
             Self::ExecError(ExecError::WriterFailed(writer)) => writer_server_detail(writer),
             Self::InvalidRequest(_)
             | Self::InvalidField { .. }
@@ -526,7 +637,6 @@ mod tests {
     fn handler_and_writer_not_found_use_the_same_codes() {
         for (what, expected) in [
             ("memory", ErrorCode::MemoryNotFound),
-            ("evidence memory", ErrorCode::MemoryNotFound),
             ("entity", ErrorCode::EntityNotFound),
             ("subject entity", ErrorCode::EntityNotFound),
             ("statement", ErrorCode::StatementNotFound),
@@ -586,6 +696,117 @@ mod tests {
 
         assert_eq!(executor_error.error_code(), ErrorCode::Overloaded);
         assert_eq!(handler_error.error_code(), ErrorCode::Overloaded);
+    }
+
+    /// A full or draining generation answers Overloaded, which the wire
+    /// sends with a retry hint; any other records refusal keeps its own code.
+    #[test]
+    fn space_admission_refusal_is_backpressure() {
+        use brain_planner::executor::{SpaceAccessError, SpaceUsePermitError};
+
+        for busy in [
+            ResidentSpaceRecordsError::Admission(SpaceUsePermitError::AtCapacity),
+            ResidentSpaceRecordsError::Admission(SpaceUsePermitError::Draining),
+            ResidentSpaceRecordsError::Access(SpaceAccessError::ReadersAtCapacity),
+            ResidentSpaceRecordsError::Access(SpaceAccessError::WriterHeld),
+            ResidentSpaceRecordsError::Access(SpaceAccessError::Draining),
+        ] {
+            let error = OpError::space_records(busy, OpError::RecallRecords);
+            assert!(
+                matches!(
+                    error,
+                    OpError::SpaceWriteBackpressure {
+                        cause: BackpressureCause::Busy,
+                        retry_after_ms,
+                    } if retry_after_ms.get() == 1000
+                ),
+                "{error:?}"
+            );
+            assert_eq!(error.error_code(), ErrorCode::Overloaded);
+            assert_eq!(error.to_string(), "overloaded: space owner is busy");
+        }
+        let fault = OpError::space_records(
+            ResidentSpaceRecordsError::Admission(SpaceUsePermitError::WrongGeneration),
+            OpError::RecallRecords,
+        );
+        assert!(matches!(fault, OpError::RecallRecords(_)), "{fault:?}");
+        assert_eq!(fault.error_code(), ErrorCode::InternalError);
+    }
+
+    /// Every space backpressure cause answers Overloaded with its own retry
+    /// hint and wording, and the server log names the cause.
+    #[test]
+    fn space_write_backpressure() {
+        let cases = [
+            (
+                BackpressureCause::QueueFull,
+                250,
+                "overloaded: space write queue is full",
+                "queue_full",
+            ),
+            (
+                BackpressureCause::QueueDeadline,
+                40,
+                "overloaded: space write queue cannot meet the deadline",
+                "queue_deadline",
+            ),
+            (
+                BackpressureCause::ResidencyFull,
+                1,
+                "overloaded: no space residency is free",
+                "residency_full",
+            ),
+            (
+                BackpressureCause::Busy,
+                1000,
+                "overloaded: space owner is busy",
+                "busy",
+            ),
+        ];
+        for (cause, retry, message, name) in cases {
+            let error = OpError::SpaceWriteBackpressure {
+                cause,
+                retry_after_ms: NonZeroU32::new(retry).unwrap(),
+            };
+            assert_eq!(error.error_code(), ErrorCode::Overloaded, "{cause:?}");
+            assert_eq!(error.retry_after_ms(), Some(retry), "{cause:?}");
+            assert_eq!(error.to_string(), message);
+            assert_eq!(
+                error.server_detail(),
+                Some(format!(
+                    "space write backpressure: cause {name}, retry_after_ms {retry}"
+                ))
+            );
+        }
+        let messages: std::collections::HashSet<String> = cases
+            .iter()
+            .map(|(cause, ..)| {
+                OpError::SpaceWriteBackpressure {
+                    cause: *cause,
+                    retry_after_ms: NonZeroU32::MIN,
+                }
+                .to_string()
+            })
+            .collect();
+        assert_eq!(messages.len(), cases.len());
+
+        for overloaded in [
+            OpError::Overloaded("namespace create queue is full".into()),
+            OpError::TxnStoreFull,
+            OpError::NamespaceTxnQuota {
+                namespace: NamespaceId::SYSTEM,
+                limit: 4,
+            },
+        ] {
+            assert_eq!(overloaded.retry_after_ms(), Some(1000), "{overloaded}");
+        }
+        for other in [
+            OpError::Internal("io".into()),
+            OpError::InvalidRequest("bad".into()),
+            OpError::QuotaExceeded("limit".into()),
+        ] {
+            assert_eq!(other.retry_after_ms(), None, "{other}");
+        }
     }
 
     #[test]
@@ -676,18 +897,28 @@ mod tests {
     fn unknown_evidence_memory_surfaces_only_the_supplied_memory_id() {
         let id = MemoryId::from_raw(41);
         let error = OpError::from(StatementOpError::UnknownEvidenceMemory(id));
-        assert_eq!(error.error_code(), ErrorCode::MemoryNotFound);
+        assert_eq!(error.error_code(), ErrorCode::InvalidRequest);
         assert_eq!(
             error.to_string(),
-            format!("evidence memory not found: {id:?}")
+            "invalid request: evidence memory not found: memory 41 is not active in this space"
         );
         assert!(!error.to_string().contains("statement not found"));
         match error {
-            OpError::NotFound { what, detail } => {
-                assert_eq!(what, "evidence memory");
-                assert_eq!(detail, format!("{id:?}"));
+            OpError::InvalidField {
+                field,
+                expected,
+                actual,
+                reason,
+            } => {
+                assert_eq!(field, "evidence");
+                assert_eq!(expected.as_deref(), Some("an active memory of this space"));
+                assert_eq!(actual.as_deref(), Some("41"));
+                assert_eq!(
+                    reason,
+                    "evidence memory not found: memory 41 is not active in this space"
+                );
             }
-            other => panic!("expected memory not found, got {other:?}"),
+            other => panic!("expected an invalid evidence field, got {other:?}"),
         }
     }
 }
@@ -752,10 +983,7 @@ impl From<brain_metadata::statement::StatementOpError> for OpError {
                 what: "subject entity",
                 detail: format!("{id:?}"),
             },
-            E::UnknownEvidenceMemory(id) => OpError::NotFound {
-                what: "evidence memory",
-                detail: format!("{id:?}"),
-            },
+            E::UnknownEvidenceMemory(id) => OpError::evidence_not_found(id),
             E::UnknownObjectEntity(id) => OpError::NotFound {
                 what: "entity",
                 detail: format!("{id:?}"),

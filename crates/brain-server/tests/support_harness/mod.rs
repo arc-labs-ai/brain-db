@@ -180,6 +180,24 @@ pub async fn start_in(data_dir: &Path, n_shards: usize) -> Server {
 /// depends on: config → `shard::keys::open` → the `NamespaceKeySources`
 /// factory → the namespace store's attached key sources → a sealed mention.
 pub async fn start_with_real_keystore(data_dir: &Path) -> Server {
+    start_with_real_keystore_and(data_dir, |config| config).await
+}
+
+/// [`start_with_real_keystore`] with the extractor's queues left undrained:
+/// every memory a write enqueues, in a namespace or an exact space, stays
+/// queued while this server runs.
+pub async fn start_with_real_keystore_drain_disabled(data_dir: &Path) -> Server {
+    start_with_real_keystore_and(
+        data_dir,
+        ShardSpawnConfig::with_fixture_extractor_drain_disabled,
+    )
+    .await
+}
+
+async fn start_with_real_keystore_and(
+    data_dir: &Path,
+    configure: fn(ShardSpawnConfig) -> ShardSpawnConfig,
+) -> Server {
     let keystore_cfg = brain_server::config::KeystoreConfig {
         dir: Some(data_dir.join("keystore")),
         replica_dir: Some(data_dir.join("destruction-log")),
@@ -190,9 +208,11 @@ pub async fn start_with_real_keystore(data_dir: &Path) -> Server {
             .expect("the deployment's key material opens"),
     );
     start_in_with_keys(data_dir, 1, Some(sources.clone()), move |dd| {
-        ShardSpawnConfig::new(dd, stub_dispatcher())
-            .with_key_sources(sources.clone())
-            .with_generation_custody(Some(sources.clone()))
+        configure(
+            ShardSpawnConfig::new(dd, stub_dispatcher())
+                .with_key_sources(sources.clone())
+                .with_generation_custody(Some(sources.clone())),
+        )
     })
     .await
 }

@@ -6,6 +6,7 @@
 //! - [`ENTITY_ALIAS_TAGS_TABLE`]   — alias resolution, also over tags.
 //! - [`ENTITY_TRIGRAMS_TABLE`]     — fuzzy resolution via trigram index.
 //! - [`ENTITY_VECTORS_TABLE`]      — durable entity vectors for the HNSW.
+//! - [`ENTITY_MERGED_FROM_TABLE`]  — the entities merged into a survivor.
 //!
 //! ## An entity row is an identity row
 //!
@@ -119,6 +120,40 @@ pub const ENTITY_TRIGRAMS_TABLE: TableDefinition<'static, TrigramKey, ()> =
 /// [`entity_retype`]: crate::entity::ops::entity_retype
 pub const ENTITY_BY_TYPE_TABLE: TableDefinition<'static, ByTypeKey, ()> =
     TableDefinition::new("entity_by_type");
+
+/// `(namespace_id, space_id_bytes, survivor EntityId, merged EntityId)`.
+pub type MergedFromKey = (u32, [u8; 16], [u8; 16], [u8; 16]);
+
+/// `(namespace_id, space_id_bytes, survivor, merged)` → the merge instant in
+/// unix nanos.
+///
+/// The reverse of a merged row's `merged_into`: one row per entity merged
+/// directly into `survivor`, written by the merge and removed by its unmerge.
+/// A read of the survivor walks it to union the mentions of every entity
+/// merged into it, directly or through a chain, without scanning the entity
+/// table.
+pub const ENTITY_MERGED_FROM_TABLE: TableDefinition<'static, MergedFromKey, u64> =
+    TableDefinition::new("entity_merged_from");
+
+/// The inclusive range of [`ENTITY_MERGED_FROM_TABLE`] rows naming the
+/// entities merged directly into `survivor` in `scope`.
+#[must_use]
+pub fn merged_from_bounds(scope: RowScope, survivor: EntityId) -> (MergedFromKey, MergedFromKey) {
+    (
+        (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            survivor.to_bytes(),
+            [0u8; 16],
+        ),
+        (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            survivor.to_bytes(),
+            [0xffu8; 16],
+        ),
+    )
+}
 
 /// Bytes per persisted entity vector. Each row holds exactly `VECTOR_DIM`
 /// little-endian `f32` lanes; the recovery path re-embeds any row whose
@@ -334,7 +369,8 @@ pub struct RenderedName {
     pub aliases: Vec<String>,
     /// The earliest surviving mention's attribute blob.
     pub attributes: Vec<u8>,
-    /// How many surviving mentions were readable.
+    /// How many distinct active memories cite the entity through a live
+    /// citation of a readable spelling, whatever the spelling or subject.
     pub mention_count: u32,
     pub first_recorded_at_unix_nanos: u64,
     pub last_recorded_at_unix_nanos: u64,

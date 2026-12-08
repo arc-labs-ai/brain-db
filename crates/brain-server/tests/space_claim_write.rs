@@ -225,10 +225,38 @@ async fn encode(client: &mut TcpStream, stream_id: u32, text: &str) -> u128 {
         other => panic!("encode failed: opcode={opcode} body={other:?}"),
     }
 }
-fn claim_request(evidence: u128, request_id: [u8; 16]) -> StatementCreateRequest {
+/// The built-in Person entity type.
+const PERSON: u32 = 1;
+
+/// Creates the claim subject in the connection's space and returns its id.
+async fn create_subject(client: &mut TcpStream, stream_id: u32) -> [u8; 16] {
+    let request = RequestBody::EntityCreate(brain_protocol::EntityCreateRequest {
+        entity_type_id: PERSON,
+        canonical_name: "priya".into(),
+        aliases: Vec::new(),
+        attributes_blob: Vec::new(),
+        session_id: 0,
+        request_id: *uuid::Uuid::now_v7().as_bytes(),
+        act_as: None,
+    });
+    match round_trip(client, stream_id, request).await {
+        (opcode, ResponseBody::EntityCreate(created))
+            if opcode == Opcode::EntityCreateResp.as_u16() =>
+        {
+            created.entity_id
+        }
+        (opcode, body) => panic!("ENTITY_CREATE failed: opcode={opcode} body={body:?}"),
+    }
+}
+
+fn claim_request(
+    subject: [u8; 16],
+    evidence: u128,
+    request_id: [u8; 16],
+) -> StatementCreateRequest {
     StatementCreateRequest {
         kind: StatementKindWire::Fact,
-        subject: [0x31; 16],
+        subject,
         predicate: "facts:likes".into(),
         object: StatementObjectWire::Value(StatementValueWire::Text("tea".into())),
         confidence: 0.8,
@@ -337,8 +365,10 @@ async fn claim_write_over_native_statement_create() {
     let space = [0xAAu8; 16];
     let mut client = fixture.client(space, true).await;
     let memory = encode(&mut client, 3, "the user drinks tea every morning").await;
+    let subject = create_subject(&mut client, 101).await;
     let request_id = *uuid::Uuid::now_v7().as_bytes();
-    let (opcode, body) = create_claim(&mut client, 5, claim_request(memory, request_id)).await;
+    let (opcode, body) =
+        create_claim(&mut client, 5, claim_request(subject, memory, request_id)).await;
     let ResponseBody::StatementCreate(created) = body else {
         panic!("claim write failed: opcode={opcode} body={body:?}");
     };
@@ -347,13 +377,14 @@ async fn claim_write_over_native_statement_create() {
     assert_eq!(created.chain_root, created.statement_id);
     assert_eq!(created.auto_superseded, [0; 16]);
 
-    let (_, repeat) = create_claim(&mut client, 7, claim_request(memory, request_id)).await;
+    let (_, repeat) =
+        create_claim(&mut client, 7, claim_request(subject, memory, request_id)).await;
     let ResponseBody::StatementCreate(repeat) = repeat else {
         panic!("repeat failed: {repeat:?}");
     };
     assert_eq!(repeat.statement_id, created.statement_id);
 
-    let mut different = claim_request(memory, request_id);
+    let mut different = claim_request(subject, memory, request_id);
     different.confidence = 0.5;
     let conflict = error_of(create_claim(&mut client, 9, different).await);
     assert_eq!(
@@ -381,6 +412,7 @@ async fn claim_write_ignores_open_transaction() {
     let space = [0xACu8; 16];
     let mut client = fixture.client(space, true).await;
     let memory = encode(&mut client, 3, "the user drinks tea every morning").await;
+    let subject = create_subject(&mut client, 101).await;
     let txn_id = [0xD1; 16];
     let (opcode, body) = round_trip(
         &mut client,
@@ -393,7 +425,7 @@ async fn claim_write_ignores_open_transaction() {
     )
     .await;
     assert_eq!(opcode, Opcode::TxnBeginResp.as_u16(), "{body:?}");
-    let request = claim_request(memory, *uuid::Uuid::now_v7().as_bytes());
+    let request = claim_request(subject, memory, *uuid::Uuid::now_v7().as_bytes());
     let (opcode, body) = create_claim(&mut client, 7, request).await;
     let ResponseBody::StatementCreate(created) = body else {
         panic!("claim write failed: opcode={opcode} body={body:?}");
@@ -424,18 +456,39 @@ async fn claim_write_refuses_foreign_evidence() {
     let mut a = fixture.client(space_a, true).await;
     let mut b = fixture.client(space_b, true).await;
     let foreign = encode(&mut b, 3, "space B private memory").await;
+    let subject = create_subject(&mut a, 101).await;
     let refused = error_of(
         create_claim(
             &mut a,
             3,
-            claim_request(foreign, *uuid::Uuid::now_v7().as_bytes()),
+            claim_request(subject, foreign, *uuid::Uuid::now_v7().as_bytes()),
         )
         .await,
     );
     assert_eq!(
         refused.code,
-        ErrorCodeWire::MemoryNotFound as u16,
+        ErrorCodeWire::InvalidArgument as u16,
         "{refused:?}"
+    );
+    assert_eq!(
+        refused.category,
+        brain_protocol::shared::enums::ErrorCategoryWire::Validation as u8,
+        "{refused:?}"
+    );
+    let details = refused
+        .details
+        .as_ref()
+        .expect("the refusal names its field");
+    assert_eq!(details.field.as_deref(), Some("evidence"), "{refused:?}");
+    assert_eq!(
+        details.actual.as_deref(),
+        Some(foreign.to_string().as_str())
+    );
+    assert_eq!(
+        refused.message,
+        format!(
+            "invalid request: evidence memory not found: memory {foreign} is not active in this space"
+        )
     );
 
     drop((a, b));
@@ -457,7 +510,7 @@ async fn claim_write_refuses_missing_space() {
         create_claim(
             &mut client,
             3,
-            claim_request(1, *uuid::Uuid::now_v7().as_bytes()),
+            claim_request([0x31; 16], 1, *uuid::Uuid::now_v7().as_bytes()),
         )
         .await,
     );
@@ -514,9 +567,10 @@ async fn claim_write_refuses_a_value_over_the_statement_cap() {
     let space = [0xADu8; 16];
     let mut client = fixture.client(space, true).await;
     let memory = encode(&mut client, 3, "the user drinks tea every morning").await;
+    let subject = create_subject(&mut client, 101).await;
     let cap = brain_ops::handlers::limits::STATEMENT_VALUE_MAX_BYTES;
     let with_value = |value: StatementValueWire| {
-        let mut request = claim_request(memory, *uuid::Uuid::now_v7().as_bytes());
+        let mut request = claim_request(subject, memory, *uuid::Uuid::now_v7().as_bytes());
         request.object = StatementObjectWire::Value(value);
         request
     };
@@ -580,17 +634,13 @@ async fn claim_write_keeps_the_requested_schema_version() {
     let space = [0xAEu8; 16];
     let mut client = fixture.client(space, true).await;
     let memory = encode(&mut client, 3, "the user drinks tea every morning").await;
-    let mut request = claim_request(memory, *uuid::Uuid::now_v7().as_bytes());
+    let subject = create_subject(&mut client, 101).await;
+    let mut request = claim_request(subject, memory, *uuid::Uuid::now_v7().as_bytes());
     request.schema_version = 5;
     let versioned = created(create_claim(&mut client, 5, request).await);
-    let defaulted = created(
-        create_claim(
-            &mut client,
-            7,
-            claim_request(memory, *uuid::Uuid::now_v7().as_bytes()),
-        )
-        .await,
-    );
+    let mut request = claim_request(subject, memory, *uuid::Uuid::now_v7().as_bytes());
+    request.object = StatementObjectWire::Value(StatementValueWire::Text("coffee".into()));
+    let defaulted = created(create_claim(&mut client, 7, request).await);
     drop(client);
     let data_dir = fixture.data_dir;
     fixture.server.stop().await;
@@ -605,8 +655,9 @@ async fn claim_write_stores_the_authenticated_writer() {
     let space = [0xAFu8; 16];
     let mut first = fixture.client(space, true).await;
     let memory = encode(&mut first, 3, "the user drinks tea every morning").await;
+    let subject = create_subject(&mut first, 101).await;
     let request_id = *uuid::Uuid::now_v7().as_bytes();
-    let id = created(create_claim(&mut first, 5, claim_request(memory, request_id)).await);
+    let id = created(create_claim(&mut first, 5, claim_request(subject, memory, request_id)).await);
 
     let other_user = [0x22; 16];
     let now = std::time::SystemTime::now()
@@ -632,20 +683,16 @@ async fn claim_write_stores_the_authenticated_writer() {
         .await
         .expect("connect");
     handshake_as(&mut second, &other_key).await;
-    let conflict = error_of(create_claim(&mut second, 3, claim_request(memory, request_id)).await);
+    let conflict =
+        error_of(create_claim(&mut second, 3, claim_request(subject, memory, request_id)).await);
     assert_eq!(
         conflict.category,
         brain_protocol::shared::enums::ErrorCategoryWire::Conflict as u8,
         "a request id reused by another credential is a conflict: {conflict:?}"
     );
-    let other_id = created(
-        create_claim(
-            &mut second,
-            5,
-            claim_request(memory, *uuid::Uuid::now_v7().as_bytes()),
-        )
-        .await,
-    );
+    let mut request = claim_request(subject, memory, *uuid::Uuid::now_v7().as_bytes());
+    request.object = StatementObjectWire::Value(StatementValueWire::Text("coffee".into()));
+    let other_id = created(create_claim(&mut second, 5, request).await);
 
     drop((first, second));
     let data_dir = fixture.data_dir;
@@ -693,12 +740,14 @@ async fn statement_edits_refused_on_exact_space() {
     let space = [0xB0u8; 16];
     let mut client = fixture.client(space, true).await;
     let memory = encode(&mut client, 3, "the user drinks tea every morning").await;
+    let subject = create_subject(&mut client, 101).await;
     let request_id = *uuid::Uuid::now_v7().as_bytes();
-    let id = created(create_claim(&mut client, 5, claim_request(memory, request_id)).await);
+    let id =
+        created(create_claim(&mut client, 5, claim_request(subject, memory, request_id)).await);
 
     let supersede = RequestBody::StatementSupersede(brain_protocol::StatementSupersedeRequest {
         old_statement_id: id,
-        new_statement: claim_request(memory, *uuid::Uuid::now_v7().as_bytes()),
+        new_statement: claim_request(subject, memory, *uuid::Uuid::now_v7().as_bytes()),
         request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: None,
     });
@@ -786,7 +835,8 @@ async fn claim_reads_serve_the_exact_generation() {
     let (space, sibling) = ([0xB1u8; 16], [0xB2u8; 16]);
     let mut client = fixture.client(space, true).await;
     let memory = encode(&mut client, 3, "the user drinks tea every morning").await;
-    let mut request = claim_request(memory, *uuid::Uuid::now_v7().as_bytes());
+    let subject = create_subject(&mut client, 101).await;
+    let mut request = claim_request(subject, memory, *uuid::Uuid::now_v7().as_bytes());
     request.schema_version = 5;
     request.session_id = 9;
     let id = created(create_claim(&mut client, 5, request).await);
@@ -800,7 +850,7 @@ async fn claim_reads_serve_the_exact_generation() {
     let view = got.statement;
     assert_eq!(view.statement_id, id);
     assert_eq!(view.schema_version, 5, "schema_version round-trips");
-    assert_eq!(view.subject, [0x31; 16]);
+    assert_eq!(view.subject, subject);
     assert_eq!(view.predicate, "facts:likes");
     assert_eq!(
         view.object,
@@ -809,7 +859,7 @@ async fn claim_reads_serve_the_exact_generation() {
     assert_eq!(view.chain_root, id);
 
     assert_eq!(
-        listed(&mut client, 9, list_claims([0x31; 16], "")).await,
+        listed(&mut client, 9, list_claims(subject, "")).await,
         vec![id]
     );
     assert_eq!(
@@ -817,7 +867,7 @@ async fn claim_reads_serve_the_exact_generation() {
         vec![id]
     );
     assert_eq!(
-        listed(&mut client, 13, list_claims([0x31; 16], "facts:likes")).await,
+        listed(&mut client, 13, list_claims(subject, "facts:likes")).await,
         vec![id],
         "the (subject, predicate) cell lists the claim"
     );
@@ -853,17 +903,15 @@ async fn claim_reads_serve_the_exact_generation() {
         brain_protocol::shared::enums::ErrorCategoryWire::NotFound as u8,
         "{missing:?}"
     );
-    assert!(listed(&mut other, 7, list_claims([0x31; 16], ""))
+    assert!(listed(&mut other, 7, list_claims(subject, ""))
         .await
         .is_empty());
     assert!(listed(&mut other, 9, list_claims([0; 16], "facts:likes"))
         .await
         .is_empty());
-    assert!(
-        listed(&mut other, 11, list_claims([0x31; 16], "facts:likes"))
-            .await
-            .is_empty()
-    );
+    assert!(listed(&mut other, 11, list_claims(subject, "facts:likes"))
+        .await
+        .is_empty());
 
     drop((client, other));
     fixture.server.stop().await;

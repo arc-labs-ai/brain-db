@@ -46,9 +46,10 @@ use crate::space_txn_receipt::{
 #[cfg(target_os = "linux")]
 use {
     crate::{
-        insert_space_encode_receipt, insert_space_txn_receipt, read_space_encode_receipt,
-        PublishedSpaceRecords, SpaceEncodeReceipt, SpaceEncodeReceiptInsert, SpacePlacement,
-        SpaceTxnReceipt, SpaceTxnReceiptInsert,
+        apply_space_derivation_requeue, apply_space_forget_cascade, insert_space_encode_receipt,
+        insert_space_txn_receipt, read_space_encode_receipt, revert_space_forget,
+        PublishedSpaceRecords, SpaceEncodeReceipt, SpaceEncodeReceiptInsert, SpaceForgetTransition,
+        SpacePlacement, SpaceTxnReceipt, SpaceTxnReceiptInsert,
     },
     brain_core::{MemoryId, NamespaceId},
     brain_storage::{
@@ -79,6 +80,7 @@ use crate::tables::scope::RowScope;
 use crate::tables::slot_version::SLOT_VERSIONS_TABLE;
 use crate::tables::text::TEXTS_TABLE;
 use crate::tables::vector_pointer::memory_vector_pointer_remove;
+use crate::SpaceMemoryState;
 
 use super::{edge_payload_to_data, names_another_tenants_row, transient};
 
@@ -339,7 +341,9 @@ fn verify_range_transaction(
             }
             SpaceTransactionOperationPayload::Link(_)
             | SpaceTransactionOperationPayload::Unlink(_)
-            | SpaceTransactionOperationPayload::Forget(_) => {}
+            | SpaceTransactionOperationPayload::Forget(_)
+            | SpaceTransactionOperationPayload::Restore(_)
+            | SpaceTransactionOperationPayload::Requeue(_) => {}
         }
     }
 
@@ -466,6 +470,13 @@ impl SpaceTransactionEffects {
                         (payload.memory_id, transition.timestamp_ns, lsn),
                     );
                 }
+                SpaceTransactionOperationPayload::Restore(payload) => {
+                    // A restore reverses a soft FORGET only; a hard one stays.
+                    if matches!(self.forgotten.get(&payload.memory_id), Some((_, None))) {
+                        self.forgotten.remove(&payload.memory_id);
+                    }
+                }
+                SpaceTransactionOperationPayload::Requeue(_) => {}
             }
         }
         Ok(())
@@ -996,8 +1007,52 @@ impl FingerprintLedger {
                     };
                     expected.insert(change.key, change.value);
                 }
+                SpaceTransactionOperationPayload::Restore(payload) => {
+                    // A memory whose fingerprint the ledger already holds is
+                    // active, and its restore changed nothing. Any restore of
+                    // a memory leaves the entry its ENCODE wrote, stamped
+                    // with the memory's creation time.
+                    if memory_keys.contains_key(&payload.memory_id) {
+                        continue;
+                    }
+                    let row = rows
+                        .get(payload.memory_id.to_be_bytes())
+                        .map_err(transient)?
+                        .map(|row| row.value());
+                    let Some(row) = row else {
+                        continue;
+                    };
+                    if row.namespace_id != namespace.raw()
+                        || row.space_id_bytes != <[u8; 16]>::from(identity.space())
+                        || row.memory_id_bytes != payload.memory_id.to_be_bytes()
+                    {
+                        return Err(MetadataSinkError::ScopeMismatch(
+                            "pending repair fingerprint RESTORE row has the wrong owner".into(),
+                        ));
+                    }
+                    if row.flags & flags::HARD_FORGOTTEN != 0 {
+                        continue;
+                    }
+                    let Some(digest) = row.content_hash else {
+                        continue;
+                    };
+                    let key = fingerprint_key(
+                        brain_core::SpaceId::from(row.space_id_bytes),
+                        row.subject(),
+                        &digest,
+                    );
+                    memory_keys.insert(payload.memory_id, key);
+                    expected.insert(
+                        key,
+                        Some(FingerprintEntry::new(
+                            payload.memory_id,
+                            row.created_at_unix_nanos,
+                        )),
+                    );
+                }
                 SpaceTransactionOperationPayload::Link(_)
-                | SpaceTransactionOperationPayload::Unlink(_) => {}
+                | SpaceTransactionOperationPayload::Unlink(_)
+                | SpaceTransactionOperationPayload::Requeue(_) => {}
             }
         }
         Ok(())
@@ -1673,12 +1728,52 @@ impl PublishedSpaceRecords {
                         }
                     }
                     SpaceTransactionOperationPayload::Forget(payload) => {
-                        db.apply_forget_in_txn(
+                        let prior = db.apply_forget_in_txn(
                             &txn,
                             lsn.raw(),
                             member.created_at_unix_nanos(),
                             payload,
                         )?;
+                        let hard = matches!(payload.mode, ForgetMode::Hard);
+                        if let Some(transition) = SpaceForgetTransition::of(prior, hard) {
+                            apply_space_forget_cascade(
+                                &txn,
+                                forget_scope(payload),
+                                payload.memory_id,
+                                transition,
+                                member.created_at_unix_nanos(),
+                            )
+                            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+                        }
+                    }
+                    SpaceTransactionOperationPayload::Restore(payload) => {
+                        let restored = MetadataDb::apply_restore_in_txn(
+                            &txn,
+                            lsn.raw(),
+                            member.created_at_unix_nanos(),
+                            payload,
+                        )?;
+                        if restored {
+                            revert_space_forget(
+                                &txn,
+                                restore_scope(payload),
+                                payload.memory_id,
+                                member.created_at_unix_nanos(),
+                            )
+                            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+                        }
+                    }
+                    SpaceTransactionOperationPayload::Requeue(payload) => {
+                        apply_space_derivation_requeue(
+                            &txn,
+                            RowScope::from_bytes(
+                                payload.namespace_id.raw(),
+                                <[u8; 16]>::from(payload.space_id),
+                            ),
+                            payload.selector,
+                            member.created_at_unix_nanos(),
+                        )
+                        .map_err(transient)?;
                     }
                     SpaceTransactionOperationPayload::Link(payload) => {
                         MetadataDb::apply_space_transaction_link(
@@ -2228,8 +2323,9 @@ impl MetadataDb {
         lsn: u64,
         timestamp_ns: u64,
         p: &ForgetPayload,
-    ) -> Result<(), MetadataSinkError> {
+    ) -> Result<SpaceMemoryState, MetadataSinkError> {
         let key = p.memory_id.to_be_bytes();
+        let mut prior = SpaceMemoryState::Absent;
         let transition = ForgetTransition {
             timestamp_ns,
             mode: p.mode,
@@ -2292,6 +2388,13 @@ impl MetadataDb {
                     fingerprint: FingerprintChange::forget(&mem),
                 };
                 let was_active = mem.flags & flags::ACTIVE != 0;
+                prior = if was_active {
+                    SpaceMemoryState::Active
+                } else if mem.flags & flags::HARD_FORGOTTEN != 0 {
+                    SpaceMemoryState::HardForgotten
+                } else {
+                    SpaceMemoryState::SoftForgotten
+                };
                 transition.apply(&mut mem);
                 t.insert(&key, &mem).map_err(transient)?;
                 if was_active {
@@ -2376,7 +2479,7 @@ impl MetadataDb {
                 .map_err(transient)?;
         }
 
-        Ok(())
+        Ok(prior)
     }
 
     fn apply_space_transaction_link(
@@ -2479,15 +2582,30 @@ impl MetadataDb {
         p: &RestorePayload,
     ) -> Result<(), MetadataSinkError> {
         let wtxn = self.db.begin_write().map_err(transient)?;
+        Self::apply_restore_in_txn(&wtxn, lsn, timestamp_ns, p)?;
+        self.bump_next_lsn_in_txn(&wtxn, lsn)?;
+        wtxn.commit().map_err(transient)?;
+        Ok(())
+    }
+
+    /// Re-activate a soft-forgotten memory owned by the record's scope.
+    /// Returns `true` only when the row went from soft-forgotten to active.
+    fn apply_restore_in_txn(
+        wtxn: &redb::WriteTransaction,
+        lsn: u64,
+        timestamp_ns: u64,
+        p: &RestorePayload,
+    ) -> Result<bool, MetadataSinkError> {
+        let mut restored = false;
         {
             let key = p.memory_id.to_be_bytes();
 
             // Invert exactly what the soft-FORGET redb end-state produced
             // (see `apply_forget`): re-set ACTIVE, drop `tombstoned_at`,
             // re-insert the timeline-index entry, and re-insert the dedup
-            // FINGERPRINTS row. All of these are idempotent, so a re-replay
-            // after a crash between commit and checkpoint is a structural
-            // no-op — restoring an already-active memory changes nothing.
+            // FINGERPRINTS row exactly as the ENCODE wrote it. All of these
+            // are idempotent, so a replay or a second restore of the same
+            // memory changes nothing.
             //
             // A hard-forgotten row is never the subject of a RestoreMemory
             // record (hard forget is irreversible and purges the text +
@@ -2536,18 +2654,19 @@ impl MetadataDb {
                             content_hash: mem.content_hash,
                         };
                         let was_active = mem.flags & flags::ACTIVE != 0;
+                        restored = !was_active;
                         mem.flags |= flags::ACTIVE;
                         mem.tombstoned_at_unix_nanos = None;
                         t.insert(&key, &mem).map_err(transient)?;
                         if !was_active {
                             crate::registry::restore_space_memory(
-                                &wtxn,
+                                wtxn,
                                 mem.namespace_id,
                                 mem.space_id_bytes,
                             )
                             .map_err(transient)?;
                             crate::registry::restore_session_memory(
-                                &wtxn,
+                                wtxn,
                                 mem.namespace_id,
                                 mem.space_id_bytes,
                                 mem.session_id,
@@ -2601,7 +2720,7 @@ impl MetadataDb {
                         c.subject,
                         &digest,
                     );
-                    let entry = FingerprintEntry::new(p.memory_id, timestamp_ns);
+                    let entry = FingerprintEntry::new(p.memory_id, c.created_at_unix_nanos);
                     let mut t = wtxn.open_table(FINGERPRINTS_TABLE).map_err(transient)?;
                     t.insert(&fp_key, &entry).map_err(transient)?;
                 }
@@ -2621,11 +2740,8 @@ impl MetadataDb {
                 t.insert(&<[u8; 16]>::from(p.request_id), &entry)
                     .map_err(transient)?;
             }
-
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
         }
-        wtxn.commit().map_err(transient)?;
-        Ok(())
+        Ok(restored)
     }
 
     pub(super) fn apply_update_kind(
@@ -3166,6 +3282,80 @@ mod tests {
             MetadataSinkError::Corruption(reason)
                 if reason == "pending repair requires the ordered final fingerprint index"
         ));
+    }
+
+    #[test]
+    fn space_txn_fingerprint_accepts_racing_restores_of_one_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("memory.redb")).unwrap();
+        let (namespace, space, identity) = fingerprint_test_identity();
+        let memory_id = MemoryId::pack(namespace.raw(), 1, 1);
+        let keys = InMemoryEntityKeys::new([60; 32]);
+        let body = fingerprint_test_body(memory_id, namespace, space, 61, [62; 32]);
+        let (key, _) = seed_fingerprint_test_row(&db, &body, &keys);
+        let encoded = FingerprintEntry::new(memory_id, body.created_at_unix_nanos);
+        let fingerprint = |db: &MetadataDb| {
+            db.read_txn()
+                .unwrap()
+                .open_table(FINGERPRINTS_TABLE)
+                .unwrap()
+                .get(&key)
+                .unwrap()
+                .map(|entry| entry.value())
+        };
+        let forget = ForgetPayload {
+            memory_id,
+            request_id: RequestId::from([63; 16]),
+            space_id: space,
+            namespace_id: namespace,
+            mode: ForgetMode::Soft,
+            reason: ForgetReason::ClientRequest,
+        };
+        db.apply_forget(2, 300, &forget).unwrap();
+        assert_eq!(fingerprint(&db), None);
+
+        // Both restores were admitted while the memory was forgotten; only
+        // the first re-activates it.
+        let restore = |request: u8, lsn: u64, at: u64| {
+            let payload = RestorePayload {
+                memory_id,
+                request_id: RequestId::from([request; 16]),
+                space_id: space,
+                namespace_id: namespace,
+            };
+            db.apply_restore_memory(lsn, at, &payload).unwrap();
+            SpaceTransactionPayload::new_group(
+                identity,
+                TxnId(uuid::Uuid::from_bytes([request; 16])),
+                at,
+                vec![SpaceTransactionOperation::restore(payload, [request; 32], at).unwrap()],
+            )
+            .unwrap()
+        };
+        let first = restore(64, 3, 400);
+        let second = restore(65, 4, 500);
+        assert_eq!(fingerprint(&db), Some(encoded));
+
+        for range in [vec![&first, &second], vec![&second]] {
+            let read = db.read_txn().unwrap();
+            let mut ledger = FingerprintLedger::default();
+            for (offset, transaction) in (3..).zip(range) {
+                let effects =
+                    project_space_transaction(Lsn(offset), transaction, identity, namespace)
+                        .unwrap();
+                ledger
+                    .fold(
+                        &read,
+                        identity,
+                        namespace,
+                        transaction,
+                        &effects,
+                        Some(&keys),
+                    )
+                    .unwrap();
+            }
+            ledger.verify(&read).unwrap();
+        }
     }
 
     #[test]

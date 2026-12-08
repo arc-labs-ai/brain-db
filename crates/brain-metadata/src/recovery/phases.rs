@@ -1106,7 +1106,8 @@ fn merge_rejection_is_replayable(e: &EntityMergeOpError) -> bool {
         | EntityMergeOpError::SelfMerge
         | EntityMergeOpError::TypeMismatch { .. }
         | EntityMergeOpError::LowConfidence(_)
-        | EntityMergeOpError::OutOfGracePeriod => true,
+        | EntityMergeOpError::OutOfGracePeriod
+        | EntityMergeOpError::BoundExceeded(_) => true,
         EntityMergeOpError::Storage(_)
         | EntityMergeOpError::Table(_)
         | EntityMergeOpError::TrigramOp(_)

@@ -32,9 +32,9 @@
 //! the rows.
 
 use brain_core::{
-    Cardinality, Claim, ContestScope, Currency, EntityId, EvidenceEntry, NoHierarchy, Outcome,
-    Polarity, Predicate, PredicateFacts, Refinement, Rung, Side, Statement, StatementId,
-    StatementKind, TrustTier,
+    Cardinality, CellMember, Claim, ContestScope, Currency, EntityId, EvidenceEntry, NoHierarchy,
+    Outcome, Polarity, Predicate, PredicateFacts, Refinement, Rung, Side, Standing, Statement,
+    StatementId, StatementKind, TrustTier,
 };
 use redb::{ReadableTable, WriteTransaction};
 
@@ -42,6 +42,7 @@ use crate::tables::contradiction::{
     contest_index_key, contradiction_outcome, ContestIndexKey, ContradictionAudit,
     STATEMENT_CONTRADICTION_AUDIT_TABLE,
 };
+use crate::tables::merge::{CellResettle, CurrencyReroute};
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{
     cell_index_bounds, metadata_from_statement, statement_from_metadata, subject_kind_byte,
@@ -360,13 +361,52 @@ pub(super) fn decide<H: Refinement>(
 // Applying a verdict.
 // ---------------------------------------------------------------------------
 
-/// Resolve `incoming` against the current claims in its cell and apply the
-/// verdict, returning the id a caller should treat as the write's result.
+/// How one claim write ended in its `(subject, predicate)` cell.
 ///
-/// A fold returns the id of the claim the write was folded into, so a caller
-/// can always find where its content went. Every other ending returns the
-/// incoming claim's own id, including the one where it lands already
-/// superseded.
+/// Every ending but [`CellEnding::Folded`] stores the incoming claim as a row under its
+/// own id; [`CellEnding::stored_id`] names where the write's content lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CellEnding {
+    /// The claim is current and displaced nothing. Also every claim that
+    /// enters no cell: a memory-subject claim and a new `Event`.
+    Admitted,
+    /// The claim is current and superseded exactly `superseded`, each kept on
+    /// record. `chain_root` is the root of the chain the claim continues: the
+    /// longest chain it displaced, or its own when it displaced none.
+    Won {
+        superseded: Vec<StatementId>,
+        chain_root: StatementId,
+    },
+    /// The claim is on record already superseded by `winner`.
+    Lost { winner: StatementId },
+    /// The claim is not a row: it is evidence for `into`, the claim it
+    /// re-asserts. An `Event` already on record for the same occurrence folds
+    /// into that event.
+    Folded { into: StatementId },
+    /// The claim is on record `Contested` in the open contest `conflict_id`,
+    /// with every other claim that contest names.
+    Contested {
+        conflict_id: brain_core::AuditId,
+        with: Vec<StatementId>,
+    },
+}
+
+impl CellEnding {
+    /// The id the write's content is stored under: the claim it folded into,
+    /// or `incoming`, the claim's own id.
+    #[must_use]
+    pub fn stored_id(&self, incoming: StatementId) -> StatementId {
+        match self {
+            Self::Folded { into } => *into,
+            Self::Admitted | Self::Won { .. } | Self::Lost { .. } | Self::Contested { .. } => {
+                incoming
+            }
+        }
+    }
+}
+
+/// Resolve `incoming` against the current claims in its cell, apply the
+/// verdict and report how the write ended.
 ///
 /// The predicate's `volatile` declaration is read off `pred`, so the ladder's
 /// world-time rung and the registry row the write validated against can never
@@ -379,12 +419,12 @@ pub(super) fn resolve_cell(
     pred: &Predicate,
     kind_single: bool,
     now_unix_nanos: u64,
-) -> Result<StatementId, StatementOpError> {
+) -> Result<CellEnding, StatementOpError> {
     let Some(subject) = incoming.subject.as_entity() else {
         // A memory subject has no cell: the by-subject cell index is keyed on
         // an entity, and a temporal Event is append-only by kind.
         return insert_current(wtxn, scope, session, incoming, now_unix_nanos)
-            .map(|()| incoming.id);
+            .map(|()| CellEnding::Admitted);
     };
 
     let facts = predicate_facts(kind_single, pred);
@@ -423,7 +463,7 @@ pub(super) fn resolve_cell(
     match verdict {
         CellVerdict::Admit => {
             insert_current(wtxn, scope, session, incoming, now_unix_nanos)?;
-            Ok(incoming.id)
+            Ok(CellEnding::Admitted)
         }
         CellVerdict::Win { superseded, .. } => {
             // The displaced claim's world-time end comes from the winner's
@@ -447,11 +487,11 @@ pub(super) fn resolve_cell(
                 row.chain_root = prior.chain_root;
                 row.version = prior.version.saturating_add(1);
             }
-            for id in superseded {
+            for id in &superseded {
                 retire(
                     wtxn,
                     scope,
-                    id,
+                    *id,
                     Currency::Superseded,
                     Some(row.id),
                     Some(closed_at),
@@ -459,7 +499,10 @@ pub(super) fn resolve_cell(
                 )?;
             }
             insert_current(wtxn, scope, session, &row, now_unix_nanos)?;
-            Ok(row.id)
+            Ok(CellEnding::Won {
+                superseded,
+                chain_root: row.chain_root,
+            })
         }
         CellVerdict::Lose { winner, .. } => {
             let mut row = incoming.clone();
@@ -472,11 +515,11 @@ pub(super) fn resolve_cell(
             // ordering the ladder never established. The record axis reaches
             // it by id and the evidence DAG by its edges.
             insert_new_statement(wtxn, scope, session, &row)?;
-            Ok(row.id)
+            Ok(CellEnding::Lost { winner })
         }
         CellVerdict::Fold { into, .. } => {
             fold_evidence_into(wtxn, into, incoming, now_unix_nanos)?;
-            Ok(into)
+            Ok(CellEnding::Folded { into })
         }
         CellVerdict::Contest { with, .. } => {
             for id in &with {
@@ -508,6 +551,9 @@ pub(super) fn resolve_cell(
 /// Opens a contest under the audit ID derived from the claim that opened it.
 /// Callers can pass that ID back after a restore. A write into a cell with a
 /// pending contest joins it and preserves its ID.
+///
+/// The ending names the contest the claim is in and every other claim that
+/// contest names, including claims a widened contest already held.
 fn insert_contesting(
     wtxn: &WriteTransaction,
     scope: RowScope,
@@ -516,7 +562,7 @@ fn insert_contesting(
     incoming: &Statement,
     mut contesting: Vec<StatementId>,
     now_unix_nanos: u64,
-) -> Result<StatementId, StatementOpError> {
+) -> Result<CellEnding, StatementOpError> {
     let mut row = incoming.clone();
     row.currency = Currency::Contested;
     row.state_since_unix_nanos = now_unix_nanos;
@@ -532,7 +578,22 @@ fn insert_contesting(
         contest_audit_id(subject, row.predicate, row.id, now_unix_nanos),
         now_unix_nanos,
     )?;
-    Ok(row.id)
+    let open: ContradictionAudit = {
+        let t = wtxn.open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)?;
+        let found = t
+            .get(&contest_index_key(scope, subject, row.predicate))?
+            .map(|g| g.value());
+        found.ok_or(StatementOpError::DecodeFailed)?
+    };
+    Ok(CellEnding::Contested {
+        conflict_id: open.audit_id(),
+        with: open
+            .contradicting_statement_ids
+            .iter()
+            .map(|id| StatementId::from_bytes(*id))
+            .filter(|id| *id != row.id)
+            .collect(),
+    })
 }
 
 /// Returns true when the cell's contest row is pending.
@@ -768,6 +829,381 @@ pub(super) fn load_current_cell(
         out.push(s);
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Re-resolving a cell whose claims are all rows.
+// ---------------------------------------------------------------------------
+
+/// Re-resolve the survivor cell `(subject, predicate)` after an entity merge
+/// brought the claims named in `arrived` into it.
+///
+/// Runs [`brain_core::resolve_claim_set`] over each kind of a single-valued
+/// cell in which claims that arrived meet claims that were already there,
+/// grouped into runs of overlapping world-time intervals: two claims over
+/// disjoint intervals are not two values of one cell at one time. A
+/// multi-valued cell, and a group whose claims all arrived or were all
+/// already there, is left as it stands, because the write path resolved it.
+///
+/// A claim the set defeats is `Superseded` by a claim that holds the cell
+/// against it, its world-time interval closed at the holder's `valid_from`;
+/// an implied claim is treated the same, as the write path treats a row the
+/// incoming finer claim implies. A claim a contest reaches is `Contested`,
+/// and the cell's contest row opens under [`contest_audit_id`] of the first
+/// such claim, or widens the row already open. Two rows naming one object
+/// both stay current.
+///
+/// Returns the diff an unmerge needs to restore every moved claim and the
+/// contest row exactly, or `None` when nothing moved.
+pub fn cell_resettle(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    subject: EntityId,
+    predicate: brain_core::PredicateId,
+    arrived: &[StatementId],
+    now_unix_nanos: u64,
+) -> Result<Option<CellResettle>, StatementOpError> {
+    let pred = predicate_definition(wtxn, predicate)?
+        .ok_or(StatementOpError::UnknownPredicate(predicate.raw()))?;
+    let contest_key = contest_index_key(scope, subject, predicate);
+    let contest_before: Option<ContradictionAudit> = {
+        let t = wtxn.open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)?;
+        let found = t.get(&contest_key)?.map(|g| g.value());
+        found
+    };
+    let contesting: Vec<[u8; 16]> = contest_before
+        .as_ref()
+        .filter(|row| row.outcome == contradiction_outcome::PENDING)
+        .map(|row| row.contradicting_statement_ids.clone())
+        .unwrap_or_default();
+
+    let mut by_kind: std::collections::BTreeMap<u8, Vec<Statement>> =
+        std::collections::BTreeMap::new();
+    for m in cell_rows(wtxn, scope, subject, predicate)? {
+        let standing = m.is_current() || contesting.contains(&m.statement_id_bytes);
+        if !standing || m.is_tombstoned() {
+            continue;
+        }
+        let s = statement_from_metadata(&m).ok_or(StatementOpError::DecodeFailed)?;
+        by_kind.entry(m.kind).or_default().push(s);
+    }
+
+    let declared = crate::schema::hierarchy::DeclaredHierarchyW::open(wtxn, scope);
+    if let Err(e) = &declared {
+        // The rung fails toward conflict, as on the write path.
+        tracing::warn!(
+            target: "brain_metadata::statement",
+            error = %e,
+            "declared hierarchy unreadable; re-resolving a merged cell without refinement",
+        );
+    }
+    let mut claims: Vec<CurrencyReroute> = Vec::new();
+    let mut contested: Vec<StatementId> = Vec::new();
+    let mut opening: Option<StatementId> = None;
+    for (kind, group) in by_kind {
+        let kind_single =
+            crate::schema::kind::kind_supersedes_w(wtxn, StatementKind::from_u8(kind))?;
+        if !predicate_facts(kind_single, &pred).single_valued() {
+            continue;
+        }
+        for run in overlapping_runs(group) {
+            let arrivals = run.iter().filter(|c| arrived.contains(&c.id)).count();
+            if arrivals == 0 || arrivals == run.len() {
+                continue;
+            }
+            let facts = predicate_facts(kind_single, &pred);
+            let verdict = match &declared {
+                Ok(h) => settle_run(&run, &facts, h, now_unix_nanos),
+                Err(_) => settle_run(&run, &facts, &NoHierarchy, now_unix_nanos),
+            };
+            for (i, standing) in verdict.into_iter().enumerate() {
+                let claim = &run[i];
+                if claim.currency == Currency::Contested {
+                    contested.push(claim.id);
+                }
+                match standing {
+                    Settled::Stands => {}
+                    Settled::Contested => {
+                        if claim.currency != Currency::Current {
+                            continue;
+                        }
+                        claims.push(currency_reroute(claim, Currency::Contested));
+                        retire(
+                            wtxn,
+                            scope,
+                            claim.id,
+                            Currency::Contested,
+                            None,
+                            None,
+                            now_unix_nanos,
+                        )?;
+                        opening.get_or_insert(claim.id);
+                        contested.push(claim.id);
+                    }
+                    Settled::Defeated { by } => {
+                        if claim.currency != Currency::Current {
+                            continue;
+                        }
+                        claims.push(currency_reroute(claim, Currency::Superseded));
+                        let closed_at = by.map(|h| {
+                            run[h]
+                                .valid_from_unix_nanos
+                                .unwrap_or(run[h].extracted_at_unix_nanos)
+                        });
+                        retire(
+                            wtxn,
+                            scope,
+                            claim.id,
+                            Currency::Superseded,
+                            by.map(|h| run[h].id),
+                            closed_at,
+                            now_unix_nanos,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+
+    let contest_written = opening.is_some();
+    if let Some(opening) = opening {
+        contest_record(
+            wtxn,
+            scope,
+            subject,
+            predicate,
+            &contested,
+            contest_audit_id(subject, predicate, opening, now_unix_nanos),
+            now_unix_nanos,
+        )?;
+    }
+    if claims.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(CellResettle {
+        predicate_id: predicate.raw(),
+        claims,
+        contest_written: u8::from(contest_written),
+        contest_before,
+    }))
+}
+
+/// Undo one [`cell_resettle`] on the cell `(subject, predicate)` it ran on.
+///
+/// A claim returns to `Current` with its recorded fields only while it is
+/// still in the state the merge put it in, and the contest row returns to its
+/// recorded prior only while it is still open: a claim or a contest an
+/// operation moved since the merge is that operation's, and restoring over it
+/// would undo a correction.
+pub fn cell_resettle_revert(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    subject: EntityId,
+    resettle: &CellResettle,
+) -> Result<(), StatementOpError> {
+    let predicate = brain_core::PredicateId(resettle.predicate_id);
+    if resettle.contest_written != 0 {
+        let key = contest_index_key(scope, subject, predicate);
+        let mut t = wtxn.open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)?;
+        let open = t
+            .get(&key)?
+            .is_some_and(|row| row.value().outcome == contradiction_outcome::PENDING);
+        if open {
+            match &resettle.contest_before {
+                Some(row) => {
+                    t.insert(&key, row)?;
+                }
+                None => {
+                    t.remove(&key)?;
+                }
+            }
+        }
+    }
+    for c in resettle.claims.iter().rev() {
+        let found: Option<StatementMetadata> = {
+            let t = wtxn.open_table(STATEMENTS_TABLE)?;
+            let row = t.get(&c.statement_id_bytes)?.map(|g| g.value());
+            row
+        };
+        let Some(mut m) = found else {
+            continue;
+        };
+        if m.scope() != scope
+            || m.is_tombstoned()
+            || m.is_current()
+            || m.currency != c.currency_after
+            || m.subject_entity_bytes != subject.to_bytes()
+            || m.predicate_id != resettle.predicate_id
+        {
+            continue;
+        }
+        m.currency = currency_to_byte(Currency::Current);
+        m.is_current = 1;
+        m.superseded_by_bytes = c.superseded_by_before;
+        m.valid_to_unix_nanos = c.valid_to_before;
+        m.state_since_unix_nanos = c.state_since_before;
+        m.record_invalidated_at_unix_nanos = c.record_invalidated_at_before;
+        {
+            let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
+            t.insert(&m.statement_id_bytes, &m)?;
+        }
+        super::crud::flip_by_subject_to_current(
+            wtxn,
+            scope,
+            m.subject_entity_bytes,
+            m.kind,
+            m.predicate_id,
+            &m.statement_id_bytes,
+        )?;
+        super::crud::add_to_predicate_index(
+            wtxn,
+            scope,
+            m.predicate_id,
+            m.kind,
+            m.confidence,
+            &m.statement_id_bytes,
+        )?;
+    }
+    Ok(())
+}
+
+/// Where one claim of a run stands after the run is resolved as a set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settled {
+    /// It keeps the state it has.
+    Stands,
+    /// A contest reaches it.
+    Contested,
+    /// A claim of the run holds the cell against it; `by` names the run index
+    /// of the claim that does, preferring one left current.
+    Defeated { by: Option<usize> },
+}
+
+fn settle_run<H: Refinement>(
+    run: &[Statement],
+    facts: &PredicateFacts,
+    hierarchy: &H,
+    now_unix_nanos: u64,
+) -> Vec<Settled> {
+    let members: Vec<CellMember<'_>> = run
+        .iter()
+        .map(|s| CellMember {
+            claim: claim_of(s),
+            contested: (s.currency == Currency::Contested).then_some(ContestScope::Cell),
+        })
+        .collect();
+    let verdict = brain_core::resolve_claim_set(&members, facts, hierarchy, now_unix_nanos);
+    let holds = |holder: usize, loser: usize| {
+        matches!(
+            brain_core::resolve_claims(
+                &members[holder].claim,
+                &members[loser].claim,
+                facts,
+                hierarchy,
+                now_unix_nanos,
+            )
+            .outcome,
+            Outcome::Holds(Side::Left) | Outcome::Implies(Side::Left)
+        )
+    };
+    verdict
+        .standings
+        .iter()
+        .enumerate()
+        .map(|(i, standing)| match standing {
+            Standing::Current => Settled::Stands,
+            Standing::Contested(_) => Settled::Contested,
+            Standing::Displaced | Standing::Implied => {
+                let standing_holder = (0..run.len())
+                    .find(|&j| j != i && verdict.standings[j] == Standing::Current && holds(j, i));
+                Settled::Defeated {
+                    by: standing_holder.or_else(|| (0..run.len()).find(|&j| j != i && holds(j, i))),
+                }
+            }
+        })
+        .collect()
+}
+
+/// Split a kind's claims into runs connected by overlapping world-time
+/// intervals, each run in the order the claims were given.
+fn overlapping_runs(group: Vec<Statement>) -> Vec<Vec<Statement>> {
+    let n = group.len();
+    let mut run_of: Vec<usize> = (0..n).collect();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if super::crud::fact_intervals_overlap(&group[i], &group[j]) {
+                let (from, to) = (run_of[j], run_of[i]);
+                if from != to {
+                    run_of
+                        .iter_mut()
+                        .filter(|r| **r == from)
+                        .for_each(|r| *r = to);
+                }
+            }
+        }
+    }
+    let mut runs: std::collections::BTreeMap<usize, Vec<Statement>> =
+        std::collections::BTreeMap::new();
+    for (s, run) in group.into_iter().zip(run_of) {
+        runs.entry(run).or_default().push(s);
+    }
+    runs.into_values().filter(|run| run.len() > 1).collect()
+}
+
+fn currency_reroute(claim: &Statement, after: Currency) -> CurrencyReroute {
+    CurrencyReroute {
+        statement_id_bytes: claim.id.to_bytes(),
+        currency_after: currency_to_byte(after),
+        superseded_by_before: claim.superseded_by.map(|id| id.to_bytes()),
+        valid_to_before: claim.valid_to_unix_nanos,
+        state_since_before: claim.state_since_unix_nanos,
+        record_invalidated_at_before: claim.record_invalidated_at_unix_nanos,
+    }
+}
+
+/// Every row in the cell `(subject, predicate)`, both `is_current` halves, in
+/// cell-index order.
+fn cell_rows(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    subject: EntityId,
+    predicate: brain_core::PredicateId,
+) -> Result<Vec<StatementMetadata>, StatementOpError> {
+    let (lo, hi) = cell_index_bounds(scope, subject.to_bytes(), predicate.raw());
+    let mut ids: Vec<[u8; 16]> = Vec::new();
+    {
+        let by_cell = wtxn.open_table(STATEMENTS_BY_CELL_TABLE)?;
+        for entry in by_cell.range(lo..=hi)? {
+            let (_, v) = entry?;
+            ids.push(v.value());
+        }
+    }
+    let st = wtxn.open_table(STATEMENTS_TABLE)?;
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Some(m): Option<StatementMetadata> = st.get(&id)?.map(|g| g.value()) else {
+            continue;
+        };
+        if m.scope() != scope
+            || m.subject_entity_bytes != subject.to_bytes()
+            || m.predicate_id != predicate.raw()
+        {
+            continue;
+        }
+        out.push(m);
+    }
+    Ok(out)
+}
+
+/// The registry row for `predicate`, read on the writing transaction.
+fn predicate_definition(
+    wtxn: &WriteTransaction,
+    predicate: brain_core::PredicateId,
+) -> Result<Option<Predicate>, StatementOpError> {
+    use crate::tables::predicate::{PredicateDefinition, PREDICATES_TABLE};
+    let t = wtxn.open_table(PREDICATES_TABLE)?;
+    let row: Option<PredicateDefinition> = t.get(&predicate.raw())?.map(|g| g.value());
+    Ok(row.as_ref().map(PredicateDefinition::to_predicate))
 }
 
 // ---------------------------------------------------------------------------
@@ -2381,6 +2817,91 @@ mod tests {
     /// able to pass a conflict id where a statement id is expected and reach
     /// a row. Deriving FROM the opening claim is only safe because the digest
     /// stands between the two.
+    fn create(db: &crate::MetadataDb, s: &Statement, now: u64) -> CellEnding {
+        let wtxn = db.write_txn().unwrap();
+        let ending = crate::statement::crud::statement_create_resolved(
+            &wtxn,
+            test_scope(),
+            SessionId::DEFAULT,
+            s,
+            now,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        ending
+    }
+
+    /// One single-valued cell walked through every ending a write can have,
+    /// each reported with the ids it names and stored as it reports.
+    #[test]
+    fn create_resolved_reports_each_ending() {
+        let (_dir, db) = open_db();
+        let subj = make_entity(&db, "ada");
+        let pred = intern_single(&db, "home_city");
+
+        let first = claim(subj, pred, "berlin", TrustTier::Observed, backend());
+        assert_eq!(create(&db, &first, T0), CellEnding::Admitted);
+        assert_eq!(load(&db, first.id).currency, Currency::Current);
+
+        let again = claim(
+            subj,
+            pred,
+            "berlin",
+            TrustTier::Observed,
+            WriterChannel::first_party(2),
+        );
+        let folded = create(&db, &again, T0 + 1);
+        assert_eq!(folded, CellEnding::Folded { into: first.id });
+        assert_eq!(folded.stored_id(again.id), first.id);
+        assert!(statement_get(&db.read_txn().unwrap(), again.id)
+            .unwrap()
+            .is_none());
+
+        let correction = claim(subj, pred, "lisbon", TrustTier::Asserted, backend());
+        let won = create(&db, &correction, T0 + 2);
+        assert_eq!(
+            won,
+            CellEnding::Won {
+                superseded: vec![first.id],
+                chain_root: first.chain_root,
+            }
+        );
+        assert_eq!(won.stored_id(correction.id), correction.id);
+        assert_eq!(load(&db, first.id).superseded_by, Some(correction.id));
+        assert_eq!(load(&db, correction.id).chain_root, first.chain_root);
+
+        let weaker = claim(subj, pred, "porto", TrustTier::Observed, backend());
+        assert_eq!(
+            create(&db, &weaker, T0 + 3),
+            CellEnding::Lost {
+                winner: correction.id
+            }
+        );
+        assert_eq!(load(&db, weaker.id).currency, Currency::Superseded);
+
+        let own = claim(subj, pred, "madrid", TrustTier::Observed, own_channel(subj));
+        let contested = create(&db, &own, T0 + 4);
+        assert_eq!(
+            contested,
+            CellEnding::Contested {
+                conflict_id: contest_audit_id(subj, pred, own.id, T0 + 4),
+                with: vec![correction.id],
+            }
+        );
+        assert_eq!(load(&db, own.id).currency, Currency::Contested);
+        assert_eq!(load(&db, correction.id).currency, Currency::Contested);
+
+        let joiner = claim(subj, pred, "rome", TrustTier::Observed, backend());
+        assert_eq!(
+            create(&db, &joiner, T0 + 5),
+            CellEnding::Contested {
+                conflict_id: contest_audit_id(subj, pred, own.id, T0 + 4),
+                with: vec![correction.id, own.id],
+            },
+            "a write into an open contest joins it under the contest's own id"
+        );
+    }
+
     #[test]
     fn the_conflict_id_is_its_own_handle_and_is_uuidv7_shaped() {
         let subject = EntityId::new();

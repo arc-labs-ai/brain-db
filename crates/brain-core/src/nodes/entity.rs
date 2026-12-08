@@ -136,8 +136,11 @@ impl EntityType {
 /// - `aliases` — every other distinct readable spelling. Empty for an
 ///   unnamed entity, truthfully: it has no readable spelling.
 /// - `attributes` — opaque blob; typed accessors come with the schema DSL.
-/// - `mention_count` — how many readable mentions this entity has; `0`
-///   for an unnamed entity, truthfully.
+/// - `mention_count` — how many distinct memories cite this entity,
+///   whatever the spelling or subject: three memories naming it give `3`,
+///   one memory naming it twice gives `1`. A forgotten memory no longer
+///   counts, and a direct entity write cites no memory, so a named entity
+///   may have `0`. `0` for an unnamed entity, truthfully.
 /// - `created_at_unix_nanos` / `updated_at_unix_nanos` — the `recorded_at`
 ///   of the earliest and latest readable mention. They are `Option`
 ///   rather than removed because callers sort and display by them, and

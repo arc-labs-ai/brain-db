@@ -67,7 +67,7 @@ use brain_planner::retrieval::executor::{
     RetrievalExecutorContext, RetrieverStatus,
 };
 use brain_planner::retrieval::filters::FilterError;
-use brain_planner::retrieval::fusion::FusedItem;
+use brain_planner::retrieval::fusion::{FusedItem, RecallRank};
 use brain_planner::retrieval::planner::{plan as retrieval_plan, PlanError};
 use brain_planner::retrieval::router::{
     QueryRequest as PlannerQueryRequest, Retriever, RetrieverSelection,
@@ -573,7 +573,9 @@ fn resident_recall_execution_error(
         QueryExecutionError::Records(cause @ ResidentSpaceRecordsError::SearchBudget { .. }) => {
             OpError::RecallQuota(cause)
         }
-        QueryExecutionError::Records(cause) => OpError::RecallRecords(cause),
+        QueryExecutionError::Records(cause) => {
+            OpError::space_records(cause, OpError::RecallRecords)
+        }
     }
 }
 
@@ -1550,13 +1552,10 @@ pub fn merge_recall_pools(pools: Vec<Vec<MemoryResult>>) -> Vec<MemoryResult> {
         }
     }
     let mut merged: Vec<(MemoryResult, f32)> = best.into_values().collect();
-    // Descending RRF; ties broken on memory_id so the merge is deterministic
+    // Descending RRF, in `RecallRank` order, so the merge is deterministic
     // across runs and shard-arrival order.
-    merged.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.memory_id.cmp(&b.0.memory_id))
-    });
+    merged
+        .sort_by(|a, b| hit_rank(&a.0, f64::from(a.1)).best_first(&hit_rank(&b.0, f64::from(b.1))));
     merged.truncate(RECALL_CANDIDATE_POOL as usize);
     merged.into_iter().map(|(m, _)| m).collect()
 }
@@ -2982,12 +2981,22 @@ fn order_overlay(merged: &mut Vec<MemoryResult>, committed_len: usize) {
             (key, m)
         })
         .collect();
+    // Ascending key; writes sharing a slot follow `RecallRank` order.
     keyed.sort_by(|a, b| {
-        a.0.partial_cmp(&b.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.1.memory_id.cmp(&b.1.memory_id))
+        hit_rank(&a.1, -f64::from(a.0)).best_first(&hit_rank(&b.1, -f64::from(b.0)))
     });
     *merged = keyed.into_iter().map(|(_, m)| m).collect();
+}
+
+/// A recall hit's place in a best-first order keyed on `score`.
+///
+/// A buffered write is scored by cosine alone and names no retriever; a
+/// committed hit carries a cosine only when the semantic lane scored it.
+fn hit_rank(m: &MemoryResult, score: f64) -> RecallRank<u128> {
+    let scored = m.contributing_retrievers.is_empty()
+        || m.contributing_retrievers
+            .contains(&RetrieverNameWire::Semantic);
+    RecallRank::new(score, scored.then_some(m.similarity_score), m.memory_id)
 }
 
 fn pending_to_memory_result(p: &BufferedEncode, req: &RecallRequest, score: f32) -> MemoryResult {
@@ -3726,6 +3735,22 @@ mod tests {
                 ErrorCode::InternalError,
                 "storage for this namespace is temporarily unavailable; retry",
             ),
+            (
+                ResidentSpaceRecordsError::Admission(
+                    brain_planner::executor::SpaceUsePermitError::AtCapacity,
+                )
+                .into(),
+                ErrorCode::Overloaded,
+                "overloaded: space owner is busy",
+            ),
+            (
+                ResidentSpaceRecordsError::Access(
+                    brain_planner::executor::SpaceAccessError::WriterHeld,
+                )
+                .into(),
+                ErrorCode::Overloaded,
+                "overloaded: space owner is busy",
+            ),
         ];
 
         for (cause, code, message) in cases {
@@ -3733,6 +3758,16 @@ mod tests {
             let error = resident_recall_execution_error(scope, cause);
             assert_eq!(error.error_code(), code);
             assert_eq!(error.to_string(), message);
+            if let OpError::SpaceWriteBackpressure {
+                cause,
+                retry_after_ms,
+            } = &error
+            {
+                assert_eq!(*cause, crate::error::BackpressureCause::Busy);
+                assert_eq!(retry_after_ms.get(), 1000);
+                assert!(error.source().is_none());
+                continue;
+            }
             assert_eq!(error.source().unwrap().to_string(), source_message);
             match &error {
                 OpError::RecallInterrupted(cause) => {
@@ -4050,6 +4085,64 @@ mod tests {
         // 9's best rank is 1 (from shard_b), tying with 1 (rank 1 shard_a) →
         // ordered by id: 1, 9, then 2 (rank 2).
         assert_eq!(out, vec![1, 9, 2]);
+    }
+
+    /// Two shards' rank-1 hits tie on cross-shard RRF: the higher semantic
+    /// cosine goes first whatever the ids, and a hit the semantic lane did
+    /// not score goes after both.
+    #[test]
+    fn merge_pools_break_a_score_tie_by_semantic_cosine() {
+        let hit = |id: u128, cosine: f32, lanes: Vec<RetrieverNameWire>| MemoryResult {
+            similarity_score: cosine,
+            contributing_retrievers: lanes,
+            ..mr_min(id)
+        };
+        let shard_a = vec![hit(1, 0.841, vec![RetrieverNameWire::Semantic])];
+        let shard_b = vec![hit(
+            2,
+            0.977,
+            vec![RetrieverNameWire::Semantic, RetrieverNameWire::Lexical],
+        )];
+        let shard_c = vec![hit(0, 0.0, vec![RetrieverNameWire::Lexical])];
+        assert_eq!(
+            ids(&merge_recall_pools(vec![shard_a, shard_b, shard_c])),
+            vec![2, 1, 0]
+        );
+    }
+
+    /// A shard pool arrives in its reranked or diversity-adjusted order; the
+    /// merge keeps that order even where the cosines run the other way.
+    #[test]
+    fn merge_pools_keep_a_reranked_order_against_the_cosines() {
+        let hit = |id: u128, cosine: f32| MemoryResult {
+            similarity_score: cosine,
+            contributing_retrievers: vec![RetrieverNameWire::Semantic],
+            ..mr_min(id)
+        };
+        let pool = vec![hit(3, 0.2), hit(1, 0.9), hit(2, 0.5)];
+        assert_eq!(ids(&merge_recall_pools(vec![pool])), vec![3, 1, 2]);
+    }
+
+    /// Buffered writes that earn the same slot follow their cosines, not
+    /// their ids.
+    #[test]
+    fn overlay_writes_sharing_a_slot_follow_their_cosines() {
+        let mut merged = vec![
+            MemoryResult {
+                similarity_score: 0.5,
+                ..mr_min(1)
+            },
+            MemoryResult {
+                similarity_score: 0.841,
+                ..mr_min(2)
+            },
+            MemoryResult {
+                similarity_score: 0.977,
+                ..mr_min(3)
+            },
+        ];
+        order_overlay(&mut merged, 1);
+        assert_eq!(ids(&merged), vec![3, 2, 1]);
     }
 
     #[test]

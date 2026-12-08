@@ -1,10 +1,11 @@
-//! Statement wire-op smoke.
+//! Statement wire-op smoke on an exact space.
 //!
 //! Drives `STATEMENT_CREATE / _GET / _SUPERSEDE / _TOMBSTONE /
 //! _RETRACT / _HISTORY / _LIST` through the full data-plane stack
-//! (TCP → frame codec → connection layer → shard executor →
-//! brain-ops dispatch → brain-metadata statement_ops) and asserts
-//! per-opcode behaviour + error paths.
+//! (TCP → frame codec → connection layer → shard executor → the
+//! caller's exact generation) and asserts per-opcode behaviour and
+//! error paths. Every claim names an active memory of the space as
+//! evidence; the claim edits a space does not record are refused.
 //!
 //! Linux-only via `target_os = "linux"` (glommio's shard executor).
 //! Cross-compile verified on macOS via `cargo zigbuild --tests`.
@@ -15,8 +16,10 @@ use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
-use brain_protocol::envelope::request::RequestBody;
+use brain_protocol::envelope::error::ErrorResponse;
+use brain_protocol::envelope::request::{EncodeRequest, RequestBody, SpaceCreateRequest};
 use brain_protocol::envelope::response::ResponseBody;
+use brain_protocol::shared::enums::ErrorCodeWire;
 use brain_protocol::Frame;
 use brain_protocol::{
     EntityCreateRequest, EvidenceRefWire, StatementCreateRequest, StatementGetRequest,
@@ -31,7 +34,7 @@ use brain_server::config;
 
 mod support_harness;
 
-use support_harness::start;
+use support_harness::{start_with_real_keystore, Server};
 
 const FLAG_EOS: u8 = 1 << 7;
 const PERSON_TYPE_ID: u32 = 1;
@@ -153,18 +156,105 @@ fn rid() -> [u8; 16] {
     *uuid::Uuid::now_v7().as_bytes()
 }
 
+fn prepare_namespace(data_dir: &std::path::Path) {
+    let shard_root = data_dir.join("0");
+    brain_storage::ensure_dirs(&shard_root).expect("shard directories");
+    let db =
+        brain_metadata::MetadataDb::open(shard_root.join("metadata.redb")).expect("shard registry");
+    let txn = db.write_txn().expect("write namespace");
+    brain_metadata::namespace::namespace_intern_or_get(&txn, "test", 1)
+        .expect("register test namespace");
+    txn.commit().expect("commit namespace");
+}
+
+async fn create_space(client: &mut TcpStream) {
+    let response = round_trip(
+        client,
+        99,
+        RequestBody::SpaceCreate(SpaceCreateRequest {
+            metadata: None,
+            request_id: rid(),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(&response, (opcode, ResponseBody::SpaceCreate(created))
+            if *opcode == Opcode::SpaceCreateResp.as_u16() && created.created),
+        "SPACE_CREATE failed: {response:?}"
+    );
+}
+
+/// Boot one shard on real key material and create the default caller's space.
+async fn start_active_space(data_dir: &std::path::Path) -> (Server, TcpStream) {
+    prepare_namespace(data_dir);
+    let server = start_with_real_keystore(data_dir).await;
+    let mut client = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect");
+    complete_handshake(&mut client, &server.token).await;
+    create_space(&mut client).await;
+    (server, client)
+}
+
+/// Encode one memory in the caller's space and return its id as claim evidence.
+async fn encode_evidence(client: &mut TcpStream, stream_id: u32, text: &str) -> [u8; 16] {
+    let (opcode, body) = round_trip(
+        client,
+        stream_id,
+        RequestBody::Encode(EncodeRequest {
+            text: text.into(),
+            session_id: 0,
+            request_id: rid(),
+            txn_id: None,
+            occurred_at_unix_nanos: None,
+            act_as: None,
+            wait: brain_protocol::WaitMode::Ack,
+            allow_duplicates: false,
+        }),
+    )
+    .await;
+    match body {
+        ResponseBody::Encode(r) if opcode == Opcode::EncodeResp.as_u16() => {
+            brain_core::MemoryId::from_raw(r.memory_id).to_be_bytes()
+        }
+        other => panic!("ENCODE failed: opcode={opcode} body={other:?}"),
+    }
+}
+
+fn error_of((opcode, body): (u16, ResponseBody)) -> ErrorResponse {
+    assert_eq!(opcode, Opcode::Error.as_u16(), "{body:?}");
+    let ResponseBody::Error(error) = body else {
+        panic!("expected ERROR, got {body:?}");
+    };
+    error
+}
+
+/// A claim edit the space does not record is refused as an invalid request
+/// naming the operation, and points at the reads that serve its claims.
+fn assert_refused_on_space(response: (u16, ResponseBody), operation: &str) {
+    let error = error_of(response);
+    assert_eq!(
+        error.code,
+        ErrorCodeWire::InvalidArgument as u16,
+        "{error:?}"
+    );
+    assert!(error.message.contains(operation), "{error:?}");
+    assert!(error.message.contains("exact space"), "{error:?}");
+}
+
 /// Build a Fact create request against an `app:related_to` predicate
 /// (Fact / Entity object). `app` is a user namespace with no uploaded
 /// schema, so the predicate qname is interned open-vocab on first use —
 /// the seeded `brain:` system namespace stays minimal and strict.
-fn fact_request(subject: [u8; 16], object: [u8; 16]) -> StatementCreateRequest {
+fn fact_request(subject: [u8; 16], object: [u8; 16], evidence: [u8; 16]) -> StatementCreateRequest {
     StatementCreateRequest {
         kind: StatementKindWire::Fact,
         subject,
         predicate: "app:related_to".into(),
         object: StatementObjectWire::EntityRef(object),
         confidence: 0.9,
-        evidence: EvidenceRefWire::Inline(vec![]),
+        evidence: EvidenceRefWire::Inline(vec![evidence]),
         extractor_id: 0,
         valid_from_unix_nanos: 0,
         valid_to_unix_nanos: 0,
@@ -207,6 +297,7 @@ fn attr_request(
     subject: [u8; 16],
     value: &str,
     valid_from_unix_nanos: u64,
+    evidence: [u8; 16],
 ) -> StatementCreateRequest {
     StatementCreateRequest {
         kind: StatementKindWire::Attribute,
@@ -214,7 +305,7 @@ fn attr_request(
         predicate: "app:home_city".into(),
         object: StatementObjectWire::Value(StatementValueWire::Text(value.into())),
         confidence: 0.85,
-        evidence: EvidenceRefWire::Inline(vec![]),
+        evidence: EvidenceRefWire::Inline(vec![evidence]),
         extractor_id: 0,
         valid_from_unix_nanos,
         valid_to_unix_nanos: 0,
@@ -226,14 +317,14 @@ fn attr_request(
     }
 }
 
-fn event_request(subject: [u8; 16], when: u64) -> StatementCreateRequest {
+fn event_request(subject: [u8; 16], when: u64, evidence: [u8; 16]) -> StatementCreateRequest {
     StatementCreateRequest {
         kind: StatementKindWire::Event,
         subject,
         predicate: "app:scheduled".into(),
         object: StatementObjectWire::Value(StatementValueWire::Text("session".into())),
         confidence: 0.95,
-        evidence: EvidenceRefWire::Inline(vec![]),
+        evidence: EvidenceRefWire::Inline(vec![evidence]),
         extractor_id: 0,
         valid_from_unix_nanos: 0,
         valid_to_unix_nanos: 0,
@@ -251,22 +342,20 @@ fn event_request(subject: [u8; 16], when: u64) -> StatementCreateRequest {
 
 #[tokio::test(flavor = "current_thread")]
 async fn create_fact_round_trips() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let data = tempfile::tempdir().expect("data dir");
+    let (server, mut client) = start_active_space(data.path()).await;
+    let evidence = encode_evidence(&mut client, 1, "Priya reports to Manager-A").await;
 
-    let priya = make_entity(&mut client, 1, "Priya").await;
-    let mgr = make_entity(&mut client, 3, "Manager-A").await;
+    let priya = make_entity(&mut client, 3, "Priya").await;
+    let mgr = make_entity(&mut client, 5, "Manager-A").await;
 
     let (op, body) = round_trip(
         &mut client,
-        5,
-        RequestBody::StatementCreate(fact_request(priya, mgr)),
+        7,
+        RequestBody::StatementCreate(fact_request(priya, mgr, evidence)),
     )
     .await;
-    assert_eq!(op, Opcode::StatementCreateResp.as_u16());
+    assert_eq!(op, Opcode::StatementCreateResp.as_u16(), "{body:?}");
     let sid = match body {
         ResponseBody::StatementCreate(r) => {
             assert_eq!(r.auto_superseded, [0u8; 16], "no auto-supersede for Fact");
@@ -282,7 +371,7 @@ async fn create_fact_round_trips() {
 
     let (_, body) = round_trip(
         &mut client,
-        7,
+        9,
         RequestBody::StatementGet(StatementGetRequest {
             statement_id: sid,
             follow_supersession: false,
@@ -306,20 +395,49 @@ async fn create_fact_round_trips() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn create_attribute_auto_supersedes() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+async fn create_without_evidence_is_refused() {
+    let data = tempfile::tempdir().expect("data dir");
+    let (server, mut client) = start_active_space(data.path()).await;
 
     let priya = make_entity(&mut client, 1, "Priya").await;
+    let mgr = make_entity(&mut client, 3, "Manager-A").await;
+    let mut req = fact_request(priya, mgr, [0u8; 16]);
+    req.evidence = EvidenceRefWire::Inline(vec![]);
+
+    let error = error_of(round_trip(&mut client, 5, RequestBody::StatementCreate(req)).await);
+    assert_eq!(
+        error.code,
+        ErrorCodeWire::InvalidArgument as u16,
+        "{error:?}"
+    );
+    assert!(error.message.contains("evidence"), "{error:?}");
+    assert_eq!(
+        error.details.as_ref().and_then(|d| d.field.as_deref()),
+        Some("evidence"),
+        "{error:?}"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn create_attribute_auto_supersedes() {
+    let data = tempfile::tempdir().expect("data dir");
+    let (server, mut client) = start_active_space(data.path()).await;
+    let evidence = encode_evidence(&mut client, 1, "Priya moved from Lisbon to Berlin").await;
+
+    let priya = make_entity(&mut client, 3, "Priya").await;
     let t = world_now_nanos();
 
     let (_, body) = round_trip(
         &mut client,
-        3,
-        RequestBody::StatementCreate(attr_request(priya, "Lisbon", t - WORLD_STEP_NANOS)),
+        5,
+        RequestBody::StatementCreate(attr_request(
+            priya,
+            "Lisbon",
+            t - WORLD_STEP_NANOS,
+            evidence,
+        )),
     )
     .await;
     let p1 = match body {
@@ -329,8 +447,8 @@ async fn create_attribute_auto_supersedes() {
 
     let (_, body) = round_trip(
         &mut client,
-        5,
-        RequestBody::StatementCreate(attr_request(priya, "Berlin", t)),
+        7,
+        RequestBody::StatementCreate(attr_request(priya, "Berlin", t, evidence)),
     )
     .await;
     match body {
@@ -349,31 +467,22 @@ async fn create_attribute_auto_supersedes() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn create_event_allows_missing_event_at() {
-    // A dateless Event (wire `event_at = 0` → None) now persists as an Event
-    // rather than being rejected: a same-day/undated action still IS an event, and
-    // the read answers "when" from the evidence memory's own occurred_at.
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+async fn create_event_is_refused_on_a_space() {
+    let data = tempfile::tempdir().expect("data dir");
+    let (server, mut client) = start_active_space(data.path()).await;
+    let evidence = encode_evidence(&mut client, 1, "Priya has a session").await;
 
-    let priya = make_entity(&mut client, 1, "Priya").await;
-    let mut req = event_request(priya, 0); // event_at = 0 → None (undated)
-    req.event_at_unix_nanos = 0;
-
-    let (op, body) = round_trip(&mut client, 3, RequestBody::StatementCreate(req)).await;
-    assert_eq!(
-        op,
-        Opcode::StatementCreateResp.as_u16(),
-        "dateless Event should persist, not error"
-    );
-    match body {
-        ResponseBody::StatementCreate(r) => {
-            assert_ne!(r.statement_id, [0u8; 16], "created statement has an id");
-        }
-        other => panic!("expected StatementCreateResp, got {other:?}"),
+    let priya = make_entity(&mut client, 3, "Priya").await;
+    for (stream_id, event_at) in [(5, 0), (7, world_now_nanos())] {
+        let req = event_request(priya, event_at, evidence);
+        let error =
+            error_of(round_trip(&mut client, stream_id, RequestBody::StatementCreate(req)).await);
+        assert_eq!(
+            error.code,
+            ErrorCodeWire::InvalidArgument as u16,
+            "{error:?}"
+        );
+        assert!(error.message.contains("Event"), "{error:?}");
     }
 
     server.stop().await;
@@ -381,79 +490,76 @@ async fn create_event_allows_missing_event_at() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn create_unknown_predicate_returns_error() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let data = tempfile::tempdir().expect("data dir");
+    let (server, mut client) = start_active_space(data.path()).await;
+    let evidence = encode_evidence(&mut client, 1, "Priya reports to M").await;
 
-    let priya = make_entity(&mut client, 1, "Priya").await;
-    let mgr = make_entity(&mut client, 3, "M").await;
-    let mut req = fact_request(priya, mgr);
+    let priya = make_entity(&mut client, 3, "Priya").await;
+    let mgr = make_entity(&mut client, 5, "M").await;
+    let mut req = fact_request(priya, mgr, evidence);
     // The seeded `brain:` namespace is strict (it has an active schema), so an
     // undeclared predicate there is rejected — unlike an open-vocab user
     // namespace, which would intern it. This pins the strict-mode reject path.
     req.predicate = "brain:not_registered".into();
 
-    let (op, body) = round_trip(&mut client, 5, RequestBody::StatementCreate(req)).await;
-    assert_eq!(op, Opcode::Error.as_u16());
-    match body {
-        ResponseBody::Error(e) => {
-            assert!(
-                e.message.to_lowercase().contains("predicate"),
-                "error mentions predicate: {:?}",
-                e.message
-            );
-        }
-        other => panic!("{other:?}"),
-    }
+    let error = error_of(round_trip(&mut client, 7, RequestBody::StatementCreate(req)).await);
+    assert!(
+        error.message.to_lowercase().contains("predicate"),
+        "error mentions predicate: {error:?}"
+    );
+    assert_eq!(
+        error.code,
+        ErrorCodeWire::InvalidArgument as u16,
+        "{error:?}"
+    );
+    assert_eq!(
+        error.details.as_ref().and_then(|d| d.field.as_deref()),
+        Some("predicate"),
+        "{error:?}"
+    );
 
     server.stop().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn get_missing_statement_returns_error() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let data = tempfile::tempdir().expect("data dir");
+    let (server, mut client) = start_active_space(data.path()).await;
 
-    let (op, body) = round_trip(
-        &mut client,
-        1,
-        RequestBody::StatementGet(StatementGetRequest {
-            statement_id: rid(),
-            follow_supersession: false,
-            act_as: None,
-        }),
-    )
-    .await;
-    assert_eq!(op, Opcode::Error.as_u16());
-    match body {
-        ResponseBody::Error(e) => assert!(e.message.to_lowercase().contains("statement")),
-        other => panic!("{other:?}"),
-    }
+    let error = error_of(
+        round_trip(
+            &mut client,
+            1,
+            RequestBody::StatementGet(StatementGetRequest {
+                statement_id: rid(),
+                follow_supersession: false,
+                act_as: None,
+            }),
+        )
+        .await,
+    );
+    assert!(
+        error.message.to_lowercase().contains("statement"),
+        "{error:?}"
+    );
 
     server.stop().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn supersede_returns_new_id_and_version() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+async fn supersede_is_refused_on_a_space() {
+    let data = tempfile::tempdir().expect("data dir");
+    let (server, mut client) = start_active_space(data.path()).await;
+    let evidence = encode_evidence(&mut client, 1, "Priya reports to A, then B").await;
 
-    let priya = make_entity(&mut client, 1, "Priya").await;
-    let mgr_a = make_entity(&mut client, 3, "A").await;
-    let mgr_b = make_entity(&mut client, 5, "B").await;
+    let priya = make_entity(&mut client, 3, "Priya").await;
+    let mgr_a = make_entity(&mut client, 5, "A").await;
+    let mgr_b = make_entity(&mut client, 7, "B").await;
 
     let (_, body) = round_trip(
         &mut client,
-        7,
-        RequestBody::StatementCreate(fact_request(priya, mgr_a)),
+        9,
+        RequestBody::StatementCreate(fact_request(priya, mgr_a, evidence)),
     )
     .await;
     let f1 = match body {
@@ -461,44 +567,35 @@ async fn supersede_returns_new_id_and_version() {
         other => panic!("{other:?}"),
     };
 
-    let (op, body) = round_trip(
+    let response = round_trip(
         &mut client,
-        9,
+        11,
         RequestBody::StatementSupersede(StatementSupersedeRequest {
             old_statement_id: f1,
-            new_statement: fact_request(priya, mgr_b),
+            new_statement: fact_request(priya, mgr_b, evidence),
             request_id: rid(),
             act_as: None,
         }),
     )
     .await;
-    assert_eq!(op, Opcode::StatementSupersedeResp.as_u16());
-    match body {
-        ResponseBody::StatementSupersede(r) => {
-            assert_eq!(r.version, 2);
-            assert_eq!(r.chain_root, f1);
-            assert_ne!(r.new_statement_id, f1);
-        }
-        other => panic!("{other:?}"),
-    }
+    assert_refused_on_space(response, "STATEMENT_SUPERSEDE");
+    assert_claim_current(&mut client, 13, f1).await;
 
     server.stop().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn tombstone_returns_timestamp() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+async fn tombstone_is_refused_on_a_space() {
+    let data = tempfile::tempdir().expect("data dir");
+    let (server, mut client) = start_active_space(data.path()).await;
+    let evidence = encode_evidence(&mut client, 1, "Priya reports to M").await;
 
-    let priya = make_entity(&mut client, 1, "Priya").await;
-    let mgr = make_entity(&mut client, 3, "M").await;
+    let priya = make_entity(&mut client, 3, "Priya").await;
+    let mgr = make_entity(&mut client, 5, "M").await;
     let (_, body) = round_trip(
         &mut client,
-        5,
-        RequestBody::StatementCreate(fact_request(priya, mgr)),
+        7,
+        RequestBody::StatementCreate(fact_request(priya, mgr, evidence)),
     )
     .await;
     let sid = match body {
@@ -506,9 +603,9 @@ async fn tombstone_returns_timestamp() {
         other => panic!("{other:?}"),
     };
 
-    let (op, body) = round_trip(
+    let response = round_trip(
         &mut client,
-        7,
+        9,
         RequestBody::StatementTombstone(StatementTombstoneRequest {
             statement_id: sid,
             reason: 2, // UserRequest
@@ -518,48 +615,24 @@ async fn tombstone_returns_timestamp() {
         }),
     )
     .await;
-    assert_eq!(op, Opcode::StatementTombstoneResp.as_u16());
-    match body {
-        ResponseBody::StatementTombstone(r) => assert!(r.tombstoned_at_unix_nanos > 0),
-        other => panic!("{other:?}"),
-    }
-
-    // Subsequent GET shows tombstoned = true.
-    let (_, body) = round_trip(
-        &mut client,
-        9,
-        RequestBody::StatementGet(StatementGetRequest {
-            statement_id: sid,
-            follow_supersession: false,
-            act_as: None,
-        }),
-    )
-    .await;
-    match body {
-        ResponseBody::StatementGet(r) => {
-            assert!(r.statement.tombstoned);
-            assert_eq!(r.statement.tombstone_reason, 2);
-        }
-        other => panic!("{other:?}"),
-    }
+    assert_refused_on_space(response, "STATEMENT_TOMBSTONE");
+    assert_claim_current(&mut client, 11, sid).await;
 
     server.stop().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn retract_returns_will_zero_hint() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+async fn retract_is_refused_on_a_space() {
+    let data = tempfile::tempdir().expect("data dir");
+    let (server, mut client) = start_active_space(data.path()).await;
+    let evidence = encode_evidence(&mut client, 1, "Priya reports to M").await;
 
-    let priya = make_entity(&mut client, 1, "Priya").await;
-    let mgr = make_entity(&mut client, 3, "M").await;
+    let priya = make_entity(&mut client, 3, "Priya").await;
+    let mgr = make_entity(&mut client, 5, "M").await;
     let (_, body) = round_trip(
         &mut client,
-        5,
-        RequestBody::StatementCreate(fact_request(priya, mgr)),
+        7,
+        RequestBody::StatementCreate(fact_request(priya, mgr, evidence)),
     )
     .await;
     let sid = match body {
@@ -567,9 +640,9 @@ async fn retract_returns_will_zero_hint() {
         other => panic!("{other:?}"),
     };
 
-    let (op, body) = round_trip(
+    let response = round_trip(
         &mut client,
-        7,
+        9,
         RequestBody::StatementRetract(StatementRetractRequest {
             statement_id: sid,
             reason: 4, // ExtractorRetraction
@@ -579,63 +652,65 @@ async fn retract_returns_will_zero_hint() {
         }),
     )
     .await;
-    assert_eq!(op, Opcode::StatementRetractResp.as_u16());
-    match body {
-        ResponseBody::StatementRetract(r) => {
-            assert!(r.retracted_at_unix_nanos > 0);
-            assert!(r.will_zero_at_unix_nanos > r.retracted_at_unix_nanos);
-        }
-        other => panic!("{other:?}"),
-    }
+    assert_refused_on_space(response, "STATEMENT_RETRACT");
+    assert_claim_current(&mut client, 11, sid).await;
 
     server.stop().await;
 }
 
+/// The refused edit left the claim readable and untouched.
+async fn assert_claim_current(client: &mut TcpStream, stream_id: u32, sid: [u8; 16]) {
+    let (_, body) = round_trip(
+        client,
+        stream_id,
+        RequestBody::StatementGet(StatementGetRequest {
+            statement_id: sid,
+            follow_supersession: false,
+            act_as: None,
+        }),
+    )
+    .await;
+    match body {
+        ResponseBody::StatementGet(r) => {
+            assert_eq!(r.statement.statement_id, sid);
+            assert!(!r.statement.tombstoned, "a refused edit tombstones nothing");
+            assert_eq!(r.statement.version, 1, "a refused edit adds no version");
+        }
+        other => panic!("expected StatementGetResp, got {other:?}"),
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn history_returns_chain_in_version_order() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let data = tempfile::tempdir().expect("data dir");
+    let (server, mut client) = start_active_space(data.path()).await;
+    let evidence = encode_evidence(&mut client, 1, "Priya lived in v1, v2, then v3").await;
 
-    let priya = make_entity(&mut client, 1, "Priya").await;
+    let priya = make_entity(&mut client, 3, "Priya").await;
     let t = world_now_nanos();
 
-    let (_, body) = round_trip(
-        &mut client,
-        3,
-        RequestBody::StatementCreate(attr_request(priya, "v1", t - 2 * WORLD_STEP_NANOS)),
-    )
-    .await;
-    let p1 = match body {
-        ResponseBody::StatementCreate(r) => r.statement_id,
-        other => panic!("{other:?}"),
-    };
-    let (_, body) = round_trip(
-        &mut client,
-        5,
-        RequestBody::StatementCreate(attr_request(priya, "v2", t - WORLD_STEP_NANOS)),
-    )
-    .await;
-    let p2 = match body {
-        ResponseBody::StatementCreate(r) => r.statement_id,
-        other => panic!("{other:?}"),
-    };
-    let (_, body) = round_trip(
-        &mut client,
-        7,
-        RequestBody::StatementCreate(attr_request(priya, "v3", t)),
-    )
-    .await;
-    let p3 = match body {
-        ResponseBody::StatementCreate(r) => r.statement_id,
-        other => panic!("{other:?}"),
-    };
+    let mut ids = Vec::new();
+    for (stream_id, value, at) in [
+        (5, "v1", t - 2 * WORLD_STEP_NANOS),
+        (7, "v2", t - WORLD_STEP_NANOS),
+        (9, "v3", t),
+    ] {
+        let (_, body) = round_trip(
+            &mut client,
+            stream_id,
+            RequestBody::StatementCreate(attr_request(priya, value, at, evidence)),
+        )
+        .await;
+        match body {
+            ResponseBody::StatementCreate(r) => ids.push(r.statement_id),
+            other => panic!("{other:?}"),
+        }
+    }
+    let (p1, p2, p3) = (ids[0], ids[1], ids[2]);
 
     let (op, body) = round_trip(
         &mut client,
-        9,
+        11,
         RequestBody::StatementHistory(StatementHistoryRequest {
             anchor_id: p1,
             include_tombstoned: false,
@@ -645,7 +720,7 @@ async fn history_returns_chain_in_version_order() {
         }),
     )
     .await;
-    assert_eq!(op, Opcode::StatementHistoryResp.as_u16());
+    assert_eq!(op, Opcode::StatementHistoryResp.as_u16(), "{body:?}");
     match body {
         ResponseBody::StatementHistory(r) => {
             assert_eq!(r.items.len(), 3);
@@ -667,7 +742,7 @@ async fn history_returns_chain_in_version_order() {
     // page 2 = [p3] + empty cursor. Exhaustive tiling over the wire.
     let (_, body) = round_trip(
         &mut client,
-        11,
+        13,
         RequestBody::StatementHistory(StatementHistoryRequest {
             anchor_id: p1,
             include_tombstoned: false,
@@ -694,7 +769,7 @@ async fn history_returns_chain_in_version_order() {
 
     let (_, body) = round_trip(
         &mut client,
-        13,
+        15,
         RequestBody::StatementHistory(StatementHistoryRequest {
             anchor_id: p1,
             include_tombstoned: false,
@@ -717,7 +792,7 @@ async fn history_returns_chain_in_version_order() {
     // (stale_cursor) rather than silently gapping the filtered tiling.
     let (op, _) = round_trip(
         &mut client,
-        15,
+        17,
         RequestBody::StatementHistory(StatementHistoryRequest {
             anchor_id: p1,
             include_tombstoned: true,
@@ -738,30 +813,25 @@ async fn history_returns_chain_in_version_order() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn list_subject_predicate_filter() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let data = tempfile::tempdir().expect("data dir");
+    let (server, mut client) = start_active_space(data.path()).await;
+    let evidence = encode_evidence(&mut client, 1, "Priya lived in v1, then v2").await;
 
-    let priya = make_entity(&mut client, 1, "Priya").await;
+    let priya = make_entity(&mut client, 3, "Priya").await;
     let t = world_now_nanos();
-    let _ = round_trip(
-        &mut client,
-        3,
-        RequestBody::StatementCreate(attr_request(priya, "v1", t - WORLD_STEP_NANOS)),
-    )
-    .await;
-    let _ = round_trip(
-        &mut client,
-        5,
-        RequestBody::StatementCreate(attr_request(priya, "v2", t)),
-    )
-    .await;
+    for (stream_id, value, at) in [(5, "v1", t - WORLD_STEP_NANOS), (7, "v2", t)] {
+        let (op, body) = round_trip(
+            &mut client,
+            stream_id,
+            RequestBody::StatementCreate(attr_request(priya, value, at, evidence)),
+        )
+        .await;
+        assert_eq!(op, Opcode::StatementCreateResp.as_u16(), "{body:?}");
+    }
 
     let (op, body) = round_trip(
         &mut client,
-        7,
+        9,
         RequestBody::StatementList(StatementListRequest {
             subject: priya,
             predicate: "app:home_city".into(),
@@ -777,10 +847,10 @@ async fn list_subject_predicate_filter() {
         }),
     )
     .await;
-    assert_eq!(op, Opcode::StatementListResp.as_u16());
+    assert_eq!(op, Opcode::StatementListResp.as_u16(), "{body:?}");
     match body {
         ResponseBody::StatementList(r) => {
-            assert_eq!(r.items.len(), 1, "current_only: just the latest");
+            assert_eq!(r.items.len(), 1, "current_only: just the latest: {r:?}");
             assert!(r.is_final);
         }
         other => panic!("{other:?}"),
@@ -791,35 +861,30 @@ async fn list_subject_predicate_filter() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn list_limit_zero_returns_error() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let data = tempfile::tempdir().expect("data dir");
+    let (server, mut client) = start_active_space(data.path()).await;
 
-    let (op, body) = round_trip(
-        &mut client,
-        1,
-        RequestBody::StatementList(StatementListRequest {
-            subject: [0u8; 16],
-            predicate: String::new(),
-            kind: 0,
-            min_confidence: 0.0,
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
-            only_current: false,
-            include_tombstoned: false,
-            limit: 0,
-            cursor: Vec::new(),
-            act_as: None,
-        }),
-    )
-    .await;
-    assert_eq!(op, Opcode::Error.as_u16());
-    match body {
-        ResponseBody::Error(e) => assert!(e.message.to_lowercase().contains("limit")),
-        other => panic!("{other:?}"),
-    }
+    let error = error_of(
+        round_trip(
+            &mut client,
+            1,
+            RequestBody::StatementList(StatementListRequest {
+                subject: [0u8; 16],
+                predicate: String::new(),
+                kind: 0,
+                min_confidence: 0.0,
+                time_range_start_unix_nanos: 0,
+                time_range_end_unix_nanos: 0,
+                only_current: false,
+                include_tombstoned: false,
+                limit: 0,
+                cursor: Vec::new(),
+                act_as: None,
+            }),
+        )
+        .await,
+    );
+    assert!(error.message.to_lowercase().contains("limit"), "{error:?}");
 
     server.stop().await;
 }

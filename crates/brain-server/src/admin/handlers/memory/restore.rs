@@ -1,31 +1,29 @@
-//! `POST /v1/memories/{id}/restore` — un-tombstone a soft-forgotten
-//! memory (FORGET soft-cascade revert).
+//! `POST /v1/memories/{id}/restore` — restore a soft-forgotten memory of
+//! one exact space and revert the cascade its FORGET applied.
 //!
 //! The memory id is the 128-bit `MemoryId` (as a `u128`) in the path; the
-//! owning namespace arrives as `?namespace=<name>` — the same
-//! `(namespace, space)` pair the wire path resolves from the caller's API
-//! key, named explicitly on the admin plane.
+//! space is `?namespace=<name>&space=<32 hex>`, both required. A memory is
+//! restored only in the space that holds it.
 //!
-//! Restore is admin-only. The handler drives each
-//! shard's `restore_memory`, which validates the id + namespace, refuses a
-//! hard-forgotten or past-grace memory, submits a WAL-durable
-//! un-tombstone, and enqueues the revert cascade for the dependent graph.
+//! The restore commits through the space's WAL before it answers and replays
+//! to the same end state: the memory is active again, the statements and
+//! relations its FORGET tombstoned or stripped are reverted, and its entity
+//! citations are live again.
 //!
-//! A memory's whole footprint is homed on one shard, but the restore fans
-//! out to every shard the way `POST /v1/extract/backfill` does: non-owning
-//! shards find nothing and report `NotFound`. Fan-out is partial-tolerant:
-//! a run that some shards accept and others reject carries a top-level
-//! `"errors":[…]` array and a `207 Multi-Status` status so the operator
-//! sees the skipped shards rather than a silent success.
+//! The handler fans out to every shard; the shard holding the space answers
+//! and every other reports `NotFound`. A run that some shards accept and
+//! others reject carries a top-level `"errors":[…]` array and a
+//! `207 Multi-Status` status.
 //!
 //! Status codes:
-//! - `200 OK` — restored, or already-active (idempotent no-op).
-//! - `207 Multi-Status` — restored/already-active on the owning shard but
-//!   another shard's dispatch errored.
-//! - `404 Not Found` — no such memory under this namespace.
-//! - `409 Conflict` — hard-forgotten (irreversible) or past grace.
-//! - `400 Bad Request` — bad id, or missing namespace.
-//! - `500` — every shard errored (nothing restored, found, or rejected).
+//! - `200 OK` — restored, or already active (an idempotent no-op).
+//! - `207 Multi-Status` — restored or already active, but another shard's
+//!   dispatch errored.
+//! - `404 Not Found` — no such memory in this space.
+//! - `409 Conflict` — `hard_forgotten` (irreversible) or `past_grace`
+//!   (forgotten longer ago than the grace, or with no tombstone time).
+//! - `400 Bad Request` — bad id, or a missing or malformed namespace or space.
+//! - `500` — every shard errored.
 
 use std::sync::Arc;
 
@@ -35,7 +33,7 @@ use http::{Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
 use tracing::warn;
 
-use crate::admin::util::{error_response, json_response};
+use crate::admin::util::{error_response, json_response, space_selector};
 use crate::admin::AdminState;
 
 pub async fn handle(
@@ -74,20 +72,18 @@ pub async fn handle(
         }
     };
 
-    let namespace = match namespace_param(req.uri().query().unwrap_or("")) {
-        Some(ns) if !ns.is_empty() => ns,
-        _ => {
-            return Ok(error_response(
-                StatusCode::BAD_REQUEST,
-                "missing namespace; pass ?namespace=<name>\n",
-            ))
-        }
+    let (namespace, space) = match space_selector(req.uri().query().unwrap_or("")) {
+        Ok(selected) => selected,
+        Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
 
     let mut resolved: Option<AdminRestoreOutcome> = None;
     let mut shard_errors: Vec<String> = Vec::new();
     for (idx, shard) in state.shards.iter().enumerate() {
-        match shard.restore_memory(memory_id, namespace.clone()).await {
+        match shard
+            .restore_memory(namespace.clone(), space, memory_id)
+            .await
+        {
             Ok(outcome) => resolved = Some(merge_outcome(resolved, outcome)),
             Err(e) => {
                 warn!(shard = idx, error = %e, "memory restore dispatch failed");
@@ -225,28 +221,12 @@ fn json_string(s: &str) -> String {
     out
 }
 
-/// Pull the `namespace=<name>` value out of a query string.
-fn namespace_param(query: &str) -> Option<String> {
-    query
-        .split('&')
-        .filter(|s| !s.is_empty())
-        .find_map(|kv| kv.strip_prefix("namespace="))
-        .map(ToOwned::to_owned)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn sample_id() -> brain_core::MemoryId {
         brain_core::MemoryId::from_raw(42)
-    }
-
-    #[test]
-    fn namespace_param_extracts_value() {
-        assert_eq!(namespace_param("namespace=acme"), Some("acme".to_owned()));
-        assert_eq!(namespace_param("x=1&namespace=n"), Some("n".to_owned()));
-        assert_eq!(namespace_param(""), None);
     }
 
     #[test]

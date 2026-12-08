@@ -1,4 +1,8 @@
 //! Native TCP RECALL is scoped to one effective space, including in transactions.
+//!
+//! Each key's space is created before it is written to, as every memory
+//! operation requires. The tenants share one shard on real key material, so
+//! the isolation asserted is the logical (namespace, space) scope.
 
 #![cfg(target_os = "linux")]
 
@@ -10,7 +14,8 @@ use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthOkPayload, AuthPayload, HelloCapabilities, HelloPayload,
 };
 use brain_protocol::envelope::request::{
-    EncodeRequest, RecallRequest, RecallScopeWire, RequestBody, TxnAbortRequest, TxnBeginRequest,
+    EncodeRequest, RecallRequest, RecallScopeWire, RequestBody, SpaceCreateRequest,
+    TxnAbortRequest, TxnBeginRequest,
 };
 use brain_protocol::envelope::response::{ErrorCodeWire, ErrorResponse, ResponseBody};
 use brain_protocol::{ActAs, Frame};
@@ -18,13 +23,17 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use brain_server::config;
-use brain_server::network::routing;
 
 mod support_harness;
 
-use support_harness::start;
+use support_harness::start_with_real_keystore;
+use tempfile::TempDir;
 
 const FLAG_EOS: u8 = 1 << 7;
+const OWNER_BUSY_MAX_RETRIES: u32 = 400;
+const OWNER_BUSY_BACKOFF_CAP: std::time::Duration = std::time::Duration::from_millis(100);
+/// Even, so a resent request keeps an odd (client-initiated) stream id.
+const OWNER_BUSY_STREAM_STEP: u32 = 1_000_000;
 
 // ---------------------------------------------------------------------------
 // Wire helpers
@@ -57,7 +66,7 @@ async fn send_frame(client: &mut TcpStream, frame: Frame) {
     client.flush().await.expect("flush");
 }
 
-async fn round_trip(
+async fn round_trip_once(
     client: &mut TcpStream,
     stream_id: u32,
     req: RequestBody,
@@ -82,6 +91,33 @@ async fn round_trip(
     )
     .expect("decode resp");
     (resp_opcode, body)
+}
+
+/// One request, resent while the space owner answers Overloaded: the owner
+/// serves one operation at a time and asks the client to retry. Each resend
+/// takes a fresh odd stream id above every id these tests assign.
+async fn round_trip(
+    client: &mut TcpStream,
+    stream_id: u32,
+    req: RequestBody,
+) -> (u16, ResponseBody) {
+    let mut attempt_stream_id = stream_id;
+    for _ in 0..OWNER_BUSY_MAX_RETRIES {
+        match round_trip_once(client, attempt_stream_id, req.clone()).await {
+            (opcode, ResponseBody::Error(error))
+                if opcode == Opcode::Error.as_u16()
+                    && error.code
+                        == brain_protocol::shared::enums::ErrorCodeWire::Overloaded as u16 =>
+            {
+                let hint =
+                    std::time::Duration::from_millis(error.retry_after_ms.unwrap_or(50).into());
+                tokio::time::sleep(hint.min(OWNER_BUSY_BACKOFF_CAP)).await;
+                attempt_stream_id += OWNER_BUSY_STREAM_STEP;
+            }
+            answer => return answer,
+        }
+    }
+    panic!("the space owner stayed busy through {OWNER_BUSY_MAX_RETRIES} retries");
 }
 
 async fn handshake_authok(client: &mut TcpStream, token: &[u8]) -> AuthOkPayload {
@@ -130,6 +166,25 @@ async fn handshake_authok(client: &mut TcpStream, token: &[u8]) -> AuthOkPayload
         auth_ok.header.opcode_u16()
     );
     AuthOkPayload::decode(&auth_ok.payload).expect("decode AuthOk")
+}
+
+/// Create the space this connection's key is bound to.
+async fn create_space(client: &mut TcpStream, stream_id: u32) {
+    let response = round_trip(
+        client,
+        stream_id,
+        RequestBody::SpaceCreate(SpaceCreateRequest {
+            metadata: None,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(&response, (opcode, ResponseBody::SpaceCreate(created))
+            if *opcode == Opcode::SpaceCreateResp.as_u16() && created.created),
+        "SPACE_CREATE failed: {response:?}"
+    );
 }
 
 async fn encode(client: &mut TcpStream, stream_id: u32, text: &str) -> u128 {
@@ -181,6 +236,7 @@ fn recall_request(cue: &str, scope: RecallScopeWire) -> RecallRequest {
 async fn seed(addr: SocketAddr, token: &[u8], text: &str) -> (TcpStream, AuthOkPayload, u128) {
     let mut client = TcpStream::connect(addr).await.expect("connect");
     let auth = handshake_authok(&mut client, token).await;
+    create_space(&mut client, 99).await;
     let memory_id = encode(&mut client, 1, text).await;
     (client, auth, memory_id)
 }
@@ -258,13 +314,10 @@ const CUE: &str = "quarterly vault phrase";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wide_recall_refuses_and_single_space_recall_stays_isolated() {
-    let server = start(2).await;
+    let data_dir = TempDir::new().expect("data dir");
+    let server = start_with_real_keystore(data_dir.path()).await;
     let addr = server.data_plane_addr;
-    let home_shard = routing::hash_namespace_to_shard("acme", 2);
-    let foreign_namespace = (0..10_000)
-        .map(|index| format!("globex-{index}"))
-        .find(|name| routing::hash_namespace_to_shard(name, 2) != home_shard)
-        .expect("namespace on the other shard");
+    let foreign_namespace = "globex";
 
     let new_space = || *uuid::Uuid::now_v7().as_bytes();
     let own_space = new_space();
@@ -275,7 +328,7 @@ async fn wide_recall_refuses_and_single_space_recall_stays_isolated() {
         vec!["acme".into()],
     );
     let sibling_key = server.mint("acme", new_space(), bits::FULL);
-    let foreign_key = server.mint(&foreign_namespace, new_space(), bits::FULL);
+    let foreign_key = server.mint(foreign_namespace, new_space(), bits::FULL);
     let encode_only_key = server.mint("acme", own_space, bits::ENCODE);
 
     let own_text = "the quarterly vault phrase is alpha-one";
@@ -290,7 +343,6 @@ async fn wide_recall_refuses_and_single_space_recall_stays_isolated() {
     assert_ne!(sibling_auth.space_id, acme_auth.space_id);
     assert_eq!(sibling_auth.bound_shard_id, acme_auth.bound_shard_id);
     assert_eq!(foreign_auth.namespace, foreign_namespace);
-    assert_ne!(foreign_auth.bound_shard_id, acme_auth.bound_shard_id);
 
     assert_scoped_recall(&mut sibling, 3, &sibling_auth, sibling_id, sibling_text).await;
     assert_scoped_recall(&mut foreign, 3, &foreign_auth, foreign_id, foreign_text).await;

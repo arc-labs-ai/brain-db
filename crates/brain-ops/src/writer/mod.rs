@@ -678,21 +678,11 @@ pub enum ForgetCascadeMode {
     Hard,
 }
 
-/// Apply vs revert. A committed `Phase::Tombstone(Memory)` enqueues
-/// `Apply`; a committed `Phase::RestoreMemory` enqueues `Revert`, which
-/// the forget-cascade worker serves by replaying the soft FORGET's undo
-/// journal and re-attaching every dependent statement and relation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForgetCascadeKind {
-    Apply,
-    Revert,
-}
-
 /// What the writer pushes into the ForgetCascadeWorker's channel
 /// after a successful `Phase::Tombstone(Memory)` commit.
 ///
-/// Carries the forgotten memory's id + soft/hard mode + apply/revert
-/// discriminant + the commit timestamp. The worker uses the
+/// Carries the forgotten memory's id + soft/hard mode + the commit
+/// timestamp. The worker uses the
 /// timestamp as `now` for the noisy-OR confidence recompute so a
 /// cascade running minutes after the FORGET still re-derives against
 /// the FORGET wall-clock, not the worker's drain time.
@@ -700,7 +690,6 @@ pub enum ForgetCascadeKind {
 pub struct ForgetCascadeJob {
     pub memory_id: brain_core::MemoryId,
     pub mode: ForgetCascadeMode,
-    pub kind: ForgetCascadeKind,
     pub forgot_at_unix_nanos: u64,
 }
 

@@ -126,3 +126,178 @@ fn frontier_next_lsn_advances_for_row_count_preserving_writes() {
         previous = current;
     }
 }
+
+mod derivation {
+    use brain_core::{EntityId, StatementId, StatementKind};
+    use brain_metadata::tables::memory::MemorySubject;
+    use brain_metadata::{
+        DerivationOrigin, DerivationSettlement, DerivedEntity, DerivedGraph, DerivedNode,
+        DerivedObject, DerivedStatement, InMemoryEntityKeys, QualifiedName, SpaceDerivationOutcome,
+    };
+    use brain_storage::NamespaceUuid;
+
+    use super::*;
+
+    const SUBJECT: SubjectId = SubjectId::from_bytes([0x22; 16]);
+    const AT: u64 = 1_700_000_000_000_000_000;
+
+    fn identity() -> SpaceIdentity {
+        SpaceIdentity::new(
+            NamespaceUuid::from_bytes([1; 16]),
+            space(),
+            uuid::Uuid::from_bytes([0x17; 16]),
+        )
+        .unwrap()
+    }
+
+    fn keys() -> InMemoryEntityKeys {
+        let mut keys = InMemoryEntityKeys::new([0x5A; 32]);
+        keys.admit_subject(SUBJECT, [0x33; 32]);
+        keys
+    }
+
+    fn queued_store(slots: &[SlotIndex]) -> (tempfile::TempDir, MetadataDb) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+        let txn = db.write_txn().unwrap();
+        for &slot in slots {
+            let id = MemoryId::pack(NAMESPACE.raw(), slot, 1);
+            let row = MemoryMetadata::new_active(
+                id,
+                NAMESPACE,
+                space(),
+                SessionId(1),
+                slot,
+                1,
+                Some(MemorySubject::new(SUBJECT).unwrap()),
+                TrustTier::Observed,
+                MemoryKind::Episodic,
+                [0; 16],
+                0.5,
+                0,
+                AT,
+            );
+            txn.open_table(MEMORIES_TABLE)
+                .unwrap()
+                .insert(id.to_be_bytes(), &row)
+                .unwrap();
+            brain_metadata::tables::memory::memory_scope_index_put(
+                &txn,
+                NAMESPACE.raw(),
+                space().into(),
+                id.to_be_bytes(),
+            )
+            .unwrap();
+            brain_metadata::extraction_queue_enqueue(&txn, id, AT).unwrap();
+        }
+        txn.commit().unwrap();
+        (dir, db)
+    }
+
+    fn derivation(memory_id: MemoryId) -> SpaceDerivation {
+        let qn = |s: &str| QualifiedName::parse(s).unwrap();
+        let graph = DerivedGraph::new(
+            vec![DerivedEntity::new(
+                EntityId::from_bytes([0x41; 16]),
+                qn("brain:Person"),
+                "Alice Johnson".into(),
+                Vec::new(),
+                0.9,
+            )
+            .unwrap()],
+            vec![DerivedStatement::new(
+                StatementId::from_bytes([0x51; 16]),
+                StatementKind::Fact,
+                DerivedNode::Derived(0),
+                qn("acme:likes"),
+                DerivedObject::Text("tea".into()),
+                0.8,
+                brain_core::ExtractorId::default(),
+                false,
+                None,
+            )
+            .unwrap()],
+            Vec::new(),
+        )
+        .unwrap();
+        SpaceDerivation::new(
+            identity(),
+            NAMESPACE,
+            DerivationOrigin::Extraction { memory_id },
+            Some(SUBJECT),
+            SessionId(1),
+            AT,
+            DerivationSettlement::Graph(graph),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn derivation_check_reports_rows_and_writes_nothing() {
+        let (_dir, db) = queued_store(&[1]);
+        let memory_id = MemoryId::pack(NAMESPACE.raw(), 1, 1);
+        let record = derivation(memory_id);
+        let checked = check_derivation_in(&db, identity(), NAMESPACE, &record, &keys()).unwrap();
+        let SpaceDerivationOutcome::Applied(receipt) = checked.outcome() else {
+            panic!("a valid record checks as applied");
+        };
+        assert_eq!(receipt.counts().entities, 1);
+        assert_eq!(receipt.counts().statements, 1);
+        assert_eq!(checked.entities(), &[EntityId::from_bytes([0x41; 16])]);
+        assert_eq!(checked.clone().into_documents().len(), 1);
+
+        assert_eq!(derivation_queue_in(&db, 8).unwrap(), vec![memory_id]);
+        let txn = db.read_txn().unwrap();
+        assert!(txn
+            .open_table(brain_metadata::tables::entity::ENTITIES_TABLE)
+            .map_or(true, |t| t.is_empty().unwrap()));
+        assert!(
+            brain_metadata::read_space_derivation_receipt(&txn, identity(), record.origin())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(frontier(&db).next_lsn(), 0, "a check advances no LSN");
+    }
+
+    #[test]
+    fn derivation_check_refuses_another_owner() {
+        let (_dir, db) = queued_store(&[1]);
+        let record = derivation(MemoryId::pack(NAMESPACE.raw(), 1, 1));
+        let other = SpaceIdentity::new(
+            NamespaceUuid::from_bytes([2; 16]),
+            space(),
+            uuid::Uuid::from_bytes([0x17; 16]),
+        )
+        .unwrap();
+        for (identity, namespace) in [(other, NAMESPACE), (identity(), NamespaceId(8))] {
+            assert!(matches!(
+                check_derivation_in(&db, identity, namespace, &record, &keys()),
+                Err(ResidentSpaceRecordsError::Derivation(
+                    SpaceDerivationError::Corruption(SpaceDerivationCorruption::WrongOwner)
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn derivation_queue_is_bounded_and_drains_after_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = MetadataDb::open(dir.path().join("empty.redb")).unwrap();
+        assert!(derivation_queue_in(&empty, 4).unwrap().is_empty());
+
+        let (_dir, db) = queued_store(&[1, 2, 3]);
+        assert_eq!(derivation_queue_in(&db, 2).unwrap().len(), 2);
+        assert!(derivation_queue_in(&db, 0).unwrap().is_empty());
+        let first = MemoryId::pack(NAMESPACE.raw(), 1, 1);
+        brain_metadata::commit_space_derivation(
+            db.write_txn().unwrap(),
+            &derivation(first),
+            &keys(),
+            Lsn(5),
+        )
+        .unwrap();
+        let remaining = derivation_queue_in(&db, 8).unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert!(!remaining.contains(&first));
+    }
+}

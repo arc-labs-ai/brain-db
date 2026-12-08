@@ -35,7 +35,9 @@ use shard::{spawn_shard, ShardHandle, ShardJoiner, ShardSpawnConfig};
 
 use brain_metadata::api_keys::bits as perm_bits;
 use brain_ops::{DispatchOutcome, RequestCaller};
-use brain_protocol::envelope::request::{EncodeRequest, RequestBody as WireRequestBody};
+use brain_protocol::envelope::request::{
+    EncodeRequest, RequestBody as WireRequestBody, SpaceCreateRequest,
+};
 use brain_protocol::envelope::response::ResponseBody as WireResponseBody;
 
 struct TestStubDispatcher;
@@ -155,11 +157,23 @@ async fn start_admin_with_diagnostics(
     recent_errors: Option<Arc<RecentErrors>>,
 ) -> Bringup {
     let data_dir = TempDir::new().expect("tmp");
+    // The deployment's real key material, so a caller can create a space.
+    let keystore = config::KeystoreConfig {
+        dir: Some(data_dir.path().join("keystore")),
+        replica_dir: Some(data_dir.path().join("destruction-log")),
+        signing_seed: None,
+    };
+    let key_sources = Arc::new(
+        shard::keys::open(&keystore, data_dir.path(), None)
+            .expect("the deployment's key material opens"),
+    );
     let mut handles = Vec::with_capacity(n_shards);
     let mut joiners = Vec::with_capacity(n_shards);
     for shard_id in 0..n_shards {
         let cfg = configure(
-            ShardSpawnConfig::new(data_dir.path(), stub_dispatcher()).with_fixture_key_sources(),
+            ShardSpawnConfig::new(data_dir.path(), stub_dispatcher())
+                .with_key_sources(key_sources.clone())
+                .with_generation_custody(Some(key_sources.clone())),
         );
         let (h, j) = spawn_shard(shard_id as u16, cfg).expect("spawn shard");
         handles.push(h);
@@ -735,33 +749,35 @@ async fn worker_list_reports_live_pending_work() {
         start_admin_with_shard_config(1, ShardSpawnConfig::with_fixture_extractor_drain_disabled)
             .await;
 
-    async fn depths(addr: SocketAddr) -> [u64; 2] {
+    // A space memory is queued for extraction in its space generation; its
+    // vector lives in the generation's memory frames, not the shard HNSW, so
+    // the extractor is the worker whose backlog a space write grows.
+    async fn depth(addr: SocketAddr) -> u64 {
         let (status, body) = http_get_authed(addr, "/v1/workers?shard=0").await;
         assert_eq!(status, 200);
         let response: serde_json::Value = serde_json::from_str(&body).unwrap();
         let workers = response["workers"].as_array().unwrap();
-        ["extractor", "hnsw_maintenance"].map(|name| {
-            workers
-                .iter()
-                .find(|worker| worker["name"].as_str() == Some(name))
-                .unwrap()["pending_work"]
-                .as_u64()
-                .unwrap()
-        })
+        workers
+            .iter()
+            .find(|worker| worker["name"].as_str() == Some("extractor"))
+            .unwrap()["pending_work"]
+            .as_u64()
+            .unwrap()
     }
 
-    assert_eq!(depths(server.admin_addr).await, [0, 0]);
+    assert_eq!(depth(server.admin_addr).await, 0);
     let shard = &server.handles[0];
     let caller = full_caller(brain_core::SpaceId::new(), "worker-depth-ns");
+    create_space(shard, caller.clone()).await;
     encode_into(shard, caller.clone(), "Initial durable extraction work").await;
-    assert_eq!(depths(server.admin_addr).await, [1, 1]);
+    assert_eq!(depth(server.admin_addr).await, 1);
 
     let ((), concurrent) = tokio::join!(
         encode_into(shard, caller, "Second durable extraction work"),
-        depths(server.admin_addr),
+        depth(server.admin_addr),
     );
-    assert!(concurrent.into_iter().all(|depth| (1..=2).contains(&depth)));
-    assert_eq!(depths(server.admin_addr).await, [2, 2]);
+    assert!((1..=2).contains(&concurrent));
+    assert_eq!(depth(server.admin_addr).await, 2);
     server.stop().await;
 }
 
@@ -2080,6 +2096,20 @@ async fn dispatch_single(
     }
 }
 
+/// Create `(namespace, space)` via in-process dispatch; every memory write
+/// needs its space.
+async fn create_space(shard: &ShardHandle, caller: RequestCaller) {
+    let req = WireRequestBody::SpaceCreate(SpaceCreateRequest {
+        metadata: None,
+        request_id: *uuid::Uuid::now_v7().as_bytes(),
+        act_as: None,
+    });
+    match dispatch_single(shard, caller, req).await {
+        WireResponseBody::SpaceCreate(created) => assert!(created.created),
+        other => panic!("expected SpaceCreate response, got {other:?}"),
+    }
+}
+
 /// Encode one memory into `(namespace, space)` via in-process dispatch.
 async fn encode_into(shard: &ShardHandle, caller: RequestCaller, text: &str) {
     let req = WireRequestBody::Encode(EncodeRequest {
@@ -2152,6 +2182,7 @@ async fn admin_debug_snapshot_reports_complete_shard_diagnostics() {
     assert_eq!(http_get(server.admin_addr, shard0).await.0, 401);
 
     let caller = full_caller(brain_core::SpaceId::new(), "debug-snapshot-ns");
+    create_space(&server.handles[1], caller.clone()).await;
     encode_into(&server.handles[1], caller, "Pending derivation").await;
 
     let (status, body) = http_get_authed(server.admin_addr, shard0).await;
@@ -2197,6 +2228,7 @@ async fn admin_debug_snapshot_reports_missing_error_history_as_partial() {
         start_admin_with_shard_config(1, ShardSpawnConfig::with_fixture_extractor_drain_disabled)
             .await;
     let caller = full_caller(brain_core::SpaceId::new(), "partial-debug-snapshot-ns");
+    create_space(&server.handles[0], caller.clone()).await;
     encode_into(&server.handles[0], caller, "Pending derivation").await;
     let (status, body) =
         http_get_authed(server.admin_addr, "/v1/diagnostics/debug-snapshot?shard=0").await;

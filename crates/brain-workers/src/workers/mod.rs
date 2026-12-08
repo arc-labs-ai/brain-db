@@ -42,6 +42,7 @@ pub mod residency;
 pub mod schema_migration;
 pub mod slot_reclaim;
 pub mod snapshot;
+pub mod space_derivation;
 pub mod space_graph_warm;
 pub mod stale_extraction_detector;
 pub mod statement_embed;
@@ -49,6 +50,12 @@ pub mod statement_reclaim;
 pub mod supersession_sweeper;
 pub mod temporal_edge;
 pub mod wal_retention;
+
+pub use space_derivation::{
+    plan_space_graph, PlannedSpaceGraph, PortFuture, SpaceDerivationCommitted,
+    SpaceDerivationInput, SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationTarget,
+    SPACE_TARGETS_PER_CYCLE,
+};
 
 /// A row's owning tenant scope: `(namespace_id, space_id_bytes)`.
 ///

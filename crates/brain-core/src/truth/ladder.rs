@@ -415,25 +415,23 @@ const fn ends(side: Side, left: usize, right: usize) -> (usize, usize) {
 /// A single claim is the degenerate case: no pair runs, and it stands as the
 /// record already holds it.
 ///
-/// **No caller: the merge path runs no pairwise ladder.** An entity merge
-/// reroutes the merged entity's claims into the survivor's cell and reindexes
-/// that cell, and every rerouted claim stays current — so two claims that
-/// would contest each other both report as current and the cell carries no
-/// contest row.
+/// **Caller: entity-merge re-resolution.** After a merge reroutes the merged
+/// entity's claims into the survivor's cell, `brain-metadata`'s
+/// `statement::cell_resettle` runs this over each single-valued cell where
+/// rerouted claims meet claims already there, on the merge's own write
+/// transaction. Its cell read carries the members of the cell's open contest
+/// beside the current claims, because a contest's own members are not
+/// current. It records every
+/// currency transition and the contest row's prior state in the merge audit,
+/// so the unmerge restores them within the grace window.
 ///
-/// A reconciler closing that gap runs on the merge's own write transaction and
-/// needs three things this function does not supply. Its cell read must carry
-/// non-current claims and the cell's already-open contest, because a contest's
-/// own members are not current. `one_claim` comes back undecided, so the
-/// caller chooses which of two identical rows carries the value and folds the
-/// other's evidence into it. And a merge is reversible within its grace
-/// window, so every currency transition the reconciler writes must be recorded
-/// in the merge audit for the unmerge to restore.
+/// A `one_claim` pair comes back undecided: both rows naming one object stay
+/// current, and neither's evidence is folded into the other.
 ///
-/// `Standing::Implied` is the disposal architecture.md section 6a withheld for
-/// the merged-set case, where both claims are already rows. It is stated here
-/// and not ratified there, so a caller must not be written against it until it
-/// is.
+/// The merge disposes of a `Standing::Implied` claim as it does a `Displaced`
+/// one: it becomes `Superseded` by the finer claim that holds the cell, and
+/// the record keeps it. That matches the write path, where an incoming finer
+/// claim that implies a stored row supersedes that row.
 #[must_use]
 pub fn resolve_set(
     cell: &[CellMember<'_>],

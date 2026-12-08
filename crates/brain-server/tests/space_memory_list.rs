@@ -26,7 +26,7 @@ use brain_server::config;
 
 mod support_harness;
 
-use support_harness::start_with_real_keystore;
+use support_harness::{start_with_real_keystore, start_with_real_keystore_drain_disabled};
 
 const FLAG_EOS: u8 = 1 << 7;
 const NAMESPACE: &str = "tenant_memory_list";
@@ -341,7 +341,7 @@ async fn memory_list_pages_the_exact_generation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memory_list_counts_the_generation_claims_of_each_memory() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
-    let server = start_with_real_keystore(data_dir.path()).await;
+    let server = start_with_real_keystore_drain_disabled(data_dir.path()).await;
     let mut svc = service_connection(&server).await;
     create_space(&mut svc, 1, TARGET).await;
     let cited = encode(&mut svc, 3, TARGET, "the user drinks tea every morning").await;
@@ -387,8 +387,8 @@ async fn memory_list_counts_the_generation_claims_of_each_memory() {
         .iter()
         .map(|item| (item.statement_count, item.entity_count, item.relation_count))
         .collect();
-    // Exact-space writes are not extracted, so no memory mentions an entity
-    // or sources a relation.
+    // The extractor's queue is left undrained, so no memory mentions an
+    // entity or sources a relation yet.
     assert_eq!(counts, [(0, 0, 0), (1, 0, 0)]);
 
     drop((svc, owner));

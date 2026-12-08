@@ -1,0 +1,623 @@
+//! Corrections to a space's claims and entity graph.
+//!
+//! Every correction is one `SpaceEdit` WAL record for one
+//! `(namespace, space)`. The space owner's write lane checks the edit in a
+//! transaction it rolls back, appends the record, then commits the edit to
+//! the generation at that record's LSN and answers. Replay commits the same
+//! record again and meets its receipt, so a correction lands once.
+//!
+//! Each operation runs the primitive the namespace path already runs:
+//! supersede, tombstone, retract, void, resolve-conflict and retier for
+//! claims; merge, unmerge, rename, spelling additions and tombstone for
+//! entities. A request id names one edit: the same id with the same digest is
+//! an exact repeat, and with a different digest it is refused.
+//!
+//! An edit carries every input its operation reads that the generation does
+//! not hold — the instant, the writer, the minted statement id, the rows a
+//! void restores — so a replay re-executes it to the same rows.
+
+mod answer;
+mod receipt;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashSet;
+
+use brain_core::truth::{Currency, Polarity, TrustTier, WriterChannel};
+use brain_core::{
+    EntityId, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, NamespaceId, PredicateId,
+    RequestId, SessionId, Statement, StatementId, StatementKind, StatementObject, SubjectId,
+    SubjectRef, TombstoneReason, INLINE_EVIDENCE_CAP,
+};
+use brain_storage::wal::payload::ClaimWriter;
+use brain_storage::wal::Lsn;
+use brain_storage::SpaceIdentity;
+use redb::{ReadableTable, WriteTransaction};
+
+use crate::recovery::currency::{retier_statement, void_statement, RetierOutcome, VoidOutcome};
+use crate::statement::{
+    contest_claims, contest_resolve, currency_from_byte, statement_retract,
+    statement_schema_version, statement_supersede, statement_tombstone, StatementOpError,
+};
+use crate::tables::entity_mention::EntityKeys;
+use crate::tables::scope::RowScope;
+use crate::tables::statement::{statement_from_metadata, StatementMetadata, STATEMENTS_TABLE};
+
+pub use answer::SpaceEditAnswer;
+pub use receipt::{read_space_edit_receipt, SpaceEditReceipt};
+
+/// The most claims one void may restore.
+pub const VOID_DISPLACED_MAX: usize = 64;
+
+/// An edit that is malformed on its own, before any row is read.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum SpaceEditInvalid {
+    #[error("edit requires a user namespace")]
+    SystemNamespace,
+    #[error("edit request digest must be nonzero")]
+    ZeroDigest,
+    #[error("edit names a nil statement id")]
+    NilStatement,
+    #[error("edit names a nil subject entity")]
+    NilSubject,
+    #[error("a supersede must mint a statement id other than the one it replaces")]
+    SupersedeSelf,
+    #[error("claim kind Custom({byte}) aliases a built-in kind byte")]
+    NonCanonicalKind { byte: u8 },
+    #[error("an Event claim cannot supersede or be superseded")]
+    EventKind,
+    #[error("claim confidence must be finite and in [0, 1]")]
+    Confidence,
+    #[error("claim evidence must contain 1..={INLINE_EVIDENCE_CAP} distinct memories")]
+    EvidenceCount,
+    #[error("claim evidence memory {:032x} belongs to another namespace", .0.raw())]
+    ForeignEvidence(MemoryId),
+    #[error("claim validity interval is empty")]
+    Validity,
+    #[error("tombstone reason {0:?} is not one a caller may name")]
+    TombstoneReason(TombstoneReason),
+    #[error("a void restores 0..={VOID_DISPLACED_MAX} distinct claims other than its target")]
+    Displaced,
+}
+
+/// An edit the generation's current rows refuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SpaceEditRefusal {
+    #[error("statement {0:?} is contested; use STATEMENT_RESOLVE_CONFLICT")]
+    Contested(StatementId),
+    #[error("no open contest over the cell")]
+    NoOpenContest,
+}
+
+/// Stored edit data is corrupt when a receipt is inconsistent with its key,
+/// its owner or the request repeating it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SpaceEditCorruption {
+    #[error("edit request id was repeated with different content")]
+    ConflictingRepeat,
+    #[error("edit receipt encoding is invalid")]
+    ReceiptEncoding,
+    #[error("edit receipt belongs to another owner")]
+    WrongOwner,
+    #[error("edit receipt request key does not match its row")]
+    RequestKeyMismatch,
+}
+
+/// An edit was refused or met a storage fault.
+#[derive(Debug, thiserror::Error)]
+pub enum SpaceEditError {
+    #[error("invalid edit: {0}")]
+    Invalid(#[from] SpaceEditInvalid),
+    #[error("edit refused: {0}")]
+    Refused(#[from] SpaceEditRefusal),
+    #[error("space edit requires the actual WAL sequence number")]
+    MissingLsn,
+    #[error("space edit corruption: {0}")]
+    Corruption(#[from] SpaceEditCorruption),
+    #[error("statement operation: {0}")]
+    Statement(#[from] StatementOpError),
+    #[error("redb table: {0}")]
+    Table(#[from] redb::TableError),
+    #[error("redb storage: {0}")]
+    Storage(#[from] redb::StorageError),
+    #[error("redb commit: {0}")]
+    Commit(#[from] redb::CommitError),
+}
+
+/// The operation an edit names; its byte is stored in the edit's receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpaceEditKind {
+    Supersede,
+    Tombstone,
+    Retract,
+    Void,
+    ResolveConflict,
+    Retier,
+}
+
+impl SpaceEditKind {
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Supersede => 1,
+            Self::Tombstone => 2,
+            Self::Retract => 3,
+            Self::Void => 4,
+            Self::ResolveConflict => 5,
+            Self::Retier => 6,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_u8(byte: u8) -> Option<Self> {
+        Some(match byte {
+            1 => Self::Supersede,
+            2 => Self::Tombstone,
+            3 => Self::Retract,
+            4 => Self::Void,
+            5 => Self::ResolveConflict,
+            6 => Self::Retier,
+            _ => return None,
+        })
+    }
+}
+
+/// The fields of the claim a supersede writes in place of the old one. Its
+/// subject and predicate are the old claim's.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplacementFields {
+    /// Minted before the WAL record, so a replay writes the same row.
+    pub statement_id: StatementId,
+    pub kind: StatementKind,
+    pub object: StatementObject,
+    pub confidence: f32,
+    pub evidence: Vec<MemoryId>,
+    /// An absent start ends the old claim at the edit's instant.
+    pub valid_from_unix_nanos: Option<u64>,
+    pub valid_to_unix_nanos: Option<u64>,
+    pub extractor_id: ExtractorId,
+    pub session_id: SessionId,
+    /// 0 is stored as 1.
+    pub schema_version: u32,
+}
+
+/// A validated replacement claim: a canonical non-Event kind, a confidence in
+/// `[0, 1]`, 1..=8 distinct evidence memories and a non-empty interval.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Replacement {
+    fields: ReplacementFields,
+}
+
+impl Replacement {
+    pub fn new(mut fields: ReplacementFields) -> Result<Self, SpaceEditInvalid> {
+        if fields.statement_id.to_bytes() == [0; 16] {
+            return Err(SpaceEditInvalid::NilStatement);
+        }
+        if !fields.kind.is_canonical() {
+            return Err(SpaceEditInvalid::NonCanonicalKind {
+                byte: fields.kind.as_u8(),
+            });
+        }
+        if fields.kind == StatementKind::Event {
+            return Err(SpaceEditInvalid::EventKind);
+        }
+        if !fields.confidence.is_finite() || !(0.0..=1.0).contains(&fields.confidence) {
+            return Err(SpaceEditInvalid::Confidence);
+        }
+        // -0.0 is stored as 0.0, so equal confidences store the same bits.
+        fields.confidence += 0.0;
+        let unique: HashSet<_> = fields.evidence.iter().copied().collect();
+        if fields.evidence.is_empty()
+            || fields.evidence.len() > INLINE_EVIDENCE_CAP
+            || unique.len() != fields.evidence.len()
+        {
+            return Err(SpaceEditInvalid::EvidenceCount);
+        }
+        if let (Some(from), Some(to)) = (fields.valid_from_unix_nanos, fields.valid_to_unix_nanos) {
+            if from >= to {
+                return Err(SpaceEditInvalid::Validity);
+            }
+        }
+        fields.schema_version = statement_schema_version(fields.schema_version);
+        Ok(Self { fields })
+    }
+
+    #[must_use]
+    pub fn fields(&self) -> &ReplacementFields {
+        &self.fields
+    }
+}
+
+/// The claim operations a space edit performs.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SpaceEditOp {
+    /// Replace `old` with a new claim in the same cell, extending its chain.
+    Supersede { old: StatementId, new: Replacement },
+    /// Retire a claim for a caller-supplied reason, keeping it on record.
+    Tombstone {
+        id: StatementId,
+        reason: TombstoneReason,
+    },
+    /// Withdraw a claim for physical reclamation after the grace period.
+    Retract { id: StatementId },
+    /// Record that a claim was never true and restore the claims it displaced
+    /// whose end it caused. `displaced` is read from the snapshot the edit
+    /// was staged on.
+    Void {
+        id: StatementId,
+        caused_end_unix_nanos: Option<u64>,
+        displaced: Vec<StatementId>,
+    },
+    /// Close the open contest over a cell in favour of one contesting claim.
+    ResolveConflict {
+        subject: EntityId,
+        predicate: PredicateId,
+        survivor: StatementId,
+    },
+    /// Move a claim's provenance tier.
+    Retier {
+        id: StatementId,
+        new_tier: TrustTier,
+    },
+}
+
+impl SpaceEditOp {
+    #[must_use]
+    pub fn kind(&self) -> SpaceEditKind {
+        match self {
+            Self::Supersede { .. } => SpaceEditKind::Supersede,
+            Self::Tombstone { .. } => SpaceEditKind::Tombstone,
+            Self::Retract { .. } => SpaceEditKind::Retract,
+            Self::Void { .. } => SpaceEditKind::Void,
+            Self::ResolveConflict { .. } => SpaceEditKind::ResolveConflict,
+            Self::Retier { .. } => SpaceEditKind::Retier,
+        }
+    }
+
+    fn validate(&self, namespace: NamespaceId) -> Result<(), SpaceEditInvalid> {
+        let nil = |id: &StatementId| id.to_bytes() == [0; 16];
+        match self {
+            Self::Supersede { old, new } => {
+                if nil(old) {
+                    return Err(SpaceEditInvalid::NilStatement);
+                }
+                if *old == new.fields.statement_id {
+                    return Err(SpaceEditInvalid::SupersedeSelf);
+                }
+                if let Some(foreign) = new
+                    .fields
+                    .evidence
+                    .iter()
+                    .find(|memory| memory.namespace() != namespace)
+                {
+                    return Err(SpaceEditInvalid::ForeignEvidence(*foreign));
+                }
+            }
+            Self::Tombstone { id, reason } => {
+                if nil(id) {
+                    return Err(SpaceEditInvalid::NilStatement);
+                }
+                if !reason.is_caller_supplied() {
+                    return Err(SpaceEditInvalid::TombstoneReason(*reason));
+                }
+            }
+            Self::Retract { id } | Self::Retier { id, .. } => {
+                if nil(id) {
+                    return Err(SpaceEditInvalid::NilStatement);
+                }
+            }
+            Self::Void { id, displaced, .. } => {
+                if nil(id) {
+                    return Err(SpaceEditInvalid::NilStatement);
+                }
+                let unique: HashSet<_> = displaced.iter().copied().collect();
+                if displaced.len() > VOID_DISPLACED_MAX
+                    || unique.len() != displaced.len()
+                    || unique.contains(id)
+                    || displaced.iter().any(nil)
+                {
+                    return Err(SpaceEditInvalid::Displaced);
+                }
+            }
+            Self::ResolveConflict {
+                subject, survivor, ..
+            } => {
+                if subject.to_bytes() == [0; 16] {
+                    return Err(SpaceEditInvalid::NilSubject);
+                }
+                if nil(survivor) {
+                    return Err(SpaceEditInvalid::NilStatement);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Who asked for an edit, when, and under which request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpaceEditOrigin {
+    pub identity: SpaceIdentity,
+    pub namespace: NamespaceId,
+    pub request_id: RequestId,
+    /// Nonzero; it binds the request id to the request's content.
+    pub request_digest: [u8; 32],
+    /// The instant every row the edit writes is stamped with.
+    pub at_unix_nanos: u64,
+    /// The authenticated writer; a replacement claim is stored under its tier.
+    pub writer: ClaimWriter,
+    /// The subject the edit is made for.
+    pub subject: Option<SubjectId>,
+}
+
+/// One validated correction to a space, ready to check and commit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpaceEdit {
+    origin: SpaceEditOrigin,
+    op: SpaceEditOp,
+}
+
+impl SpaceEdit {
+    /// Refuses a system namespace, a zero digest, nil ids, a tombstone reason
+    /// only the server stamps, a supersede citing another namespace's memory,
+    /// and a void restoring more than [`VOID_DISPLACED_MAX`] claims.
+    pub fn new(origin: SpaceEditOrigin, op: SpaceEditOp) -> Result<Self, SpaceEditInvalid> {
+        if origin.namespace.is_system() {
+            return Err(SpaceEditInvalid::SystemNamespace);
+        }
+        if origin.request_digest == [0; 32] {
+            return Err(SpaceEditInvalid::ZeroDigest);
+        }
+        op.validate(origin.namespace)?;
+        Ok(Self { origin, op })
+    }
+
+    #[must_use]
+    pub fn origin(&self) -> &SpaceEditOrigin {
+        &self.origin
+    }
+
+    #[must_use]
+    pub fn op(&self) -> &SpaceEditOp {
+        &self.op
+    }
+
+    fn scope(&self) -> RowScope {
+        RowScope::from_bytes(
+            self.origin.namespace.raw(),
+            self.origin.identity.space().into(),
+        )
+    }
+}
+
+/// How committing an edit ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpaceEditOutcome {
+    /// The edit changed the space at this commit.
+    Applied(SpaceEditAnswer),
+    /// The receipt already held this request with the same digest; nothing
+    /// changed and the stored answer is returned.
+    ExactRepeat(SpaceEditAnswer),
+}
+
+impl SpaceEditOutcome {
+    /// The answer, whether the edit applied now or earlier.
+    #[must_use]
+    pub fn answer(&self) -> &SpaceEditAnswer {
+        match self {
+            Self::Applied(answer) | Self::ExactRepeat(answer) => answer,
+        }
+    }
+}
+
+/// Runs `edit` in `txn` and answers what committing it would answer. The
+/// caller rolls `txn` back. A request id already on record answers its stored
+/// answer; under a different digest or operation it is corruption.
+pub fn check_space_edit(
+    txn: &WriteTransaction,
+    edit: &SpaceEdit,
+    keys: &dyn EntityKeys,
+) -> Result<SpaceEditAnswer, SpaceEditError> {
+    if let Some(answer) = receipt::repeat_answer(txn, edit)? {
+        return Ok(answer);
+    }
+    apply_op(txn, edit, keys)
+}
+
+/// Applies `edit` and its receipt, advances the generation's next LSN past
+/// `lsn`, and commits `txn` as one atomic step. A refusal commits nothing. A
+/// request id already on record changes nothing but the next LSN.
+pub fn commit_space_edit(
+    txn: WriteTransaction,
+    edit: &SpaceEdit,
+    keys: &dyn EntityKeys,
+    lsn: Lsn,
+) -> Result<SpaceEditOutcome, SpaceEditError> {
+    if lsn.raw() == 0 {
+        return Err(SpaceEditError::MissingLsn);
+    }
+    let outcome = match receipt::repeat_answer(&txn, edit)? {
+        Some(answer) => SpaceEditOutcome::ExactRepeat(answer),
+        None => {
+            let answer = apply_op(&txn, edit, keys)?;
+            receipt::write(&txn, edit, lsn, &answer)?;
+            SpaceEditOutcome::Applied(answer)
+        }
+    };
+    {
+        let mut table = txn.open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)?;
+        let current = table.get(&())?.map_or(0, |value| value.value());
+        table.insert(&(), &lsn.raw().saturating_add(1).max(current))?;
+    }
+    txn.commit()?;
+    Ok(outcome)
+}
+
+/// Entity keys open sealed spellings; no claim operation reads them.
+fn apply_op(
+    txn: &WriteTransaction,
+    edit: &SpaceEdit,
+    _keys: &dyn EntityKeys,
+) -> Result<SpaceEditAnswer, SpaceEditError> {
+    let scope = edit.scope();
+    let at = edit.origin.at_unix_nanos;
+    match &edit.op {
+        SpaceEditOp::Supersede { old, new } => supersede(txn, edit, scope, *old, new),
+        SpaceEditOp::Tombstone { id, reason } => {
+            let row = row_in_scope(txn, scope, *id)?;
+            if let Some(answer) = already_withdrawn(&row, *id)? {
+                return Ok(answer);
+            }
+            statement_tombstone(txn, *id, *reason, at)?;
+            Ok(SpaceEditAnswer::Tombstoned {
+                id: *id,
+                reason: *reason,
+            })
+        }
+        SpaceEditOp::Retract { id } => {
+            let row = row_in_scope(txn, scope, *id)?;
+            if let Some(answer) = already_withdrawn(&row, *id)? {
+                return Ok(answer);
+            }
+            statement_retract(txn, *id, TombstoneReason::Retract, at)?;
+            Ok(SpaceEditAnswer::Retracted { id: *id })
+        }
+        SpaceEditOp::Void {
+            id,
+            caused_end_unix_nanos,
+            displaced,
+        } => {
+            let displaced: Vec<[u8; 16]> = displaced.iter().map(|id| id.to_bytes()).collect();
+            Ok(
+                match void_statement(txn, scope, *id, *caused_end_unix_nanos, &displaced, at)? {
+                    VoidOutcome::Voided {
+                        reverted_valid_to_count,
+                    } => SpaceEditAnswer::Voided {
+                        id: *id,
+                        reverted_valid_to_count,
+                    },
+                    VoidOutcome::AlreadyVoided => SpaceEditAnswer::AlreadyVoided { id: *id },
+                },
+            )
+        }
+        SpaceEditOp::ResolveConflict {
+            subject,
+            predicate,
+            survivor,
+        } => {
+            let claims = contest_claims(txn, scope, *subject, *predicate)?;
+            if claims.is_empty() {
+                return Err(SpaceEditRefusal::NoOpenContest.into());
+            }
+            let superseded_count = u32::try_from(claims.len() - 1).unwrap_or(u32::MAX);
+            contest_resolve(txn, scope, *subject, *predicate, *survivor, at)?;
+            Ok(SpaceEditAnswer::ConflictResolved {
+                survivor: *survivor,
+                superseded_count,
+            })
+        }
+        SpaceEditOp::Retier { id, new_tier } => {
+            Ok(match retier_statement(txn, scope, *id, *new_tier, at)? {
+                RetierOutcome::Retiered { previous_tier } => SpaceEditAnswer::Retiered {
+                    id: *id,
+                    previous_tier,
+                    new_tier: *new_tier,
+                },
+                RetierOutcome::AlreadyAtTier(tier) => {
+                    SpaceEditAnswer::AlreadyAtTier { id: *id, tier }
+                }
+            })
+        }
+    }
+}
+
+/// Writes the replacement under the edit's writer and moves the old claim to
+/// Superseded. A contested claim leaves its contest only by resolution.
+fn supersede(
+    txn: &WriteTransaction,
+    edit: &SpaceEdit,
+    scope: RowScope,
+    old_id: StatementId,
+    new: &Replacement,
+) -> Result<SpaceEditAnswer, SpaceEditError> {
+    let old = row_in_scope(txn, scope, old_id)?;
+    if currency_from_byte(old.currency) == Some(Currency::Contested) {
+        return Err(SpaceEditRefusal::Contested(old_id).into());
+    }
+    let old_statement = statement_from_metadata(&old).ok_or(StatementOpError::DecodeFailed)?;
+    let fields = &new.fields;
+    let at = edit.origin.at_unix_nanos;
+    let claim_writer = edit.origin.writer;
+    let writer = WriterChannel {
+        key_id: claim_writer.key_id(),
+        source_group_id: claim_writer.source_group_id(),
+        acts_as: claim_writer
+            .acts_as()
+            .map(|subject| SubjectRef::Entity(EntityId::from_bytes(subject))),
+    };
+    let entries = fields
+        .evidence
+        .iter()
+        .map(|memory| {
+            EvidenceEntry::from_parts(
+                *memory,
+                writer.source_group(),
+                fields.confidence,
+                at,
+                fields.extractor_id,
+            )
+        })
+        .collect();
+    let mut statement = Statement::new_root(
+        fields.statement_id,
+        fields.kind,
+        old_statement.subject,
+        PredicateId(old.predicate_id),
+        fields.object.clone(),
+        Polarity::Affirmed,
+        claim_writer.tier(),
+        writer,
+        fields.confidence,
+        EvidenceRef::inline(entries),
+        fields.extractor_id,
+        at,
+        fields.schema_version,
+    );
+    statement.asserted_by = claim_writer.asserted_by().map(SubjectId::from_bytes);
+    statement.valid_from_unix_nanos = fields.valid_from_unix_nanos;
+    statement.valid_to_unix_nanos = fields.valid_to_unix_nanos;
+    let new_id = statement_supersede(txn, scope, fields.session_id, old_id, &statement, at)?;
+    let stored = row_in_scope(txn, scope, new_id)?;
+    Ok(SpaceEditAnswer::Superseded {
+        old: old_id,
+        new: new_id,
+        chain_root: StatementId::from_bytes(stored.chain_root_bytes),
+        version: stored.version,
+    })
+}
+
+/// The row `id` names in `scope`; a row of another scope reads as absent.
+fn row_in_scope(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    id: StatementId,
+) -> Result<StatementMetadata, SpaceEditError> {
+    let table = txn.open_table(STATEMENTS_TABLE)?;
+    let row: Option<StatementMetadata> = table.get(&id.to_bytes())?.map(|guard| guard.value());
+    row.filter(|row| row.scope() == scope)
+        .ok_or_else(|| StatementOpError::NotFound(id).into())
+}
+
+/// A claim already tombstoned keeps the reason it was withdrawn for.
+fn already_withdrawn(
+    row: &StatementMetadata,
+    id: StatementId,
+) -> Result<Option<SpaceEditAnswer>, SpaceEditError> {
+    if !row.is_tombstoned() {
+        return Ok(None);
+    }
+    let reason =
+        TombstoneReason::from_u8(row.tombstone_reason).ok_or(StatementOpError::DecodeFailed)?;
+    Ok(Some(SpaceEditAnswer::AlreadyWithdrawn { id, reason }))
+}

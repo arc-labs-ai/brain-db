@@ -61,7 +61,7 @@ use crate::tables::contradiction::STATEMENT_CONTRADICTION_AUDIT_TABLE;
 use crate::tables::edge::{self, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::entity::{
     ENTITIES_TABLE, ENTITY_ALIAS_TAGS_TABLE, ENTITY_BY_NAME_TAG_TABLE, ENTITY_BY_TYPE_TABLE,
-    ENTITY_TRIGRAMS_TABLE, ENTITY_VECTORS_TABLE,
+    ENTITY_MERGED_FROM_TABLE, ENTITY_TRIGRAMS_TABLE, ENTITY_VECTORS_TABLE,
 };
 use crate::tables::entity_mention::{
     ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTIONS_TABLE,
@@ -919,6 +919,12 @@ fn purge_scoped_indexes(
         ENTITY_BY_TYPE_TABLE,
         (ns, sp, 0u32, [0u8; 16]),
         (ns, sp, u32::MAX, [0xFFu8; 16])
+    );
+    purge_range!(
+        wtxn,
+        ENTITY_MERGED_FROM_TABLE,
+        (ns, sp, [0u8; 16], [0u8; 16]),
+        (ns, sp, [0xFFu8; 16], [0xFFu8; 16])
     );
     purge_range!(
         wtxn,
@@ -2101,6 +2107,10 @@ mod tests {
                 },
             )
             .expect("merge overflow row");
+        wtxn.open_table(ENTITY_MERGED_FROM_TABLE)
+            .expect("merged-from")
+            .insert(&(namespace_id, space, entities[0], [0xFFu8; 16]), &T0)
+            .expect("merged-from row");
 
         let proposal_id = MergeId::new();
         enqueue_merge_proposal(
@@ -2747,6 +2757,7 @@ mod tests {
             ),
             count!("entity_trigrams", ENTITY_TRIGRAMS_TABLE),
             count!("entity_by_type", ENTITY_BY_TYPE_TABLE),
+            count!("entity_merged_from", ENTITY_MERGED_FROM_TABLE),
             count!("entity_resolution_audit", ENTITY_RESOLUTION_AUDIT_TABLE),
             count!("merge_log", MERGE_LOG_TABLE),
             count!("entity_merge_audit_overflow", ENTITY_MERGE_AUDIT_OVERFLOW),
@@ -2962,7 +2973,7 @@ mod tests {
 
     /// The merge log carries the aliases and operator reason a merge folded
     /// in, and names the entities it merged. An erase leaves neither the
-    /// record nor its overflow chunks.
+    /// record, its overflow chunks, nor the survivor's merged-from rows.
     #[test]
     fn an_erased_space_leaves_no_merge_history() {
         let (_dir, db) = open_db();
@@ -2987,6 +2998,26 @@ mod tests {
             assert!(
                 !value.value().reason.contains("u:1"),
                 "the erased space's own string survived in a merge record"
+            );
+        }
+        let merged_from = rtxn.open_table(ENTITY_MERGED_FROM_TABLE).unwrap();
+        assert!(
+            merged_from
+                .get(&(
+                    sibling.namespace_id,
+                    sibling.space,
+                    sibling.entities[0],
+                    [0xFFu8; 16]
+                ))
+                .unwrap()
+                .is_some(),
+            "a surviving space's merged-from row was erased"
+        );
+        for entry in merged_from.iter().unwrap() {
+            assert_ne!(
+                entry.unwrap().0.value().1,
+                doomed.space,
+                "a merged-from row of the erased space survived"
             );
         }
         let overflow = rtxn.open_table(ENTITY_MERGE_AUDIT_OVERFLOW).unwrap();
