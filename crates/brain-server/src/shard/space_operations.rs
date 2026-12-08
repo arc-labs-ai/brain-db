@@ -11,7 +11,11 @@ use brain_core::{
     MemoryId, NamespaceId, RequestId, SessionId, SpaceId, StatementId, StatementKind, SubjectId,
     TrustTier, VECTOR_DIM,
 };
-use brain_crypto::{FileReplica, GenerationBindingId, KeyPersistenceError, KeystoreError};
+use brain_crypto::{
+    FileReplica, GenerationBindingId, KeyPersistenceError, KeystoreError, SealedSecret,
+    WriteOnceReplica,
+};
+use brain_metadata::tables::entity_mention::{MentionKeyError, RowAad, SubjectDataKeys};
 use brain_metadata::{
     select_active_space, tables::memory::MemorySubject, GenerationKeyError, GenerationPayloadKey,
     GenerationRootKeys, PlacementState, PublishedSpaceRecords, SpaceClaim as GenerationClaim,
@@ -52,6 +56,7 @@ use brain_storage::wal::{
 };
 use brain_storage::SpaceIdentity;
 use parking_lot::Mutex;
+use zeroize::Zeroizing;
 
 use super::keys::{KeystoreKeySources, NamespaceGenerationCustody};
 use super::space_recovery::ReconciledSpaceWal;
@@ -121,10 +126,107 @@ struct ReadySpace {
     binding: GenerationBindingId,
 }
 
+/// The keys one write commits under: the subject's payload ring, or the
+/// space payload ring for a write naming no subject, plus the space payload
+/// ring that seals the generation's lexical term key. Subject operations
+/// answer from the subject ring; space operations from the space ring.
+pub struct PayloadKeys {
+    primary: GenerationPayloadKey,
+    space: Option<GenerationPayloadKey>,
+}
+
+impl PayloadKeys {
+    /// Admit the subject's ring and the space ring for a live write. The
+    /// space ring is minted on the generation's first write.
+    pub fn admit<R: WriteOnceReplica>(
+        source: &mut GenerationRootKeys<'_, R>,
+        binding: GenerationBindingId,
+        subject: Option<SubjectId>,
+    ) -> Result<Self, GenerationKeyError> {
+        let primary = source.admit_payload_key(binding, subject)?;
+        let space = match subject {
+            Some(_) => Some(source.admit_payload_key(binding, None)?),
+            None => None,
+        };
+        Ok(Self { primary, space })
+    }
+
+    /// Open the existing rings for a replayed record. Never mints: a ring
+    /// that cannot be opened is the error.
+    pub fn replay<R: WriteOnceReplica>(
+        source: &GenerationRootKeys<'_, R>,
+        binding: GenerationBindingId,
+        subject: Option<SubjectId>,
+    ) -> Result<Self, GenerationKeyError> {
+        let primary = source.replay_payload_key(binding, subject)?;
+        let space = match subject {
+            Some(_) => Some(source.replay_payload_key(binding, None)?),
+            None => None,
+        };
+        Ok(Self { primary, space })
+    }
+
+    fn space_ring(&self) -> Option<&GenerationPayloadKey> {
+        if self.primary.holds_space_payload_key() {
+            Some(&self.primary)
+        } else {
+            self.space.as_ref()
+        }
+    }
+}
+
+impl SubjectDataKeys for PayloadKeys {
+    fn holds_subject(&self, subject: SubjectId) -> bool {
+        self.primary.holds_subject(subject)
+    }
+
+    fn seal_subject_payload(
+        &self,
+        subject: SubjectId,
+        aad: &RowAad,
+        plaintext: &[u8],
+    ) -> Result<SealedSecret, MentionKeyError> {
+        self.primary.seal_subject_payload(subject, aad, plaintext)
+    }
+
+    fn open_subject_payload(
+        &self,
+        subject: SubjectId,
+        aad: &RowAad,
+        sealed: &SealedSecret,
+    ) -> Result<Zeroizing<Vec<u8>>, MentionKeyError> {
+        self.primary.open_subject_payload(subject, aad, sealed)
+    }
+
+    fn holds_space_payload_key(&self) -> bool {
+        self.space_ring().is_some()
+    }
+
+    fn seal_space_payload(
+        &self,
+        aad: &RowAad,
+        plaintext: &[u8],
+    ) -> Result<SealedSecret, MentionKeyError> {
+        self.space_ring()
+            .ok_or(MentionKeyError::NoSpaceKey)?
+            .seal_space_payload(aad, plaintext)
+    }
+
+    fn open_space_payload(
+        &self,
+        aad: &RowAad,
+        sealed: &SealedSecret,
+    ) -> Result<Zeroizing<Vec<u8>>, MentionKeyError> {
+        self.space_ring()
+            .ok_or(MentionKeyError::NoSpaceKey)?
+            .open_space_payload(aad, sealed)
+    }
+}
+
 // Release the counted use before the resident engine and custody.
 struct PendingEncode {
     operation: ResidentSpaceUse,
-    keys: GenerationPayloadKey,
+    keys: PayloadKeys,
     payload: SpaceEncodePayload,
     ready: ReadySpace,
     admission: EncodeAdmission,
@@ -151,7 +253,7 @@ enum PreparedClaim {
 
 struct PendingSpaceTransaction {
     operation: ResidentSpaceUse,
-    keys: Option<GenerationPayloadKey>,
+    keys: Option<PayloadKeys>,
     payload: brain_storage::wal::payload::SpaceTransactionPayload,
     ready: ReadySpace,
     admission: u64,
@@ -561,7 +663,7 @@ impl SpaceOperations {
                                 Some(
                                     GenerationRootKeys::new(identity, keystore, ring)
                                         .and_then(|mut source| {
-                                            source.admit_payload_key(binding, subject)
+                                            PayloadKeys::admit(&mut source, binding, subject)
                                         })
                                         .map_err(unavailable)?,
                                 )
@@ -1753,7 +1855,7 @@ impl SpaceOperations {
         let ready = ready_state(&mut owner.state);
         let (keystore, ring) = ready.custody.parts_mut();
         let keys = GenerationRootKeys::new(identity, keystore, ring)
-            .and_then(|mut source| source.admit_payload_key(ready.binding, subject));
+            .and_then(|mut source| PayloadKeys::admit(&mut source, ready.binding, subject));
         let keys = match keys {
             Ok(keys) => keys,
             Err(error) if custody_uncertain(&error) => {
@@ -2496,7 +2598,7 @@ fn space_transaction_payload(
     committed_at_unix_nanos: u64,
     operations: &[brain_ops::handlers::txn::TxnBufferOperation<'_>],
     catalog: &brain_storage::NamespaceCatalog,
-    keys: Option<&GenerationPayloadKey>,
+    keys: Option<&PayloadKeys>,
 ) -> Result<
     (
         brain_storage::wal::payload::SpaceTransactionPayload,
@@ -2602,7 +2704,7 @@ fn space_transaction_member(
     namespace: NamespaceId,
     operation: brain_ops::handlers::txn::TxnBufferOperation<'_>,
     catalog: &brain_storage::NamespaceCatalog,
-    keys: Option<&GenerationPayloadKey>,
+    keys: Option<&PayloadKeys>,
     lexical: &mut Vec<LexicalChange>,
 ) -> Result<SpaceTransactionOperation, OpError> {
     Ok(match operation {

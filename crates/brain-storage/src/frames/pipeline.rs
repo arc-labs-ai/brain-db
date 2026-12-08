@@ -13,6 +13,7 @@ use brain_core::{SpaceId, VECTOR_DIM};
 
 use super::format::SEGMENT_HEADER_BYTES;
 use super::segment::{read_tip, write_tip, SegmentError, SegmentReadContext, VectorSegment};
+use super::segment_reader::HeldSegment;
 use super::writer::{FrameKey, FrameWriter, WriterError};
 use super::{Tip, FRAME_LEN_BYTES, FRAME_MAX_ROWS, FRAME_NONCE_BYTES};
 use crate::layout::SpacePaths;
@@ -120,6 +121,34 @@ pub fn open_frame_with_context<O: FrameOpener>(
         key,
         FrameBinding {
             segment: sequence,
+            frame_index: frame.frame_index,
+            class,
+        },
+        &frame.nonce,
+        &frame.sealed,
+    )
+}
+
+/// Open a frame through a held segment descriptor.
+/// The frame index comes from the segment's validated framing; key,
+/// destination and class authentication are identical to [`open_frame`].
+pub fn open_frame_held<O: FrameOpener>(
+    segment: &HeldSegment,
+    opener: &O,
+    key: FrameKey,
+    frame_offset: u64,
+    class: &str,
+) -> Result<Vec<u8>, PipelineError> {
+    let header = segment.header();
+    header
+        .accept(*key.space.0.as_bytes())
+        .map_err(SegmentError::from)?;
+    let frame = segment.read_frame(frame_offset)?;
+    authenticate_frame(
+        opener,
+        key,
+        FrameBinding {
+            segment: header.sequence,
             frame_index: frame.frame_index,
             class,
         },

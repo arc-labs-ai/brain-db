@@ -126,3 +126,193 @@ fn frontier_next_lsn_advances_for_row_count_preserving_writes() {
         previous = current;
     }
 }
+
+mod frame_handles {
+    use std::fs;
+    use std::path::Path;
+
+    use brain_core::VECTOR_DIM;
+    use brain_metadata::{
+        memory_vector_pointer_put, FrameCrypto, InMemoryEntityKeys, SealedUnder, VectorPointer,
+    };
+    use brain_storage::frames::pipeline::FrameAppender;
+    use brain_storage::frames::writer::FrameKey;
+    use brain_storage::layout::SpacePaths;
+
+    use super::*;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        db: MetadataDb,
+        paths: SpacePaths,
+        keys: InMemoryEntityKeys,
+        rows: Vec<(MemoryMetadata, [f32; VECTOR_DIM])>,
+    }
+
+    fn scope() -> RowScope {
+        RowScope::new(NAMESPACE, space())
+    }
+
+    fn row_of(db: &MetadataDb, slot: SlotIndex) -> MemoryMetadata {
+        let id = MemoryId::pack(NAMESPACE.raw(), slot, 1);
+        let txn = db.read_txn().unwrap();
+        let table = txn.open_table(MEMORIES_TABLE).unwrap();
+        let row = table.get(id.to_be_bytes()).unwrap().unwrap().value();
+        row
+    }
+
+    /// `rows` memories with vectors sealed under the space key, `per_frame` to a frame.
+    fn fixture(rows: u64, per_frame: u64) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+        let slots: Vec<SlotIndex> = (1..=rows).collect();
+        add_memories(&db, &slots);
+        let paths = SpacePaths::at(dir.path(), space());
+        let keys = InMemoryEntityKeys::new([9; 32]);
+        let crypto = FrameCrypto::new(scope(), &keys);
+        let key = FrameKey {
+            space: space(),
+            subject: None,
+        };
+        let mut appender = FrameAppender::open(paths.clone(), space(), "memory_embedding").unwrap();
+        let mut placements = Vec::new();
+        let mut out = Vec::new();
+        for slot in 1..=rows {
+            let id = MemoryId::pack(NAMESPACE.raw(), slot, 1);
+            let vector = [slot as f32; VECTOR_DIM];
+            placements.extend(appender.push(&crypto, key, id.raw(), vector).unwrap());
+            if slot % per_frame == 0 {
+                placements.extend(appender.flush(&crypto).unwrap());
+            }
+            out.push((row_of(&db, slot), vector));
+        }
+        placements.extend(appender.flush(&crypto).unwrap());
+        let txn = db.write_txn().unwrap();
+        for placement in placements {
+            let pointer = VectorPointer::new(
+                placement.segment,
+                placement.frame_offset,
+                placement.row_index,
+                SealedUnder::Space,
+            )
+            .unwrap();
+            memory_vector_pointer_put(&txn, MemoryId::from_raw(placement.row_id), pointer).unwrap();
+        }
+        txn.commit().unwrap();
+        Fixture {
+            _dir: dir,
+            db,
+            paths,
+            keys,
+            rows: out,
+        }
+    }
+
+    fn holder(fixture: &Fixture) -> FrameHandles {
+        FrameHandles::new(fixture.paths.clone(), space())
+    }
+
+    fn read_all(
+        handles: &FrameHandles,
+        fixture: &Fixture,
+    ) -> (Result<(), MemoryPayloadError>, FrameReadWork) {
+        let txn = fixture.db.read_txn().unwrap();
+        handles.with_reader(&txn, scope(), 1 << 20, |reader| {
+            for (row, vector) in &fixture.rows {
+                assert_eq!(reader.read(row, &fixture.keys)?, Some(*vector));
+            }
+            Ok(())
+        })
+    }
+
+    fn open_descriptors(vectors: &Path) -> usize {
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| fs::read_link(entry.path()).ok())
+            .filter(|target| target.starts_with(vectors))
+            .count()
+    }
+
+    #[test]
+    fn resident_handles_open_each_segment_once_across_reads() {
+        let fixture = fixture(4, 2);
+        let handles = holder(&fixture);
+        let (first, work) = read_all(&handles, &fixture);
+        first.unwrap();
+        assert_eq!(
+            (
+                work.segment_opens(),
+                work.frame_decodes(),
+                work.cache_hits()
+            ),
+            (1, 2, 2)
+        );
+        let (second, work) = read_all(&handles, &fixture);
+        second.unwrap();
+        assert_eq!(
+            (
+                work.segment_opens(),
+                work.frame_decodes(),
+                work.cache_hits()
+            ),
+            (0, 2, 2)
+        );
+        assert_eq!(handles.0.lock().opens(), 1);
+    }
+
+    #[test]
+    fn resident_handles_release_descriptors_when_dropped() {
+        let fixture = fixture(2, 2);
+        let live = fixture.paths.vectors();
+        let handles = holder(&fixture);
+        read_all(&handles, &fixture).0.unwrap();
+        assert_eq!(open_descriptors(&live), 1);
+        drop(handles);
+        assert_eq!(open_descriptors(&live), 0);
+    }
+
+    #[test]
+    fn resident_new_generation_handles_start_closed_and_open_their_own_segments() {
+        let old = fixture(2, 2);
+        let new = fixture(2, 2);
+        let old_handles = holder(&old);
+        read_all(&old_handles, &old).0.unwrap();
+        drop(old_handles);
+        let new_handles = holder(&new);
+        assert_eq!(new_handles.0.lock().held(), 0);
+        let (read, work) = read_all(&new_handles, &new);
+        read.unwrap();
+        assert_eq!(work.segment_opens(), 1);
+        assert_eq!(open_descriptors(&old.paths.vectors()), 0);
+        assert_eq!(open_descriptors(&new.paths.vectors()), 1);
+    }
+
+    #[test]
+    fn resident_missing_segment_refuses_vector_read() {
+        let fixture = fixture(2, 2);
+        let handles = holder(&fixture);
+        let id = fixture.rows[0].0.memory_id();
+        let wtxn = fixture.db.write_txn().unwrap();
+        memory_vector_pointer_put(
+            &wtxn,
+            id,
+            VectorPointer::new(99, 0, 0, SealedUnder::Space).unwrap(),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        let txn = fixture.db.read_txn().unwrap();
+        let (missing, work) = handles.with_reader(&txn, scope(), 0, |reader| {
+            reader.read(&fixture.rows[0].0, &fixture.keys)
+        });
+        assert!(matches!(
+            missing,
+            Err(MemoryPayloadError::AbsentVectorSegment { segment: 99, .. })
+        ));
+        assert_eq!(work.frame_decodes(), 0);
+        let (healthy, _) = handles.with_reader(&txn, scope(), 0, |reader| {
+            reader.read(&fixture.rows[1].0, &fixture.keys)
+        });
+        assert_eq!(healthy.unwrap(), Some(fixture.rows[1].1));
+    }
+}

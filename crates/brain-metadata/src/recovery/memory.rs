@@ -47,8 +47,8 @@ use crate::space_txn_receipt::{
 use {
     crate::{
         insert_space_encode_receipt, insert_space_txn_receipt, read_space_encode_receipt,
-        PublishedSpaceRecords, SpaceEncodeReceipt, SpaceEncodeReceiptInsert, SpacePlacement,
-        SpaceTxnReceipt, SpaceTxnReceiptInsert,
+        LexicalIndexing, PublishedSpaceRecords, SpaceEncodeReceipt, SpaceEncodeReceiptInsert,
+        SpacePlacement, SpaceTxnReceipt, SpaceTxnReceiptInsert,
     },
     brain_core::{MemoryId, NamespaceId},
     brain_storage::{
@@ -1253,7 +1253,11 @@ fn table_has_memory_key(
 enum EncodeTarget<'a> {
     Shard(&'a brain_storage::layout::SpacePaths),
     #[cfg(target_os = "linux")]
-    Published(&'a PinnedSpaceGeneration, &'a dyn SubjectDataKeys),
+    Published(
+        &'a PinnedSpaceGeneration,
+        &'a dyn SubjectDataKeys,
+        Option<&'a LexicalIndexing<'a>>,
+    ),
 }
 
 impl<'a> EncodeTarget<'a> {
@@ -1269,7 +1273,17 @@ impl<'a> EncodeTarget<'a> {
         match self {
             Self::Shard(_) => db.subject_keys(),
             #[cfg(target_os = "linux")]
-            Self::Published(_, keys) => Some(keys),
+            Self::Published(_, keys, _) => Some(keys),
+        }
+    }
+
+    /// The lexical indexing this write maintains; none for a target that
+    /// does not index.
+    fn lexical(self) -> Option<&'a LexicalIndexing<'a>> {
+        match self {
+            Self::Shard(_) => None,
+            #[cfg(target_os = "linux")]
+            Self::Published(_, _, lexical) => lexical,
         }
     }
 }
@@ -1530,7 +1544,8 @@ impl PublishedSpaceRecords {
         self.commit_space_encode_with_keys(db, namespace, active, lsn, record, keys)
     }
 
-    /// Commit using keys held by the admitted operation owner.
+    /// Commit using keys held by the admitted operation owner. Lexical
+    /// postings are not maintained; see [`Self::commit_space_encode_indexed`].
     pub fn commit_space_encode_with_keys(
         &self,
         db: &MetadataDb,
@@ -1539,6 +1554,23 @@ impl PublishedSpaceRecords {
         lsn: Lsn,
         record: &SpaceEncodePayload,
         keys: &dyn SubjectDataKeys,
+    ) -> Result<SpaceEncodeReceipt, MetadataSinkError> {
+        self.commit_space_encode_indexed(db, namespace, active, lsn, record, keys, None)
+    }
+
+    /// Commit using keys held by the admitted operation owner, filing the
+    /// memory's text under `lexical` in the same transaction as its row.
+    /// A repeat of an already-committed ENCODE files nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_space_encode_indexed(
+        &self,
+        db: &MetadataDb,
+        namespace: NamespaceId,
+        active: SpacePlacement,
+        lsn: Lsn,
+        record: &SpaceEncodePayload,
+        keys: &dyn SubjectDataKeys,
+        lexical: Option<&LexicalIndexing<'_>>,
     ) -> Result<SpaceEncodeReceipt, MetadataSinkError> {
         let identity = self.identity();
         let body = record
@@ -1592,7 +1624,7 @@ impl PublishedSpaceRecords {
             lsn.raw(),
             body.created_at_unix_nanos,
             body,
-            EncodeTarget::Published(self.generation(), keys),
+            EncodeTarget::Published(self.generation(), keys, lexical),
         )?;
         db.bump_next_lsn_in_txn(&txn, lsn.raw())?;
         txn.commit().map_err(transient)?;
@@ -1612,7 +1644,25 @@ impl PublishedSpaceRecords {
         transaction: &SpaceTransactionPayload,
         keys: &dyn SubjectDataKeys,
     ) -> Result<Vec<SpaceEncodeReceipt>, MetadataSinkError> {
-        self.commit_space_transaction(db, namespace, active, lsn, transaction, Some(keys))
+        self.commit_space_transaction(db, namespace, active, lsn, transaction, Some(keys), None)
+    }
+
+    /// As [`Self::commit_space_transaction_with_keys`], filing each new
+    /// ENCODE member's text under `lexical` in the transaction that commits
+    /// its row. FORGET members remove their memory's postings whether or not
+    /// `lexical` is supplied. A replayed transaction touches no postings.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_space_transaction_indexed(
+        &self,
+        db: &MetadataDb,
+        namespace: NamespaceId,
+        active: SpacePlacement,
+        lsn: Lsn,
+        transaction: &SpaceTransactionPayload,
+        keys: &dyn SubjectDataKeys,
+        lexical: Option<&LexicalIndexing<'_>>,
+    ) -> Result<Vec<SpaceEncodeReceipt>, MetadataSinkError> {
+        self.commit_space_transaction(db, namespace, active, lsn, transaction, Some(keys), lexical)
     }
 
     /// Commit a transaction that has no ENCODE members without opening or
@@ -1625,9 +1675,10 @@ impl PublishedSpaceRecords {
         lsn: Lsn,
         transaction: &SpaceTransactionPayload,
     ) -> Result<Vec<SpaceEncodeReceipt>, MetadataSinkError> {
-        self.commit_space_transaction(db, namespace, active, lsn, transaction, None)
+        self.commit_space_transaction(db, namespace, active, lsn, transaction, None, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn commit_space_transaction(
         &self,
         db: &MetadataDb,
@@ -1636,6 +1687,7 @@ impl PublishedSpaceRecords {
         lsn: Lsn,
         transaction: &SpaceTransactionPayload,
         keys: Option<&dyn SubjectDataKeys>,
+        lexical: Option<&LexicalIndexing<'_>>,
     ) -> Result<Vec<SpaceEncodeReceipt>, MetadataSinkError> {
         let identity = self.identity();
         if transaction.identity() != identity || transaction.local_namespace() != namespace {
@@ -1707,7 +1759,7 @@ impl PublishedSpaceRecords {
                                     lsn.raw(),
                                     body.created_at_unix_nanos,
                                     body,
-                                    EncodeTarget::Published(self.generation(), keys),
+                                    EncodeTarget::Published(self.generation(), keys, lexical),
                                 )?;
                                 receipts.push(receipt);
                             }
@@ -1933,10 +1985,18 @@ impl MetadataDb {
                 &sealed_text,
             )
             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
-            if text.len() != p.text_len as usize || std::str::from_utf8(&text).is_err() {
-                return Err(MetadataSinkError::Corruption(
-                    "scoped ENCODE text does not match its recorded UTF-8 byte length".into(),
-                ));
+            let text = match std::str::from_utf8(&text) {
+                Ok(text) if text.len() == p.text_len as usize => text,
+                _ => {
+                    return Err(MetadataSinkError::Corruption(
+                        "scoped ENCODE text does not match its recorded UTF-8 byte length".into(),
+                    ));
+                }
+            };
+            if let Some(lexical) = target.lexical() {
+                lexical
+                    .file(wtxn, p.namespace_id.raw(), p.space_id, memory_id, text)
+                    .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
             }
         }
         let memory_is_new = {
@@ -2218,7 +2278,7 @@ impl MetadataDb {
                 crate::memory_frames::append_memory_frame(self, wtxn, p.memory_id, &vector)
             }
             #[cfg(target_os = "linux")]
-            EncodeTarget::Published(generation, keys) => {
+            EncodeTarget::Published(generation, keys, _) => {
                 let paths = generation.frame_paths().map_err(transient)?;
                 crate::memory_frames::append_memory_frame_at(
                     wtxn,
@@ -2397,6 +2457,12 @@ impl MetadataDb {
             if let Some(change) = c.fingerprint {
                 change.apply(wtxn)?;
             }
+
+            // A forgotten memory leaves the lexical postings in both modes;
+            // the forward table names its entries, so no key or tokenizer
+            // is needed and a keyless transaction removes them too.
+            crate::tables::lexical_postings::remove_memory(wtxn, p.memory_id)
+                .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
 
             // Hard FORGET removes text, artifacts, and the vector pointer.
             // Sealed frame bytes remain until compaction. Soft FORGET retains

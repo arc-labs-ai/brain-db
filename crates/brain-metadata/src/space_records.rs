@@ -5,7 +5,7 @@ use std::num::NonZeroUsize;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
-use brain_core::NamespaceId;
+use brain_core::{MemoryId, NamespaceId, SpaceId};
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::{
     GenerationFileIdentity, GenerationIoError, NewSpaceRecords, PinnedSpaceGeneration,
@@ -20,6 +20,10 @@ use crate::storage_version::{
     require_existing_space_stamps, SchemaError, SpaceRecordsOwnerStamp,
     SpaceRecordsOwnerStampError, CURRENT_SCHEMA_VERSION, CURRENT_SEALED_FORMAT, SCHEMA_META_TABLE,
     SCHEMA_VERSION_KEY, SEALED_FORMAT_KEY,
+};
+use crate::tables::entity_mention::SubjectDataKeys;
+use crate::tables::lexical_postings::{
+    ensure_lexical_key, insert_terms, LexicalAnalyzerStamp, LexicalPostingsError, TermDigest,
 };
 use crate::tables::space::{space_key, SpaceActivity, SpaceMetadata, SPACES_TABLE};
 use crate::{
@@ -60,6 +64,65 @@ pub enum SpaceRecordsError {
     Schema(#[from] SchemaError),
     #[error(transparent)]
     Metadata(#[from] MetadataDbError),
+}
+
+/// The text analyzer lexical postings are built with: the port brain-metadata
+/// defines and the tokenizer's owner implements.
+pub trait LexicalAnalyzer: Send + Sync {
+    /// The language and tokenizer version the terms are produced under.
+    /// Postings built under one stamp are refused under another.
+    fn stamp(&self) -> LexicalAnalyzerStamp;
+
+    /// Append the analyzed terms of `text` to `out`. Repeats are allowed.
+    fn terms(&self, text: &str, out: &mut Vec<String>);
+}
+
+/// What a committing write needs to keep a generation's lexical postings
+/// current: the analyzer, and the key source that holds the space payload
+/// ring the term key is sealed under.
+#[derive(Clone, Copy)]
+pub struct LexicalIndexing<'a> {
+    analyzer: &'a dyn LexicalAnalyzer,
+    keys: &'a dyn SubjectDataKeys,
+}
+
+impl<'a> LexicalIndexing<'a> {
+    /// Index with `analyzer`, minting or opening the term key through `keys`.
+    #[must_use]
+    pub fn new(analyzer: &'a dyn LexicalAnalyzer, keys: &'a dyn SubjectDataKeys) -> Self {
+        Self { analyzer, keys }
+    }
+
+    /// File `text` under `memory_id` in `wtxn`: the first indexed write of a
+    /// generation mints its term key and stamp, and every later one must
+    /// match that stamp. Filing the same memory again changes nothing.
+    ///
+    /// # Errors
+    /// [`LexicalPostingsError`] when the stamp differs from the analyzer, the
+    /// term key cannot be minted or opened, or redb fails. The caller aborts
+    /// the transaction.
+    pub fn file(
+        &self,
+        wtxn: &WriteTransaction,
+        namespace_id: u32,
+        space_id: SpaceId,
+        memory_id: MemoryId,
+        text: &str,
+    ) -> Result<(), LexicalPostingsError> {
+        let key = ensure_lexical_key(
+            wtxn,
+            Some(self.keys),
+            namespace_id,
+            space_id,
+            &self.analyzer.stamp(),
+        )?;
+        let mut terms = Vec::new();
+        self.analyzer.terms(text, &mut terms);
+        let mut digests: Vec<TermDigest> = terms.iter().map(|t| key.digest(t)).collect();
+        digests.sort_unstable();
+        digests.dedup();
+        insert_terms(wtxn, memory_id, &digests)
+    }
 }
 
 impl MetadataDb {
@@ -1683,6 +1746,288 @@ mod space_encode_commit {
         assert_eq!(
             fixture.commit_transaction(Lsn(42), &transaction).unwrap(),
             receipts
+        );
+    }
+
+    struct WordAnalyzer {
+        version: u32,
+    }
+
+    impl LexicalAnalyzer for WordAnalyzer {
+        fn stamp(&self) -> LexicalAnalyzerStamp {
+            LexicalAnalyzerStamp::new("test", self.version)
+        }
+
+        fn terms(&self, text: &str, out: &mut Vec<String>) {
+            out.extend(text.split_whitespace().map(str::to_lowercase));
+        }
+    }
+
+    impl Fixture {
+        fn commit_indexed_transaction(
+            &self,
+            lsn: Lsn,
+            transaction: &SpaceTransactionPayload,
+            analyzer: &WordAnalyzer,
+        ) -> Result<Vec<crate::SpaceEncodeReceipt>, MetadataSinkError> {
+            let keys = self.db.subject_keys().unwrap();
+            let lexical = LexicalIndexing::new(analyzer, keys);
+            self.pin.commit_space_transaction_indexed(
+                &self.db,
+                NAMESPACE,
+                self.active,
+                lsn,
+                transaction,
+                keys,
+                Some(&lexical),
+            )
+        }
+
+        fn encode_group(&self, txn_byte: u8, bodies: &[EncodePayload]) -> SpaceTransactionPayload {
+            let identity = self.pin.identity();
+            SpaceTransactionPayload::new(
+                identity,
+                TxnId(uuid::Uuid::from_bytes([txn_byte; 16])),
+                bodies
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| {
+                        SpaceEncodePayload::new(
+                            identity,
+                            RequestId::from([txn_byte.wrapping_add(i as u8 + 1); 16]),
+                            b.clone(),
+                        )
+                        .unwrap()
+                    })
+                    .collect(),
+            )
+            .unwrap()
+        }
+
+        fn forget_group(
+            &self,
+            txn_byte: u8,
+            id: MemoryId,
+            mode: ForgetMode,
+        ) -> SpaceTransactionPayload {
+            let identity = self.pin.identity();
+            SpaceTransactionPayload::new_group(
+                identity,
+                TxnId(uuid::Uuid::from_bytes([txn_byte; 16])),
+                987_654,
+                vec![SpaceTransactionOperation::forget(
+                    ForgetPayload {
+                        memory_id: id,
+                        request_id: RequestId::from([txn_byte.wrapping_add(1); 16]),
+                        space_id: identity.space(),
+                        namespace_id: NAMESPACE,
+                        mode,
+                        reason: ForgetReason::ClientRequest,
+                    },
+                    [0xB1; 32],
+                    977,
+                )
+                .unwrap()],
+            )
+            .unwrap()
+        }
+
+        /// Every (term digest, memory) pair in the postings table, and every
+        /// (memory, term digest) pair in the forward table.
+        fn postings_snapshot(&self) -> (Vec<([u8; 32], [u8; 16])>, Vec<([u8; 16], [u8; 32])>) {
+            use redb::ReadableMultimapTable;
+            let txn = self.db.read_txn().unwrap();
+            let mut postings = Vec::new();
+            let mut forward = Vec::new();
+            if let Ok(t) =
+                txn.open_multimap_table(crate::tables::lexical_postings::LEXICAL_POSTINGS_TABLE)
+            {
+                for entry in t.iter().unwrap() {
+                    let (k, values) = entry.unwrap();
+                    for v in values {
+                        postings.push((k.value(), v.unwrap().value()));
+                    }
+                }
+            }
+            if let Ok(t) =
+                txn.open_multimap_table(crate::tables::lexical_postings::LEXICAL_FORWARD_TABLE)
+            {
+                for entry in t.iter().unwrap() {
+                    let (k, values) = entry.unwrap();
+                    for v in values {
+                        forward.push((k.value(), v.unwrap().value()));
+                    }
+                }
+            }
+            (postings, forward)
+        }
+
+        fn memories_for(&self, term: &str, analyzer: &WordAnalyzer) -> Vec<MemoryId> {
+            let txn = self.db.read_txn().unwrap();
+            let key = crate::lexical_key(
+                &txn,
+                self.db.subject_keys(),
+                NAMESPACE.raw(),
+                self.pin.identity().space(),
+                &analyzer.stamp(),
+            )
+            .unwrap();
+            crate::PostingsReader::open(&txn)
+                .unwrap()
+                .memories(&key.digest(term))
+                .unwrap()
+                .map(|m| m.unwrap())
+                .collect()
+        }
+    }
+
+    #[test]
+    fn postings_encode_inserts_and_replay_is_a_noop() {
+        let fixture = Fixture::new();
+        let analyzer = WordAnalyzer { version: 1 };
+        let a = fixture.body_at(0, 81, "Alpha beta alpha");
+        let b = fixture.body_at(1, 82, "beta gamma");
+        let group = fixture.encode_group(90, &[a.clone(), b.clone()]);
+        let receipts = fixture
+            .commit_indexed_transaction(Lsn(50), &group, &analyzer)
+            .unwrap();
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(fixture.memories_for("alpha", &analyzer), vec![a.memory_id]);
+        assert_eq!(
+            fixture.memories_for("beta", &analyzer),
+            vec![a.memory_id, b.memory_id]
+        );
+        assert_eq!(fixture.memories_for("gamma", &analyzer), vec![b.memory_id]);
+        let (postings, forward) = fixture.postings_snapshot();
+        assert_eq!(postings.len(), 4, "alpha, beta, beta, gamma");
+        assert_eq!(forward.len(), 4);
+        let txn = fixture.db.read_txn().unwrap();
+        crate::verify_lexical_stamp(&txn, &analyzer.stamp()).unwrap();
+    }
+
+    #[test]
+    fn postings_replay_matches_live() {
+        let fixture = Fixture::new();
+        let analyzer = WordAnalyzer { version: 1 };
+        let a = fixture.body_at(0, 83, "one two three");
+        let group = fixture.encode_group(91, &[a]);
+        fixture
+            .commit_indexed_transaction(Lsn(51), &group, &analyzer)
+            .unwrap();
+        let live = fixture.postings_snapshot();
+        fixture
+            .commit_indexed_transaction(Lsn(51), &group, &analyzer)
+            .unwrap();
+        assert_eq!(fixture.postings_snapshot(), live);
+        let fixture = fixture.reopen();
+        assert_eq!(fixture.postings_snapshot(), live);
+    }
+
+    #[test]
+    fn postings_single_encode_indexed_then_repeat_is_a_noop() {
+        let fixture = Fixture::new();
+        let analyzer = WordAnalyzer { version: 1 };
+        let body = fixture.body_at(0, 84, "solo term");
+        let record =
+            SpaceEncodePayload::new(fixture.pin.identity(), request(), body.clone()).unwrap();
+        let keys = fixture.db.subject_keys().unwrap();
+        let lexical = LexicalIndexing::new(&analyzer, keys);
+        for _ in 0..2 {
+            fixture
+                .pin
+                .commit_space_encode_indexed(
+                    &fixture.db,
+                    NAMESPACE,
+                    fixture.active,
+                    LSN,
+                    &record,
+                    keys,
+                    Some(&lexical),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            fixture.memories_for("solo", &analyzer),
+            vec![body.memory_id]
+        );
+        assert_eq!(fixture.postings_snapshot().0.len(), 2);
+    }
+
+    #[test]
+    fn postings_forget_without_keys_removes_entries() {
+        for mode in [ForgetMode::Soft, ForgetMode::Hard] {
+            let fixture = Fixture::new();
+            let analyzer = WordAnalyzer { version: 1 };
+            let a = fixture.body_at(0, 85, "keep shared");
+            let b = fixture.body_at(1, 86, "drop shared");
+            let group = fixture.encode_group(92, &[a.clone(), b.clone()]);
+            fixture
+                .commit_indexed_transaction(Lsn(52), &group, &analyzer)
+                .unwrap();
+            let forget = fixture.forget_group(94, b.memory_id, mode);
+            fixture
+                .pin
+                .commit_space_transaction_without_keys(
+                    &fixture.db,
+                    NAMESPACE,
+                    fixture.active,
+                    Lsn(53),
+                    &forget,
+                )
+                .unwrap();
+            assert_eq!(fixture.memories_for("shared", &analyzer), vec![a.memory_id]);
+            assert!(fixture.memories_for("drop", &analyzer).is_empty());
+            assert_eq!(fixture.memories_for("keep", &analyzer), vec![a.memory_id]);
+            let (postings, forward) = fixture.postings_snapshot();
+            assert_eq!(postings.len(), 2);
+            assert_eq!(forward.len(), 2);
+            assert!(forward.iter().all(|(m, _)| *m == a.memory_id.to_be_bytes()));
+        }
+    }
+
+    #[test]
+    fn postings_stamp_mismatch_refuses_and_writes_nothing() {
+        let fixture = Fixture::new();
+        let first = fixture.body_at(0, 87, "first");
+        fixture
+            .commit_indexed_transaction(
+                Lsn(54),
+                &fixture.encode_group(95, &[first]),
+                &WordAnalyzer { version: 1 },
+            )
+            .unwrap();
+        let before = fixture.postings_snapshot();
+        let second = fixture.body_at(1, 88, "second");
+        let group = fixture.encode_group(96, &[second.clone()]);
+        let error = fixture
+            .commit_indexed_transaction(Lsn(55), &group, &WordAnalyzer { version: 2 })
+            .unwrap_err();
+        assert!(
+            matches!(error, MetadataSinkError::Corruption(_)),
+            "{error:?}"
+        );
+        assert_eq!(fixture.postings_snapshot(), before);
+        let txn = fixture.db.read_txn().unwrap();
+        assert!(txn
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(second.memory_id.to_be_bytes())
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn postings_absent_indexing_leaves_no_stamp() {
+        let fixture = Fixture::new();
+        let a = fixture.body_at(0, 89, "unindexed text");
+        fixture
+            .commit_transaction(Lsn(56), &fixture.encode_group(97, &[a]))
+            .unwrap();
+        assert!(fixture.postings_snapshot().0.is_empty());
+        let txn = fixture.db.read_txn().unwrap();
+        assert_eq!(
+            crate::verify_lexical_stamp(&txn, &WordAnalyzer { version: 1 }.stamp()),
+            Err(LexicalPostingsError::StampAbsent)
         );
     }
 }
