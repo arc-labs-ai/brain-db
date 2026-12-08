@@ -251,6 +251,45 @@ pub const MIN_TEXT_WRITER_HEAP_BYTES: u64 = 15_000_000;
 /// outcome worse than an undersized one.
 pub const MAX_TEXT_WRITER_HEAP_BYTES: u64 = (u32::MAX as u64) - 1_000_000 - 1;
 
+/// The descriptor soft limit every descriptor budget is written against.
+///
+/// A container ships with 1024 and the process does not read the real limit,
+/// so a host that grants more is simply under-used and one that grants less is
+/// not handled here.
+pub const ASSUMED_FD_SOFT_LIMIT: usize = 1024;
+
+/// Descriptors, across every shard, that resident vector segments may hold
+/// open: a quarter of [`ASSUMED_FD_SOFT_LIMIT`]. The provider transports take
+/// up to half and the rest is left to the data files and io_uring rings.
+pub const SEGMENT_HANDLE_FD_SHARE: usize = ASSUMED_FD_SOFT_LIMIT / 4;
+
+/// The fewest segment handles one resident space holds.
+///
+/// A space with none reopens its segment for every frame it reads. Four covers
+/// the segments a space rotates through while it is read, so the floor wins
+/// over the descriptor share when a process runs more shards than the share
+/// divides into.
+pub const MIN_SEGMENT_HANDLES_PER_RESIDENT: usize = 4;
+
+/// The most segment handles one resident space holds, however few shards share
+/// the descriptor budget.
+pub const MAX_SEGMENT_HANDLES_PER_RESIDENT: usize = 64;
+
+/// The smallest byte budget for one resident space's segment offset indexes.
+///
+/// One MiB. A budget of zero would index no segment and send every read down
+/// the unindexed path.
+pub const MIN_SEGMENT_INDEX_BYTES: u64 = 1024 * 1024;
+
+/// The largest byte budget for one resident space's segment offset indexes.
+pub const MAX_SEGMENT_INDEX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The fraction of a shard's per-space share that segment offset indexes may
+/// occupy, as a divisor: a sixteenth. The indexes ride inside the per-space
+/// share the machine sensor already reserves, so no new slice of memory is
+/// promised.
+pub const SEGMENT_INDEX_SHARE_DIVISOR: u64 = 16;
+
 /// A fan-out that does not fit inside the in-flight ceiling launches no
 /// micro-batch at all, so the ceiling can never be the narrower of the two.
 const _: () = assert!(
@@ -488,6 +527,14 @@ pub struct MachineBounds {
     /// [`MachineBounds::embed_passes_per_shard`], which is held to the pool's
     /// own width.
     pub blocking_threads_total: usize,
+    /// Segment file descriptors one resident space may hold open, counted in
+    /// handles. Every shard holds one resident space, so the shards together
+    /// stay inside [`SEGMENT_HANDLE_FD_SHARE`] unless the floor wins. Never
+    /// zero.
+    pub segment_handles_per_resident: usize,
+    /// Bytes one resident space's segment offset indexes may occupy. A segment
+    /// whose index would pass it is read without an index. Never zero.
+    pub segment_index_bytes: u64,
 }
 
 impl Default for MachineBounds {
@@ -755,6 +802,14 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
             + provider_worker_threads
             + bridge_worker_threads,
         blocking_threads_total: shards.saturating_mul(blocking_pool_width),
+        segment_handles_per_resident: (SEGMENT_HANDLE_FD_SHARE / shards).clamp(
+            MIN_SEGMENT_HANDLES_PER_RESIDENT,
+            MAX_SEGMENT_HANDLES_PER_RESIDENT,
+        ),
+        // The share is per process; one resident space per shard divides it.
+        segment_index_bytes: (per_unit_share(probe.space_graph_share_bytes, shards, 0)
+            / SEGMENT_INDEX_SHARE_DIVISOR)
+            .clamp(MIN_SEGMENT_INDEX_BYTES, MAX_SEGMENT_INDEX_BYTES),
     }
 }
 
@@ -1854,12 +1909,14 @@ mod tests {
             "bridge_worker_threads",
             "runtime_threads_total",
             "blocking_threads_total",
+            "segment_handles_per_resident",
+            "segment_index_bytes",
         ] {
             assert!(json.get(field).is_some(), "{field} is not reported");
         }
         assert_eq!(
             json.as_object().expect("an object").len(),
-            27,
+            29,
             "a field added to the table must be added to the report"
         );
     }
@@ -2122,5 +2179,62 @@ mod tests {
     fn space_registry_map_entries_counts_every_kind_of_entry() {
         let b = space_registry_at(GIB, 15);
         assert_eq!(b.map_entries(), 63 + 2 + 7 + 16);
+    }
+
+    #[test]
+    fn segment_handles_scale_with_shards_and_stay_inside_the_fd_share() {
+        let few = resolve(&probe(8 * GIB, 4, 4), &Overrides::default());
+        let many = resolve(&probe(8 * GIB, 64, 32), &Overrides::default());
+        assert!(few.segment_handles_per_resident > many.segment_handles_per_resident);
+        for shards in 1..=(SEGMENT_HANDLE_FD_SHARE / MIN_SEGMENT_HANDLES_PER_RESIDENT) {
+            let b = resolve(&probe(8 * GIB, 64, shards), &Overrides::default());
+            assert!(
+                b.segment_handles_per_resident * shards <= SEGMENT_HANDLE_FD_SHARE,
+                "{shards} shards hold {} handles each",
+                b.segment_handles_per_resident
+            );
+            assert!(b.segment_handles_per_resident <= MAX_SEGMENT_HANDLES_PER_RESIDENT);
+        }
+    }
+
+    #[test]
+    fn segment_index_bytes_scale_with_the_budget() {
+        let small = resolve(&probe(2 * GIB, 4, 1), &Overrides::default());
+        let large = resolve(&probe(64 * GIB, 4, 1), &Overrides::default());
+        assert!(large.segment_index_bytes > small.segment_index_bytes);
+        let sharded = resolve(&probe(64 * GIB, 4, 8), &Overrides::default());
+        assert!(sharded.segment_index_bytes < large.segment_index_bytes);
+        assert!(large.segment_index_bytes <= MAX_SEGMENT_INDEX_BYTES);
+    }
+
+    #[test]
+    fn segment_handle_bounds_never_zero() {
+        let unsensed = resolve(
+            &Probe {
+                cores: None,
+                available_memory_bytes: None,
+                derivation_share_bytes: None,
+                metadata_cache_share_bytes: None,
+                llm_cache_share_bytes: None,
+                text_writer_heap_share_bytes: None,
+                space_graph_share_bytes: None,
+                space_records_cache_share_bytes: None,
+                shards: 0,
+                blocking_pool_width: 1,
+                text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
+            },
+            &Overrides::default(),
+        );
+        assert_eq!(
+            unsensed.segment_handles_per_resident,
+            MAX_SEGMENT_HANDLES_PER_RESIDENT
+        );
+        assert_eq!(unsensed.segment_index_bytes, MIN_SEGMENT_INDEX_BYTES);
+        let crowded = resolve(&probe(8 * GIB, 4, 4096), &Overrides::default());
+        assert_eq!(
+            crowded.segment_handles_per_resident,
+            MIN_SEGMENT_HANDLES_PER_RESIDENT
+        );
+        assert_eq!(crowded.segment_index_bytes, MIN_SEGMENT_INDEX_BYTES);
     }
 }

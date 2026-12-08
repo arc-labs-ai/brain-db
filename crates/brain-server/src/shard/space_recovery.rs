@@ -15,14 +15,14 @@ use brain_metadata::{
         extraction_queue::EXTRACTION_QUEUE_TABLE, memory::MEMORIES_TABLE,
         statement::STATEMENTS_TABLE,
     },
-    DerivationOrigin, EntityOpError, ExtractionQueueError, GenerationRootKeys, MentionKeyError,
-    MetadataDb, PlacementState, PredicateOpError, PublishedSpaceRecords, RelationOpError,
-    RelationTypeOpError, SpaceClaim, SpaceClaimCorruption, SpaceClaimError, SpaceDerivation,
-    SpaceDerivationError, SpaceEncodeReceipt, SpacePlacement, SpaceRepairIntent,
+    DerivationOrigin, EntityOpError, ExtractionQueueError, GenerationRootKeys, LexicalIndexing,
+    MentionKeyError, MetadataDb, PlacementState, PredicateOpError, PublishedSpaceRecords,
+    RelationOpError, RelationTypeOpError, SpaceClaim, SpaceClaimCorruption, SpaceClaimError,
+    SpaceDerivation, SpaceDerivationError, SpaceEncodeReceipt, SpacePlacement, SpaceRepairIntent,
     SpaceRepairJournal, SpaceRepairJournalError, SpaceRepairTarget, SubjectDataKeys,
 };
 use brain_planner::executor::context::NamespaceStores;
-use brain_planner::executor::ResidentSpaceRecords;
+use brain_planner::executor::{ProcessLexicalAnalyzer, ResidentSpaceRecords};
 use brain_storage::arena::{ArenaFile, SlotAllocator};
 use brain_storage::recovery::{
     recover, MetadataSink, MetadataSinkError, RecoveryError, RecoveryReport,
@@ -39,6 +39,7 @@ use brain_storage::{NamespaceCatalog, ShardPaths};
 use redb::ReadableTable;
 
 use super::keys::{KeystoreKeySources, NamespaceGenerationCustody};
+use super::space_operations::PayloadKeys;
 use super::{ShardError, ShardRecoverySinks};
 
 /// Startup proof bound to the exact catalog and shared metadata owner used by replay.
@@ -435,17 +436,24 @@ impl ReplayGeneration {
         let body = record.body_for(identity, self.namespace).map_err(scope)?;
         let (keystore, ring) = self.custody.parts_mut();
         let keys = GenerationRootKeys::new(identity, keystore, ring)
-            .and_then(|keys| {
-                keys.replay_payload_key(self.binding, body.subject.map(SubjectId::from_bytes))
+            .and_then(|source| {
+                PayloadKeys::replay(
+                    &source,
+                    self.binding,
+                    body.subject.map(SubjectId::from_bytes),
+                )
             })
             .map_err(scope)?;
-        self.pin.commit_space_encode_with_keys(
+        let analyzer = ProcessLexicalAnalyzer;
+        let lexical = LexicalIndexing::new(&analyzer, &keys);
+        self.pin.commit_space_encode_indexed(
             &self.db,
             self.namespace,
             self.placement,
             lsn,
             record,
             &keys,
+            Some(&lexical),
         )?;
         Ok(())
     }
@@ -627,8 +635,9 @@ impl ReplayGeneration {
             let (keystore, ring) = self.custody.parts_mut();
             Some(
                 GenerationRootKeys::new(self.pin.identity(), keystore, ring)
-                    .and_then(|keys| {
-                        keys.replay_payload_key(
+                    .and_then(|source| {
+                        PayloadKeys::replay(
+                            &source,
                             self.binding,
                             body.subject.map(SubjectId::from_bytes),
                         )
@@ -639,14 +648,19 @@ impl ReplayGeneration {
             None
         };
         match keys.as_ref() {
-            Some(keys) => self.pin.commit_space_transaction_with_keys(
-                &self.db,
-                self.namespace,
-                self.placement,
-                lsn,
-                transaction,
-                keys,
-            )?,
+            Some(keys) => {
+                let analyzer = ProcessLexicalAnalyzer;
+                let lexical = LexicalIndexing::new(&analyzer, keys);
+                self.pin.commit_space_transaction_indexed(
+                    &self.db,
+                    self.namespace,
+                    self.placement,
+                    lsn,
+                    transaction,
+                    keys,
+                    Some(&lexical),
+                )?
+            }
             None => self.pin.commit_space_transaction_without_keys(
                 &self.db,
                 self.namespace,
@@ -832,14 +846,17 @@ mod tests {
         tables::{
             edge,
             fingerprint::{content_hash, fingerprint_key, FingerprintEntry, FINGERPRINTS_TABLE},
-            memory::{flags, space_timeline_key, MemoryMetadata, MEMORIES_BY_SPACE_TIMELINE_TABLE},
+            memory::{
+                flags, space_timeline_key, MemoryMetadata, MemorySubject,
+                MEMORIES_BY_SPACE_TIMELINE_TABLE,
+            },
             memory_payload::{open_artifacts_in_write, put_artifacts, put_text},
             text::TEXTS_TABLE,
             vector_pointer::MEMORY_VECTOR_POINTERS_TABLE,
         },
-        ContentHitRequest, GenerationKeyScope, GenerationPayloadKey, RowScope, SpacePlacements,
-        SpaceProvisionOutcome, SpacePublicationContinuation, SpaceRecordsError, SpaceTxnReceipt,
-        StagedSpaceRegistration, TextReader,
+        ContentHitRequest, GenerationKeyScope, GenerationPayloadKey, LexicalAnalyzer, RowScope,
+        SpacePlacements, SpaceProvisionOutcome, SpacePublicationContinuation, SpaceRecordsError,
+        SpaceTxnReceipt, StagedSpaceRegistration, TextReader,
     };
     use brain_ops::write::{Phase, SpaceEncodeIntent, Write, WriteId};
     use brain_ops::{DispatchOutcome, OpError, RequestCaller};
@@ -930,8 +947,6 @@ mod tests {
             vector: [f32; brain_core::VECTOR_DIM],
         ) -> SpaceEncodePayload {
             let space = SpaceId::from([number; 16]);
-            let request = RequestId::from([4; 16]);
-            let memory = self.memory();
             let control = MetadataDb::open(self.paths.metadata_db()).unwrap();
             let mut generation = if self.paths.spaces_keystore().is_file() {
                 self.custody.open_generation_custody_existing(&self.paths)
@@ -1017,6 +1032,30 @@ mod tests {
                 .unwrap()
                 .replay_payload_key(binding, None)
                 .unwrap();
+            self.encode_payload(
+                identity,
+                &keys,
+                space,
+                self.memory(),
+                RequestId::from([4; 16]),
+                text,
+                deduplicate,
+                vector,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn encode_payload(
+            &self,
+            identity: SpaceIdentity,
+            keys: &GenerationPayloadKey,
+            space: SpaceId,
+            memory: MemoryId,
+            request: RequestId,
+            text: &str,
+            deduplicate: bool,
+            vector: [f32; brain_core::VECTOR_DIM],
+        ) -> SpaceEncodePayload {
             let write = Write::single(
                 WriteId::from_request(request, space),
                 space,
@@ -1040,7 +1079,7 @@ mod tests {
             .with_namespace(self.namespace)
             .with_request_hash([6; 32]);
             let intent = SpaceEncodeIntent::new(identity, &self.catalog, request, write).unwrap();
-            brain_ops::writer::wal_map::space_encode_to_wal_payload(&intent, &keys).unwrap()
+            brain_ops::writer::wal_map::space_encode_to_wal_payload(&intent, keys).unwrap()
         }
 
         fn memory(&self) -> MemoryId {
@@ -1076,6 +1115,291 @@ mod tests {
             signing_seed: None,
         };
         super::super::keys::open(&config, root, None).unwrap()
+    }
+
+    /// Commits as the live path does: the postings are filed with the row.
+    trait IndexedCommit {
+        fn commit_encode_indexed(
+            &self,
+            db: &MetadataDb,
+            namespace: NamespaceId,
+            active: SpacePlacement,
+            lsn: Lsn,
+            record: &SpaceEncodePayload,
+            keys: &dyn SubjectDataKeys,
+        ) -> Result<SpaceEncodeReceipt, MetadataSinkError>;
+
+        fn commit_transaction_indexed(
+            &self,
+            db: &MetadataDb,
+            namespace: NamespaceId,
+            active: SpacePlacement,
+            lsn: Lsn,
+            transaction: &SpaceTransactionPayload,
+            keys: &dyn SubjectDataKeys,
+        ) -> Result<Vec<SpaceEncodeReceipt>, MetadataSinkError>;
+    }
+
+    impl IndexedCommit for PublishedSpaceRecords {
+        fn commit_encode_indexed(
+            &self,
+            db: &MetadataDb,
+            namespace: NamespaceId,
+            active: SpacePlacement,
+            lsn: Lsn,
+            record: &SpaceEncodePayload,
+            keys: &dyn SubjectDataKeys,
+        ) -> Result<SpaceEncodeReceipt, MetadataSinkError> {
+            let lexical = LexicalIndexing::new(&ProcessLexicalAnalyzer, keys);
+            self.commit_space_encode_indexed(
+                db,
+                namespace,
+                active,
+                lsn,
+                record,
+                keys,
+                Some(&lexical),
+            )
+        }
+
+        fn commit_transaction_indexed(
+            &self,
+            db: &MetadataDb,
+            namespace: NamespaceId,
+            active: SpacePlacement,
+            lsn: Lsn,
+            transaction: &SpaceTransactionPayload,
+            keys: &dyn SubjectDataKeys,
+        ) -> Result<Vec<SpaceEncodeReceipt>, MetadataSinkError> {
+            let lexical = LexicalIndexing::new(&ProcessLexicalAnalyzer, keys);
+            self.commit_space_transaction_indexed(
+                db,
+                namespace,
+                active,
+                lsn,
+                transaction,
+                keys,
+                Some(&lexical),
+            )
+        }
+    }
+
+    const POSTINGS_SUBJECT: [u8; 16] = [0x5A; 16];
+
+    impl Fixture {
+        /// Publish a generation for `number` holding no payload ring.
+        fn provisioned(&self, number: u8) -> (SpaceIdentity, GenerationBindingId) {
+            let control = MetadataDb::open(self.paths.metadata_db()).unwrap();
+            let mut generation = if self.paths.spaces_keystore().is_file() {
+                self.custody.open_generation_custody_existing(&self.paths)
+            } else {
+                self.custody.initialize_generation_custody(&self.paths)
+            }
+            .unwrap();
+            let (keystore, ring) = generation.parts_mut();
+            let mut publication = SpacePublicationContinuation::new(
+                &control,
+                &self.catalog,
+                self.namespace,
+                keystore,
+                ring,
+                CACHE,
+                LIMIT,
+            )
+            .unwrap();
+            let registration = StagedSpaceRegistration::new(
+                self.paths.uuid(),
+                SpaceId::from([number; 16]),
+                [5; 16],
+                10,
+                "replay target".into(),
+                None,
+            )
+            .unwrap();
+            let SpaceProvisionOutcome::Published(receipt) =
+                publication.provision_first(registration).unwrap()
+            else {
+                panic!("fresh generation should publish");
+            };
+            let active = publication
+                .active_after_publication(receipt)
+                .unwrap()
+                .placement();
+            let PlacementState::Active(evidence) = active.state() else {
+                panic!("placement should be active");
+            };
+            (
+                active.intent().identity(),
+                GenerationBindingId::from_bytes(evidence.key_binding()).unwrap(),
+            )
+        }
+
+        /// A subject-attributed ENCODE sealed under the subject ring, and
+        /// under the space ring too when `admit_space`.
+        fn subject_payload(
+            &self,
+            number: u8,
+            text: &str,
+            admit_space: bool,
+        ) -> (SpaceEncodePayload, GenerationBindingId, SpaceIdentity) {
+            let (identity, binding) = self.provisioned(number);
+            let subject = SubjectId::from_bytes(POSTINGS_SUBJECT);
+            let mut generation = self
+                .custody
+                .open_generation_custody_existing(&self.paths)
+                .unwrap();
+            let (keystore, ring) = generation.parts_mut();
+            let mut source = GenerationRootKeys::new(identity, keystore, ring).unwrap();
+            let keys: Box<dyn SubjectDataKeys> = if admit_space {
+                Box::new(PayloadKeys::admit(&mut source, binding, Some(subject)).unwrap())
+            } else {
+                Box::new(source.admit_payload_key(binding, Some(subject)).unwrap())
+            };
+            let space = SpaceId::from([number; 16]);
+            let request = RequestId::from([4; 16]);
+            let memory = self.memory();
+            let write = Write::single(
+                WriteId::from_request(request, space),
+                space,
+                Phase::UpsertMemory {
+                    id: memory,
+                    text: text.into(),
+                    vector: Box::new([0.25; brain_core::VECTOR_DIM]),
+                    kind: MemoryKind::Episodic,
+                    salience: Salience::default(),
+                    session_id: SessionId(2),
+                    subject: Some(MemorySubject::new(subject).unwrap()),
+                    tier: TrustTier::Observed,
+                    created_at_unix_nanos: 11,
+                    occurred_at_unix_nanos: None,
+                    arena_slot: memory.slot(),
+                    embedding_model_fp: MODEL,
+                    content_hash: None,
+                    deduplicate: false,
+                },
+            )
+            .with_namespace(self.namespace)
+            .with_request_hash([6; 32]);
+            let intent = SpaceEncodeIntent::new(identity, &self.catalog, request, write).unwrap();
+            let payload =
+                brain_ops::writer::wal_map::space_encode_to_wal_payload(&intent, keys.as_ref())
+                    .unwrap();
+            (payload, binding, identity)
+        }
+
+        fn space_ring_present(
+            &self,
+            identity: SpaceIdentity,
+            binding: GenerationBindingId,
+        ) -> bool {
+            let mut generation = self
+                .custody
+                .open_generation_custody_existing(&self.paths)
+                .unwrap();
+            let (keystore, ring) = generation.parts_mut();
+            GenerationRootKeys::new(identity, keystore, ring)
+                .unwrap()
+                .replay_payload_key(binding, None)
+                .is_ok()
+        }
+    }
+
+    #[test]
+    fn postings_subject_write_admits_space_ring() {
+        let fixture = Fixture::new();
+        let (identity, binding) = fixture.provisioned(3);
+        assert!(!fixture.space_ring_present(identity, binding));
+        let subject = SubjectId::from_bytes(POSTINGS_SUBJECT);
+        let mut generation = fixture
+            .custody
+            .open_generation_custody_existing(&fixture.paths)
+            .unwrap();
+        let (keystore, ring) = generation.parts_mut();
+        let mut source = GenerationRootKeys::new(identity, keystore, ring).unwrap();
+        let keys = PayloadKeys::admit(&mut source, binding, Some(subject)).unwrap();
+        assert!(keys.holds_subject(subject));
+        assert!(keys.holds_space_payload_key());
+        // The lexical lane asks the recall key source for `None`; it is the
+        // space ring the write just admitted.
+        assert!(source
+            .replay_payload_key(binding, None)
+            .unwrap()
+            .holds_space_payload_key());
+    }
+
+    #[test]
+    fn postings_replay_never_mints_space_ring() {
+        let fixture = Fixture::new();
+        let (payload, binding, identity) = fixture.subject_payload(3, "alpha beta", false);
+        assert!(!fixture.space_ring_present(identity, binding));
+        let subject = SubjectId::from_bytes(POSTINGS_SUBJECT);
+        {
+            let mut generation = fixture
+                .custody
+                .open_generation_custody_existing(&fixture.paths)
+                .unwrap();
+            let (keystore, ring) = generation.parts_mut();
+            let source = GenerationRootKeys::new(identity, keystore, ring).unwrap();
+            assert!(PayloadKeys::replay(&source, binding, Some(subject)).is_err());
+        }
+        fixture.write_wal(vec![payload.wal_record()]);
+        match spawn_shard(
+            0,
+            fixture.spawn_config(crate::shard::tests::stub_dispatcher()),
+        ) {
+            Err(ShardError::Recovery(RecoveryError::SinkError {
+                lsn: 1,
+                source: MetadataSinkError::ScopeMismatch(cause),
+            })) => assert!(!cause.is_empty(), "the refusal names its cause"),
+            Err(error) => panic!("unexpected startup refusal: {error}"),
+            Ok(_) => panic!("replay accepted a write whose space ring is unavailable"),
+        }
+        assert!(!fixture.space_ring_present(identity, binding));
+    }
+
+    #[test]
+    fn postings_subject_encode_replays_to_identical_postings() {
+        let fixture = Fixture::new();
+        let text = "alpha beta gamma";
+        let (payload, binding, identity) = fixture.subject_payload(3, text, true);
+        assert!(fixture.space_ring_present(identity, binding));
+        fixture.write_wal(vec![payload.wal_record()]);
+        let (handle, joiner) = spawn_shard(0, fixture.spawn_config(Arc::new(ReadEmbedder)))
+            .unwrap_or_else(|error| panic!("replay failed: {error}"));
+        drop(handle);
+        joiner.join().unwrap();
+
+        let (pin, _, keys) = select_fixture_generation(fixture.root.path(), fixture.namespace, 3);
+        let (db, _pin) = pin.open_clean_pinned(CACHE).unwrap();
+        let txn = db.read_txn().unwrap();
+        let stamp = ProcessLexicalAnalyzer.stamp();
+        let key = brain_metadata::lexical_key(
+            &txn,
+            Some(&keys),
+            fixture.namespace.raw(),
+            identity.space(),
+            &stamp,
+        )
+        .unwrap();
+        let reader = brain_metadata::PostingsReader::open(&txn).unwrap();
+        let mut terms = brain_index::tantivy_shard::tokenizer::lexical_terms(text);
+        terms.sort();
+        terms.dedup();
+        assert!(!terms.is_empty());
+        for term in &terms {
+            let filed = reader
+                .memories(&key.digest(term))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(filed, vec![fixture.memory()], "term {term}");
+        }
+        let absent = reader
+            .memories(&key.digest("zzzabsent"))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(absent.is_empty());
     }
 
     #[test]
@@ -1768,7 +2092,7 @@ mod tests {
         let (selected, placement, keys) =
             select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
         let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
-        pin.commit_space_transaction_with_keys(
+        pin.commit_transaction_indexed(
             &db,
             fixture.namespace,
             placement,
@@ -2037,15 +2361,8 @@ mod tests {
         let (pin, placement, keys) =
             select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
         let (db, pin) = pin.open_clean_pinned(CACHE).unwrap();
-        pin.commit_space_encode_with_keys(
-            &db,
-            fixture.namespace,
-            placement,
-            Lsn(1),
-            payload,
-            &keys,
-        )
-        .unwrap();
+        pin.commit_encode_indexed(&db, fixture.namespace, placement, Lsn(1), payload, &keys)
+            .unwrap();
         (db, pin)
     }
 
@@ -2411,15 +2728,8 @@ mod tests {
         let (selected, placement, keys) =
             select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
         let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
-        pin.commit_space_encode_with_keys(
-            &db,
-            fixture.namespace,
-            placement,
-            Lsn(1),
-            &encode,
-            &keys,
-        )
-        .unwrap();
+        pin.commit_encode_indexed(&db, fixture.namespace, placement, Lsn(1), &encode, &keys)
+            .unwrap();
         pin.commit_space_transaction_without_keys(
             &db,
             fixture.namespace,
@@ -2449,15 +2759,8 @@ mod tests {
         let (selected, placement, keys) =
             select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
         let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
-        pin.commit_space_encode_with_keys(
-            &db,
-            fixture.namespace,
-            placement,
-            Lsn(1),
-            &encode,
-            &keys,
-        )
-        .unwrap();
+        pin.commit_encode_indexed(&db, fixture.namespace, placement, Lsn(1), &encode, &keys)
+            .unwrap();
         pin.commit_space_transaction_without_keys(
             &db,
             fixture.namespace,
@@ -2510,6 +2813,130 @@ mod tests {
         assert_eq!(row.tombstoned_at_unix_nanos, Some(32));
         drop(db);
         drop(pin);
+    }
+
+    fn repeated_hard_forget_transaction(
+        fixture: &Fixture,
+        identity: SpaceIdentity,
+    ) -> SpaceTransactionPayload {
+        let member = SpaceTransactionOperation::forget(
+            ForgetPayload {
+                memory_id: fixture.memory(),
+                request_id: RequestId::from([19; 16]),
+                space_id: SpaceId::from([DIRTY_TARGET; 16]),
+                namespace_id: fixture.namespace,
+                mode: ForgetMode::Hard,
+                reason: ForgetReason::ClientRequest,
+            },
+            [19; 32],
+            34,
+        )
+        .unwrap();
+        SpaceTransactionPayload::new_group(
+            identity,
+            TxnId(uuid::Uuid::from_bytes([21; 16])),
+            35,
+            vec![member],
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn pending_repair_forget_already_forgotten_member_is_accepted() {
+        let fixture = Fixture::new();
+        let encode = fixture.payload_with_dedup(DIRTY_TARGET, DIRTY_TEXT, true);
+        let first = forget_only_transaction(&fixture, encode.identity());
+        let repeated = repeated_hard_forget_transaction(&fixture, encode.identity());
+        fixture.write_wal(vec![
+            preceding_abort(),
+            first.wal_record(),
+            repeated.wal_record(),
+        ]);
+        drop(seed_transactions_after_encode(
+            &fixture,
+            &encode,
+            &[&first, &repeated],
+        ));
+        record_intent(&fixture, Lsn(3));
+        kill_with_open_records(&fixture, None);
+        assert_pending_transaction_resolved(&fixture, 0).await;
+    }
+
+    #[test]
+    fn pending_repair_forget_absent_member_is_refused() {
+        let fixture = Fixture::new();
+        let encode = fixture.payload_with_dedup(DIRTY_TARGET, DIRTY_TEXT, true);
+        let forget = forget_only_transaction(&fixture, encode.identity());
+        fixture.write_wal(vec![preceding_abort(), forget.wal_record()]);
+        let (selected, placement, _) =
+            select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+        let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
+        pin.commit_space_transaction_without_keys(
+            &db,
+            fixture.namespace,
+            placement,
+            Lsn(2),
+            &forget,
+        )
+        .unwrap();
+        drop(db);
+        drop(pin);
+        assert_pending_transaction_refused(
+            &fixture,
+            "absent forget target",
+            Lsn(2),
+            Lsn(2),
+            PendingFailure::Corruption("pending repair requires the exact committed FORGET effect"),
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_repair_forget_then_dedup_encode_of_same_text_in_one_range() {
+        let fixture = Fixture::new();
+        let encode = fixture.payload_with_dedup(DIRTY_TARGET, DIRTY_TEXT, true);
+        let forget = forget_only_transaction(&fixture, encode.identity());
+        let (selected, placement, keys) =
+            select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+        let later = fixture.encode_payload(
+            encode.identity(),
+            &keys,
+            SpaceId::from([DIRTY_TARGET; 16]),
+            MemoryId::pack(fixture.namespace.raw(), 41, 1),
+            RequestId::from([0x71; 16]),
+            DIRTY_TEXT,
+            true,
+            [0.25; brain_core::VECTOR_DIM],
+        );
+        fixture.write_wal(vec![
+            preceding_abort(),
+            forget.wal_record(),
+            later.wal_record(),
+        ]);
+        let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
+        pin.commit_space_encode_with_keys(
+            &db,
+            fixture.namespace,
+            placement,
+            Lsn(1),
+            &encode,
+            &keys,
+        )
+        .unwrap();
+        pin.commit_space_transaction_without_keys(
+            &db,
+            fixture.namespace,
+            placement,
+            Lsn(2),
+            &forget,
+        )
+        .unwrap();
+        pin.commit_space_encode_with_keys(&db, fixture.namespace, placement, Lsn(3), &later, &keys)
+            .unwrap();
+        drop(db);
+        drop(pin);
+        record_intent(&fixture, Lsn(3));
+        kill_with_open_records(&fixture, None);
+        assert_pending_transaction_resolved(&fixture, 1).await;
     }
 
     fn edge_transaction(
@@ -2570,7 +2997,7 @@ mod tests {
         let (selected, placement, keys) =
             select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
         let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
-        pin.commit_space_encode_with_keys(&db, fixture.namespace, placement, Lsn(1), encode, &keys)
+        pin.commit_encode_indexed(&db, fixture.namespace, placement, Lsn(1), encode, &keys)
             .unwrap();
         for (offset, transaction) in transactions.iter().enumerate() {
             pin.commit_space_transaction_without_keys(
@@ -2640,15 +3067,8 @@ mod tests {
         let (selected, placement, keys) =
             select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
         let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
-        pin.commit_space_transaction_with_keys(
-            &db,
-            fixture.namespace,
-            placement,
-            Lsn(2),
-            &encode,
-            &keys,
-        )
-        .unwrap();
+        pin.commit_transaction_indexed(&db, fixture.namespace, placement, Lsn(2), &encode, &keys)
+            .unwrap();
         pin.commit_space_transaction_without_keys(
             &db,
             fixture.namespace,
@@ -3050,7 +3470,7 @@ mod tests {
             select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
         let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
         assert!(matches!(
-            pin.commit_space_transaction_with_keys(
+            pin.commit_transaction_indexed(
                 &db,
                 fixture.namespace,
                 placement,
@@ -3060,15 +3480,8 @@ mod tests {
             ),
             Err(MetadataSinkError::Corruption(actual)) if actual == reason
         ));
-        pin.commit_space_transaction_with_keys(
-            &db,
-            fixture.namespace,
-            placement,
-            Lsn(2),
-            &original,
-            &keys,
-        )
-        .unwrap();
+        pin.commit_transaction_indexed(&db, fixture.namespace, placement, Lsn(2), &original, &keys)
+            .unwrap();
 
         // A matching group receipt cannot authorize an inline ENCODE edge.
         let write = db.write_txn().unwrap();
@@ -3387,15 +3800,8 @@ mod tests {
             let (selected, placement, keys) =
                 select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
             let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
-            pin.commit_space_encode_with_keys(
-                &db,
-                fixture.namespace,
-                placement,
-                Lsn(1),
-                &encode,
-                &keys,
-            )
-            .unwrap();
+            pin.commit_encode_indexed(&db, fixture.namespace, placement, Lsn(1), &encode, &keys)
+                .unwrap();
             pin.commit_space_transaction_without_keys(
                 &db,
                 fixture.namespace,

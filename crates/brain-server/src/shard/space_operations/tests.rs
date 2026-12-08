@@ -9,6 +9,7 @@ use brain_metadata::{
 };
 use brain_ops::write::{Write, WriteId};
 use brain_ops::writer::{channel_wal_sink, WalAppendMessage};
+use brain_protocol::envelope::response::TxnCommitResponse;
 use brain_storage::wal::kinds::WalRecordKind;
 use brain_storage::{NamespacePaths, ShardPaths, SpaceGenerationPaths, SpaceIdentity};
 
@@ -2927,4 +2928,283 @@ mod derivation {
             owner.close().await;
         });
     }
+}
+struct TxnForgetHarness {
+    fixture: Fixture,
+    owner: Arc<SpaceOperations>,
+    drain: flume::Receiver<WalAppendMessage>,
+    store: Arc<brain_ops::TxnStore>,
+    caller: RequestCaller,
+    next_lsn: u64,
+}
+
+impl TxnForgetHarness {
+    fn new() -> Self {
+        let fixture = Fixture::new();
+        let (owner, drain) = fixture.owner();
+        let caller = fixture
+            .first_party_caller(fixture.first)
+            .with_session_id([0xB1; 16]);
+        Self {
+            fixture,
+            owner,
+            drain,
+            store: Arc::new(brain_ops::TxnStore::new()),
+            caller,
+            next_lsn: 1,
+        }
+    }
+
+    async fn begin(&self, tag: u8) -> ([u8; 16], brain_ops::handlers::txn::TxnAuthority) {
+        let transaction_id = [tag; 16];
+        self.owner
+            .clone()
+            .begin_transaction(
+                self.caller.clone(),
+                brain_protocol::TxnBeginRequest {
+                    txn_id: transaction_id,
+                    timeout_seconds: 30,
+                    act_as: None,
+                },
+                &self.store,
+            )
+            .await
+            .unwrap();
+        let subject = MemorySubject::for_scope(
+            self.fixture.namespace,
+            self.fixture.first.space(),
+            self.caller.mention_subject(),
+        )
+        .unwrap();
+        let authority = brain_ops::handlers::txn::TxnAuthority::new(
+            self.fixture.first,
+            self.fixture.namespace,
+            self.fixture.first.space(),
+            self.caller.space_string.clone(),
+            subject.map(MemorySubject::subject),
+            self.caller.trust_tier(),
+            self.caller.connection_id,
+        )
+        .unwrap();
+        (transaction_id, authority)
+    }
+
+    fn encode(&self, slot: u64, tag: u8) -> brain_ops::handlers::txn::BufferedEncode {
+        let subject = MemorySubject::for_scope(
+            self.fixture.namespace,
+            self.fixture.first.space(),
+            self.caller.mention_subject(),
+        )
+        .unwrap();
+        let memory_id = self.fixture.memory(slot);
+        brain_ops::handlers::txn::BufferedEncode {
+            memory_id,
+            metadata: MemoryMetadata::new_active(
+                memory_id,
+                self.fixture.namespace,
+                self.fixture.first.space(),
+                SessionId::from(73),
+                memory_id.slot(),
+                memory_id.version(),
+                subject,
+                self.caller.trust_tier(),
+                MemoryKind::Episodic,
+                [tag; 16],
+                0.5,
+                u32::try_from(TEXT.len()).unwrap(),
+                100,
+            ),
+            text: TEXT.into(),
+            vector: VECTOR,
+            edges: Vec::new(),
+            kind: MemoryKind::Episodic,
+            session_id: SessionId::from(73),
+            salience_initial: 0.5,
+            fingerprint: [tag; 16],
+            request_id: [tag; 16],
+            request_hash: [tag; 32],
+            created_at_unix_nanos: 100,
+            occurred_at_unix_nanos: None,
+            space_id: self.fixture.first.space(),
+            subject,
+            tier: self.caller.trust_tier(),
+        }
+    }
+
+    fn forget(&self, slot: u64, tag: u8) -> brain_ops::handlers::txn::BufferedForget {
+        brain_ops::handlers::txn::BufferedForget {
+            memory_id: self.fixture.memory(slot),
+            mode: brain_protocol::envelope::request::ForgetMode::Soft,
+            request_id: [tag; 16],
+            request_hash: [tag; 32],
+            created_at_unix_nanos: 200,
+            space_id: self.fixture.first.space(),
+        }
+    }
+
+    /// Commit a transaction whose buffer holds `encodes` then `forgets`,
+    /// delivering its WAL record.
+    async fn commit_applied(
+        &mut self,
+        tag: u8,
+        encodes: Vec<brain_ops::handlers::txn::BufferedEncode>,
+        forgets: Vec<brain_ops::handlers::txn::BufferedForget>,
+    ) -> TxnCommitResponse {
+        let (transaction_id, authority) = self.begin(tag).await;
+        for encode in encodes {
+            self.store
+                .admit_scoped_encode(transaction_id, &authority, encode)
+                .unwrap();
+        }
+        self.store
+            .with_scoped_buffer(transaction_id, &authority, |buffer| {
+                for forget in forgets {
+                    buffer.push_forget(forget)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let committing = glommio::spawn_local(self.owner.clone().commit_transaction(
+            self.caller.clone(),
+            transaction_id,
+            Arc::clone(&self.store),
+        ));
+        let message = self.drain.recv_async().await.unwrap();
+        deliver(message, &self.owner, Lsn(self.next_lsn));
+        self.next_lsn += 1;
+        committing.await.unwrap()
+    }
+}
+
+#[test]
+fn txn_forget_stale_target_is_dropped() {
+    use brain_storage::wal::payload::SpaceTransactionOperationPayload;
+
+    run_on_shard(move || async move {
+        let mut harness = TxnForgetHarness::new();
+        let seeded = harness
+            .commit_applied(
+                0xB2,
+                vec![harness.encode(81, 0xB3), harness.encode(82, 0xB4)],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(seeded.operations_applied, 2);
+
+        let (transaction_id, authority) = harness.begin(0xB5).await;
+        harness
+            .store
+            .with_scoped_buffer(transaction_id, &authority, |buffer| {
+                buffer.push_forget(harness.forget(81, 0xB6))?;
+                buffer.push_forget(harness.forget(82, 0xB7))?;
+                Ok(())
+            })
+            .unwrap();
+        let racing = harness
+            .commit_applied(0xB8, Vec::new(), vec![harness.forget(81, 0xB9)])
+            .await;
+        assert_eq!(racing.operations_applied, 1);
+
+        let committing = glommio::spawn_local(harness.owner.clone().commit_transaction(
+            harness.caller.clone(),
+            transaction_id,
+            Arc::clone(&harness.store),
+        ));
+        let message = harness.drain.recv_async().await.unwrap();
+        let payload = brain_storage::wal::payload::SpaceTransactionPayload::decode(
+            &message.records[0].payload,
+        )
+        .unwrap();
+        assert_eq!(
+            payload.members().len(),
+            1,
+            "the forgotten target is dropped"
+        );
+        let SpaceTransactionOperationPayload::Forget(forget) = payload.members()[0].payload()
+        else {
+            panic!("the surviving member must be a FORGET");
+        };
+        assert_eq!(forget.memory_id, harness.fixture.memory(82));
+        deliver(message, &harness.owner, Lsn(harness.next_lsn));
+        assert_eq!(committing.await.unwrap().operations_applied, 1);
+        harness.owner.close().await;
+    });
+}
+
+#[test]
+fn txn_forget_missing_target_refuses_commit() {
+    run_on_shard(move || async move {
+        let harness = TxnForgetHarness::new();
+        let (transaction_id, authority) = harness.begin(0xC1).await;
+        harness
+            .store
+            .with_scoped_buffer(transaction_id, &authority, |buffer| {
+                buffer.push_forget(harness.forget(91, 0xC2))
+            })
+            .unwrap();
+
+        let refused = harness
+            .owner
+            .clone()
+            .commit_transaction(
+                harness.caller.clone(),
+                transaction_id,
+                Arc::clone(&harness.store),
+            )
+            .await;
+        assert!(matches!(
+            refused,
+            Err(OpError::NotFound { what: "memory", .. })
+        ));
+        assert!(
+            harness.drain.try_recv().is_err(),
+            "refusal must precede WAL append"
+        );
+        assert_eq!(
+            harness
+                .store
+                .with_scoped_buffer(transaction_id, &authority, |buffer| Ok(buffer.ops_count()))
+                .unwrap(),
+            1,
+            "a refused commit restores the buffer"
+        );
+        harness.owner.close().await;
+    });
+}
+
+#[test]
+fn txn_forget_all_members_dropped() {
+    run_on_shard(move || async move {
+        let mut harness = TxnForgetHarness::new();
+        harness
+            .commit_applied(0xD1, vec![harness.encode(95, 0xD2)], Vec::new())
+            .await;
+        let (transaction_id, authority) = harness.begin(0xD3).await;
+        harness
+            .store
+            .with_scoped_buffer(transaction_id, &authority, |buffer| {
+                buffer.push_forget(harness.forget(95, 0xD4))
+            })
+            .unwrap();
+        harness
+            .commit_applied(0xD5, Vec::new(), vec![harness.forget(95, 0xD6)])
+            .await;
+
+        let committed = harness
+            .owner
+            .clone()
+            .commit_transaction(
+                harness.caller.clone(),
+                transaction_id,
+                Arc::clone(&harness.store),
+            )
+            .await
+            .unwrap();
+        assert_eq!(committed.operations_applied, 0);
+        assert!(
+            harness.drain.try_recv().is_err(),
+            "an all-dropped commit appends no frame"
+        );
+        harness.owner.close().await;
+    });
 }

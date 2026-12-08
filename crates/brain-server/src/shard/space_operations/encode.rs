@@ -21,7 +21,7 @@ use super::errors::{custody_refusal, owner_busy, owner_faulted, unavailable, use
 use super::transaction::{buffered_encode_ack, transaction_authority};
 use super::{
     ready_state, take_ready, ContentHitQuery, EncodeAdmission, EncodeTicket, FaultedSpace,
-    PendingEncode, ResidentState, SpaceOperations, SpaceOwner,
+    PayloadKeys, PendingEncode, ResidentState, SpaceOperations, SpaceOwner,
 };
 #[cfg(test)]
 use super::{require_scope, ContentHitQueryInput};
@@ -613,7 +613,11 @@ impl SpaceOperations {
         let ready = ready_state(&mut owner.state);
         let binding = ready.binding;
         let keys = ready.custody.write(|keystore, ring| {
-            GenerationRootKeys::new(identity, keystore, ring)?.admit_payload_key(binding, subject)
+            PayloadKeys::admit(
+                &mut GenerationRootKeys::new(identity, keystore, ring)?,
+                binding,
+                subject,
+            )
         });
         let keys = match keys {
             Ok(keys) => keys,

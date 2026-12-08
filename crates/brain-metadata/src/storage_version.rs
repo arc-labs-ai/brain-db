@@ -312,7 +312,8 @@ pub fn open_or_init_schema(db: &Database) -> Result<u32, SchemaError> {
     // each sealed table answers for itself.
     let holds_sealed = crate::tables::entity_mention::holds_sealed_mentions(db)?
         || crate::tables::memory_payload::holds_sealed_memory_payloads(db)?
-        || crate::tables::fingerprint::holds_sealed_dedup_keys(db)?;
+        || crate::tables::fingerprint::holds_sealed_dedup_keys(db)?
+        || crate::tables::lexical_postings::holds_sealed_lexical_key(db)?;
     open_or_init_sealed_format(db, holds_sealed)?;
 
     if fresh {

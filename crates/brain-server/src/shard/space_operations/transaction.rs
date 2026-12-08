@@ -2,15 +2,20 @@
 //! record per commit, its payload builders, and settlement of the pending
 //! transaction.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use brain_core::{MemoryId, NamespaceId, RequestId, SpaceId, SubjectId, TrustTier};
-use brain_metadata::{GenerationPayloadKey, GenerationRootKeys};
-use brain_ops::handlers::txn::TxnAuthority;
+use brain_metadata::GenerationRootKeys;
+use brain_ops::handlers::forget::exact_forget_outcome;
+use brain_ops::handlers::txn::{TxnAuthority, TxnBufferOperation};
 use brain_ops::index::text_indexer::LexicalChange;
 use brain_ops::write::{Phase, SpaceEncodeIntent, Write, WriteId};
 use brain_ops::writer::{wal_map::space_encode_to_wal_payload, WalSink, WalSinkError};
 use brain_ops::{NativeSingleOperation, OpError, RequestCaller, SingleOperationMember};
+use brain_planner::executor::ResidentSpaceUse;
+use brain_planner::ForgetOutcome;
+use brain_protocol::envelope::request::ForgetMode;
 use brain_protocol::envelope::response::{ResponseBody, TxnCommitResponse};
 use brain_protocol::EncodeResponse;
 use brain_storage::wal::{
@@ -24,7 +29,7 @@ use brain_storage::SpaceIdentity;
 
 use super::errors::{custody_refusal, owner_busy, owner_faulted, unavailable, use_refusal};
 use super::{
-    now_unix_nanos, require_scope, take_ready, FaultedSpace, PendingSpaceTransaction,
+    now_unix_nanos, require_scope, take_ready, FaultedSpace, PayloadKeys, PendingSpaceTransaction,
     ResidentState, SpaceOperations,
 };
 
@@ -103,7 +108,33 @@ impl SpaceOperations {
                         Ok(PreparedSpaceTransaction::Replay(response))
                     }
                     brain_ops::handlers::txn::ScopedCommitClaim::Claimed { buffer, authority } => {
-                        let operations_applied = buffer.ops_count();
+                        let operations = match owner
+                            .ready_for(&mut owner_state, authority.namespace(), authority.space())
+                            .and_then(|ready| {
+                                if ready.resident.identity() != authority.identity() {
+                                    return Err(OpError::TxnNotFound);
+                                }
+                                let reader = ready
+                                    .resident
+                                    .try_acquire(authority.identity())
+                                    .map_err(use_refusal)?;
+                                CommitMembers::fold(&buffer, &reader, authority.identity())
+                            }) {
+                            Ok(operations) => operations,
+                            Err(error) => {
+                                store.restore_scoped_commit(transaction_id, &authority, buffer)?;
+                                return Err(error);
+                            }
+                        };
+                        let operations_applied = match u32::try_from(operations.len()) {
+                            Ok(count) => count,
+                            Err(_) => {
+                                store.restore_scoped_commit(transaction_id, &authority, buffer)?;
+                                return Err(OpError::Internal(
+                                    "transaction member count overflow".into(),
+                                ));
+                            }
+                        };
                         if operations_applied == 0 {
                             let committed_at_unix_nanos = now_unix_nanos()?;
                             store.mark_scoped_committed(
@@ -164,8 +195,13 @@ impl SpaceOperations {
                                     ready
                                         .custody
                                         .write(|keystore, ring| {
-                                            GenerationRootKeys::new(identity, keystore, ring)?
-                                                .admit_payload_key(binding, subject)
+                                            PayloadKeys::admit(
+                                                &mut GenerationRootKeys::new(
+                                                    identity, keystore, ring,
+                                                )?,
+                                                binding,
+                                                subject,
+                                            )
                                         })
                                         .map_err(custody_refusal)?,
                                 )
@@ -175,7 +211,7 @@ impl SpaceOperations {
                                 namespace,
                                 brain_core::TxnId(uuid::Uuid::from_bytes(transaction_id)),
                                 committed_at_unix_nanos,
-                                &buffer,
+                                &operations,
                                 owner.stores.catalog(),
                                 keys.as_ref(),
                             )?;
@@ -541,9 +577,9 @@ fn space_transaction_payload(
     namespace: NamespaceId,
     transaction_id: brain_core::TxnId,
     committed_at_unix_nanos: u64,
-    buffer: &brain_ops::handlers::txn::TxnBuffer,
+    operations: &[brain_ops::handlers::txn::TxnBufferOperation<'_>],
     catalog: &brain_storage::NamespaceCatalog,
-    keys: Option<&GenerationPayloadKey>,
+    keys: Option<&PayloadKeys>,
 ) -> Result<
     (
         brain_storage::wal::payload::SpaceTransactionPayload,
@@ -551,13 +587,13 @@ fn space_transaction_payload(
     ),
     OpError,
 > {
-    let mut members = Vec::with_capacity(buffer.ops_count() as usize);
+    let mut members = Vec::with_capacity(operations.len());
     let mut lexical = Vec::new();
-    for operation in buffer.ordered_operations()? {
+    for operation in operations {
         members.push(space_transaction_member(
             identity,
             namespace,
-            operation,
+            *operation,
             catalog,
             keys,
             &mut lexical,
@@ -574,6 +610,68 @@ fn space_transaction_payload(
     Ok((payload, lexical))
 }
 
+/// The members a scoped commit persists: the buffered operations in order,
+/// minus every FORGET that no longer changes state in the generation's current
+/// lifecycle or after the earlier members of the same transaction. A FORGET of
+/// a memory that is absent and not encoded earlier in the transaction is
+/// refused, so a commit never persists a member recovery cannot verify.
+struct CommitMembers;
+
+impl CommitMembers {
+    fn fold<'a>(
+        buffer: &'a brain_ops::handlers::txn::TxnBuffer,
+        reader: &ResidentSpaceUse,
+        identity: SpaceIdentity,
+    ) -> Result<Vec<TxnBufferOperation<'a>>, OpError> {
+        let mut encoded = HashSet::new();
+        let mut forgotten: HashMap<MemoryId, ForgetMode> = HashMap::new();
+        let mut members = Vec::new();
+        for operation in buffer.ordered_operations()? {
+            match operation {
+                TxnBufferOperation::Encode(encode) => {
+                    encoded.insert(encode.memory_id);
+                }
+                // A member of another space is refused when its WAL member is built.
+                TxnBufferOperation::Forget(forget) if forget.space_id == identity.space() => {
+                    let held = forgotten.get(&forget.memory_id).copied();
+                    let changes_state = match (held, forget.mode) {
+                        (Some(ForgetMode::Hard), _)
+                        | (Some(ForgetMode::Soft), ForgetMode::Soft) => false,
+                        (Some(ForgetMode::Soft), ForgetMode::Hard) => true,
+                        (None, mode) => {
+                            match exact_forget_outcome(reader, forget.memory_id, mode)?.0 {
+                                ForgetOutcome::Tombstoned => true,
+                                ForgetOutcome::AlreadyTombstoned => false,
+                                ForgetOutcome::MemoryNotFound
+                                    if encoded.contains(&forget.memory_id) =>
+                                {
+                                    true
+                                }
+                                ForgetOutcome::MemoryNotFound => {
+                                    return Err(OpError::NotFound {
+                                        what: "memory",
+                                        detail: format!(
+                                            "{:?} is absent and not encoded in this transaction",
+                                            forget.memory_id
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    };
+                    if !changes_state {
+                        continue;
+                    }
+                    forgotten.insert(forget.memory_id, forget.mode);
+                }
+                _ => {}
+            }
+            members.push(operation);
+        }
+        Ok(members)
+    }
+}
+
 /// One operation's exact-space WAL member. The lexical changes it makes once
 /// committed are appended to `lexical`.
 fn space_transaction_member(
@@ -581,7 +679,7 @@ fn space_transaction_member(
     namespace: NamespaceId,
     operation: brain_ops::handlers::txn::TxnBufferOperation<'_>,
     catalog: &brain_storage::NamespaceCatalog,
-    keys: Option<&GenerationPayloadKey>,
+    keys: Option<&PayloadKeys>,
     lexical: &mut Vec<LexicalChange>,
 ) -> Result<SpaceTransactionOperation, OpError> {
     Ok(match operation {

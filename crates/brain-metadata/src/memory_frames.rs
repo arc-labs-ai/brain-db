@@ -5,14 +5,18 @@
 //! subject key makes that subject's vectors unreadable. Frame bytes remain until compaction.
 
 use brain_core::{MemoryId, NamespaceId, VECTOR_DIM};
+use std::collections::HashMap;
+
 use brain_storage::frames::pipeline::{
     open_frame, open_frame_with_context, FrameAppender, PipelineError,
 };
 use brain_storage::frames::segment::{SegmentError, SegmentReadContext, VectorSegment};
 use brain_storage::frames::writer::FrameKey;
+use brain_storage::frames::HandleScan;
 use brain_storage::layout::SpacePaths;
 use brain_storage::PinnedSpaceGeneration;
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
+use zeroize::Zeroize;
 
 use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::memory_payload::MemoryPayloadError;
@@ -92,6 +96,183 @@ pub fn read_generation_memory_frame(
         return Err(MemoryPayloadError::Unreadable);
     }
     Ok(Some(vector))
+}
+
+type DecodedRows = Vec<(u128, [f32; VECTOR_DIM])>;
+
+const DECODED_ROW_BYTES: usize = std::mem::size_of::<(u128, [f32; VECTOR_DIM])>();
+
+fn wipe_rows(rows: &mut DecodedRows) {
+    for (id, vector) in rows.iter_mut() {
+        id.zeroize();
+        vector.zeroize();
+    }
+    rows.clear();
+}
+
+/// One RECALL's reads of a generation's memory frames over held segment handles.
+///
+/// The caller owns the lock on the handles and the read snapshot; this reader
+/// borrows both. Each frame is authenticated and decoded at most once per
+/// reader while its decoded rows fit `cache_budget_bytes`; past the budget a
+/// frame is decoded for the row asked and not retained. Decoded vectors live
+/// only in the reader and are wiped when it drops. The row's key is checked
+/// on every read against the keys passed for that row's subject, so a destroyed key refuses even a frame already decoded.
+pub struct GenerationFrameReader<'a, 'h> {
+    scan: &'a mut HandleScan<'h>,
+    rtxn: &'a ReadTransaction,
+    scope: RowScope,
+    cache: HashMap<(u64, u64), DecodedRows>,
+    cache_budget_bytes: usize,
+    cached_bytes: usize,
+    decodes: u64,
+    hits: u64,
+}
+
+impl<'a, 'h> GenerationFrameReader<'a, 'h> {
+    #[must_use]
+    pub fn new(
+        scan: &'a mut HandleScan<'h>,
+        rtxn: &'a ReadTransaction,
+        scope: RowScope,
+        cache_budget_bytes: usize,
+    ) -> Self {
+        Self {
+            scan,
+            rtxn,
+            scope,
+            cache: HashMap::new(),
+            cache_budget_bytes,
+            cached_bytes: 0,
+            decodes: 0,
+            hits: 0,
+        }
+    }
+
+    /// Frames authenticated and decoded so far, counting a frame read again
+    /// after the budget refused to keep it.
+    #[must_use]
+    pub const fn decodes(&self) -> u64 {
+        self.decodes
+    }
+
+    /// Reads served from an already decoded frame.
+    #[must_use]
+    pub const fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    /// Bytes of decoded rows currently retained.
+    #[must_use]
+    pub const fn cached_bytes(&self) -> usize {
+        self.cached_bytes
+    }
+
+    /// The row's vector, refusing exactly as [`read_generation_memory_frame`].
+    pub fn read(
+        &mut self,
+        row: &MemoryMetadata,
+        keys: &dyn crate::SubjectDataKeys,
+    ) -> Result<Option<[f32; VECTOR_DIM]>, MemoryPayloadError> {
+        let scope = self.scope;
+        if row.namespace_id != scope.namespace_id
+            || row.space_id_bytes != scope.space_id_bytes
+            || row.memory_id().namespace().raw() != scope.namespace_id
+        {
+            return Err(MemoryPayloadError::NoRow);
+        }
+        let Some(pointer) =
+            crate::memory_vector_pointer_get(self.rtxn, row.memory_id()).map_err(storage)?
+        else {
+            return Ok(None);
+        };
+        match (pointer.sealed_under, row.subject()) {
+            (SealedUnder::Subject, None) => return Err(MemoryPayloadError::SubjectUnnamed),
+            (SealedUnder::Space, Some(_)) => return Err(MemoryPayloadError::VariantMismatch),
+            _ => {}
+        }
+        if !key_held(keys, row.subject()) {
+            return Err(if row.subject().is_some() {
+                MemoryPayloadError::NoSubjectKey
+            } else {
+                MemoryPayloadError::NoSpaceKey
+            });
+        }
+        let cache_key = (pointer.segment, pointer.frame_offset);
+        let index = usize::from(pointer.row_index());
+        if let Some(rows) = self.cache.get(&cache_key) {
+            self.hits += 1;
+            return pick_row(rows, index, row);
+        }
+        let mut rows = self.decode(row, keys, pointer.segment, pointer.frame_offset)?;
+        let picked = pick_row(&rows, index, row);
+        let bytes = rows.len().saturating_mul(DECODED_ROW_BYTES);
+        if self.cached_bytes.saturating_add(bytes) <= self.cache_budget_bytes {
+            self.cached_bytes += bytes;
+            self.cache.insert(cache_key, rows);
+        } else {
+            wipe_rows(&mut rows);
+        }
+        picked
+    }
+
+    fn decode(
+        &mut self,
+        row: &MemoryMetadata,
+        keys: &dyn crate::SubjectDataKeys,
+        segment: u64,
+        frame_offset: u64,
+    ) -> Result<DecodedRows, MemoryPayloadError> {
+        let crypto = FrameCrypto::new(self.scope, keys);
+        let key = FrameKey {
+            space: self.scope.space(),
+            subject: row.subject(),
+        };
+        let mut body = self
+            .scan
+            .open_frame(&crypto, key, segment, frame_offset, "memory_embedding")
+            .map_err(|error| match &error {
+                PipelineError::Open { source, .. } => {
+                    match source.downcast_ref::<FrameCryptoError>() {
+                        Some(FrameCryptoError::NoSubjectKey) => MemoryPayloadError::NoSubjectKey,
+                        Some(FrameCryptoError::NoSpaceKey) => MemoryPayloadError::NoSpaceKey,
+                        _ => MemoryPayloadError::Unreadable,
+                    }
+                }
+                PipelineError::Segment(SegmentError::Io(io))
+                    if io.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    MemoryPayloadError::AbsentVectorSegment {
+                        memory_id: row.memory_id(),
+                        segment,
+                    }
+                }
+                _ => MemoryPayloadError::Unreadable,
+            })?;
+        self.decodes += 1;
+        let decoded = brain_storage::frames::decode_body(&body);
+        body.zeroize();
+        decoded.map_err(storage)
+    }
+}
+
+impl Drop for GenerationFrameReader<'_, '_> {
+    fn drop(&mut self) {
+        for rows in self.cache.values_mut() {
+            wipe_rows(rows);
+        }
+    }
+}
+
+fn pick_row(
+    rows: &DecodedRows,
+    index: usize,
+    row: &MemoryMetadata,
+) -> Result<Option<[f32; VECTOR_DIM]>, MemoryPayloadError> {
+    match rows.get(index) {
+        Some(&(id, vector)) if id == row.memory_id().raw() => Ok(Some(vector)),
+        _ => Err(MemoryPayloadError::Unreadable),
+    }
 }
 
 /// Resolve one memory's frame using its owning row, for internal maintenance.
@@ -953,6 +1134,211 @@ mod tests {
                 .unwrap(),
             Some(next_vector)
         );
+    }
+
+    type ReaderFixture = (
+        tempfile::TempDir,
+        MetadataDb,
+        Arc<crate::tables::entity_mention::MintingFixtureKeys>,
+        Vec<(MemoryMetadata, [f32; VECTOR_DIM])>,
+    );
+
+    fn reader_fixture(rows: usize, per_frame: usize) -> ReaderFixture {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Arc::new(crate::tables::entity_mention::MintingFixtureKeys::new());
+        let db = MetadataDb::open(dir.path().join("metadata.redb"))
+            .unwrap()
+            .with_entity_keys(keys.clone());
+        let scope = RowScope::new(NamespaceId::SYSTEM, SpaceId::default());
+        let crypto = FrameCrypto::new(scope, db.subject_keys().unwrap());
+        let key = FrameKey {
+            space: scope.space(),
+            subject: Some(FIXTURE_SUBJECT),
+        };
+        let mut appender =
+            FrameAppender::open(paths(&db, scope), scope.space(), "memory_embedding").unwrap();
+        let txn = db.write_txn().unwrap();
+        let mut out = Vec::new();
+        let mut placements = Vec::new();
+        for slot in 1..=rows as u64 {
+            let id = MemoryId::pack(0, slot, 0);
+            let row = MemoryMetadata::new_active(
+                id,
+                NamespaceId::SYSTEM,
+                SpaceId::default(),
+                SessionId::DEFAULT,
+                id.slot(),
+                id.version(),
+                Some(MemorySubject::new(FIXTURE_SUBJECT).unwrap()),
+                TrustTier::Observed,
+                MemoryKind::Episodic,
+                [0; 16],
+                0.5,
+                4,
+                1,
+            );
+            txn.open_table(MEMORIES_TABLE)
+                .unwrap()
+                .insert(id.to_be_bytes(), &row)
+                .unwrap();
+            let vector = [slot as f32; VECTOR_DIM];
+            placements.extend(appender.push(&crypto, key, id.raw(), vector).unwrap());
+            if (slot as usize).is_multiple_of(per_frame) {
+                placements.extend(appender.flush(&crypto).unwrap());
+            }
+            out.push((row, vector));
+        }
+        placements.extend(appender.flush(&crypto).unwrap());
+        for placement in placements {
+            let pointer = VectorPointer::new(
+                placement.segment,
+                placement.frame_offset,
+                placement.row_index,
+                SealedUnder::Subject,
+            )
+            .unwrap();
+            crate::memory_vector_pointer_put(&txn, MemoryId::from_raw(placement.row_id), pointer)
+                .unwrap();
+        }
+        txn.commit().unwrap();
+        (dir, db, keys, out)
+    }
+
+    fn reader_handles(db: &MetadataDb) -> brain_storage::frames::SegmentHandles {
+        let scope = RowScope::new(NamespaceId::SYSTEM, SpaceId::default());
+        brain_storage::frames::SegmentHandles::new(paths(db, scope), scope.space(), 4, 1024 * 1024)
+    }
+
+    #[test]
+    fn generation_frame_reader_decodes_each_multi_row_frame_once_and_opens_each_segment_once() {
+        let (_dir, db, _keys, rows) = reader_fixture(9, 3);
+        let scope = RowScope::new(NamespaceId::SYSTEM, SpaceId::default());
+        let txn = db.read_txn().unwrap();
+        let mut handles = reader_handles(&db);
+        {
+            let mut scan = handles.scan();
+            let mut reader = GenerationFrameReader::new(&mut scan, &txn, scope, 1024 * 1024);
+            for (row, vector) in rows.iter().chain(rows.iter()) {
+                assert_eq!(
+                    reader.read(row, db.subject_keys().unwrap()).unwrap(),
+                    Some(*vector)
+                );
+            }
+            assert_eq!(reader.decodes(), 3);
+            assert_eq!(reader.hits(), 15);
+            assert_eq!(reader.cached_bytes(), 9 * DECODED_ROW_BYTES);
+        }
+        assert_eq!(handles.opens(), 1);
+    }
+
+    #[test]
+    fn generation_frame_reader_over_budget_cache_still_returns_correct_rows() {
+        let (_dir, db, _keys, rows) = reader_fixture(6, 3);
+        let scope = RowScope::new(NamespaceId::SYSTEM, SpaceId::default());
+        let txn = db.read_txn().unwrap();
+        let mut handles = reader_handles(&db);
+        let mut scan = handles.scan();
+        let mut reader = GenerationFrameReader::new(&mut scan, &txn, scope, DECODED_ROW_BYTES);
+        for (row, vector) in rows.iter().chain(rows.iter()) {
+            assert_eq!(
+                reader.read(row, db.subject_keys().unwrap()).unwrap(),
+                Some(*vector)
+            );
+        }
+        assert_eq!(reader.hits(), 0);
+        assert_eq!(reader.decodes(), 12);
+        assert_eq!(reader.cached_bytes(), 0);
+    }
+
+    #[test]
+    fn generation_frame_reader_refuses_destroyed_key() {
+        let (_dir, db, keys, rows) = reader_fixture(3, 3);
+        let scope = RowScope::new(NamespaceId::SYSTEM, SpaceId::default());
+        let txn = db.read_txn().unwrap();
+        let mut handles = reader_handles(&db);
+        let mut scan = handles.scan();
+        let mut reader = GenerationFrameReader::new(&mut scan, &txn, scope, 1024 * 1024);
+        assert_eq!(
+            reader.read(&rows[0].0, db.subject_keys().unwrap()).unwrap(),
+            Some(rows[0].1)
+        );
+        assert!(keys.destroy_subject(FIXTURE_SUBJECT));
+        assert_eq!(
+            reader.read(&rows[1].0, db.subject_keys().unwrap()),
+            Err(MemoryPayloadError::NoSubjectKey)
+        );
+        assert_eq!(reader.decodes(), 1);
+        drop(reader);
+        let mut reader = GenerationFrameReader::new(&mut scan, &txn, scope, 1024 * 1024);
+        assert_eq!(
+            reader.read(&rows[0].0, db.subject_keys().unwrap()),
+            Err(MemoryPayloadError::NoSubjectKey)
+        );
+        assert_eq!(reader.decodes(), 0);
+    }
+
+    #[test]
+    fn generation_frame_reader_checks_each_rows_own_keys() {
+        use crate::tables::entity_mention::InMemoryEntityKeys;
+        let (_dir, db, _keys, rows) = reader_fixture(3, 3);
+        let scope = RowScope::new(NamespaceId::SYSTEM, SpaceId::default());
+        let other_subject = brain_core::SubjectId::from_bytes([0x22; 16]);
+        let mut other_keys = InMemoryEntityKeys::new([0x5A; 32]);
+        other_keys.admit_subject(other_subject, [0x22; 32]);
+        let txn = db.read_txn().unwrap();
+        let mut handles = reader_handles(&db);
+        let mut scan = handles.scan();
+        let mut reader = GenerationFrameReader::new(&mut scan, &txn, scope, 1024 * 1024);
+        assert_eq!(
+            reader.read(&rows[0].0, db.subject_keys().unwrap()).unwrap(),
+            Some(rows[0].1)
+        );
+        assert_eq!(reader.decodes(), 1);
+        assert_eq!(
+            reader.read(&rows[1].0, &other_keys),
+            Err(MemoryPayloadError::NoSubjectKey)
+        );
+        assert_eq!(
+            reader.read(&rows[0].0, &other_keys),
+            Err(MemoryPayloadError::NoSubjectKey)
+        );
+        assert_eq!((reader.decodes(), reader.hits()), (1, 0));
+        assert_eq!(
+            reader.read(&rows[2].0, db.subject_keys().unwrap()).unwrap(),
+            Some(rows[2].1)
+        );
+        assert_eq!(reader.hits(), 1);
+    }
+
+    #[test]
+    fn generation_frame_reader_detects_corruption() {
+        use std::io::{Seek, SeekFrom, Write};
+        let (_dir, db, _keys, rows) = reader_fixture(2, 1);
+        let scope = RowScope::new(NamespaceId::SYSTEM, SpaceId::default());
+        let txn = db.read_txn().unwrap();
+        let pointer = crate::memory_vector_pointer_get(&txn, rows[1].0.memory_id())
+            .unwrap()
+            .unwrap();
+        let path = paths(&db, scope).vector_segment(pointer.segment);
+        let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.seek(SeekFrom::Start(pointer.frame_offset)).unwrap();
+        file.write_all(&[0xA5; brain_storage::frames::FRAME_NONCE_BYTES])
+            .unwrap();
+        let expected = MemoryFrameReader::new(&db, &txn, scope)
+            .get_of_row(&rows[1].0)
+            .unwrap_err();
+        let mut handles = reader_handles(&db);
+        let mut scan = handles.scan();
+        let mut reader = GenerationFrameReader::new(&mut scan, &txn, scope, 1024 * 1024);
+        assert_eq!(
+            reader.read(&rows[1].0, db.subject_keys().unwrap()),
+            Err(expected)
+        );
+        assert_eq!(
+            reader.read(&rows[0].0, db.subject_keys().unwrap()).unwrap(),
+            Some(rows[0].1)
+        );
+        assert_eq!(reader.cached_bytes(), DECODED_ROW_BYTES);
     }
 
     #[test]

@@ -13,9 +13,9 @@ use brain_core::{MemoryId, NamespaceId, RequestId, SessionId, SpaceId, TrustTier
 use brain_crypto::{FileReplica, GenerationBindingId, GenerationKeystore, KeyRing};
 use brain_metadata::SpaceDerivation;
 use brain_metadata::{
-    select_active_space, tables::memory::MemorySubject, GenerationPayloadKey, GenerationRootKeys,
-    PlacementState, PublishedSpaceRecords, SpaceClaim as GenerationClaim, SpacePlacement,
-    SpacePlacements, SpaceProvisionOutcome, SpacePublicationContinuation, SpaceRecordsError,
+    select_active_space, tables::memory::MemorySubject, GenerationRootKeys, PlacementState,
+    PublishedSpaceRecords, SpaceClaim as GenerationClaim, SpacePlacement, SpacePlacements,
+    SpaceProvisionOutcome, SpacePublicationContinuation, SpaceRecordsError,
     SpaceRepairJournalError, SpaceRepairTarget, StagedSpaceRegistration,
 };
 use brain_ops::handlers::txn::TxnAuthority;
@@ -55,6 +55,7 @@ mod custody;
 mod derivation;
 mod encode;
 mod errors;
+mod payload_keys;
 mod registry;
 #[cfg(test)]
 mod tests;
@@ -71,6 +72,7 @@ use errors::{
     custody_refusal, owner_busy, owner_faulted, selection_failure, space_not_created, unavailable,
     use_refusal,
 };
+pub use payload_keys::PayloadKeys;
 #[cfg(test)]
 use transaction::transaction_authority;
 use transaction::{SettledTransaction, TransactionSettlement};
@@ -141,7 +143,7 @@ struct ReadySpace {
 // Release the counted use before the resident engine and custody.
 struct PendingEncode {
     operation: ResidentSpaceUse,
-    keys: GenerationPayloadKey,
+    keys: PayloadKeys,
     payload: SpaceEncodePayload,
     ready: ReadySpace,
     admission: EncodeAdmission,
@@ -167,7 +169,7 @@ struct PendingDerivation {
 
 struct PendingSpaceTransaction {
     operation: ResidentSpaceUse,
-    keys: Option<GenerationPayloadKey>,
+    keys: Option<PayloadKeys>,
     payload: brain_storage::wal::payload::SpaceTransactionPayload,
     ready: ReadySpace,
     admission: u64,

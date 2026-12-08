@@ -26,6 +26,7 @@ pub mod forget_undo;
 pub mod id_cursor;
 pub mod idempotency;
 pub mod kind;
+pub mod lexical_postings;
 pub mod llm_credential;
 pub mod llm_spend;
 pub mod memory;
@@ -224,6 +225,10 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     let _ = wtxn.open_table(EXTRACTOR_PIPELINE_AUDIT_TABLE)?;
     let _ = wtxn.open_table(FINGERPRINTS_TABLE)?;
     let _ = wtxn.open_table(DEDUP_MAC_KEYS_TABLE)?;
+    let _ = wtxn.open_multimap_table(lexical_postings::LEXICAL_POSTINGS_TABLE)?;
+    let _ = wtxn.open_multimap_table(lexical_postings::LEXICAL_FORWARD_TABLE)?;
+    let _ = wtxn.open_table(lexical_postings::LEXICAL_KEY_TABLE)?;
+    let _ = wtxn.open_table(lexical_postings::LEXICAL_STAMP_TABLE)?;
     let _ = wtxn.open_table(FORGET_UNDO_LOG_TABLE)?;
     let _ = wtxn.open_table(IDEMPOTENCY_TABLE)?;
     let _ = wtxn.open_table(crate::legal_hold::LEGAL_HOLDS_TABLE)?;
@@ -276,6 +281,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     crate::space_edit::materialize_space_edit_receipts(wtxn)?;
     crate::entity::duplicates::materialize_merge_proposal_tables(wtxn)?;
     crate::space_schema::materialize_space_schema_tables(wtxn)?;
+    crate::space_usage::materialize_space_usage_tables(wtxn)?;
     crate::space_link::materialize_space_link_tables(wtxn)?;
     crate::space_work_hint::materialize_work_pending_table(wtxn)?;
     Ok(())

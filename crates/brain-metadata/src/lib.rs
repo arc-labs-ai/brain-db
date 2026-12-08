@@ -95,9 +95,9 @@ pub use db::{
     ActiveSpaceProvision, ActiveSpaceRequest, SpaceProvisionOutcome, SpacePublicationContinuation,
     SpacePublicationError,
 };
-pub use db::{MetadataDb, MetadataDbError};
 #[cfg(target_os = "linux")]
-pub use db::{PublishedSpaceRecords, SpaceRecordsError};
+pub use db::{LexicalAnalyzer, LexicalIndexing, PublishedSpaceRecords, SpaceRecordsError};
+pub use db::{MetadataDb, MetadataDbError};
 pub use entity::erasure::{
     subject_erase_phase1, subject_erase_phase1_live_store, LiveStoreReport, Phase1Error,
     Phase1Report,
@@ -128,8 +128,8 @@ pub use entity::review::{
     MergeReviewError,
 };
 pub use entity::trigram::{
-    candidates_for_query, extract_trigrams, index_entity_trigrams, jaccard,
-    lookup_candidates_by_trigram, remove_entity_trigrams, trigrams_of_entity, TrigramOpError,
+    candidates_for_query, extract_trigrams, index_entity_trigrams, jaccard, remove_entity_trigrams,
+    trigrams_of_entity, TrigramOpError,
 };
 pub use entity::types::{
     entity_type_exists_rtxn, entity_type_intern, entity_type_label_qnames, entity_type_list_scoped,
@@ -178,6 +178,11 @@ pub use tables::entity::{EntityMetadata, RenderedName};
 pub use tables::entity_mention::{
     EntityKeys, EntityMentionRow, InMemoryEntityKeys, MentionKeyError, MentionPayload, NameTag,
     NameTagKey, RowAad, SubjectDataKeys, SubjectId, SubjectKeyState, NAME_TAG_LEN,
+};
+pub use tables::lexical_postings::{
+    ensure_lexical_key, insert_terms, lexical_key, remove_memory as remove_lexical_postings,
+    verify_stamp as verify_lexical_stamp, LexicalAnalyzerStamp, LexicalPostingsError,
+    LexicalTermKey, PostingIter, PostingsReader, TermDigest,
 };
 pub use tables::memory_payload::{
     ArtifactReader, MemoryKeying, MemoryPayload, MemoryPayloadClass, MemoryPayloadError, TextReader,

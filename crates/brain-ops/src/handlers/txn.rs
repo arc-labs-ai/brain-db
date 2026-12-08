@@ -2747,6 +2747,103 @@ mod tests {
             .is_none());
     }
 
+    fn txn_forget_member(raw: u128, mode: ForgetMode) -> BufferedForget {
+        BufferedForget {
+            memory_id: MemoryId::from(raw),
+            mode,
+            request_id: [raw as u8; 16],
+            request_hash: [raw as u8; 32],
+            created_at_unix_nanos: 0,
+            space_id: SpaceId(uuid::Uuid::nil()),
+        }
+    }
+
+    fn txn_forget_ids(buffer: &TxnBuffer) -> Vec<u128> {
+        buffer
+            .ordered_operations()
+            .unwrap()
+            .into_iter()
+            .filter_map(|operation| match operation {
+                TxnBufferOperation::Forget(forget) => Some(forget.memory_id.raw()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn txn_forget_no_op_outcomes_add_no_member() {
+        for outcome in [
+            brain_planner::ForgetOutcome::MemoryNotFound,
+            brain_planner::ForgetOutcome::AlreadyTombstoned,
+        ] {
+            let mut buffer = TxnBuffer::default();
+            let forget = txn_forget_member(1, ForgetMode::Soft);
+            let response = buffer.record_forget(forget, outcome, 3);
+            assert!(response.was_already_forgotten);
+            assert_eq!(response.edges_removed, 3);
+            assert_eq!(buffer.ops_count(), 0);
+            assert!(txn_forget_ids(&buffer).is_empty());
+            assert!(!buffer.tombstoned.contains(&forget.memory_id));
+            let replay = buffer
+                .replay_forget(forget.request_id, forget.request_hash)
+                .unwrap()
+                .unwrap();
+            assert_eq!(replay, response);
+        }
+    }
+
+    #[test]
+    fn txn_forget_missing_target_encoded_earlier_adds_one_member_in_order() {
+        let authority = scoped_authority(1, 2, [3; 16]);
+        let mut buffer = TxnBuffer::default();
+        let memory_id = MemoryId::from(7u128);
+        buffer
+            .push_encode(scoped_buffered_encode(
+                &authority, memory_id, [0xE1; 16], [0xE2; 32],
+            ))
+            .unwrap();
+        let response = buffer.record_forget(
+            txn_forget_member(7, ForgetMode::Soft),
+            brain_planner::ForgetOutcome::Tombstoned,
+            0,
+        );
+        assert!(!response.was_already_forgotten);
+        let operations = buffer.ordered_operations().unwrap();
+        assert_eq!(operations.len(), 2);
+        assert!(matches!(operations[0], TxnBufferOperation::Encode(_)));
+        assert!(matches!(
+            operations[1],
+            TxnBufferOperation::Forget(forget) if forget.memory_id == memory_id
+        ));
+        assert_eq!(txn_forget_ids(&buffer), vec![7]);
+    }
+
+    #[test]
+    fn txn_forget_soft_then_hard_adds_one_member_each_in_order() {
+        let mut buffer = TxnBuffer::default();
+        buffer.record_forget(
+            txn_forget_member(5, ForgetMode::Soft),
+            brain_planner::ForgetOutcome::Tombstoned,
+            0,
+        );
+        buffer.record_forget(
+            txn_forget_member(5, ForgetMode::Hard),
+            brain_planner::ForgetOutcome::Tombstoned,
+            0,
+        );
+        assert_eq!(buffer.ops_count(), 2);
+        let modes: Vec<_> = buffer
+            .ordered_operations()
+            .unwrap()
+            .into_iter()
+            .map(|operation| match operation {
+                TxnBufferOperation::Forget(forget) => forget.mode,
+                _ => panic!("expected only FORGET members"),
+            })
+            .collect();
+        assert_eq!(modes, vec![ForgetMode::Soft, ForgetMode::Hard]);
+    }
+
     #[test]
     fn check_capacity_for_push_passes_below_cap() {
         let mut buf = TxnBuffer::default();

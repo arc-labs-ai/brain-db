@@ -33,9 +33,9 @@ pub use resident_space_directory::{
 };
 pub use resident_space_records::{
     ClaimOutcome, ClosedSpaceRecords, DrainingSpaceRecords, ExactRecallInputs, ExactRecallMetrics,
-    ExactRecallOutput, RecallLaneMetrics, RecordsFrontier, RecordsPhaseSnapshot,
-    ResidentMemoryLifecycle, ResidentSpaceRead, ResidentSpaceRecords, ResidentSpaceRecordsError,
-    ResidentSpaceUse, ResidentSpaceWrite,
+    ExactRecallOutput, ProcessLexicalAnalyzer, RecallLaneMetrics, RecordsFrontier,
+    RecordsPhaseSnapshot, ResidentMemoryLifecycle, ResidentSpaceRead, ResidentSpaceRecords,
+    ResidentSpaceRecordsError, ResidentSpaceUse, ResidentSpaceWrite,
 };
 pub use result::{
     DerivedInference, EncodeResult, EvidenceItem, ForgetResult, InferenceKind, InferenceStep,
