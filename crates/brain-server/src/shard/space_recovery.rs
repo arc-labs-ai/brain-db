@@ -14,7 +14,8 @@ use brain_core::bounds::SlotStoreBounds;
 use brain_core::{NamespaceId, SubjectId};
 use brain_crypto::GenerationBindingId;
 use brain_metadata::{
-    commit_space_claim, commit_space_derivations, read_space_claim_receipt,
+    check_space_entity_vectors, check_space_link, commit_space_claim, commit_space_derivations,
+    commit_space_entity_vectors, commit_space_link, read_space_claim_receipt,
     read_space_derivation_receipt, read_space_encode_receipt,
     recovery::memory::{SpaceRangeRefusal, SpaceTransactionEffects},
     select_active_space,
@@ -28,10 +29,12 @@ use brain_metadata::{
     },
     DerivationOrigin, EntityOpError, ExtractionQueueError, GenerationReadKeys, GenerationRootKeys,
     LexicalIndexing, MentionKeyError, MetadataDb, PlacementState, PredicateOpError,
-    PublishedSpaceRecords, RelationOpError, RelationTypeOpError, SpaceClaim, SpaceClaimCorruption,
-    SpaceClaimError, SpaceDerivation, SpaceDerivationError, SpaceEncodeReceipt, SpacePlacement,
-    SpaceRepairIntent, SpaceRepairJournal, SpaceRepairJournalError, SpaceRepairTarget,
-    SubjectDataKeys,
+    PublishedSpaceRecords, RelationOpError, RelationTypeOpError, SealedSpaceEntityVectors,
+    SpaceClaim, SpaceClaimCorruption, SpaceClaimError, SpaceDerivation, SpaceDerivationError,
+    SpaceEncodeReceipt, SpaceEntityVectorsCorruption, SpaceEntityVectorsError,
+    SpaceEntityVectorsOutcome, SpaceLinkBatch, SpaceLinkCorruption, SpaceLinkError,
+    SpaceLinkOutcome, SpacePlacement, SpaceRepairIntent, SpaceRepairJournal,
+    SpaceRepairJournalError, SpaceRepairTarget, SubjectDataKeys,
 };
 use brain_planner::executor::context::NamespaceStores;
 use brain_planner::executor::{ProcessLexicalAnalyzer, ResidentSpaceRecords};
@@ -42,7 +45,8 @@ use brain_storage::recovery::{
 use brain_storage::wal::{
     payload::{
         SpaceClaimPayload, SpaceDerivationOrigin, SpaceDerivationPayload, SpaceEncodePayload,
-        SpaceTransactionOperationPayload, SpaceTransactionPayload, SpaceUsagePayload,
+        SpaceEntityVectorsPayload, SpaceLinkPayload, SpaceTransactionOperationPayload,
+        SpaceTransactionPayload, SpaceUsagePayload,
     },
     record::Lsn,
     WalReader,
@@ -403,6 +407,39 @@ impl SpaceRecovery {
             .apply_usage(lsn, record)
     }
 
+    /// Replays one link record into the generation that owns it. The record's
+    /// local namespace owns it; a body that does not decode is corruption.
+    pub fn apply_link(
+        &self,
+        stores: &NamespaceStores,
+        lsn: Lsn,
+        record: &SpaceLinkPayload,
+    ) -> Result<(), MetadataSinkError> {
+        self.ensure_owner(stores, record.identity(), record.local_namespace(), lsn)?;
+        let mut current = self.current.borrow_mut();
+        current
+            .as_mut()
+            .expect("ensure_owner installs the exact generation")
+            .apply_link(lsn, record)
+    }
+
+    /// Replays one entity-vector record into the generation that owns it,
+    /// opening its sealed body under the generation's entity keys. The
+    /// record's local namespace owns it.
+    pub fn apply_entity_vectors(
+        &self,
+        stores: &NamespaceStores,
+        lsn: Lsn,
+        record: &SpaceEntityVectorsPayload,
+    ) -> Result<(), MetadataSinkError> {
+        self.ensure_owner(stores, record.identity(), record.local_namespace(), lsn)?;
+        let mut current = self.current.borrow_mut();
+        current
+            .as_mut()
+            .expect("ensure_owner installs the exact generation")
+            .apply_entity_vectors(lsn, record)
+    }
+
     fn ensure_owner(
         &self,
         stores: &NamespaceStores,
@@ -733,6 +770,100 @@ impl ReplayGeneration {
         Ok(())
     }
 
+    /// Applies the record's link batch at its LSN; a batch already applied
+    /// writes nothing. Under a pending repair the batch must already be
+    /// applied at this LSN with the same content, and nothing is written.
+    fn apply_link(&mut self, lsn: Lsn, record: &SpaceLinkPayload) -> Result<(), MetadataSinkError> {
+        if let Some(ceiling) = self.verify_through {
+            if lsn.raw() > ceiling.raw() {
+                return Err(scope("WAL record exceeds its pending space repair ceiling"));
+            }
+        }
+        let identity = self.pin.identity();
+        let refused = |error| link_refusal(identity, lsn, error);
+        let batch = SpaceLinkBatch::decode(
+            identity,
+            self.namespace,
+            record.batch(),
+            record.derived_at_unix_nanos(),
+            record.body(),
+        )
+        .map_err(|invalid| {
+            MetadataSinkError::Corruption(format!(
+                "space link at lsn {} refused by generation {}: {invalid}",
+                lsn.raw(),
+                identity.generation()
+            ))
+        })?;
+        if self.verify_through.is_some() {
+            let txn = self.db.write_txn().map_err(unavailable)?;
+            let checked = check_space_link(&txn, &batch).map_err(refused)?;
+            drop(txn);
+            return match checked.outcome() {
+                SpaceLinkOutcome::ExactRepeat(receipt) if receipt.lsn() == lsn => Ok(()),
+                _ => Err(unproven("link", identity, lsn)),
+            };
+        }
+        let txn = self.db.write_txn().map_err(unavailable)?;
+        self.pin
+            .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
+        commit_space_link(txn, &batch, lsn).map_err(refused)?;
+        Ok(())
+    }
+
+    /// Opens the record under this generation's entity keys and applies it at
+    /// its LSN, sealing its vectors into the held generation's frames; a
+    /// record already applied writes nothing. Under a pending repair the
+    /// record must already be applied at this LSN with the same body, and
+    /// nothing is written.
+    fn apply_entity_vectors(
+        &mut self,
+        lsn: Lsn,
+        record: &SpaceEntityVectorsPayload,
+    ) -> Result<(), MetadataSinkError> {
+        if let Some(ceiling) = self.verify_through {
+            if lsn.raw() > ceiling.raw() {
+                return Err(scope("WAL record exceeds its pending space repair ceiling"));
+            }
+        }
+        let identity = self.pin.identity();
+        let refused = |error| entity_vectors_refusal(identity, lsn, error);
+        if self.entity_keys.is_none() {
+            let keys = self
+                .custody
+                .read_keys(identity, self.binding, self.read_keys)
+                .map_err(scope)?;
+            self.entity_keys = Some(keys);
+        }
+        let Some(keys) = self.entity_keys.as_ref() else {
+            return Err(scope("generation entity keys are not open"));
+        };
+        let sealed = SealedSpaceEntityVectors::open(
+            identity,
+            self.namespace,
+            record.batch(),
+            record.derived_at_unix_nanos(),
+            record.body(),
+            keys,
+        )
+        .map_err(refused)?;
+        if self.verify_through.is_some() {
+            let txn = self.db.write_txn().map_err(unavailable)?;
+            let checked = check_space_entity_vectors(&txn, &sealed, keys).map_err(refused)?;
+            drop(txn);
+            return match checked.outcome() {
+                SpaceEntityVectorsOutcome::ExactRepeat(receipt) if receipt.lsn() == lsn => Ok(()),
+                _ => Err(unproven("entity vector", identity, lsn)),
+            };
+        }
+        let frames = self.pin.generation().frame_paths().map_err(unavailable)?;
+        let txn = self.db.write_txn().map_err(unavailable)?;
+        self.pin
+            .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
+        commit_space_entity_vectors(txn, &sealed, keys, &frames, lsn).map_err(refused)?;
+        Ok(())
+    }
+
     fn apply_transaction(
         &mut self,
         lsn: Lsn,
@@ -998,6 +1129,93 @@ fn usage_refusal(
         SpaceUsageError::Invalid(_) | SpaceUsageError::MissingLsn => {
             MetadataSinkError::ScopeMismatch(detail)
         }
+    }
+}
+
+/// A pending repair whose `kind` record at `lsn` is not applied with the
+/// same content.
+fn unproven(kind: &str, identity: brain_storage::SpaceIdentity, lsn: Lsn) -> MetadataSinkError {
+    scope(format!(
+        "pending repair requires exact committed {kind} evidence in generation {} at lsn {}",
+        identity.generation(),
+        lsn.raw()
+    ))
+}
+
+/// Storage faults are transient. A batch the generation cannot apply as
+/// written (a conflicting repeat, an unreadable receipt or edge key) is
+/// corruption. A batch invalid for this owner does not belong to it.
+fn link_refusal(
+    identity: brain_storage::SpaceIdentity,
+    lsn: Lsn,
+    error: SpaceLinkError,
+) -> MetadataSinkError {
+    let detail = format!(
+        "space link at lsn {} refused by generation {}: {error}",
+        lsn.raw(),
+        identity.generation()
+    );
+    match error {
+        SpaceLinkError::Table(_)
+        | SpaceLinkError::Storage(_)
+        | SpaceLinkError::Commit(_)
+        | SpaceLinkError::Edge(
+            brain_metadata::tables::edge::EdgeOpError::Storage(_)
+            | brain_metadata::tables::edge::EdgeOpError::Table(_),
+        ) => MetadataSinkError::Transient(detail),
+        SpaceLinkError::Corruption(
+            SpaceLinkCorruption::ConflictingRepeat
+            | SpaceLinkCorruption::WrongOwner
+            | SpaceLinkCorruption::ReceiptEncoding,
+        )
+        | SpaceLinkError::Edge(_) => MetadataSinkError::Corruption(detail),
+        SpaceLinkError::Invalid(_) | SpaceLinkError::MissingLsn => {
+            MetadataSinkError::ScopeMismatch(detail)
+        }
+    }
+}
+
+/// Storage and frame I/O faults are transient. A record the generation
+/// cannot apply as written (a conflicting repeat, a body or stored row that
+/// does not decode) is corruption. A record whose keys are gone, or that is
+/// invalid for this owner, does not belong to it.
+fn entity_vectors_refusal(
+    identity: brain_storage::SpaceIdentity,
+    lsn: Lsn,
+    error: SpaceEntityVectorsError,
+) -> MetadataSinkError {
+    let detail = format!(
+        "space entity vectors at lsn {} refused by generation {}: {error}",
+        lsn.raw(),
+        identity.generation()
+    );
+    match error {
+        SpaceEntityVectorsError::Table(_)
+        | SpaceEntityVectorsError::Storage(_)
+        | SpaceEntityVectorsError::Commit(_)
+        | SpaceEntityVectorsError::Frame(_)
+        | SpaceEntityVectorsError::Entity(EntityOpError::Storage(_) | EntityOpError::Table(_)) => {
+            MetadataSinkError::Transient(detail)
+        }
+        SpaceEntityVectorsError::Seal(_)
+        | SpaceEntityVectorsError::NameTag(_)
+        | SpaceEntityVectorsError::MissingLsn => MetadataSinkError::ScopeMismatch(detail),
+        SpaceEntityVectorsError::Invalid(_)
+        | SpaceEntityVectorsError::Corruption(
+            SpaceEntityVectorsCorruption::ConflictingRepeat
+            | SpaceEntityVectorsCorruption::WrongOwner
+            | SpaceEntityVectorsCorruption::ReceiptEncoding
+            | SpaceEntityVectorsCorruption::PointerEncoding
+            | SpaceEntityVectorsCorruption::FrameRow
+            | SpaceEntityVectorsCorruption::AbsentSegment { .. }
+            | SpaceEntityVectorsCorruption::PlacementIndex,
+        )
+        | SpaceEntityVectorsError::Unreadable
+        | SpaceEntityVectorsError::Entity(_)
+        | SpaceEntityVectorsError::Segment(_)
+        | SpaceEntityVectorsError::FrameBody(_)
+        | SpaceEntityVectorsError::Pointer(_)
+        | SpaceEntityVectorsError::ReclaimWatch(_) => MetadataSinkError::Corruption(detail),
     }
 }
 
@@ -4810,6 +5028,1160 @@ mod tests {
                 SpaceRecovery::new(fixture.custody.clone(), vec![target_intent, target_intent])
                     .is_err(),
                 "a slot holds at most one intent"
+            );
+        }
+    }
+
+    /// Runs `f` against the target generation's records, its pin and its
+    /// entity keys.
+    fn with_target<T>(
+        fixture: &Fixture,
+        f: impl FnOnce(SpaceIdentity, &MetadataDb, &PublishedSpaceRecords, &dyn EntityKeysForTests) -> T,
+    ) -> T {
+        let control = MetadataDb::open(fixture.paths.metadata_db()).unwrap();
+        let generation = fixture
+            .custody
+            .open_generation_custody_existing(&fixture.paths)
+            .unwrap();
+        let (_, mut generation, ring) = generation.into_parts();
+        let (keystore, ring) = (&mut generation, ring.as_ref());
+        let selected = select_active_space(
+            &control,
+            &fixture.catalog,
+            fixture.namespace,
+            SpaceId::from([DIRTY_TARGET; 16]),
+            keystore,
+            ring,
+            LIMIT,
+        )
+        .unwrap();
+        let placement = selected.placement();
+        let PlacementState::Active(evidence) = placement.state() else {
+            panic!("published fixture must have active placement");
+        };
+        let binding = GenerationBindingId::from_bytes(evidence.key_binding()).unwrap();
+        let identity = placement.intent().identity();
+        let (db, pin) = selected.pin().unwrap().open_clean_pinned(CACHE).unwrap();
+        let root = GenerationRootKeys::new(identity, keystore, ring).unwrap();
+        let keys = root.entity_keys(binding).unwrap();
+        f(identity, &db, &pin, &keys)
+    }
+
+    use brain_metadata::EntityKeys as EntityKeysForTests;
+
+    fn stores_of(fixture: &Fixture) -> NamespaceStores {
+        let shared = Arc::new(MetadataDb::open(fixture.layout.metadata_db()).unwrap());
+        NamespaceStores::try_new(shared, &fixture.root.path().join("0")).unwrap()
+    }
+
+    mod links {
+        use brain_metadata::{
+            link_queue, read_space_link_receipt, LinkStageOutcome, SimilarLink, SourceLinks,
+            SpaceLinkReceipt,
+        };
+
+        use super::*;
+
+        const LINK_LSN: Lsn = Lsn(3);
+        const LINKED_AT: u64 = 60;
+        const BATCH: [u8; 16] = [0x4C; 16];
+
+        fn second_memory(fixture: &Fixture) -> MemoryId {
+            MemoryId::pack(fixture.namespace.raw(), 41, 1)
+        }
+
+        /// The target generation holding two encoded memories at LSNs 1 and
+        /// 2, both queued for linking: a generation rewound to before its
+        /// link record.
+        fn seeded() -> Fixture {
+            let fixture = Fixture::new();
+            let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+            let (db, pin) = seed_fixture_target(&fixture, &encode);
+            let (_, placement, keys) =
+                select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+            let second = fixture.encode_payload(
+                encode.identity(),
+                &keys,
+                SpaceId::from([DIRTY_TARGET; 16]),
+                second_memory(&fixture),
+                RequestId::from([5; 16]),
+                SIBLING_TEXT,
+                false,
+                [0.5; brain_core::VECTOR_DIM],
+            );
+            pin.commit_encode_indexed(&db, fixture.namespace, placement, Lsn(2), &second, &keys)
+                .unwrap();
+            drop((db, pin));
+            fixture
+        }
+
+        /// The first memory links to the second at `weight`; the second has
+        /// nothing to link.
+        fn link_record(fixture: &Fixture, batch: [u8; 16], weight: f32) -> SpaceLinkPayload {
+            let identity = with_target(fixture, |identity, _, _, _| identity);
+            let linked = SourceLinks::new(
+                fixture.memory(),
+                LinkStageOutcome::Linked,
+                vec![SimilarLink::new(second_memory(fixture), weight).unwrap()],
+                LinkStageOutcome::Empty,
+                None,
+            )
+            .unwrap();
+            let unlinked = SourceLinks::empty(second_memory(fixture)).unwrap();
+            let body = SpaceLinkBatch::new(
+                identity,
+                fixture.namespace,
+                batch,
+                LINKED_AT,
+                vec![linked, unlinked],
+            )
+            .unwrap()
+            .encode_body();
+            SpaceLinkPayload::new(identity, fixture.namespace, batch, LINKED_AT, body).unwrap()
+        }
+
+        fn replay(
+            fixture: &Fixture,
+            pending: Option<SpaceRepairIntent>,
+            lsn: Lsn,
+            record: &SpaceLinkPayload,
+        ) -> Result<(), MetadataSinkError> {
+            let recovery =
+                SpaceRecovery::new(fixture.custody.clone(), pending.into_iter().collect()).unwrap();
+            recovery.apply_link(&stores_of(fixture), lsn, record)
+        }
+
+        #[derive(Debug, PartialEq)]
+        struct LinkState {
+            edges: usize,
+            queued: Vec<MemoryId>,
+            receipt: Option<SpaceLinkReceipt>,
+        }
+
+        fn link_state(fixture: &Fixture) -> LinkState {
+            with_target(fixture, |identity, db, _, _| {
+                let txn = db.read_txn().unwrap();
+                LinkState {
+                    edges: redb::ReadableTableMetadata::len(
+                        &txn.open_table(edge::EDGES_TABLE).unwrap(),
+                    )
+                    .unwrap() as usize,
+                    queued: link_queue(&txn, 8).unwrap(),
+                    receipt: read_space_link_receipt(&txn, identity, BATCH).unwrap(),
+                }
+            })
+        }
+
+        #[test]
+        fn links_replay_of_a_rewound_generation_applies_exactly_once() {
+            let fixture = seeded();
+            let record = link_record(&fixture, BATCH, 0.9);
+            let before = link_state(&fixture);
+            assert_eq!(before.edges, 0);
+            assert_eq!(before.queued.len(), 2, "both memories await linking");
+            assert_eq!(before.receipt, None);
+
+            replay(&fixture, None, LINK_LSN, &record).unwrap();
+            let applied = link_state(&fixture);
+            assert_eq!(
+                applied.edges, 2,
+                "the similarity edge and its mirror are written"
+            );
+            assert!(applied.queued.is_empty(), "both sources settle");
+            let receipt = applied.receipt.expect("replay writes the receipt");
+            assert_eq!(receipt.lsn(), LINK_LSN);
+            assert_eq!((receipt.sources(), receipt.similar()), (2, 1));
+
+            replay(&fixture, None, LINK_LSN, &record).unwrap();
+            assert_eq!(
+                link_state(&fixture),
+                applied,
+                "a second replay writes nothing"
+            );
+        }
+
+        #[test]
+        fn links_replay_conflicting_digest_is_corruption() {
+            let fixture = seeded();
+            replay(&fixture, None, LINK_LSN, &link_record(&fixture, BATCH, 0.9)).unwrap();
+            let applied = link_state(&fixture);
+
+            let conflicting = link_record(&fixture, BATCH, 0.5);
+            let refused = replay(&fixture, None, Lsn(4), &conflicting).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::Corruption(detail)
+                    if detail.contains("repeated with different content")),
+                "{refused:?}"
+            );
+            assert_eq!(link_state(&fixture), applied, "a refusal commits nothing");
+        }
+
+        #[test]
+        fn links_replay_refuses_a_body_that_does_not_decode() {
+            let fixture = seeded();
+            let record = link_record(&fixture, BATCH, 0.9);
+            let mut body = record.body().to_vec();
+            body.push(0);
+            let corrupt =
+                SpaceLinkPayload::new(record.identity(), fixture.namespace, BATCH, LINKED_AT, body)
+                    .unwrap();
+            let refused = replay(&fixture, None, LINK_LSN, &corrupt).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::Corruption(_)),
+                "{refused:?}"
+            );
+            assert_eq!(link_state(&fixture).receipt, None);
+        }
+
+        #[test]
+        fn links_replay_verifies_pending_repair() {
+            let fixture = seeded();
+            let record = link_record(&fixture, BATCH, 0.9);
+            replay(&fixture, None, LINK_LSN, &record).unwrap();
+            let committed = link_state(&fixture);
+            let intent = record_intent(&fixture, LINK_LSN);
+
+            replay(&fixture, Some(intent), LINK_LSN, &record).unwrap();
+            assert_eq!(
+                link_state(&fixture),
+                committed,
+                "verification applies nothing again"
+            );
+
+            let identity = committed.receipt.unwrap().identity();
+            let expected = format!(
+                "pending repair requires exact committed link evidence in generation {} at lsn 2",
+                identity.generation()
+            );
+            let refused = replay(&fixture, Some(intent), Lsn(2), &record).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::ScopeMismatch(detail) if *detail == expected),
+                "a receipt at another LSN does not prove the record: {refused:?}"
+            );
+            let unapplied = link_record(&fixture, [0x4D; 16], 0.9);
+            let refused = replay(&fixture, Some(intent), LINK_LSN, &unapplied).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::ScopeMismatch(detail)
+                    if detail.starts_with("pending repair requires exact committed link evidence")),
+                "{refused:?}"
+            );
+            let conflicting = link_record(&fixture, BATCH, 0.5);
+            let refused = replay(&fixture, Some(intent), LINK_LSN, &conflicting).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::Corruption(_)),
+                "{refused:?}"
+            );
+            let refused = replay(&fixture, Some(intent), Lsn(4), &record).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::ScopeMismatch(detail)
+                    if detail.contains("conflicts with a pending exact space repair")),
+                "{refused:?}"
+            );
+            assert_eq!(
+                link_state(&fixture),
+                committed,
+                "verification writes nothing"
+            );
+        }
+    }
+
+    mod entity_vectors {
+        use brain_core::EntityId;
+        use brain_metadata::{
+            commit_space_derivations, entity_embed_queue, entity_vector_rows,
+            read_space_entity_vectors_receipt, DerivationSettlement, DerivedEntity, DerivedGraph,
+            EmbedCandidate, QualifiedName, SpaceEntityVectors, SpaceEntityVectorsReceipt,
+        };
+
+        use super::*;
+
+        const VECTORS_LSN: Lsn = Lsn(3);
+        const EMBEDDED_AT: u64 = 70;
+        const BATCH: [u8; 16] = [0x45; 16];
+        const MODEL_FP: [u8; 16] = [0x3C; 16];
+        const VECTOR: [f32; brain_core::VECTOR_DIM] = [0.5; brain_core::VECTOR_DIM];
+
+        /// The target generation holding one encoded memory at LSN 1 and a
+        /// tenant ENTITY_CREATE at LSN 2, its entity now queued for a vector:
+        /// a generation rewound to before its entity-vector record.
+        fn seeded() -> (Fixture, EntityId) {
+            let fixture = Fixture::new();
+            let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+            drop(seed_fixture_target(&fixture, &encode));
+            let entity = EntityId::from_bytes([0x45; 16]);
+            with_target(&fixture, |identity, db, _, keys| {
+                let created = DerivedEntity::new(
+                    entity,
+                    QualifiedName::parse("brain:Concept").unwrap(),
+                    "Acme Corporation".into(),
+                    Vec::new(),
+                    0.9,
+                )
+                .unwrap();
+                let derivation = SpaceDerivation::new(
+                    identity,
+                    fixture.namespace,
+                    DerivationOrigin::Request {
+                        request_id: RequestId::from([0x44; 16]),
+                        request_digest: [0x44; 32],
+                    },
+                    None,
+                    SessionId(2),
+                    EMBEDDED_AT,
+                    DerivationSettlement::Graph(
+                        DerivedGraph::new(vec![created], Vec::new(), Vec::new()).unwrap(),
+                    ),
+                )
+                .unwrap();
+                commit_space_derivations(db.write_txn().unwrap(), &[derivation], keys, Lsn(2))
+                    .unwrap();
+            });
+            (fixture, entity)
+        }
+
+        /// The record the live lane would append for the queued entity under
+        /// `batch`, embedding `vector`.
+        fn vectors_record(
+            fixture: &Fixture,
+            batch: [u8; 16],
+            vector: &[f32; brain_core::VECTOR_DIM],
+        ) -> SpaceEntityVectorsPayload {
+            with_target(fixture, |identity, db, _, keys| {
+                let txn = db.read_txn().unwrap();
+                let [EmbedCandidate::Embed(request)] =
+                    &entity_embed_queue(&txn, keys, 8).unwrap()[..]
+                else {
+                    panic!("the created entity is queued with its spelling");
+                };
+                let entry = request.clone().into_entry(MODEL_FP, vector).unwrap();
+                let sealed = SpaceEntityVectors::new(
+                    identity,
+                    fixture.namespace,
+                    batch,
+                    EMBEDDED_AT,
+                    vec![entry],
+                )
+                .unwrap()
+                .seal(keys)
+                .unwrap();
+                SpaceEntityVectorsPayload::new(
+                    identity,
+                    fixture.namespace,
+                    batch,
+                    EMBEDDED_AT,
+                    sealed.body().to_vec(),
+                )
+                .unwrap()
+            })
+        }
+
+        fn replay(
+            fixture: &Fixture,
+            pending: Option<SpaceRepairIntent>,
+            lsn: Lsn,
+            record: &SpaceEntityVectorsPayload,
+        ) -> Result<(), MetadataSinkError> {
+            let recovery =
+                SpaceRecovery::new(fixture.custody.clone(), pending.into_iter().collect()).unwrap();
+            recovery.apply_entity_vectors(&stores_of(fixture), lsn, record)
+        }
+
+        #[derive(Debug, PartialEq)]
+        struct VectorState {
+            queued: usize,
+            stored: Vec<(EntityId, [u8; 16], bool)>,
+            receipt: Option<SpaceEntityVectorsReceipt>,
+        }
+
+        fn vector_state(fixture: &Fixture) -> VectorState {
+            with_target(fixture, |identity, db, pin, keys| {
+                let txn = db.read_txn().unwrap();
+                let frames = pin.generation().frame_paths().unwrap();
+                let scope = RowScope::from_bytes(
+                    fixture.namespace.raw(),
+                    <[u8; 16]>::from(identity.space()),
+                );
+                let page = entity_vector_rows(&txn, &frames, scope, keys, None, 8).unwrap();
+                VectorState {
+                    queued: entity_embed_queue(&txn, keys, 8).unwrap().len(),
+                    stored: page
+                        .rows
+                        .iter()
+                        .map(|row| (row.entity, row.model_fp, row.vector == VECTOR))
+                        .collect(),
+                    receipt: read_space_entity_vectors_receipt(&txn, identity, BATCH).unwrap(),
+                }
+            })
+        }
+
+        #[test]
+        fn entity_vectors_replay_of_a_rewound_generation_applies_exactly_once() {
+            let (fixture, entity) = seeded();
+            let record = vectors_record(&fixture, BATCH, &VECTOR);
+            let before = vector_state(&fixture);
+            assert_eq!(before.queued, 1, "the created entity awaits a vector");
+            assert!(before.stored.is_empty());
+            assert_eq!(before.receipt, None);
+
+            replay(&fixture, None, VECTORS_LSN, &record).unwrap();
+            let applied = vector_state(&fixture);
+            assert_eq!(applied.queued, 0, "the entity's queue row settles");
+            assert_eq!(
+                applied.stored,
+                [(entity, MODEL_FP, true)],
+                "the vector opens from the generation's frames"
+            );
+            let receipt = applied.receipt.expect("replay writes the receipt");
+            assert_eq!(receipt.lsn(), VECTORS_LSN);
+            assert_eq!((receipt.entries(), receipt.stored()), (1, 1));
+
+            replay(&fixture, None, VECTORS_LSN, &record).unwrap();
+            assert_eq!(
+                vector_state(&fixture),
+                applied,
+                "a second replay writes nothing"
+            );
+        }
+
+        #[test]
+        fn entity_vectors_replay_conflicting_digest_is_corruption() {
+            let (fixture, _) = seeded();
+            let record = vectors_record(&fixture, BATCH, &VECTOR);
+            replay(&fixture, None, VECTORS_LSN, &record).unwrap();
+            let applied = vector_state(&fixture);
+
+            let mut body = record.body().to_vec();
+            let last = body.len() - 1;
+            body[last] ^= 0xFF;
+            let conflicting = SpaceEntityVectorsPayload::new(
+                record.identity(),
+                fixture.namespace,
+                BATCH,
+                EMBEDDED_AT,
+                body,
+            )
+            .unwrap();
+            let refused = replay(&fixture, None, Lsn(4), &conflicting).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::Corruption(_)),
+                "{refused:?}"
+            );
+            assert_eq!(vector_state(&fixture), applied, "a refusal commits nothing");
+        }
+
+        #[test]
+        fn entity_vectors_replay_verifies_pending_repair() {
+            let (fixture, _) = seeded();
+            let record = vectors_record(&fixture, BATCH, &VECTOR);
+            let unapplied = record_after(&fixture, &record);
+            replay(&fixture, None, VECTORS_LSN, &record).unwrap();
+            let committed = vector_state(&fixture);
+            let intent = record_intent(&fixture, VECTORS_LSN);
+
+            replay(&fixture, Some(intent), VECTORS_LSN, &record).unwrap();
+            assert_eq!(
+                vector_state(&fixture),
+                committed,
+                "verification applies nothing again"
+            );
+
+            let refused = replay(&fixture, Some(intent), Lsn(2), &record).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::ScopeMismatch(detail)
+                    if detail.starts_with("pending repair requires exact committed entity vector evidence")),
+                "a receipt at another LSN does not prove the record: {refused:?}"
+            );
+            let refused = replay(&fixture, Some(intent), VECTORS_LSN, &unapplied).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::ScopeMismatch(detail)
+                    if detail.starts_with("pending repair requires exact committed entity vector evidence")),
+                "{refused:?}"
+            );
+            let refused = replay(&fixture, Some(intent), Lsn(4), &record).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::ScopeMismatch(detail)
+                    if detail.contains("conflicts with a pending exact space repair")),
+                "{refused:?}"
+            );
+            assert_eq!(
+                vector_state(&fixture),
+                committed,
+                "verification writes nothing"
+            );
+        }
+
+        /// The same entry under another batch id, built while the entity is
+        /// still queued.
+        fn record_after(
+            fixture: &Fixture,
+            record: &SpaceEntityVectorsPayload,
+        ) -> SpaceEntityVectorsPayload {
+            let other = vectors_record(fixture, [0x46; 16], &VECTOR);
+            assert_ne!(other.batch(), record.batch());
+            other
+        }
+    }
+
+    use brain_storage::recovery::{RecoverySinks, SinkRouteError};
+
+    /// The record kinds every space of the interleaved WAL appends, in the
+    /// order each space appends them.
+    const INTERLEAVED_KINDS: usize = 6;
+    /// The spaces of the interleaved WAL, in the order their records
+    /// alternate. The last two hold a pending repair intent at restart.
+    const INTERLEAVED_SPACES: [u8; 3] = [21, 22, 23];
+    const INTERLEAVED_PENDING: [u8; 2] = [22, 23];
+    const INTERLEAVED_LINK_BATCH: [u8; 16] = [0x4C; 16];
+    const INTERLEAVED_VECTOR_BATCH: [u8; 16] = [0x45; 16];
+    const INTERLEAVED_ENTITY: [u8; 16] = [0x45; 16];
+    const INTERLEAVED_USAGE_REQUEST: RequestId = RequestId(uuid::Uuid::from_bytes([0x71; 16]));
+    const INTERLEAVED_ENTITY_REQUEST: RequestId = RequestId(uuid::Uuid::from_bytes([0x44; 16]));
+    const INTERLEAVED_SPELLING: &str = "Acme Corporation";
+
+    /// The WAL LSN of space `space`'s record of kind `kind`: every kind is
+    /// appended by each space in turn before the next kind.
+    fn interleaved_lsn(kind: usize, space: usize) -> Lsn {
+        Lsn((kind * INTERLEAVED_SPACES.len() + space + 1) as u64)
+    }
+
+    fn interleaved_second_memory(fixture: &Fixture) -> MemoryId {
+        MemoryId::pack(fixture.namespace.raw(), 41, 1)
+    }
+
+    /// One exact-space WAL record as the live owner appends it.
+    enum SpaceRecord {
+        Encode(Box<SpaceEncodePayload>),
+        Transaction(SpaceTransactionPayload),
+        Derivation(SpaceDerivationPayload),
+        Link(SpaceLinkPayload),
+        EntityVectors(SpaceEntityVectorsPayload),
+        Usage(SpaceUsagePayload),
+    }
+
+    impl SpaceRecord {
+        fn wal_record(&self) -> WalRecord {
+            match self {
+                Self::Encode(record) => record.wal_record(),
+                Self::Transaction(record) => record.wal_record(),
+                Self::Derivation(record) => record.wal_record(),
+                Self::Link(record) => record.wal_record(),
+                Self::EntityVectors(record) => record.wal_record(),
+                Self::Usage(record) => record.wal_record(),
+            }
+        }
+
+        /// Commits the record as the live owner did before the crash.
+        fn commit(&self, recovery: &SpaceRecovery, stores: &NamespaceStores, lsn: Lsn) {
+            match self {
+                Self::Encode(record) => recovery.apply(stores, lsn, record),
+                Self::Transaction(record) => recovery.apply_transaction(stores, lsn, record),
+                Self::Derivation(record) => recovery.apply_derivation(stores, lsn, record),
+                Self::Link(record) => recovery.apply_link(stores, lsn, record),
+                Self::EntityVectors(record) => recovery.apply_entity_vectors(stores, lsn, record),
+                Self::Usage(record) => recovery.apply_usage(stores, lsn, record),
+            }
+            .unwrap_or_else(|error| panic!("live commit at lsn {}: {error:?}", lsn.raw()));
+        }
+    }
+
+    /// Publishes space `number` and builds its six records: an ENCODE, a
+    /// transaction encoding a second memory, a derivation settling the first
+    /// memory's extraction and creating an entity, a link batch, the entity's
+    /// vector and a usage report. Every space uses the same memory, entity,
+    /// batch and request ids; only its text differs.
+    fn interleaved_records(fixture: &Fixture, number: u8) -> (SpaceIdentity, Vec<SpaceRecord>) {
+        use brain_core::{EntityId, ExtractorId, StatementId, StatementKind};
+        use brain_metadata::{
+            DerivationSettlement, DerivedEntity, DerivedGraph, DerivedNode, DerivedObject,
+            DerivedStatement, EmbedRequest, LinkStageOutcome, QualifiedName, SimilarLink,
+            SourceLinks, SpaceEntityVectors,
+        };
+        use brain_storage::wal::payload::SpaceDerivationEntry;
+
+        let first_text = format!("space {number} keeps its first memory");
+        let second_text = format!("space {number} keeps its second memory");
+        let encode = fixture.payload(number, &first_text);
+        let control = MetadataDb::open(fixture.paths.metadata_db()).unwrap();
+        let generation = fixture
+            .custody
+            .open_generation_custody_existing(&fixture.paths)
+            .unwrap();
+        let (_, mut generation, ring) = generation.into_parts();
+        let (keystore, ring) = (&mut generation, ring.as_ref());
+        let selected = select_active_space(
+            &control,
+            &fixture.catalog,
+            fixture.namespace,
+            SpaceId::from([number; 16]),
+            keystore,
+            ring,
+            LIMIT,
+        )
+        .unwrap();
+        let placement = selected.placement();
+        let PlacementState::Active(evidence) = placement.state() else {
+            panic!("published fixture must have active placement");
+        };
+        let binding = GenerationBindingId::from_bytes(evidence.key_binding()).unwrap();
+        let identity = placement.intent().identity();
+        drop(selected);
+        let root = GenerationRootKeys::new(identity, keystore, ring).unwrap();
+        let payload_key = root.replay_payload_key(binding, None).unwrap();
+        let keys = root.entity_keys(binding).unwrap();
+        let namespace = fixture.namespace;
+        let first = fixture.memory();
+        let second = interleaved_second_memory(fixture);
+
+        let second_encode = fixture.encode_payload(
+            identity,
+            &payload_key,
+            SpaceId::from([number; 16]),
+            second,
+            RequestId::from([5; 16]),
+            &second_text,
+            false,
+            [0.5; brain_core::VECTOR_DIM],
+        );
+        let transaction = SpaceTransactionPayload::new_group(
+            identity,
+            TxnId(uuid::Uuid::from_bytes([number; 16])),
+            25,
+            vec![SpaceTransactionOperation::encode(second_encode).unwrap()],
+        )
+        .unwrap();
+
+        let statement = DerivedStatement::new(
+            StatementId::from_bytes([0x52; 16]),
+            StatementKind::Event,
+            DerivedNode::Memory,
+            QualifiedName::parse("replay:met").unwrap(),
+            DerivedObject::Text(first_text.clone()),
+            0.7,
+            ExtractorId::from(3),
+            false,
+            Some(30),
+        )
+        .unwrap();
+        let entity = DerivedEntity::new(
+            EntityId::from_bytes(INTERLEAVED_ENTITY),
+            QualifiedName::parse("brain:Concept").unwrap(),
+            INTERLEAVED_SPELLING.into(),
+            Vec::new(),
+            0.9,
+        )
+        .unwrap();
+        let derivations = [
+            (
+                SpaceDerivationOrigin::Extraction { memory_id: first },
+                DerivationOrigin::Extraction { memory_id: first },
+                DerivedGraph::new(Vec::new(), vec![statement], Vec::new()).unwrap(),
+            ),
+            (
+                SpaceDerivationOrigin::Request {
+                    request_id: INTERLEAVED_ENTITY_REQUEST,
+                    request_hash: [0x44; 32],
+                },
+                DerivationOrigin::Request {
+                    request_id: INTERLEAVED_ENTITY_REQUEST,
+                    request_digest: [0x44; 32],
+                },
+                DerivedGraph::new(vec![entity], Vec::new(), Vec::new()).unwrap(),
+            ),
+        ];
+        let entries = derivations
+            .into_iter()
+            .map(|(wal_origin, origin, graph)| {
+                let derivation = SpaceDerivation::new(
+                    identity,
+                    namespace,
+                    origin,
+                    None,
+                    SessionId(2),
+                    40,
+                    DerivationSettlement::Graph(graph),
+                )
+                .unwrap();
+                SpaceDerivationEntry::new(wal_origin, None, derivation.seal_body(&keys).unwrap())
+                    .unwrap()
+            })
+            .collect();
+        let derivation = SpaceDerivationPayload::new(identity, namespace, 40, entries).unwrap();
+
+        let linked = SourceLinks::new(
+            first,
+            LinkStageOutcome::Linked,
+            vec![SimilarLink::new(second, 0.9).unwrap()],
+            LinkStageOutcome::Empty,
+            None,
+        )
+        .unwrap();
+        let body = SpaceLinkBatch::new(
+            identity,
+            namespace,
+            INTERLEAVED_LINK_BATCH,
+            60,
+            vec![linked, SourceLinks::empty(second).unwrap()],
+        )
+        .unwrap()
+        .encode_body();
+        let link =
+            SpaceLinkPayload::new(identity, namespace, INTERLEAVED_LINK_BATCH, 60, body).unwrap();
+
+        let entry = EmbedRequest::new(
+            &keys,
+            EntityId::from_bytes(INTERLEAVED_ENTITY),
+            INTERLEAVED_SPELLING.into(),
+            None,
+        )
+        .unwrap()
+        .into_entry([0x3C; 16], &[0.5; brain_core::VECTOR_DIM])
+        .unwrap();
+        let sealed = SpaceEntityVectors::new(
+            identity,
+            namespace,
+            INTERLEAVED_VECTOR_BATCH,
+            70,
+            vec![entry],
+        )
+        .unwrap()
+        .seal(&keys)
+        .unwrap();
+        let vectors = SpaceEntityVectorsPayload::new(
+            identity,
+            namespace,
+            INTERLEAVED_VECTOR_BATCH,
+            70,
+            sealed.body().to_vec(),
+        )
+        .unwrap();
+
+        let mut usage_body = vec![1];
+        usage_body.extend_from_slice(&[0x72; 32]);
+        usage_body.push(1);
+        usage_body.extend_from_slice(&first.to_be_bytes());
+        usage_body.push(0);
+        let usage = SpaceUsagePayload::new(
+            identity,
+            namespace,
+            INTERLEAVED_USAGE_REQUEST,
+            50,
+            usage_body,
+        )
+        .unwrap();
+
+        let records = vec![
+            SpaceRecord::Encode(Box::new(encode)),
+            SpaceRecord::Transaction(transaction),
+            SpaceRecord::Derivation(derivation),
+            SpaceRecord::Link(link),
+            SpaceRecord::EntityVectors(vectors),
+            SpaceRecord::Usage(usage),
+        ];
+        assert_eq!(records.len(), INTERLEAVED_KINDS);
+        (identity, records)
+    }
+
+    /// Startup sinks that note, after each exact-space record, the space whose
+    /// generation took it and whether that generation was opened for it.
+    struct ReplayProbe {
+        sinks: ShardRecoverySinks,
+        visits: RefCell<Vec<(u64, SpaceIdentity)>>,
+        opens: std::cell::Cell<usize>,
+    }
+
+    impl ReplayProbe {
+        fn recovery(&self) -> &SpaceRecovery {
+            self.sinks
+                .space
+                .as_ref()
+                .expect("replay holds generation custody")
+        }
+
+        /// A freshly opened generation carries the recovery's read-key bound;
+        /// the probe marks the held one with another bound, so a generation
+        /// still carrying the recovery's was opened for this record.
+        fn observe(&self, lsn: Lsn, identity: SpaceIdentity) {
+            let recovery = self.recovery();
+            let fresh = recovery.read_keys;
+            let mut current = recovery.current.borrow_mut();
+            let held = current
+                .as_mut()
+                .expect("a replayed record holds its generation");
+            assert_eq!(
+                held.pin.identity(),
+                identity,
+                "lsn {} replayed into another space's generation",
+                lsn.raw()
+            );
+            if held.read_keys == fresh {
+                self.opens.set(self.opens.get() + 1);
+                held.read_keys = NonZeroUsize::new(fresh.get() + 1).unwrap_or(NonZeroUsize::MIN);
+            }
+            self.visits.borrow_mut().push((lsn.raw(), identity));
+        }
+
+        fn observed<T>(
+            &self,
+            lsn: Lsn,
+            identity: SpaceIdentity,
+            applied: Result<T, MetadataSinkError>,
+        ) -> Result<T, MetadataSinkError> {
+            let applied = applied?;
+            self.observe(lsn, identity);
+            Ok(applied)
+        }
+    }
+
+    impl RecoverySinks for ReplayProbe {
+        fn durable_lsn(&self) -> u64 {
+            self.sinks.durable_lsn()
+        }
+
+        fn apply_space_encode(
+            &self,
+            lsn: Lsn,
+            record: &SpaceEncodePayload,
+        ) -> Result<(), MetadataSinkError> {
+            self.observed(
+                lsn,
+                record.identity(),
+                self.sinks.apply_space_encode(lsn, record),
+            )
+        }
+
+        fn apply_space_transaction(
+            &self,
+            lsn: Lsn,
+            record: &SpaceTransactionPayload,
+        ) -> Result<(), MetadataSinkError> {
+            self.observed(
+                lsn,
+                record.identity(),
+                self.sinks.apply_space_transaction(lsn, record),
+            )
+        }
+
+        fn apply_space_derivation(
+            &self,
+            lsn: Lsn,
+            record: &SpaceDerivationPayload,
+        ) -> Result<(), MetadataSinkError> {
+            self.observed(
+                lsn,
+                record.identity(),
+                self.sinks.apply_space_derivation(lsn, record),
+            )
+        }
+
+        fn apply_space_usage(
+            &self,
+            lsn: Lsn,
+            record: &SpaceUsagePayload,
+        ) -> Result<(), MetadataSinkError> {
+            self.observed(
+                lsn,
+                record.identity(),
+                self.sinks.apply_space_usage(lsn, record),
+            )
+        }
+
+        fn apply_space_link(
+            &self,
+            lsn: Lsn,
+            record: &SpaceLinkPayload,
+        ) -> Result<(), MetadataSinkError> {
+            self.observed(
+                lsn,
+                record.identity(),
+                self.sinks.apply_space_link(lsn, record),
+            )
+        }
+
+        fn apply_space_entity_vectors(
+            &self,
+            lsn: Lsn,
+            record: &SpaceEntityVectorsPayload,
+        ) -> Result<(), MetadataSinkError> {
+            self.observed(
+                lsn,
+                record.identity(),
+                self.sinks.apply_space_entity_vectors(lsn, record),
+            )
+        }
+
+        fn namespace_sink(
+            &self,
+            namespace: NamespaceId,
+        ) -> Result<Arc<dyn MetadataSink>, SinkRouteError> {
+            self.sinks.namespace_sink(namespace)
+        }
+
+        fn shard_sink(&self) -> Arc<dyn MetadataSink> {
+            self.sinks.shard_sink()
+        }
+
+        fn phase_body_namespace(
+            &self,
+            record: &brain_storage::wal::payload::PhaseBodyRecord,
+        ) -> Result<NamespaceId, SinkRouteError> {
+            self.sinks.phase_body_namespace(record)
+        }
+    }
+
+    /// What one space's generation holds of the interleaved WAL.
+    #[derive(Debug, PartialEq)]
+    struct ReplayedSpace {
+        rows: Vec<(u64, [u8; 16])>,
+        encode_receipts: [Option<Lsn>; 2],
+        derivation_receipts: [Option<Lsn>; 2],
+        link_receipt: Option<Lsn>,
+        vector_receipt: Option<(Lsn, u16)>,
+        usage: Option<(u32, u32, u32, u64)>,
+        usage_receipt: Option<Lsn>,
+        watermark: Option<u64>,
+    }
+
+    impl ReplayedSpace {
+        /// Space `space`'s records each applied exactly once, at its own LSN.
+        fn expected(space: usize) -> Self {
+            let lsn = |kind| interleaved_lsn(kind, space);
+            let number = INTERLEAVED_SPACES[space];
+            Self {
+                rows: vec![(lsn(0).raw(), [number; 16]), (lsn(1).raw(), [number; 16])],
+                encode_receipts: [Some(lsn(0)), Some(lsn(1))],
+                derivation_receipts: [Some(lsn(2)), Some(lsn(2))],
+                link_receipt: Some(lsn(3)),
+                vector_receipt: Some((lsn(4), 1)),
+                usage: Some((1, 0, 0, lsn(5).raw())),
+                usage_receipt: Some(lsn(5)),
+                watermark: Some(lsn(5).raw()),
+            }
+        }
+
+        fn read(fixture: &Fixture, number: u8) -> Self {
+            use brain_metadata::{read_space_entity_vectors_receipt, read_space_link_receipt};
+
+            let (pin, _, _) =
+                select_fixture_generation(fixture.root.path(), fixture.namespace, number);
+            let (db, pin) = pin.open_clean_pinned(CACHE).unwrap();
+            let identity = pin.identity();
+            let namespace = fixture.namespace;
+            let txn = db.read_txn().unwrap();
+            let mut rows = txn
+                .open_table(MEMORIES_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .map(|row| {
+                    let row = row.unwrap().1.value();
+                    (row.encoded_at_lsn, row.space_id_bytes)
+                })
+                .collect::<Vec<_>>();
+            rows.sort_unstable();
+            let encode = |request: [u8; 16]| {
+                read_space_encode_receipt(&txn, identity, namespace, RequestId::from(request))
+                    .unwrap()
+                    .map(|receipt| receipt.lsn())
+            };
+            let derivation = |origin| {
+                read_space_derivation_receipt(&txn, identity, origin)
+                    .unwrap()
+                    .map(|receipt| receipt.lsn())
+            };
+            let scope = RowScope::from_bytes(namespace.raw(), <[u8; 16]>::from(identity.space()));
+            Self {
+                rows,
+                encode_receipts: [encode([4; 16]), encode([5; 16])],
+                derivation_receipts: [
+                    derivation(DerivationOrigin::Extraction {
+                        memory_id: fixture.memory(),
+                    }),
+                    derivation(DerivationOrigin::Request {
+                        request_id: INTERLEAVED_ENTITY_REQUEST,
+                        request_digest: [0x44; 32],
+                    }),
+                ],
+                link_receipt: read_space_link_receipt(&txn, identity, INTERLEAVED_LINK_BATCH)
+                    .unwrap()
+                    .map(|receipt| receipt.lsn()),
+                vector_receipt: read_space_entity_vectors_receipt(
+                    &txn,
+                    identity,
+                    INTERLEAVED_VECTOR_BATCH,
+                )
+                .unwrap()
+                .map(|receipt| (receipt.lsn(), receipt.stored())),
+                usage: brain_metadata::space_usage::usage_of(&txn, scope, fixture.memory())
+                    .unwrap()
+                    .map(|row| (row.used, row.not_used, row.wrong, row.applied_lsn)),
+                usage_receipt: read_space_usage_receipt(
+                    &txn,
+                    identity,
+                    namespace,
+                    INTERLEAVED_USAGE_REQUEST,
+                )
+                .unwrap()
+                .map(|receipt| receipt.lsn()),
+                watermark: txn
+                    .open_table(brain_metadata::tables::next_lsn::NEXT_LSN_TABLE)
+                    .ok()
+                    .and_then(|table| table.get(()).unwrap().map(|next| next.value() - 1)),
+            }
+        }
+    }
+
+    /// Three spaces append ENCODE, transaction, derivation, link, entity
+    /// vector and usage records in turn, so every record is a space switch.
+    /// The first space's records were synced but never applied; the other two
+    /// were applied and each holds a pending repair intent with its own
+    /// bound. A restart applies the first space's records once and verifies
+    /// the others', every record in its own space's generation, and a second
+    /// restart through the startup reconciler changes nothing.
+    #[test]
+    fn interleaved_spaces_replay_once_each() {
+        let fixture = Fixture::new();
+        let spaces = INTERLEAVED_SPACES
+            .iter()
+            .map(|&number| interleaved_records(&fixture, number))
+            .collect::<Vec<_>>();
+        let mut plan = Vec::new();
+        for kind in 0..INTERLEAVED_KINDS {
+            for (space, (identity, records)) in spaces.iter().enumerate() {
+                plan.push((interleaved_lsn(kind, space), *identity, &records[kind]));
+            }
+        }
+        fixture.write_wal(
+            plan.iter()
+                .map(|(_, _, record)| record.wal_record())
+                .collect(),
+        );
+
+        let pending = spaces
+            .iter()
+            .zip(INTERLEAVED_SPACES)
+            .filter(|(_, number)| INTERLEAVED_PENDING.contains(number))
+            .map(|((identity, _), _)| *identity)
+            .collect::<Vec<_>>();
+        {
+            let stores = stores_of(&fixture);
+            let live = SpaceRecovery::new(fixture.custody.clone(), Vec::new()).unwrap();
+            for (lsn, identity, record) in &plan {
+                if pending.contains(identity) {
+                    record.commit(&live, &stores, *lsn);
+                }
+            }
+        }
+        let bounds = INTERLEAVED_PENDING.map(|number| {
+            let space = INTERLEAVED_SPACES
+                .iter()
+                .position(|&each| each == number)
+                .unwrap();
+            let through = interleaved_lsn(INTERLEAVED_KINDS - 1, space);
+            (number, record_intent_for(&fixture, number, through))
+        });
+        assert_ne!(
+            bounds[0].1.resolved_through(),
+            bounds[1].1.resolved_through(),
+            "each pending space keeps its own bound"
+        );
+        for (space, &number) in INTERLEAVED_SPACES.iter().enumerate() {
+            let state = ReplayedSpace::read(&fixture, number);
+            if INTERLEAVED_PENDING.contains(&number) {
+                assert_eq!(
+                    state,
+                    ReplayedSpace::expected(space),
+                    "space {number} before restart"
+                );
+            } else {
+                assert_eq!(state.rows, Vec::new(), "space {number} was never applied");
+                assert_eq!(state.watermark, None, "space {number} was never applied");
+            }
+        }
+
+        let mut arena = ArenaFile::open(fixture.layout.arena(), SHARD, 16).unwrap();
+        {
+            let intents = pending_intents(&fixture);
+            let stores = stores_of(&fixture);
+            assert_eq!(intents.len(), INTERLEAVED_PENDING.len());
+            let probe = ReplayProbe {
+                sinks: ShardRecoverySinks::new(stores.clone())
+                    .with_space_custody(Some(fixture.custody.clone()), intents)
+                    .unwrap(),
+                visits: RefCell::new(Vec::new()),
+                opens: std::cell::Cell::new(0),
+            };
+            let (report, _) =
+                recover(&mut arena, &fixture.layout.wal_dir(), SHARD, &probe).unwrap();
+            assert_eq!(report.next_lsn - 1, plan.len() as u64);
+            assert_eq!(
+                *probe.visits.borrow(),
+                plan.iter()
+                    .map(|(lsn, identity, _)| (lsn.raw(), *identity))
+                    .collect::<Vec<_>>(),
+                "every record replays once, in WAL order, into its own space"
+            );
+
+            let ranges = std::mem::take(&mut *probe.recovery().repair_ranges.borrow_mut());
+            assert_eq!(
+                ranges
+                    .values()
+                    .map(|range| range.identity)
+                    .collect::<Vec<_>>(),
+                pending,
+                "each pending space collects its own transaction range"
+            );
+            for range in ranges.into_values() {
+                let last = range.transactions.last().unwrap().0;
+                probe.recovery().verify_one_range(&stores, &range).unwrap();
+                probe.observe(last, range.identity);
+            }
+            let visits = probe.visits.borrow();
+            let switches = visits
+                .iter()
+                .zip(std::iter::once(None).chain(visits.iter().map(Some)))
+                .filter(|((_, space), previous)| {
+                    previous.is_none_or(|(_, previous)| previous != space)
+                })
+                .count();
+            assert_eq!(
+                probe.opens.get(),
+                switches,
+                "replay holds one generation and reopens it at every space switch"
+            );
+            assert_eq!(switches, plan.len() + INTERLEAVED_PENDING.len());
+        }
+
+        let replayed = INTERLEAVED_SPACES
+            .iter()
+            .map(|&number| ReplayedSpace::read(&fixture, number))
+            .collect::<Vec<_>>();
+        for (space, state) in replayed.iter().enumerate() {
+            assert_eq!(
+                *state,
+                ReplayedSpace::expected(space),
+                "space {} after restart",
+                INTERLEAVED_SPACES[space]
+            );
+        }
+
+        let stores = stores_of(&fixture);
+        let (report, _, proof) = ReconciledSpaceWal::reconcile(
+            &mut arena,
+            fixture.layout.clone(),
+            SHARD,
+            &stores,
+            Some(fixture.custody.clone()),
+            REPAIR_CAPACITY,
+        )
+        .unwrap();
+        assert_eq!(report.unwrap().next_lsn - 1, plan.len() as u64);
+        assert_eq!(proof.through(), Lsn(plan.len() as u64));
+        drop((proof, stores));
+        for (space, &number) in INTERLEAVED_SPACES.iter().enumerate() {
+            assert_eq!(
+                ReplayedSpace::read(&fixture, number),
+                replayed[space],
+                "a second restart applies nothing to space {number}"
             );
         }
     }

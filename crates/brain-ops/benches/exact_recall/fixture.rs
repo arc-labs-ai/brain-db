@@ -21,7 +21,7 @@ use brain_metadata::{
 };
 use brain_ops::write::{Phase, SpaceEncodeIntent, Write, WriteId};
 use brain_planner::executor::{
-    ProcessLexicalAnalyzer, ResidentSpaceRead, ResidentSpaceRecords, ResidentSpaceUse,
+    ProcessLexicalAnalyzer, ResidentSpaceRead, ResidentSpaceRecords, ResidentSpaceWrite,
 };
 use brain_storage::wal::Lsn;
 use brain_storage::{NamespaceCatalog, SpaceGenerationPaths, SpaceIdentity};
@@ -171,7 +171,7 @@ impl SeededSpace {
         };
 
         let (cue_rows, text_bytes) = seed(pin(), rows, with_frames, cache);
-        let resident = ResidentSpaceRecords::open(pin(), namespace, &catalog, cache, 1).unwrap();
+        let resident = ResidentSpaceRecords::open(pin(), namespace, &catalog, cache).unwrap();
         Self {
             _root: root,
             resident,
@@ -185,8 +185,9 @@ impl SeededSpace {
         }
     }
 
-    pub fn acquire(&self) -> ResidentSpaceUse {
-        self.resident.try_acquire(self.identity).unwrap()
+    /// The generation's single writer, as a committing ENCODE holds it.
+    pub fn write(&self) -> ResidentSpaceWrite {
+        self.resident.try_write(self.identity).unwrap()
     }
 
     /// One reader of the generation, as RECALL reads it.
@@ -197,7 +198,7 @@ impl SeededSpace {
     /// Commits one new ENCODE through the production commit path, so the
     /// space has taken a write since the last RECALL. Each call uses a fresh
     /// LSN, request and memory slot, under the caller's held `operation`.
-    pub fn commit_encode(&self, operation: &ResidentSpaceUse) {
+    pub fn commit_encode(&self, operation: &ResidentSpaceWrite) {
         let step = self.next_commit.get();
         self.next_commit.set(step + 1);
         let slot = self.rows + step;
@@ -231,6 +232,7 @@ impl SeededSpace {
         let payload =
             brain_ops::writer::wal_map::space_encode_to_wal_payload(&intent, &keys).unwrap();
         operation
+            .resident()
             .commit_encode(self.active, Lsn(step), &payload, &keys)
             .unwrap();
     }

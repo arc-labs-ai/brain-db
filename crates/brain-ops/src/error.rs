@@ -741,11 +741,9 @@ mod tests {
     /// sends with a retry hint; any other records refusal keeps its own code.
     #[test]
     fn space_admission_refusal_is_backpressure() {
-        use brain_planner::executor::{SpaceAccessError, SpaceUsePermitError};
+        use brain_planner::executor::SpaceAccessError;
 
         for busy in [
-            ResidentSpaceRecordsError::Admission(SpaceUsePermitError::AtCapacity),
-            ResidentSpaceRecordsError::Admission(SpaceUsePermitError::Draining),
             ResidentSpaceRecordsError::Access(SpaceAccessError::ReadersAtCapacity),
             ResidentSpaceRecordsError::Access(SpaceAccessError::WriterHeld),
             ResidentSpaceRecordsError::Access(SpaceAccessError::Draining),
@@ -765,7 +763,7 @@ mod tests {
             assert_eq!(error.to_string(), "overloaded: space owner is busy");
         }
         let fault = OpError::space_records(
-            ResidentSpaceRecordsError::Admission(SpaceUsePermitError::WrongGeneration),
+            ResidentSpaceRecordsError::Access(SpaceAccessError::WrongGeneration),
             OpError::RecallRecords,
         );
         assert!(matches!(fault, OpError::RecallRecords(_)), "{fault:?}");

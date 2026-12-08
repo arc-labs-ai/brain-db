@@ -20,6 +20,8 @@ pub struct RegistryMetrics {
     cold_opens: AtomicU64,
     evictions: AtomicU64,
     slot_faults: AtomicU64,
+    retirements: AtomicU64,
+    retire_aborts: AtomicU64,
     queue_full: AtomicU64,
     queue_deadline: AtomicU64,
     residency_full: AtomicU64,
@@ -40,6 +42,18 @@ impl RegistryMetrics {
 
     pub fn slot_fault(&self) {
         self.slot_faults.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A space's generation was erased and its slot left the registry.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub fn retirement(&self) {
+        self.retirements.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A SPACE_DELETE that never became durable returned its slot to ready.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub fn retire_abort(&self) {
+        self.retire_aborts.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn backpressure(&self, cause: BackpressureCause) {
@@ -74,6 +88,8 @@ impl RegistryMetrics {
             cold_opens: self.cold_opens.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),
             slot_faults: self.slot_faults.load(Ordering::Relaxed),
+            retirements: self.retirements.load(Ordering::Relaxed),
+            retire_aborts: self.retire_aborts.load(Ordering::Relaxed),
             queue_full: self.queue_full.load(Ordering::Relaxed),
             queue_deadline: self.queue_deadline.load(Ordering::Relaxed),
             residency_full: self.residency_full.load(Ordering::Relaxed),
@@ -108,6 +124,7 @@ pub struct SlotCensus {
     faulted: u64,
     repair_faulted: u64,
     closing: u64,
+    retiring: u64,
     max_lane_depth: u64,
     max_service_ewma_us: u64,
     max_append_ewma_us: u64,
@@ -124,6 +141,7 @@ impl SlotCensus {
             SlotPhase::Faulted => &mut self.faulted,
             SlotPhase::RepairFaulted => &mut self.repair_faulted,
             SlotPhase::Closing => &mut self.closing,
+            SlotPhase::Retiring => &mut self.retiring,
         };
         *bucket += 1;
         let queued = u64::try_from(lane.queued).unwrap_or(u64::MAX);
@@ -159,6 +177,8 @@ pub struct RegistryReport {
     cold_opens: u64,
     evictions: u64,
     slot_faults: u64,
+    retirements: u64,
+    retire_aborts: u64,
     queue_full: u64,
     queue_deadline: u64,
     residency_full: u64,
@@ -181,6 +201,7 @@ macro_rules! registry_event {
             faulted = census.faulted,
             repair_faulted = census.repair_faulted,
             closing = census.closing,
+            retiring = census.retiring,
             reserved_bytes = census.reserved_bytes,
             max_lane_depth = census.max_lane_depth,
             service_ewma_us = census.max_service_ewma_us,
@@ -188,6 +209,8 @@ macro_rules! registry_event {
             cold_opens = report.cold_opens,
             evictions = report.evictions,
             slot_faults = report.slot_faults,
+            retirements = report.retirements,
+            retire_aborts = report.retire_aborts,
             backpressure_queue_full = report.queue_full,
             backpressure_queue_deadline = report.queue_deadline,
             backpressure_residency_full = report.residency_full,
@@ -275,6 +298,9 @@ mod tests {
         metrics.cold_open();
         metrics.eviction();
         metrics.slot_fault();
+        metrics.retirement();
+        metrics.retire_abort();
+        metrics.retire_abort();
         metrics.backpressure(BackpressureCause::QueueFull);
         metrics.backpressure(BackpressureCause::QueueFull);
         metrics.backpressure(BackpressureCause::QueueDeadline);
@@ -292,6 +318,8 @@ mod tests {
         assert_eq!(report.cold_opens, 2);
         assert_eq!(report.evictions, 1);
         assert_eq!(report.slot_faults, 1);
+        assert_eq!(report.retirements, 1);
+        assert_eq!(report.retire_aborts, 2);
         assert_eq!(report.queue_full, 2);
         assert_eq!(report.queue_deadline, 1);
         assert_eq!(report.residency_full, 1);
@@ -310,12 +338,14 @@ mod tests {
         census.count(SlotPhase::Opening, load(0, 0, 0));
         census.count(SlotPhase::Faulted, load(0, 0, 0));
         census.count(SlotPhase::RepairFaulted, load(0, 0, 0));
+        census.count(SlotPhase::Retiring, load(0, 0, 0));
         census.reserve(4_096);
         census.reserve(1_024);
 
         assert_eq!(census.ready, 2);
         assert_eq!(census.opening, 1);
-        assert_eq!(census.faulted(), 2);
+        assert_eq!(census.faulted(), 2, "a retiring slot is not faulted");
+        assert_eq!(census.retiring, 1);
         assert_eq!(census.max_lane_depth, 3);
         assert_eq!(census.max_service_ewma_us, 1_500);
         assert_eq!(census.max_append_ewma_us, 400);
@@ -326,6 +356,7 @@ mod tests {
     fn clean_shutdown_logs_one_info_line_with_numeric_fields() {
         let mut census = SlotCensus::default();
         census.count(SlotPhase::Ready, load(2, 750, 300));
+        census.count(SlotPhase::Retiring, load(0, 0, 0));
         census.reserve(8_192);
         let report = busy_registry().report(census);
 
@@ -338,6 +369,9 @@ mod tests {
         assert_eq!(fields["message"], "space registry closed");
         assert_eq!(fields["ready"], 1);
         assert_eq!(fields["faulted"], 0);
+        assert_eq!(fields["retiring"], 1);
+        assert_eq!(fields["retirements"], 1);
+        assert_eq!(fields["retire_aborts"], 2);
         assert_eq!(fields["reserved_bytes"], 8_192);
         assert_eq!(fields["max_lane_depth"], 2);
         assert_eq!(fields["service_ewma_us"], 750);

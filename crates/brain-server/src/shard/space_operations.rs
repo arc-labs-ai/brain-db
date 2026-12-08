@@ -40,6 +40,8 @@ mod backlog;
 mod create;
 mod custody;
 mod derivation;
+mod derived_index;
+mod derived_reads;
 mod encode;
 mod errors;
 mod payload_keys;

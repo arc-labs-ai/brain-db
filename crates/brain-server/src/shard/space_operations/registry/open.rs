@@ -149,6 +149,7 @@ pub fn open_slot(
             binding,
             records,
             Arc::new(keys),
+            store,
             applied_lsn,
         ),
     })
@@ -215,7 +216,7 @@ fn open_records(
     let catalog = source.stores.catalog();
     let Selected { placement, pin, .. } = selected;
     let Some(proof) = &source.reconciled else {
-        return ResidentSpaceRecords::open_with_readers(pin, namespace, catalog, store, 1, readers)
+        return ResidentSpaceRecords::open_with_readers(pin, namespace, catalog, store, readers)
             .map_err(|error| unavailable(error).into());
     };
     let journal = proof.journal(&source.stores).map_err(repair_fault)?;
@@ -230,7 +231,7 @@ fn open_records(
         }
     }
     let records =
-        match ResidentSpaceRecords::open_with_readers(pin, namespace, catalog, store, 1, readers) {
+        match ResidentSpaceRecords::open_with_readers(pin, namespace, catalog, store, readers) {
             Ok(records) => records,
             Err(ResidentSpaceRecordsError::Records(SpaceRecordsError::RepairRequired)) => {
                 let persisted = journal
@@ -246,7 +247,6 @@ fn open_records(
                     namespace,
                     catalog,
                     store,
-                    1,
                     readers,
                 )
                 .map_err(repair_fault)?

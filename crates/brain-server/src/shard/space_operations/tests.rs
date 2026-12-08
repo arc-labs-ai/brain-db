@@ -266,13 +266,12 @@ impl Fixture {
             self.namespace,
             self.stores.catalog(),
             CACHE,
-            1,
         )
         .unwrap();
         assert_eq!(resident.identity(), identity);
-        let operation = resident.try_acquire(identity).unwrap();
+        let operation = resident.try_write(identity).unwrap();
         let keys = GenerationRootKeys::new(identity, &mut keystore, &ring).unwrap();
-        read(&operation, &keys, binding)
+        read(operation.resident(), &keys, binding)
     }
 }
 
@@ -2556,6 +2555,7 @@ async fn assert_space_faulted(fixture: &Fixture, owner: &Arc<SpaceOperations>, r
     ));
 }
 
+mod derived_reads;
 mod isolation;
 
 mod derivation {
@@ -2570,11 +2570,11 @@ mod derivation {
         fixture.caller(identity, Some(SubjectId::from_bytes(SUBJECT)))
     }
 
-    fn target(fixture: &Fixture, identity: SpaceIdentity) -> SpaceDerivationTarget {
+    pub fn target(fixture: &Fixture, identity: SpaceIdentity) -> SpaceDerivationTarget {
         SpaceDerivationTarget::new(fixture.namespace, identity.space())
     }
 
-    async fn encode(
+    pub async fn encode(
         fixture: &Fixture,
         owner: &Arc<SpaceOperations>,
         drain: &flume::Receiver<WalAppendMessage>,
@@ -2655,7 +2655,7 @@ mod derivation {
             .collect()
     }
 
-    fn extracted_graph() -> DerivationSettlement {
+    pub fn extracted_graph() -> DerivationSettlement {
         let entity = brain_metadata::DerivedEntity::new(
             EntityId::new(),
             QualifiedName::parse("brain:Organization-unknown").unwrap(),
@@ -2949,7 +2949,7 @@ mod derivation {
             let cleared = owner
                 .submit(
                     first,
-                    super::super::derivation::HintClear,
+                    super::super::derivation::HintClear::of(brain_metadata::SpaceWork::Derivation),
                     JobClass::Background,
                     None,
                 )
@@ -2976,7 +2976,7 @@ mod derivation {
             let cleared = owner
                 .submit(
                     sibling,
-                    super::super::derivation::HintClear,
+                    super::super::derivation::HintClear::of(brain_metadata::SpaceWork::Derivation),
                     JobClass::Background,
                     None,
                 )
@@ -3127,6 +3127,388 @@ mod derivation {
         });
     }
 }
+
+/// Link batches and entity vectors as background writes of a space.
+mod links {
+    use super::derivation::{encode, extracted_graph, target};
+    use super::*;
+    use brain_metadata::{
+        link_queue, LinkStageOutcome, SimilarLink, SourceLinks, SpaceLinkBatch, SpaceLinkOutcome,
+    };
+    use brain_storage::wal::payload::SpaceLinkPayload;
+    use brain_workers::workers::SpaceDerivationPortError;
+
+    const BATCH: [u8; 16] = [0x4C; 16];
+
+    /// Memory 1 links to memory 2; memory 2 has nothing to link.
+    fn batch(fixture: &Fixture, id: [u8; 16], weight: f32) -> SpaceLinkBatch {
+        let linked = SourceLinks::new(
+            fixture.memory(1),
+            LinkStageOutcome::Linked,
+            vec![SimilarLink::new(fixture.memory(2), weight).unwrap()],
+            LinkStageOutcome::Empty,
+            None,
+        )
+        .unwrap();
+        let unlinked = SourceLinks::empty(fixture.memory(2)).unwrap();
+        SpaceLinkBatch::new(
+            fixture.first,
+            fixture.namespace,
+            id,
+            100,
+            vec![linked, unlinked],
+        )
+        .unwrap()
+    }
+
+    /// Two encoded memories of one subject at LSNs 1 and 2, both queued for
+    /// linking.
+    async fn seeded(
+        fixture: &Fixture,
+        owner: &Arc<SpaceOperations>,
+        drain: &flume::Receiver<WalAppendMessage>,
+    ) {
+        encode(fixture, owner, drain, 1, 1).await;
+        encode(fixture, owner, drain, 2, 2).await;
+        assert_eq!(
+            queued_links(fixture, owner).await,
+            [fixture.memory(1), fixture.memory(2)]
+        );
+    }
+
+    /// Commit `batch` once the background seat a just-answered write held
+    /// is free: a lane answers a write before its seat frees.
+    async fn commit_when_free(
+        owner: &Arc<SpaceOperations>,
+        target: SpaceDerivationTarget,
+        batch: SpaceLinkBatch,
+    ) -> Result<brain_metadata::SpaceLinkApplied, SpaceDerivationPortError> {
+        for _ in 0..100 {
+            match owner.clone().commit_links(target, batch.clone()).await {
+                Err(SpaceDerivationPortError::QueueFull { .. }) => {
+                    glommio::timer::sleep(Duration::from_millis(1)).await;
+                }
+                answered => return answered,
+            }
+        }
+        panic!("the background seat never freed");
+    }
+
+    async fn queued_links(fixture: &Fixture, owner: &Arc<SpaceOperations>) -> Vec<MemoryId> {
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        let read = owner.published(key, None).await.unwrap().read().unwrap();
+        read.records()
+            .with_scoped_snapshot(unavailable, |txn, _| {
+                link_queue(txn, 8).map_err(unavailable)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn links_batch_commits_with_one_wal_record() {
+        let fixture = Fixture::new();
+        run_on_shard(move || async move {
+            let (owner, drain) = fixture.owner();
+            seeded(&fixture, &owner, &drain).await;
+            let first = target(&fixture, fixture.first);
+            let commit = glommio::spawn_local(
+                owner
+                    .clone()
+                    .commit_links(first, batch(&fixture, BATCH, 0.9)),
+            );
+            let message = drain.recv_async().await.unwrap();
+            let [record] = message.records.as_slice() else {
+                panic!("a link batch issues one WAL record");
+            };
+            assert_eq!(record.kind, WalRecordKind::SpaceLink);
+            let payload = SpaceLinkPayload::from_wal_record(record).unwrap();
+            assert_eq!(payload.identity(), fixture.first);
+            assert_eq!(payload.batch(), BATCH);
+            assert_eq!(payload.body(), batch(&fixture, BATCH, 0.9).encode_body());
+            assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+            deliver(message, &owner, Lsn(3));
+
+            let applied = commit.await.unwrap();
+            let SpaceLinkOutcome::Applied(receipt) = applied.outcome() else {
+                panic!("a new batch applies: {:?}", applied.outcome());
+            };
+            assert_eq!(receipt.lsn(), Lsn(3));
+            assert_eq!((receipt.sources(), receipt.similar()), (2, 1));
+            let settled: Vec<_> = applied
+                .settlements()
+                .iter()
+                .map(|s| (s.source(), s.auto(), s.similar_written(), s.is_stale()))
+                .collect();
+            assert_eq!(
+                settled,
+                [
+                    (fixture.memory(1), LinkStageOutcome::Linked, 1, false),
+                    (fixture.memory(2), LinkStageOutcome::Empty, 0, false),
+                ]
+            );
+            assert_eq!(owner.watermark.load(), 3);
+            assert!(
+                queued_links(&fixture, &owner).await.is_empty(),
+                "the batch settles both sources' queue rows"
+            );
+
+            // The applied batch answers its receipt again without a record.
+            let repeat = commit_when_free(&owner, first, batch(&fixture, BATCH, 0.9))
+                .await
+                .unwrap();
+            assert!(
+                matches!(repeat.outcome(), SpaceLinkOutcome::ExactRepeat(r) if r.lsn() == Lsn(3)),
+                "{:?}",
+                repeat.outcome()
+            );
+            assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+            let conflict = commit_when_free(&owner, first, batch(&fixture, BATCH, 0.5))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&conflict, SpaceDerivationPortError::Refused(reason)
+                    if reason.contains("different content")),
+                "{conflict:?}"
+            );
+            assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+            owner.close().await;
+        });
+    }
+
+    #[test]
+    fn links_batch_of_another_generation_is_refused_without_a_record() {
+        let fixture = Fixture::new();
+        run_on_shard(move || async move {
+            let (owner, drain) = fixture.owner();
+            seeded(&fixture, &owner, &drain).await;
+            let sibling = target(&fixture, fixture.sibling);
+            let refused = owner
+                .clone()
+                .commit_links(sibling, batch(&fixture, BATCH, 0.9))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&refused, SpaceDerivationPortError::Refused(reason)
+                    if reason.contains("another generation")),
+                "{refused:?}"
+            );
+            assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+            owner.close().await;
+        });
+    }
+
+    /// A second derived-index write while one holds the space's background
+    /// seat is refused at once with the lane's retry estimate.
+    #[test]
+    fn links_full_queue_gives_queue_full() {
+        let fixture = Fixture::new();
+        run_on_shard(move || async move {
+            let (owner, drain) = fixture.owner();
+            seeded(&fixture, &owner, &drain).await;
+            let first = target(&fixture, fixture.first);
+            let held = glommio::spawn_local(
+                owner
+                    .clone()
+                    .commit_links(first, batch(&fixture, BATCH, 0.9)),
+            );
+            let message = drain.recv_async().await.unwrap();
+
+            let refused = owner
+                .clone()
+                .commit_links(first, batch(&fixture, [0x4D; 16], 0.9))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(refused, SpaceDerivationPortError::QueueFull { retry_after_ms } if retry_after_ms > 0),
+                "{refused:?}"
+            );
+            let refused = owner
+                .clone()
+                .commit_entity_vectors(first, Vec::new())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(refused, SpaceDerivationPortError::QueueFull { .. }),
+                "{refused:?}"
+            );
+            assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+
+            deliver(message, &owner, Lsn(3));
+            held.await.unwrap();
+            let next = {
+                let owner = owner.clone();
+                let next = batch(&fixture, [0x4D; 16], 0.9);
+                glommio::spawn_local(async move { commit_when_free(&owner, first, next).await })
+            };
+            let message = drain.recv_async().await.unwrap();
+            deliver(message, &owner, Lsn(4));
+            let applied = next.await.unwrap();
+            assert!(
+                applied.settlements().iter().all(|s| s.is_stale()),
+                "a batch admitted after the seat frees settles its already-linked sources as stale"
+            );
+            owner.close().await;
+        });
+    }
+
+    mod entity_vectors {
+        use super::*;
+        use brain_metadata::{
+            entity_embed_queue, entity_vector_rows, EmbedCandidate, EntityVectorSettlement,
+            RowScope, SpaceEntityVectorsOutcome,
+        };
+        use brain_storage::wal::payload::SpaceEntityVectorsPayload;
+
+        const MODEL: [u8; 16] = [0x3C; 16];
+        const ENTITY_VECTOR: [f32; brain_core::VECTOR_DIM] = [0.5; brain_core::VECTOR_DIM];
+
+        /// One encoded memory whose derivation created an entity, now queued
+        /// for a vector.
+        async fn queued_entity(
+            fixture: &Fixture,
+            owner: &Arc<SpaceOperations>,
+            drain: &flume::Receiver<WalAppendMessage>,
+        ) -> brain_metadata::EmbedRequest {
+            encode(fixture, owner, drain, 1, 1).await;
+            let first = target(fixture, fixture.first);
+            let commit = glommio::spawn_local(
+                owner
+                    .clone()
+                    .commit_derivations(first, vec![(fixture.memory(1), extracted_graph())]),
+            );
+            let message = drain.recv_async().await.unwrap();
+            deliver(message, owner, Lsn(2));
+            commit.await.unwrap();
+            let [EmbedCandidate::Embed(request)] = &embed_queue(fixture, owner).await[..] else {
+                panic!("the derived entity is queued with its spelling");
+            };
+            assert_eq!(request.spelling(), "Acme Corporation");
+            request.clone()
+        }
+
+        async fn embed_queue(
+            fixture: &Fixture,
+            owner: &Arc<SpaceOperations>,
+        ) -> Vec<EmbedCandidate> {
+            let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+            let read = owner.published(key, None).await.unwrap().read().unwrap();
+            read.records()
+                .with_scoped_snapshot(unavailable, |txn, _| {
+                    entity_embed_queue(txn, read.keys(), 16).map_err(unavailable)
+                })
+                .unwrap()
+        }
+
+        #[test]
+        fn entity_vectors_commit_with_one_wal_record_into_the_generation_frames() {
+            let fixture = Fixture::new();
+            run_on_shard(move || async move {
+                let (owner, drain) = fixture.owner();
+                let request = queued_entity(&fixture, &owner, &drain).await;
+                let entity = request.entity();
+                let entry = request.into_entry(MODEL, &ENTITY_VECTOR).unwrap();
+                let first = target(&fixture, fixture.first);
+                let commit =
+                    glommio::spawn_local(owner.clone().commit_entity_vectors(first, vec![entry]));
+                let message = drain.recv_async().await.unwrap();
+                let [record] = message.records.as_slice() else {
+                    panic!("an entity vector batch issues one WAL record");
+                };
+                assert_eq!(record.kind, WalRecordKind::SpaceEntityVectors);
+                let payload = SpaceEntityVectorsPayload::from_wal_record(record).unwrap();
+                assert_eq!(payload.identity(), fixture.first);
+                let plaintext: Vec<u8> = ENTITY_VECTOR
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect();
+                assert!(
+                    !payload
+                        .body()
+                        .windows(64)
+                        .any(|window| plaintext.starts_with(window)),
+                    "the record carries no plaintext vector"
+                );
+                assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+                deliver(message, &owner, Lsn(3));
+
+                let applied = commit.await.unwrap();
+                let SpaceEntityVectorsOutcome::Applied(receipt) = applied.outcome() else {
+                    panic!("a new batch applies: {:?}", applied.outcome());
+                };
+                assert_eq!(receipt.lsn(), Lsn(3));
+                assert_eq!(
+                    applied.settlements(),
+                    [(entity, EntityVectorSettlement::Stored)]
+                );
+                assert_eq!(owner.watermark.load(), 3);
+                assert!(embed_queue(&fixture, &owner).await.is_empty());
+                owner.close().await;
+
+                // A cold open reads the vector from the held generation's frames.
+                let control = fixture.stores.get(fixture.namespace).unwrap();
+                let (_, mut keystore, ring) = fixture
+                    .keys
+                    .open_generation_custody_existing(&fixture.paths)
+                    .unwrap()
+                    .into_parts();
+                let selected = select_active_space(
+                    &control,
+                    fixture.stores.catalog(),
+                    fixture.namespace,
+                    fixture.first.space(),
+                    &mut keystore,
+                    &ring,
+                    NonZeroU64::MIN,
+                )
+                .unwrap();
+                let PlacementState::Active(evidence) = selected.placement().state() else {
+                    panic!("a published space has an active placement");
+                };
+                let binding = GenerationBindingId::from_bytes(evidence.key_binding()).unwrap();
+                let (db, pin) = selected.pin().unwrap().open_clean_pinned(CACHE).unwrap();
+                let frames = pin.generation().frame_paths().unwrap();
+                let root = GenerationRootKeys::new(fixture.first, &mut keystore, &ring).unwrap();
+                let keys = root.entity_keys(binding).unwrap();
+                let txn = db.read_txn().unwrap();
+                let page = entity_vector_rows(
+                    &txn,
+                    &frames,
+                    RowScope::new(fixture.namespace, fixture.first.space()),
+                    &keys,
+                    None,
+                    8,
+                )
+                .unwrap();
+                let [row] = page.rows.as_slice() else {
+                    panic!("one stored vector: {:?}", page.rows);
+                };
+                assert_eq!((row.entity, row.model_fp), (entity, MODEL));
+                assert_eq!(row.vector, ENTITY_VECTOR);
+            });
+        }
+
+        #[test]
+        fn entity_vectors_of_no_entry_are_refused_without_a_record() {
+            let fixture = Fixture::new();
+            run_on_shard(move || async move {
+                let (owner, drain) = fixture.owner();
+                encode(&fixture, &owner, &drain, 1, 1).await;
+                let refused = owner
+                    .clone()
+                    .commit_entity_vectors(target(&fixture, fixture.first), Vec::new())
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(&refused, SpaceDerivationPortError::Refused(_)),
+                    "{refused:?}"
+                );
+                assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+                owner.close().await;
+            });
+        }
+    }
+}
+
 struct TxnForgetHarness {
     fixture: Fixture,
     owner: Arc<SpaceOperations>,

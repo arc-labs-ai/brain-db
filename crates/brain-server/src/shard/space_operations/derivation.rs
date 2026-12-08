@@ -92,10 +92,18 @@ pub struct PendingDerivations {
     answers: Vec<MemberAnswer>,
 }
 
-/// Clears the space's derivation hint when its queue is empty. Answers
-/// whether the hint was cleared: a write that queued a memory since the
-/// caller saw the queue empty keeps it.
-pub struct HintClear;
+/// Clears the space's hint of one kind of work when that work's queue is
+/// empty. Answers whether the hint was cleared: a write that queued work
+/// since the caller saw the queue empty keeps it.
+pub struct HintClear {
+    kind: SpaceWork,
+}
+
+impl HintClear {
+    pub fn of(kind: SpaceWork) -> Self {
+        Self { kind }
+    }
+}
 
 /// The members of one staged derivation record, in record order.
 struct PendingRecord {
@@ -194,28 +202,7 @@ impl SpaceOperations {
         self: Arc<Self>,
         limit: NonZeroUsize,
     ) -> Result<Vec<SpaceDerivationTarget>, SpaceDerivationPortError> {
-        if !self.hints.list(SpaceWork::Derivation).loaded() {
-            let operations = Arc::clone(&self);
-            glommio::executor()
-                .spawn_blocking(move || {
-                    operations
-                        .hints
-                        .load(&operations.stores, SpaceWork::Derivation)
-                })
-                .await
-                .map_err(port_error)?;
-        }
-        let marked = self.hints.list(SpaceWork::Derivation);
-        let (resident, cold): (Vec<SlotKey>, Vec<SlotKey>) = marked
-            .spaces()
-            .iter()
-            .partition(|key| self.registry.resident(**key).is_some());
-        Ok(resident
-            .into_iter()
-            .chain(cold)
-            .take(limit.get())
-            .map(|key| SpaceDerivationTarget::new(key.namespace(), key.space()))
-            .collect())
+        self.hinted_targets(SpaceWork::Derivation, limit).await
     }
 
     /// At most `limit` queued memories of the target's generation, with their
@@ -241,7 +228,12 @@ impl SpaceOperations {
             return Ok(inputs);
         }
         match self
-            .submit(key, HintClear, JobClass::Background, None)
+            .submit(
+                key,
+                HintClear::of(SpaceWork::Derivation),
+                JobClass::Background,
+                None,
+            )
             .await
         {
             Ok(_) => Ok(Vec::new()),
@@ -278,9 +270,9 @@ impl SpaceOperations {
         }
     }
 
-    /// How the extractor hears a refused derivation read or write. A space
-    /// that no longer exists loses its pending hint and backlog.
-    async fn port_refusal(
+    /// How a worker hears a refused read or write of its space. A space that
+    /// no longer exists loses its hints and derivation backlog.
+    pub async fn port_refusal(
         self: &Arc<Self>,
         target: SpaceDerivationTarget,
         error: OpError,
@@ -347,13 +339,16 @@ impl SpaceOperations {
         Ok(inputs)
     }
 
-    /// Drop the hint and backlog of a space that no longer exists. Blocking.
+    /// Drop every hint and the backlog of a space that no longer exists.
+    /// Blocking.
     fn forget_target(&self, target: SpaceDerivationTarget, gone: &OpError) {
         match SlotKey::new(target.namespace(), target.space()) {
             Ok(key) => {
-                let observation = self.hints.observe(key, SpaceWork::Derivation);
-                if let Err(clear) = self.hints.clear(&self.stores, observation) {
-                    tracing::debug!(error = %clear, "pending hint of a removed space was not cleared");
+                for kind in SpaceWork::ALL {
+                    let observation = self.hints.observe(key, kind);
+                    if let Err(clear) = self.hints.clear(&self.stores, observation) {
+                        tracing::debug!(error = %clear, "pending hint of a removed space was not cleared");
+                    }
                 }
             }
             Err(error) => {
@@ -504,6 +499,9 @@ impl GraphWrite {
                 .into(),
                 RecordError::Stage(error) => error,
             })?;
+        if queues_entities(std::slice::from_ref(&derivation)) {
+            ctx.mark_entity_vectors()?;
+        }
         Ok(Stage::Append {
             record,
             pending: PendingGraph {
@@ -651,6 +649,9 @@ impl DerivationBatch {
             }
             Err(RecordError::Stage(error)) => return Err(error),
         };
+        if queues_entities(&recorded) {
+            ctx.mark_entity_vectors()?;
+        }
         Ok(Stage::Append {
             record,
             pending: PendingDerivations {
@@ -695,18 +696,50 @@ impl PendingDerivations {
 }
 
 impl HintClear {
-    /// Observe the hint, then re-read the queue under the space's writer and
+    /// Observe the hint, then re-read its queue under the space's writer and
     /// clear the hint only when the queue is still empty and no mark came
-    /// since the observation.
+    /// since the observation. A cleared derivation hint also clears the
+    /// space's derivation backlog.
     pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<bool, std::convert::Infallible> {
-        let observation = ctx.observe_derivation();
-        let cleared = match ctx.records().derivation_queue(1) {
-            Ok(queued) if queued.is_empty() => ctx.clear_derivation_hint(observation),
-            Ok(_) => Ok(false),
-            Err(error) => Err(unavailable(error)),
+        let observation = ctx.observe_hint(self.kind);
+        let cleared = match queue_empty(ctx.records(), self.kind) {
+            Ok(true) => ctx.clear_hint(observation),
+            Ok(false) => Ok(false),
+            Err(error) => Err(error),
         };
+        if self.kind == SpaceWork::Derivation && matches!(cleared, Ok(true)) {
+            ctx.clear_backlog();
+        }
         Stage::Answer(cleared)
     }
+}
+
+/// Whether the generation holds no queued work of `kind`.
+fn queue_empty(records: &ResidentSpaceUse, kind: SpaceWork) -> Result<bool, OpError> {
+    match kind {
+        SpaceWork::Derivation => records
+            .derivation_queue(1)
+            .map(|queued| queued.is_empty())
+            .map_err(unavailable),
+        SpaceWork::Links => records.with_scoped_snapshot(unavailable, |txn, _| {
+            brain_metadata::link_queue(txn, 1)
+                .map(|queued| queued.is_empty())
+                .map_err(unavailable)
+        }),
+        SpaceWork::EntityVectors => records.with_scoped_snapshot(unavailable, |txn, _| {
+            brain_metadata::entity_embed_queue_len(txn)
+                .map(|queued| queued == 0)
+                .map_err(unavailable)
+        }),
+    }
+}
+
+/// Whether applying `members` can queue entities for a vector: some member
+/// derives an entity.
+fn queues_entities(members: &[SpaceDerivation]) -> bool {
+    members.iter().any(|member| {
+        matches!(member.settlement(), DerivationSettlement::Graph(graph) if !graph.entities().is_empty())
+    })
 }
 
 impl PendingRecord {

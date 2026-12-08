@@ -14,16 +14,20 @@ use std::convert::Infallible;
 
 use brain_core::{NamespaceId, RequestId};
 use brain_crypto::GenerationBindingId;
-use brain_metadata::{GenerationReadKeys, SpaceEncodeReceipt, SpacePlacement, SpaceWork};
+use brain_metadata::{
+    GenerationReadKeys, SpaceEncodeReceipt, SpaceEntityVectorsApplied, SpaceLinkApplied,
+    SpacePlacement, SpaceWork,
+};
 use brain_ops::index::text_indexer::LexicalChange;
 use brain_ops::writer::WalSinkError;
 use brain_ops::{AdminRestoreOutcome, OpError};
 use brain_planner::executor::context::NamespaceStores;
-use brain_planner::executor::{ResidentSpaceRead, ResidentSpaceUse};
+use brain_planner::executor::{ResidentSpaceRead, ResidentSpaceUse, ResidentSpaceVectors};
 use brain_protocol::envelope::response::{MemoryFeedbackResponse, ResponseBody, TxnCommitResponse};
 use brain_protocol::StatementCreateResponse;
+use brain_storage::layout::SpacePaths;
 use brain_storage::wal::{Lsn, WalRecord};
-use brain_storage::SpaceIdentity;
+use brain_storage::{SpaceGenerationPaths, SpaceIdentity};
 use brain_workers::workers::SpaceDerivationTarget;
 
 use super::admin::{PendingRequeue, PendingRestore, RequeueWrite, RestoreWrite};
@@ -33,8 +37,9 @@ use super::derivation::{
     BatchAnswer, ClaimWrite, DerivationBatch, GraphWrite, HintClear, PendingClaim,
     PendingDerivations, PendingGraph,
 };
+use super::derived_index::{EntityVectorsWrite, LinkWrite, PendingEntityVectors, PendingLinks};
 use super::encode::{ContentHitWrite, EncodeWrite, PendingEncode};
-use super::errors::owner_faulted;
+use super::errors::{owner_faulted, unavailable};
 use super::now_unix_nanos;
 use super::registry::{
     HintObservation, LaneWork, PublishedRead, SlotKey, SlotRead, SpaceWorkHints,
@@ -92,6 +97,10 @@ pub enum SlotWrite {
     Restore(RestoreWrite, LaneReply<AdminRestoreOutcome>),
     /// An operator requeue of memories for derivation.
     Requeue(RequeueWrite, LaneReply<SpaceRequeueOutcome>),
+    /// A planned link batch: one record of similarity and temporal edges.
+    Links(LinkWrite, LaneReply<SpaceLinkApplied>),
+    /// A batch of entity vectors: one record of sealed vectors.
+    EntityVectors(EntityVectorsWrite, LaneReply<SpaceEntityVectorsApplied>),
 }
 
 impl SlotJob for EncodeWrite {
@@ -182,6 +191,22 @@ impl SlotJob for RequeueWrite {
     }
 }
 
+impl SlotJob for LinkWrite {
+    type Output = SpaceLinkApplied;
+
+    fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
+        SlotWrite::Links(self, reply)
+    }
+}
+
+impl SlotJob for EntityVectorsWrite {
+    type Output = SpaceEntityVectorsApplied;
+
+    fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
+        SlotWrite::EntityVectors(self, reply)
+    }
+}
+
 impl LaneWork for SlotWrite {
     /// The write never stages; a transaction stays open and retryable.
     fn refuse(self, refusal: OpError) {
@@ -197,6 +222,8 @@ impl LaneWork for SlotWrite {
             Self::Usage(_, reply) => reply.send(Err(refusal)),
             Self::Restore(_, reply) => reply.send(Err(refusal)),
             Self::Requeue(_, reply) => reply.send(Err(refusal)),
+            Self::Links(_, reply) => reply.send(Err(refusal)),
+            Self::EntityVectors(_, reply) => reply.send(Err(refusal)),
         }
     }
 }
@@ -294,40 +321,76 @@ impl<'s> LaneCtx<'s> {
         self.env.stores
     }
 
+    /// The generation's own directory, the root its vector frames live
+    /// under, as the shard catalog places it.
+    pub fn frame_paths(&self) -> Result<SpacePaths, OpError> {
+        let identity = self.identity();
+        let catalog = self.env.stores.catalog();
+        let namespace = catalog
+            .lookup(self.namespace())
+            .filter(|paths| paths.uuid() == identity.namespace())
+            .ok_or_else(|| unavailable("the shard catalog no longer places this namespace"))?;
+        let generation = SpaceGenerationPaths::new(catalog.shard_root(), &namespace, identity)
+            .map_err(unavailable)?;
+        Ok(SpacePaths {
+            root: generation.root().to_path_buf(),
+        })
+    }
+
     /// Re-measure this space's derivation queue after a write applied.
     pub fn measure_backlog(&self) {
         self.env.backlog.measure(self.namespace(), self.records);
     }
 
+    /// The generation's warm memory and entity vector indexes.
+    pub fn vectors(&self) -> &'s ResidentSpaceVectors {
+        self.published.vectors()
+    }
+
     /// Mark this space as holding memories awaiting derivation, durably,
     /// before the write that queues them reaches the WAL.
     pub fn mark_derivation(&mut self) -> Result<(), OpError> {
-        self.env.hints.mark(
-            self.env.stores,
-            self.key,
-            SpaceWork::Derivation,
-            now_unix_nanos()?,
-        )
+        self.mark(SpaceWork::Derivation)
     }
 
-    /// What this space's derivation hint is now. Take it before reading the
+    /// Mark this space as holding memories awaiting links, durably, before
+    /// the write that queues them reaches the WAL.
+    pub fn mark_links(&mut self) -> Result<(), OpError> {
+        self.mark(SpaceWork::Links)
+    }
+
+    /// Mark this space as holding entities awaiting a vector, durably, before
+    /// the derivation that queues them reaches the WAL.
+    pub fn mark_entity_vectors(&mut self) -> Result<(), OpError> {
+        self.mark(SpaceWork::EntityVectors)
+    }
+
+    fn mark(&mut self, kind: SpaceWork) -> Result<(), OpError> {
+        self.env
+            .hints
+            .mark(self.env.stores, self.key, kind, now_unix_nanos()?)
+    }
+
+    /// What this space's `kind` hint is now. Take it before reading the
     /// queue a clear depends on.
-    pub fn observe_derivation(&self) -> HintObservation {
-        self.env.hints.observe(self.key, SpaceWork::Derivation)
+    pub fn observe_hint(&self, kind: SpaceWork) -> HintObservation {
+        self.env.hints.observe(self.key, kind)
     }
 
-    /// Clear the derivation hint `observation` saw, and this space's backlog,
-    /// after the queue read since was empty. Returns `false`, clearing
-    /// nothing, when the space was marked since.
-    pub fn clear_derivation_hint(&mut self, observation: HintObservation) -> Result<bool, OpError> {
-        if !self.env.hints.clear(self.env.stores, observation)? {
-            return Ok(false);
-        }
+    /// Clear the hint `observation` saw after the queue read since was
+    /// empty. Returns `false`, clearing nothing, when the space was marked
+    /// since.
+    pub fn clear_hint(&mut self, observation: HintObservation) -> Result<bool, OpError> {
+        self.env.hints.clear(self.env.stores, observation)
+    }
+
+    /// Forget this space's derivation backlog once its derivation hint
+    /// cleared.
+    pub fn clear_backlog(&mut self) {
         self.env.backlog.clear(SpaceDerivationTarget::new(
             self.namespace(),
             self.identity().space(),
         ));
-        Ok(true)
     }
 }
 
@@ -473,6 +536,14 @@ enum Reply {
         LaneReply<SpaceRequeueOutcome>,
         Result<SpaceRequeueOutcome, OpError>,
     ),
+    Links(
+        LaneReply<SpaceLinkApplied>,
+        Result<SpaceLinkApplied, OpError>,
+    ),
+    EntityVectors(
+        LaneReply<SpaceEntityVectorsApplied>,
+        Result<SpaceEntityVectorsApplied, OpError>,
+    ),
 }
 
 impl Answer {
@@ -489,6 +560,8 @@ impl Answer {
             Reply::Usage(reply, result) => reply.send(result),
             Reply::Restore(reply, result) => reply.send(result),
             Reply::Requeue(reply, result) => reply.send(result),
+            Reply::Links(reply, result) => reply.send(result),
+            Reply::EntityVectors(reply, result) => reply.send(result),
         }
     }
 }
@@ -518,6 +591,11 @@ pub enum PendingWrite {
     Usage(Box<PendingUsage>, LaneReply<MemoryFeedbackResponse>),
     Restore(Box<PendingRestore>, LaneReply<AdminRestoreOutcome>),
     Requeue(Box<PendingRequeue>, LaneReply<SpaceRequeueOutcome>),
+    Links(Box<PendingLinks>, LaneReply<SpaceLinkApplied>),
+    EntityVectors(
+        Box<PendingEntityVectors>,
+        LaneReply<SpaceEntityVectorsApplied>,
+    ),
 }
 
 /// A finished write: its effect on the space and its caller's answer.
@@ -596,6 +674,17 @@ pub fn stage(ctx: &mut LaneCtx<'_>, write: SlotWrite) -> Staged {
                 PendingWrite::Requeue(Box::new(pending), reply)
             })
         }
+        SlotWrite::Links(job, reply) => {
+            attach(job.stage(ctx), reply, Reply::Links, |pending, reply| {
+                PendingWrite::Links(Box::new(pending), reply)
+            })
+        }
+        SlotWrite::EntityVectors(job, reply) => attach(
+            job.stage(ctx),
+            reply,
+            Reply::EntityVectors,
+            |pending, reply| PendingWrite::EntityVectors(Box::new(pending), reply),
+        ),
     }
 }
 
@@ -679,6 +768,20 @@ pub fn finish(
             Finished {
                 effect,
                 answer: Answer(Reply::Requeue(reply, result)),
+            }
+        }
+        PendingWrite::Links(pending, reply) => {
+            let (effect, result) = pending.finish(ctx, outcome);
+            Finished {
+                effect,
+                answer: Answer(Reply::Links(reply, result)),
+            }
+        }
+        PendingWrite::EntityVectors(pending, reply) => {
+            let (effect, result) = pending.finish(ctx, outcome);
+            Finished {
+                effect,
+                answer: Answer(Reply::EntityVectors(reply, result)),
             }
         }
     }

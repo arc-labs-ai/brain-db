@@ -11,7 +11,8 @@ use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 const WORK_PENDING: TableDefinition<[u8; 16], [u8; HINT_LEN]> =
     TableDefinition::new("__space_work_pending");
-const HINT_LEN: usize = 1 + 8 + 8 + 8;
+const KINDS: usize = SpaceWork::ALL.len();
+const HINT_LEN: usize = 1 + 8 * KINDS + 8;
 
 /// A kind of queued work a space generation can hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -20,15 +21,22 @@ pub enum SpaceWork {
     Derivation,
     /// Memories waiting for derived similarity and temporal edges.
     Links,
+    /// Entities waiting for an embedding of their canonical name.
+    EntityVectors,
 }
 
 impl SpaceWork {
-    pub const ALL: [SpaceWork; 2] = [SpaceWork::Derivation, SpaceWork::Links];
+    pub const ALL: [SpaceWork; 3] = [
+        SpaceWork::Derivation,
+        SpaceWork::Links,
+        SpaceWork::EntityVectors,
+    ];
 
     const fn bit(self) -> u8 {
         match self {
             SpaceWork::Derivation => 1 << 0,
             SpaceWork::Links => 1 << 1,
+            SpaceWork::EntityVectors => 1 << 2,
         }
     }
 
@@ -36,11 +44,14 @@ impl SpaceWork {
         match self {
             SpaceWork::Derivation => 0,
             SpaceWork::Links => 1,
+            SpaceWork::EntityVectors => 2,
         }
     }
 }
 
-const KNOWN_BITS: u8 = SpaceWork::Derivation.bit() | SpaceWork::Links.bit();
+const KNOWN_BITS: u8 =
+    SpaceWork::Derivation.bit() | SpaceWork::Links.bit() | SpaceWork::EntityVectors.bit();
+const BACKLOG_AT: usize = 1 + 8 * KINDS;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SpaceWorkHintError {
@@ -58,14 +69,14 @@ pub enum SpaceWorkHintError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpaceWorkHint {
     pending: u8,
-    since: [u64; 2],
+    since: [u64; KINDS],
     derivation_backlog: u64,
 }
 
 impl SpaceWorkHint {
     const EMPTY: Self = Self {
         pending: 0,
-        since: [0; 2],
+        since: [0; KINDS],
         derivation_backlog: 0,
     };
 
@@ -115,9 +126,11 @@ impl SpaceWorkHint {
     fn encode(&self) -> [u8; HINT_LEN] {
         let mut out = [0u8; HINT_LEN];
         out[0] = self.pending;
-        out[1..9].copy_from_slice(&self.since[0].to_be_bytes());
-        out[9..17].copy_from_slice(&self.since[1].to_be_bytes());
-        out[17..25].copy_from_slice(&self.derivation_backlog.to_be_bytes());
+        for (slot, since) in self.since.iter().enumerate() {
+            let at = 1 + 8 * slot;
+            out[at..at + 8].copy_from_slice(&since.to_be_bytes());
+        }
+        out[BACKLOG_AT..].copy_from_slice(&self.derivation_backlog.to_be_bytes());
         out
     }
 
@@ -129,8 +142,8 @@ impl SpaceWorkHint {
         };
         let hint = Self {
             pending: bytes[0],
-            since: [word(1), word(9)],
-            derivation_backlog: word(17),
+            since: std::array::from_fn(|slot| word(1 + 8 * slot)),
+            derivation_backlog: word(BACKLOG_AT),
         };
         let consistent = hint.pending != 0
             && hint.pending & !KNOWN_BITS == 0
@@ -437,6 +450,54 @@ mod tests {
     }
 
     #[test]
+    fn space_work_hint_entity_vectors_bit_is_independent_of_the_others() {
+        let (_dir, db) = db();
+        let (s, other) = (space(8), space(9));
+        write(&db, |txn| {
+            derivation_backlog_add(txn, s, 2, 3).unwrap();
+            work_pending_mark(txn, s, SpaceWork::Links, 4).unwrap();
+            assert!(work_pending_mark(txn, s, SpaceWork::EntityVectors, 5).unwrap());
+            assert!(!work_pending_mark(txn, s, SpaceWork::EntityVectors, 6).unwrap());
+            work_pending_mark(txn, other, SpaceWork::Links, 7).unwrap();
+        });
+        let hint = get(&db, s).unwrap();
+        assert_eq!(hint.pending_since(SpaceWork::Derivation), Some(3));
+        assert_eq!(hint.pending_since(SpaceWork::Links), Some(4));
+        assert_eq!(hint.pending_since(SpaceWork::EntityVectors), Some(5));
+        assert_eq!(hint.derivation_backlog(), 2);
+        assert_eq!(hint.kinds().collect::<Vec<_>>(), SpaceWork::ALL.to_vec());
+        assert_eq!(list(&db, Some(SpaceWork::EntityVectors)), vec![s]);
+
+        // Clearing the entity-vector bit keeps the others and their backlog.
+        assert!(write(&db, |txn| work_pending_clear(
+            txn,
+            s,
+            SpaceWork::EntityVectors
+        )
+        .unwrap()));
+        let hint = get(&db, s).unwrap();
+        assert!(!hint.is_pending(SpaceWork::EntityVectors));
+        assert_eq!(hint.pending_since(SpaceWork::Derivation), Some(3));
+        assert_eq!(hint.pending_since(SpaceWork::Links), Some(4));
+        assert_eq!(hint.derivation_backlog(), 2);
+        assert!(list(&db, Some(SpaceWork::EntityVectors)).is_empty());
+
+        // Clearing the others leaves only the entity-vector bit.
+        write(&db, |txn| {
+            work_pending_mark(txn, s, SpaceWork::EntityVectors, 8).unwrap();
+            work_pending_clear(txn, s, SpaceWork::Derivation).unwrap();
+            work_pending_clear(txn, s, SpaceWork::Links).unwrap();
+        });
+        let hint = get(&db, s).unwrap();
+        assert_eq!(
+            hint.kinds().collect::<Vec<_>>(),
+            vec![SpaceWork::EntityVectors]
+        );
+        assert_eq!(hint.pending_since(SpaceWork::EntityVectors), Some(8));
+        assert_eq!(hint.derivation_backlog(), 0);
+    }
+
+    #[test]
     fn space_work_hint_lists_per_bit_in_space_order_after_a_cursor() {
         let (_dir, db) = db();
         let (a, b, c) = (space(1), space(2), space(3));
@@ -526,7 +587,7 @@ mod tests {
         let (_dir, db) = db();
         let valid = SpaceWorkHint {
             pending: SpaceWork::Derivation.bit(),
-            since: [5, 0],
+            since: [5, 0, 0],
             derivation_backlog: 2,
         };
         let mut rows = vec![
@@ -535,25 +596,43 @@ mod tests {
             // A backlog without the derivation bit.
             SpaceWorkHint {
                 pending: SpaceWork::Links.bit(),
-                since: [0, 5],
+                since: [0, 5, 0],
                 derivation_backlog: 1,
             }
             .encode(),
             // A set bit with no instant.
             SpaceWorkHint {
                 pending: SpaceWork::Links.bit(),
-                since: [0, 0],
+                since: [0, 0, 0],
                 derivation_backlog: 0,
             }
             .encode(),
             // An instant for a clear bit.
             SpaceWorkHint {
                 pending: SpaceWork::Links.bit(),
-                since: [3, 5],
+                since: [3, 5, 0],
                 derivation_backlog: 0,
             }
             .encode(),
         ];
+        // An entity-vector instant without its bit.
+        rows.push(
+            SpaceWorkHint {
+                pending: SpaceWork::Links.bit(),
+                since: [0, 5, 9],
+                derivation_backlog: 0,
+            }
+            .encode(),
+        );
+        // The entity-vector bit with no instant.
+        rows.push(
+            SpaceWorkHint {
+                pending: SpaceWork::EntityVectors.bit(),
+                since: [0, 0, 0],
+                derivation_backlog: 0,
+            }
+            .encode(),
+        );
         let mut unknown = valid.encode();
         unknown[0] |= 1 << 7;
         rows.push(unknown);

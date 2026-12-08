@@ -75,8 +75,10 @@ pub mod llm_setup;
 pub mod rebuild;
 pub mod restore;
 pub mod snapshot_manifest;
+mod space_adapters;
 mod space_operations;
 mod space_recovery;
+mod space_retire;
 pub mod tantivy_recovery;
 pub mod tenant_embedder;
 pub mod worker_status;
@@ -128,8 +130,8 @@ use brain_workers::{
     CounterReconcileWorker, DecayWorker, DisabledCacheEvictionSource, DisabledSummarizer,
     EdgeScrubWorker, ExtractorKnobs, ExtractorWorker, GlommioClassifierOffload,
     HnswMaintenanceWorker, IdempotencyCleanupWorker, LiveWorkerIntervalPublisher, LlmCacheSweeper,
-    MetricsSnapshot, SlotReclamationWorker, SnapshotWorker, SpaceGraphWarmWorker, Summarizer,
-    WalRetentionWorker, Worker, WorkerConfig, WorkerKind, WorkerScheduler,
+    MetricsSnapshot, SlotReclamationWorker, SnapshotWorker, SpaceGraphWarmWorker, SpaceLinkWorker,
+    Summarizer, WalRetentionWorker, Worker, WorkerConfig, WorkerKind, WorkerScheduler,
 };
 
 use self::adapters::{
@@ -634,6 +636,9 @@ pub struct ShardSpawnConfig {
     /// [`FixtureKeySources`](brain_planner::executor::context::FixtureKeySources).
     key_sources: Option<Arc<dyn brain_planner::executor::context::NamespaceKeySources>>,
     generation_custody: Option<Arc<keys::KeystoreKeySources>>,
+    /// How exact-space memories are linked: the similarity and temporal
+    /// stages of `[workers.auto_edge]` and `[workers.temporal_edge]`.
+    space_link_policy: brain_metadata::SpaceLinkPolicy,
     #[cfg(feature = "wal-crash-test-hooks")]
     wal_sync_marker: Option<PathBuf>,
 }
@@ -1022,12 +1027,15 @@ impl ShardDeps {
     }
 }
 
-/// Refusal to construct a shard configuration with insufficient pending capacity.
+/// Refusal to construct a shard configuration.
 #[derive(Debug, thiserror::Error)]
 pub enum ShardSpawnConfigError {
     /// The pending buffer cannot hold a maximum-size transaction.
     #[error("hnsw.pending_capacity is {capacity} and must be >= {limit}")]
     PendingCapacityBelowTxnLimit { capacity: usize, limit: usize },
+    /// The edge sections do not form a space link policy.
+    #[error(transparent)]
+    SpaceLinkPolicy(#[from] crate::config::ConfigError),
 }
 
 /// Bounds the number of queued requests in a shard's request channel.
@@ -1083,6 +1091,9 @@ impl ShardSpawnConfig {
             // needs writes to land attaches a source explicitly.
             key_sources: None,
             generation_custody: None,
+            space_link_policy: crate::config::WorkersConfig::default()
+                .space_link_policy()
+                .expect("the default edge sections form a space link policy"),
             #[cfg(feature = "wal-crash-test-hooks")]
             wal_sync_marker: None,
         }
@@ -1244,6 +1255,7 @@ impl ShardSpawnConfig {
             embedding_identity: deps.embedding_identity,
             key_sources: deps.key_sources,
             generation_custody: None,
+            space_link_policy: cfg.workers.space_link_policy()?,
             #[cfg(feature = "wal-crash-test-hooks")]
             wal_sync_marker: None,
         })
@@ -3777,6 +3789,36 @@ impl RecoverySinks for ShardRecoverySinks {
             .apply_usage(&self.stores, lsn, record)
     }
 
+    fn apply_space_link(
+        &self,
+        lsn: brain_storage::wal::record::Lsn,
+        record: &brain_storage::wal::payload::SpaceLinkPayload,
+    ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        self.space
+            .as_ref()
+            .ok_or_else(|| {
+                brain_storage::recovery::MetadataSinkError::ScopeMismatch(
+                    "generation custody is unavailable during startup".into(),
+                )
+            })?
+            .apply_link(&self.stores, lsn, record)
+    }
+
+    fn apply_space_entity_vectors(
+        &self,
+        lsn: brain_storage::wal::record::Lsn,
+        record: &brain_storage::wal::payload::SpaceEntityVectorsPayload,
+    ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        self.space
+            .as_ref()
+            .ok_or_else(|| {
+                brain_storage::recovery::MetadataSinkError::ScopeMismatch(
+                    "generation custody is unavailable during startup".into(),
+                )
+            })?
+            .apply_entity_vectors(&self.stores, lsn, record)
+    }
+
     fn namespace_sink(
         &self,
         namespace: brain_core::NamespaceId,
@@ -4122,6 +4164,8 @@ impl WalReplyDisposition {
                     | WalRecordKind::SpaceClaim
                     | WalRecordKind::SpaceDerivation
                     | WalRecordKind::SpaceUsage
+                    | WalRecordKind::SpaceLink
+                    | WalRecordKind::SpaceEntityVectors
             ) {
                 disposition = Self::MustReplay;
             }
@@ -4573,6 +4617,7 @@ pub fn spawn_shard(
     let shard_root_for_closure = dir.clone();
     let stores_for_closure = stores.clone();
     let generation_custody = cfg.generation_custody.clone();
+    let space_link_policy = cfg.space_link_policy;
     let derivation_backlog = space_operations::SpaceDerivationBacklog::default();
     let derivation_backlog_for_closure = derivation_backlog.clone();
     // The executor reports WAL open errors and signals success when the shard is ready.
@@ -4992,6 +5037,7 @@ pub fn spawn_shard(
             // here. Not rebuilt: a second resolver over the same shard root
             // would re-open files this one already holds, which redb refuses.
             let stores = stores_for_closure;
+            let holds_generation_custody = generation_custody.is_some();
             let space_operations = space_operations::SpaceOperations::with_bounds(
                 stores.clone(),
                 generation_custody,
@@ -5733,6 +5779,19 @@ pub fn spawn_shard(
                     .expect("register AmbiguityResolverWorker");
             }
 
+            // Exact-space memories are linked whenever this shard holds
+            // generation custody: every queued memory settles its similarity
+            // and temporal stages, a disabled stage as `Empty`.
+            if holds_generation_custody {
+                let worker = SpaceLinkWorker::new(Rc::new(space_adapters::SpaceLinkAdapter::new(
+                    Arc::clone(&space_operations),
+                    space_link_policy,
+                )));
+                scheduler
+                    .register(Rc::new(worker), ops.clone())
+                    .expect("register SpaceLinkWorker");
+            }
+
             // Register the ExtractorWorker when its channel was
             // created above (i.e. when the extraction pipeline is enabled —
             // ≥1 tier on). The worker drains the writer's post-encode channel
@@ -5767,9 +5826,13 @@ pub fn spawn_shard(
                     })
                     .with_question_bridge(statement_question_hnsw_for_shard.clone());
                 // Exact-space memories drain through the shard's space owner.
-                extractor_worker = extractor_worker.with_space_derivation(Rc::new(
-                    space_operations::SpaceDerivationAdapter::new(Arc::clone(&space_operations)),
-                ));
+                extractor_worker = extractor_worker
+                    .with_space_derivation(Rc::new(space_operations::SpaceDerivationAdapter::new(
+                        Arc::clone(&space_operations),
+                    )))
+                    .with_space_entity_index(Rc::new(
+                        space_adapters::SpaceEntityIndexAdapter::new(Arc::clone(&space_operations)),
+                    ));
                 // Give the worker the deps to rebuild the registry live when a
                 // SCHEMA_UPLOAD declares a new extractor — no restart needed.
                 extractor_worker =
@@ -6516,13 +6579,19 @@ async fn shard_main_loop(
                                 ))
                             }
                             // A read of the caller's memories, claims or graph
-                            // is answered by the caller's exact generation.
+                            // is answered by the caller's exact generation; a
+                            // type-hinted ENTITY_RESOLVE the lexical tiers
+                            // cannot place continues with its embedding tier.
                             read if brain_ops::NativeSpaceRead::serves(&read) => {
                                 match brain_ops::NativeSpaceRead::prepare(&caller, read) {
-                                    Ok(read) => space_operations
-                                        .read_space(caller, read)
-                                        .await
-                                        .map(brain_ops::DispatchOutcome::single),
+                                    Ok(read) => space_adapters::read_space(
+                                        space_operations,
+                                        &ops,
+                                        caller,
+                                        read,
+                                    )
+                                    .await
+                                    .map(brain_ops::DispatchOutcome::single),
                                     Err(error) => Err(error),
                                 }
                             }
@@ -7216,6 +7285,8 @@ mod tests {
             WalRecordKind::SpaceClaim,
             WalRecordKind::SpaceDerivation,
             WalRecordKind::SpaceUsage,
+            WalRecordKind::SpaceLink,
+            WalRecordKind::SpaceEntityVectors,
         ] {
             let watermark = RedbCommittedWatermark::sealed_through(10);
             let (reply, receiver) = flume::bounded(1);

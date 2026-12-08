@@ -638,6 +638,7 @@ fn stage_intent(
         .with_effects(SpaceEncodeEffects::derivations(has_active_schema));
     let record = payload.wal_record();
     ctx.mark_derivation()?;
+    ctx.mark_links()?;
     Ok(Stage::Append {
         record,
         pending: PendingEncode {

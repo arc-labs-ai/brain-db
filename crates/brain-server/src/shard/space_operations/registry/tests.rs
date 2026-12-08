@@ -511,3 +511,232 @@ fn close_waits_for_reader_and_writer() {
     let (_, reopened) = open(&fixture, 4);
     assert_eq!(reopened.identity(), identity);
 }
+
+fn delete_request() -> brain_core::RequestId {
+    brain_core::RequestId(uuid::Uuid::from_bytes([0xD1; 16]))
+}
+
+fn is_space_not_found(error: &OpError) -> bool {
+    matches!(error, OpError::NotFound { what: "space", .. })
+}
+
+/// Close `generation` once nothing holds it, as a durable delete does.
+fn closed(mut generation: RetiringGeneration) -> RetiredGeneration {
+    for _ in 0..100 {
+        match generation.try_close() {
+            RetiringClose::Closed(retired) => return retired,
+            RetiringClose::Held(held) => generation = held,
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("a retiring generation nothing holds did not close");
+}
+
+#[test]
+fn retire_drains_a_held_reader_before_close_and_releases_the_charge() {
+    let fixture = Fixture::new(2);
+    run_on_shard(move || async move {
+        let (a, b) = (fixture.key(0), fixture.key(1));
+        let registry = fixture.registry(bounds(GIB, 16));
+        let published = registry
+            .published(a, within(Duration::from_secs(10)))
+            .await
+            .unwrap();
+        drop(
+            registry
+                .published(b, within(Duration::from_secs(10)))
+                .await
+                .unwrap(),
+        );
+        let reserved_by_two = summary(&registry)["reserved_bytes"].as_u64().unwrap();
+        let reader = published.read().unwrap();
+        let slot = registry.slot(a).unwrap();
+
+        let retirement = registry.begin_retire(&slot, delete_request()).unwrap();
+        assert_eq!(retirement.identity(), fixture.spaces[0]);
+        assert_eq!(retirement.request_id(), delete_request());
+        assert!(registry.is_retiring(a));
+        assert!(!registry.is_retiring(b));
+        assert!(registry.begin_retire(&slot, delete_request()).is_none());
+        assert!(registry.resident(a).is_none());
+        let refused = refusal(registry.published(a, within(Duration::from_secs(1))).await);
+        assert!(is_space_not_found(&refused), "{refused:?}");
+        let fields = summary(&registry);
+        assert_eq!(fields["retiring"], 1);
+        assert_eq!(fields["ready"], 1);
+
+        // The reader admitted before the delete still reads its generation.
+        drop(published);
+        let generation = registry.drain_retired(&slot).unwrap();
+        assert_eq!(generation.retirement(), retirement);
+        assert_eq!(
+            generation.custody().namespace(),
+            fixture.spaces[0].namespace()
+        );
+        assert!(registry.drain_retired(&slot).is_none());
+        assert!(
+            !registry.abort_retire(&slot),
+            "a durable delete cannot abort"
+        );
+        let RetiringClose::Held(generation) = generation.try_close() else {
+            panic!("a retiring generation closed under a held reader");
+        };
+        reader
+            .records()
+            .with_phase_snapshot(|error| error, |snapshot| snapshot.frontier())
+            .unwrap();
+        drop(reader);
+        let retired = closed(generation);
+        assert_eq!(retired.retirement(), retirement);
+        assert_eq!(retired.custody().namespace(), fixture.spaces[0].namespace());
+        assert!(
+            registry.is_retiring(a),
+            "the slot stays until it is removed"
+        );
+
+        registry.remove_retired(a, &slot, retired).unwrap();
+        assert!(registry.slot(a).is_none());
+        assert!(!registry.is_retiring(a));
+        assert!(
+            matches!(slot.begin_open(), OpenTurn::Retiring(_)),
+            "a caller still holding the removed slot is refused"
+        );
+        let fields = summary(&registry);
+        assert_eq!(fields["retiring"], 0);
+        assert_eq!(fields["retirements"], 1);
+        assert_eq!(fields["evictions"], 0);
+        let reserved_by_one = fields["reserved_bytes"].as_u64().unwrap();
+        assert!(
+            reserved_by_one < reserved_by_two,
+            "{reserved_by_one} >= {reserved_by_two}"
+        );
+        assert_eq!(registry.slot(b).unwrap().phase(), SlotPhase::Ready);
+    });
+}
+
+#[test]
+fn retire_keeps_the_slot_from_eviction() {
+    let fixture = Fixture::new(3);
+    run_on_shard(move || async move {
+        let (a, b, c) = (fixture.key(0), fixture.key(1), fixture.key(2));
+        let registry = fixture.registry(bounds(TWO_RESIDENT_SHARE, 15));
+        assert_eq!(registry.bounds.max_resident().get(), 2);
+        let long = Duration::from_secs(10);
+        drop(registry.published(a, within(long)).await.unwrap());
+        drop(registry.published(c, within(long)).await.unwrap());
+        let slot = registry.slot(a).unwrap();
+        registry.begin_retire(&slot, delete_request()).unwrap();
+        drop(slot);
+
+        // B needs room: only C is evictable.
+        let published_b = registry.published(b, within(long)).await.unwrap();
+        assert_eq!(published_b.identity(), fixture.spaces[1]);
+        assert!(registry.slot(c).is_none(), "C was evicted");
+        assert_eq!(registry.slot(a).unwrap().phase(), SlotPhase::Retiring);
+        assert_eq!(summary(&registry)["evictions"], 1);
+
+        // With A retiring and B in use, nothing is evictable.
+        let refused = refusal(
+            registry
+                .published(c, within(Duration::from_millis(60)))
+                .await,
+        );
+        assert!(is_residency_full(&refused), "{refused:?}");
+        assert_eq!(registry.slot(a).unwrap().phase(), SlotPhase::Retiring);
+    });
+}
+
+#[test]
+fn retire_abort_republishes_the_same_read() {
+    let fixture = Fixture::new(1);
+    run_on_shard(move || async move {
+        let a = fixture.key(0);
+        let registry = fixture.registry(bounds(GIB, 16));
+        let published = registry
+            .published(a, within(Duration::from_secs(10)))
+            .await
+            .unwrap();
+        let slot = registry.slot(a).unwrap();
+        assert!(
+            !registry.abort_retire(&slot),
+            "a ready slot has nothing to abort"
+        );
+
+        registry.begin_retire(&slot, delete_request()).unwrap();
+        assert!(registry.abort_retire(&slot));
+        assert!(!registry.is_retiring(a));
+        let again = registry
+            .published(a, within(Duration::from_secs(1)))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&again, &published));
+        let fields = summary(&registry);
+        assert_eq!(fields["retire_aborts"], 1);
+        assert_eq!(fields["retirements"], 0);
+        assert_eq!(fields["cold_opens"], 1);
+        drop(again.read().unwrap());
+    });
+}
+
+#[test]
+fn retire_staged_then_faulted_refuses_until_restart() {
+    let fixture = Fixture::new(1);
+    run_on_shard(move || async move {
+        let a = fixture.key(0);
+        let registry = fixture.registry(bounds(GIB, 16));
+        drop(
+            registry
+                .published(a, within(Duration::from_secs(10)))
+                .await
+                .unwrap(),
+        );
+        let slot = registry.slot(a).unwrap();
+        let retirement = registry.begin_retire(&slot, delete_request()).unwrap();
+
+        registry.fault_slot(
+            a,
+            &slot,
+            SlotFault::new(retirement.identity(), delete_request(), None),
+        );
+        assert_eq!(slot.phase(), SlotPhase::Faulted);
+        assert!(!registry.is_retiring(a));
+        assert!(registry.drain_retired(&slot).is_none());
+        let refused = refusal(registry.published(a, within(Duration::from_secs(1))).await);
+        assert!(!is_space_not_found(&refused), "{refused:?}");
+        assert_eq!(summary(&registry)["slot_faults"], 1);
+    });
+}
+
+#[test]
+fn retire_fault_after_close_releases_the_charge() {
+    let fixture = Fixture::new(1);
+    run_on_shard(move || async move {
+        let a = fixture.key(0);
+        let registry = fixture.registry(bounds(GIB, 16));
+        drop(
+            registry
+                .published(a, within(Duration::from_secs(10)))
+                .await
+                .unwrap(),
+        );
+        let slot = registry.slot(a).unwrap();
+        let retirement = registry.begin_retire(&slot, delete_request()).unwrap();
+        let retired = closed(registry.drain_retired(&slot).unwrap());
+
+        registry.fault_retired(
+            a,
+            &slot,
+            retired,
+            SlotFault::new(retirement.identity(), delete_request(), None),
+        );
+        assert_eq!(slot.phase(), SlotPhase::Faulted);
+        let fields = summary(&registry);
+        assert_eq!(fields["reserved_bytes"], 0);
+        assert_eq!(fields["slot_faults"], 1);
+        assert_eq!(fields["retirements"], 0);
+        assert!(registry
+            .published(a, within(Duration::from_secs(1)))
+            .await
+            .is_err());
+    });
+}

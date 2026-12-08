@@ -3795,14 +3795,6 @@ pub mod tests {
                 "storage for this namespace is temporarily unavailable; retry",
             ),
             (
-                ResidentSpaceRecordsError::Admission(
-                    brain_planner::executor::SpaceUsePermitError::AtCapacity,
-                )
-                .into(),
-                ErrorCode::Overloaded,
-                "overloaded: space owner is busy",
-            ),
-            (
                 ResidentSpaceRecordsError::Access(
                     brain_planner::executor::SpaceAccessError::WriterHeld,
                 )
@@ -4042,7 +4034,7 @@ pub mod tests {
             txn.commit().unwrap();
         }
         let pin = PublishedSpaceRecords::pin(&paths, active, snapshot).unwrap();
-        let resident = ResidentSpaceRecords::open(pin, namespace, &catalog, cache, 1).unwrap();
+        let resident = ResidentSpaceRecords::open(pin, namespace, &catalog, cache).unwrap();
         let permit = resident.try_read(scope).unwrap();
         (root, resident, permit)
     }

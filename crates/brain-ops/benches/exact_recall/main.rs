@@ -216,7 +216,7 @@ mod linux {
     fn run_arm(mode: Mode, space: &SeededSpace, samples: usize) {
         let (_root, fixture) = context(mode == Mode::Hybrid);
         let caller = caller(space);
-        let operation = space.acquire();
+        let operation = space.write();
         let reader = space.read();
         let recall = |trace: bool| {
             if mode == Mode::LexicalCold {

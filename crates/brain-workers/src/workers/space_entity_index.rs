@@ -105,18 +105,39 @@ impl EntityEmbedLoad {
     }
 }
 
-/// One embedded entity, to be sealed under `sealed_under`'s data key, or the
-/// space payload key when it is `None`.
+/// One embedded entity: the vector of `spelling`, its canonical name as
+/// loaded, to be sealed under `sealed_under`'s data key, or the space payload
+/// key when it is `None`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EntityVector {
     entity: EntityId,
+    spelling: String,
     sealed_under: Option<SubjectId>,
     vector: Box<[f32; VECTOR_DIM]>,
 }
 
 impl EntityVector {
+    pub fn new(
+        entity: EntityId,
+        spelling: String,
+        sealed_under: Option<SubjectId>,
+        vector: Box<[f32; VECTOR_DIM]>,
+    ) -> Self {
+        Self {
+            entity,
+            spelling,
+            sealed_under,
+            vector,
+        }
+    }
+
     pub fn entity(&self) -> EntityId {
         self.entity
+    }
+
+    /// The spelling the vector embeds. Tenant payload: never logged.
+    pub fn spelling(&self) -> &str {
+        &self.spelling
     }
 
     pub fn sealed_under(&self) -> Option<SubjectId> {
@@ -526,10 +547,13 @@ async fn drain_space(
             .candidates
             .into_iter()
             .zip(embedded.vectors)
-            .map(|(candidate, vector)| EntityVector {
-                entity: candidate.entity,
-                sealed_under: candidate.sealed_under,
-                vector: Box::new(vector),
+            .map(|(candidate, vector)| {
+                EntityVector::new(
+                    candidate.entity,
+                    candidate.spelling,
+                    candidate.sealed_under,
+                    Box::new(vector),
+                )
             })
             .collect();
         let count = vectors.len();
@@ -860,12 +884,13 @@ mod tests {
         assert_eq!(env.embedder.calls.get(), 3);
         assert!(env.embedder.namespaces.borrow().iter().all(|n| n == "acme"));
 
-        // Each vector carries its candidate's seal, its own embedding and the
-        // embedding model.
+        // Each vector carries its candidate's spelling and seal, its own
+        // embedding and the embedding model.
         for (target, model, vector) in env.port.committed.borrow().iter() {
             assert_eq!(*model, MODEL);
             let n = u64::from_be_bytes(vector.entity().to_bytes()[8..].try_into().unwrap());
             assert_eq!(*target, if n >= 100 { space_b() } else { space_a() });
+            assert_eq!(vector.spelling(), format!("entity {n}"));
             assert_eq!(
                 vector.sealed_under(),
                 (n % 2 == 0).then(|| SubjectId::from_bytes([n as u8; 16])),

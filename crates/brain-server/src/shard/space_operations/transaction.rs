@@ -289,6 +289,7 @@ fn claimed_members(
     )?;
     if !buffer.encodes.is_empty() {
         ctx.mark_derivation()?;
+        ctx.mark_links()?;
     }
     Ok(Some(ClaimedAppend {
         payload,

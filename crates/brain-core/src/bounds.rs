@@ -1031,6 +1031,22 @@ const SEGMENT_INDEX_SLOT_DIVISOR: u64 = 4;
 /// Descriptors a resident space's record store holds, outside its segments.
 const SLOT_STORE_FDS: usize = 1;
 
+/// Heap bytes one row of a resident space's warm vector index occupies: a
+/// `VECTOR_DIM`-lane `f32` vector, a 16-byte key, 16-byte partition and model
+/// tags, and the vector's norm.
+pub const WARM_VECTOR_ROW_BYTES: u64 = (crate::VECTOR_DIM * 4 + 16 + 16 + 16 + 4) as u64;
+
+/// The most rows one warm vector index holds, however large the slot: the
+/// rows an exact space scan admits.
+pub const MAX_WARM_VECTOR_ROWS: usize = 4096;
+
+/// The fewest rows one warm vector index holds: one warming step.
+pub const MIN_WARM_VECTOR_ROWS: usize = 512;
+
+/// Warm vector indexes one resident space holds: its memories and its
+/// entities.
+const WARM_VECTOR_INDEXES_PER_SLOT: u64 = 2;
+
 /// The fewest segment handles one resident space holds. With none, every
 /// frame read reopens its segment.
 const MIN_SEGMENT_HANDLES_PER_SLOT: usize = 1;
@@ -1193,6 +1209,7 @@ impl SpaceRegistryBounds {
                 .unwrap_or(NonZeroUsize::MIN),
             segment_index_bytes: nonzero_usize(self.segment_index_bytes_per_slot),
             read_keys: NonZeroUsize::new(self.read_keys_per_slot).unwrap_or(NonZeroUsize::MIN),
+            warm_vector_rows: warm_vector_rows(self.slot_cache_bytes),
         }
     }
 
@@ -1219,6 +1236,7 @@ pub struct SlotStoreBounds {
     segment_handles: NonZeroUsize,
     segment_index_bytes: NonZeroUsize,
     read_keys: NonZeroUsize,
+    warm_vector_rows: NonZeroUsize,
 }
 
 impl SlotStoreBounds {
@@ -1262,6 +1280,32 @@ impl SlotStoreBounds {
     pub fn read_keys(&self) -> NonZeroUsize {
         self.read_keys
     }
+
+    /// Rows each of the space's warm vector indexes holds at most. A space
+    /// with more vectors than this is served without a warm index.
+    #[must_use]
+    pub fn warm_vector_rows(&self) -> NonZeroUsize {
+        self.warm_vector_rows
+    }
+
+    /// Heap bytes the space's warm vector indexes occupy at most.
+    #[must_use]
+    pub fn warm_vector_bytes(&self) -> u64 {
+        WARM_VECTOR_INDEXES_PER_SLOT
+            .saturating_mul(self.warm_vector_rows.get() as u64)
+            .saturating_mul(WARM_VECTOR_ROW_BYTES)
+    }
+}
+
+/// Rows per warm vector index for a slot whose page cache is
+/// `slot_cache_bytes`: both indexes together fit one page cache's worth,
+/// between [`MIN_WARM_VECTOR_ROWS`] and [`MAX_WARM_VECTOR_ROWS`] rows each.
+fn warm_vector_rows(slot_cache_bytes: u64) -> NonZeroUsize {
+    let rows = slot_cache_bytes / WARM_VECTOR_INDEXES_PER_SLOT / WARM_VECTOR_ROW_BYTES;
+    let rows = usize::try_from(rows)
+        .unwrap_or(usize::MAX)
+        .clamp(MIN_WARM_VECTOR_ROWS, MAX_WARM_VECTOR_ROWS);
+    NonZeroUsize::new(rows).unwrap_or(NonZeroUsize::MIN)
 }
 
 impl Default for SlotStoreBounds {
@@ -2789,6 +2833,26 @@ mod tests {
             assert_eq!(SlotStoreBounds::for_machine(&machine), store);
             assert_eq!(space_registry_bounds(&machine, 1).slot_store(), store);
         }
+    }
+
+    #[test]
+    fn slot_store_warm_vector_rows_fit_one_page_cache_within_bounds() {
+        assert_eq!(WARM_VECTOR_ROW_BYTES, 4148);
+        let rows = |share| {
+            space_registry_at(share, 15)
+                .slot_store()
+                .warm_vector_rows()
+                .get()
+        };
+        assert_eq!(rows(0), MIN_WARM_VECTOR_ROWS);
+        assert_eq!(rows(GIB), (16 * MIB / 2 / WARM_VECTOR_ROW_BYTES) as usize);
+        assert_eq!(rows(GIB), 2022);
+        assert_eq!(rows(4 * GIB), MAX_WARM_VECTOR_ROWS);
+        assert_eq!(rows(u64::MAX), MAX_WARM_VECTOR_ROWS);
+        let store = space_registry_at(GIB, 15).slot_store();
+        assert!(store.warm_vector_bytes() <= store.page_cache_bytes().get() as u64);
+        let owner = store.with_page_cache_bytes(NonZeroUsize::MIN);
+        assert_eq!(owner.warm_vector_rows(), store.warm_vector_rows());
     }
 
     #[test]

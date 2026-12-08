@@ -8,18 +8,25 @@
 //! stays faulted until the shard restarts, because its generation lacks a
 //! synced write that only replay can apply. Every transition happens under
 //! the slot's state lock, which is never held across I/O or an `.await`.
+//!
+//! A SPACE_DELETE takes a ready slot to retiring: its read is withdrawn and
+//! it is never evicted. Until the delete is durable, aborting it republishes
+//! the same read; once durable, its generation is handed out to drain and be
+//! erased, and the slot never serves again.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwapOption;
+use brain_core::bounds::SlotStoreBounds;
 use brain_core::{NamespaceId, RequestId};
 use brain_crypto::GenerationBindingId;
 use brain_metadata::{GenerationReadKeys, SpacePlacement};
 use brain_ops::OpError;
 use brain_planner::executor::{
-    ResidentSpaceRead, ResidentSpaceRecords, ResidentSpaceRecordsError, SpaceAccessError,
+    ResidentSpaceRead, ResidentSpaceRecords, ResidentSpaceRecordsError, ResidentSpaceVectors,
+    SpaceAccessError,
 };
 use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
@@ -59,6 +66,25 @@ pub enum SlotState<K: SlotKind> {
     /// Evicted: its records are draining and its budget is held until they
     /// close.
     Closing,
+    /// A SPACE_DELETE holds the slot: no reader or job is admitted.
+    #[cfg_attr(not(test), expect(dead_code))]
+    Retiring {
+        retirement: SlotRetirement,
+        hold: RetiringHold<K>,
+    },
+}
+
+/// What a retiring slot still holds.
+#[cfg_attr(not(test), expect(dead_code))]
+pub enum RetiringHold<K: SlotKind> {
+    /// The delete is not yet durable; aborting it republishes `published`.
+    Staged {
+        ready: K::Ready,
+        published: Arc<K::Published>,
+    },
+    /// The delete is durable and its generation was handed out to drain and
+    /// be erased.
+    Drained,
 }
 
 impl<K: SlotKind> SlotState<K> {
@@ -70,6 +96,7 @@ impl<K: SlotKind> SlotState<K> {
             Self::Faulted(_) => SlotPhase::Faulted,
             Self::RepairFaulted { .. } => SlotPhase::RepairFaulted,
             Self::Closing => SlotPhase::Closing,
+            Self::Retiring { .. } => SlotPhase::Retiring,
         }
     }
 }
@@ -83,6 +110,26 @@ pub enum SlotPhase {
     Faulted,
     RepairFaulted,
     Closing,
+    Retiring,
+}
+
+/// The SPACE_DELETE retiring a slot: the generation it erases and the request
+/// that asked for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotRetirement {
+    identity: SpaceIdentity,
+    request_id: RequestId,
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl SlotRetirement {
+    pub fn identity(&self) -> SpaceIdentity {
+        self.identity
+    }
+
+    pub fn request_id(&self) -> RequestId {
+        self.request_id
+    }
 }
 
 /// The write that faulted a slot.
@@ -148,6 +195,8 @@ pub enum OpenTurn<K: SlotKind> {
     Faulted(SlotFault),
     RepairFaulted(String),
     Closing,
+    /// The space is being deleted.
+    Retiring(SlotRetirement),
 }
 
 impl<K: SlotKind> SpaceSlot<K> {
@@ -196,6 +245,7 @@ impl<K: SlotKind> SpaceSlot<K> {
             SlotState::Faulted(fault) => OpenTurn::Faulted(*fault),
             SlotState::RepairFaulted { detail } => OpenTurn::RepairFaulted(detail.clone()),
             SlotState::Closing => OpenTurn::Closing,
+            SlotState::Retiring { retirement, .. } => OpenTurn::Retiring(*retirement),
             SlotState::Cold => {
                 let (sender, done) = flume::bounded(0);
                 *state = SlotState::Opening { done };
@@ -230,27 +280,171 @@ impl<K: SlotKind> SpaceSlot<K> {
         }
     }
 
-    /// Fault a ready slot: withdraw its read and hand back its contents.
-    /// `None` when the slot is not ready; an earlier fault is kept.
-    pub fn fault(&self, fault: SlotFault) -> Option<K::Ready> {
-        self.leave_ready(SlotState::Faulted(fault))
+    /// Fault a ready slot, or one whose retirement is not yet durable:
+    /// withdraw its read and hand back its contents and the read it
+    /// published. `None` in any other state; an earlier fault is kept.
+    pub fn fault(&self, fault: SlotFault) -> Option<(K::Ready, Arc<K::Published>)> {
+        let mut state = self.state.lock();
+        let holds_contents = matches!(
+            *state,
+            SlotState::Ready { .. }
+                | SlotState::Retiring {
+                    hold: RetiringHold::Staged { .. },
+                    ..
+                }
+        );
+        if !holds_contents {
+            return None;
+        }
+        self.published.store(None);
+        match std::mem::replace(&mut *state, SlotState::Faulted(fault)) {
+            SlotState::Ready { ready, published }
+            | SlotState::Retiring {
+                hold: RetiringHold::Staged { ready, published },
+                ..
+            } => Some((ready, published)),
+            _ => None,
+        }
+    }
+
+    /// Fault a slot whose durable retirement could not finish erasing its
+    /// generation; only replay at restart completes it. `false` when the
+    /// slot's generation was not handed out to retire.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub fn fault_retired(&self, fault: SlotFault) -> bool {
+        let mut state = self.state.lock();
+        if !matches!(
+            *state,
+            SlotState::Retiring {
+                hold: RetiringHold::Drained,
+                ..
+            }
+        ) {
+            return false;
+        }
+        *state = SlotState::Faulted(fault);
+        true
     }
 
     /// Start closing a ready slot for eviction: withdraw its read and hand
-    /// back its contents to drain. A slot in any other state is never
-    /// evicted.
-    pub fn begin_close(&self) -> Option<K::Ready> {
-        self.leave_ready(SlotState::Closing)
-    }
-
-    fn leave_ready(&self, next: SlotState<K>) -> Option<K::Ready> {
+    /// back its contents and the read it published, to drain. A slot in any
+    /// other state is never evicted.
+    pub fn begin_close(&self) -> Option<(K::Ready, Arc<K::Published>)> {
         let mut state = self.state.lock();
         if !matches!(*state, SlotState::Ready { .. }) {
             return None;
         }
         self.published.store(None);
-        match std::mem::replace(&mut *state, next) {
-            SlotState::Ready { ready, .. } => Some(ready),
+        match std::mem::replace(&mut *state, SlotState::Closing) {
+            SlotState::Ready { ready, published } => Some((ready, published)),
+            _ => None,
+        }
+    }
+
+    /// Start retiring a ready slot for `request_id`'s SPACE_DELETE of the
+    /// generation `identity` names in its published read: withdraw the read
+    /// from new callers and keep the contents until the delete is durable or
+    /// aborted. A retiring slot is never evicted. `None` when the slot is not
+    /// ready.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub fn begin_retire(
+        &self,
+        request_id: RequestId,
+        identity: impl FnOnce(&K::Published) -> SpaceIdentity,
+    ) -> Option<SlotRetirement> {
+        let mut state = self.state.lock();
+        let SlotState::Ready { published, .. } = &*state else {
+            return None;
+        };
+        let retirement = SlotRetirement {
+            identity: identity(published),
+            request_id,
+        };
+        self.published.store(None);
+        match std::mem::replace(&mut *state, SlotState::Cold) {
+            SlotState::Ready { ready, published } => {
+                *state = SlotState::Retiring {
+                    retirement,
+                    hold: RetiringHold::Staged { ready, published },
+                };
+                Some(retirement)
+            }
+            other => {
+                *state = other;
+                None
+            }
+        }
+    }
+
+    /// The delete never became durable: the slot is ready again and
+    /// republishes the read it withdrew, returned here. `None` when the slot
+    /// is not retiring or its retirement is already durable.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub fn abort_retire(&self) -> Option<Arc<K::Published>> {
+        let mut state = self.state.lock();
+        if !matches!(
+            *state,
+            SlotState::Retiring {
+                hold: RetiringHold::Staged { .. },
+                ..
+            }
+        ) {
+            return None;
+        }
+        match std::mem::replace(&mut *state, SlotState::Cold) {
+            SlotState::Retiring {
+                hold: RetiringHold::Staged { ready, published },
+                ..
+            } => {
+                self.published.store(Some(Arc::clone(&published)));
+                *state = SlotState::Ready {
+                    ready,
+                    published: Arc::clone(&published),
+                };
+                Some(published)
+            }
+            other => {
+                *state = other;
+                None
+            }
+        }
+    }
+
+    /// The delete is durable: hand out the retiring slot's contents and the
+    /// read it withdrew, to drain and erase. The slot stays retiring and can
+    /// no longer be aborted. `None` when it is not retiring or was already
+    /// drained.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub fn drain_retiring(&self) -> Option<(SlotRetirement, K::Ready, Arc<K::Published>)> {
+        let mut state = self.state.lock();
+        let SlotState::Retiring {
+            retirement,
+            hold: RetiringHold::Staged { .. },
+        } = &*state
+        else {
+            return None;
+        };
+        let retirement = *retirement;
+        match std::mem::replace(
+            &mut *state,
+            SlotState::Retiring {
+                retirement,
+                hold: RetiringHold::Drained,
+            },
+        ) {
+            SlotState::Retiring {
+                hold: RetiringHold::Staged { ready, published },
+                ..
+            } => Some((retirement, ready, published)),
+            _ => None,
+        }
+    }
+
+    /// The SPACE_DELETE retiring the slot, if one is.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub fn retirement(&self) -> Option<SlotRetirement> {
+        match &*self.state.lock() {
+            SlotState::Retiring { retirement, .. } => Some(*retirement),
             _ => None,
         }
     }
@@ -331,11 +525,18 @@ impl ReadySlot {
     pub fn into_records(self) -> Arc<ResidentSpaceRecords> {
         self.records
     }
+
+    /// The records and the namespace custody, for a retiring generation.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub fn into_parts(self) -> (Arc<ResidentSpaceRecords>, NamespaceCustody) {
+        (self.records, self.custody)
+    }
 }
 
-/// A ready slot's view for readers: the generation it serves, its records and
-/// read keys, and how far its lane has applied. Each finished lane job
-/// publishes a new one.
+/// A ready slot's view for readers: the generation it serves, its records,
+/// read keys and warm vector indexes, and how far its lane has applied. Each
+/// finished lane job publishes a new one sharing the same warm indexes, which
+/// drop with the generation's last published read.
 #[derive(Clone)]
 pub struct PublishedRead {
     identity: SpaceIdentity,
@@ -344,6 +545,7 @@ pub struct PublishedRead {
     binding: GenerationBindingId,
     records: Arc<ResidentSpaceRecords>,
     keys: Arc<GenerationReadKeys>,
+    vectors: Arc<ResidentSpaceVectors>,
     #[cfg_attr(not(test), expect(dead_code))]
     applied_lsn: Lsn,
     epoch: u64,
@@ -406,7 +608,9 @@ impl From<SlotReadError> for OpError {
 }
 
 impl PublishedRead {
-    /// The first published read of a freshly opened generation.
+    /// The first published read of a freshly opened generation, with cold
+    /// warm vector indexes sized by `store`.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         identity: SpaceIdentity,
         namespace: NamespaceId,
@@ -414,6 +618,7 @@ impl PublishedRead {
         binding: GenerationBindingId,
         records: Arc<ResidentSpaceRecords>,
         keys: Arc<GenerationReadKeys>,
+        store: SlotStoreBounds,
         applied_lsn: Lsn,
     ) -> Self {
         Self {
@@ -423,6 +628,7 @@ impl PublishedRead {
             binding,
             records,
             keys,
+            vectors: ResidentSpaceVectors::new(identity, store),
             applied_lsn,
             epoch: 0,
             withdrawal: WithdrawGuard::new(None),
@@ -478,6 +684,11 @@ impl PublishedRead {
 
     pub fn keys(&self) -> &Arc<GenerationReadKeys> {
         &self.keys
+    }
+
+    /// The generation's warm memory and entity vector indexes.
+    pub fn vectors(&self) -> &Arc<ResidentSpaceVectors> {
+        &self.vectors
     }
 
     /// The published read after one more lane job applied through
@@ -569,15 +780,26 @@ mod tests {
         slot
     }
 
-    fn fault() -> SlotFault {
-        let identity = SpaceIdentity::new(
+    fn identity() -> SpaceIdentity {
+        SpaceIdentity::new(
             brain_storage::NamespaceUuid::allocate(),
             brain_core::SpaceId(uuid::Uuid::from_bytes([8; 16])),
             uuid::Uuid::from_bytes([9; 16]),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    fn delete_request() -> RequestId {
+        RequestId(uuid::Uuid::from_bytes([2; 16]))
+    }
+
+    fn retire(slot: &SpaceSlot<Fake>, identity: SpaceIdentity) -> SlotRetirement {
+        slot.begin_retire(delete_request(), |_| identity).unwrap()
+    }
+
+    fn fault() -> SlotFault {
         SlotFault::new(
-            identity,
+            identity(),
             RequestId(uuid::Uuid::from_bytes([1; 16])),
             Some(Lsn(42)),
         )
@@ -673,7 +895,7 @@ mod tests {
         let slot = ready(5, 50);
         let first = fault();
 
-        assert_eq!(slot.fault(first), Some(5));
+        assert_eq!(slot.fault(first).map(|(ready, _)| ready), Some(5));
         assert_eq!(slot.phase(), SlotPhase::Faulted);
         assert!(slot.published().is_none());
         assert!(!slot.advance(|current| current + 1));
@@ -701,7 +923,8 @@ mod tests {
     fn close_withdraws_the_read_and_refuses_reopening() {
         let slot = ready(6, 60);
 
-        assert_eq!(slot.begin_close(), Some(6));
+        let (ready, published) = slot.begin_close().unwrap();
+        assert_eq!((ready, *published), (6, 60));
         assert_eq!(slot.phase(), SlotPhase::Closing);
         assert!(slot.published().is_none());
         assert!(matches!(slot.begin_open(), OpenTurn::Closing));
@@ -716,5 +939,100 @@ mod tests {
         assert!(slot.begin_close().is_none());
         assert!(!slot.advance(|current| current + 1));
         assert_eq!(slot.phase(), SlotPhase::Cold);
+    }
+
+    #[test]
+    fn retire_withdraws_the_read_and_abort_republishes_the_same_one() {
+        let slot = ready(5, 50);
+        let loaded = slot.published().unwrap();
+        let identity = identity();
+
+        let retirement = retire(&slot, identity);
+        assert_eq!(retirement.identity(), identity);
+        assert_eq!(retirement.request_id(), delete_request());
+        assert_eq!(slot.phase(), SlotPhase::Retiring);
+        assert_eq!(slot.retirement(), Some(retirement));
+        assert!(slot.published().is_none());
+        assert!(matches!(slot.begin_open(), OpenTurn::Retiring(seen) if seen == retirement));
+        assert!(
+            slot.begin_close().is_none(),
+            "a retiring slot is never evicted"
+        );
+        assert!(!slot.advance(|current| current + 1));
+        assert!(slot.with_ready(|ready| *ready).is_none());
+        assert!(slot.begin_retire(delete_request(), |_| identity).is_none());
+        assert!(
+            !slot.fault_retired(fault()),
+            "a staged retirement is not drained"
+        );
+
+        let republished = slot.abort_retire().unwrap();
+        assert!(Arc::ptr_eq(&republished, &loaded));
+        assert_eq!(slot.phase(), SlotPhase::Ready);
+        assert_eq!(slot.retirement(), None);
+        assert!(Arc::ptr_eq(&slot.published().unwrap(), &loaded));
+        assert_eq!(slot.with_ready(|ready| *ready), Some(5));
+        assert!(slot.abort_retire().is_none());
+    }
+
+    #[test]
+    fn a_drained_retirement_neither_aborts_nor_serves() {
+        let slot = ready(7, 70);
+        let retirement = retire(&slot, identity());
+
+        let (drained, ready, published) = slot.drain_retiring().unwrap();
+        assert_eq!((drained, ready, *published), (retirement, 7, 70));
+        assert_eq!(slot.phase(), SlotPhase::Retiring);
+        assert_eq!(slot.retirement(), Some(retirement));
+        assert!(slot.drain_retiring().is_none());
+        assert!(
+            slot.abort_retire().is_none(),
+            "a durable delete cannot abort"
+        );
+        assert!(slot.published().is_none());
+        assert!(matches!(slot.begin_open(), OpenTurn::Retiring(_)));
+        assert!(slot.begin_close().is_none());
+        assert!(slot.fault(fault()).is_none());
+
+        assert!(slot.fault_retired(fault()));
+        assert_eq!(slot.phase(), SlotPhase::Faulted);
+        assert!(!slot.fault_retired(fault()));
+    }
+
+    #[test]
+    fn a_staged_retirement_faults_with_its_contents() {
+        let slot = ready(8, 80);
+        retire(&slot, identity());
+
+        let (ready, published) = slot.fault(fault()).unwrap();
+        assert_eq!((ready, *published), (8, 80));
+        assert_eq!(slot.phase(), SlotPhase::Faulted);
+        assert!(slot.abort_retire().is_none());
+        assert!(slot.drain_retiring().is_none());
+    }
+
+    #[test]
+    fn only_a_ready_slot_starts_retiring() {
+        let cold = slot();
+        assert!(cold
+            .begin_retire(delete_request(), |_| identity())
+            .is_none());
+        assert_eq!(cold.phase(), SlotPhase::Cold);
+
+        let opening = slot();
+        let opener = ticket(&opening);
+        assert!(opening
+            .begin_retire(delete_request(), |_| identity())
+            .is_none());
+        assert_eq!(opening.phase(), SlotPhase::Opening);
+        drop(opener);
+
+        let closing = ready(9, 90);
+        closing.begin_close().unwrap();
+        assert!(closing
+            .begin_retire(delete_request(), |_| identity())
+            .is_none());
+        assert!(closing.drain_retiring().is_none());
+        assert_eq!(closing.phase(), SlotPhase::Closing);
     }
 }

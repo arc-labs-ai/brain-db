@@ -257,7 +257,7 @@ pub use space_encode_receipt::{
 };
 pub use space_entity_vectors::{
     apply_space_entity_vectors_in_txn, check_space_entity_vectors, commit_space_entity_vectors,
-    entity_embed_enqueue, entity_embed_queue, entity_vector_rows,
+    entity_embed_enqueue, entity_embed_queue, entity_embed_queue_len, entity_vector_rows,
     materialize_space_entity_vector_tables, read_space_entity_vectors_receipt, EmbedCandidate,
     EmbedRequest, EntityVectorEntry, EntityVectorPage, EntityVectorRow, EntityVectorSettlement,
     SealedSpaceEntityVectors, SpaceEntityVectors, SpaceEntityVectorsApplied,

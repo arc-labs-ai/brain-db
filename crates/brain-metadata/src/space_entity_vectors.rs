@@ -28,7 +28,10 @@ use brain_storage::frames::writer::FrameKey;
 use brain_storage::frames::{FrameError, FRAME_MAX_ROWS};
 use brain_storage::layout::SpacePaths;
 use brain_storage::{wal::Lsn, SpaceIdentity};
-use redb::{ReadOnlyTable, ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
+use redb::{
+    ReadOnlyTable, ReadTransaction, ReadableTable, ReadableTableMetadata, TableDefinition,
+    WriteTransaction,
+};
 use zeroize::Zeroize;
 
 use crate::entity::ops::{
@@ -316,6 +319,30 @@ impl std::fmt::Debug for EmbedRequest {
 }
 
 impl EmbedRequest {
+    /// The request to embed `spelling`, the canonical spelling of `entity`
+    /// that a queue read rendered, sealed under `sealed_under`'s key (`None`
+    /// for the space payload key). Apply stores its vector only while the
+    /// entity is still spelled so and its spelling still comes from that
+    /// subject's mention.
+    ///
+    /// # Errors
+    /// [`SpaceEntityVectorsError::NameTag`] when `keys` cannot tag the
+    /// spelling.
+    pub fn new(
+        keys: &dyn NameTagKey,
+        entity: EntityId,
+        spelling: String,
+        sealed_under: Option<SubjectId>,
+    ) -> Result<Self, SpaceEntityVectorsError> {
+        let name = spelling_tag(keys, &spelling)?;
+        Ok(Self {
+            entity,
+            spelling,
+            sealed_under,
+            name,
+        })
+    }
+
     pub fn entity(&self) -> EntityId {
         self.entity
     }
@@ -782,6 +809,13 @@ pub fn entity_embed_enqueue(
     }
     queue.insert(key, enqueued_at_unix_nanos)?;
     Ok(true)
+}
+
+/// The number of entities waiting for a vector, from table metadata without
+/// visiting queue rows. Zero is the evidence that lets the space's
+/// entity-vector work hint clear.
+pub fn entity_embed_queue_len(txn: &ReadTransaction) -> Result<u64, SpaceEntityVectorsError> {
+    Ok(txn.open_table(QUEUE)?.len()?)
 }
 
 /// The first `limit` queued entities in entity-id order, each with the
@@ -2300,6 +2334,45 @@ mod tests {
         assert_eq!(queued_ids(&f).len(), 2);
     }
 
+    /// A request rebuilt from the spelling a queue read rendered equals that
+    /// read's request; one rebuilt from a spelling the entity no longer has
+    /// is requeued.
+    #[test]
+    fn space_entity_vectors_request_rebuilt_from_its_spelling_stores_only_that_spelling() {
+        let f = fixture();
+        create(&f, 0x41, "Alice Johnson", Some(ALICE), 2);
+        create(&f, 0x42, "Acme Corporation", None, 3);
+        let mut candidates = queue(&f, &keys()).into_iter();
+        let alice = request(candidates.next().unwrap());
+        let rebuilt = EmbedRequest::new(
+            &keys(),
+            alice.entity(),
+            alice.spelling().to_owned(),
+            alice.sealed_under(),
+        )
+        .unwrap();
+        assert_eq!(rebuilt, alice);
+        let stale = EmbedRequest::new(&keys(), entity_id(0x42), "Acme Corp".into(), None).unwrap();
+        let sealed = record(
+            1,
+            vec![
+                rebuilt.into_entry(MODEL, &vector(0.1)).unwrap(),
+                stale.into_entry(MODEL, &vector(0.2)).unwrap(),
+            ],
+        )
+        .seal(&keys())
+        .unwrap();
+        let applied = commit(&f, &sealed, &keys(), 20).unwrap();
+        assert_eq!(
+            settlements(&applied),
+            [
+                EntityVectorSettlement::Stored,
+                EntityVectorSettlement::Requeued
+            ]
+        );
+        assert_eq!(queued_ids(&f), [entity_id(0x42)]);
+    }
+
     #[test]
     fn space_entity_vectors_erased_key_and_unqueued_entities_store_nothing() {
         let f = fixture();
@@ -2402,6 +2475,42 @@ mod tests {
         assert!(!entity_embed_enqueue(&txn, entity_id(0x44), AT).unwrap());
         assert!(!entity_embed_enqueue(&txn, entity_id(0x45), AT).unwrap());
         assert!(!entity_embed_enqueue(&txn, entity_id(0x41), AT).unwrap());
+    }
+
+    #[test]
+    fn space_entity_vectors_queue_len_counts_until_every_entry_settles() {
+        let f = fixture();
+        let len = |f: &Fixture| entity_embed_queue_len(&f.db.read_txn().unwrap()).unwrap();
+        assert_eq!(len(&f), 0);
+        create(&f, 0x41, "Alice Johnson", Some(ALICE), 2);
+        create(&f, 0x42, "Acme Corporation", None, 3);
+        assert_eq!(len(&f), 2);
+
+        // A queued entity is not counted twice; an aborted enqueue counts
+        // nothing.
+        let txn = f.db.write_txn().unwrap();
+        assert!(!entity_embed_enqueue(&txn, entity_id(0x41), AT).unwrap());
+        txn.open_table(QUEUE)
+            .unwrap()
+            .insert(entity_id(0x43).to_bytes(), AT)
+            .unwrap();
+        drop(txn);
+        assert_eq!(len(&f), 2);
+
+        let mut candidates = queue(&f, &keys());
+        let alice = request(candidates.remove(0));
+        let sealed = record(1, vec![alice.into_entry(MODEL, &vector(0.1)).unwrap()])
+            .seal(&keys())
+            .unwrap();
+        commit(&f, &sealed, &keys(), 20).unwrap();
+        assert_eq!(len(&f), 1);
+
+        let acme = request(candidates.remove(0));
+        let sealed = record(2, vec![acme.into_entry(MODEL, &vector(0.2)).unwrap()])
+            .seal(&keys())
+            .unwrap();
+        commit(&f, &sealed, &keys(), 21).unwrap();
+        assert_eq!(len(&f), 0);
     }
 
     #[test]
