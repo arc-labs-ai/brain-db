@@ -1,5 +1,11 @@
 use std::future::Future;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::Duration;
+
+use brain_crypto::{FileReplica, GenerationBindingId};
+use brain_metadata::select_active_space;
+use brain_planner::executor::{ResidentSpaceRecords, ResidentSpaceUse};
+use brain_workers::workers::SpaceDerivationTarget;
 
 use brain_core::{MemoryKind, RequestId, Salience, SessionId};
 use brain_metadata::{
@@ -14,6 +20,7 @@ use brain_storage::wal::kinds::WalRecordKind;
 use brain_storage::{NamespacePaths, ShardPaths, SpaceGenerationPaths, SpaceIdentity};
 
 use super::super::{admit_and_spawn, dispatch_permit_channel, WalReplyDisposition};
+use super::errors::selection_failure;
 use super::*;
 
 #[test]
@@ -136,12 +143,15 @@ impl Fixture {
 
     fn owner(&self) -> (Arc<SpaceOperations>, flume::Receiver<WalAppendMessage>) {
         let (wal, drain) = channel_wal_sink();
-        let owner = Arc::new(SpaceOperations::new(
-            self.stores.clone(),
-            Some(Arc::clone(&self.keys)),
-            wal,
-            RedbCommittedWatermark::new(),
-        ));
+        let owner = Arc::new(
+            SpaceOperations::new(
+                self.stores.clone(),
+                Some(Arc::clone(&self.keys)),
+                wal,
+                RedbCommittedWatermark::new(),
+            )
+            .unwrap(),
+        );
         (owner, drain)
     }
 
@@ -2489,8 +2499,11 @@ fn shared_resident_admission_ambiguous_append_faults_without_claiming_a_commit()
     });
 }
 
+/// A write admitted to its space's lane runs to its disposition even when
+/// its caller stops waiting: the synced record applies, and the watermark
+/// advances through it.
 #[test]
-fn shared_resident_admission_canceled_pending_future_keeps_replay_obligation() {
+fn shared_resident_admission_canceled_caller_still_applies_its_synced_write() {
     let fixture = Fixture::new();
     run_on_shard(move || async move {
         let (owner, drain) = fixture.owner();
@@ -2503,20 +2516,18 @@ fn shared_resident_admission_canceled_pending_future_keeps_replay_obligation() {
         assert!(task.cancel().await.is_none());
         deliver(message, &owner, Lsn(1));
 
-        owner.watermark.reserve(2, 2);
-        owner.watermark.commit(2, 2);
-        assert_eq!(owner.watermark.load(), 0);
-        assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+        // Closing waits for the lane to finish the write.
         owner.clone().close().await;
-        assert_eq!(owner.watermark.load(), 0);
-        // The synced record was never applied: it stays for WAL replay.
+        assert_eq!(owner.watermark.load(), 1);
+        assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
         fixture.stored(fixture.first, |operation, keys, binding| {
-            assert!(operation.encode_receipt(request).unwrap().is_none());
+            let receipt = operation.encode_receipt(request).unwrap().unwrap();
+            assert_eq!(receipt.lsn(), Lsn(1));
             let payload_key = keys.replay_payload_key(binding, None).unwrap();
             assert!(operation
                 .memory_content_get(fixture.memory(1), &payload_key)
                 .unwrap()
-                .is_none());
+                .is_some());
         });
     });
 }
@@ -2544,6 +2555,8 @@ async fn assert_space_faulted(fixture: &Fixture, owner: &Arc<SpaceOperations>, r
         Err(OpError::PermanentFault(_))
     ));
 }
+
+mod isolation;
 
 mod derivation {
     use super::*;
@@ -2918,6 +2931,66 @@ mod derivation {
         });
     }
 
+    /// A clear decided after the queue refilled keeps the hint: the lane
+    /// re-reads the queue under the space's writer. A clear of a space whose
+    /// queue is empty removes it.
+    #[test]
+    fn hint_clear_keeps_the_hint_when_the_queue_refilled() {
+        let fixture = Fixture::new();
+        run_on_shard(move || async move {
+            let (owner, drain) = fixture.owner();
+            let limit = NonZeroUsize::new(4).unwrap();
+            let first = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+            let sibling = SlotKey::new(fixture.namespace, fixture.sibling.space()).unwrap();
+
+            // The extractor saw the queue empty; an ENCODE refilled it before
+            // the clear reached the lane.
+            encode(&fixture, &owner, &drain, 1, 1).await;
+            let cleared = owner
+                .submit(
+                    first,
+                    super::super::derivation::HintClear,
+                    JobClass::Background,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(!cleared, "a refilled queue keeps its hint");
+            assert_eq!(
+                owner.clone().derivation_targets(limit).await.unwrap(),
+                [target(&fixture, fixture.first)]
+            );
+            assert_eq!(owner.derivation_backlog().depth(), 1);
+
+            // A marked space whose queue is empty loses its hint.
+            let stores = owner.stores.clone();
+            let marking = Arc::clone(&owner);
+            glommio::executor()
+                .spawn_blocking(move || {
+                    marking
+                        .hints
+                        .mark(&stores, sibling, brain_metadata::SpaceWork::Derivation, 1)
+                })
+                .await
+                .unwrap();
+            let cleared = owner
+                .submit(
+                    sibling,
+                    super::super::derivation::HintClear,
+                    JobClass::Background,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(cleared, "an empty queue clears its hint");
+            assert_eq!(
+                owner.clone().derivation_targets(limit).await.unwrap(),
+                [target(&fixture, fixture.first)]
+            );
+            owner.close().await;
+        });
+    }
+
     #[test]
     fn derivation_targets_reload_the_durable_hint_after_restart() {
         let fixture = Fixture::new();
@@ -2948,10 +3021,7 @@ mod derivation {
 
             let (reopened, drain) = fixture.owner();
             assert_eq!(reopened.derivation_backlog().depth(), 0);
-            let rebuild = Arc::clone(&reopened);
-            glommio::executor()
-                .spawn_blocking(move || rebuild.rebuild_derivation_backlog())
-                .await;
+            reopened.rebuild_derivation_backlog().await;
             assert_eq!(reopened.derivation_backlog().depth(), 2);
             assert!(reopened.derivation_backlog().complete());
 

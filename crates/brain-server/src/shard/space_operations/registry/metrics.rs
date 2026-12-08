@@ -29,7 +29,6 @@ pub struct RegistryMetrics {
     write_service_us: AtomicU64,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl RegistryMetrics {
     pub fn cold_open(&self) {
         self.cold_opens.fetch_add(1, Ordering::Relaxed);
@@ -58,10 +57,12 @@ impl RegistryMetrics {
             .fetch_add(micros(service), Ordering::Relaxed);
     }
 
+    #[cfg(test)]
     pub fn backpressure_count(&self, cause: BackpressureCause) -> u64 {
         self.backpressure_counter(cause).load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
     pub fn write_jobs(&self) -> u64 {
         self.write_jobs.load(Ordering::Relaxed)
     }
@@ -113,7 +114,6 @@ pub struct SlotCensus {
     reserved_bytes: u64,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl SlotCensus {
     /// Count one slot in `phase` whose lane shows `lane`.
     pub fn count(&mut self, phase: SlotPhase, lane: LaneLoad) {
@@ -144,7 +144,6 @@ impl SlotCensus {
 }
 
 /// When a [`RegistryReport`] is rendered.
-#[cfg_attr(not(test), expect(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReportPhase {
     /// The registry closed with the shard.
@@ -201,7 +200,6 @@ macro_rules! registry_event {
     }};
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl RegistryReport {
     /// One line: at shutdown INFO, or WARN when any slot is still faulted
     /// (its synced writes wait for replay); after an eviction DEBUG.

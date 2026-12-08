@@ -11,9 +11,9 @@ use brain_ops::handlers::forget::exact_forget_outcome;
 use brain_ops::handlers::txn::{TxnAuthority, TxnBuffer, TxnBufferOperation};
 use brain_ops::index::text_indexer::LexicalChange;
 use brain_ops::write::{Phase, SpaceEncodeIntent, Write, WriteId};
-use brain_ops::writer::{wal_map::space_encode_to_wal_payload, WalSink, WalSinkError};
+use brain_ops::writer::{wal_map::space_encode_to_wal_payload, WalSinkError};
 use brain_ops::{NativeSingleOperation, OpError, RequestCaller, SingleOperationMember};
-use brain_planner::executor::ResidentSpaceUse;
+use brain_planner::executor::ResidentSpaceRead;
 use brain_planner::ForgetOutcome;
 use brain_protocol::envelope::request::ForgetMode;
 use brain_protocol::envelope::response::{ResponseBody, TxnCommitResponse};
@@ -23,17 +23,14 @@ use brain_storage::wal::{
         ForgetPayload, ForgetReason, LinkPayload, SpaceTransactionOperation,
         SpaceTransactionPayload, UnlinkPayload,
     },
-    Lsn, WalRecord,
+    Lsn,
 };
 use brain_storage::SpaceIdentity;
 
 use super::errors::{custody_refusal, owner_faulted, unavailable, use_refusal};
 use super::registry::JobClass;
-use super::writes::{Effect, LaneCtx, Stage, StageError, WriteEnv, WriteFault};
-use super::{
-    now_unix_nanos, require_scope, OwnerMarks, PayloadKeys, PendingSpaceTransaction, ResidentState,
-    SpaceOperations,
-};
+use super::writes::{apply_failed, unresolved, Effect, LaneCtx, Stage, StageError, WriteFault};
+use super::{now_unix_nanos, require_scope, PayloadKeys, SpaceOperations};
 
 /// How a committed space transaction answers its caller.
 pub enum TransactionSettlement {
@@ -132,78 +129,6 @@ impl SpaceOperations {
         let write = SingleWrite { single: operation };
         self.submit(key, write, JobClass::Foreground, None).await
     }
-
-    /// Sync an operator transaction staged on the owner, apply it to the
-    /// pinned generation, and publish its keyword-index changes once
-    /// committed.
-    pub async fn append_space_transaction(
-        self: &Arc<Self>,
-        record: WalRecord,
-        admission: u64,
-    ) -> Result<SettledTransaction, OpError> {
-        let outcome = self.wal.append(record).await;
-        self.hold_after_sync(&outcome).await;
-        let owner = Arc::clone(self);
-        let (settled, lexical) = glommio::executor()
-            .spawn_blocking(move || owner.finish_space_transaction(admission, outcome))
-            .await?;
-        self.lexical.publish_all(lexical, None).await;
-        Ok(settled)
-    }
-
-    /// Settle the owner's pending operator transaction. A committed
-    /// transaction also answers the lexical changes its records made.
-    fn finish_space_transaction(
-        &self,
-        admission: u64,
-        outcome: Result<Lsn, WalSinkError>,
-    ) -> Result<(SettledTransaction, Vec<LexicalChange>), OpError> {
-        let mut guard = self.owner.lock();
-        let owner = &mut *guard;
-        if !matches!(&owner.state, ResidentState::PendingTransaction(pending) if pending.admission == admission)
-        {
-            return Err(OpError::Internal(
-                "transaction completion does not match pending admission".into(),
-            ));
-        }
-        let ResidentState::PendingTransaction(pending) =
-            std::mem::replace(&mut owner.state, ResidentState::Empty)
-        else {
-            unreachable!("verified pending transaction while holding its lock");
-        };
-        let PendingSpaceTransaction {
-            operation,
-            keys,
-            payload,
-            ready,
-            transaction_id,
-            settlement,
-            lexical,
-            ..
-        } = *pending;
-        let pending = PendingTransaction {
-            keys,
-            payload,
-            transaction_id,
-            settlement,
-            lexical,
-        };
-        let (effect, result) = {
-            let mut marks = OwnerMarks::new(self, &mut owner.derivation);
-            let ctx = LaneCtx::new(
-                &operation,
-                &ready.custody,
-                ready.namespace,
-                ready.placement,
-                ready.binding,
-                WriteEnv::new(&self.stores, &self.derivation_backlog, &mut marks),
-            );
-            pending.finish(&ctx, outcome)
-        };
-        drop(operation);
-        let lexical = self.settle_owner(owner, ready, effect);
-        result.map(|settled| (settled, lexical))
-    }
 }
 
 impl TransactionWrite {
@@ -236,7 +161,7 @@ impl TransactionWrite {
         }
         let identity = ctx.identity();
         #[cfg(feature = "wal-crash-test-hooks")]
-        let identity = super::fixture_selected_identity(ctx.stores(), identity)?;
+        let identity = super::registry::fixtures::selected_identity(ctx.stores(), identity)?;
         let authority = transaction_authority(
             identity,
             ctx.namespace(),
@@ -322,7 +247,7 @@ fn claimed_members(
     if authority.namespace() != ctx.namespace() || ctx.identity() != identity {
         return Err(OpError::TxnNotFound);
     }
-    let operations = CommitMembers::fold(buffer, ctx.records(), identity)?;
+    let operations = CommitMembers::fold(buffer, ctx.reader(), identity)?;
     let operations_applied = u32::try_from(operations.len())
         .map_err(|_| OpError::Internal("transaction member count overflow".into()))?;
     if operations_applied == 0 {
@@ -392,6 +317,7 @@ impl SingleWrite {
         let transaction_id = single.transaction_id();
         let identity = ctx.identity();
         let operation = ctx.records();
+        let reader = ctx.reader();
         let one_member = |at_unix_nanos: u64, member: SingleOperationMember| {
             let mut lexical = Vec::new();
             let member = space_transaction_member(
@@ -441,7 +367,7 @@ impl SingleWrite {
         }
         let committed_at_unix_nanos = now_unix_nanos()?;
         let (response, member) = single
-            .preview(operation, committed_at_unix_nanos)?
+            .preview(reader, committed_at_unix_nanos)?
             .into_parts();
         let Some(member) = member else {
             return Ok(Stage::Answer(Ok(response)));
@@ -462,6 +388,18 @@ impl SingleWrite {
 }
 
 impl PendingTransaction {
+    /// An operator write's one-member transaction, answered by its staging.
+    pub fn admin(payload: SpaceTransactionPayload) -> Self {
+        let transaction_id = *payload.transaction_id().0.as_bytes();
+        Self {
+            keys: None,
+            payload,
+            transaction_id,
+            settlement: TransactionSettlement::Admin,
+            lexical: Vec::new(),
+        }
+    }
+
     /// Apply the transaction at its synced LSN and settle it. An unresolved
     /// append or a failed apply faults the space; so does a scoped
     /// transaction its store cannot mark committed after the apply.
@@ -480,23 +418,7 @@ impl PendingTransaction {
         let request_id = RequestId(uuid::Uuid::from_bytes(transaction_id));
         let lsn = match outcome {
             Ok(lsn) => lsn,
-            Err(error) => {
-                tracing::error!(error = %error, "space transaction WAL disposition is unresolved");
-                let refusal = match error {
-                    WalSinkError::StorageFaulted { detail } => {
-                        OpError::ShardStorageFaulted { detail }
-                    }
-                    _ => owner_faulted(),
-                };
-                let fault = WriteFault::new(request_id, None);
-                return (
-                    Effect::Faulted {
-                        fault,
-                        applied: None,
-                    },
-                    Err(refusal),
-                );
-            }
+            Err(error) => return unresolved("space transaction", request_id, error),
         };
         let apply = ctx.records().commit_transaction(
             ctx.placement(),
@@ -507,14 +429,7 @@ impl PendingTransaction {
         );
         if let Err(error) = apply {
             tracing::error!(wal_lsn = lsn.raw(), error = %error, "synced space transaction needs replay reconciliation");
-            let fault = WriteFault::new(request_id, Some(lsn));
-            return (
-                Effect::Faulted {
-                    fault,
-                    applied: None,
-                },
-                Err(owner_faulted()),
-            );
+            return apply_failed(request_id, lsn);
         }
         ctx.measure_backlog();
         drop(keys);
@@ -653,7 +568,7 @@ struct CommitMembers;
 impl CommitMembers {
     fn fold<'a>(
         buffer: &'a brain_ops::handlers::txn::TxnBuffer,
-        reader: &ResidentSpaceUse,
+        reader: &ResidentSpaceRead,
         identity: SpaceIdentity,
     ) -> Result<Vec<TxnBufferOperation<'a>>, OpError> {
         let mut encoded = HashSet::new();

@@ -46,8 +46,6 @@ const STATEMENT_LIST_MAX_LIMIT: u32 = 1000;
 /// The built-in Person entity type.
 const PERSON: u32 = 1;
 const CONCURRENCY_DEADLINE: Duration = Duration::from_secs(90);
-const OWNER_BUSY_MAX_RETRIES: u32 = 400;
-const OWNER_BUSY_BACKOFF_CAP: Duration = Duration::from_millis(100);
 
 async fn read_one_frame(stream: &mut TcpStream) -> Frame {
     let mut header = [0u8; brain_protocol::HEADER_SIZE];
@@ -136,7 +134,6 @@ fn space_id(space: &str) -> [u8; 16] {
 struct Conn {
     stream: TcpStream,
     next_stream_id: u32,
-    busy_retries: u32,
 }
 
 impl Conn {
@@ -165,30 +162,13 @@ impl Conn {
         Self {
             stream,
             next_stream_id: 1,
-            busy_retries: 0,
         }
     }
 
-    /// One request, resent while the space owner answers Overloaded: the
-    /// owner serves one operation at a time and asks the client to retry.
+    /// One request and its answer. Readers never wait on a writer and this
+    /// suite stays inside the write lane's bounds, so no answer is
+    /// Overloaded.
     async fn call(&mut self, req: RequestBody) -> (u16, ResponseBody) {
-        for _ in 0..OWNER_BUSY_MAX_RETRIES {
-            match self.call_once(req.clone()).await {
-                (opcode, ResponseBody::Error(error))
-                    if error.code == ErrorCodeWire::Overloaded as u16 =>
-                {
-                    assert_eq!(opcode, Opcode::Error.as_u16());
-                    self.busy_retries += 1;
-                    let hint = Duration::from_millis(error.retry_after_ms.unwrap_or(50).into());
-                    tokio::time::sleep(hint.min(OWNER_BUSY_BACKOFF_CAP)).await;
-                }
-                answer => return answer,
-            }
-        }
-        panic!("the space owner stayed busy through {OWNER_BUSY_MAX_RETRIES} retries");
-    }
-
-    async fn call_once(&mut self, req: RequestBody) -> (u16, ResponseBody) {
         let stream_id = self.next_stream_id;
         self.next_stream_id += 2;
         let opcode = req.opcode().as_u16();
@@ -204,6 +184,13 @@ impl Conn {
             &resp.payload,
         )
         .expect("decode resp");
+        if let ResponseBody::Error(error) = &body {
+            assert_ne!(
+                error.code,
+                ErrorCodeWire::Overloaded as u16,
+                "opcode {opcode} answered Overloaded: {error:?}"
+            );
+        }
         (resp_opcode, body)
     }
 
@@ -1321,7 +1308,7 @@ async fn concurrent_writes_and_lists_stay_consistent() {
                         "a writer lists every memory it has written"
                     );
                 }
-                (mine, conn.busy_retries)
+                mine
             }));
         }
         // A pager walks the space in small pages while the writers run.
@@ -1350,7 +1337,7 @@ async fn concurrent_writes_and_lists_stay_consistent() {
                 let unique: HashSet<u128> = ids(&walked).into_iter().collect();
                 assert_eq!(unique.len(), walked.len(), "paging repeats no memory");
             }
-            (Vec::new(), conn.busy_retries)
+            Vec::new()
         }));
     }
 
@@ -1365,9 +1352,7 @@ async fn concurrent_writes_and_lists_stay_consistent() {
     .expect("concurrent writes and lists finish before the deadline");
 
     let mut expected: HashMap<&str, HashSet<u128>> = HashMap::new();
-    let mut busy_retries = 0;
-    for (index, (ids, retries)) in written.into_iter().enumerate() {
-        busy_retries += retries;
+    for (index, ids) in written.into_iter().enumerate() {
         let per_space = WRITERS_PER_SPACE + 1;
         let space = if index < per_space { SPACE_A } else { SPACE_B };
         expected.entry(space).or_default().extend(ids);
@@ -1390,7 +1375,6 @@ async fn concurrent_writes_and_lists_stay_consistent() {
         );
         assert_eq!(page.items.len(), WRITERS_PER_SPACE * WRITES_PER_WRITER);
     }
-    eprintln!("space owner busy retries across the concurrent run: {busy_retries}");
 
     drop(setup);
     server.stop().await;

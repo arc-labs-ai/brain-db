@@ -298,12 +298,6 @@ impl NamespaceGenerationCustody {
         self.namespace
     }
 
-    /// Borrow the coupled owner without copying key material or opening a
-    /// second writer. The ring is the deployment-acquisition snapshot.
-    pub fn parts_mut(&mut self) -> (&mut GenerationKeystore<Arc<FileReplica>>, &KeyRing) {
-        (&mut self.keystore, &self.ring)
-    }
-
     /// Hand the sole keystore writer and the deployment ring to their shared
     /// owner.
     #[must_use]

@@ -94,8 +94,8 @@ fn validate_link(
     Ok(Ok(weight))
 }
 
-impl MetadataDb {
-    pub(super) fn apply_link(
+impl super::EdgeReplay for MetadataDb {
+    fn apply_link(
         &self,
         lsn: u64,
         timestamp_ns: u64,
@@ -162,7 +162,7 @@ impl MetadataDb {
         Ok(())
     }
 
-    pub(super) fn apply_unlink(
+    fn apply_unlink(
         &self,
         lsn: u64,
         _timestamp_ns: u64,

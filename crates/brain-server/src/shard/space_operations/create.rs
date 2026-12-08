@@ -1,4 +1,5 @@
-//! SPACE_CREATE: publishing and admitting a space through the shard's owner.
+//! SPACE_CREATE: publishing a space under its namespace custody, then
+//! serving its first answer from the space's slot.
 
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
@@ -6,18 +7,22 @@ use std::sync::Arc;
 use brain_core::SpaceId;
 use brain_crypto::{FileReplica, GenerationKeystore, KeyRing};
 use brain_metadata::{
-    SpacePlacements, SpaceProvisionOutcome, SpacePublicationContinuation, StagedSpaceRegistration,
+    ActiveSpaceProvision, SpacePlacements, SpaceProvisionOutcome, SpacePublicationContinuation,
+    StagedSpaceRegistration,
 };
 use brain_ops::{OpError, RequestCaller};
 use brain_protocol::{SpaceCreateRequest, SpaceCreateResponse};
 
-use super::errors::{custody_refusal, owner_busy, unavailable, use_refusal};
-use super::{owner_serves, ResidentState, SpaceOperations};
+use super::errors::{custody_refusal, unavailable};
+use super::registry::SlotKey;
+use super::SpaceOperations;
 
 impl SpaceOperations {
-    /// Publish and admit a space through the same blocking owner that serves
-    /// its exact generation. Scope is validated before any control or custody
-    /// file is opened or initialized.
+    /// Publish a space under its namespace custody, then answer from the
+    /// space's slot, which opens the published generation as every later
+    /// request does. Scope is validated before any control or custody file is
+    /// opened or initialized. No resident generation is closed: a space
+    /// already published answers from its slot as it stands.
     pub async fn create(
         self: Arc<Self>,
         caller: RequestCaller,
@@ -31,9 +36,10 @@ impl SpaceOperations {
             .as_nanos();
         let now_unix_nanos = u64::try_from(now_unix_nanos)
             .map_err(|_| OpError::PermanentFault("space creation clock exceeds u64".into()))?;
-        glommio::executor()
+        let operations = Arc::clone(&self);
+        let (key, active) = glommio::executor()
             .spawn_blocking(move || {
-                self.create_blocking(
+                operations.publish_blocking(
                     caller,
                     namespace_name,
                     space,
@@ -42,10 +48,34 @@ impl SpaceOperations {
                     now_unix_nanos,
                 )
             })
+            .await?;
+        let published = self.published(key, None).await?;
+        if published.placement() != active.placement()
+            || published.identity() != active.placement().intent().identity()
+        {
+            return Err(OpError::Conflict(
+                "space placement changed during native creation".into(),
+            ));
+        }
+        let read = published.read()?;
+        drop(published);
+        let (created, row) = glommio::executor()
+            .spawn_blocking(move || read.records().read_active_creation(active))
             .await
+            .map_err(unavailable)?;
+        Ok(SpaceCreateResponse {
+            space: row.space_string,
+            created,
+            created_at_unix_nanos: row.created_at_unix_nanos,
+            last_active_unix_nanos: row.last_active_unix_nanos,
+            memory_count: row.memory_count,
+            session_count: row.session_count,
+        })
     }
 
-    fn create_blocking(
+    /// Admit the namespace and publish the space's first generation, or find
+    /// its Active one. Blocking pool only.
+    fn publish_blocking(
         &self,
         caller: RequestCaller,
         namespace_name: String,
@@ -53,9 +83,7 @@ impl SpaceOperations {
         label: String,
         request: SpaceCreateRequest,
         now_unix_nanos: u64,
-    ) -> Result<SpaceCreateResponse, OpError> {
-        let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
-        owner_serves(&owner)?;
+    ) -> Result<(SlotKey, ActiveSpaceProvision), OpError> {
         if caller.namespace != namespace_name || caller.space_id != space {
             return Err(OpError::Unauthorized(
                 "SPACE_CREATE effective scope changed after validation".into(),
@@ -64,7 +92,9 @@ impl SpaceOperations {
         // SPACE_CREATE is the one operation that brings the caller's namespace
         // into existence; every other operation refuses an unknown namespace.
         let namespace = self.stores.admit_namespace(&caller.namespace)?;
-        self.custody
+        let key = SlotKey::new(namespace, space)?;
+        let custody_cache = self.registry.custody();
+        custody_cache
             .sources()
             .ok_or_else(|| unavailable("generation custody is unavailable"))?;
         let catalog = self.stores.catalog();
@@ -79,27 +109,13 @@ impl SpaceOperations {
             .map_err(unavailable)?;
         placements.initialize().map_err(unavailable)?;
 
-        let previous = std::mem::replace(&mut owner.state, ResidentState::Empty);
-        let custody = match previous {
-            ResidentState::Ready(ready) if ready.namespace == namespace => {
-                // The generation engine closes before publication can open a
-                // new generation; the exact namespace custody stays owned.
-                drop(ready.resident);
-                ready.custody
-            }
-            other => {
-                drop(other);
-                let custody = self.custody.open_or_initialize(&paths, || {
-                    let (existing, _) = placements
-                        .placement_page(None, NonZeroUsize::MIN)
-                        .map_err(unavailable)?
-                        .into_parts();
-                    Ok(!existing.is_empty())
-                })?;
-                self.custody.release_idle();
-                custody
-            }
-        };
+        let custody = custody_cache.open_or_initialize(&paths, || {
+            let (existing, _) = placements
+                .placement_page(None, NonZeroUsize::MIN)
+                .map_err(unavailable)?
+                .into_parts();
+            Ok(!existing.is_empty())
+        })?;
 
         let registration = StagedSpaceRegistration::new(
             paths.uuid(),
@@ -132,39 +148,14 @@ impl SpaceOperations {
                     .active_after_publication(receipt)
                     .map_err(unavailable),
                 SpaceProvisionOutcome::Active(active) => Ok(active),
-                SpaceProvisionOutcome::Pending(_) => Err(OpError::Overloaded(
-                    "space publication is pending for this exact scope".into(),
+                SpaceProvisionOutcome::Pending(_) => Err(unavailable(
+                    "space publication is pending for this exact scope",
                 )),
             }
         };
         let active = custody
             .write(|keystore, ring| Ok(publish(keystore, ring)))
             .map_err(custody_refusal)??;
-        // `ready_for` takes this namespace's cached custody and validates the
-        // current Active placement against this boot's WAL reconciliation.
-        drop(custody);
-        let ready = self.ready_for(&mut owner, namespace, space)?;
-        if ready.placement != active.placement()
-            || ready.resident.identity() != active.placement().intent().identity()
-        {
-            return Err(OpError::Conflict(
-                "space placement changed during native creation".into(),
-            ));
-        }
-        let operation = ready
-            .resident
-            .try_acquire(ready.resident.identity())
-            .map_err(use_refusal)?;
-        let (created, row) = operation
-            .read_active_creation(active)
-            .map_err(unavailable)?;
-        Ok(SpaceCreateResponse {
-            space: row.space_string,
-            created,
-            created_at_unix_nanos: row.created_at_unix_nanos,
-            last_active_unix_nanos: row.last_active_unix_nanos,
-            memory_count: row.memory_count,
-            session_count: row.session_count,
-        })
+        Ok((key, active))
     }
 }

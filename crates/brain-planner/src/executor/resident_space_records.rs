@@ -589,8 +589,20 @@ impl RecordsPhaseSnapshot<'_> {
     /// Statistics of the generation in this snapshot: its memory rows, edges and
     /// claims, the last applied LSN, and whether its lexical postings match the
     /// process analyzer. Every memory row carries a vector, and the vector lane
-    /// decrypts each from the generation's files.
+    /// decrypts each from the generation's files. With no cue the lexical estimate
+    /// charges every row.
     pub fn stats(&self) -> Result<SpaceStats, ResidentSpaceRecordsError> {
+        self.stats_with(|_| Ok(None))
+    }
+
+    /// [`Self::stats`] with the lexical posting estimate `cue_postings` reads from
+    /// this same snapshot, asked only when the postings match the process analyzer.
+    fn stats_with(
+        &self,
+        cue_postings: impl FnOnce(
+            &redb::ReadTransaction,
+        ) -> Result<Option<u64>, ResidentSpaceRecordsError>,
+    ) -> Result<SpaceStats, ResidentSpaceRecordsError> {
         let frontier = self.frontier()?;
         let edges = table_len(self.txn, EDGES_TABLE)?;
         let claims = table_len(
@@ -605,7 +617,12 @@ impl RecordsPhaseSnapshot<'_> {
             Err(error) => return Err(error.into()),
         };
         let rows = frontier.memory_rows();
-        let counts = SpaceCounts::new(rows, rows, edges, claims)?;
+        let mut counts = SpaceCounts::new(rows, rows, edges, claims)?;
+        if lexical == LexicalState::Ready {
+            if let Some(postings) = cue_postings(self.txn)? {
+                counts = counts.with_lexical_postings_estimate(postings);
+            }
+        }
         let applied_lsn = Lsn(frontier.next_lsn().saturating_sub(1));
         Ok(SpaceStats::observed(
             counts,
@@ -721,6 +738,24 @@ impl ResidentSpaceUse {
     pub fn stats(&self) -> Result<SpaceStats, ResidentSpaceRecordsError> {
         RecordsPhaseSnapshot::read(&self.records.db, std::convert::identity, |snapshot| {
             snapshot.stats()
+        })
+    }
+
+    /// Statistics of the admitted generation with the lexical estimate of `cue`:
+    /// the sum of its terms' document frequencies, read in the same snapshot as
+    /// the row counts and never more than the rows. `keys(None)` opens the space
+    /// key the term key is sealed under.
+    pub fn stats_for<K: SubjectDataKeys>(
+        &self,
+        cue: &str,
+        keys: impl FnOnce(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    ) -> Result<SpaceStats, ResidentSpaceRecordsError> {
+        let namespace_id = self.records.namespace.raw();
+        let space = self.identity().space();
+        RecordsPhaseSnapshot::read(&self.records.db, std::convert::identity, |snapshot| {
+            snapshot.stats_with(|txn| {
+                postings::cue_document_frequency(txn, cue, keys, namespace_id, space)
+            })
         })
     }
 
@@ -1455,6 +1490,15 @@ impl ResidentSpaceRead {
         self.resident.identity()
     }
 
+    /// Statistics with the lexical estimate of `cue`; see [`ResidentSpaceUse::stats_for`].
+    pub fn stats_for<K: SubjectDataKeys>(
+        &self,
+        cue: &str,
+        keys: impl FnOnce(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    ) -> Result<SpaceStats, ResidentSpaceRecordsError> {
+        self.resident.stats_for(cue, keys)
+    }
+
     pub fn with_phase_snapshot<T, E>(
         &self,
         map_error: impl FnOnce(ResidentSpaceRecordsError) -> E,
@@ -1580,6 +1624,19 @@ impl ResidentSpaceRead {
         limit: usize,
     ) -> Result<Vec<MemoryId>, ResidentSpaceRecordsError> {
         self.resident.derivation_queue(limit)
+    }
+
+    pub fn derivation_queue_len(&self) -> Result<u64, ResidentSpaceRecordsError> {
+        self.resident.derivation_queue_len()
+    }
+
+    /// The identifier an already reserved shard slot takes in this
+    /// generation. Writes nothing.
+    pub fn memory_id_for_slot(
+        &self,
+        slot: SlotIndex,
+    ) -> Result<MemoryId, ResidentSpaceRecordsError> {
+        self.resident.memory_id_for_slot(slot)
     }
 
     pub fn registry_read(&self) -> Result<Option<SpaceMetadata>, ResidentSpaceRecordsError> {

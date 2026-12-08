@@ -1,4 +1,4 @@
-//! How a space owner's failures answer the caller and the extractor port.
+//! How a space's failures answer the caller and the extractor port.
 
 use brain_metadata::{
     SpaceClaimCorruption, SpaceClaimError, SpaceDerivationCorruption, SpaceDerivationError,
@@ -47,12 +47,9 @@ pub fn claim_error(error: ResidentSpaceRecordsError) -> OpError {
     }
 }
 
-pub fn owner_busy() -> OpError {
-    OpError::Overloaded("space owner is busy".into())
-}
-
+/// The space faulted on a write only replay at restart reconciles.
 pub fn owner_faulted() -> OpError {
-    OpError::PermanentFault("space owner requires replay reconciliation".into())
+    OpError::PermanentFault("space requires replay reconciliation".into())
 }
 
 /// A space with no placement was never created, so no retry can succeed until
@@ -135,17 +132,19 @@ pub fn derivation_error(error: ResidentSpaceRecordsError) -> OpError {
     }
 }
 
-/// Milliseconds the extractor waits on a busy owner that gave no estimate.
-const OWNER_BUSY_RETRY_AFTER_MS: u32 = 1000;
+/// Milliseconds the extractor waits on backpressure that gave no estimate.
+const BACKPRESSURE_RETRY_AFTER_MS: u32 = 1000;
 
-/// How the extractor reads an owner refusal: backpressure is a full queue the
+/// How the extractor reads a space's refusal: backpressure is a full queue the
 /// extractor retries after the refusal's own hint, a removed space is
 /// dropped, a refused record is abandoned, and anything else is retried later.
 pub fn port_error(error: OpError) -> SpaceDerivationPortError {
     match error {
         error @ (OpError::Overloaded(_) | OpError::SpaceWriteBackpressure { .. }) => {
             SpaceDerivationPortError::QueueFull {
-                retry_after_ms: error.retry_after_ms().unwrap_or(OWNER_BUSY_RETRY_AFTER_MS),
+                retry_after_ms: error
+                    .retry_after_ms()
+                    .unwrap_or(BACKPRESSURE_RETRY_AFTER_MS),
             }
         }
         OpError::NotFound { what: "space", .. } => SpaceDerivationPortError::SpaceGone,
@@ -156,17 +155,6 @@ pub fn port_error(error: OpError) -> SpaceDerivationPortError {
         | OpError::Conflict(_)) => SpaceDerivationPortError::Refused(error.to_string()),
         other => SpaceDerivationPortError::Unavailable(other.to_string()),
     }
-}
-
-/// The extractor's answer while the owner serves another request.
-pub fn port_owner_busy() -> SpaceDerivationPortError {
-    SpaceDerivationPortError::QueueFull {
-        retry_after_ms: OWNER_BUSY_RETRY_AFTER_MS,
-    }
-}
-
-pub fn port_use_refusal(error: ResidentSpaceRecordsError) -> SpaceDerivationPortError {
-    port_error(use_refusal(error))
 }
 
 pub fn port_unavailable(error: impl std::fmt::Display) -> SpaceDerivationPortError {

@@ -1945,9 +1945,24 @@ fn exact_recall_analysis_preserves_results() {
     }
     let written = rows.len() as u64;
     // Recall plans against the generation's statistics: every written row carries a
-    // vector, so the vector scan reads exactly `written` rows, and with no cue-term
-    // frequencies the lexical lane is estimated to read every row.
-    let lexical_estimate = format!("estimated({written})");
+    // vector, so the vector scan reads exactly `written` rows, and the lexical lane
+    // is estimated at the summed document frequency of the cue's distinct words over
+    // the written rows. A cue with no words is estimated at zero.
+    let lexical_estimate = |cue: &str| {
+        let words: std::collections::HashSet<_> = cue
+            .split_whitespace()
+            .filter(|word| word.chars().all(char::is_alphanumeric))
+            .collect();
+        let frequency: usize = words
+            .iter()
+            .map(|word| {
+                rows.iter()
+                    .filter(|(_, text)| text.split_whitespace().any(|term| term == *word))
+                    .count()
+            })
+            .sum();
+        format!("estimated({frequency})")
+    };
     let semantic_estimate = format!("exact({written})");
     let resident = fixture.open(&published);
     let operation = resident.try_read(identity).unwrap();
@@ -2053,6 +2068,7 @@ fn exact_recall_analysis_preserves_results() {
         };
         let accepted = if floor == 1.0 { 0 } else { written };
         let lexical = if cue == "!!!" { 0 } else { accepted };
+        let lexical_estimate = lexical_estimate(cue);
         if cue == "!!!" {
             assert_measurement("lexical-access", &lexical_estimate, 0, 0, 0);
             assert_eq!(observations["lexical-filter"], "unknown:skipped");

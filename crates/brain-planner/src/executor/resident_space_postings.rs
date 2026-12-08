@@ -248,6 +248,49 @@ fn open_lexical_lane<K: SubjectDataKeys>(
     })
 }
 
+/// The sum of the document frequencies of `cue`'s distinct terms in `source`'s
+/// postings, read under the generation's term key: an upper bound on the memories
+/// the lexical lane matches. One key lookup per term; no posting is read. A cue
+/// with no terms sums to zero. `None` when the space key or the term key does not
+/// open, a refusal the lexical lane reports itself when it runs.
+pub fn cue_document_frequency<K: SubjectDataKeys>(
+    source: &redb::ReadTransaction,
+    cue: &str,
+    keys: impl FnOnce(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    namespace_id: u32,
+    space: SpaceId,
+) -> Result<Option<u64>, ResidentSpaceRecordsError> {
+    let analyzer = ProcessLexicalAnalyzer;
+    let mut analyzed = Vec::new();
+    analyzer.terms(cue, &mut analyzed);
+    let terms: HashSet<String> = analyzed.into_iter().collect();
+    if terms.is_empty() {
+        return Ok(Some(0));
+    }
+    let Ok(space_keys) = keys(None) else {
+        return Ok(None);
+    };
+    let key = match lexical_key(
+        source,
+        Some(&space_keys),
+        namespace_id,
+        space,
+        &analyzer.stamp(),
+    ) {
+        Ok(key) => key,
+        Err(LexicalPostingsError::Storage(cause)) => {
+            return Err(LexicalPostingsError::Storage(cause).into())
+        }
+        Err(_) => return Ok(None),
+    };
+    let postings = PostingsReader::open(source)?;
+    let mut sum = 0_u64;
+    for term in &terms {
+        sum = sum.saturating_add(postings.document_frequency(&key.digest(term))?);
+    }
+    Ok(Some(sum))
+}
+
 fn charge(
     remaining: &mut u64,
     amount: u64,
@@ -390,6 +433,149 @@ mod lexical_lane_tests {
             .collect::<Result<_, _>>()
             .expect("ids");
         assert_eq!(found, vec![id]);
+    }
+}
+
+#[cfg(test)]
+mod document_frequency_tests {
+    use std::convert::identity;
+
+    use brain_core::{MemoryId, MemoryKind, NamespaceId, RequestId, SessionId, TrustTier};
+    use brain_metadata::tables::memory::MEMORIES_TABLE;
+    use brain_metadata::tables::next_lsn::NEXT_LSN_TABLE;
+    use brain_metadata::{ensure_lexical_key, insert_terms, InMemoryEntityKeys, MetadataDb};
+    use brain_storage::recovery::MetadataSink;
+    use brain_storage::wal::payload::{ForgetMode, ForgetPayload, ForgetReason, WalPayload};
+
+    use super::super::RecordsPhaseSnapshot;
+    use super::*;
+
+    const NAMESPACE: NamespaceId = NamespaceId(7);
+    const SEED: u8 = 0x11;
+
+    fn space() -> SpaceId {
+        SpaceId::from([8; 16])
+    }
+
+    fn memory(slot: u64) -> MemoryId {
+        MemoryId::pack(NAMESPACE.raw(), slot, 1)
+    }
+
+    /// `rows` memories; every one holds "common", only the first holds "alpha".
+    fn generation(rows: u64) -> (tempfile::TempDir, MetadataDb) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+        let keys = InMemoryEntityKeys::new([SEED; 32]);
+        let digests = |key: &LexicalTermKey, text: &str| {
+            let mut terms = Vec::new();
+            ProcessLexicalAnalyzer.terms(text, &mut terms);
+            terms
+                .iter()
+                .map(|term| key.digest(term))
+                .collect::<Vec<_>>()
+        };
+        let txn = db.write_txn().unwrap();
+        let key = ensure_lexical_key(
+            &txn,
+            Some(&keys),
+            NAMESPACE.raw(),
+            space(),
+            &ProcessLexicalAnalyzer.stamp(),
+        )
+        .unwrap();
+        {
+            let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
+            for slot in 1..=rows {
+                let id = memory(slot);
+                let row = MemoryMetadata::new_active(
+                    id,
+                    NAMESPACE,
+                    space(),
+                    SessionId(1),
+                    slot,
+                    1,
+                    None,
+                    TrustTier::Observed,
+                    MemoryKind::Episodic,
+                    [0; 16],
+                    0.5,
+                    0,
+                    1,
+                );
+                memories.insert(id.to_be_bytes(), &row).unwrap();
+            }
+        }
+        for slot in 1..=rows {
+            let text = if slot == 1 { "alpha common" } else { "common" };
+            insert_terms(&txn, memory(slot), &digests(&key, text)).unwrap();
+        }
+        txn.open_table(NEXT_LSN_TABLE)
+            .unwrap()
+            .insert((), 2)
+            .unwrap();
+        txn.commit().unwrap();
+        (dir, db)
+    }
+
+    fn estimate(db: &MetadataDb, cue: &str, seed: u8) -> Option<u64> {
+        RecordsPhaseSnapshot::read(db, identity, |snapshot| {
+            snapshot.stats_with(|txn| {
+                cue_document_frequency(
+                    txn,
+                    cue,
+                    |_| Ok(InMemoryEntityKeys::new([seed; 32])),
+                    NAMESPACE.raw(),
+                    space(),
+                )
+            })
+        })
+        .unwrap()
+        .lexical_postings()
+    }
+
+    fn without_cue(db: &MetadataDb) -> Option<u64> {
+        RecordsPhaseSnapshot::read(db, identity, |snapshot| snapshot.stats())
+            .unwrap()
+            .lexical_postings()
+    }
+
+    #[test]
+    fn lexical_estimate_is_the_cue_document_frequency() {
+        for rows in [3, 1_000] {
+            let (_dir, db) = generation(rows);
+            assert_eq!(without_cue(&db), Some(rows));
+            assert_eq!(estimate(&db, "alpha", SEED), Some(1));
+            assert_eq!(estimate(&db, "common", SEED), Some(rows));
+            assert_eq!(estimate(&db, "alpha common", SEED), Some(rows));
+            assert_eq!(estimate(&db, "zebra", SEED), Some(0));
+            assert_eq!(estimate(&db, "", SEED), Some(0));
+        }
+    }
+
+    #[test]
+    fn lexical_estimate_drops_after_forget() {
+        let (_dir, db) = generation(3);
+        assert_eq!(estimate(&db, "alpha", SEED), Some(1));
+        let lsn = RecordsPhaseSnapshot::read(&db, identity, |snapshot| snapshot.frontier())
+            .unwrap()
+            .next_lsn();
+        let forget = WalPayload::Forget(ForgetPayload {
+            memory_id: memory(1),
+            request_id: RequestId::from([3; 16]),
+            space_id: space(),
+            namespace_id: NAMESPACE,
+            mode: ForgetMode::Soft,
+            reason: ForgetReason::ClientRequest,
+        });
+        db.apply(lsn, lsn, &forget).unwrap();
+        assert_eq!(estimate(&db, "alpha", SEED), Some(0));
+        assert_eq!(estimate(&db, "common", SEED), Some(2));
+    }
+
+    #[test]
+    fn lexical_estimate_without_the_term_key_charges_every_row() {
+        let (_dir, db) = generation(3);
+        assert_eq!(estimate(&db, "alpha", 0x22), Some(3));
     }
 }
 

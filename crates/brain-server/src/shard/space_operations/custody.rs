@@ -244,14 +244,13 @@ impl CustodyCache {
     pub fn release_idle(&self) {
         self.cells.lock().retain(|_, cell| {
             // A cell an opener still holds stays: that opener may be about to
-            // store custody in it.
+            // store custody in it. Only an opener holding the cell locks it,
+            // so an unheld cell's lock is free.
             if Arc::strong_count(cell) > 1 {
                 return true;
             }
-            let Some(custody) = cell.custody.try_lock() else {
-                return true;
-            };
-            custody
+            cell.custody
+                .lock()
                 .as_ref()
                 .is_some_and(|custody| Arc::strong_count(&custody.shared) > 1)
         });

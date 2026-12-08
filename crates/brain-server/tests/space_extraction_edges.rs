@@ -22,8 +22,8 @@ use brain_protocol::envelope::request::{
 };
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
-    ActAs, EncodeResponse, EntityListRequest, EntityTypeListRequest, EvidenceRefWire, Frame,
-    GraphFetchRequest, StageKind, StatementListRequest, StatementView,
+    ActAs, EncodeResponse, EntityListRequest, EntityTypeListRequest, ErrorCodeWire,
+    EvidenceRefWire, Frame, GraphFetchRequest, StageKind, StatementListRequest, StatementView,
 };
 use brain_storage::wal::payload::{SpaceDerivationOrigin, SpaceDerivationPayload};
 use redb::ReadableTableMetadata;
@@ -181,24 +181,10 @@ impl Client {
         }
     }
 
-    /// One request, repeated while the server answers with a retry hint (a busy
-    /// space owner), until the poll deadline.
+    /// One request and its answer. Derivation never holds a request back and
+    /// this suite stays inside the write lane's bounds, so no answer is
+    /// Overloaded.
     async fn call(&mut self, req: RequestBody) -> (u16, ResponseBody) {
-        let started = Instant::now();
-        loop {
-            let response = self.call_once(&req).await;
-            match &response.1 {
-                ResponseBody::Error(error)
-                    if error.retry_after_ms.is_some() && started.elapsed() < POLL_DEADLINE =>
-                {
-                    tokio::time::sleep(POLL_INTERVAL).await;
-                }
-                _ => return response,
-            }
-        }
-    }
-
-    async fn call_once(&mut self, req: &RequestBody) -> (u16, ResponseBody) {
         let stream_id = self.next_stream;
         self.next_stream += 2;
         let opcode = req.opcode().as_u16();
@@ -214,6 +200,13 @@ impl Client {
             &resp.payload,
         )
         .expect("decode resp");
+        if let ResponseBody::Error(error) = &body {
+            assert_ne!(
+                error.code,
+                ErrorCodeWire::Overloaded as u16,
+                "opcode {opcode} answered Overloaded: {error:?}"
+            );
+        }
         (resp_opcode, body)
     }
 

@@ -1392,6 +1392,10 @@ pub enum ShardError {
     #[error("memory HNSW startup recovery failed: {0}")]
     MemoryIndexRecovery(#[source] brain_workers::RebuildError),
 
+    /// The shard's space registry could not be sized from its bounds.
+    #[error("space registry startup failed: {0}")]
+    SpaceRegistry(String),
+
     #[error("failed to open arena: {0}")]
     ArenaOpen(#[from] ArenaOpenError),
 
@@ -3659,10 +3663,12 @@ impl ShardRecoverySinks {
     fn with_space_custody(
         mut self,
         custody: Option<Arc<keys::KeystoreKeySources>>,
-        pending: Option<brain_metadata::SpaceRepairIntent>,
-    ) -> Self {
-        self.space = custody.map(|custody| space_recovery::SpaceRecovery::new(custody, pending));
-        self
+        pending: Vec<brain_metadata::SpaceRepairIntent>,
+    ) -> Result<Self, brain_metadata::SpaceRepairJournalError> {
+        self.space = custody
+            .map(|custody| space_recovery::SpaceRecovery::new(custody, pending))
+            .transpose()?;
+        Ok(self)
     }
 
     /// Whether this shard owns `namespace`.
@@ -4297,6 +4303,14 @@ pub fn spawn_shard(
         shard_uuid,
         &stores,
         cfg.generation_custody.clone(),
+        std::num::NonZeroUsize::new(
+            brain_core::bounds::space_registry_bounds(
+                brain_core::bounds::active(),
+                requests_in_flight_for(&cfg),
+            )
+            .max_resident(),
+        )
+        .unwrap_or(std::num::NonZeroUsize::MIN),
     )?;
     let segments_present = report.is_some();
     let next_lsn_after_recovery = report.as_ref().map_or(1, |report| report.next_lsn);
@@ -4369,6 +4383,10 @@ pub fn spawn_shard(
     // configuration key fed, so no deployment could ask for a pinned shard.
     let placement = Placement::Unbound;
     let (permit_tx, permit_rx) = dispatch_permit_channel(requests_in_flight_for(&cfg));
+    let space_registry_bounds = space_operations::RegistryBounds::for_shard(
+        brain_core::bounds::active(),
+        requests_in_flight_for(&cfg),
+    );
     let dispatch_permits = permit_rx.clone();
     let wal_config = cfg.wal_config;
     let summarizer = cfg.summarizer;
@@ -4974,28 +4992,30 @@ pub fn spawn_shard(
             // here. Not rebuilt: a second resolver over the same shard root
             // would re-open files this one already holds, which redb refuses.
             let stores = stores_for_closure;
-            let space_operations = space_operations::SpaceOperations::new(
+            let space_operations = space_operations::SpaceOperations::with_bounds(
                 stores.clone(),
                 generation_custody,
                 wal_sink.clone(),
                 redb_committed_watermark.clone(),
+                space_registry_bounds,
+                Some(reconciled_wal),
             );
+            let space_operations = match space_operations {
+                Ok(space_operations) => space_operations,
+                Err(error) => {
+                    let _ = shard_ready_tx.send(Err(ShardError::SpaceRegistry(error.to_string())));
+                    return;
+                }
+            };
             #[cfg(feature = "wal-crash-test-hooks")]
             let space_operations =
                 space_operations.with_wal_sync_marker(cfg.wal_sync_marker.clone());
             let space_operations = Arc::new(
                 space_operations
-                    .with_reconciled_wal(reconciled_wal)
                     .with_lexical_updates(lexical_updates.clone())
                     .with_derivation_backlog(derivation_backlog_for_closure),
             );
-            let backlog_owner = Arc::clone(&space_operations);
-            let backlog_span = tracing::Span::current();
-            glommio::executor()
-                .spawn_blocking(move || {
-                    backlog_span.in_scope(|| backlog_owner.rebuild_derivation_backlog())
-                })
-                .await;
+            space_operations.rebuild_derivation_backlog().await;
 
             let mut real_writer = RealWriterHandle::new_with_hype_cleanup(
                 stores.clone(),

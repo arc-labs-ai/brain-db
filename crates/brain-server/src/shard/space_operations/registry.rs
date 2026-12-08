@@ -9,6 +9,11 @@
 //! idle, unreferenced slot. An evicted generation keeps its charge until every
 //! reader and writer still holding it has finished and its records close.
 //!
+//! A write is admitted to its slot's lane and run there by the lane's single
+//! driver, one job at a time; the driver holds the slot until the lane is
+//! empty. An open that finds no room waits for the registry's
+//! [`ResidencySignal`], never on a timer.
+//!
 //! Lock order: the slot map, then the residency ledger, then a slot's state.
 //! None of them is held across I/O on an executor thread or an `.await`.
 
@@ -22,9 +27,10 @@ mod tests;
 mod write_lane;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -40,26 +46,20 @@ use parking_lot::Mutex;
 use super::custody::CustodyCache;
 use super::errors::{owner_faulted, unavailable};
 
-#[expect(unused_imports)]
-pub use hints::{HintObservation, HintSnapshot, HintStores, SpaceWorkHints};
+pub use hints::{HintObservation, SpaceWorkHints};
 pub use metrics::{RegistryMetrics, RegistryReport, ReportPhase, SlotCensus};
+#[cfg(feature = "wal-crash-test-hooks")]
+pub use open::fixtures;
 pub use open::{open_slot, OpenFailure, OpenedSlot, SlotSource};
-#[cfg_attr(test, expect(unused_imports))]
-pub use residency::{Drain, Evictable, RegistryBounds, Residency};
-#[expect(unused_imports)]
+pub use residency::{Drain, RegistryBounds, Residency, ResidencySignal};
 pub use slot::{
-    OpenTicket, OpenTurn, OpenWait, PublishedRead, ReadySlot, SlotFault, SlotKind, SlotPhase,
-    SlotRead, SlotReadError, SlotState, SpaceSlot,
+    OpenTicket, OpenTurn, OpenWait, PublishedRead, ReadySlot, SlotFault, SlotKind, SlotRead,
+    SpaceSlot,
 };
-#[expect(unused_imports)]
-pub use write_lane::{Backpressure, JobClass, LaneAdmission, LaneLoad, LaneWork, WriteLane};
+pub use write_lane::{JobClass, LaneAdmission, LaneWork, WriteLane};
 
-/// The first pause of an open that waits for residency to free.
-const FIRST_RESIDENCY_PAUSE: Duration = Duration::from_millis(1);
-
-/// The longest pause between two attempts of an open that waits for
-/// residency to free.
-const MAX_RESIDENCY_PAUSE: Duration = Duration::from_millis(16);
+/// How long closing waits for the writes still running on lanes.
+const CLOSE_WAIT: Duration = Duration::from_secs(30);
 
 /// The shortest and longest retry hints a full registry gives.
 const RESIDENCY_RETRY_FLOOR_MS: u64 = 5;
@@ -109,7 +109,8 @@ impl<J: LaneWork> SlotKind for Resident<J> {
     type Job = J;
 }
 
-type Slot<J> = SpaceSlot<Resident<J>>;
+/// One space's slot in a registry carrying jobs of type `J`.
+pub type Slot<J> = SpaceSlot<Resident<J>>;
 
 /// A slot found or created in the registry's map, and the caller's next step
 /// on it.
@@ -159,9 +160,12 @@ pub struct SpaceRegistry<J: LaneWork> {
     open_waiters: AtomicUsize,
     /// Average cold-open time, in microseconds.
     open_ewma_us: AtomicU64,
+    /// Wakes opens waiting for residency to free.
+    signal: Arc<ResidencySignal>,
+    /// Set once the shard closes the registry: nothing new is admitted.
+    closing: AtomicBool,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl<J: LaneWork> SpaceRegistry<J> {
     /// A registry with no resident space. Refused when `bounds` describe no
     /// usable budget or read lane.
@@ -185,7 +189,13 @@ impl<J: LaneWork> SpaceRegistry<J> {
             metrics: Arc::default(),
             open_waiters: AtomicUsize::new(0),
             open_ewma_us: AtomicU64::new(0),
+            signal: Arc::default(),
+            closing: AtomicBool::new(false),
         })
+    }
+
+    pub fn bounds(&self) -> &RegistryBounds {
+        &self.bounds
     }
 
     pub fn custody(&self) -> &CustodyCache {
@@ -201,17 +211,193 @@ impl<J: LaneWork> SpaceRegistry<J> {
         key: SlotKey,
         deadline: Instant,
     ) -> Result<Arc<PublishedRead>, OpError> {
+        self.resolve(key, deadline)
+            .await
+            .map(|(_slot, published)| published)
+    }
+
+    /// Admit `work` to the lane of `key`'s slot, opening the slot first when
+    /// it is cold, behind every job the lane already holds. When the lane has
+    /// no driver this call starts one, which runs each job with `run` until
+    /// the lane is empty; a running driver reaches the job itself. A refusal
+    /// drops `work` unanswered: the caller answers with the refusal. Once
+    /// admitted, the job runs even when its caller stops waiting.
+    ///
+    /// The job waits in the lane at most until `deadline` or the lane's own
+    /// limit, whichever comes first.
+    pub async fn submit<F, Fut>(
+        self: &Arc<Self>,
+        key: SlotKey,
+        work: J,
+        class: JobClass,
+        deadline: Instant,
+        run: F,
+    ) -> Result<(), OpError>
+    where
+        F: FnMut(Arc<Slot<J>>, J) -> Fut + 'static,
+        Fut: Future<Output = ()> + 'static,
+    {
+        let (slot, _published) = self.resolve(key, deadline).await?;
+        let waits_until = deadline.min(Instant::now() + self.bounds.lane_max_wait());
+        match slot.lane().try_submit(work, class, waits_until)? {
+            LaneAdmission::StartDriver => {
+                let registry = Arc::clone(self);
+                glommio::spawn_local(async move { registry.drive_lane(slot, run).await }).detach();
+            }
+            LaneAdmission::DriverRunning => {}
+        }
+        Ok(())
+    }
+
+    /// Run the jobs on `slot`'s lane with `run` until the lane is empty, then
+    /// let the slot go and wake opens waiting for it to become evictable.
+    /// Only the submitter told [`LaneAdmission::StartDriver`] calls this.
+    pub async fn drive_lane<F, Fut>(self: &Arc<Self>, slot: Arc<Slot<J>>, mut run: F)
+    where
+        F: FnMut(Arc<Slot<J>>, J) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let held = Arc::clone(&slot);
+        slot.lane().drive(|job| run(Arc::clone(&held), job)).await;
+        drop(held);
+        drop(slot);
+        self.signal.notify();
+    }
+
+    /// Fault the ready slot of `key`: it refuses every operation until the
+    /// shard restarts and replays the write that faulted it. Its generation
+    /// is withdrawn from readers and drains; it never rejoins the ring.
+    pub fn fault_slot(&self, key: SlotKey, slot: &Slot<J>, fault: SlotFault) {
+        let published = slot.published();
+        let Some(ready) = slot.fault(fault) else {
+            return;
+        };
+        if let Some(published) = published {
+            published.withdraw();
+        }
+        self.metrics.slot_fault();
+        tracing::warn!(
+            namespace_id = key.namespace().raw(),
+            space_id = %key.space().0,
+            request_id = %fault.request_id().0,
+            wal_lsn = fault.lsn().map(brain_storage::wal::Lsn::raw),
+            faulted_at_unix_nanos = fault.at_unix_nanos(),
+            "space slot faulted; it waits for replay at restart"
+        );
+        let mut residency = self.residency.lock();
+        residency.leave_ring(&key);
+        if let Err((records, error)) =
+            residency.begin_drain(EvictedRecords::Held(ready.into_records()))
+        {
+            tracing::warn!(
+                error = %error,
+                space_id = %records.identity().space().0,
+                "space store ledger refused a faulted generation"
+            );
+        }
+        drop(residency);
+        self.signal.notify();
+    }
+
+    /// Stop admitting, wait for every lane to finish the writes it holds,
+    /// then log the registry's summary and close every generation.
+    pub async fn close(self: &Arc<Self>) {
+        self.closing.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + CLOSE_WAIT;
+        loop {
+            let seen = self.signal.epoch();
+            let busy = self
+                .slots
+                .lock()
+                .values()
+                .filter(|slot| !slot.lane().is_idle())
+                .count();
+            if busy == 0 {
+                break;
+            }
+            if !self.wait_for_room(seen, deadline).await {
+                tracing::error!(
+                    busy_lanes = busy,
+                    "space registry closed with writes still running"
+                );
+                break;
+            }
+        }
+        let registry = Arc::clone(self);
+        glommio::executor()
+            .spawn_blocking(move || registry.close_blocking())
+            .await;
+    }
+
+    fn close_blocking(&self) {
+        self.report().log(ReportPhase::Shutdown);
+        let slots: Vec<(SlotKey, Arc<Slot<J>>)> = self.slots.lock().drain().collect();
+        for (key, slot) in slots {
+            let published = slot.published();
+            let Some(ready) = slot.begin_close() else {
+                continue;
+            };
+            if let Some(published) = published {
+                published.withdraw();
+            }
+            let mut residency = self.residency.lock();
+            residency.leave_ring(&key);
+            if let Err((records, error)) =
+                residency.begin_drain(EvictedRecords::Held(ready.into_records()))
+            {
+                tracing::warn!(
+                    error = %error,
+                    space_id = %records.identity().space().0,
+                    "space store ledger refused a closing generation"
+                );
+            }
+        }
+        self.poll_draining();
+        let draining = self.residency.lock().draining();
+        if draining > 0 {
+            tracing::warn!(
+                draining,
+                "space generations still in use when the registry closed"
+            );
+        }
+        self.custody.release_idle();
+    }
+
+    /// The slot of `key` and its published read, opening it from cold if no
+    /// caller is.
+    async fn resolve(
+        self: &Arc<Self>,
+        key: SlotKey,
+        deadline: Instant,
+    ) -> Result<(Arc<Slot<J>>, Arc<PublishedRead>), OpError> {
         loop {
             let SlotTurn { slot, turn } = self.turn(key)?;
             match turn {
-                OpenTurn::Published(published) => return Ok(published),
+                OpenTurn::Published(published) => {
+                    #[cfg(feature = "wal-crash-test-hooks")]
+                    if fixtures::reopens(self.source.stores(), key, published.identity())
+                        && self.withdraw_for_reopen(key, &slot)
+                    {
+                        continue;
+                    }
+                    return Ok((slot, published));
+                }
                 OpenTurn::Open(ticket) => return self.open(key, slot, ticket, deadline).await,
                 OpenTurn::Wait(wait) => {
                     drop(slot);
                     self.wait_for_open(wait, deadline).await?;
                 }
-                OpenTurn::Faulted(_) => return Err(owner_faulted()),
-                OpenTurn::RepairFaulted(detail) => return Err(unavailable(detail)),
+                OpenTurn::Faulted(fault) => {
+                    tracing::debug!(
+                        request_id = %fault.request_id().0,
+                        "space refused: its slot faulted"
+                    );
+                    return Err(owner_faulted());
+                }
+                OpenTurn::RepairFaulted(detail) => {
+                    tracing::debug!(detail = %detail, "space refused: its repair faulted");
+                    return Err(owner_faulted());
+                }
                 OpenTurn::Closing => {
                     return Err(OpError::Internal(
                         "an evicted space slot is still in the registry".into(),
@@ -240,6 +426,9 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// step. Deciding under the map lock means a slot removed from the map is
     /// never opened again.
     fn turn(&self, key: SlotKey) -> Result<SlotTurn<J>, OpError> {
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(unavailable("the shard's space registry is closed"));
+        }
         let mut slots = self.slots.lock();
         if let Some(slot) = slots.get(&key) {
             let turn = match slot.published() {
@@ -286,46 +475,101 @@ impl<J: LaneWork> SpaceRegistry<J> {
     }
 
     /// Open `slot` as its only opener. While the budget has no room the open
-    /// pauses and tries again until `deadline`. A failed open leaves nothing
-    /// charged and takes the slot out of the map; a repair fault latches it.
-    /// Each attempt finishes on the blocking pool even when the caller stops
-    /// waiting, so a generation that opened is always published or released.
+    /// waits for the residency signal and tries again until `deadline`. A
+    /// failed open leaves nothing charged and takes the slot out of the map;
+    /// a repair fault latches it. Each attempt finishes on the blocking pool
+    /// even when the caller stops waiting, so a generation that opened is
+    /// always published or released.
     async fn open(
         self: &Arc<Self>,
         key: SlotKey,
         slot: Arc<Slot<J>>,
         ticket: OpenTicket<Resident<J>>,
         deadline: Instant,
-    ) -> Result<Arc<PublishedRead>, OpError> {
+    ) -> Result<(Arc<Slot<J>>, Arc<PublishedRead>), OpError> {
         let mut opener = Opener {
             registry: Arc::clone(self),
             key,
             slot,
             ticket: Some(ticket),
         };
-        let mut pause = FIRST_RESIDENCY_PAUSE;
         loop {
+            let seen = self.signal.epoch();
             let started = Instant::now();
             let attempt = glommio::executor()
                 .spawn_blocking(move || opener.attempt())
                 .await;
             match attempt {
-                Attempt::Published(published) => {
+                Attempt::Published(slot, published) => {
                     self.record_open(started.elapsed());
-                    return Ok(published);
+                    self.signal.notify();
+                    return Ok((slot, published));
                 }
-                Attempt::Failed(error) => return Err(error),
-                Attempt::Exhausted(waiting) if Instant::now() + pause < deadline => {
-                    opener = waiting;
-                    glommio::timer::sleep(pause).await;
-                    pause = (pause * 2).min(MAX_RESIDENCY_PAUSE);
+                Attempt::Failed(error) => {
+                    self.signal.notify();
+                    return Err(error);
                 }
                 Attempt::Exhausted(waiting) => {
-                    drop(waiting);
-                    return Err(self.residency_full());
+                    if !self.wait_for_room(seen, deadline).await {
+                        drop(waiting);
+                        return Err(self.residency_full());
+                    }
+                    opener = waiting;
                 }
             }
         }
+    }
+
+    /// Withdraw the ready slot of `key` so its next request reopens it, when
+    /// its lane is idle. Crash-test fixtures only. Returns whether it was
+    /// withdrawn.
+    #[cfg(feature = "wal-crash-test-hooks")]
+    fn withdraw_for_reopen(&self, key: SlotKey, slot: &Arc<Slot<J>>) -> bool {
+        if !slot.lane().is_idle() {
+            return false;
+        }
+        let published = slot.published();
+        let Some(ready) = slot.begin_close() else {
+            return false;
+        };
+        self.forget(key, slot);
+        if let Some(published) = published {
+            published.withdraw();
+        }
+        {
+            let mut residency = self.residency.lock();
+            residency.leave_ring(&key);
+            if let Err((_, error)) =
+                residency.begin_drain(EvictedRecords::Held(ready.into_records()))
+            {
+                tracing::warn!(error = %error, "space store ledger refused a reopened generation");
+            }
+        }
+        self.signal.notify();
+        true
+    }
+
+    /// Wait for a residency notification after `seen`. `false` when
+    /// `deadline` passes first.
+    async fn wait_for_room(&self, seen: u64, deadline: Instant) -> bool {
+        let Some(notified) = self.signal.listen(seen) else {
+            return true;
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        futures_lite::future::or(
+            async {
+                let _ = notified.recv_async().await;
+                true
+            },
+            async {
+                glommio::timer::sleep(remaining).await;
+                false
+            },
+        )
+        .await
     }
 
     /// One attempt at opening `key`, on the blocking pool: close what has
@@ -414,9 +658,13 @@ impl<J: LaneWork> SpaceRegistry<J> {
         };
         let mut evicted = false;
         for victim in victims {
+            let published = victim.published();
             let Some(ready) = victim.begin_close() else {
                 continue;
             };
+            if let Some(published) = published {
+                published.withdraw();
+            }
             let records = EvictedRecords::Held(ready.into_records());
             if let Err((records, error)) = self.residency.lock().begin_drain(records) {
                 tracing::warn!(
@@ -431,6 +679,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
         if evicted {
             self.custody.release_idle();
             self.report().log(ReportPhase::Eviction);
+            self.signal.notify();
         }
         evicted
     }
@@ -438,8 +687,13 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// Close every evicted generation nothing uses any more, releasing its
     /// charge. Runs on the blocking pool.
     fn poll_draining(&self) {
-        if let Err(error) = Residency::poll_draining(&self.residency) {
-            tracing::warn!(error = %error, "space store ledger refused a closed generation");
+        match Residency::poll_draining(&self.residency) {
+            Ok(0) => {}
+            Ok(_) => self.signal.notify(),
+            Err(error) => {
+                tracing::warn!(error = %error, "space store ledger refused a closed generation");
+                self.signal.notify();
+            }
         }
     }
 
@@ -523,7 +777,7 @@ struct Opener<J: LaneWork> {
 
 /// How one open attempt ended.
 enum Attempt<J: LaneWork> {
-    Published(Arc<PublishedRead>),
+    Published(Arc<Slot<J>>, Arc<PublishedRead>),
     /// No room yet; the opener keeps the slot and may try again.
     Exhausted(Opener<J>),
     Failed(OpError),
@@ -541,7 +795,9 @@ impl<J: LaneWork> Opener<J> {
         match opened {
             Ok(opened) => {
                 let (ready, published) = opened.into_parts();
-                Attempt::Published(ticket.publish(ready, published))
+                let published = published.signalled(Arc::clone(&self.registry.signal));
+                let slot = Arc::clone(&self.slot);
+                Attempt::Published(slot, ticket.publish(ready, published))
             }
             Err(OpenFailure::Exhausted) => {
                 self.ticket = Some(ticket);

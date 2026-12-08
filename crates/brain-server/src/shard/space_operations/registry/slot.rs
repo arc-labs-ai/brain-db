@@ -26,6 +26,7 @@ use brain_storage::SpaceIdentity;
 use parking_lot::Mutex;
 
 use super::super::custody::NamespaceCustody;
+use super::residency::ResidencySignal;
 use super::write_lane::{LaneWork, WriteLane};
 
 /// What a slot holds once open, what it publishes to readers, and the jobs
@@ -93,7 +94,6 @@ pub struct SlotFault {
     at_unix_nanos: u64,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl SlotFault {
     /// The fault of `request_id` on `identity`, at `lsn` when its record was
     /// synced, recorded now.
@@ -111,6 +111,7 @@ impl SlotFault {
         }
     }
 
+    #[cfg(test)]
     pub fn identity(&self) -> SpaceIdentity {
         self.identity
     }
@@ -137,7 +138,6 @@ pub struct SpaceSlot<K: SlotKind> {
 }
 
 /// What a caller does next with a slot it wants to read or write.
-#[cfg_attr(not(test), expect(dead_code))]
 pub enum OpenTurn<K: SlotKind> {
     /// The slot is ready; use this published read.
     Published(Arc<K::Published>),
@@ -150,7 +150,6 @@ pub enum OpenTurn<K: SlotKind> {
     Closing,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl<K: SlotKind> SpaceSlot<K> {
     /// A cold slot whose writes go through `lane`.
     pub fn new(lane: WriteLane<K::Job>) -> Self {
@@ -222,6 +221,15 @@ impl<K: SlotKind> SpaceSlot<K> {
         true
     }
 
+    /// `view` of what a ready slot holds; `None` in any other state. Runs
+    /// under the slot's state lock, so `view` only copies out.
+    pub fn with_ready<T>(&self, view: impl FnOnce(&K::Ready) -> T) -> Option<T> {
+        match &*self.state.lock() {
+            SlotState::Ready { ready, .. } => Some(view(ready)),
+            _ => None,
+        }
+    }
+
     /// Fault a ready slot: withdraw its read and hand back its contents.
     /// `None` when the slot is not ready; an earlier fault is kept.
     pub fn fault(&self, fault: SlotFault) -> Option<K::Ready> {
@@ -256,7 +264,6 @@ pub struct OpenTicket<K: SlotKind> {
     _done: flume::Sender<()>,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl<K: SlotKind> OpenTicket<K> {
     /// The open succeeded: the slot holds `ready` and serves `published`.
     pub fn publish(self, ready: K::Ready, published: K::Published) -> Arc<K::Published> {
@@ -289,7 +296,6 @@ impl<K: SlotKind> Drop for OpenTicket<K> {
 /// A wait for another caller's open to end.
 pub struct OpenWait(flume::Receiver<()>);
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl OpenWait {
     /// Resolves when the opener publishes, fails or is dropped. Nothing is
     /// ever sent: the opener's sender dropping is the signal.
@@ -302,18 +308,17 @@ impl OpenWait {
 
 /// What a ready slot holds: the unique owner of its records and its
 /// namespace's custody.
-#[expect(dead_code)]
 pub struct ReadySlot {
     records: Arc<ResidentSpaceRecords>,
     custody: NamespaceCustody,
 }
 
-#[expect(dead_code)]
 impl ReadySlot {
     pub fn new(records: Arc<ResidentSpaceRecords>, custody: NamespaceCustody) -> Self {
         Self { records, custody }
     }
 
+    #[cfg(test)]
     pub fn records(&self) -> &Arc<ResidentSpaceRecords> {
         &self.records
     }
@@ -331,7 +336,6 @@ impl ReadySlot {
 /// A ready slot's view for readers: the generation it serves, its records and
 /// read keys, and how far its lane has applied. Each finished lane job
 /// publishes a new one.
-#[expect(dead_code)]
 #[derive(Clone)]
 pub struct PublishedRead {
     identity: SpaceIdentity,
@@ -340,8 +344,43 @@ pub struct PublishedRead {
     binding: GenerationBindingId,
     records: Arc<ResidentSpaceRecords>,
     keys: Arc<GenerationReadKeys>,
+    #[cfg_attr(not(test), expect(dead_code))]
     applied_lsn: Lsn,
     epoch: u64,
+    withdrawal: WithdrawGuard,
+}
+
+/// Whether a generation's slot has stopped publishing it, shared by every
+/// published read and reader of that generation. Once withdrawn, each of
+/// them wakes the registry's cold opens as it drops, so an open waiting for
+/// the generation's charge to free retries when its last reader ends.
+struct Withdrawal {
+    withdrawn: AtomicBool,
+    signal: Option<Arc<ResidencySignal>>,
+}
+
+/// One handle on a generation's [`Withdrawal`]. Declared last in its owner,
+/// so it drops after the owner's records and permit.
+#[derive(Clone)]
+struct WithdrawGuard(Arc<Withdrawal>);
+
+impl WithdrawGuard {
+    fn new(signal: Option<Arc<ResidencySignal>>) -> Self {
+        Self(Arc::new(Withdrawal {
+            withdrawn: AtomicBool::new(false),
+            signal,
+        }))
+    }
+}
+
+impl Drop for WithdrawGuard {
+    fn drop(&mut self) {
+        if self.0.withdrawn.load(Ordering::Acquire) {
+            if let Some(signal) = &self.0.signal {
+                signal.notify();
+            }
+        }
+    }
 }
 
 /// Why a published read admitted no reader.
@@ -366,7 +405,6 @@ impl From<SlotReadError> for OpError {
     }
 }
 
-#[expect(dead_code)]
 impl PublishedRead {
     /// The first published read of a freshly opened generation.
     pub fn new(
@@ -387,7 +425,27 @@ impl PublishedRead {
             keys,
             applied_lsn,
             epoch: 0,
+            withdrawal: WithdrawGuard::new(None),
         }
+    }
+
+    /// This read, waking `signal` once its generation is withdrawn and each
+    /// of its read handles drops.
+    pub fn signalled(self, signal: Arc<ResidencySignal>) -> Self {
+        Self {
+            withdrawal: WithdrawGuard::new(Some(signal)),
+            ..self
+        }
+    }
+
+    /// The slot stopped publishing this generation.
+    pub fn withdraw(&self) {
+        self.withdrawal.0.withdrawn.store(true, Ordering::Release);
+    }
+
+    /// The generation's records, for its single writer.
+    pub fn records(&self) -> &Arc<ResidentSpaceRecords> {
+        &self.records
     }
 
     pub fn identity(&self) -> SpaceIdentity {
@@ -407,11 +465,13 @@ impl PublishedRead {
     }
 
     /// The last LSN this slot applied.
+    #[cfg(test)]
     pub fn applied_lsn(&self) -> Lsn {
         self.applied_lsn
     }
 
     /// Lane jobs finished since the slot opened.
+    #[cfg(test)]
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
@@ -437,6 +497,7 @@ impl PublishedRead {
             Ok(read) => Ok(SlotRead {
                 read,
                 keys: Arc::clone(&self.keys),
+                _withdrawal: self.withdrawal.clone(),
             }),
             Err(ResidentSpaceRecordsError::Access(SpaceAccessError::Draining)) => {
                 Err(SlotReadError::Draining)
@@ -452,6 +513,7 @@ impl PublishedRead {
 pub struct SlotRead {
     read: ResidentSpaceRead,
     keys: Arc<GenerationReadKeys>,
+    _withdrawal: WithdrawGuard,
 }
 
 impl SlotRead {

@@ -15,7 +15,10 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::num::{NonZeroU64, NonZeroUsize};
+#[cfg(test)]
+use std::num::NonZeroU64;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,7 +42,6 @@ pub struct RegistryBounds {
     limits: SpaceRegistryBounds,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl RegistryBounds {
     /// The bounds of one shard that dispatches `requests_in_flight` requests
     /// at once on `machine`.
@@ -52,6 +54,7 @@ impl RegistryBounds {
     /// The page cache each resident space's record store opens with. Never
     /// the shard's whole metadata share: the shard's budget is divided among
     /// the spaces it keeps resident.
+    #[cfg(test)]
     pub fn slot_cache_bytes(&self) -> NonZeroU64 {
         NonZeroU64::MIN.saturating_add(self.limits.slot_cache_bytes().saturating_sub(1))
     }
@@ -72,6 +75,7 @@ impl RegistryBounds {
     }
 
     /// Read payload keys each resident space caches.
+    #[cfg(test)]
     pub fn read_keys(&self) -> NonZeroUsize {
         at_least_one(self.limits.read_keys_per_slot())
     }
@@ -83,6 +87,7 @@ impl RegistryBounds {
     }
 
     /// Spaces the shard keeps resident at once.
+    #[cfg(test)]
     pub fn max_resident(&self) -> NonZeroUsize {
         at_least_one(self.limits.max_resident())
     }
@@ -133,6 +138,46 @@ impl RegistryBounds {
 
 fn at_least_one(value: usize) -> NonZeroUsize {
     NonZeroUsize::MIN.saturating_add(value.saturating_sub(1))
+}
+
+/// Wakes every cold open waiting for residency to free. It is notified when
+/// a lane goes idle, a cold open ends, a slot is evicted or faults, a
+/// draining generation closes, and when a withdrawn generation's last read
+/// handles drop. An open notes the epoch before it tries; a notification
+/// after that wakes it, however soon it starts listening.
+#[derive(Default)]
+pub struct ResidencySignal {
+    epoch: AtomicU64,
+    waiters: Mutex<Vec<flume::Sender<()>>>,
+}
+
+impl ResidencySignal {
+    /// The notifications so far. Note it before trying an open.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    /// Wake every waiter.
+    pub fn notify(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        let woken = std::mem::take(&mut *self.waiters.lock());
+        drop(woken);
+    }
+
+    /// A wait for the next notification after `seen`; `None` when one
+    /// already happened. The receiver resolves, disconnected, on the
+    /// notification. Waiters that stopped waiting are pruned here, so the
+    /// list holds only live waiters.
+    pub fn listen(&self, seen: u64) -> Option<flume::Receiver<()>> {
+        let mut waiters = self.waiters.lock();
+        if self.epoch.load(Ordering::SeqCst) != seen {
+            return None;
+        }
+        waiters.retain(|waiter| !waiter.is_disconnected());
+        let (sender, receiver) = flume::bounded(0);
+        waiters.push(sender);
+        Some(receiver)
+    }
 }
 
 /// A resident slot as the CLOCK sweep sees it.
@@ -199,6 +244,7 @@ impl<K: Copy + Eq + Hash> ClockRing<K> {
         }
     }
 
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.index.len()
     }
@@ -272,7 +318,6 @@ pub struct Residency<K, D> {
     draining: Vec<(D, SpaceStoreCloseAttempt)>,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl<K: Copy + Eq + Hash, D: Drain> Residency<K, D> {
     pub fn new(bounds: &RegistryBounds) -> Result<Self, SpaceStoreBudgetError> {
         Ok(Self {
@@ -381,6 +426,7 @@ impl<K: Copy + Eq + Hash, D: Drain> Residency<K, D> {
         self.draining.len()
     }
 
+    #[cfg(test)]
     pub fn resident(&self) -> usize {
         self.ring.len()
     }
@@ -776,10 +822,14 @@ mod tests {
 
         // The close is running: a report reads the ledger at once, and the
         // closing generation is still charged.
-        let report = residency
-            .try_lock_for(Duration::from_secs(1))
-            .expect("a report is not blocked by a close")
-            .reserved();
+        let report = {
+            let residency = Arc::clone(&residency);
+            let (report_tx, report_rx) = flume::bounded(1);
+            std::thread::spawn(move || report_tx.send(residency.lock().reserved()));
+            report_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("a report is not blocked by a close")
+        };
         assert_eq!(report, charged);
         assert!(matches!(
             residency.lock().admit(identity(2)),

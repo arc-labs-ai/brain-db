@@ -9,22 +9,24 @@
 //!
 //! Per-variant apply helpers live in family modules. The
 //! [`MetadataSink`] impl below dispatches each `WalPayload` variant
-//! into the appropriate family function (each implemented as an `impl
-//! MetadataDb` block in its own file).
+//! into the appropriate family function. The `edge`, `relation` and
+//! `phases` families implement a private replay trait declared here, so
+//! their apply paths are reachable only through this dispatch.
 //!
 //! - [`memory`] — Encode / Forget / RestoreMemory /
 //!   UpdateKind / UpdateSession
-//! - [`edge`] — Link / Unlink
+//! - `edge` — Link / Unlink
 //! - [`relation`] — RelationLink / RelationSupersede / RelationTombstone
+//! - `phases` — `PhaseBody(_)`: entity, statement, schema, space and
+//!   session phases, dispatched on the record kind
 //! - [`reclaim`] — Reclaim
 //! - [`checkpoint`] — CheckpointBegin (inlined here as in-memory) / CheckpointEnd
 //! - [`currency`] — the stored half of §6c's retroactive invalidation and
 //!   `re-tier`, shared by the live apply path and the replay arms
 //!
-//! `TxnBegin` / `TxnCommit` / `TxnAbort` and `PhaseBody(_)` are dispatched
-//! inline in the match arm below — they have no family module because the
-//! sink's only job for them is to advance `next_lsn` (see comments at the
-//! match arms).
+//! `TxnBegin` / `TxnCommit` / `TxnAbort` are dispatched inline in the
+//! match arm below — they have no family module because the sink's only
+//! job for them is to advance `next_lsn` (see the comment at the match arm).
 //!
 //! ## Fields replay cannot fill
 //!
@@ -36,7 +38,10 @@ use std::sync::atomic::Ordering;
 
 use brain_core::EdgeKind;
 use brain_storage::recovery::{MetadataSink, MetadataSinkError};
-use brain_storage::wal::payload::{EdgePayload, WalPayload};
+use brain_storage::wal::payload::{
+    EdgePayload, LinkPayload, PhaseBodyRecord, RelationLinkPayload, RelationSupersedePayload,
+    RelationTombstonePayload, UnlinkPayload, WalPayload,
+};
 use redb::{ReadableTable, WriteTransaction};
 
 use crate::db::MetadataDb;
@@ -46,10 +51,10 @@ use crate::tables::scope::RowScope;
 
 pub mod checkpoint;
 pub mod currency;
-pub mod edge;
+mod edge;
 pub mod memory;
 pub mod phase_bodies;
-pub mod phases;
+mod phases;
 pub mod reclaim;
 pub mod relation;
 
@@ -96,68 +101,7 @@ impl MetadataSink for MetadataDb {
                 // the next_lsn watermark monotonic.
                 self.bump_next_lsn(lsn)
             }
-            WalPayload::PhaseBody(record) => {
-                use brain_storage::wal::kinds::WalRecordKind;
-                match record.kind {
-                    WalRecordKind::EntityCreate => self.apply_entity_create(lsn, &record.body),
-                    WalRecordKind::EntityUpdate => self.apply_entity_update(lsn, &record.body),
-                    WalRecordKind::EntityRename => self.apply_entity_rename(lsn, &record.body),
-                    WalRecordKind::EntityMerge => self.apply_entity_merge(lsn, &record.body),
-                    WalRecordKind::EntityUnmerge => self.apply_entity_unmerge(lsn, &record.body),
-                    WalRecordKind::EntityTombstone => {
-                        self.apply_entity_tombstone(lsn, &record.body)
-                    }
-                    WalRecordKind::StatementCreate => {
-                        self.apply_statement_create(lsn, &record.body)
-                    }
-                    WalRecordKind::StatementSupersede => {
-                        self.apply_statement_supersede(lsn, &record.body)
-                    }
-                    WalRecordKind::StatementTombstone => {
-                        self.apply_statement_tombstone(lsn, &record.body)
-                    }
-                    WalRecordKind::SchemaUpdate => self.apply_schema_update(lsn, &record.body),
-                    WalRecordKind::SpaceCreate => self.apply_space_create(lsn, &record.body),
-                    WalRecordKind::SpaceDelete => {
-                        self.apply_space_delete(lsn, timestamp_ns, &record.body)
-                    }
-                    WalRecordKind::SessionCreate => self.apply_session_create(lsn, &record.body),
-                    WalRecordKind::SessionDelete => self.apply_session_delete(lsn, &record.body),
-                    // The three currency-moving operations (§6c).
-                    WalRecordKind::StatementResolveConflict => {
-                        self.apply_statement_resolve_conflict(lsn, &record.body)
-                    }
-                    WalRecordKind::StatementVoid => self.apply_statement_void(lsn, &record.body),
-                    WalRecordKind::StatementRetier => {
-                        self.apply_statement_retier(lsn, &record.body)
-                    }
-                    // Two kinds carry no durable state and are the only
-                    // phase bodies this sink advances past. `Audit` is an
-                    // extractor/resolution audit entry; `StageCompleted` is
-                    // a subscribe-replay change-feed record, which the
-                    // recovery driver already drops on its
-                    // `FLAG_SUBSCRIBE_EVENT` before the sink sees it.
-                    WalRecordKind::Audit | WalRecordKind::StageCompleted => {
-                        self.bump_next_lsn(lsn)
-                    }
-                    // A PHASE BODY THIS BUILD DOES NOT REPLAY IS A REFUSAL.
-                    //
-                    // The alternative — advance `next_lsn` and move on — is
-                    // the defect this arm exists to close: a record that
-                    // moves a claim's currency, skipped in silence, restores
-                    // a claim to a state an operator deliberately left. A
-                    // boot that stops is recoverable; a boot that silently
-                    // disagrees with the log is not. There is no
-                    // dual-read and no unknown-kind tolerance: the kind set
-                    // is the format, and the format is versioned by
-                    // `WAL_SEGMENT_FORMAT_VERSION`.
-                    other => Err(MetadataSinkError::Corruption(format!(
-                        "WAL record kind {other:?} (0x{:02X}) at LSN {lsn} carries a phase body \
-                         this build does not replay; skipping it would lose whatever state it moved",
-                        other.as_u8()
-                    ))),
-                }
-            }
+            WalPayload::PhaseBody(record) => self.apply_phase_body(lsn, timestamp_ns, record),
             WalPayload::RelationLink(p) => self.apply_relation_link(lsn, timestamp_ns, p),
             WalPayload::RelationSupersede(p) => self.apply_relation_supersede(lsn, timestamp_ns, p),
             WalPayload::RelationTombstone(p) => self.apply_relation_tombstone(lsn, p),
@@ -167,13 +111,72 @@ impl MetadataSink for MetadataDb {
 }
 
 // ---------------------------------------------------------------------------
+// Family replay contracts. Each is implemented for `MetadataDb` in its
+// family module and is reachable only through the sink dispatch above.
+// ---------------------------------------------------------------------------
+
+/// Replay of the opaque-body `PhaseBody` records (entity, statement, schema,
+/// space and session phases), implemented in [`phases`].
+trait PhaseReplay {
+    /// Apply one phase body, selected by its record kind. A kind this build
+    /// does not replay is refused as corruption.
+    fn apply_phase_body(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        record: &PhaseBodyRecord,
+    ) -> Result<(), MetadataSinkError>;
+}
+
+/// Replay of `Link` / `Unlink`, implemented in [`edge`].
+trait EdgeReplay {
+    fn apply_link(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        p: &LinkPayload,
+    ) -> Result<(), MetadataSinkError>;
+
+    fn apply_unlink(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        p: &UnlinkPayload,
+    ) -> Result<(), MetadataSinkError>;
+}
+
+/// Replay of `RelationLink` / `RelationSupersede` / `RelationTombstone`,
+/// implemented in [`relation`].
+trait RelationReplay {
+    fn apply_relation_link(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        p: &RelationLinkPayload,
+    ) -> Result<(), MetadataSinkError>;
+
+    fn apply_relation_supersede(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        p: &RelationSupersedePayload,
+    ) -> Result<(), MetadataSinkError>;
+
+    fn apply_relation_tombstone(
+        &self,
+        lsn: u64,
+        p: &RelationTombstonePayload,
+    ) -> Result<(), MetadataSinkError>;
+}
+
+// ---------------------------------------------------------------------------
 // Shared helpers used by every family module.
 // ---------------------------------------------------------------------------
 
 impl MetadataDb {
     /// Apply a `next_lsn[()] = max(current, lsn + 1)` update inside an
     /// existing write transaction.
-    pub(super) fn bump_next_lsn_in_txn(
+    fn bump_next_lsn_in_txn(
         &self,
         wtxn: &WriteTransaction,
         lsn: u64,
@@ -189,7 +192,7 @@ impl MetadataDb {
     /// apply has no other table writes — TxnBegin/Commit/Abort,
     /// CheckpointBegin, and any `PhaseBody` record kind the dispatch
     /// does not decode.
-    pub(super) fn bump_next_lsn(&self, lsn: u64) -> Result<(), MetadataSinkError> {
+    fn bump_next_lsn(&self, lsn: u64) -> Result<(), MetadataSinkError> {
         let wtxn = self.db.begin_write().map_err(transient)?;
         self.bump_next_lsn_in_txn(&wtxn, lsn)?;
         wtxn.commit().map_err(transient)?;
@@ -206,7 +209,7 @@ impl MetadataDb {
 /// Used by the Encode recovery path — every WAL-replayed edge is
 /// `derived_by::CLIENT` because recovery only sees what the live writer
 /// recorded.
-pub(super) fn edge_payload_to_data(e: &EdgePayload, timestamp_ns: u64) -> EdgeData {
+fn edge_payload_to_data(e: &EdgePayload, timestamp_ns: u64) -> EdgeData {
     EdgeData::new(e.weight, e.origin as u8, derived_by::CLIENT, timestamp_ns)
 }
 
@@ -225,7 +228,7 @@ pub(super) fn edge_payload_to_data(e: &EdgePayload, timestamp_ns: u64) -> EdgeDa
 /// An absent row is not another tenant's. It is a record whose target was
 /// never created, or has since been reclaimed, and the replay paths already
 /// reproduce the write path's refusal for it.
-pub(super) fn names_another_tenants_row(owner: Option<RowScope>, record: RowScope) -> bool {
+fn names_another_tenants_row(owner: Option<RowScope>, record: RowScope) -> bool {
     matches!(owner, Some(owner) if owner != record)
 }
 
@@ -233,7 +236,7 @@ pub(super) fn names_another_tenants_row(owner: Option<RowScope>, record: RowScop
 /// Every redb call inside an apply path runs through this — recovery
 /// surfaces the same error taxonomy regardless of which family wrote
 /// the offending row.
-pub(super) fn transient<E: std::fmt::Display>(e: E) -> MetadataSinkError {
+fn transient<E: std::fmt::Display>(e: E) -> MetadataSinkError {
     MetadataSinkError::Transient(format!("{e}"))
 }
 
@@ -252,7 +255,7 @@ pub(super) fn transient<E: std::fmt::Display>(e: E) -> MetadataSinkError {
 /// table faults, a deployment with no keystore attached, a handle keying a
 /// different space, and every other keystore failure. Those say the substrate
 /// is wrong, and recovery still refuses to come up on them.
-pub(super) fn registry_rejection_is_replayable(e: &crate::registry::RegistryError) -> bool {
+fn registry_rejection_is_replayable(e: &crate::registry::RegistryError) -> bool {
     use crate::registry::keys::SpaceKeyError;
     use crate::registry::RegistryError;
     match e {
@@ -424,7 +427,7 @@ const _: fn() = || {
 /// sees. A skip that logs nothing leaves no handle on the refused write, so
 /// the warning is part of the replay contract, not decoration.
 #[cfg(all(test, not(miri)))]
-pub(crate) mod log_capture {
+mod log_capture {
     use std::sync::{Arc, Mutex};
     use tracing::field::{Field, Visit};
     use tracing::span::{Attributes, Id, Record};
@@ -432,14 +435,14 @@ pub(crate) mod log_capture {
 
     /// One event, with its fields flattened to strings.
     #[derive(Clone, Debug)]
-    pub(crate) struct Logged {
-        pub(crate) target: String,
-        pub(crate) level: Level,
+    pub struct Logged {
+        pub target: String,
+        pub level: Level,
         fields: Vec<(String, String)>,
     }
 
     impl Logged {
-        pub(crate) fn field(&self, name: &str) -> Option<&str> {
+        pub fn field(&self, name: &str) -> Option<&str> {
             self.fields
                 .iter()
                 .find(|(k, _)| k == name)
@@ -491,7 +494,7 @@ pub(crate) mod log_capture {
 
     /// Run `f` with every event collected, and return them alongside its
     /// result.
-    pub(crate) fn capture<T>(f: impl FnOnce() -> T) -> (T, Vec<Logged>) {
+    pub fn capture<T>(f: impl FnOnce() -> T) -> (T, Vec<Logged>) {
         let sink = Arc::new(Mutex::new(Vec::new()));
         let out = tracing::subscriber::with_default(Collector(sink.clone()), f);
         let events = sink.lock().unwrap().clone();
@@ -501,7 +504,7 @@ pub(crate) mod log_capture {
     /// The single `warn` a replay skip emits on the recovery target. Panics
     /// unless exactly one is present, because an operator reading two
     /// warnings for one record cannot tell which write produced it.
-    pub(crate) fn one_recovery_warning(events: &[Logged]) -> &Logged {
+    pub fn one_recovery_warning(events: &[Logged]) -> &Logged {
         let mut warnings = events
             .iter()
             .filter(|e| e.target == "brain_metadata::recovery" && e.level == Level::WARN);
@@ -519,7 +522,7 @@ pub(crate) mod log_capture {
     /// re-replay of one that already applied, are both ordinary recovery —
     /// an operator who sees a refusal warning for either cannot tell the
     /// real refusals from the noise.
-    pub(crate) fn no_recovery_warnings(events: &[Logged]) {
+    pub fn no_recovery_warnings(events: &[Logged]) {
         let noise: Vec<&str> = events
             .iter()
             .filter(|e| e.target == "brain_metadata::recovery" && e.level == Level::WARN)
@@ -536,7 +539,7 @@ pub(crate) mod log_capture {
 /// endpoint entity rows and the registered relation type. A relation create
 /// replays only against a store that already holds both.
 #[cfg(all(test, not(miri)))]
-pub(crate) mod relation_prereqs {
+mod relation_prereqs {
     use crate::entity::ops::{entity_put_named, normalize_name};
     use crate::relation::types::relation_type_intern;
     use crate::tables::scope::{DeclScope, RowScope};
@@ -546,7 +549,7 @@ pub(crate) mod relation_prereqs {
     /// Register one entity row per id in `scope` and intern `type_name` in
     /// `namespace`, returning the interned relation type id. Entity names are
     /// derived from the id so a caller may register any set in one call.
-    pub(crate) fn register(
+    pub fn register(
         db: &MetadataDb,
         scope: RowScope,
         namespace: &str,

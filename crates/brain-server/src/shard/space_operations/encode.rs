@@ -15,6 +15,7 @@ use brain_ops::write::SpaceEncodeIntent;
 use brain_ops::writer::{wal_map::space_encode_to_wal_payload, WalSinkError};
 use brain_ops::{OpError, OpsContext, RealWriterHandle, RequestCaller};
 use brain_planner::executor::context::NamespaceStores;
+use brain_planner::executor::ResidentSpaceRead;
 use brain_planner::executor::ResidentSpaceUse;
 use brain_protocol::{EncodeRequest, EncodeResponse, WaitMode};
 use brain_storage::wal::{
@@ -24,13 +25,13 @@ use brain_storage::wal::{
 use brain_storage::SpaceIdentity;
 
 use super::custody::CustodyError;
-use super::errors::{custody_refusal, owner_busy, owner_faulted, unavailable, use_refusal};
-use super::registry::{JobClass, SlotKey};
+use super::errors::{custody_refusal, unavailable};
+use super::registry::JobClass;
 use super::transaction::{buffered_encode_ack, transaction_authority};
-use super::writes::{Effect, LaneCtx, Stage, StageError, WriteFault};
+use super::writes::{apply_failed, unresolved, Effect, LaneCtx, Stage, StageError, WriteFault};
 #[cfg(test)]
 use super::{require_scope, ContentHitQueryInput};
-use super::{ContentHitQuery, PayloadKeys, SpaceOperations, SpaceOwner};
+use super::{ContentHitQuery, PayloadKeys, SpaceOperations};
 
 /// An ENCODE with ACK that inserts one memory unless its request already
 /// has a receipt or its content binds to an existing memory.
@@ -189,23 +190,14 @@ impl SpaceOperations {
                 "Derived ENCODE is unavailable on exact space storage".into(),
             ));
         }
-        let owner = self.clone();
-        let prepared_caller = caller.clone();
-        let (namespace, identity) = glommio::executor()
-            .spawn_blocking(move || {
-                let mut state = owner.owner.try_lock().ok_or_else(owner_busy)?;
-                let namespace = owner.authenticated_namespace(&state, &prepared_caller)?;
-                let ready = owner.ready_for(&mut state, namespace, prepared_caller.space_id)?;
-                Ok::<_, OpError>((namespace, ready.resident.identity()))
-            })
-            .await?;
-        let prepared = validated.select(ctx, namespace, identity).await?;
+        let key = self.slot_key(&caller).await?;
+        let identity = self.published(key, None).await?.identity();
+        let prepared = validated.select(ctx, key.namespace(), identity).await?;
         if let Some(txn_id) = txn_id {
             return self
                 .encode_in_transaction(caller, txn_id, prepared, ctx, writer)
                 .await;
         }
-        let key = SlotKey::new(namespace, caller.space_id)?;
         let probe = ContentHitWrite::Native {
             caller: caller.clone(),
             facts: Box::new(EncodeFacts::of(&prepared)),
@@ -253,32 +245,20 @@ impl SpaceOperations {
         let namespace = prepared.namespace();
         let subject = prepared.subject();
         let tier = prepared.tier();
+        let key = self.slot_key(&caller).await?;
+        let authenticated_namespace = key.namespace();
+        require_encode_actor(&caller, authenticated_namespace, namespace, subject, tier)?;
+        let read = self.transaction_encode_read(key, identity).await?;
         let schema_name = caller.namespace.clone();
-        let caller_for_preflight = caller.clone();
         let authority_for_preflight = authority.clone();
         let store = Arc::clone(&ctx.txn_store);
-        let preflight_owner = self.clone();
+        let stores = self.stores.clone();
+        let preflight_read = read.clone();
         let (replay, has_active_schema) = glommio::executor()
             .spawn_blocking(move || {
-                let mut owner = preflight_owner.owner.try_lock().ok_or_else(owner_busy)?;
-                let authenticated_namespace =
-                    preflight_owner.authenticated_namespace(&owner, &caller_for_preflight)?;
-                require_encode_actor(
-                    &caller_for_preflight,
-                    authenticated_namespace,
-                    namespace,
-                    subject,
-                    tier,
-                )?;
-                let operation = preflight_owner.acquire_encode(
-                    &mut owner,
-                    &caller_for_preflight,
-                    authenticated_namespace,
-                    identity,
-                )?;
                 let has_active_schema = schema_presence(
-                    &preflight_owner.stores,
-                    &operation,
+                    &stores,
+                    preflight_read.records(),
                     authenticated_namespace,
                     &schema_name,
                 );
@@ -302,49 +282,25 @@ impl SpaceOperations {
         }
 
         let vector = prepared.embed().await?;
-        let owner = self.clone();
-        let caller_for_admission = caller.clone();
         let authority_for_admission = authority.clone();
         let store = Arc::clone(&ctx.txn_store);
-        let schema_name = caller.namespace.clone();
         let session_id = prepared.session_id().raw();
         let embedding_model_fp = prepared.embedding_model_fp();
-        let (memory_id, has_active_schema) = glommio::executor()
+        let memory_id = glommio::executor()
             .spawn_blocking(move || {
-                let mut owner_state = owner.owner.try_lock().ok_or_else(owner_busy)?;
-                let authenticated_namespace =
-                    owner.authenticated_namespace(&owner_state, &caller_for_admission)?;
-                require_encode_actor(
-                    &caller_for_admission,
-                    authenticated_namespace,
-                    namespace,
-                    subject,
-                    tier,
-                )?;
-                let operation = owner.acquire_encode(
-                    &mut owner_state,
-                    &caller_for_admission,
-                    authenticated_namespace,
-                    identity,
-                )?;
-                let has_active_schema = schema_presence(
-                    &owner.stores,
-                    &operation,
-                    authenticated_namespace,
-                    &schema_name,
-                );
                 let slot = writer.reserve_memory_slot().map_err(|error| {
                     OpError::ExecError(brain_planner::ExecError::WriterFailed(error))
                 })?;
-                let memory_id = operation.memory_id_for_slot(slot).map_err(unavailable)?;
+                let memory_id = read
+                    .records()
+                    .memory_id_for_slot(slot)
+                    .map_err(unavailable)?;
                 let buffered = prepared.into_buffered_encode(
                     memory_id,
                     vector,
                     brain_ops::clock::now_unix_nanos(),
                 )?;
-                let memory_id =
-                    store.admit_scoped_encode(txn_id, &authority_for_admission, buffered)?;
-                Ok::<_, OpError>((memory_id, has_active_schema))
+                store.admit_scoped_encode(txn_id, &authority_for_admission, buffered)
             })
             .await?;
 
@@ -400,20 +356,21 @@ impl SpaceOperations {
         .await
     }
 
-    fn acquire_encode(
-        &self,
-        owner: &mut SpaceOwner,
-        caller: &RequestCaller,
-        namespace: NamespaceId,
+    /// A reader of the caller's generation, held across a transactional
+    /// ENCODE's admission. Refused when the space now publishes another
+    /// generation than the one the ENCODE was prepared for.
+    async fn transaction_encode_read(
+        self: &Arc<Self>,
+        key: super::registry::SlotKey,
         identity: SpaceIdentity,
-    ) -> Result<ResidentSpaceUse, OpError> {
-        let ready = self.ready_for(owner, namespace, caller.space_id)?;
-        if ready.resident.identity() != identity {
+    ) -> Result<super::registry::SlotRead, OpError> {
+        let published = self.published(key, None).await?;
+        if published.identity() != identity {
             return Err(OpError::Unauthorized(
                 "ENCODE requires the prepared space generation".into(),
             ));
         }
-        ready.resident.try_acquire(identity).map_err(use_refusal)
+        Ok(published.read()?)
     }
 }
 
@@ -526,23 +483,7 @@ impl PendingEncode {
         } = self;
         let lsn = match outcome {
             Ok(lsn) => lsn,
-            Err(error) => {
-                tracing::error!(error = %error, "space ENCODE WAL disposition is unresolved");
-                let refusal = match error {
-                    WalSinkError::StorageFaulted { detail } => {
-                        OpError::ShardStorageFaulted { detail }
-                    }
-                    _ => owner_faulted(),
-                };
-                let fault = WriteFault::new(request_id, None);
-                return (
-                    Effect::Faulted {
-                        fault,
-                        applied: None,
-                    },
-                    Err(refusal),
-                );
-            }
+            Err(error) => return unresolved("space ENCODE", request_id, error),
         };
         match ctx
             .records()
@@ -560,14 +501,7 @@ impl PendingEncode {
             }
             Err(error) => {
                 tracing::error!(wal_lsn = lsn.raw(), error = %error, "synced space ENCODE needs replay reconciliation");
-                let fault = WriteFault::new(request_id, Some(lsn));
-                (
-                    Effect::Faulted {
-                        fault,
-                        applied: None,
-                    },
-                    Err(owner_faulted()),
-                )
+                apply_failed(request_id, lsn)
             }
         }
     }
@@ -598,7 +532,7 @@ fn probe(
         return Ok(Probe::Receipt(receipt));
     }
     let has_active_schema =
-        schema_presence(ctx.stores(), ctx.records(), namespace, &caller.namespace);
+        schema_presence(ctx.stores(), ctx.reader(), namespace, &caller.namespace);
     if let Some(query) = facts.query {
         if let Some(receipt) = bind_content(ctx, &query.with_schema(has_active_schema))? {
             return Ok(Probe::Receipt(receipt));
@@ -638,15 +572,7 @@ fn bind_content(
         .content_hit_mac_present(subject)
         .map_err(unavailable)?
     {
-        let binding = ctx.binding();
-        Some(
-            ctx.custody()
-                .write(|keystore, ring| {
-                    GenerationRootKeys::new(query.identity, keystore, ring)?
-                        .replay_payload_key(binding, subject)
-                })
-                .map_err(custody_refusal)?,
-        )
+        Some(ctx.keys().payload_key(subject).map_err(unavailable)?)
     } else {
         None
     };
@@ -655,7 +581,7 @@ fn bind_content(
         &request,
         query.has_active_schema,
         payload_key
-            .as_ref()
+            .as_deref()
             .map(|keys| keys as &dyn brain_metadata::SubjectDataKeys),
     );
     match result {
@@ -728,7 +654,7 @@ fn stage_intent(
 /// lookup reads as no schema.
 fn schema_presence(
     stores: &NamespaceStores,
-    operation: &ResidentSpaceUse,
+    operation: &ResidentSpaceRead,
     namespace: NamespaceId,
     name: &str,
 ) -> bool {

@@ -10,7 +10,6 @@ use brain_metadata::tables::edge::{list_memory_edges_from, list_memory_edges_to}
 use brain_metadata::tables::memory::{flags, MEMORIES_TABLE};
 use brain_planner::executor::{
     ResidentMemoryLifecycle, ResidentMemorySnapshot, ResidentSpaceRead, ResidentSpaceRecordsError,
-    ResidentSpaceUse,
 };
 use brain_planner::{plan_forget_inner, ForgetOp, ForgetOutcome};
 use brain_protocol::envelope::request::{ForgetMode, ForgetRequest};
@@ -317,35 +316,6 @@ impl GenerationRows for ResidentSpaceRead {
         read: impl FnOnce(ResidentMemorySnapshot<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
         ResidentSpaceRead::with_memory_snapshot(self, anchor, map_error, read)
-    }
-}
-
-/// The space writer's own use of the generation, validating the write it
-/// stages.
-impl GenerationRows for ResidentSpaceUse {
-    fn memory_lifecycle(
-        &self,
-        id: MemoryId,
-    ) -> Result<ResidentMemoryLifecycle, ResidentSpaceRecordsError> {
-        ResidentSpaceUse::memory_lifecycle(self, id)
-    }
-
-    fn memory_edge_exists(
-        &self,
-        source: MemoryId,
-        kind: EdgeKind,
-        target: MemoryId,
-    ) -> Result<bool, ResidentSpaceRecordsError> {
-        ResidentSpaceUse::memory_edge_exists(self, source, kind, target)
-    }
-
-    fn with_memory_snapshot<T, E>(
-        &self,
-        anchor: MemoryId,
-        map_error: impl Fn(ResidentSpaceRecordsError) -> E,
-        read: impl FnOnce(ResidentMemorySnapshot<'_>) -> Result<T, E>,
-    ) -> Result<T, E> {
-        ResidentSpaceUse::with_memory_snapshot(self, anchor, map_error, read)
     }
 }
 

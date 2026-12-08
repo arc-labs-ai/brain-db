@@ -42,7 +42,6 @@ pub mod schema;
 pub mod space;
 mod space_claim;
 mod space_derivation;
-mod space_derivation_hint;
 pub mod space_edit;
 mod space_encode_receipt;
 mod space_entity_vectors;
@@ -251,10 +250,6 @@ pub use space_derivation::{
     SpaceDerivationInvalid, SpaceDerivationOutcome, SpaceDerivationReceipt, SpaceStatementDocument,
     MAX_DERIVATIONS_PER_RECORD, MAX_DERIVED_ENTITIES, MAX_DERIVED_RELATIONS,
     MAX_DERIVED_STATEMENTS, MAX_DERIVED_TEXT_BYTES,
-};
-pub use space_derivation_hint::{
-    derivation_pending_clear, derivation_pending_list, derivation_pending_mark,
-    SpaceDerivationHintError,
 };
 pub use space_encode_receipt::{
     insert_space_encode_receipt, read_space_encode_receipt, ContentHitRequest, SpaceEncodeReceipt,

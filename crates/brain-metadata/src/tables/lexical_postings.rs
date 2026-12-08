@@ -507,6 +507,19 @@ impl PostingsReader {
         };
         Ok(PostingIter { inner })
     }
+
+    /// How many memories are filed under `digest` in this snapshot: one key
+    /// lookup, and the count redb keeps with each posting list, so no posting
+    /// is read. A digest never filed has zero.
+    ///
+    /// # Errors
+    /// [`LexicalPostingsError::Storage`] on a redb failure.
+    pub fn document_frequency(&self, digest: &TermDigest) -> Result<u64, LexicalPostingsError> {
+        match &self.table {
+            Some(t) => Ok(t.get(digest.as_bytes()).map_err(storage)?.len()),
+            None => Ok(0),
+        }
+    }
 }
 
 /// The memories under one digest.
@@ -624,6 +637,48 @@ mod tests {
         let fwd = r.open_multimap_table(LEXICAL_FORWARD_TABLE).unwrap();
         assert_eq!(fwd.get(&memory(1).to_be_bytes()).unwrap().count(), 0);
         assert_eq!(fwd.get(&memory(2).to_be_bytes()).unwrap().count(), 1);
+    }
+
+    fn df(db: &redb::Database, d: &TermDigest) -> u64 {
+        let r = db.begin_read().unwrap();
+        PostingsReader::open(&r)
+            .unwrap()
+            .document_frequency(d)
+            .unwrap()
+    }
+
+    #[test]
+    fn document_frequency_counts_filed_memories() {
+        let (_d, db) = fresh_db();
+        {
+            let r = db.begin_read().unwrap();
+            let key = LexicalTermKey {
+                id: [0; LEXICAL_KEY_ID_LEN],
+                material: Zeroizing::new([1; LEXICAL_TERM_KEY_LEN]),
+            };
+            let reader = PostingsReader::open(&r).unwrap();
+            assert_eq!(reader.document_frequency(&key.digest("x")).unwrap(), 0);
+        }
+        let keys = InMemoryEntityKeys::new([0x11; 32]);
+        let key = mint(&db, &keys);
+        let (cat, dog) = (key.digest("cat"), key.digest("dog"));
+        let w = db.begin_write().unwrap();
+        for slot in 1..=300 {
+            insert_terms(&w, memory(slot), &[cat]).unwrap();
+        }
+        insert_terms(&w, memory(1), &[dog, dog]).unwrap();
+        w.commit().unwrap();
+        assert_eq!(df(&db, &cat), 300);
+        assert_eq!(df(&db, &cat), ids(&db, &cat).len() as u64);
+        assert_eq!(df(&db, &dog), 1);
+        assert_eq!(df(&db, &key.digest("bird")), 0);
+
+        let w = db.begin_write().unwrap();
+        remove_memory(&w, memory(1)).unwrap();
+        remove_memory(&w, memory(2)).unwrap();
+        w.commit().unwrap();
+        assert_eq!(df(&db, &cat), 298);
+        assert_eq!(df(&db, &dog), 0);
     }
 
     #[test]

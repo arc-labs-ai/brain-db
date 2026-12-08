@@ -1,7 +1,7 @@
-//! MEMORY_FEEDBACK on a space owner: the caller's verdicts on memories of its
-//! own space, counted once per request in the space's exact generation.
+//! MEMORY_FEEDBACK as a write of a space: the caller's verdicts on memories of
+//! its own space, counted once per request in the space's exact generation.
 //!
-//! The owner checks the feedback, appends one `SpaceUsage` record, counts the
+//! The space's lane checks the feedback, appends one `SpaceUsage` record, counts the
 //! batch that record carries and then answers. A repeat of a recorded request
 //! id with the same content answers what the first request recorded and
 //! appends nothing; with other content it is a conflict. A memory the space
@@ -10,30 +10,28 @@
 //!
 //! A record's body is the request digest and its verdicts in ascending memory
 //! order; [`usage_batch_of_record`] rebuilds the batch the record counts, on
-//! the owner after the append and on replay alike.
+//! the lane after the append and on replay alike.
 
 use std::sync::Arc;
 
-use brain_core::{MemoryId, RequestId};
+use brain_core::MemoryId;
 use brain_metadata::space_usage::{
     read_space_usage_receipt, SpaceUsageBatch, SpaceUsageInvalid, UsageFeedback, UsageTarget,
     UsageVerdict,
 };
-use brain_ops::writer::{WalSink, WalSinkError};
+use brain_ops::writer::WalSinkError;
 use brain_ops::{
     check_feedback, commit_feedback, FeedbackCommit, NativeFeedback, OpError, RequestCaller,
 };
-use brain_planner::executor::ResidentSpaceUse;
 use brain_protocol::envelope::request::MemoryFeedbackRequest;
 use brain_protocol::envelope::response::MemoryFeedbackResponse;
 use brain_storage::wal::payload::SpaceUsagePayload;
-use brain_storage::wal::{Lsn, WalRecord};
+use brain_storage::wal::Lsn;
 
-use super::errors::{owner_busy, owner_faulted, unavailable, use_refusal};
-use super::{
-    now_unix_nanos, require_scope, take_ready, FaultedSpace, ReadySpace, ResidentState,
-    SpaceOperations,
-};
+use super::errors::{unavailable, use_refusal};
+use super::registry::JobClass;
+use super::writes::{apply_failed, unresolved, Effect, LaneCtx, Stage, StageError};
+use super::{now_unix_nanos, require_scope, SpaceOperations};
 
 /// The body layout of a `SpaceUsage` record:
 /// `schema u8 | digest (32) | count u8 | count × (memory (16, big-endian) | verdict u8)`.
@@ -45,7 +43,7 @@ const VERDICT_USED: u8 = 0;
 const VERDICT_NOT_USED: u8 = 1;
 const VERDICT_WRONG: u8 = 2;
 
-/// A `SpaceUsage` record body this owner cannot count.
+/// A `SpaceUsage` record body this shard cannot count.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UsageRecordError {
     #[error("usage record body is truncated")]
@@ -151,33 +149,21 @@ fn verdict_of_byte(byte: u8) -> Result<UsageVerdict, UsageRecordError> {
     }
 }
 
-/// A feedback batch staged under the owner, waiting for its WAL append.
-/// Release the counted use before the resident engine and custody.
+/// A MEMORY_FEEDBACK by its effective caller.
+pub struct UsageWrite {
+    feedback: NativeFeedback,
+}
+
+/// A feedback batch staged on its space's lane, waiting for its WAL append.
 pub struct PendingUsage {
-    operation: ResidentSpaceUse,
     batch: SpaceUsageBatch,
-    ready: ReadySpace,
-    admission: u64,
-}
-
-impl PendingUsage {
-    /// The request id the staged record carries.
-    pub fn request_id(&self) -> RequestId {
-        self.batch.request_id()
-    }
-}
-
-/// Feedback either answers a recorded request or appends its record.
-enum PreparedUsage {
-    Repeat(MemoryFeedbackResponse),
-    Append { admission: u64, record: WalRecord },
 }
 
 impl SpaceOperations {
     /// Serve a MEMORY_FEEDBACK in the caller's exact generation. The WAL
     /// record is durable before the answer, and a failed count faults the
-    /// owner until replay reconciles it. The caller is the effective identity,
-    /// the `act_as` target when the request names one.
+    /// space until replay reconciles it. The caller is the effective
+    /// identity, the `act_as` target when the request names one.
     pub async fn record_feedback(
         self: Arc<Self>,
         caller: RequestCaller,
@@ -185,130 +171,81 @@ impl SpaceOperations {
     ) -> Result<MemoryFeedbackResponse, OpError> {
         let feedback = NativeFeedback::prepare(&caller, request)?;
         require_scope(&caller)?;
-        let owner = self.clone();
-        let prepared = glommio::executor()
-            .spawn_blocking(move || owner.stage_usage(&caller, &feedback))
-            .await?;
-        let (admission, record) = match prepared {
-            PreparedUsage::Repeat(response) => return Ok(response),
-            PreparedUsage::Append { admission, record } => (admission, record),
-        };
-        let outcome = self.wal.append(record).await;
-        glommio::executor()
-            .spawn_blocking(move || self.finish_usage(admission, outcome))
+        let key = self.slot_key(&caller).await?;
+        self.submit(key, UsageWrite { feedback }, JobClass::Foreground, None)
             .await
     }
+}
 
-    fn stage_usage(
-        &self,
-        caller: &RequestCaller,
-        feedback: &NativeFeedback,
-    ) -> Result<PreparedUsage, OpError> {
-        let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
-        let namespace = self.authenticated_namespace(&owner, caller)?;
-        let ready = self.ready_for(&mut owner, namespace, caller.space_id)?;
-        let identity = ready.resident.identity();
-        let operation = ready.resident.try_acquire(identity).map_err(use_refusal)?;
+impl UsageWrite {
+    /// Answer a recorded request, or check the feedback against the
+    /// generation and yield its usage record.
+    pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<MemoryFeedbackResponse, PendingUsage> {
+        self.try_stage(ctx).into()
+    }
+
+    fn try_stage(
+        self,
+        ctx: &LaneCtx<'_>,
+    ) -> Result<Stage<MemoryFeedbackResponse, PendingUsage>, StageError> {
+        let feedback = self.feedback;
+        let identity = ctx.identity();
+        let namespace = ctx.namespace();
         let target = UsageTarget {
             identity,
             namespace,
             at_unix_nanos: now_unix_nanos()?,
         };
         feedback.usage_batch(target)?;
-        let payload = usage_record(&target, feedback)?;
+        let payload = usage_record(&target, &feedback)?;
         let batch = usage_batch_of_record(&payload).map_err(|error| {
             OpError::PermanentFault(format!("MEMORY_FEEDBACK record does not decode: {error}"))
         })?;
+        let operation = ctx.records();
         let response = operation.check_usage(use_refusal, |txn| check_feedback(txn, &batch))?;
         let recorded = operation.with_scoped_snapshot(unavailable, |txn, _| {
             read_space_usage_receipt(txn, identity, namespace, batch.request_id())
                 .map_err(unavailable)
         })?;
         if recorded.is_some() {
-            return Ok(PreparedUsage::Repeat(response));
+            return Ok(Stage::Answer(Ok(response)));
         }
-        let admission = owner
-            .last_admission
-            .checked_add(1)
-            .ok_or_else(|| OpError::PermanentFault("space admission sequence exhausted".into()))?;
-        let record = payload.wal_record();
-        let ready = take_ready(&mut owner.state);
-        owner.last_admission = admission;
-        owner.state = ResidentState::PendingUsage(Box::new(PendingUsage {
-            operation,
-            batch,
-            ready,
-            admission,
-        }));
-        Ok(PreparedUsage::Append { admission, record })
+        Ok(Stage::Append {
+            record: payload.wal_record(),
+            pending: PendingUsage { batch },
+        })
     }
+}
 
-    fn finish_usage(
-        &self,
-        admission: u64,
+impl PendingUsage {
+    /// Count the batch at its synced LSN. An unresolved append or a failed
+    /// count faults the space; a storage fault is answered as the shard's.
+    pub fn finish(
+        self,
+        ctx: &LaneCtx<'_>,
         outcome: Result<Lsn, WalSinkError>,
-    ) -> Result<MemoryFeedbackResponse, OpError> {
-        let mut owner = self.owner.lock();
-        if !matches!(&owner.state, ResidentState::PendingUsage(pending) if pending.admission == admission)
-        {
-            return Err(OpError::Internal(
-                "feedback completion does not match the pending admission".into(),
-            ));
-        }
-        let ResidentState::PendingUsage(pending) =
-            std::mem::replace(&mut owner.state, ResidentState::Empty)
-        else {
-            unreachable!("verified pending feedback while holding its lock");
+    ) -> (Effect, Result<MemoryFeedbackResponse, OpError>) {
+        let request_id = self.batch.request_id();
+        let lsn = match outcome {
+            Ok(lsn) => lsn,
+            Err(error) => return unresolved("space feedback", request_id, error),
         };
-        let PendingUsage {
-            operation,
-            batch,
-            ready,
-            ..
-        } = *pending;
-        let request_id = batch.request_id();
-        let (lsn, result) = match outcome {
-            Ok(lsn) => {
-                let result = operation
-                    .commit_usage(ready.placement, use_refusal, |txn| {
-                        commit_feedback(txn, &batch, lsn)
-                    })
-                    .map(|committed| (lsn, committed))
-                    .map_err(|error| {
-                        tracing::error!(wal_lsn = lsn.raw(), error = %error, "synced space feedback needs replay reconciliation");
-                        owner_faulted()
-                    });
-                (Some(lsn), result)
-            }
-            Err(error) => {
-                tracing::error!(error = %error, "space feedback WAL disposition is unresolved");
-                let refusal = match error {
-                    WalSinkError::StorageFaulted { detail } => {
-                        OpError::ShardStorageFaulted { detail }
-                    }
-                    _ => owner_faulted(),
-                };
-                (None, Err(refusal))
-            }
-        };
-        drop(operation);
-        match result {
-            Ok((lsn, committed)) => {
-                self.watermark.commit(lsn.raw(), lsn.raw());
-                owner.state = ResidentState::Ready(ready);
-                Ok(match committed {
-                    FeedbackCommit::Applied(response) | FeedbackCommit::ExactRepeat(response) => {
-                        response
-                    }
-                })
-            }
-            Err(error) => {
-                owner.state = ResidentState::Faulted(FaultedSpace {
-                    ready,
-                    request_id,
+        let committed = ctx
+            .records()
+            .commit_usage(ctx.placement(), use_refusal, |txn| {
+                commit_feedback(txn, &self.batch, lsn)
+            });
+        match committed {
+            Ok(FeedbackCommit::Applied(response) | FeedbackCommit::ExactRepeat(response)) => (
+                Effect::Applied {
                     lsn,
-                });
-                Err(error)
+                    lexical: Vec::new(),
+                },
+                Ok(response),
+            ),
+            Err(error) => {
+                tracing::error!(wal_lsn = lsn.raw(), error = %error, "synced space feedback needs replay reconciliation");
+                apply_failed(request_id, lsn)
             }
         }
     }
@@ -316,6 +253,7 @@ impl SpaceOperations {
 
 #[cfg(test)]
 mod tests {
+    use brain_core::RequestId;
     use brain_core::{NamespaceId, SpaceId};
     use brain_storage::{NamespaceUuid, SpaceIdentity};
 

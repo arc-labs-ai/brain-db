@@ -58,7 +58,8 @@ impl SpaceCounts {
     }
 
     /// The same counts with the posting entries the query's cue terms hold, the sum of
-    /// their document frequencies.
+    /// their document frequencies. The sum bounds the distinct memories the cue
+    /// matches from above.
     #[must_use]
     pub const fn with_lexical_postings_estimate(self, postings: u64) -> Self {
         Self {
@@ -178,9 +179,10 @@ impl SpaceStats {
         self.counts().map(SpaceCounts::claims)
     }
 
-    /// Posting entries one lexical lane is estimated to read, unknown unless the space's
-    /// postings are ready: the cue terms' document frequencies when known, otherwise
-    /// every row, at most `LEXICAL_CANDIDATES`.
+    /// Memories one lexical lane is estimated to match, unknown unless the space's
+    /// postings are ready: the sum of the cue terms' document frequencies when known,
+    /// otherwise every row. Never more than the space's rows, nor
+    /// `LEXICAL_CANDIDATES`.
     #[must_use]
     pub fn lexical_postings(&self) -> Option<u64> {
         let observed = self.observed?;
@@ -188,7 +190,9 @@ impl SpaceStats {
             return None;
         }
         let counts = observed.counts;
-        let postings = counts.lexical_postings_estimate.unwrap_or(counts.rows);
+        let postings = counts
+            .lexical_postings_estimate
+            .map_or(counts.rows, |sum| sum.min(counts.rows));
         Some(postings.min(LEXICAL_CANDIDATES))
     }
 
@@ -304,8 +308,38 @@ mod tests {
         let over = counts.with_lexical_postings_estimate(LEXICAL_CANDIDATES + 1);
         assert_eq!(
             stats(over, LexicalState::Ready).lexical_postings(),
+            Some(1_000)
+        );
+        let large = SpaceCounts::new(LEXICAL_CANDIDATES * 2, 0, 0, 0).unwrap();
+        let over = large.with_lexical_postings_estimate(LEXICAL_CANDIDATES + 1);
+        assert_eq!(
+            stats(over, LexicalState::Ready).lexical_postings(),
             Some(LEXICAL_CANDIDATES)
         );
+        let absent_terms = counts.with_lexical_postings_estimate(0);
+        assert_eq!(
+            stats(absent_terms, LexicalState::Ready).lexical_postings(),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn lexical_postings_union_bound_never_exceeds_rows() {
+        let counts = SpaceCounts::new(3, 3, 0, 0).unwrap();
+        let stats = |sum| {
+            SpaceStats::observed(
+                counts.with_lexical_postings_estimate(sum),
+                LexicalState::Ready,
+                VectorResidency::OnDisk,
+                Lsn(1),
+                0,
+            )
+            .unwrap()
+            .lexical_postings()
+        };
+        assert_eq!(stats(1), Some(1));
+        assert_eq!(stats(3), Some(3));
+        assert_eq!(stats(5), Some(3));
     }
 
     #[test]

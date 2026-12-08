@@ -8,35 +8,27 @@
 //! and replay applies it again to the same end state.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use brain_core::{MemoryId, MemoryKind, NamespaceId, RequestId, SpaceId, TxnId};
 use brain_metadata::tables::memory::{flags, MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::{
-    preview_space_derivation_requeue, DerivationRequeueOutcome, GenerationRootKeys, RowScope,
-};
+use brain_metadata::{preview_space_derivation_requeue, DerivationRequeueOutcome, RowScope};
 use brain_ops::index::text_indexer::LexicalChange;
+use brain_ops::writer::WalSinkError;
 use brain_ops::{AdminRestoreOutcome, OpError};
 use brain_planner::executor::ResidentSpaceUse;
 use brain_storage::wal::payload::{
     DerivationRequeuePayload, DerivationRequeueSelector, RestorePayload, SpaceTransactionOperation,
     SpaceTransactionPayload,
 };
-use brain_storage::wal::WalRecord;
+use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
 use redb::ReadableTable;
 use uuid::Uuid;
 
-use super::{
-    custody_refusal, now_unix_nanos, owner_busy, owner_serves, take_ready, unavailable,
-    use_refusal, PendingSpaceTransaction, ReadySpace, ResidentState, SettledTransaction,
-    SpaceOperations, SpaceOwner, TransactionSettlement,
-};
-
-/// How long an operator write waits, in total, for an owner that is busy
-/// committing another write or a space whose admission lanes are full.
-const BUSY_ATTEMPTS: u32 = 500;
-const BUSY_BACKOFF: Duration = Duration::from_millis(10);
+use super::registry::{JobClass, SlotKey};
+use super::transaction::{PendingTransaction, SettledTransaction};
+use super::writes::{Effect, LaneCtx, Stage, StageError};
+use super::{now_unix_nanos, unavailable, SpaceOperations};
 
 const RESTORE_DOMAIN: &[u8] = b"brain:space-admin-restore:v1";
 const REQUEUE_DOMAIN: &[u8] = b"brain:space-admin-requeue:v1";
@@ -57,56 +49,56 @@ pub enum SpaceRequeueOutcome {
     Requeued(SpaceRequeueReport),
 }
 
-/// An operator write either answers without a write or appends its record.
-enum AdminStage<T> {
-    Answer(T),
-    Append {
-        record: WalRecord,
-        admission: u64,
-        namespace: NamespaceId,
-        answer: T,
-    },
+/// An operator restore of one memory of the space.
+pub struct RestoreWrite {
+    memory_id: MemoryId,
+}
+
+/// A staged restore: its one-member transaction and the answer it gives once
+/// applied.
+pub struct PendingRestore {
+    transaction: PendingTransaction,
+    memory_id: MemoryId,
+    answer: AdminRestoreOutcome,
+}
+
+/// An operator requeue of the space's memories for derivation.
+pub struct RequeueWrite {
+    selector: DerivationRequeueSelector,
+}
+
+/// A staged requeue: its one-member transaction and the answer it gives once
+/// applied.
+pub struct PendingRequeue {
+    transaction: PendingTransaction,
+    answer: SpaceRequeueOutcome,
 }
 
 impl SpaceOperations {
     /// Restore a soft-forgotten memory of `(namespace, space)` and revert the
     /// cascade its FORGET applied. A hard-forgotten memory, one forgotten
     /// longer ago than the FORGET grace, or one with no tombstone time stays
-    /// forgotten; an active memory is left as it is.
+    /// forgotten; an active memory is left as it is. The restored memory is
+    /// re-indexed for keyword recall once its record applies.
     pub async fn restore_memory(
         self: Arc<Self>,
         namespace: String,
         space: SpaceId,
         memory_id: MemoryId,
     ) -> Result<AdminRestoreOutcome, OpError> {
-        let staged = self
-            .blocking_admin(move |owner| owner.stage_restore(&namespace, space, memory_id))
-            .await?;
-        let (record, admission, namespace, answer) = match staged {
-            AdminStage::Answer(answer) => return Ok(answer),
-            AdminStage::Append {
-                record,
-                admission,
-                namespace,
-                answer,
-            } => (record, admission, namespace, answer),
+        let Some(key) = self.admin_key(namespace, space).await? else {
+            return Ok(AdminRestoreOutcome::NotFound);
         };
-        self.settle_admin(record, admission).await?;
+        if memory_id.namespace() != key.namespace() {
+            return Ok(AdminRestoreOutcome::NotFound);
+        }
         match self
-            .blocking_admin(move |owner| owner.restored_document(namespace, space, memory_id))
+            .submit(key, RestoreWrite { memory_id }, JobClass::Foreground, None)
             .await
         {
-            Ok(Some(change)) => self.lexical.publish_all(vec![change], None).await,
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    space = %space.0,
-                    "restored memory was not re-indexed for keyword recall"
-                );
-            }
+            Err(OpError::NotFound { what: "space", .. }) => Ok(AdminRestoreOutcome::NotFound),
+            answer => answer,
         }
-        Ok(answer)
     }
 
     /// Put the memories `selector` names in `(namespace, space)` back on the
@@ -118,202 +110,37 @@ impl SpaceOperations {
         space: SpaceId,
         selector: DerivationRequeueSelector,
     ) -> Result<SpaceRequeueOutcome, OpError> {
-        let staged = self
-            .blocking_admin(move |owner| owner.stage_requeue(&namespace, space, selector))
-            .await?;
-        match staged {
-            AdminStage::Answer(answer) => Ok(answer),
-            AdminStage::Append {
-                record,
-                admission,
-                answer,
-                ..
-            } => {
-                self.settle_admin(record, admission).await?;
-                Ok(answer)
-            }
-        }
-    }
-
-    /// Run one blocking step of an operator write, waiting out an owner that
-    /// is busy with another write and a space whose admission lanes are full.
-    /// When the wait runs out, the last backpressure refusal is the answer.
-    async fn blocking_admin<T: Send + 'static>(
-        self: &Arc<Self>,
-        step: impl Fn(&SpaceOperations) -> Result<T, OpError> + Send + Sync + 'static,
-    ) -> Result<T, OpError> {
-        let step = Arc::new(step);
-        let mut refusal = owner_busy();
-        for _ in 0..BUSY_ATTEMPTS {
-            let owner = Arc::clone(self);
-            let attempt = Arc::clone(&step);
-            match glommio::executor()
-                .spawn_blocking(move || attempt(&owner))
-                .await
-            {
-                Err(busy @ (OpError::Overloaded(_) | OpError::SpaceWriteBackpressure { .. })) => {
-                    refusal = busy;
-                    glommio::timer::sleep(BUSY_BACKOFF).await;
-                }
-                other => return other,
-            }
-        }
-        Err(refusal)
-    }
-
-    async fn settle_admin(
-        self: &Arc<Self>,
-        record: WalRecord,
-        admission: u64,
-    ) -> Result<(), OpError> {
-        match self.append_space_transaction(record, admission).await? {
-            SettledTransaction::Admin => Ok(()),
-            SettledTransaction::Scoped(_) | SettledTransaction::Single(_) => Err(
-                OpError::Internal("operator write settled as a client operation".into()),
-            ),
-        }
-    }
-
-    fn stage_restore(
-        &self,
-        namespace: &str,
-        space: SpaceId,
-        memory_id: MemoryId,
-    ) -> Result<AdminStage<AdminRestoreOutcome>, OpError> {
-        let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
-        owner_serves(&owner)?;
-        let Some(namespace) = self.admin_namespace(namespace)? else {
-            return Ok(AdminStage::Answer(AdminRestoreOutcome::NotFound));
-        };
-        if memory_id.namespace() != namespace {
-            return Ok(AdminStage::Answer(AdminRestoreOutcome::NotFound));
-        }
-        let Some(ready) = self.admin_ready(&mut owner, namespace, space)? else {
-            return Ok(AdminStage::Answer(AdminRestoreOutcome::NotFound));
-        };
-        let identity = ready.resident.identity();
-        let operation = ready.resident.try_acquire(identity).map_err(use_refusal)?;
-        let row = space_memory_row(&operation, memory_id)?;
-        let now = now_unix_nanos()?;
-        let grace =
-            u64::try_from(brain_metadata::cascade::FORGET_GRACE.as_nanos()).unwrap_or(u64::MAX);
-        let outcome = restore_outcome(row.as_ref(), now, grace);
-        if outcome != AdminRestoreOutcome::Restored {
-            return Ok(AdminStage::Answer(outcome));
-        }
-        let member = SpaceTransactionOperation::restore(
-            RestorePayload {
-                memory_id,
-                request_id: RequestId(Uuid::now_v7()),
-                space_id: space,
-                namespace_id: namespace,
-            },
-            request_hash(RESTORE_DOMAIN, namespace, space, &memory_id.to_be_bytes()),
-            now,
-        )
-        .map_err(unavailable)?;
-        let (record, admission) = stage_admin_member(&mut owner, operation, identity, now, member)?;
-        Ok(AdminStage::Append {
-            record,
-            admission,
-            namespace,
-            answer: outcome,
-        })
-    }
-
-    fn stage_requeue(
-        &self,
-        namespace: &str,
-        space: SpaceId,
-        selector: DerivationRequeueSelector,
-    ) -> Result<AdminStage<SpaceRequeueOutcome>, OpError> {
-        let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
-        owner_serves(&owner)?;
-        let Some(namespace) = self.admin_namespace(namespace)? else {
-            return Ok(AdminStage::Answer(SpaceRequeueOutcome::NotFound));
+        let Some(key) = self.admin_key(namespace, space).await? else {
+            return Ok(SpaceRequeueOutcome::NotFound);
         };
         if let DerivationRequeueSelector::Memory(memory_id) = selector {
-            if memory_id.namespace() != namespace {
-                return Ok(AdminStage::Answer(SpaceRequeueOutcome::NotFound));
+            if memory_id.namespace() != key.namespace() {
+                return Ok(SpaceRequeueOutcome::NotFound);
             }
         }
-        let Some(ready) = self.admin_ready(&mut owner, namespace, space)? else {
-            return Ok(AdminStage::Answer(SpaceRequeueOutcome::NotFound));
-        };
-        let identity = ready.resident.identity();
-        let operation = ready.resident.try_acquire(identity).map_err(use_refusal)?;
-        let preview = operation.with_scoped_snapshot(unavailable, |txn, scope| {
-            preview_space_derivation_requeue(txn, scope, selector).map_err(unavailable)
-        })?;
-        let selected = match preview {
-            DerivationRequeueOutcome::MemoryNotFound => {
-                return Ok(AdminStage::Answer(SpaceRequeueOutcome::NotFound));
-            }
-            DerivationRequeueOutcome::Selected(selected) => selected,
-        };
-        let answer = SpaceRequeueOutcome::Requeued(SpaceRequeueReport {
-            queued: selected.queued,
-            skipped: selected.skipped,
-        });
-        if selected.queued > 0 {
-            self.mark_derivation_pending(&mut owner.derivation, namespace, space)?;
+        match self
+            .submit(key, RequeueWrite { selector }, JobClass::Foreground, None)
+            .await
+        {
+            Err(OpError::NotFound { what: "space", .. }) => Ok(SpaceRequeueOutcome::NotFound),
+            answer => answer,
         }
-        if selected.newly_queued.is_empty() {
-            return Ok(AdminStage::Answer(answer));
-        }
-        let now = now_unix_nanos()?;
-        let member = SpaceTransactionOperation::requeue(
-            DerivationRequeuePayload {
-                namespace_id: namespace,
-                space_id: space,
-                selector,
-            },
-            RequestId(Uuid::now_v7()),
-            request_hash(REQUEUE_DOMAIN, namespace, space, &selector_bytes(selector)),
-            now,
-        )
-        .map_err(unavailable)?;
-        let (record, admission) = stage_admin_member(&mut owner, operation, identity, now, member)?;
-        Ok(AdminStage::Append {
-            record,
-            admission,
-            namespace,
-            answer,
-        })
     }
 
-    /// The keyword-index document of a memory restored in `(namespace, space)`.
-    fn restored_document(
-        &self,
-        namespace: NamespaceId,
+    /// The space `(name, space)` names, when this shard holds the
+    /// namespace's control store.
+    async fn admin_key(
+        self: &Arc<Self>,
+        name: String,
         space: SpaceId,
-        memory_id: MemoryId,
-    ) -> Result<Option<LexicalChange>, OpError> {
-        let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
-        owner_serves(&owner)?;
-        let ready = self.ready_for(&mut owner, namespace, space)?;
-        let identity = ready.resident.identity();
-        let operation = ready.resident.try_acquire(identity).map_err(use_refusal)?;
-        let binding = ready.binding;
-        let content = ready
-            .custody
-            .write(|keystore, ring| {
-                let root = GenerationRootKeys::new(identity, keystore, ring)?;
-                let keys = root.entity_keys(binding)?;
-                Ok(operation.memory_content_get(memory_id, &keys))
-            })
-            .map_err(custody_refusal)?;
-        let Some((row, Some(text), _)) = content.map_err(unavailable)? else {
-            return Ok(None);
-        };
-        Ok(Some(LexicalChange::memory_written(
-            memory_id,
-            space,
-            text,
-            row.kind().unwrap_or(MemoryKind::Episodic),
-            row.created_at_unix_nanos,
-            row.session(),
-        )))
+    ) -> Result<Option<SlotKey>, OpError> {
+        let operations = Arc::clone(self);
+        let namespace = glommio::executor()
+            .spawn_blocking(move || operations.admin_namespace(&name))
+            .await?;
+        namespace
+            .map(|namespace| SlotKey::new(namespace, space))
+            .transpose()
     }
 
     /// The registered namespace `name` names, when this shard holds its
@@ -333,21 +160,179 @@ impl SpaceOperations {
             .is_some_and(|paths| paths.metadata_db().is_file());
         Ok(held.then_some(namespace))
     }
+}
 
-    /// The ready generation of `(namespace, space)`, or `None` when the space
-    /// was never created here.
-    fn admin_ready<'a>(
-        &self,
-        owner: &'a mut SpaceOwner,
-        namespace: NamespaceId,
-        space: SpaceId,
-    ) -> Result<Option<&'a mut ReadySpace>, OpError> {
-        match self.ready_for(owner, namespace, space) {
-            Ok(ready) => Ok(Some(ready)),
-            Err(OpError::NotFound { .. }) => Ok(None),
-            Err(error) => Err(error),
-        }
+impl RestoreWrite {
+    /// Answer a memory that cannot be restored, or yield the restore's
+    /// one-member transaction.
+    pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<AdminRestoreOutcome, PendingRestore> {
+        self.try_stage(ctx).into()
     }
+
+    fn try_stage(
+        self,
+        ctx: &LaneCtx<'_>,
+    ) -> Result<Stage<AdminRestoreOutcome, PendingRestore>, StageError> {
+        let memory_id = self.memory_id;
+        let namespace = ctx.namespace();
+        let space = ctx.identity().space();
+        let row = space_memory_row(ctx.records(), memory_id)?;
+        let now = now_unix_nanos()?;
+        let grace =
+            u64::try_from(brain_metadata::cascade::FORGET_GRACE.as_nanos()).unwrap_or(u64::MAX);
+        let outcome = restore_outcome(row.as_ref(), now, grace);
+        if outcome != AdminRestoreOutcome::Restored {
+            return Ok(Stage::Answer(Ok(outcome)));
+        }
+        let member = SpaceTransactionOperation::restore(
+            RestorePayload {
+                memory_id,
+                request_id: RequestId(Uuid::now_v7()),
+                space_id: space,
+                namespace_id: namespace,
+            },
+            request_hash(RESTORE_DOMAIN, namespace, space, &memory_id.to_be_bytes()),
+            now,
+        )
+        .map_err(unavailable)?;
+        let transaction = admin_transaction(ctx.identity(), now, member)?;
+        Ok(Stage::Append {
+            record: transaction.wal_record(),
+            pending: PendingRestore {
+                transaction: PendingTransaction::admin(transaction),
+                memory_id,
+                answer: outcome,
+            },
+        })
+    }
+}
+
+impl PendingRestore {
+    /// Apply the restore at its synced LSN, then hand the restored memory to
+    /// the keyword indexes.
+    pub fn finish(
+        self,
+        ctx: &LaneCtx<'_>,
+        outcome: Result<Lsn, WalSinkError>,
+    ) -> (Effect, Result<AdminRestoreOutcome, OpError>) {
+        let (mut effect, settled) = self.transaction.finish(ctx, outcome);
+        let answer = settled.and_then(admin_settled).map(|()| self.answer);
+        if let Effect::Applied { lexical, .. } = &mut effect {
+            match restored_document(ctx, self.memory_id) {
+                Ok(Some(change)) => lexical.push(change),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(
+                    error = %error,
+                    space = %ctx.identity().space().0,
+                    "restored memory was not re-indexed for keyword recall"
+                ),
+            }
+        }
+        (effect, answer)
+    }
+}
+
+impl RequeueWrite {
+    /// Answer a requeue that queues nothing new, or mark the space pending
+    /// and yield the requeue's one-member transaction.
+    pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<SpaceRequeueOutcome, PendingRequeue> {
+        self.try_stage(ctx).into()
+    }
+
+    fn try_stage(
+        self,
+        ctx: &mut LaneCtx<'_>,
+    ) -> Result<Stage<SpaceRequeueOutcome, PendingRequeue>, StageError> {
+        let selector = self.selector;
+        let namespace = ctx.namespace();
+        let space = ctx.identity().space();
+        let preview = ctx
+            .records()
+            .with_scoped_snapshot(unavailable, |txn, scope| {
+                preview_space_derivation_requeue(txn, scope, selector).map_err(unavailable)
+            })?;
+        let selected = match preview {
+            DerivationRequeueOutcome::MemoryNotFound => {
+                return Ok(Stage::Answer(Ok(SpaceRequeueOutcome::NotFound)));
+            }
+            DerivationRequeueOutcome::Selected(selected) => selected,
+        };
+        let answer = SpaceRequeueOutcome::Requeued(SpaceRequeueReport {
+            queued: selected.queued,
+            skipped: selected.skipped,
+        });
+        if selected.queued > 0 {
+            ctx.mark_derivation()?;
+        }
+        if selected.newly_queued.is_empty() {
+            return Ok(Stage::Answer(Ok(answer)));
+        }
+        let now = now_unix_nanos()?;
+        let member = SpaceTransactionOperation::requeue(
+            DerivationRequeuePayload {
+                namespace_id: namespace,
+                space_id: space,
+                selector,
+            },
+            RequestId(Uuid::now_v7()),
+            request_hash(REQUEUE_DOMAIN, namespace, space, &selector_bytes(selector)),
+            now,
+        )
+        .map_err(unavailable)?;
+        let transaction = admin_transaction(ctx.identity(), now, member)?;
+        Ok(Stage::Append {
+            record: transaction.wal_record(),
+            pending: PendingRequeue {
+                transaction: PendingTransaction::admin(transaction),
+                answer,
+            },
+        })
+    }
+}
+
+impl PendingRequeue {
+    /// Apply the requeue at its synced LSN.
+    pub fn finish(
+        self,
+        ctx: &LaneCtx<'_>,
+        outcome: Result<Lsn, WalSinkError>,
+    ) -> (Effect, Result<SpaceRequeueOutcome, OpError>) {
+        let (effect, settled) = self.transaction.finish(ctx, outcome);
+        let answer = settled.and_then(admin_settled).map(|()| self.answer);
+        (effect, answer)
+    }
+}
+
+fn admin_settled(settled: SettledTransaction) -> Result<(), OpError> {
+    match settled {
+        SettledTransaction::Admin => Ok(()),
+        SettledTransaction::Scoped(_) | SettledTransaction::Single(_) => Err(OpError::Internal(
+            "operator write settled as a client operation".into(),
+        )),
+    }
+}
+
+/// The keyword-index document of a memory restored in the lane's space,
+/// read with the generation's read keys.
+fn restored_document(
+    ctx: &LaneCtx<'_>,
+    memory_id: MemoryId,
+) -> Result<Option<LexicalChange>, OpError> {
+    let content = ctx
+        .reader()
+        .memory_content_get(memory_id, ctx.keys())
+        .map_err(unavailable)?;
+    let Some((row, Some(text), _)) = content else {
+        return Ok(None);
+    };
+    Ok(Some(LexicalChange::memory_written(
+        memory_id,
+        ctx.identity().space(),
+        text,
+        row.kind().unwrap_or(MemoryKind::Episodic),
+        row.created_at_unix_nanos,
+        row.session(),
+    )))
 }
 
 /// What restoring `row` answers at `now` under a FORGET grace of `grace`
@@ -389,37 +374,14 @@ fn space_memory_row(
     })
 }
 
-/// Stage a one-member operator transaction on the ready generation. The
-/// owner stays pending until the record's WAL disposition settles it.
-fn stage_admin_member(
-    owner: &mut SpaceOwner,
-    operation: ResidentSpaceUse,
+/// A one-member operator transaction of the generation `identity`.
+fn admin_transaction(
     identity: SpaceIdentity,
     at_unix_nanos: u64,
     member: SpaceTransactionOperation,
-) -> Result<(WalRecord, u64), OpError> {
-    let transaction_id = TxnId(Uuid::now_v7());
-    let payload =
-        SpaceTransactionPayload::new_group(identity, transaction_id, at_unix_nanos, vec![member])
-            .map_err(unavailable)?;
-    let admission = owner
-        .last_admission
-        .checked_add(1)
-        .ok_or_else(|| OpError::PermanentFault("space admission sequence exhausted".into()))?;
-    let record = payload.wal_record();
-    let ready = take_ready(&mut owner.state);
-    owner.last_admission = admission;
-    owner.state = ResidentState::PendingTransaction(Box::new(PendingSpaceTransaction {
-        operation,
-        keys: None,
-        payload,
-        ready,
-        admission,
-        transaction_id: *transaction_id.0.as_bytes(),
-        settlement: TransactionSettlement::Admin,
-        lexical: Vec::new(),
-    }));
-    Ok((record, admission))
+) -> Result<SpaceTransactionPayload, OpError> {
+    SpaceTransactionPayload::new_group(identity, TxnId(Uuid::now_v7()), at_unix_nanos, vec![member])
+        .map_err(unavailable)
 }
 
 fn request_hash(domain: &[u8], namespace: NamespaceId, space: SpaceId, body: &[u8]) -> [u8; 32] {

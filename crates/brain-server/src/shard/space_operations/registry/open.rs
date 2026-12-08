@@ -4,8 +4,9 @@
 //! has the caller charge the generation against the shard's budget, then
 //! opens the generation's records with this slot's store bounds and read lane.
 //! A generation the WAL reconciliation left unresolved is repaired through
-//! the shard's repair journal exactly once before it serves. Nothing an open
-//! fails on stays open: its records and custody handle drop with it.
+//! the shard's repair journal exactly once before it serves; each slot has its
+//! own repair intent, so slots repair independently. Nothing an open fails on
+//! stays open: its records and custody handle drop with it.
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -38,7 +39,6 @@ pub struct SlotSource {
     reconciled: Option<ReconciledSpaceWal>,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl SlotSource {
     pub fn new(stores: NamespaceStores, watermark: RedbCommittedWatermark) -> Self {
         Self {
@@ -48,9 +48,13 @@ impl SlotSource {
         }
     }
 
+    #[cfg(feature = "wal-crash-test-hooks")]
+    pub fn stores(&self) -> &NamespaceStores {
+        &self.stores
+    }
+
     /// Generations opened from here are checked against, and repaired up to,
     /// the WAL prefix `proof` reconciled.
-    #[expect(dead_code)]
     pub fn with_reconciled_wal(mut self, proof: ReconciledSpaceWal) -> Self {
         self.reconciled = Some(proof);
         self
@@ -64,7 +68,8 @@ pub enum OpenFailure {
     /// resident space is evicted or a draining one closes.
     Exhausted,
     /// The repair journal refused the generation's reopen. The slot refuses
-    /// every operation until the shard restarts.
+    /// every operation until the shard restarts. A journal with no room for
+    /// another intent is a retryable refusal instead.
     RepairFault(String),
     /// The open was refused; the same open may succeed later only if the
     /// refusal says so.
@@ -115,7 +120,15 @@ pub fn open_slot(
     {
         return Err(unavailable("namespace has no existing control store").into());
     }
+    #[cfg(feature = "wal-crash-test-hooks")]
+    let signer = custody
+        .sources()
+        .ok_or_else(|| unavailable("generation custody is unavailable"))?
+        .signer()
+        .map_err(unavailable)?;
     let custody = custody.existing(&paths)?;
+    #[cfg(feature = "wal-crash-test-hooks")]
+    fixtures::retire_marked_root(source, &custody, &signer, key)?;
     let selected = select(source, &custody, key)?;
     let identity = selected.pin.identity();
     let (placement, binding) = (selected.placement, selected.binding);
@@ -186,10 +199,10 @@ fn select(
 }
 
 /// Open the selected generation's records. With a reconciliation proof, a
-/// generation that needs repair is reopened for replay under a persisted
-/// repair intent, and every generation must have resolved the WAL through
-/// the reconciled prefix (or its intent's) before it serves. The records run
-/// on `store`'s page cache and segment bounds.
+/// generation that needs repair is reopened for replay under its slot's
+/// persisted repair intent, and every generation must have resolved the WAL
+/// through the reconciled prefix (or its intent's) before it serves. The
+/// records run on `store`'s page cache and segment bounds.
 fn open_records(
     source: &SlotSource,
     custody: &NamespaceCustody,
@@ -206,13 +219,8 @@ fn open_records(
             .map_err(|error| unavailable(error).into());
     };
     let journal = proof.journal(&source.stores).map_err(repair_fault)?;
-    let pending = journal.pending().map_err(repair_fault)?;
     let target = SpaceRepairTarget::from_active(namespace, placement).map_err(unavailable)?;
-    let mut intent = pending.filter(|intent| {
-        let original = intent.target();
-        original.namespace() == namespace
-            && original.identity().space() == target.identity().space()
-    });
+    let mut intent = journal.pending_for(target).map_err(repair_fault)?;
     if let Some(existing) = intent {
         if existing.target() != target || existing.resolved_through().raw() > proof.through().raw()
         {
@@ -225,12 +233,9 @@ fn open_records(
         match ResidentSpaceRecords::open_with_readers(pin, namespace, catalog, store, 1, readers) {
             Ok(records) => records,
             Err(ResidentSpaceRecordsError::Records(SpaceRecordsError::RepairRequired)) => {
-                if pending.is_some() && intent.is_none() {
-                    return Err(unavailable(SpaceRepairJournalError::Occupied).into());
-                }
                 let persisted = journal
                     .begin(target, proof.through())
-                    .map_err(repair_fault)?;
+                    .map_err(begin_refusal)?;
                 intent = Some(persisted);
                 let reselected = select(source, custody, key).map_err(repair_fault)?;
                 if reselected.placement != placement {
@@ -280,7 +285,112 @@ fn applied_lsn(
     Ok(Lsn(next.saturating_sub(1)))
 }
 
+/// A journal with no room for another intent refuses this open for now;
+/// any other refusal faults the slot.
+fn begin_refusal(error: SpaceRepairJournalError) -> OpenFailure {
+    match error {
+        SpaceRepairJournalError::Occupied => unavailable(error).into(),
+        error => repair_fault(error),
+    }
+}
+
 fn repair_fault(error: impl std::fmt::Display) -> OpenFailure {
     tracing::error!(error = %error, "space records repair admission failed");
     OpenFailure::RepairFault(error.to_string())
+}
+
+/// Crash-test fixtures that change a space's generation under a running
+/// shard. Each takes effect when the slot opens: a resident slot they
+/// concern is withdrawn first, so the next request reopens it.
+#[cfg(feature = "wal-crash-test-hooks")]
+pub mod fixtures {
+    use std::num::NonZeroU64;
+
+    use brain_metadata::SpacePlacements;
+    use brain_ops::OpError;
+    use brain_planner::executor::context::NamespaceStores;
+    use brain_storage::{NamespacePaths, SpaceGenerationPaths, SpaceIdentity};
+
+    use super::super::super::custody::NamespaceCustody;
+    use super::super::super::errors::{custody_refusal, unavailable};
+    use super::super::SlotKey;
+    use super::SlotSource;
+
+    /// The marker that asks the next open of a space to destroy its
+    /// generation root first.
+    fn retirement_marker(paths: &NamespacePaths, key: SlotKey) -> std::path::PathBuf {
+        paths
+            .root()
+            .join(format!("retire-generation-{}", key.space().0))
+    }
+
+    /// Destroy the generation root of `key`'s placement when its retirement
+    /// marker exists, then remove the marker.
+    pub fn retire_marked_root(
+        source: &SlotSource,
+        custody: &NamespaceCustody,
+        signer: &brain_crypto::LogSigner,
+        key: SlotKey,
+    ) -> Result<(), OpError> {
+        let catalog = source.stores.catalog();
+        let paths = catalog
+            .lookup(key.namespace())
+            .ok_or_else(|| unavailable("namespace address is unavailable"))?;
+        let marker = retirement_marker(&paths, key);
+        match std::fs::metadata(&marker) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(unavailable(error)),
+        }
+        let control = source.stores.get(key.namespace()).map_err(unavailable)?;
+        let placement = SpacePlacements::new(control.db(), paths.uuid(), NonZeroU64::MIN)
+            .and_then(|placements| placements.lookup(key.space()))
+            .map_err(unavailable)?
+            .ok_or_else(|| unavailable("retirement fixture requires a placement"))?;
+        let scope = brain_metadata::GenerationKeyScope::new(placement.intent().identity())
+            .map_err(unavailable)?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(unavailable)?
+            .as_millis();
+        let now_ms = u64::try_from(now_ms).map_err(unavailable)?;
+        custody
+            .write(|keystore, _ring| Ok(keystore.destroy_root(signer, scope.names(), now_ms)))
+            .map_err(custody_refusal)?
+            .map_err(unavailable)?;
+        std::fs::remove_file(marker).map_err(unavailable)
+    }
+
+    /// Whether a resident generation must reopen: its retirement marker
+    /// exists or its records file is gone.
+    pub fn reopens(stores: &NamespaceStores, key: SlotKey, identity: SpaceIdentity) -> bool {
+        let catalog = stores.catalog();
+        let Some(paths) = catalog.lookup(key.namespace()) else {
+            return true;
+        };
+        if retirement_marker(&paths, key).exists() {
+            return true;
+        }
+        SpaceGenerationPaths::new(catalog.shard_root(), &paths, identity)
+            .map_or(true, |generation| !generation.records().is_file())
+    }
+
+    /// The generation a test substituted for `selected` with a replacement
+    /// marker, or `selected` itself.
+    pub fn selected_identity(
+        stores: &NamespaceStores,
+        selected: SpaceIdentity,
+    ) -> Result<SpaceIdentity, OpError> {
+        let paths = NamespacePaths::at(stores.catalog().shard_root(), selected.namespace());
+        let marker = paths
+            .root()
+            .join(format!("replace-generation-{}", selected.space().0));
+        let bytes = match std::fs::read(marker) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(selected),
+            Err(error) => return Err(unavailable(error)),
+        };
+        let generation = uuid::Uuid::from_slice(&bytes).map_err(unavailable)?;
+        SpaceIdentity::new(selected.namespace(), selected.space(), generation).map_err(unavailable)
+    }
 }

@@ -22,6 +22,7 @@ use brain_planner::executor::{ResidentSpaceRecordsError, SpaceAccessError, Space
 use brain_storage::{ShardPaths, SpaceIdentity};
 
 use super::super::custody::CustodyCache;
+use super::slot::{SlotPhase, SlotReadError};
 use super::*;
 use crate::shard::keys::KeystoreKeySources;
 
@@ -198,10 +199,12 @@ fn hold_write(registry: &SpaceRegistry<HeldWrite>, key: SlotKey) {
     assert_eq!(admitted, LaneAdmission::StartDriver);
 }
 
-/// Finish every write held on `key`'s lane.
-async fn finish_writes(registry: &SpaceRegistry<HeldWrite>, key: SlotKey) {
+/// Finish every write held on `key`'s lane, as the lane's driver does.
+async fn finish_writes(registry: &Arc<SpaceRegistry<HeldWrite>>, key: SlotKey) {
     let slot = registry.slot(key).unwrap();
-    slot.lane().drive(|_finished: HeldWrite| async {}).await;
+    registry
+        .drive_lane(Arc::clone(&slot), |_slot, _finished: HeldWrite| async {})
+        .await;
     assert!(slot.lane().is_idle());
 }
 

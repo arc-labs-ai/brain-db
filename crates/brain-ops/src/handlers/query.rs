@@ -71,13 +71,15 @@ enum PredicateResolution {
     EmptyResultSet,
 }
 
-/// Lower the exact passage plan for the admitted generation against its
-/// statistics. The plan carries row estimates and its cost, and a plan RECALL
-/// would refuse is refused with the same error.
-pub fn handle_query_explain(
+/// Lower the exact passage plan for the admitted generation against the
+/// statistics RECALL plans with, the cue's term document frequency included. The
+/// plan carries row estimates and its cost, and a plan RECALL would refuse is
+/// refused with the same error. `keys(None)` opens the space key.
+pub fn handle_query_explain<K: brain_metadata::SubjectDataKeys>(
     req: QueryExplainRequest,
     resident: &brain_planner::executor::ResidentSpaceRead,
     deadline: std::time::Instant,
+    keys: impl FnOnce(Option<brain_core::SubjectId>) -> Result<K, brain_metadata::GenerationKeyError>,
 ) -> Result<QueryExplainResponse, OpError> {
     let query = req.query;
     if let RetrieverSelectionWire::Explicit(lanes) = &query.retrievers {
@@ -126,9 +128,7 @@ pub fn handle_query_explain(
         resolved_cell: None,
         claims_cursor: Vec::new(),
     };
-    let stats = resident
-        .with_phase_snapshot(std::convert::identity, |snapshot| snapshot.stats())
-        .map_err(|cause| OpError::space_records(cause, OpError::RecallRecords))?;
+    let stats = crate::handlers::recall::resident_recall_stats(resident, &recall.cue_text, keys)?;
     crate::handlers::recall::explain_resident_recall(recall, resident.identity(), stats, deadline)
 }
 

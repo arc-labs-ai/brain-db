@@ -155,6 +155,7 @@ impl SpaceOperations {
                         request,
                         read.records(),
                         deadline_at,
+                        |subject| read.keys().payload_key(subject).map(ReadPayloadKey),
                     );
                     deadline.check().map_err(OpError::RecallInterrupted)?;
                     result

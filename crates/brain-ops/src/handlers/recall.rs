@@ -535,6 +535,20 @@ pub fn explain_resident_recall(
     })
 }
 
+/// The statistics RECALL plans with and EXPLAIN shows: the admitted generation's
+/// counts and the summed document frequency of `cue`'s terms, read in one snapshot.
+/// `keys(None)` opens the space key the term key is sealed under; a key that does
+/// not open leaves the lexical estimate at every row.
+pub fn resident_recall_stats<K: brain_metadata::SubjectDataKeys>(
+    resident: &ResidentSpaceRead,
+    cue: &str,
+    keys: impl FnOnce(Option<brain_core::SubjectId>) -> Result<K, brain_metadata::GenerationKeyError>,
+) -> Result<SpaceStats, OpError> {
+    resident
+        .stats_for(cue, keys)
+        .map_err(|cause| OpError::space_records(cause, OpError::RecallRecords))
+}
+
 /// What planning one exact recall reads: the planner's cost budget, the space's
 /// statistics and the exact-recall envelope.
 fn recall_plan_context(config: &PlannerConfig, stats: SpaceStats) -> SpacePlanContext<'_> {
@@ -624,22 +638,22 @@ impl ResidentRecall {
         })
     }
 
-    pub fn execute<K: brain_metadata::SubjectDataKeys>(
-        self,
+    /// Plans this recall against [`resident_recall_stats`] of its cue, refusing a
+    /// plan over the cost budget or the exact scan cap before any row is read.
+    fn plan<K: brain_metadata::SubjectDataKeys>(
+        &self,
         resident: &ResidentSpaceRead,
-        deadline: QueryDeadline,
-        txn_context: Option<RecallTxnContext>,
-        keys: impl FnMut(Option<brain_core::SubjectId>) -> Result<K, brain_metadata::GenerationKeyError>,
-    ) -> Result<RecallResponseFrame, OpError> {
-        deadline.check().map_err(OpError::RecallInterrupted)?;
+        deadline: &QueryDeadline,
+        keys: impl FnOnce(
+            Option<brain_core::SubjectId>,
+        ) -> Result<K, brain_metadata::GenerationKeyError>,
+    ) -> Result<(std::num::NonZeroUsize, PlannedRecall), OpError> {
         let semantic = if self.query_vector.is_some() {
             SemanticInput::Present
         } else {
             SemanticInput::Absent
         };
-        let stats = resident
-            .with_phase_snapshot(std::convert::identity, |snapshot| snapshot.stats())
-            .map_err(|cause| OpError::space_records(cause, OpError::RecallRecords))?;
+        let stats = resident_recall_stats(resident, &self.request.cue_text, keys)?;
         let config = PlannerConfig::default();
         let (limit, planned) = exact_resident_recall_plan(
             &self.request,
@@ -652,8 +666,23 @@ impl ResidentRecall {
         tracing::debug!(
             estimated_cost_ms = planned.estimated_cost_ms(),
             rows = stats.rows(),
+            lexical_postings = stats.lexical_postings(),
             "recall planned"
         );
+        Ok((limit, planned))
+    }
+
+    pub fn execute<K: brain_metadata::SubjectDataKeys>(
+        self,
+        resident: &ResidentSpaceRead,
+        deadline: QueryDeadline,
+        txn_context: Option<RecallTxnContext>,
+        mut keys: impl FnMut(
+            Option<brain_core::SubjectId>,
+        ) -> Result<K, brain_metadata::GenerationKeyError>,
+    ) -> Result<RecallResponseFrame, OpError> {
+        deadline.check().map_err(OpError::RecallInterrupted)?;
+        let (limit, planned) = self.plan(resident, &deadline, &mut keys)?;
         let plan = planned.plan();
         let identity = plan.scope().identity();
         let req = self.request;
@@ -3867,6 +3896,28 @@ pub mod tests {
         brain_planner::executor::ResidentSpaceRecords,
         ResidentSpaceRead,
     ) {
+        recall_test_resident_filed(rows, None)
+    }
+
+    /// The space key [`recall_test_resident_filed`] seals its term key under.
+    fn recall_test_space_key(
+        subject: Option<brain_core::SubjectId>,
+    ) -> Result<brain_metadata::InMemoryEntityKeys, brain_metadata::GenerationKeyError> {
+        assert!(subject.is_none(), "planning reads no subject key");
+        Ok(brain_metadata::InMemoryEntityKeys::new([8; 32]))
+    }
+
+    /// [`recall_test_resident_holding`] with, when `text` is given, the lexical
+    /// postings of `text(slot)` filed for each row under a term key sealed by
+    /// [`recall_test_space_key`]. The rows still carry no text or vectors.
+    fn recall_test_resident_filed(
+        rows: u32,
+        text: Option<fn(u64) -> &'static str>,
+    ) -> (
+        tempfile::TempDir,
+        brain_planner::executor::ResidentSpaceRecords,
+        ResidentSpaceRead,
+    ) {
         use brain_core::{NamespaceId, SpaceId};
         use brain_crypto::{generate_kek, GenerationKeystore, KeyRing, LogSigner, MemoryReplica};
         use brain_metadata::{
@@ -3962,6 +4013,30 @@ pub mod tests {
                         1,
                     );
                     memories.insert(id.to_be_bytes(), &row).unwrap();
+                }
+            }
+            if let Some(text) = text {
+                use brain_metadata::LexicalAnalyzer;
+                use brain_planner::executor::ProcessLexicalAnalyzer;
+                let keys = recall_test_space_key(None).unwrap();
+                let key = brain_metadata::ensure_lexical_key(
+                    &txn,
+                    Some(&keys),
+                    namespace.raw(),
+                    scope.space(),
+                    &ProcessLexicalAnalyzer.stamp(),
+                )
+                .unwrap();
+                for slot in 1..=u64::from(rows) {
+                    let mut terms = Vec::new();
+                    ProcessLexicalAnalyzer.terms(text(slot), &mut terms);
+                    let digests: Vec<_> = terms.iter().map(|term| key.digest(term)).collect();
+                    brain_metadata::insert_terms(
+                        &txn,
+                        MemoryId::pack(namespace.raw(), slot, 1),
+                        &digests,
+                    )
+                    .unwrap();
                 }
             }
             txn.commit().unwrap();
@@ -5270,9 +5345,7 @@ pub mod tests {
         use crate::error::ErrorCode;
 
         let (_root, _resident, permit) = recall_test_resident_holding(4_097);
-        let stats = permit
-            .with_phase_snapshot(std::convert::identity, |snapshot| snapshot.stats())
-            .unwrap();
+        let stats = resident_recall_stats(&permit, "cue", recall_test_space_key).unwrap();
         assert_eq!(stats.vector_rows(), Some(4_097));
         let mut request = req_with_max(10);
         request.cue_text = "cue".into();
@@ -5316,9 +5389,7 @@ pub mod tests {
     #[test]
     fn resident_space_stats_read_the_generation() {
         let (_root, _resident, permit) = recall_test_resident();
-        let stats = permit
-            .with_phase_snapshot(std::convert::identity, |snapshot| snapshot.stats())
-            .unwrap();
+        let stats = resident_recall_stats(&permit, "cue", recall_test_space_key).unwrap();
         let frontier = permit
             .with_phase_snapshot(std::convert::identity, |snapshot| snapshot.frontier())
             .unwrap();
@@ -5331,6 +5402,110 @@ pub mod tests {
             stats.applied_lsn(),
             Some(Lsn(frontier.next_lsn().saturating_sub(1)))
         );
+    }
+
+    /// Every row holds "common"; one row in a hundred also holds "needle".
+    fn needle_every_hundredth(slot: u64) -> &'static str {
+        if slot % 100 == 1 {
+            "needle common"
+        } else {
+            "common"
+        }
+    }
+
+    fn passage_recall(cue: &str) -> ResidentRecall {
+        let mut request = req_with_max(10);
+        request.cue_text = cue.into();
+        let claim = refuse_unsupported_resident_recall(&mut request).unwrap();
+        ResidentRecall {
+            request,
+            claim,
+            query_vector: None,
+            embed_ms: 0.0,
+        }
+    }
+
+    fn explain_request(cue: &str) -> brain_protocol::QueryExplainRequest {
+        use brain_protocol::ops::query::{QueryRequest, RetrieverSelectionWire};
+        brain_protocol::QueryExplainRequest {
+            query: QueryRequest {
+                text: cue.into(),
+                entity_anchor: None,
+                kind_filter: Vec::new(),
+                predicate_filter: Vec::new(),
+                session_filter: None,
+                time_filter: None,
+                as_of_record_time_unix_nanos: None,
+                confidence_min: None,
+                include_tombstoned: false,
+                include_superseded: false,
+                limit: 10,
+                retrievers: RetrieverSelectionWire::Auto,
+                fusion_config: None,
+                request_id: [1; 16],
+            },
+            act_as: None,
+        }
+    }
+
+    /// RECALL plans its lexical lane with the cue terms' document frequency, and
+    /// EXPLAIN shows that same estimate and cost; without the cue every row is
+    /// charged.
+    #[test]
+    fn recall_and_explain_plan_with_the_cue_document_frequency() {
+        let (_root, _resident, permit) =
+            recall_test_resident_filed(1_000, Some(needle_every_hundredth));
+        let deadline = QueryDeadline::new(
+            Instant::now() + Duration::from_secs(30),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let every_row = permit
+            .with_phase_snapshot(std::convert::identity, |snapshot| snapshot.stats())
+            .unwrap();
+        assert_eq!(every_row.lexical_postings(), Some(1_000));
+        for (cue, postings) in [
+            ("needle", 10),
+            ("common", 1_000),
+            ("needle common", 1_000),
+            ("absent", 0),
+        ] {
+            let stats = resident_recall_stats(&permit, cue, recall_test_space_key).unwrap();
+            assert_eq!(stats.lexical_postings(), Some(postings), "{cue}");
+        }
+
+        let (_, needle) = passage_recall("needle")
+            .plan(&permit, &deadline, recall_test_space_key)
+            .unwrap();
+        let (_, unfiltered) = exact_resident_recall_plan(
+            &passage_recall("needle").request,
+            None,
+            SemanticInput::Absent,
+            permit.identity(),
+            &recall_plan_context(&PlannerConfig::default(), every_row),
+            deadline.expires_at(),
+        )
+        .unwrap();
+        assert!(
+            needle.estimated_cost_ms() < unfiltered.estimated_cost_ms(),
+            "{} !< {}",
+            needle.estimated_cost_ms(),
+            unfiltered.estimated_cost_ms()
+        );
+
+        let explained = crate::handlers::query::handle_query_explain(
+            explain_request("needle"),
+            &permit,
+            deadline.expires_at(),
+            recall_test_space_key,
+        )
+        .unwrap();
+        assert_eq!(explained.estimated_cost_ms, needle.estimated_cost_ms());
+        let postings = explained
+            .plan_text
+            .lines()
+            .find(|line| line.contains("strategy=GenerationPostings"))
+            .expect("a lexical lane");
+        assert!(postings.ends_with("(10)"), "{postings}");
     }
 
     #[test]

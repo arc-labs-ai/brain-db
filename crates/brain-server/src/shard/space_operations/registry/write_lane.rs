@@ -117,7 +117,6 @@ pub struct WriteLane<J> {
     metrics: Arc<RegistryMetrics>,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl<J: LaneWork> WriteLane<J> {
     /// A lane admitting `depth` foreground jobs plus one background job.
     pub fn new(depth: NonZeroUsize, metrics: Arc<RegistryMetrics>) -> Self {

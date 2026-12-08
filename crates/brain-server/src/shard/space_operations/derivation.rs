@@ -1,24 +1,23 @@
 //! Claims, graph writes and derivation as writes of a space, and the spaces
 //! awaiting derivation.
 
-use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use brain_core::{
     EntityId, EntityTypeId, ExtractorId, MemoryId, MemoryKind, NamespaceId, RelationId, RequestId,
-    SessionId, SpaceId, StatementId, StatementKind, SubjectId,
+    SessionId, StatementId, StatementKind, SubjectId,
 };
 use brain_metadata::{
-    derivation_pending_clear, derivation_pending_list, derivation_pending_mark,
     read_space_derivation_receipt, DerivationOrigin, DerivationSettlement, DerivedEntity,
     DerivedGraph, DerivedNode, DerivedRelation, EntityKeys, QualifiedName, SpaceDerivation,
-    SpaceDerivationApplied, MAX_DERIVATIONS_PER_RECORD,
+    SpaceDerivationApplied, SpaceWork, MAX_DERIVATIONS_PER_RECORD,
 };
 use brain_metadata::{GenerationRootKeys, SpaceClaim as GenerationClaim};
 use brain_ops::handlers::statement::validate_statement_create_request;
 use brain_ops::writer::WalSinkError;
 use brain_ops::{OpError, RequestCaller};
+use brain_planner::executor::ResidentSpaceRead;
 use brain_planner::executor::ResidentSpaceUse;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
@@ -41,28 +40,12 @@ use brain_workers::workers::{
 
 use super::custody::CustodyError;
 use super::errors::{
-    claim_error, custody_refusal, derivation_error, invalid_field, invalid_graph, owner_faulted,
-    port_error, port_owner_busy, port_unavailable, port_use_refusal, unavailable,
+    claim_error, custody_refusal, derivation_error, invalid_field, invalid_graph, port_error,
+    port_unavailable, unavailable,
 };
 use super::registry::{JobClass, SlotKey};
-use super::writes::{Effect, LaneCtx, Stage, StageError, WriteFault};
-use super::{
-    now_unix_nanos, owner_serves, ready_state, require_scope, ResidentState, SpaceOperations,
-    SpaceOwner,
-};
-
-/// Spaces known to hold memories awaiting derivation. The durable record is
-/// the hint in each namespace control store; this bounded set spares an
-/// ENCODE a control-store commit once its space is marked.
-#[derive(Default)]
-pub struct PendingSpaces {
-    loaded: bool,
-    truncated: bool,
-    spaces: BTreeSet<SpaceDerivationTarget>,
-}
-
-/// The most marked spaces the owner holds in memory.
-const MAX_PENDING_SPACES: usize = 4096;
+use super::writes::{apply_failed, unresolved, Effect, LaneCtx, Stage, StageError, WriteFault};
+use super::{now_unix_nanos, require_scope, SpaceOperations};
 
 /// A STATEMENT_CREATE as a claim of the caller's generation.
 pub struct ClaimWrite {
@@ -206,39 +189,33 @@ impl SpaceOperations {
         self.submit(key, write, JobClass::Foreground, None).await
     }
 
-    /// The spaces with memories awaiting derivation, the resident space first.
+    /// The spaces with memories awaiting derivation, resident spaces first.
     pub async fn derivation_targets(
         self: Arc<Self>,
         limit: NonZeroUsize,
     ) -> Result<Vec<SpaceDerivationTarget>, SpaceDerivationPortError> {
-        glommio::executor()
-            .spawn_blocking(move || {
-                let mut owner = self.owner.try_lock().ok_or_else(port_owner_busy)?;
-                owner_serves(&owner).map_err(port_error)?;
-                let SpaceOwner {
-                    state, derivation, ..
-                } = &mut *owner;
-                self.load_pending_spaces(derivation).map_err(port_error)?;
-                let resident = match state {
-                    ResidentState::Ready(ready) => Some(SpaceDerivationTarget::new(
-                        ready.namespace,
-                        ready.resident.identity().space(),
-                    )),
-                    _ => None,
-                }
-                .filter(|resident| derivation.spaces.contains(resident));
-                let others = derivation
-                    .spaces
-                    .iter()
-                    .copied()
-                    .filter(|target| Some(*target) != resident);
-                Ok(resident
-                    .into_iter()
-                    .chain(others)
-                    .take(limit.get())
-                    .collect())
-            })
-            .await
+        if !self.hints.list(SpaceWork::Derivation).loaded() {
+            let operations = Arc::clone(&self);
+            glommio::executor()
+                .spawn_blocking(move || {
+                    operations
+                        .hints
+                        .load(&operations.stores, SpaceWork::Derivation)
+                })
+                .await
+                .map_err(port_error)?;
+        }
+        let marked = self.hints.list(SpaceWork::Derivation);
+        let (resident, cold): (Vec<SlotKey>, Vec<SlotKey>) = marked
+            .spaces()
+            .iter()
+            .partition(|key| self.registry.resident(**key).is_some());
+        Ok(resident
+            .into_iter()
+            .chain(cold)
+            .take(limit.get())
+            .map(|key| SpaceDerivationTarget::new(key.namespace(), key.space()))
+            .collect())
     }
 
     /// At most `limit` queued memories of the target's generation, with their
@@ -249,14 +226,20 @@ impl SpaceOperations {
         target: SpaceDerivationTarget,
         limit: NonZeroUsize,
     ) -> Result<Vec<SpaceDerivationInput>, SpaceDerivationPortError> {
-        let reader = Arc::clone(&self);
+        let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
+        let published = match self.published(key, None).await {
+            Ok(published) => published,
+            Err(error) => return Err(self.port_refusal(target, error).await),
+        };
+        let read = published.read().map_err(|error| port_error(error.into()))?;
+        drop(published);
+        let operations = Arc::clone(&self);
         let inputs = glommio::executor()
-            .spawn_blocking(move || reader.load_inputs(target, limit))
+            .spawn_blocking(move || operations.load_inputs(&read, target, limit))
             .await?;
         if !inputs.is_empty() {
             return Ok(inputs);
         }
-        let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
         match self
             .submit(key, HintClear, JobClass::Background, None)
             .await
@@ -295,8 +278,8 @@ impl SpaceOperations {
         }
     }
 
-    /// How the extractor hears a refused derivation write. A space that no
-    /// longer exists loses its pending hint.
+    /// How the extractor hears a refused derivation read or write. A space
+    /// that no longer exists loses its pending hint and backlog.
     async fn port_refusal(
         self: &Arc<Self>,
         target: SpaceDerivationTarget,
@@ -305,32 +288,23 @@ impl SpaceOperations {
         if !matches!(error, OpError::NotFound { what: "space", .. }) {
             return port_error(error);
         }
-        let owner = Arc::clone(self);
+        let operations = Arc::clone(self);
         glommio::executor()
-            .spawn_blocking(move || {
-                let mut owner_state = owner.owner.lock();
-                owner.forget_target(&mut owner_state.derivation, target, &error);
-            })
+            .spawn_blocking(move || operations.forget_target(target, &error))
             .await;
         SpaceDerivationPortError::SpaceGone
     }
 
     /// Read at most `limit` queued memories of the target's generation and
-    /// decrypt their plaintext.
+    /// decrypt their plaintext with its read keys.
     fn load_inputs(
         &self,
+        read: &super::registry::SlotRead,
         target: SpaceDerivationTarget,
         limit: NonZeroUsize,
     ) -> Result<Vec<SpaceDerivationInput>, SpaceDerivationPortError> {
-        let mut owner = self.owner.try_lock().ok_or_else(port_owner_busy)?;
-        self.ready_for_derivation(&mut owner, target)?;
-        let ready = ready_state(&mut owner.state);
-        let identity = ready.resident.identity();
-        let operation = ready
-            .resident
-            .try_acquire(identity)
-            .map_err(port_use_refusal)?;
-        let queued = operation
+        let records: &ResidentSpaceRead = read.records();
+        let queued = records
             .derivation_queue(limit.get())
             .map_err(port_unavailable)?;
         if queued.is_empty() {
@@ -339,161 +313,55 @@ impl SpaceOperations {
         let namespace_name = self
             .namespace_name(target.namespace())
             .map_err(port_error)?;
-        let binding = ready.binding;
-        ready
-            .custody
-            .write(|keystore, ring| {
-                let root = GenerationRootKeys::new(identity, keystore, ring)?;
-                let keys = root.entity_keys(binding)?;
-                let mut inputs = Vec::with_capacity(queued.len());
-                for memory_id in queued {
-                    let content = match operation.memory_content_get(memory_id, &keys) {
-                        Ok(content) => content,
-                        Err(error) => return Ok(Err(port_unavailable(error))),
-                    };
-                    // A queued memory that is no longer active carries no text;
-                    // its commit settles the queue row as stale.
-                    let input = match content {
-                        Some((row, text, _)) => SpaceDerivationInput::new(
-                            memory_id,
-                            Arc::from(text.unwrap_or_default()),
-                            namespace_name.clone(),
-                            row.session(),
-                            row.kind().unwrap_or(MemoryKind::Episodic),
-                            row.subject(),
-                            row.created_at_unix_nanos,
-                            row.occurred_at_unix_nanos,
-                        ),
-                        None => SpaceDerivationInput::new(
-                            memory_id,
-                            Arc::from(""),
-                            namespace_name.clone(),
-                            SessionId::DEFAULT,
-                            MemoryKind::Episodic,
-                            None,
-                            0,
-                            None,
-                        ),
-                    };
-                    inputs.push(input);
-                }
-                Ok(Ok(inputs))
-            })
-            .map_err(port_unavailable)?
-    }
-
-    /// Select the target's generation for a derivation read. A space that no
-    /// longer exists loses its pending hint.
-    fn ready_for_derivation(
-        &self,
-        owner: &mut SpaceOwner,
-        target: SpaceDerivationTarget,
-    ) -> Result<(), SpaceDerivationPortError> {
-        owner_serves(owner).map_err(port_error)?;
-        match self.ready_for(owner, target.namespace(), target.space()) {
-            Ok(_) => Ok(()),
-            Err(error @ OpError::NotFound { .. }) => {
-                self.forget_target(&mut owner.derivation, target, &error);
-                Err(SpaceDerivationPortError::SpaceGone)
-            }
-            Err(error) => Err(port_error(error)),
+        let mut inputs = Vec::with_capacity(queued.len());
+        for memory_id in queued {
+            let content = records
+                .memory_content_get(memory_id, read.keys())
+                .map_err(port_unavailable)?;
+            // A queued memory that is no longer active carries no text; its
+            // commit settles the queue row as stale.
+            let input = match content {
+                Some((row, text, _)) => SpaceDerivationInput::new(
+                    memory_id,
+                    Arc::from(text.unwrap_or_default()),
+                    namespace_name.clone(),
+                    row.session(),
+                    row.kind().unwrap_or(MemoryKind::Episodic),
+                    row.subject(),
+                    row.created_at_unix_nanos,
+                    row.occurred_at_unix_nanos,
+                ),
+                None => SpaceDerivationInput::new(
+                    memory_id,
+                    Arc::from(""),
+                    namespace_name.clone(),
+                    SessionId::DEFAULT,
+                    MemoryKind::Episodic,
+                    None,
+                    0,
+                    None,
+                ),
+            };
+            inputs.push(input);
         }
+        Ok(inputs)
     }
 
-    /// Drop the hint and backlog of a space that no longer exists.
-    fn forget_target(
-        &self,
-        pending: &mut PendingSpaces,
-        target: SpaceDerivationTarget,
-        gone: &OpError,
-    ) {
-        if let Err(clear) = self.clear_pending_space(pending, target) {
-            tracing::debug!(error = %clear, "pending hint of a removed space was not cleared");
-            pending.spaces.remove(&target);
+    /// Drop the hint and backlog of a space that no longer exists. Blocking.
+    fn forget_target(&self, target: SpaceDerivationTarget, gone: &OpError) {
+        match SlotKey::new(target.namespace(), target.space()) {
+            Ok(key) => {
+                let observation = self.hints.observe(key, SpaceWork::Derivation);
+                if let Err(clear) = self.hints.clear(&self.stores, observation) {
+                    tracing::debug!(error = %clear, "pending hint of a removed space was not cleared");
+                }
+            }
+            Err(error) => {
+                tracing::debug!(error = %error, "derivation target names no space");
+            }
         }
         self.derivation_backlog.clear(target);
         tracing::debug!(error = %gone, space = %target.space().0, "derivation target no longer exists");
-    }
-
-    /// Record durably that `space` holds memories awaiting derivation, before
-    /// the write that queues them reaches the WAL. A failed mark refuses that
-    /// write, so no queued memory is left without a hint.
-    pub fn mark_derivation_pending(
-        &self,
-        pending: &mut PendingSpaces,
-        namespace: NamespaceId,
-        space: SpaceId,
-    ) -> Result<(), OpError> {
-        let target = SpaceDerivationTarget::new(namespace, space);
-        if pending.spaces.contains(&target) {
-            return Ok(());
-        }
-        let control = self.stores.get(namespace).map_err(unavailable)?;
-        let txn = control.write_txn().map_err(unavailable)?;
-        derivation_pending_mark(&txn, space, now_unix_nanos()?).map_err(unavailable)?;
-        txn.commit().map_err(unavailable)?;
-        if pending.spaces.len() < MAX_PENDING_SPACES {
-            pending.spaces.insert(target);
-        } else {
-            pending.truncated = true;
-        }
-        Ok(())
-    }
-
-    /// Remove a drained or removed space's hint. Once a truncated set empties,
-    /// the next target listing reloads the hints it could not hold.
-    pub fn clear_pending_space(
-        &self,
-        pending: &mut PendingSpaces,
-        target: SpaceDerivationTarget,
-    ) -> Result<(), OpError> {
-        let control = self.stores.get(target.namespace()).map_err(unavailable)?;
-        let txn = control.write_txn().map_err(unavailable)?;
-        derivation_pending_clear(&txn, target.space()).map_err(unavailable)?;
-        txn.commit().map_err(unavailable)?;
-        pending.spaces.remove(&target);
-        if pending.truncated && pending.spaces.is_empty() {
-            pending.loaded = false;
-            pending.truncated = false;
-        }
-        Ok(())
-    }
-
-    /// Read the hint tables of every namespace with a control store, once.
-    fn load_pending_spaces(&self, pending: &mut PendingSpaces) -> Result<(), OpError> {
-        if pending.loaded {
-            return Ok(());
-        }
-        let catalog = self.stores.catalog();
-        for namespace in catalog.snapshot().keys().copied() {
-            if namespace.is_system() {
-                continue;
-            }
-            let Some(paths) = catalog.lookup(namespace) else {
-                continue;
-            };
-            if !paths.metadata_db().is_file() {
-                continue;
-            }
-            let remaining = MAX_PENDING_SPACES - pending.spaces.len();
-            if remaining == 0 {
-                pending.truncated = true;
-                break;
-            }
-            let control = self.stores.get(namespace).map_err(unavailable)?;
-            let txn = control.read_txn().map_err(unavailable)?;
-            let marked = derivation_pending_list(&txn, remaining).map_err(unavailable)?;
-            if marked.len() == remaining {
-                pending.truncated = true;
-            }
-            pending.spaces.extend(
-                marked
-                    .into_iter()
-                    .map(|(space, _)| SpaceDerivationTarget::new(namespace, space)),
-            );
-        }
-        pending.loaded = true;
-        Ok(())
     }
 }
 
@@ -558,10 +426,7 @@ impl PendingClaim {
         } = self;
         let lsn = match outcome {
             Ok(lsn) => lsn,
-            Err(error) => {
-                tracing::error!(error = %error, "space claim WAL disposition is unresolved");
-                return unresolved(request_id, error);
-            }
+            Err(error) => return unresolved("space claim", request_id, error),
         };
         match ctx.records().commit_claim(ctx.placement(), lsn, &claim) {
             Ok(receipt) => (
@@ -609,15 +474,8 @@ impl GraphWrite {
                 )
                 .into());
             }
-            let binding = ctx.binding();
-            let answer = ctx
-                .custody()
-                .write(|keystore, ring| {
-                    let root = GenerationRootKeys::new(identity, keystore, ring)?;
-                    let keys = root.entity_keys(binding)?;
-                    Ok(request.repeat_answer(records, identity, namespace, origin, subject, &keys))
-                })
-                .map_err(custody_refusal)?;
+            let answer =
+                request.repeat_answer(records, identity, namespace, origin, subject, ctx.keys());
             return Ok(Stage::Answer(answer));
         }
         let derivation = request.derivation(
@@ -837,11 +695,13 @@ impl PendingDerivations {
 }
 
 impl HintClear {
-    /// Re-read the queue under the space's writer and clear the hint only
-    /// when it is still empty.
+    /// Observe the hint, then re-read the queue under the space's writer and
+    /// clear the hint only when the queue is still empty and no mark came
+    /// since the observation.
     pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<bool, std::convert::Infallible> {
+        let observation = ctx.observe_derivation();
         let cleared = match ctx.records().derivation_queue(1) {
-            Ok(queued) if queued.is_empty() => ctx.clear_derivation_hint().map(|()| true),
+            Ok(queued) if queued.is_empty() => ctx.clear_derivation_hint(observation),
             Ok(_) => Ok(false),
             Err(error) => Err(unavailable(error)),
         };
@@ -867,24 +727,11 @@ impl PendingRecord {
         );
         let lsn = match outcome {
             Ok(lsn) => lsn,
-            Err(error) => {
-                tracing::error!(error = %error, "space derivation WAL disposition is unresolved");
-                return unresolved(request_id, error);
-            }
+            Err(error) => return unresolved("space derivation", request_id, error),
         };
-        let identity = ctx.identity();
-        let binding = ctx.binding();
-        let placement = ctx.placement();
-        let records = ctx.records();
-        let committed = ctx
-            .custody()
-            .write(|keystore, ring| {
-                let root = GenerationRootKeys::new(identity, keystore, ring)?;
-                let keys = root.entity_keys(binding)?;
-                Ok(records.commit_derivations(placement, lsn, &self.members, &keys))
-            })
-            .map_err(|error| error.to_string())
-            .and_then(|committed| committed.map_err(|error| error.to_string()));
+        let committed =
+            ctx.records()
+                .commit_derivations(ctx.placement(), lsn, &self.members, ctx.keys());
         match committed {
             Ok(applied) => {
                 ctx.measure_backlog();
@@ -902,34 +749,6 @@ impl PendingRecord {
             }
         }
     }
-}
-
-/// A write whose WAL disposition is unknown faults the space; a storage
-/// fault is answered as the shard's.
-fn unresolved<T>(request_id: RequestId, error: WalSinkError) -> (Effect, Result<T, OpError>) {
-    let refusal = match error {
-        WalSinkError::StorageFaulted { detail } => OpError::ShardStorageFaulted { detail },
-        _ => owner_faulted(),
-    };
-    (
-        Effect::Faulted {
-            fault: WriteFault::new(request_id, None),
-            applied: None,
-        },
-        Err(refusal),
-    )
-}
-
-/// A synced record the generation failed to apply faults the space until
-/// replay reconciles it.
-fn apply_failed<T>(request_id: RequestId, lsn: Lsn) -> (Effect, Result<T, OpError>) {
-    (
-        Effect::Faulted {
-            fault: WriteFault::new(request_id, Some(lsn)),
-            applied: None,
-        },
-        Err(owner_faulted()),
-    )
 }
 
 /// The answer of a batch whose every member was refused.
@@ -978,29 +797,23 @@ fn check_and_seal(
     ctx: &LaneCtx<'_>,
     members: &[SpaceDerivation],
 ) -> Result<Vec<Result<SpaceDerivationEntry, OpError>>, OpError> {
-    let identity = ctx.identity();
-    let binding = ctx.binding();
-    let records = ctx.records();
-    ctx.custody()
-        .write(|keystore, ring| {
-            let root = GenerationRootKeys::new(identity, keystore, ring)?;
-            let keys = root.entity_keys(binding)?;
-            Ok(records.check_derivations(members, &keys).map(|checked| {
-                let mut refusals: Vec<_> = members.iter().map(|_| None).collect();
-                for (index, error) in checked.into_parts().1 {
-                    refusals[index] = Some(error);
-                }
-                members
-                    .iter()
-                    .zip(refusals)
-                    .map(|(derivation, refusal)| match refusal {
-                        Some(error) => Err(derivation_error(error.into())),
-                        None => seal_entry(derivation, &keys),
-                    })
-                    .collect()
-            }))
+    let keys = ctx.keys();
+    ctx.records()
+        .check_derivations(members, keys)
+        .map(|checked| {
+            let mut refusals: Vec<_> = members.iter().map(|_| None).collect();
+            for (index, error) in checked.into_parts().1 {
+                refusals[index] = Some(error);
+            }
+            members
+                .iter()
+                .zip(refusals)
+                .map(|(derivation, refusal)| match refusal {
+                    Some(error) => Err(derivation_error(error.into())),
+                    None => seal_entry(derivation, keys),
+                })
+                .collect()
         })
-        .map_err(custody_refusal)?
         .map_err(derivation_error)
 }
 

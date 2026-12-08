@@ -179,7 +179,7 @@ pub struct RealWriterHandle {
     /// Failed frame stages evict their appender so staged rows cannot enter another
     /// write. Appender mutation and I/O run only on blocking workers.
     frame_appenders: Arc<Mutex<HashMap<(NamespaceId, SpaceId), FrameAppender>>>,
-    frame_io: submit::FrameIo,
+    frame_io: frame_io::FrameIo,
     frame_lifecycle: FrameLifecycleGate,
     #[cfg(test)]
     frame_commit_pause: Mutex<
@@ -834,7 +834,7 @@ impl RealWriterHandle {
         Self {
             stores,
             frame_appenders: Arc::new(Mutex::new(HashMap::new())),
-            frame_io: submit::FrameIo::Thread,
+            frame_io: frame_io::FrameIo::Thread,
             frame_lifecycle: FrameLifecycleGate::default(),
             #[cfg(test)]
             frame_commit_pause: Mutex::new(None),
@@ -1009,8 +1009,8 @@ impl RealWriterHandle {
     /// The store a write belongs in, chosen by the write's own namespace.
     ///
     /// Every apply phase opens its transaction here, which is what makes a
-    /// cross-tenant write unrepresentable rather than merely unlikely. Kept
-    /// `pub(crate)` so external code goes through the writer's submit methods
+    /// cross-tenant write unrepresentable rather than merely unlikely. Outside
+    /// brain-ops, code goes through the writer's submit methods
     /// rather than reaching a store directly.
     pub(crate) fn store_for(
         &self,
@@ -1038,7 +1038,7 @@ impl RealWriterHandle {
     /// The shard-level store: the namespace registry and anything a boot must
     /// read before it knows which namespaces exist. Never tenant rows.
     #[must_use]
-    pub(crate) fn shared_store(&self) -> &SharedMetadataDb {
+    fn shared_store(&self) -> &SharedMetadataDb {
         self.stores.shared()
     }
 
@@ -1046,7 +1046,7 @@ impl RealWriterHandle {
     /// publish post-commit events to subscribers. `None` when the
     /// writer was constructed without `with_event_bus` (test path).
     #[must_use]
-    pub(crate) fn event_bus(&self) -> Option<&Arc<EventBus>> {
+    fn event_bus(&self) -> Option<&Arc<EventBus>> {
         self.events.as_ref()
     }
 
@@ -1055,7 +1055,7 @@ impl RealWriterHandle {
     /// the redb wtxn. `None` when the writer was constructed without
     /// `with_wal_sink` (test path).
     #[must_use]
-    pub(crate) fn wal_sink_ref(&self) -> Option<&Arc<dyn wal_sink::WalSink>> {
+    fn wal_sink_ref(&self) -> Option<&Arc<dyn wal_sink::WalSink>> {
         self.wal_sink.as_ref()
     }
 
@@ -1145,7 +1145,7 @@ impl RealWriterHandle {
     /// from anywhere else would find none.
     #[must_use]
     pub fn with_glommio_frame_io(mut self) -> Self {
-        self.frame_io = submit::FrameIo::Glommio;
+        self.frame_io = frame_io::FrameIo::Glommio;
         self
     }
 
@@ -1185,7 +1185,7 @@ impl RealWriterHandle {
 
     /// Accessor for the auto-edge sender so the encode + batch paths
     /// can call `try_send` without re-borrowing the whole writer.
-    pub(super) fn auto_edge_sender(&self) -> Option<&flume::Sender<AutoEdgeEnqueue>> {
+    fn auto_edge_sender(&self) -> Option<&flume::Sender<AutoEdgeEnqueue>> {
         self.auto_edge_tx.as_ref()
     }
 
@@ -1205,7 +1205,7 @@ impl RealWriterHandle {
 
     /// Accessor for the extractor sender so the encode + batch paths
     /// can call `try_send` without re-borrowing the whole writer.
-    pub(super) fn extractor_sender(&self) -> Option<&flume::Sender<ExtractorEnqueue>> {
+    fn extractor_sender(&self) -> Option<&flume::Sender<ExtractorEnqueue>> {
         self.extractor_tx.as_ref()
     }
 
@@ -1217,7 +1217,7 @@ impl RealWriterHandle {
         self.auto_edge_metrics = Some(metrics);
     }
 
-    pub(super) fn auto_edge_metrics(&self) -> Option<&Arc<crate::metrics::AutoEdgeMetrics>> {
+    fn auto_edge_metrics(&self) -> Option<&Arc<crate::metrics::AutoEdgeMetrics>> {
         self.auto_edge_metrics.as_ref()
     }
 
@@ -1227,7 +1227,7 @@ impl RealWriterHandle {
         self.extractor_metrics = Some(metrics);
     }
 
-    pub(super) fn extractor_metrics(&self) -> Option<&Arc<crate::metrics::ExtractorMetrics>> {
+    fn extractor_metrics(&self) -> Option<&Arc<crate::metrics::ExtractorMetrics>> {
         self.extractor_metrics.as_ref()
     }
 
@@ -1240,7 +1240,7 @@ impl RealWriterHandle {
         self.temporal_edge_tx = Some(sender);
     }
 
-    pub(super) fn temporal_edge_sender(&self) -> Option<&flume::Sender<TemporalEdgeEnqueue>> {
+    fn temporal_edge_sender(&self) -> Option<&flume::Sender<TemporalEdgeEnqueue>> {
         self.temporal_edge_tx.as_ref()
     }
 
@@ -1250,9 +1250,7 @@ impl RealWriterHandle {
         self.temporal_edge_metrics = Some(metrics);
     }
 
-    pub(super) fn temporal_edge_metrics(
-        &self,
-    ) -> Option<&Arc<crate::metrics::TemporalEdgeMetrics>> {
+    fn temporal_edge_metrics(&self) -> Option<&Arc<crate::metrics::TemporalEdgeMetrics>> {
         self.temporal_edge_metrics.as_ref()
     }
 
@@ -1265,7 +1263,7 @@ impl RealWriterHandle {
         self.forget_cascade_tx = Some(sender);
     }
 
-    pub(super) fn forget_cascade_sender(&self) -> Option<&flume::Sender<ForgetCascadeJob>> {
+    fn forget_cascade_sender(&self) -> Option<&flume::Sender<ForgetCascadeJob>> {
         self.forget_cascade_tx.as_ref()
     }
 
@@ -1280,9 +1278,7 @@ impl RealWriterHandle {
         self.forget_cascade_metrics = Some(metrics);
     }
 
-    pub(super) fn forget_cascade_metrics(
-        &self,
-    ) -> Option<&Arc<crate::metrics::ForgetCascadeMetrics>> {
+    fn forget_cascade_metrics(&self) -> Option<&Arc<crate::metrics::ForgetCascadeMetrics>> {
         self.forget_cascade_metrics.as_ref()
     }
 
@@ -1299,7 +1295,7 @@ impl RealWriterHandle {
         self.schema_flag_sweep_tx = Some(sender);
     }
 
-    pub(super) fn schema_flag_sweep_sender(&self) -> Option<&flume::Sender<SchemaFlagSweepJob>> {
+    fn schema_flag_sweep_sender(&self) -> Option<&flume::Sender<SchemaFlagSweepJob>> {
         self.schema_flag_sweep_tx.as_ref()
     }
 
@@ -1314,9 +1310,7 @@ impl RealWriterHandle {
         self.schema_flag_sweep_metrics = Some(metrics);
     }
 
-    pub(super) fn schema_flag_sweep_metrics(
-        &self,
-    ) -> Option<&Arc<crate::metrics::SchemaMigrationMetrics>> {
+    fn schema_flag_sweep_metrics(&self) -> Option<&Arc<crate::metrics::SchemaMigrationMetrics>> {
         self.schema_flag_sweep_metrics.as_ref()
     }
 
@@ -1401,6 +1395,7 @@ impl WriterHandle for RealWriterHandle {
 // ---------------------------------------------------------------------------
 
 pub mod extractor_writes;
+mod frame_io;
 mod reclaim;
 pub mod submit;
 pub mod wal_map;
@@ -1420,7 +1415,7 @@ pub use wal_sink::{
 /// (encode succeeds without auto-edges). Disconnected channel logs at
 /// debug. This is the single enqueue point both the single-encode and
 /// TXN batch paths route through.
-pub(crate) fn try_enqueue_auto_edge(
+fn try_enqueue_auto_edge(
     writer: &RealWriterHandle,
     memory_id: MemoryId,
     vector: &[f32; brain_embed::VECTOR_DIM],
@@ -1460,7 +1455,7 @@ pub(crate) fn try_enqueue_auto_edge(
 /// onto the TemporalEdgeWorker channel if one is wired. Mirrors
 /// [`try_enqueue_auto_edge`] semantics — full channel drops with a
 /// counter bump; disconnected logs at debug.
-pub(crate) fn try_enqueue_temporal_edge(
+fn try_enqueue_temporal_edge(
     writer: &RealWriterHandle,
     memory_id: MemoryId,
     space_id: brain_core::SpaceId,
@@ -1509,11 +1504,7 @@ pub(crate) fn try_enqueue_temporal_edge(
 /// and a full channel increments `drops_total`. A full channel logs at DEBUG.
 /// On the encode path, the durable `EXTRACTION_QUEUE_TABLE` row preserves
 /// extraction work if the hint is dropped.
-pub(crate) fn try_enqueue_extractor(
-    writer: &RealWriterHandle,
-    memory_id: MemoryId,
-    text: &str,
-) -> bool {
+fn try_enqueue_extractor(writer: &RealWriterHandle, memory_id: MemoryId, text: &str) -> bool {
     let Some(sender) = writer.extractor_sender() else {
         return false;
     };
@@ -1558,7 +1549,7 @@ pub(crate) fn try_enqueue_extractor(
 /// will see a stale-confidence statement until a later cascade catches
 /// up). Disconnected channel logs at debug. The single enqueue point
 /// for both single-op FORGET and TXN batch paths.
-pub(crate) fn try_enqueue_forget_cascade(writer: &RealWriterHandle, job: ForgetCascadeJob) -> bool {
+fn try_enqueue_forget_cascade(writer: &RealWriterHandle, job: ForgetCascadeJob) -> bool {
     let Some(sender) = writer.forget_cascade_sender() else {
         return false;
     };
@@ -1598,10 +1589,7 @@ pub(crate) fn try_enqueue_forget_cascade(writer: &RealWriterHandle, job: ForgetC
 /// later sweep catches up). Disconnected channel logs at debug. The
 /// single enqueue point for both single-op and TXN batch
 /// `Phase::UpsertSchema` paths.
-pub(crate) fn try_enqueue_schema_flag_sweep(
-    writer: &RealWriterHandle,
-    job: SchemaFlagSweepJob,
-) -> bool {
+fn try_enqueue_schema_flag_sweep(writer: &RealWriterHandle, job: SchemaFlagSweepJob) -> bool {
     let Some(sender) = writer.schema_flag_sweep_sender() else {
         return false;
     };

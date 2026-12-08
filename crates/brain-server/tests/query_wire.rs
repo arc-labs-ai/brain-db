@@ -9,7 +9,6 @@
 #![cfg(target_os = "linux")]
 
 use std::num::NonZeroU64;
-use std::time::{Duration, Instant};
 
 use brain_core::SpaceId;
 use brain_metadata::api_keys::bits;
@@ -123,37 +122,26 @@ async fn round_trip(
     .await
 }
 
-/// How long a request is resent while the space owner refuses it as busy.
-const BUSY_DEADLINE: Duration = Duration::from_secs(30);
-
-/// Send `payload` as `opcode` on fresh stream ids until the space owner stops
-/// refusing it as busy, waiting each refusal's `retry_after_ms` as a client must.
-/// Every request sent here is a read or carries a request id, so a resend is
-/// idempotent.
-async fn round_trip_serving(
+/// Send `payload` as `opcode` on the next stream id and read its answer.
+/// Readers never wait on a writer and these tests stay inside the write
+/// lane's bounds, so no answer is Overloaded.
+async fn round_trip_admitted(
     client: &mut TcpStream,
     stream_ids: &mut impl Iterator<Item = u32>,
     opcode: Opcode,
     payload: Vec<u8>,
 ) -> (u16, ResponseBody) {
-    let started = Instant::now();
-    loop {
-        let stream_id = stream_ids.next().expect("stream ids");
-        let frame = Frame::new(opcode.as_u16(), FLAG_EOS, stream_id, payload.clone());
-        let response = round_trip_frame(client, frame).await;
-        let retry_after_ms = match &response.1 {
-            ResponseBody::Error(error) if error.code == ErrorCodeWire::Overloaded as u16 => {
-                error.retry_after_ms
-            }
-            _ => None,
-        };
-        match retry_after_ms {
-            Some(wait_ms) if started.elapsed() < BUSY_DEADLINE => {
-                tokio::time::sleep(Duration::from_millis(u64::from(wait_ms))).await;
-            }
-            _ => return response,
-        }
+    let stream_id = stream_ids.next().expect("stream ids");
+    let frame = Frame::new(opcode.as_u16(), FLAG_EOS, stream_id, payload);
+    let response = round_trip_frame(client, frame).await;
+    if let ResponseBody::Error(error) = &response.1 {
+        assert_ne!(
+            error.code,
+            ErrorCodeWire::Overloaded as u16,
+            "{opcode:?} answered Overloaded: {error:?}"
+        );
     }
+    response
 }
 
 async fn round_trip_frame(client: &mut TcpStream, request: Frame) -> (u16, ResponseBody) {
@@ -294,7 +282,7 @@ async fn query_explain_returns_plan_text_without_execution() {
         wait: WaitMode::Ack,
         allow_duplicates: false,
     });
-    let (opcode, body) = round_trip_serving(
+    let (opcode, body) = round_trip_admitted(
         &mut client,
         &mut (3..).step_by(2),
         encode.opcode(),
@@ -353,7 +341,7 @@ async fn query_explain_returns_plan_text_without_execution() {
     let mut explained = Vec::new();
     for _ in 0..2 {
         let request = explain(query.clone(), None);
-        let (opcode, body) = round_trip_serving(
+        let (opcode, body) = round_trip_admitted(
             &mut client,
             &mut stream_ids,
             request.opcode(),
@@ -485,7 +473,7 @@ async fn session_filter_round_trip(
         other => panic!("unexpected request: {other:?}"),
     };
     assert_eq!(encoded_sessions.as_deref(), sessions, "outgoing {opcode:?}");
-    round_trip_serving(client, stream_ids, opcode, payload).await
+    round_trip_admitted(client, stream_ids, opcode, payload).await
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -508,7 +496,7 @@ async fn query_explain_and_recall_agree_on_session_filters() {
             wait: WaitMode::Ack,
             allow_duplicates: false,
         });
-        let (opcode, body) = round_trip_serving(
+        let (opcode, body) = round_trip_admitted(
             &mut client,
             &mut stream_ids,
             encode.opcode(),

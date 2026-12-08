@@ -27,7 +27,7 @@ use brain_protocol::envelope::request::{EncodeRequest, RequestBody, SpaceCreateR
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
     ActAs, EncodeResponse, EntityCreateRequest, EntityListRequest, EntityTypeListRequest,
-    EvidenceRefWire, Frame, GraphFetchRequest, MemoryListDirWire, MemoryListItem,
+    ErrorCodeWire, EvidenceRefWire, Frame, GraphFetchRequest, MemoryListDirWire, MemoryListItem,
     MemoryListRequest, MemoryListSortWire, MemoryListTimeAxisWire, StageKind, StatementListRequest,
     StatementView,
 };
@@ -167,39 +167,33 @@ impl Client {
         }
     }
 
-    /// Send one request. An answer that asks the client to retry later (the
-    /// space owner is busy deriving) is retried after its `retry_after`, as a
-    /// client must; every request here is a read or carries a request id.
+    /// Send one request and read its answer. Derivation never holds a
+    /// request back and this suite stays inside the write lane's bounds, so
+    /// no answer is Overloaded.
     async fn call(&mut self, req: RequestBody) -> (u16, ResponseBody) {
         let opcode = req.opcode().as_u16();
-        let payload = req.encode();
-        let started = Instant::now();
-        loop {
-            let stream_id = self.next_stream;
-            self.next_stream += 2;
-            send_frame(
-                &mut self.stream,
-                Frame::new(opcode, FLAG_EOS, stream_id, payload.clone()),
-            )
-            .await;
-            let resp = read_one_frame(&mut self.stream).await;
-            let resp_opcode = resp.header.opcode_u16();
-            let body = ResponseBody::decode(
-                Opcode::from_u16(resp_opcode).expect("known opcode"),
-                &resp.payload,
-            )
-            .expect("decode resp");
-            let retry_after = match &body {
-                ResponseBody::Error(error) => error.retry_after_ms,
-                _ => None,
-            };
-            match retry_after {
-                Some(wait_ms) if started.elapsed() < POLL_DEADLINE => {
-                    tokio::time::sleep(Duration::from_millis(u64::from(wait_ms).min(1000))).await;
-                }
-                _ => return (resp_opcode, body),
-            }
+        let stream_id = self.next_stream;
+        self.next_stream += 2;
+        send_frame(
+            &mut self.stream,
+            Frame::new(opcode, FLAG_EOS, stream_id, req.encode()),
+        )
+        .await;
+        let resp = read_one_frame(&mut self.stream).await;
+        let resp_opcode = resp.header.opcode_u16();
+        let body = ResponseBody::decode(
+            Opcode::from_u16(resp_opcode).expect("known opcode"),
+            &resp.payload,
+        )
+        .expect("decode resp");
+        if let ResponseBody::Error(error) = &body {
+            assert_ne!(
+                error.code,
+                ErrorCodeWire::Overloaded as u16,
+                "opcode {opcode} answered Overloaded: {error:?}"
+            );
         }
+        (resp_opcode, body)
     }
 
     async fn create_space(&mut self, space: &str) {

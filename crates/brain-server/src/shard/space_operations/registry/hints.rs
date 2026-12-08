@@ -68,16 +68,17 @@ impl HintStores for NamespaceStores {
 /// durable hints were read.
 pub struct HintSnapshot {
     loaded: bool,
+    #[cfg_attr(not(test), expect(dead_code))]
     truncated: bool,
     spaces: Arc<[SlotKey]>,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl HintSnapshot {
     pub fn loaded(&self) -> bool {
         self.loaded
     }
 
+    #[cfg(test)]
     pub fn truncated(&self) -> bool {
         self.truncated
     }
@@ -191,7 +192,6 @@ pub struct SpaceWorkHints {
     links: KindHints,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl SpaceWorkHints {
     pub fn new() -> Self {
         Self::with_capacity(NonZeroUsize::MIN.saturating_add(TRACKED_SPACES_PER_KIND - 1))

@@ -12,7 +12,6 @@ use brain_storage::{NamespaceUuid, SpaceIdentity};
 use redb::{Database, Durability, WriteTransaction};
 
 use crate::legal_hold::{legal_holds_in_space_in_write, LegalHoldError};
-use crate::space_derivation_hint::{derivation_pending_clear, SpaceDerivationHintError};
 use crate::space_placement::{
     is_retiring, mark_retiring, remove_exact, revert_retiring, PlacementError, PlacementRemoval,
     SpacePlacement,
@@ -28,8 +27,6 @@ pub enum SpaceRetirementError {
     Placement(#[from] PlacementError),
     #[error("space work hint: {0}")]
     WorkHint(#[from] SpaceWorkHintError),
-    #[error("space derivation hint: {0}")]
-    DerivationHint(#[from] SpaceDerivationHintError),
     #[error(transparent)]
     Hold(#[from] LegalHoldError),
     #[error("space retirement transaction: {0}")]
@@ -84,7 +81,6 @@ pub fn finish_space_retirement(
     let removal = remove_exact(&txn, identity)?;
     if let PlacementRemoval::Removed(_) = removal {
         work_pending_forget_space(&txn, identity.space())?;
-        derivation_pending_clear(&txn, identity.space())?;
         txn.commit()?;
     }
     Ok(removal)
@@ -117,7 +113,6 @@ mod tests {
     use crate::legal_hold::{
         legal_hold_set, legal_holds_in_space, HoldScope, LegalHoldRow, LEGAL_HOLDS_TABLE,
     };
-    use crate::space_derivation_hint::{derivation_pending_list, derivation_pending_mark};
     use crate::space_placement::{
         CreatePlacement, PlacementState, RecordsEvidence, ReservePlacement, SpacePlacements,
     };
@@ -163,19 +158,15 @@ mod tests {
 
     fn mark_hints(db: &Database, space: SpaceId) {
         let txn = db.begin_write().unwrap();
-        work_pending_mark(&txn, space, SpaceWork::Links, 5).unwrap();
-        derivation_pending_mark(&txn, space, 5).unwrap();
+        for kind in SpaceWork::ALL {
+            work_pending_mark(&txn, space, kind, 5).unwrap();
+        }
         txn.commit().unwrap();
     }
 
-    fn hints(db: &Database, space: SpaceId) -> (bool, bool) {
+    fn has_hints(db: &Database, space: SpaceId) -> bool {
         let txn = db.begin_read().unwrap();
-        let work = work_pending_get(&txn, space).unwrap().is_some();
-        let derivation = derivation_pending_list(&txn, 64)
-            .unwrap()
-            .iter()
-            .any(|(marked, _)| *marked == space);
-        (work, derivation)
+        work_pending_get(&txn, space).unwrap().is_some()
     }
 
     fn hold(db: &Database, space: SpaceId, covers: HoldScope) {
@@ -213,7 +204,7 @@ mod tests {
                 Err(SpaceRetirementError::LegalHold)
             ));
             assert_eq!(lookup(&db, target.space()), Some(active));
-            assert_eq!(hints(&db, target.space()), (true, true));
+            assert!(has_hints(&db, target.space()));
         }
     }
 
@@ -388,14 +379,14 @@ mod tests {
             PlacementRemoval::Removed(retiring)
         );
         assert_eq!(lookup(&db, target.space()), None);
-        assert_eq!(hints(&db, target.space()), (false, false));
+        assert!(!has_hints(&db, target.space()));
         assert_eq!(
             finish_space_retirement(&db, target).unwrap(),
             PlacementRemoval::Absent
         );
 
         assert_eq!(lookup(&db, sibling.space()), Some(sibling_active));
-        assert_eq!(hints(&db, sibling.space()), (true, true));
+        assert!(has_hints(&db, sibling.space()));
     }
 
     #[test]
@@ -410,7 +401,7 @@ mod tests {
             PlacementRemoval::OtherGeneration(current)
         );
         assert_eq!(lookup(&db, recreated.space()), Some(current));
-        assert_eq!(hints(&db, recreated.space()), (true, true));
+        assert!(has_hints(&db, recreated.space()));
     }
 
     #[test]

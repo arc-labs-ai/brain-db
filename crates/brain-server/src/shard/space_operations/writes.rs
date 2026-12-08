@@ -6,26 +6,27 @@
 //! either answers at once, faults the space, or yields one WAL record and the
 //! [`PendingWrite`] that applies it. [`finish`] applies that record once its
 //! WAL disposition is known. Neither step owns the space or sends a reply:
-//! each returns the [`Answer`], and the writer sends it after it has
-//! published the step's effect on the space. Both steps run on the blocking
-//! pool and never await.
+//! each returns the [`Answer`], and the lane sends it after it has published
+//! the step's effect on the space. Both steps run on the blocking pool and
+//! never await.
 
 use std::convert::Infallible;
 
-use brain_core::{NamespaceId, RequestId, SpaceId};
+use brain_core::{NamespaceId, RequestId};
 use brain_crypto::GenerationBindingId;
-use brain_metadata::{SpaceEncodeReceipt, SpacePlacement};
+use brain_metadata::{GenerationReadKeys, SpaceEncodeReceipt, SpacePlacement, SpaceWork};
 use brain_ops::index::text_indexer::LexicalChange;
 use brain_ops::writer::WalSinkError;
-use brain_ops::OpError;
+use brain_ops::{AdminRestoreOutcome, OpError};
 use brain_planner::executor::context::NamespaceStores;
-use brain_planner::executor::ResidentSpaceUse;
-use brain_protocol::envelope::response::{ResponseBody, TxnCommitResponse};
+use brain_planner::executor::{ResidentSpaceRead, ResidentSpaceUse};
+use brain_protocol::envelope::response::{MemoryFeedbackResponse, ResponseBody, TxnCommitResponse};
 use brain_protocol::StatementCreateResponse;
 use brain_storage::wal::{Lsn, WalRecord};
 use brain_storage::SpaceIdentity;
 use brain_workers::workers::SpaceDerivationTarget;
 
+use super::admin::{PendingRequeue, PendingRestore, RequeueWrite, RestoreWrite};
 use super::backlog::SpaceDerivationBacklog;
 use super::custody::NamespaceCustody;
 use super::derivation::{
@@ -34,8 +35,13 @@ use super::derivation::{
 };
 use super::encode::{ContentHitWrite, EncodeWrite, PendingEncode};
 use super::errors::owner_faulted;
-use super::registry::LaneWork;
+use super::now_unix_nanos;
+use super::registry::{
+    HintObservation, LaneWork, PublishedRead, SlotKey, SlotRead, SpaceWorkHints,
+};
 use super::transaction::{PendingTransaction, SettledTransaction, SingleWrite, TransactionWrite};
+use super::usage::{PendingUsage, UsageWrite};
+use super::SpaceRequeueOutcome;
 
 /// The one answer to a write job. A caller that stopped waiting is not an
 /// error: the write still runs to its terminal disposition.
@@ -48,7 +54,7 @@ impl<T> LaneReply<T> {
         (Self(sender), receiver)
     }
 
-    fn send(self, result: Result<T, OpError>) {
+    pub fn send(self, result: Result<T, OpError>) {
         let _ = self.0.send(result);
     }
 }
@@ -80,6 +86,12 @@ pub enum SlotWrite {
     /// The derivation hint's clear, decided on the queue as the writer sees
     /// it; never a WAL record.
     ClearHint(HintClear, LaneReply<bool>),
+    /// MEMORY_FEEDBACK: one usage record counting the caller's verdicts.
+    Usage(UsageWrite, LaneReply<MemoryFeedbackResponse>),
+    /// An operator restore of a soft-forgotten memory.
+    Restore(RestoreWrite, LaneReply<AdminRestoreOutcome>),
+    /// An operator requeue of memories for derivation.
+    Requeue(RequeueWrite, LaneReply<SpaceRequeueOutcome>),
 }
 
 impl SlotJob for EncodeWrite {
@@ -146,6 +158,30 @@ impl SlotJob for HintClear {
     }
 }
 
+impl SlotJob for UsageWrite {
+    type Output = MemoryFeedbackResponse;
+
+    fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
+        SlotWrite::Usage(self, reply)
+    }
+}
+
+impl SlotJob for RestoreWrite {
+    type Output = AdminRestoreOutcome;
+
+    fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
+        SlotWrite::Restore(self, reply)
+    }
+}
+
+impl SlotJob for RequeueWrite {
+    type Output = SpaceRequeueOutcome;
+
+    fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
+        SlotWrite::Requeue(self, reply)
+    }
+}
+
 impl LaneWork for SlotWrite {
     /// The write never stages; a transaction stays open and retryable.
     fn refuse(self, refusal: OpError) {
@@ -158,78 +194,84 @@ impl LaneWork for SlotWrite {
             Self::Graph(_, reply) => reply.send(Err(refusal)),
             Self::Derivations(_, reply) => reply.send(Err(refusal)),
             Self::ClearHint(_, reply) => reply.send(Err(refusal)),
+            Self::Usage(_, reply) => reply.send(Err(refusal)),
+            Self::Restore(_, reply) => reply.send(Err(refusal)),
+            Self::Requeue(_, reply) => reply.send(Err(refusal)),
         }
     }
-}
-
-/// The durable hint that a space holds memories awaiting derivation.
-pub trait DerivationMarks {
-    /// Record the hint, before the WAL record of the write that queues a
-    /// memory is appended.
-    fn mark(&mut self, namespace: NamespaceId, space: SpaceId) -> Result<(), OpError>;
-
-    /// Remove the hint of a space whose queue is empty.
-    fn clear(&mut self, target: SpaceDerivationTarget) -> Result<(), OpError>;
 }
 
 /// The shard services a write uses besides its space's generation.
 pub struct WriteEnv<'s> {
     stores: &'s NamespaceStores,
     backlog: &'s SpaceDerivationBacklog,
-    marks: &'s mut dyn DerivationMarks,
+    hints: &'s SpaceWorkHints,
 }
 
 impl<'s> WriteEnv<'s> {
     pub fn new(
         stores: &'s NamespaceStores,
         backlog: &'s SpaceDerivationBacklog,
-        marks: &'s mut dyn DerivationMarks,
+        hints: &'s SpaceWorkHints,
     ) -> Self {
         Self {
             stores,
             backlog,
-            marks,
+            hints,
         }
     }
 }
 
-/// One space's generation as its single writer holds it from a write's
-/// staging through its finish: the counted use of its records, its namespace
-/// custody, and the Active placement and key binding it was opened under.
+/// One space's generation as its lane holds it from a write's staging
+/// through its finish: the single writer's use of its records, a reader of
+/// the committed generation with its read keys, its namespace custody, and
+/// the published read it was opened under.
 pub struct LaneCtx<'s> {
+    key: SlotKey,
     records: &'s ResidentSpaceUse,
+    read: &'s SlotRead,
     custody: &'s NamespaceCustody,
-    namespace: NamespaceId,
-    placement: SpacePlacement,
-    binding: GenerationBindingId,
+    published: &'s PublishedRead,
     env: WriteEnv<'s>,
 }
 
 impl<'s> LaneCtx<'s> {
     pub fn new(
+        key: SlotKey,
         records: &'s ResidentSpaceUse,
+        read: &'s SlotRead,
         custody: &'s NamespaceCustody,
-        namespace: NamespaceId,
-        placement: SpacePlacement,
-        binding: GenerationBindingId,
+        published: &'s PublishedRead,
         env: WriteEnv<'s>,
     ) -> Self {
         Self {
+            key,
             records,
+            read,
             custody,
-            namespace,
-            placement,
-            binding,
+            published,
             env,
         }
     }
 
+    /// The writer's use of the generation.
     pub fn records(&self) -> &'s ResidentSpaceUse {
         self.records
     }
 
+    /// A reader of the generation's committed rows.
+    pub fn reader(&self) -> &'s ResidentSpaceRead {
+        self.read.records()
+    }
+
+    /// The generation's read keys: existing payload keys and its name-tag
+    /// key, never minting one.
+    pub fn keys(&self) -> &'s GenerationReadKeys {
+        self.read.keys()
+    }
+
     pub fn identity(&self) -> SpaceIdentity {
-        self.records.identity()
+        self.published.identity()
     }
 
     pub fn custody(&self) -> &'s NamespaceCustody {
@@ -237,15 +279,15 @@ impl<'s> LaneCtx<'s> {
     }
 
     pub fn namespace(&self) -> NamespaceId {
-        self.namespace
+        self.published.namespace()
     }
 
     pub fn placement(&self) -> SpacePlacement {
-        self.placement
+        self.published.placement()
     }
 
     pub fn binding(&self) -> GenerationBindingId {
-        self.binding
+        self.published.binding()
     }
 
     pub fn stores(&self) -> &'s NamespaceStores {
@@ -254,23 +296,72 @@ impl<'s> LaneCtx<'s> {
 
     /// Re-measure this space's derivation queue after a write applied.
     pub fn measure_backlog(&self) {
-        self.env.backlog.measure(self.namespace, self.records);
+        self.env.backlog.measure(self.namespace(), self.records);
     }
 
-    /// Mark this space as holding memories awaiting derivation.
+    /// Mark this space as holding memories awaiting derivation, durably,
+    /// before the write that queues them reaches the WAL.
     pub fn mark_derivation(&mut self) -> Result<(), OpError> {
-        let space = self.identity().space();
-        self.env.marks.mark(self.namespace, space)
+        self.env.hints.mark(
+            self.env.stores,
+            self.key,
+            SpaceWork::Derivation,
+            now_unix_nanos()?,
+        )
     }
 
-    /// Clear this space's derivation hint and backlog. The caller has seen
-    /// the space's queue empty while holding its writer.
-    pub fn clear_derivation_hint(&mut self) -> Result<(), OpError> {
-        let target = SpaceDerivationTarget::new(self.namespace, self.identity().space());
-        self.env.marks.clear(target)?;
-        self.env.backlog.clear(target);
-        Ok(())
+    /// What this space's derivation hint is now. Take it before reading the
+    /// queue a clear depends on.
+    pub fn observe_derivation(&self) -> HintObservation {
+        self.env.hints.observe(self.key, SpaceWork::Derivation)
     }
+
+    /// Clear the derivation hint `observation` saw, and this space's backlog,
+    /// after the queue read since was empty. Returns `false`, clearing
+    /// nothing, when the space was marked since.
+    pub fn clear_derivation_hint(&mut self, observation: HintObservation) -> Result<bool, OpError> {
+        if !self.env.hints.clear(self.env.stores, observation)? {
+            return Ok(false);
+        }
+        self.env.backlog.clear(SpaceDerivationTarget::new(
+            self.namespace(),
+            self.identity().space(),
+        ));
+        Ok(true)
+    }
+}
+
+/// A write whose WAL disposition is unknown faults the space; a storage
+/// fault is answered as the shard's.
+pub fn unresolved<T>(
+    operation: &'static str,
+    request_id: RequestId,
+    error: WalSinkError,
+) -> (Effect, Result<T, OpError>) {
+    tracing::error!(error = %error, operation, "space write WAL disposition is unresolved");
+    let refusal = match error {
+        WalSinkError::StorageFaulted { detail } => OpError::ShardStorageFaulted { detail },
+        _ => owner_faulted(),
+    };
+    (
+        Effect::Faulted {
+            fault: WriteFault::new(request_id, None),
+            applied: None,
+        },
+        Err(refusal),
+    )
+}
+
+/// A synced record the generation failed to apply faults the space until
+/// replay reconciles it.
+pub fn apply_failed<T>(request_id: RequestId, lsn: Lsn) -> (Effect, Result<T, OpError>) {
+    (
+        Effect::Faulted {
+            fault: WriteFault::new(request_id, Some(lsn)),
+            applied: None,
+        },
+        Err(owner_faulted()),
+    )
 }
 
 /// The space can no longer serve: a write's outcome is unresolved or its
@@ -370,6 +461,18 @@ enum Reply {
     Graph(LaneReply<ResponseBody>, Result<Box<ResponseBody>, OpError>),
     Derivations(LaneReply<BatchAnswer>, Result<BatchAnswer, OpError>),
     ClearHint(LaneReply<bool>, Result<bool, OpError>),
+    Usage(
+        LaneReply<MemoryFeedbackResponse>,
+        Result<MemoryFeedbackResponse, OpError>,
+    ),
+    Restore(
+        LaneReply<AdminRestoreOutcome>,
+        Result<AdminRestoreOutcome, OpError>,
+    ),
+    Requeue(
+        LaneReply<SpaceRequeueOutcome>,
+        Result<SpaceRequeueOutcome, OpError>,
+    ),
 }
 
 impl Answer {
@@ -383,6 +486,9 @@ impl Answer {
             Reply::Graph(reply, result) => reply.send(result.map(|body| *body)),
             Reply::Derivations(reply, result) => reply.send(result),
             Reply::ClearHint(reply, result) => reply.send(result),
+            Reply::Usage(reply, result) => reply.send(result),
+            Reply::Restore(reply, result) => reply.send(result),
+            Reply::Requeue(reply, result) => reply.send(result),
         }
     }
 }
@@ -393,7 +499,7 @@ pub enum Staged {
     Answered(Answer),
     /// The space faulted before any WAL record.
     Faulted { fault: WriteFault, answer: Answer },
-    /// Append `record` while the space's writer stays held, then [`finish`]
+    /// Append `record` while the space's writer stays held, then [`finish()`]
     /// `pending` with the append's outcome.
     Append {
         record: WalRecord,
@@ -409,32 +515,9 @@ pub enum PendingWrite {
     Claim(Box<PendingClaim>, LaneReply<StatementCreateResponse>),
     Graph(PendingGraph, LaneReply<ResponseBody>),
     Derivations(PendingDerivations, LaneReply<BatchAnswer>),
-}
-
-impl PendingWrite {
-    /// The write's operation, for logs.
-    pub fn operation(&self) -> &'static str {
-        match self {
-            Self::Encode(..) => "ENCODE",
-            Self::Transaction(..) => "TXN_COMMIT",
-            Self::Single(..) => "single operation",
-            Self::Claim(..) => "STATEMENT_CREATE",
-            Self::Graph(..) => "graph write",
-            Self::Derivations(..) => "derivation batch",
-        }
-    }
-
-    /// Answer `refusal` without applying the record.
-    pub fn refuse(self, refusal: OpError) {
-        match self {
-            Self::Encode(_, reply) => reply.send(Err(refusal)),
-            Self::Transaction(_, reply) => reply.send(Err(refusal)),
-            Self::Single(_, reply) => reply.send(Err(refusal)),
-            Self::Claim(_, reply) => reply.send(Err(refusal)),
-            Self::Graph(_, reply) => reply.send(Err(refusal)),
-            Self::Derivations(_, reply) => reply.send(Err(refusal)),
-        }
-    }
+    Usage(Box<PendingUsage>, LaneReply<MemoryFeedbackResponse>),
+    Restore(Box<PendingRestore>, LaneReply<AdminRestoreOutcome>),
+    Requeue(Box<PendingRequeue>, LaneReply<SpaceRequeueOutcome>),
 }
 
 /// A finished write: its effect on the space and its caller's answer.
@@ -498,6 +581,21 @@ pub fn stage(ctx: &mut LaneCtx<'_>, write: SlotWrite) -> Staged {
             Reply::ClearHint,
             |never: Infallible, _| match never {},
         ),
+        SlotWrite::Usage(job, reply) => {
+            attach(job.stage(ctx), reply, Reply::Usage, |pending, reply| {
+                PendingWrite::Usage(Box::new(pending), reply)
+            })
+        }
+        SlotWrite::Restore(job, reply) => {
+            attach(job.stage(ctx), reply, Reply::Restore, |pending, reply| {
+                PendingWrite::Restore(Box::new(pending), reply)
+            })
+        }
+        SlotWrite::Requeue(job, reply) => {
+            attach(job.stage(ctx), reply, Reply::Requeue, |pending, reply| {
+                PendingWrite::Requeue(Box::new(pending), reply)
+            })
+        }
     }
 }
 
@@ -560,6 +658,27 @@ pub fn finish(
             Finished {
                 effect,
                 answer: Answer(Reply::Derivations(reply, result)),
+            }
+        }
+        PendingWrite::Usage(pending, reply) => {
+            let (effect, result) = pending.finish(ctx, outcome);
+            Finished {
+                effect,
+                answer: Answer(Reply::Usage(reply, result)),
+            }
+        }
+        PendingWrite::Restore(pending, reply) => {
+            let (effect, result) = pending.finish(ctx, outcome);
+            Finished {
+                effect,
+                answer: Answer(Reply::Restore(reply, result)),
+            }
+        }
+        PendingWrite::Requeue(pending, reply) => {
+            let (effect, result) = pending.finish(ctx, outcome);
+            Finished {
+                effect,
+                answer: Answer(Reply::Requeue(reply, result)),
             }
         }
     }
