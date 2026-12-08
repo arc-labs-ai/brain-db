@@ -160,6 +160,8 @@ pub struct EntityListRequest {
     pub entity_type_id: u32,
     /// Empty = no filter.
     pub name_prefix: String,
+    /// Drop entities cited by fewer distinct memories than this; see
+    /// [`EntityView::mention_count`]. `0` = no filter.
     pub mention_count_min: u32,
     pub include_tombstoned: bool,
     pub include_merged: bool,
@@ -300,6 +302,9 @@ pub struct EntityView {
     pub normalized_name: Option<String>,
     pub aliases: Vec<String>,
     pub attributes_blob: Vec<u8>,
+    /// How many distinct memories cite the entity, whatever the spelling or
+    /// subject. A forgotten memory does not count, and a direct entity write
+    /// cites no memory, so a named entity may report `0`. `0` when unnamed.
     pub mention_count: u32,
     /// The earliest and latest readable mention's `recorded_at`. `None` for
     /// an unnamed entity: the identity row records no time.

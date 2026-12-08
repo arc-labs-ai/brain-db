@@ -310,6 +310,7 @@ pub fn probe(available_bytes: Option<u64>, shards: usize) -> brain_core::bounds:
         llm_cache_share_bytes: llm_cache_share_for(available_bytes),
         text_writer_heap_share_bytes: text_writer_heap_share_for(available_bytes),
         space_graph_share_bytes: space_graph_share_for(available_bytes),
+        space_records_cache_share_bytes: None,
         shards,
         blocking_pool_width: SHARD_BLOCKING_THREADS,
         text_writers_per_shard: brain_core::bounds::TEXT_WRITERS_PER_SHARD,

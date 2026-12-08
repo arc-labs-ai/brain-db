@@ -1,12 +1,18 @@
 //! Generation-local claim rows and idempotency receipts.
+//!
+//! A space claim is resolved in its `(subject, predicate)` cell by the truth
+//! ladder, exactly as a namespace STATEMENT_CREATE is: it may be admitted,
+//! supersede what it outranks, lose, fold into the claim it re-asserts, or
+//! join a contest. The receipt records that ending and the id the content is
+//! stored under, so a repeated request answers exactly as the first did.
 
 use std::collections::HashSet;
 
-use brain_core::truth::{Currency, Polarity, WriterChannel};
+use brain_core::truth::{Polarity, WriterChannel};
 use brain_core::{
-    EntityId, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, NamespaceId, RequestId, SessionId,
-    Statement, StatementId, StatementKind, StatementObject, SubjectId, SubjectRef,
-    INLINE_EVIDENCE_CAP,
+    AuditId, EntityId, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, NamespaceId, PredicateId,
+    RequestId, SessionId, Statement, StatementId, StatementKind, StatementObject, SubjectId,
+    SubjectRef, INLINE_EVIDENCE_CAP,
 };
 use brain_storage::{
     wal::{
@@ -17,15 +23,29 @@ use brain_storage::{
 };
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
-use crate::schema::predicate::{predicate_intern_or_get, PredicateOpError};
-use crate::statement::{statement_schema_version, write_statement_rows, StatementOpError};
+use crate::schema::predicate::{
+    predicate_intern_or_get, predicate_system_declared, PredicateOpError,
+};
+use crate::statement::{
+    statement_create_resolved, statement_schema_version, CellEnding, StatementOpError,
+};
+use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
+use crate::tables::entity::ENTITIES_TABLE;
 use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::scope::{DeclScope, RowScope};
 use crate::tables::statement::STATEMENTS_TABLE;
 
 const RECEIPTS: TableDefinition<&[u8; 16], &[u8]> = TableDefinition::new("__space_claim_receipts");
 const TAG: [u8; 4] = *b"BCLM";
-const RECEIPT_LEN: usize = 4 + 16 + 16 + 16 + 4 + 16 + 32 + 16 + 4 + 8;
+/// Tag, owner identity (48), namespace, request id, digest, requested statement id,
+/// predicate id, LSN, stored statement id, ending tag.
+const RECEIPT_HEADER_LEN: usize = 4 + 16 + 16 + 16 + 4 + 16 + 32 + 16 + 4 + 8 + 16 + 1;
+
+const ENDING_ADMITTED: u8 = 1;
+const ENDING_WON: u8 = 2;
+const ENDING_LOST: u8 = 3;
+const ENDING_FOLDED: u8 = 4;
+const ENDING_CONTESTED: u8 = 5;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SpaceClaimInvalid {
@@ -37,16 +57,20 @@ pub enum SpaceClaimInvalid {
     NilStatement,
     #[error("claim cell subject must be non-nil")]
     NilSubject,
+    #[error("claim kind Custom({byte}) aliases a built-in kind byte")]
+    NonCanonicalKind { byte: u8 },
     #[error("claim cannot use Event kind")]
     EventKind,
     #[error("claim confidence must be finite and in [0, 1]")]
     Confidence,
     #[error("claim evidence must contain 1..={INLINE_EVIDENCE_CAP} distinct memories")]
     EvidenceCount,
-    #[error("claim evidence memory belongs to another namespace")]
-    EvidenceNamespace,
+    #[error("claim evidence memory {:032x} is not an active memory of this space", .0.raw())]
+    ForeignEvidence(MemoryId),
     #[error("claim validity interval is empty")]
     Validity,
+    #[error("predicate {0:?} is not declared")]
+    UnknownPredicate(String),
 }
 
 /// Stored claim data is corrupt when a receipt or statement identity is inconsistent.
@@ -87,6 +111,8 @@ pub enum SpaceClaimError {
     Commit(#[from] redb::CommitError),
     #[error("claim predicate {0:?} is not a qualified name")]
     PredicateName(String),
+    #[error("claim ending names {claims} claims, more than a receipt records")]
+    ReceiptTooLarge { claims: usize },
 }
 
 /// A caller-declared claim whose evidence belongs to one generation owner. It is stored under
@@ -150,12 +176,17 @@ impl SpaceClaim {
         if subject.to_bytes() == [0; 16] {
             return Err(SpaceClaimInvalid::NilSubject.into());
         }
+        if !kind.is_canonical() {
+            return Err(SpaceClaimInvalid::NonCanonicalKind { byte: kind.as_u8() }.into());
+        }
         if kind == StatementKind::Event {
             return Err(SpaceClaimInvalid::EventKind.into());
         }
         if !confidence.is_finite() || !(0.0..=1.0).contains(&confidence) {
             return Err(SpaceClaimInvalid::Confidence.into());
         }
+        // -0.0 is stored as 0.0, so equal confidences store the same bits.
+        let confidence = confidence + 0.0;
         let unique: HashSet<_> = evidence.iter().copied().collect();
         if evidence.is_empty()
             || evidence.len() > INLINE_EVIDENCE_CAP
@@ -163,8 +194,8 @@ impl SpaceClaim {
         {
             return Err(SpaceClaimInvalid::EvidenceCount.into());
         }
-        if evidence.iter().any(|id| id.namespace() != namespace) {
-            return Err(SpaceClaimInvalid::EvidenceNamespace.into());
+        if let Some(foreign) = evidence.iter().find(|id| id.namespace() != namespace) {
+            return Err(SpaceClaimInvalid::ForeignEvidence(*foreign).into());
         }
         if valid_to_unix_nanos.is_some_and(|to| valid_from_unix_nanos >= to) {
             return Err(SpaceClaimInvalid::Validity.into());
@@ -230,8 +261,12 @@ impl SpaceClaim {
     }
 }
 
-/// Durable binding between a claim request and its generation row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Durable binding between a claim request and how it ended in its cell.
+///
+/// `statement_id` is the id the request minted; `stored_statement_id` is where
+/// its content lives, which differs only when the claim folded into a claim
+/// already on record.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpaceClaimReceipt {
     identity: SpaceIdentity,
     namespace: NamespaceId,
@@ -240,6 +275,7 @@ pub struct SpaceClaimReceipt {
     statement_id: StatementId,
     predicate_id: u32,
     lsn: Lsn,
+    ending: CellEnding,
 }
 
 impl SpaceClaimReceipt {
@@ -255,8 +291,13 @@ impl SpaceClaimReceipt {
     pub fn request_digest(&self) -> [u8; 32] {
         self.request_digest
     }
+    /// The id the request minted for its claim.
     pub fn statement_id(&self) -> StatementId {
         self.statement_id
+    }
+    /// The id the claim's content is stored under: the minted id, or the claim it folded into.
+    pub fn stored_statement_id(&self) -> StatementId {
+        self.ending.stored_id(self.statement_id)
     }
     pub fn predicate_id(&self) -> u32 {
         self.predicate_id
@@ -264,9 +305,15 @@ impl SpaceClaimReceipt {
     pub fn lsn(&self) -> Lsn {
         self.lsn
     }
+    /// How the claim ended in its `(subject, predicate)` cell when it was applied.
+    pub fn ending(&self) -> &CellEnding {
+        &self.ending
+    }
 }
 
-/// Inserted means rows and receipt were written in this transaction; ExactRepeat means the same request id and content wrote nothing.
+/// Inserted means the claim was resolved in its cell and its receipt written in this
+/// transaction; ExactRepeat means the same request id and content wrote nothing and answers
+/// with the receipt, ending included, that the first application recorded.
 pub enum SpaceClaimOutcome {
     Inserted(SpaceClaimReceipt),
     ExactRepeat(SpaceClaimReceipt),
@@ -274,6 +321,12 @@ pub enum SpaceClaimOutcome {
 
 impl SpaceClaimOutcome {
     pub fn receipt(&self) -> &SpaceClaimReceipt {
+        match self {
+            Self::Inserted(receipt) | Self::ExactRepeat(receipt) => receipt,
+        }
+    }
+
+    pub fn into_receipt(self) -> SpaceClaimReceipt {
         match self {
             Self::Inserted(receipt) | Self::ExactRepeat(receipt) => receipt,
         }
@@ -297,7 +350,18 @@ pub fn commit_space_claim(
     Ok(outcome)
 }
 
-/// A refusal writes nothing even if the caller commits; evidence must be resident and active in this generation, and a different claim under a recorded request id is corruption.
+/// Resolves the claim in its `(subject, predicate)` cell through the truth ladder and records
+/// the ending under the request id.
+///
+/// Refused: an LSN of 0; a recorded request id with different content (corruption); a
+/// statement id already in use (corruption); evidence that is not an active memory of this
+/// space; a subject entity that does not reside in this space; an undeclared reserved
+/// predicate; and a claim that breaks the predicate's declared kind, object or entity-type
+/// constraints or names an object outside this space. Every refusal but the last is decided
+/// before anything is written; the caller drops `txn` on any error.
+///
+/// The ladder runs at the claim's operation time, so replaying the record reaches the same
+/// ending.
 pub fn apply_space_claim_in_txn(
     txn: &WriteTransaction,
     claim: &SpaceClaim,
@@ -343,14 +407,17 @@ pub fn apply_space_claim_in_txn(
             }
         }
     }
+    {
+        let entities = txn.open_table(ENTITIES_TABLE)?;
+        let resident = entities
+            .get(&claim.subject.to_bytes())?
+            .is_some_and(|row| row.value().scope() == scope);
+        if !resident {
+            return Err(StatementOpError::UnknownSubject(claim.subject).into());
+        }
+    }
 
-    let predicate = predicate_intern_or_get(
-        txn,
-        DeclScope::space(&claim.predicate_namespace, scope.space_id_bytes),
-        &claim.predicate_name,
-        lsn.raw(),
-        claim.operation_time_unix_nanos,
-    )?;
+    let predicate = claim_predicate(txn, claim, scope, lsn)?;
     let writer = WriterChannel {
         key_id: claim.writer.key_id(),
         source_group_id: claim.writer.source_group_id(),
@@ -390,9 +457,13 @@ pub fn apply_space_claim_in_txn(
     statement.asserted_by = claim.writer.asserted_by().map(SubjectId::from_bytes);
     statement.valid_from_unix_nanos = Some(claim.valid_from_unix_nanos);
     statement.valid_to_unix_nanos = claim.valid_to_unix_nanos;
-    statement.currency = Currency::Current;
-    statement.state_since_unix_nanos = claim.operation_time_unix_nanos;
-    write_statement_rows(txn, scope, claim.session_id, &statement)?;
+    let ending = statement_create_resolved(
+        txn,
+        scope,
+        claim.session_id,
+        &statement,
+        claim.operation_time_unix_nanos,
+    )?;
     let receipt = SpaceClaimReceipt {
         identity: claim.identity,
         namespace: claim.namespace,
@@ -401,12 +472,41 @@ pub fn apply_space_claim_in_txn(
         statement_id: claim.statement_id,
         predicate_id: predicate.raw(),
         lsn,
+        ending,
     };
+    let bytes = encode_receipt(&receipt)?;
     {
         let mut table = txn.open_table(RECEIPTS)?;
-        table.insert(&key, encode_receipt(receipt).as_slice())?;
+        table.insert(&key, bytes.as_slice())?;
     }
     Ok(SpaceClaimOutcome::Inserted(receipt))
+}
+
+/// The predicate a claim names in its space. A reserved `brain:` predicate
+/// must be one the system schema declares; any other namespace is open
+/// vocabulary.
+fn claim_predicate(
+    txn: &WriteTransaction,
+    claim: &SpaceClaim,
+    scope: RowScope,
+    lsn: Lsn,
+) -> Result<PredicateId, SpaceClaimError> {
+    if claim.predicate_namespace == SYSTEM_SCHEMA_NAMESPACE {
+        return predicate_system_declared(txn, &claim.predicate_name)?.ok_or_else(|| {
+            SpaceClaimInvalid::UnknownPredicate(format!(
+                "{}:{}",
+                claim.predicate_namespace, claim.predicate_name
+            ))
+            .into()
+        });
+    }
+    Ok(predicate_intern_or_get(
+        txn,
+        DeclScope::space(&claim.predicate_namespace, scope.space_id_bytes),
+        &claim.predicate_name,
+        lsn.raw(),
+        claim.operation_time_unix_nanos,
+    )?)
 }
 
 /// Reads a claim receipt only when its owner and request key match the supplied identity.
@@ -427,8 +527,8 @@ pub fn read_space_claim_receipt(
     }
 }
 
-fn encode_receipt(receipt: SpaceClaimReceipt) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(RECEIPT_LEN);
+fn encode_receipt(receipt: &SpaceClaimReceipt) -> Result<Vec<u8>, SpaceClaimError> {
+    let mut bytes = Vec::with_capacity(RECEIPT_HEADER_LEN + 20);
     bytes.extend_from_slice(&TAG);
     bytes.extend_from_slice(receipt.identity.namespace().as_bytes());
     bytes.extend_from_slice(receipt.identity.space().0.as_bytes());
@@ -439,7 +539,75 @@ fn encode_receipt(receipt: SpaceClaimReceipt) -> Vec<u8> {
     bytes.extend_from_slice(&receipt.statement_id.to_bytes());
     bytes.extend_from_slice(&receipt.predicate_id.to_be_bytes());
     bytes.extend_from_slice(&receipt.lsn.raw().to_be_bytes());
-    bytes
+    bytes.extend_from_slice(&receipt.stored_statement_id().to_bytes());
+    let ids = |bytes: &mut Vec<u8>, ids: &[StatementId]| -> Result<(), SpaceClaimError> {
+        let count = u32::try_from(ids.len())
+            .map_err(|_| SpaceClaimError::ReceiptTooLarge { claims: ids.len() })?;
+        bytes.extend_from_slice(&count.to_be_bytes());
+        for id in ids {
+            bytes.extend_from_slice(&id.to_bytes());
+        }
+        Ok(())
+    };
+    match &receipt.ending {
+        CellEnding::Admitted => bytes.push(ENDING_ADMITTED),
+        CellEnding::Won {
+            superseded,
+            chain_root,
+        } => {
+            bytes.push(ENDING_WON);
+            bytes.extend_from_slice(&chain_root.to_bytes());
+            ids(&mut bytes, superseded)?;
+        }
+        CellEnding::Lost { winner } => {
+            bytes.push(ENDING_LOST);
+            bytes.extend_from_slice(&winner.to_bytes());
+        }
+        CellEnding::Folded { into } => {
+            bytes.push(ENDING_FOLDED);
+            bytes.extend_from_slice(&into.to_bytes());
+        }
+        CellEnding::Contested { conflict_id, with } => {
+            bytes.push(ENDING_CONTESTED);
+            bytes.extend_from_slice(&conflict_id.to_bytes());
+            ids(&mut bytes, with)?;
+        }
+    }
+    Ok(bytes)
+}
+
+/// Reads fixed-width fields off a receipt; running short is an encoding fault.
+struct ReceiptReader<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> ReceiptReader<'a> {
+    fn take<const N: usize>(&mut self) -> Result<[u8; N], SpaceClaimCorruption> {
+        let (head, rest) = self
+            .rest
+            .split_first_chunk::<N>()
+            .ok_or(SpaceClaimCorruption::ReceiptEncoding)?;
+        self.rest = rest;
+        Ok(*head)
+    }
+
+    fn statement(&mut self) -> Result<StatementId, SpaceClaimCorruption> {
+        let id = StatementId::from_bytes(self.take::<16>()?);
+        if id.to_bytes() == [0; 16] {
+            return Err(SpaceClaimCorruption::ReceiptEncoding);
+        }
+        Ok(id)
+    }
+
+    /// A counted list of statement ids; the count is checked against the bytes left before
+    /// anything is allocated.
+    fn statements(&mut self) -> Result<Vec<StatementId>, SpaceClaimCorruption> {
+        let count = u32::from_be_bytes(self.take::<4>()?) as usize;
+        if count > self.rest.len() / 16 {
+            return Err(SpaceClaimCorruption::ReceiptEncoding);
+        }
+        (0..count).map(|_| self.statement()).collect()
+    }
 }
 
 fn decode_receipt(
@@ -448,47 +616,61 @@ fn decode_receipt(
     namespace: NamespaceId,
     request_id: RequestId,
 ) -> Result<SpaceClaimReceipt, SpaceClaimError> {
-    if bytes.len() != RECEIPT_LEN || bytes[..4] != TAG {
+    let mut reader = ReceiptReader { rest: bytes };
+    if reader.take::<4>()? != TAG {
         return Err(SpaceClaimCorruption::ReceiptEncoding.into());
     }
-    let uuid = |range: std::ops::Range<usize>| {
-        uuid::Uuid::from_bytes(bytes[range].try_into().expect("fixed receipt range"))
-    };
     let owner = SpaceIdentity::new(
-        brain_storage::NamespaceUuid::from_bytes(
-            bytes[4..20].try_into().expect("fixed receipt range"),
-        ),
-        brain_core::SpaceId(uuid(20..36)),
-        uuid(36..52),
+        brain_storage::NamespaceUuid::from_bytes(reader.take::<16>()?),
+        brain_core::SpaceId(uuid::Uuid::from_bytes(reader.take::<16>()?)),
+        uuid::Uuid::from_bytes(reader.take::<16>()?),
     )
     .map_err(|_| SpaceClaimCorruption::ReceiptEncoding)?;
-    let stored_namespace = NamespaceId::from(u32::from_be_bytes(
-        bytes[52..56].try_into().expect("fixed receipt range"),
-    ));
+    let stored_namespace = NamespaceId::from(u32::from_be_bytes(reader.take::<4>()?));
     if owner != identity || stored_namespace != namespace {
         return Err(SpaceClaimCorruption::WrongOwner.into());
     }
-    let stored_request_id: [u8; 16] = bytes[56..72].try_into().expect("fixed receipt range");
-    if <[u8; 16]>::from(request_id) != stored_request_id {
+    if <[u8; 16]>::from(request_id) != reader.take::<16>()? {
         return Err(SpaceClaimCorruption::RequestKeyMismatch.into());
     }
-    let statement_id =
-        StatementId::from_bytes(bytes[104..120].try_into().expect("fixed receipt range"));
-    let predicate_id = u32::from_be_bytes(bytes[120..124].try_into().expect("fixed receipt range"));
-    let lsn = Lsn(u64::from_be_bytes(
-        bytes[124..132].try_into().expect("fixed receipt range"),
-    ));
-    if lsn.raw() == 0 || statement_id.to_bytes() == [0; 16] {
+    let request_digest = reader.take::<32>()?;
+    let statement_id = reader.statement()?;
+    let predicate_id = u32::from_be_bytes(reader.take::<4>()?);
+    let lsn = Lsn(u64::from_be_bytes(reader.take::<8>()?));
+    if lsn.raw() == 0 {
+        return Err(SpaceClaimCorruption::ReceiptEncoding.into());
+    }
+    let stored_statement_id = reader.statement()?;
+    let ending = match reader.take::<1>()?[0] {
+        ENDING_ADMITTED => CellEnding::Admitted,
+        ENDING_WON => CellEnding::Won {
+            chain_root: reader.statement()?,
+            superseded: reader.statements()?,
+        },
+        ENDING_LOST => CellEnding::Lost {
+            winner: reader.statement()?,
+        },
+        ENDING_FOLDED => CellEnding::Folded {
+            into: reader.statement()?,
+        },
+        ENDING_CONTESTED => CellEnding::Contested {
+            conflict_id: AuditId::from_bytes(reader.take::<16>()?),
+            with: reader.statements()?,
+        },
+        _ => return Err(SpaceClaimCorruption::ReceiptEncoding.into()),
+    };
+    if !reader.rest.is_empty() || ending.stored_id(statement_id) != stored_statement_id {
         return Err(SpaceClaimCorruption::ReceiptEncoding.into());
     }
     Ok(SpaceClaimReceipt {
         identity: owner,
         namespace: stored_namespace,
         request_id,
-        request_digest: bytes[72..104].try_into().expect("fixed receipt range"),
+        request_digest,
         statement_id,
         predicate_id,
         lsn,
+        ending,
     })
 }
 
@@ -521,8 +703,36 @@ mod tests {
         let evidence = MemoryId::pack(namespace.raw(), 1, 1);
         let wtxn = db.write_txn().unwrap();
         crate::test_support::write_memory(&wtxn, scope, evidence).unwrap();
+        put_entity(&wtxn, scope, SUBJECT, "priya");
+        put_entity(&wtxn, scope, OBJECT, "acme");
         wtxn.commit().unwrap();
         (dir, db, identity, namespace, scope, evidence)
+    }
+
+    /// The claim subject every fixture creates in its space.
+    const SUBJECT: EntityId = EntityId::from_bytes([0x31; 16]);
+    /// An entity every fixture creates in its space, for entity objects.
+    const OBJECT: EntityId = EntityId::from_bytes([0x52; 16]);
+
+    fn put_entity(wtxn: &WriteTransaction, scope: RowScope, id: EntityId, name: &str) {
+        let entity = brain_core::Entity::new_active(
+            id,
+            brain_core::EntityType::PERSON_ID,
+            name.to_owned(),
+            crate::entity::ops::normalize_name(name),
+            1,
+        );
+        crate::entity::ops::entity_put_named(
+            wtxn,
+            &crate::tables::entity_mention::fixture_entity_keys(),
+            scope,
+            &entity,
+            Some(crate::tables::entity_mention::FIXTURE_SUBJECT),
+            SessionId::DEFAULT,
+            MemoryId::from_raw(1),
+            0,
+        )
+        .unwrap();
     }
 
     fn claim(
@@ -614,7 +824,7 @@ mod tests {
                 StatementObject::Value(brain_core::StatementValue::Text("tea".to_owned())),
                 0,
             ),
-            (StatementObject::Entity(EntityId::from_bytes([0x52; 16])), 1),
+            (StatementObject::Entity(OBJECT), 1),
         ];
         for (object, object_entity_rows) in objects {
             let (_dir, db, identity, namespace, scope, evidence) = fixture();
@@ -897,6 +1107,71 @@ mod tests {
         }
     }
 
+    fn reserved_claim(
+        identity: SpaceIdentity,
+        namespace: NamespaceId,
+        evidence: MemoryId,
+        predicate: &str,
+    ) -> SpaceClaim {
+        SpaceClaim::new(
+            identity,
+            namespace,
+            RequestId::new(),
+            [9; 32],
+            StatementId::new(),
+            EntityId::from_bytes([0x31; 16]),
+            SYSTEM_SCHEMA_NAMESPACE.to_owned(),
+            predicate.to_owned(),
+            StatementKind::Preference,
+            StatementObject::Value(brain_core::StatementValue::Text("concise".to_owned())),
+            0.8,
+            vec![evidence],
+            10,
+            None,
+            ExtractorId::default(),
+            SessionId(4),
+            11,
+            1,
+            writer(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn space_claim_refuses_an_undeclared_reserved_predicate() {
+        let (_dir, db, identity, namespace, _scope, evidence) = fixture();
+        let predicates_before = {
+            let rtxn = db.read_txn().unwrap();
+            table_len(&rtxn, PREDICATES_TABLE)
+        };
+        let undeclared = reserved_claim(identity, namespace, evidence, "not_registered");
+        let wtxn = db.write_txn().unwrap();
+        assert!(matches!(
+            apply_space_claim_in_txn(&wtxn, &undeclared, Lsn(2)),
+            Err(SpaceClaimError::InvalidClaim(SpaceClaimInvalid::UnknownPredicate(name)))
+                if name == "brain:not_registered"
+        ));
+        drop(wtxn);
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(table_len(&rtxn, PREDICATES_TABLE), predicates_before);
+        assert_eq!(table_len(&rtxn, STATEMENTS_TABLE), 0);
+        drop(rtxn);
+
+        let declared = reserved_claim(identity, namespace, evidence, "behavior_tone");
+        let wtxn = db.write_txn().unwrap();
+        let receipt = apply_space_claim_in_txn(&wtxn, &declared, Lsn(3))
+            .unwrap()
+            .into_receipt();
+        let system = predicate_system_declared(&wtxn, "behavior_tone")
+            .unwrap()
+            .unwrap();
+        wtxn.commit().unwrap();
+        assert_eq!(receipt.predicate_id(), system.raw());
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(table_len(&rtxn, PREDICATES_TABLE), predicates_before);
+        assert_eq!(table_len(&rtxn, STATEMENTS_TABLE), 1);
+    }
+
     #[test]
     fn space_claim_statement_id_taken_is_corruption() {
         let (_dir, db, identity, namespace, _scope, evidence) = fixture();
@@ -1160,6 +1435,48 @@ mod tests {
             ),
             Err(SpaceClaimError::InvalidClaim(SpaceClaimInvalid::EventKind))
         ));
+        for byte in 0..StatementKind::FIRST_CUSTOM_BYTE {
+            let refused = make(
+                EntityId::from_bytes([1; 16]),
+                [1; 32],
+                vec![evidence],
+                0.5,
+                1,
+                None,
+                StatementKind::Custom(byte),
+            );
+            assert!(
+                matches!(
+                    refused,
+                    Err(SpaceClaimError::InvalidClaim(
+                        SpaceClaimInvalid::NonCanonicalKind { byte: b }
+                    )) if b == byte
+                ),
+                "Custom({byte}) gave {:?}",
+                refused.as_ref().err()
+            );
+        }
+        let custom = make(
+            EntityId::from_bytes([1; 16]),
+            [1; 32],
+            vec![evidence],
+            0.5,
+            1,
+            None,
+            StatementKind::Custom(StatementKind::FIRST_CUSTOM_BYTE),
+        );
+        assert!(custom.is_ok(), "{:?}", custom.err());
+        let negative_zero = make(
+            EntityId::from_bytes([1; 16]),
+            [1; 32],
+            vec![evidence],
+            -0.0,
+            1,
+            None,
+            StatementKind::Fact,
+        )
+        .unwrap();
+        assert_eq!(negative_zero.confidence.to_bits(), 0.0f32.to_bits());
 
         let system = NamespaceId::SYSTEM;
         assert!(matches!(
@@ -1211,8 +1528,8 @@ mod tests {
                 writer(),
             ),
             Err(SpaceClaimError::InvalidClaim(
-                SpaceClaimInvalid::EvidenceNamespace
-            ))
+                SpaceClaimInvalid::ForeignEvidence(id)
+            )) if id == MemoryId::pack(NamespaceId::from(8).raw(), 1, 1)
         ));
         assert!(matches!(
             SpaceClaim::new(
@@ -1240,5 +1557,434 @@ mod tests {
                 SpaceClaimInvalid::NilStatement
             ))
         ));
+    }
+
+    /// An Attribute claim on `SUBJECT`'s `facts:home_city` cell. Attribute is
+    /// single-valued by kind; the predicate itself is interned open-vocabulary,
+    /// so it is neither stateful nor volatile.
+    fn attribute(
+        identity: SpaceIdentity,
+        namespace: NamespaceId,
+        evidence: MemoryId,
+        city: &str,
+        valid_from: u64,
+        writer: ClaimWriter,
+    ) -> SpaceClaim {
+        claim_of_kind(
+            identity,
+            namespace,
+            evidence,
+            StatementKind::Attribute,
+            city,
+            valid_from,
+            writer,
+        )
+    }
+
+    fn claim_of_kind(
+        identity: SpaceIdentity,
+        namespace: NamespaceId,
+        evidence: MemoryId,
+        kind: StatementKind,
+        value: &str,
+        valid_from: u64,
+        writer: ClaimWriter,
+    ) -> SpaceClaim {
+        SpaceClaim::new(
+            identity,
+            namespace,
+            RequestId::new(),
+            [7; 32],
+            StatementId::new(),
+            SUBJECT,
+            "facts".to_owned(),
+            "home_city".to_owned(),
+            kind,
+            StatementObject::Value(brain_core::StatementValue::Text(value.to_owned())),
+            0.8,
+            vec![evidence],
+            valid_from,
+            None,
+            ExtractorId::default(),
+            SessionId(4),
+            100,
+            1,
+            writer,
+        )
+        .unwrap()
+    }
+
+    /// A first-party writer: `tier` 1 is Observed, 2 is Asserted.
+    fn writer_of(tier: u8, key_id: u64) -> ClaimWriter {
+        ClaimWriter::new(tier, key_id, key_id + 100, None, None).unwrap()
+    }
+
+    fn apply(db: &crate::MetadataDb, claim: &SpaceClaim, lsn: u64) -> SpaceClaimOutcome {
+        let wtxn = db.write_txn().unwrap();
+        let outcome = apply_space_claim_in_txn(&wtxn, claim, Lsn(lsn)).unwrap();
+        wtxn.commit().unwrap();
+        outcome
+    }
+
+    fn inserted(outcome: SpaceClaimOutcome) -> SpaceClaimReceipt {
+        match outcome {
+            SpaceClaimOutcome::Inserted(receipt) => receipt,
+            SpaceClaimOutcome::ExactRepeat(_) => panic!("a new request is inserted"),
+        }
+    }
+
+    fn currency(db: &crate::MetadataDb, id: StatementId) -> brain_core::Currency {
+        let rtxn = db.read_txn().unwrap();
+        crate::statement::statement_get(&rtxn, id)
+            .unwrap()
+            .unwrap()
+            .currency
+    }
+
+    fn raw_receipt(db: &crate::MetadataDb, request: RequestId) -> Vec<u8> {
+        let rtxn = db.read_txn().unwrap();
+        let table = rtxn.open_table(RECEIPTS).unwrap();
+        let key: [u8; 16] = request.into();
+        let bytes = table.get(&key).unwrap().unwrap().value().to_vec();
+        bytes
+    }
+
+    #[test]
+    fn higher_tier_claim_supersedes_and_receipt_repeats_ending() {
+        use brain_core::Currency;
+        let (_dir, db, identity, namespace, scope, evidence) = fixture();
+        let observed = attribute(identity, namespace, evidence, "lisbon", 10, writer_of(1, 7));
+        let first = inserted(apply(&db, &observed, 2));
+        assert_eq!(first.ending(), &CellEnding::Admitted);
+
+        let asserted = attribute(identity, namespace, evidence, "berlin", 10, writer_of(2, 8));
+        let won = inserted(apply(&db, &asserted, 3));
+        assert_eq!(
+            won.ending(),
+            &CellEnding::Won {
+                superseded: vec![observed.statement_id],
+                chain_root: observed.statement_id,
+            }
+        );
+        assert_eq!(won.stored_statement_id(), asserted.statement_id);
+        assert_eq!(currency(&db, observed.statement_id), Currency::Superseded);
+        assert_eq!(currency(&db, asserted.statement_id), Currency::Current);
+        let rtxn = db.read_txn().unwrap();
+        let history: Vec<_> =
+            crate::statement::statement_history(&rtxn, scope, observed.statement_id)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.id)
+                .collect();
+        assert_eq!(history, vec![observed.statement_id, asserted.statement_id]);
+        drop(rtxn);
+
+        let bytes = raw_receipt(&db, asserted.request_id);
+        let repeat = match apply(&db, &asserted, 4) {
+            SpaceClaimOutcome::ExactRepeat(receipt) => receipt,
+            SpaceClaimOutcome::Inserted(_) => panic!("a repeated request writes nothing"),
+        };
+        assert_eq!(repeat, won);
+        assert_eq!(raw_receipt(&db, asserted.request_id), bytes);
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            read_space_claim_receipt(&rtxn, identity, namespace, asserted.request_id).unwrap(),
+            Some(won)
+        );
+        assert_eq!(table_len(&rtxn, STATEMENTS_TABLE), 2);
+    }
+
+    /// A space predicate is volatile only once a schema overlay declares it;
+    /// the flag is set directly here to stand for that declaration.
+    #[test]
+    fn single_volatile_supersedes() {
+        let (_dir, db, identity, namespace, _scope, evidence) = fixture();
+        let before = attribute(identity, namespace, evidence, "lisbon", 10, writer_of(2, 7));
+        let first = inserted(apply(&db, &before, 2));
+        let wtxn = db.write_txn().unwrap();
+        crate::schema::predicate::predicate_set_volatile(
+            &wtxn,
+            PredicateId::from(first.predicate_id()),
+            true,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+
+        let later = attribute(identity, namespace, evidence, "berlin", 20, writer_of(2, 8));
+        let won = inserted(apply(&db, &later, 3));
+        assert_eq!(
+            won.ending(),
+            &CellEnding::Won {
+                superseded: vec![before.statement_id],
+                chain_root: before.statement_id,
+            }
+        );
+        assert_eq!(
+            currency(&db, before.statement_id),
+            brain_core::Currency::Superseded
+        );
+    }
+
+    #[test]
+    fn single_nonvolatile_contests() {
+        use brain_core::Currency;
+        let (_dir, db, identity, namespace, _scope, evidence) = fixture();
+        let before = attribute(identity, namespace, evidence, "lisbon", 10, writer_of(2, 7));
+        inserted(apply(&db, &before, 2));
+        let later = attribute(identity, namespace, evidence, "berlin", 20, writer_of(2, 8));
+        let contested = inserted(apply(&db, &later, 3));
+        let CellEnding::Contested { conflict_id, with } = contested.ending() else {
+            panic!("two writers on a non-volatile cell contest: {contested:?}");
+        };
+        assert_ne!(conflict_id.to_bytes(), [0; 16]);
+        assert_eq!(with, &vec![before.statement_id]);
+        assert_eq!(currency(&db, before.statement_id), Currency::Contested);
+        assert_eq!(currency(&db, later.statement_id), Currency::Contested);
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            read_space_claim_receipt(&rtxn, identity, namespace, later.request_id).unwrap(),
+            Some(contested)
+        );
+    }
+
+    #[test]
+    fn unknown_subject_refused() {
+        let (_dir, db, identity, namespace, _scope, evidence) = fixture();
+        let elsewhere = EntityId::from_bytes([0x78; 16]);
+        let seed = db.write_txn().unwrap();
+        put_entity(
+            &seed,
+            RowScope::new(namespace, SpaceId::new()),
+            elsewhere,
+            "other space",
+        );
+        seed.commit().unwrap();
+        for subject in [EntityId::from_bytes([0x77; 16]), elsewhere] {
+            let claim = SpaceClaim::new(
+                identity,
+                namespace,
+                RequestId::new(),
+                [7; 32],
+                StatementId::new(),
+                subject,
+                "facts".to_owned(),
+                "likes".to_owned(),
+                StatementKind::Fact,
+                StatementObject::Value(brain_core::StatementValue::Text("tea".to_owned())),
+                0.8,
+                vec![evidence],
+                10,
+                None,
+                ExtractorId::default(),
+                SessionId(4),
+                11,
+                1,
+                writer(),
+            )
+            .unwrap();
+            let wtxn = db.write_txn().unwrap();
+            assert!(matches!(
+                apply_space_claim_in_txn(&wtxn, &claim, Lsn(2)),
+                Err(SpaceClaimError::Statement(StatementOpError::UnknownSubject(id))) if id == subject
+            ));
+            wtxn.commit().unwrap();
+            let rtxn = db.read_txn().unwrap();
+            assert_eq!(table_len(&rtxn, STATEMENTS_TABLE), 0);
+            assert!(
+                read_space_claim_receipt(&rtxn, identity, namespace, claim.request_id)
+                    .unwrap()
+                    .is_none()
+            );
+            let predicates = rtxn.open_table(PREDICATES_TABLE).unwrap();
+            assert!(predicates
+                .iter()
+                .unwrap()
+                .all(|row| row.unwrap().1.value().name != "likes"));
+        }
+    }
+
+    /// One writer updating a single-valued cell with a later world time
+    /// supersedes it, and the record keeps both versions as one chain. The
+    /// cell is single-valued by its kind (Attribute); the interned predicate
+    /// is neither stateful nor volatile.
+    #[test]
+    fn same_writer_attribute_update_supersedes_with_history() {
+        let (_dir, db, identity, namespace, scope, evidence) = fixture();
+        let first = attribute(identity, namespace, evidence, "lisbon", 10, writer_of(2, 7));
+        inserted(apply(&db, &first, 2));
+        let second = attribute(identity, namespace, evidence, "berlin", 20, writer_of(2, 7));
+        let won = inserted(apply(&db, &second, 3));
+        assert_eq!(
+            won.ending(),
+            &CellEnding::Won {
+                superseded: vec![first.statement_id],
+                chain_root: first.statement_id,
+            }
+        );
+        let rtxn = db.read_txn().unwrap();
+        let predicate = crate::statement::statement_get(&rtxn, first.statement_id)
+            .unwrap()
+            .unwrap()
+            .predicate;
+        let row = rtxn
+            .open_table(PREDICATES_TABLE)
+            .unwrap()
+            .get(&predicate.raw())
+            .unwrap()
+            .unwrap()
+            .value()
+            .to_predicate();
+        assert!(!row.is_stateful && !row.volatile);
+        let history: Vec<_> = crate::statement::statement_history(&rtxn, scope, first.statement_id)
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.id, s.version))
+            .collect();
+        assert_eq!(
+            history,
+            vec![(first.statement_id, 1), (second.statement_id, 2)]
+        );
+    }
+
+    /// Equal world times carry no ordering, so even one writer's update
+    /// contests. A request without `valid_from` is stored at 0, so two such
+    /// requests always contest.
+    #[test]
+    fn same_writer_equal_valid_from_contests() {
+        let (_dir, db, identity, namespace, _scope, evidence) = fixture();
+        let first = attribute(identity, namespace, evidence, "lisbon", 0, writer_of(2, 7));
+        inserted(apply(&db, &first, 2));
+        let second = attribute(identity, namespace, evidence, "berlin", 0, writer_of(2, 7));
+        let receipt = inserted(apply(&db, &second, 3));
+        assert!(
+            matches!(receipt.ending(), CellEnding::Contested { with, .. } if with == &vec![first.statement_id]),
+            "{receipt:?}"
+        );
+    }
+
+    /// An undeclared predicate on a multi-valued kind keeps every value its
+    /// writers state at one tier. Tier is decided before cardinality, so a
+    /// higher-tier claim still supersedes in such a cell.
+    #[test]
+    fn undeclared_fact_cell_stays_multi_valued() {
+        let (_dir, db, identity, namespace, _scope, evidence) = fixture();
+        let tea = claim_of_kind(
+            identity,
+            namespace,
+            evidence,
+            StatementKind::Fact,
+            "tea",
+            10,
+            writer_of(1, 7),
+        );
+        let coffee = claim_of_kind(
+            identity,
+            namespace,
+            evidence,
+            StatementKind::Fact,
+            "coffee",
+            20,
+            writer_of(1, 8),
+        );
+        assert_eq!(
+            inserted(apply(&db, &tea, 2)).ending(),
+            &CellEnding::Admitted
+        );
+        assert_eq!(
+            inserted(apply(&db, &coffee, 3)).ending(),
+            &CellEnding::Admitted
+        );
+        assert_eq!(
+            currency(&db, tea.statement_id),
+            brain_core::Currency::Current
+        );
+    }
+
+    #[test]
+    fn restated_claim_folds_and_receipt_names_the_stored_id() {
+        let (_dir, db, identity, namespace, _scope, evidence) = fixture();
+        let first = attribute(identity, namespace, evidence, "lisbon", 10, writer_of(2, 7));
+        inserted(apply(&db, &first, 2));
+        let again = attribute(identity, namespace, evidence, "lisbon", 10, writer_of(2, 7));
+        let folded = inserted(apply(&db, &again, 3));
+        assert_eq!(
+            folded.ending(),
+            &CellEnding::Folded {
+                into: first.statement_id
+            }
+        );
+        assert_eq!(folded.statement_id(), again.statement_id);
+        assert_eq!(folded.stored_statement_id(), first.statement_id);
+        let rtxn = db.read_txn().unwrap();
+        assert!(crate::statement::statement_get(&rtxn, again.statement_id)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            read_space_claim_receipt(&rtxn, identity, namespace, again.request_id).unwrap(),
+            Some(folded)
+        );
+    }
+
+    #[test]
+    fn receipt_round_trips_every_ending_and_refuses_damage() {
+        let identity = SpaceIdentity::new(
+            NamespaceUuid::allocate(),
+            SpaceId::new(),
+            uuid::Uuid::now_v7(),
+        )
+        .unwrap();
+        let namespace = NamespaceId::from(7);
+        let request_id = RequestId::new();
+        let (a, b) = (StatementId::new(), StatementId::new());
+        let endings = [
+            CellEnding::Admitted,
+            CellEnding::Won {
+                superseded: vec![a, b],
+                chain_root: a,
+            },
+            CellEnding::Won {
+                superseded: Vec::new(),
+                chain_root: a,
+            },
+            CellEnding::Lost { winner: a },
+            CellEnding::Folded { into: a },
+            CellEnding::Contested {
+                conflict_id: AuditId::new(),
+                with: vec![b],
+            },
+        ];
+        for ending in endings {
+            let receipt = SpaceClaimReceipt {
+                identity,
+                namespace,
+                request_id,
+                request_digest: [3; 32],
+                statement_id: StatementId::new(),
+                predicate_id: 9,
+                lsn: Lsn(5),
+                ending,
+            };
+            let bytes = encode_receipt(&receipt).unwrap();
+            assert_eq!(
+                decode_receipt(&bytes, identity, namespace, request_id).unwrap(),
+                receipt
+            );
+            let decode = |bytes: &[u8]| decode_receipt(bytes, identity, namespace, request_id);
+            let encoding = |result: Result<SpaceClaimReceipt, SpaceClaimError>| {
+                matches!(
+                    result,
+                    Err(SpaceClaimError::Corruption(
+                        SpaceClaimCorruption::ReceiptEncoding
+                    ))
+                )
+            };
+            assert!(encoding(decode(&bytes[..bytes.len() - 1])));
+            let mut trailing = bytes.clone();
+            trailing.push(0);
+            assert!(encoding(decode(&trailing)));
+            let mut stored = bytes.clone();
+            stored[RECEIPT_HEADER_LEN - 2] ^= 1;
+            assert!(encoding(decode(&stored)));
+        }
     }
 }

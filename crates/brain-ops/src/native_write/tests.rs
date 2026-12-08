@@ -173,3 +173,87 @@ fn a_member_carries_the_request_identity_and_its_stamp() {
     assert_eq!(forget.space_id, SpaceId::from([7u8; 16]));
     assert_ne!(forget.request_hash, [0; 32]);
 }
+
+#[test]
+fn graph_creates_are_graph_writes_and_graph_edits_are_unsupported() {
+    let entity = RequestBody::EntityCreate(brain_protocol::EntityCreateRequest {
+        entity_type_id: 1,
+        canonical_name: "Acme".into(),
+        aliases: vec![],
+        attributes_blob: vec![],
+        session_id: 0,
+        request_id: [1; 16],
+        act_as: None,
+    });
+    let relation = RequestBody::RelationCreate(brain_protocol::RelationCreateRequest {
+        relation_type: "test:works_at".into(),
+        from_entity: [1; 16],
+        to_entity: [2; 16],
+        properties_blob: vec![],
+        evidence: brain_protocol::EvidenceRefWire::Inline(vec![]),
+        extractor_id: 0,
+        confidence: 0.9,
+        valid_from_unix_nanos: 0,
+        valid_to_unix_nanos: 0,
+        session_id: 0,
+        request_id: [2; 16],
+        act_as: None,
+    });
+    assert_eq!(NativeMemoryWrite::of(&entity), NativeMemoryWrite::Graph);
+    assert_eq!(NativeMemoryWrite::of(&relation), NativeMemoryWrite::Graph);
+    let entity_tombstone = RequestBody::EntityTombstone(brain_protocol::EntityTombstoneRequest {
+        entity_id: [1; 16],
+        reason: "gone".into(),
+        request_id: [3; 16],
+        act_as: None,
+    });
+    let relation_tombstone =
+        RequestBody::RelationTombstone(brain_protocol::RelationTombstoneRequest {
+            relation_id: [1; 16],
+            reason: 0,
+            reason_message: String::new(),
+            request_id: [4; 16],
+            act_as: None,
+        });
+    assert_eq!(
+        NativeMemoryWrite::of(&entity_tombstone),
+        NativeMemoryWrite::Unsupported
+    );
+    assert_eq!(
+        NativeMemoryWrite::of(&relation_tombstone),
+        NativeMemoryWrite::Unsupported
+    );
+    let resolve = |allow_create: bool| {
+        RequestBody::EntityResolve(brain_protocol::EntityResolveRequest {
+            candidate_name: "Acme".into(),
+            resolution_context: String::new(),
+            entity_type_hint: 0,
+            allow_create,
+            request_id: [5; 16],
+            act_as: None,
+        })
+    };
+    assert_eq!(
+        NativeMemoryWrite::of(&resolve(true)),
+        NativeMemoryWrite::Unsupported
+    );
+    assert_eq!(
+        NativeMemoryWrite::of(&resolve(false)),
+        NativeMemoryWrite::None
+    );
+    assert_eq!(
+        NativeMemoryWrite::of(&RequestBody::EntityList(
+            brain_protocol::EntityListRequest {
+                entity_type_id: 1,
+                name_prefix: String::new(),
+                mention_count_min: 0,
+                include_tombstoned: false,
+                include_merged: false,
+                limit: 10,
+                cursor: vec![],
+                act_as: None,
+            }
+        )),
+        NativeMemoryWrite::None
+    );
+}

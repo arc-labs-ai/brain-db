@@ -20,6 +20,7 @@ use crate::tables::statement::{
     STATEMENT_CHAIN_TABLE, STATEMENT_EMBED_QUEUE_TABLE,
 };
 
+use super::resolve::CellEnding;
 use super::StatementOpError;
 use crate::tables::scope::RowScope;
 
@@ -81,25 +82,10 @@ pub fn allocate_evidence_overflow(
 
 /// Create a new statement.
 ///
-/// The claim is resolved against the current claims in its
-/// `(subject, predicate)` cell by [`crate::statement::resolve`], which runs
-/// the truth ladder over every pair and applies its verdict: the incoming
-/// claim becomes current, lands already superseded, folds into the claim it
-/// re-asserts, or joins a contest that leaves no claim in the contested scope
-/// current. Nothing is refused for conflicting, and nothing is deleted.
-///
 /// Returns the id a caller should treat as the write's result — the incoming
 /// claim's own id, or, when the write folded, the id of the claim it was
-/// folded into.
-///
-/// An `Event` is append-only by kind: it carries a point in time rather than a
-/// cell value, so it is inserted without resolution.
-///
-/// Every memory subject and evidence memory must reside in `scope`, including
-/// evidence stored in overflow. Missing and non-resident memories both return
-/// [`StatementOpError::UnknownEvidenceMemory`]. Soft-forgotten resident memories
-/// remain eligible as subjects and evidence. Object references must also
-/// reside in `scope` and may name rows written in the same transaction.
+/// folded into. [`statement_create_resolved`] is the same write and reports
+/// how it ended.
 pub fn statement_create(
     wtxn: &WriteTransaction,
     scope: RowScope,
@@ -107,6 +93,37 @@ pub fn statement_create(
     s: &Statement,
     now_unix_nanos: u64,
 ) -> Result<StatementId, StatementOpError> {
+    statement_create_resolved(wtxn, scope, session, s, now_unix_nanos)
+        .map(|ending| ending.stored_id(s.id))
+}
+
+/// Create a new statement and report how it ended in its cell.
+///
+/// The claim is resolved against the current claims in its
+/// `(subject, predicate)` cell by [`crate::statement::resolve`], which runs
+/// the truth ladder over every pair and applies its verdict: the incoming
+/// claim becomes current ([`CellEnding::Admitted`], [`CellEnding::Won`]),
+/// lands already superseded ([`CellEnding::Lost`]), folds into the claim it
+/// re-asserts ([`CellEnding::Folded`]), or joins a contest that leaves no
+/// claim in the contested scope current ([`CellEnding::Contested`]). Nothing
+/// is refused for conflicting, and nothing is deleted.
+///
+/// An `Event` is append-only by kind: it carries a point in time rather than a
+/// cell value, so it is inserted without resolution and is `Admitted`, or
+/// `Folded` into the event already on record for the same occurrence.
+///
+/// Every memory subject and evidence memory must reside in `scope`, including
+/// evidence stored in overflow. Missing and non-resident memories both return
+/// [`StatementOpError::UnknownEvidenceMemory`]. Soft-forgotten resident memories
+/// remain eligible as subjects and evidence. Object references must also
+/// reside in `scope` and may name rows written in the same transaction.
+pub fn statement_create_resolved(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    session: brain_core::SessionId,
+    s: &Statement,
+    now_unix_nanos: u64,
+) -> Result<CellEnding, StatementOpError> {
     validate_statement_shape(s)?;
 
     // Entity subjects must reside in scope. Memory subjects are checked with
@@ -174,13 +191,13 @@ pub fn statement_create(
         if let Some(subject) = subject_entity {
             if let Some(existing) = current_event_for_occurrence(wtxn, scope, subject, &to_insert)?
             {
-                return Ok(existing);
+                return Ok(CellEnding::Folded { into: existing });
             }
         }
         to_insert.currency = brain_core::Currency::Current;
         to_insert.state_since_unix_nanos = now_unix_nanos;
         insert_new_statement(wtxn, scope, session, &to_insert)?;
-        return Ok(to_insert.id);
+        return Ok(CellEnding::Admitted);
     }
 
     let kind_single = crate::schema::kind::kind_supersedes_w(wtxn, s.kind)?;
@@ -1389,7 +1406,7 @@ mod tests {
                     T0,
                 )
                 .unwrap(),
-                statement.id,
+                CellEnding::Admitted,
             );
             wtxn.commit().unwrap();
             let rtxn = db.read_txn().unwrap();

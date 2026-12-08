@@ -59,6 +59,7 @@ use brain_metadata::statement::statement_get;
 use brain_metadata::tables::edge::{walk_incoming, walk_outgoing};
 use brain_metadata::tables::entity::ENTITIES_TABLE;
 use brain_metadata::tables::entity::{ByTypeKey, ENTITY_BY_TYPE_TABLE};
+use brain_metadata::tables::entity_mention::EntityKeys;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::tables::relation::RELATION_METADATA_TABLE;
 use brain_metadata::tables::statement::STATEMENTS_BY_SUBJECT_TABLE;
@@ -146,6 +147,29 @@ pub fn handle_graph_fetch(
     req: GraphFetchRequest,
     ctx: &OpsContext,
 ) -> Result<GraphFetchResponseFrame, OpError> {
+    let store = ctx.executor.tenant_store()?;
+    let keys = store.entity_keys()?;
+    let rtxn = store
+        .read_txn()
+        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
+    let scope = RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
+    graph_fetch_in(&rtxn, scope, keys, req)
+}
+
+/// GRAPH_FETCH of one store's read transaction: one page of `scope`'s typed
+/// graph and the cursor that resumes it. `keys` names entities and opens the
+/// text of every memory node on the page.
+///
+/// # Errors
+/// InvalidRequest for a limit outside `1..=MAX_LIMIT`, memory edges without
+/// memories, or a cursor that is stale or minted for another scope; Internal
+/// for a row that does not read or a memory text that does not open.
+pub fn graph_fetch_in(
+    rtxn: &redb::ReadTransaction,
+    scope: RowScope,
+    keys: &dyn EntityKeys,
+    req: GraphFetchRequest,
+) -> Result<GraphFetchResponseFrame, OpError> {
     if req.limit == 0 || req.limit > MAX_LIMIT {
         return Err(OpError::InvalidRequest(format!(
             "limit must be in 1..={MAX_LIMIT}"
@@ -160,8 +184,6 @@ pub fn handle_graph_fetch(
         ));
     }
 
-    let scope = RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
-
     let flags = req_flags(&req);
     let resume: Option<Phase> = if req.cursor.is_empty() {
         None
@@ -175,12 +197,6 @@ pub fn handle_graph_fetch(
         _ => None,
     };
     let entities_only = matches!(resume, Some(Phase::Entities(_)));
-
-    let store = ctx.executor.tenant_store()?;
-    let keys = store.entity_keys()?;
-    let rtxn = store
-        .read_txn()
-        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
 
     let by_subject = rtxn
         .open_table(STATEMENTS_BY_SUBJECT_TABLE)
@@ -213,7 +229,7 @@ pub fn handle_graph_fetch(
         .map_err(|e| OpError::Internal(format!("statement range: {e}")))?;
 
     let mut builder = GraphBuilder::new(
-        store.subject_keys(),
+        Some(keys),
         scope,
         req.include_statements,
         req.include_memories,
@@ -247,7 +263,7 @@ pub fn handle_graph_fetch(
             continue;
         }
         let sid = StatementId::from_bytes(v.value());
-        let Some(stmt) = statement_get(&rtxn, sid)
+        let Some(stmt) = statement_get(rtxn, sid)
             .map_err(|e| OpError::Internal(format!("statement_get: {e}")))?
         else {
             continue;
@@ -262,9 +278,9 @@ pub fn handle_graph_fetch(
         let SubjectRef::Entity(subject_id) = stmt.subject else {
             continue;
         };
-        let subject_on_page = builder.emit_entity(&rtxn, keys, subject_id)?;
+        let subject_on_page = builder.emit_entity(rtxn, keys, subject_id)?;
 
-        let predicate = predicate_get(&rtxn, stmt.predicate)
+        let predicate = predicate_get(rtxn, stmt.predicate)
             .ok()
             .flatten()
             .map(|p| p.canonical())
@@ -272,7 +288,7 @@ pub fn handle_graph_fetch(
 
         match &stmt.object {
             StatementObject::Entity(object_id) => {
-                let object_on_page = builder.emit_entity(&rtxn, keys, *object_id)?;
+                let object_on_page = builder.emit_entity(rtxn, keys, *object_id)?;
                 if subject_on_page && object_on_page {
                     builder.emit_edge(
                         subject_id.to_bytes(),
@@ -346,7 +362,7 @@ pub fn handle_graph_fetch(
             // `emit_entity` re-reads the primary row and drops anything whose
             // owning scope is not the caller's, so a stale index row cannot
             // put a foreign entity on the page.
-            let _ = builder.emit_entity(&rtxn, keys, EntityId::from_bytes(eid_bytes))?;
+            let _ = builder.emit_entity(rtxn, keys, EntityId::from_bytes(eid_bytes))?;
         }
     }
 
@@ -355,9 +371,9 @@ pub fn handle_graph_fetch(
     // its relations and the memories that mention it.
     let page_entities: Vec<EntityId> = builder.entities_this_page.clone();
     for eid in page_entities {
-        builder.emit_relations(&rtxn, keys, eid)?;
+        builder.emit_relations(rtxn, keys, eid)?;
         if builder.include_memories {
-            builder.emit_mentions(&rtxn, eid)?;
+            builder.emit_mentions(rtxn, eid)?;
         }
     }
 
@@ -367,7 +383,7 @@ pub fn handle_graph_fetch(
     if builder.include_memory_edges {
         let page_memories: Vec<MemoryId> = builder.memories_this_page.clone();
         for mid in page_memories {
-            builder.emit_memory_edges(&rtxn, mid)?;
+            builder.emit_memory_edges(rtxn, mid)?;
         }
     }
 

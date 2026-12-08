@@ -19,7 +19,8 @@
 //! O(N) full scan.
 
 use brain_metadata::tables::memory::{
-    memory_timeline_page, MemoryMetadata, MemoryTimelineFilter, SPACE_TIMELINE_KEY_LEN,
+    memory_timeline_page, space_timeline_prefix_space, MemoryMetadata, MemoryTimelineFilter,
+    SPACE_TIMELINE_KEY_LEN,
 };
 use brain_metadata::RowScope;
 use brain_metadata::TextReader;
@@ -34,12 +35,25 @@ use crate::error::OpError;
 use crate::handlers::cursor::PageBudget;
 use crate::handlers::limits::{check_entry_count, MEMORY_LIST_KINDS_MAX_ENTRIES};
 
-/// Cursor wire format version. A mismatch means the client echoed a
-/// cursor minted by an incompatible server build → treat as stale.
-const CURSOR_VERSION: u8 = 1;
+/// Cursor wire format version. Any other value is a malformed cursor.
+const CURSOR_VERSION: u8 = 2;
 
+/// Bytes of the cursor the integrity tag covers:
 /// `[version(1)][sort(1)][dir(1)][filter_sig(8)][timeline_key(52)]`.
-const CURSOR_LEN: usize = 1 + 1 + 1 + 8 + SPACE_TIMELINE_KEY_LEN;
+/// The timeline key begins with the owning `(namespace, space)`.
+const CURSOR_BODY_LEN: usize = 1 + 1 + 1 + 8 + SPACE_TIMELINE_KEY_LEN;
+
+/// Length of the integrity tag that closes the cursor.
+const CURSOR_TAG_LEN: usize = 16;
+
+/// `[body(63)][tag(16)]`.
+const CURSOR_LEN: usize = CURSOR_BODY_LEN + CURSOR_TAG_LEN;
+
+/// BLAKE3 derive-key context of the cursor integrity tag.
+const CURSOR_TAG_CONTEXT: &str = "brain-ops MEMORY_LIST cursor tag v2";
+
+/// Offset of the timeline key inside the cursor.
+const CURSOR_KEY_OFFSET: usize = 1 + 1 + 1 + 8;
 
 const MAX_LIMIT: u32 = 100;
 
@@ -138,7 +152,7 @@ pub fn memory_list_in(
     let after_key: Option<[u8; SPACE_TIMELINE_KEY_LEN]> = if req.cursor.is_empty() {
         None
     } else {
-        Some(decode_cursor(&req.cursor, &req, &filter_sig)?)
+        Some(decode_cursor(&req.cursor, scope, &req, &filter_sig)?)
     };
 
     let page = memory_timeline_page(
@@ -315,6 +329,10 @@ fn filter_signature(req: &MemoryListRequest) -> [u8; 8] {
     out
 }
 
+/// Mint the opaque resume cursor for the page that ended on `key`.
+///
+/// Every byte, including the resume position and the owning scope inside
+/// `key`, is covered by the integrity tag.
 fn encode_cursor(
     req: &MemoryListRequest,
     sig: &[u8; 8],
@@ -326,25 +344,59 @@ fn encode_cursor(
     out.push(req.dir as u8);
     out.extend_from_slice(sig);
     out.extend_from_slice(key);
+    let tag = cursor_tag(&out);
+    out.extend_from_slice(&tag);
     out
 }
 
+/// The integrity tag over a cursor body.
+fn cursor_tag(body: &[u8]) -> [u8; CURSOR_TAG_LEN] {
+    let mut hasher = blake3::Hasher::new_derive_key(CURSOR_TAG_CONTEXT);
+    hasher.update(body);
+    let mut tag = [0u8; CURSOR_TAG_LEN];
+    tag.copy_from_slice(&hasher.finalize().as_bytes()[..CURSOR_TAG_LEN]);
+    tag
+}
+
+/// Open a cursor minted by [`encode_cursor`] and return the timeline key to
+/// resume strictly after.
+///
+/// # Errors
+/// `InvalidRequest`:
+/// - `malformed cursor` for a wrong length, an unknown version or any byte
+///   that does not match its tag;
+/// - `cursor does not belong to the caller's tenant` for a cursor minted in
+///   another `(namespace, space)`;
+/// - `stale_cursor` for a cursor minted under another sort, direction or
+///   filter set.
 fn decode_cursor(
     cursor: &[u8],
+    scope: RowScope,
     req: &MemoryListRequest,
     sig: &[u8; 8],
 ) -> Result<[u8; SPACE_TIMELINE_KEY_LEN], OpError> {
-    let stale = || OpError::InvalidRequest("stale_cursor: filters changed".into());
     if cursor.len() != CURSOR_LEN || cursor[0] != CURSOR_VERSION {
-        return Err(stale());
+        return Err(OpError::InvalidRequest("malformed cursor".into()));
     }
-    if cursor[1] != req.sort as u8 || cursor[2] != req.dir as u8 {
-        return Err(stale());
-    }
-    if &cursor[3..11] != sig.as_slice() {
-        return Err(stale());
+    let (body, tag) = cursor.split_at(CURSOR_BODY_LEN);
+    if cursor_tag(body).as_slice() != tag {
+        return Err(OpError::InvalidRequest("malformed cursor".into()));
     }
     let mut key = [0u8; SPACE_TIMELINE_KEY_LEN];
-    key.copy_from_slice(&cursor[11..]);
+    key.copy_from_slice(&body[CURSOR_KEY_OFFSET..]);
+    let owner = space_timeline_prefix_space(scope.namespace_id, scope.space_id_bytes);
+    if key[..owner.len()] != owner {
+        return Err(OpError::InvalidRequest(
+            "cursor does not belong to the caller's tenant".into(),
+        ));
+    }
+    if body[1] != req.sort as u8 || body[2] != req.dir as u8 || body[3..CURSOR_KEY_OFFSET] != *sig {
+        return Err(OpError::InvalidRequest(
+            "stale_cursor: filters changed between pages".into(),
+        ));
+    }
     Ok(key)
 }
+
+#[cfg(test)]
+mod tests;

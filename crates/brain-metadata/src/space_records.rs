@@ -314,12 +314,31 @@ pub fn engine_error(error: redb::DatabaseError) -> SpaceRecordsError {
     }
 }
 
+/// The time every space's built-in schema rows carry. A space's records hold
+/// the same built-in schema bytes on every replica, in every space, and after
+/// every rebuild, so the seed time is fixed rather than read from the clock.
+const SPACE_SYSTEM_SCHEMA_SEEDED_AT_UNIX_NANOS: u64 = 0;
+
+/// Write the stamps, every table and the built-in `brain:` schema in one
+/// transaction: a space's records never exist without the built-in types,
+/// predicates and relation types its writes resolve against.
 fn initialize_space_schema(
     db: &Database,
     owner: &SpaceRecordsOwnerStamp,
-) -> Result<(), SchemaError> {
+) -> Result<(), SpaceRecordsError> {
     // New write transactions use Immediate durability in redb 4.1.
-    let txn = db.begin_write()?;
+    let txn = db.begin_write().map_err(SchemaError::from)?;
+    write_space_stamps(&txn, owner)?;
+    crate::system_schema::seed_system_schema_in(&txn, SPACE_SYSTEM_SCHEMA_SEEDED_AT_UNIX_NANOS)
+        .map_err(MetadataDbError::from)?;
+    txn.commit().map_err(SchemaError::from)?;
+    Ok(())
+}
+
+fn write_space_stamps(
+    txn: &WriteTransaction,
+    owner: &SpaceRecordsOwnerStamp,
+) -> Result<(), SchemaError> {
     {
         let mut meta = txn.open_table(SCHEMA_META_TABLE)?;
         meta.insert(SCHEMA_VERSION_KEY, CURRENT_SCHEMA_VERSION)?;
@@ -327,8 +346,7 @@ fn initialize_space_schema(
     }
     txn.open_table(OWNER_TABLE)?
         .insert(OWNER_KEY, owner.to_bytes().as_slice())?;
-    crate::tables::materialize_all_tables(&txn)?;
-    txn.commit()?;
+    crate::tables::materialize_all_tables(txn)?;
     Ok(())
 }
 
@@ -1194,7 +1212,7 @@ mod space_encode_commit {
         assert_eq!(receipt.request_digest(), &body.request_hash);
         assert_eq!(
             receipt.queued_stages().collect::<Vec<_>>(),
-            [SpaceEncodeStage::Extractor, SpaceEncodeStage::Hype]
+            [SpaceEncodeStage::Extractor]
         );
         let segment = {
             let txn = fixture.db.read_txn().unwrap();
@@ -1684,5 +1702,196 @@ mod space_encode_commit {
             fixture.commit_transaction(Lsn(42), &transaction).unwrap(),
             receipts
         );
+    }
+
+    mod system_schema_seed {
+        use brain_core::EntityType;
+        use redb::{Key, TableHandle, Value};
+
+        use super::*;
+        use crate::entity::types::{entity_type_list_scoped, entity_type_lookup_rtxn};
+        use crate::relation::types::relation_type_lookup_by_qname;
+        use crate::schema::predicate::predicate_lookup_by_qname;
+        use crate::schema::store::schema_active;
+        use crate::system_schema::{seed_system_schema_in, SYSTEM_SCHEMA_NAMESPACE};
+        use crate::tables::{
+            entity_type::{ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE},
+            extractor::{
+                EXTRACTORS_BY_SCOPE_TABLE, EXTRACTORS_TABLE, EXTRACTOR_ID_HIGH_WATER_TABLE,
+            },
+            id_cursor::{ENTITY_TYPE_ID_CURSOR_TABLE, KIND_BYTE_CURSOR_TABLE},
+            kind::{KINDS_BY_BYTE_TABLE, KINDS_TABLE},
+            predicate::{
+                PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE, PREDICATE_ID_HIGH_WATER_TABLE,
+            },
+            relation_type::{
+                RELATION_TYPES_BY_SCOPE_TABLE, RELATION_TYPES_TABLE,
+                RELATION_TYPE_ID_HIGH_WATER_TABLE,
+            },
+            schema_version::{SCHEMA_ACTIVE_VERSIONS_TABLE, SCHEMA_VERSIONS_TABLE},
+        };
+        use crate::{DeclScope, TypeScope};
+
+        const SPACE: [u8; 16] = [7; 16];
+        const BUILT_IN_TYPES: [&str; 6] = [
+            "Person",
+            "Organization",
+            "Project",
+            "Event",
+            "Place",
+            "Concept",
+        ];
+
+        type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+
+        fn rows<K: Key + 'static, V: Value + 'static>(
+            txn: &ReadTransaction,
+            table: TableDefinition<K, V>,
+        ) -> (String, Rows) {
+            let name = table.name().to_owned();
+            let rows = txn
+                .open_table(table)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .map(|row| {
+                    let (key, value) = row.unwrap();
+                    let key = K::as_bytes(&key.value()).as_ref().to_vec();
+                    let value = V::as_bytes(&value.value()).as_ref().to_vec();
+                    (key, value)
+                })
+                .collect();
+            (name, rows)
+        }
+
+        /// Every row the built-in schema writes, as stored bytes.
+        fn schema_rows(db: &MetadataDb) -> Vec<(String, Rows)> {
+            let txn = db.read_txn().unwrap();
+            vec![
+                rows(&txn, SCHEMA_VERSIONS_TABLE),
+                rows(&txn, SCHEMA_ACTIVE_VERSIONS_TABLE),
+                rows(&txn, ENTITY_TYPES_TABLE),
+                rows(&txn, ENTITY_TYPES_BY_SCOPE_TABLE),
+                rows(&txn, ENTITY_TYPE_ID_CURSOR_TABLE),
+                rows(&txn, PREDICATES_TABLE),
+                rows(&txn, PREDICATES_BY_SCOPE_TABLE),
+                rows(&txn, PREDICATE_ID_HIGH_WATER_TABLE),
+                rows(&txn, RELATION_TYPES_TABLE),
+                rows(&txn, RELATION_TYPES_BY_SCOPE_TABLE),
+                rows(&txn, RELATION_TYPE_ID_HIGH_WATER_TABLE),
+                rows(&txn, EXTRACTORS_TABLE),
+                rows(&txn, EXTRACTORS_BY_SCOPE_TABLE),
+                rows(&txn, EXTRACTOR_ID_HIGH_WATER_TABLE),
+                rows(&txn, KINDS_TABLE),
+                rows(&txn, KINDS_BY_BYTE_TABLE),
+                rows(&txn, KIND_BYTE_CURSOR_TABLE),
+            ]
+        }
+
+        /// The built-in schema declares no kinds, so only the kind tables are
+        /// empty after seeding.
+        fn assert_seeded(rows: &[(String, Rows)]) {
+            let empty: Vec<&str> = rows
+                .iter()
+                .filter(|(_, rows)| rows.is_empty())
+                .map(|(name, _)| name.as_str())
+                .collect();
+            assert_eq!(
+                empty,
+                [
+                    KINDS_TABLE.name(),
+                    KINDS_BY_BYTE_TABLE.name(),
+                    KIND_BYTE_CURSOR_TABLE.name()
+                ]
+            );
+        }
+
+        fn type_ids(txn: &ReadTransaction, scope: TypeScope) -> Vec<(u32, String)> {
+            let mut types: Vec<_> = entity_type_list_scoped(txn, scope)
+                .unwrap()
+                .into_iter()
+                .map(|row| (row.entity_type_id, row.name))
+                .collect();
+            types.sort();
+            types
+        }
+
+        #[test]
+        fn a_created_space_lists_and_resolves_the_built_in_schema() {
+            let fixture = Fixture::new();
+            let txn = fixture.db.read_txn().unwrap();
+            let scope = TypeScope::space(NAMESPACE.raw(), SPACE);
+
+            let listed = type_ids(&txn, scope);
+            for name in BUILT_IN_TYPES {
+                assert!(
+                    listed.iter().any(|(_, listed)| listed == name),
+                    "{name} is missing from {listed:?}"
+                );
+            }
+            // The space resolves the same ids a namespace store seeds.
+            let control_dir = tempfile::tempdir().unwrap();
+            let control = MetadataDb::open(control_dir.path().join("metadata.redb")).unwrap();
+            let control_txn = control.read_txn().unwrap();
+            assert_eq!(
+                listed,
+                type_ids(&control_txn, TypeScope::base(NAMESPACE.raw()))
+            );
+
+            let by_id = |id: u32| {
+                listed
+                    .iter()
+                    .find(|(t, _)| *t == id)
+                    .map(|(_, n)| n.as_str())
+            };
+            assert_eq!(
+                by_id(EntityType::PERSON_ID.raw()),
+                Some(EntityType::PERSON_NAME)
+            );
+            assert_eq!(by_id(6), Some("Concept"));
+            let by_name = |name: &str| {
+                entity_type_lookup_rtxn(&txn, scope, name)
+                    .unwrap()
+                    .map(|row| (row.entity_type_id, row.namespace_id))
+            };
+            assert_eq!(
+                by_name("Person"),
+                Some((EntityType::PERSON_ID.raw(), NamespaceId::SYSTEM.raw()))
+            );
+            assert_eq!(by_name("Concept"), Some((6, NamespaceId::SYSTEM.raw())));
+
+            let brain = DeclScope::space(SYSTEM_SCHEMA_NAMESPACE, SPACE);
+            assert_eq!(schema_active(&txn, brain).unwrap(), Some(1));
+            assert!(predicate_lookup_by_qname(&txn, brain, "behavior_tone")
+                .unwrap()
+                .is_some());
+            assert!(relation_type_lookup_by_qname(&txn, brain, "related_to")
+                .unwrap()
+                .is_some());
+        }
+
+        #[test]
+        fn seeding_a_seeded_space_again_changes_nothing() {
+            let fixture = Fixture::new();
+            let before = schema_rows(&fixture.db);
+            assert_seeded(&before);
+
+            let txn = fixture.db.write_txn().unwrap();
+            seed_system_schema_in(&txn, SPACE_SYSTEM_SCHEMA_SEEDED_AT_UNIX_NANOS).unwrap();
+            txn.commit().unwrap();
+            assert_eq!(schema_rows(&fixture.db), before);
+
+            let fixture = fixture.reopen();
+            assert_eq!(schema_rows(&fixture.db), before);
+        }
+
+        #[test]
+        fn independently_created_spaces_hold_byte_identical_schema_rows() {
+            let first = Fixture::new();
+            let second = Fixture::new();
+            let rows = schema_rows(&first.db);
+            assert_seeded(&rows);
+            assert_eq!(schema_rows(&second.db), rows);
+        }
     }
 }

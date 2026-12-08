@@ -293,17 +293,19 @@ source of truth that could disagree with the hash, and the storage-layout
 record already makes the only input that could change — `shard_count` —
 immutable for the life of the directory.
 
-## 23. The "first-encode" semantics
+## 23. The "space create" semantics
 
-When a space's first ENCODE arrives:
+When a space's `SPACE_CREATE` arrives:
 
 ```
 1. Check the override map; if the space is present, use that shard.
 2. Otherwise hash the space id.
-3. Create the space's registry row on that shard, and process the encode.
+3. Create the space's registry row on that shard.
 ```
 
-The registry row records what the space *is* — its structured string, its
+An ENCODE, or any other memory read or write, in a space whose `SPACE_CREATE`
+has not run is refused with `InvalidArgument` (code 64) and the message "space
+not found"; it creates nothing. The registry row records what the space *is* — its structured string, its
 creation time — not where it lives. Every later request recomputes the same
 shard from the same id.
 
@@ -369,12 +371,12 @@ and nothing raises `WrongShard`.
 
 ## 28. The "space doesn't exist" case
 
-For ENCODE on an unknown space: the space is created implicitly on the shard
-the hash names — a zero-ceremony create, with `space_string` recorded and
-`metadata` left `None` — and the encode proceeds.
+ENCODE, RECALL and every other memory read or write on a space never created
+with `SPACE_CREATE` is refused with `InvalidArgument` (code 64) and the
+message "space not found". No write creates a space.
 
-For RECALL and the other reads on a space with no rows: an **empty answer**,
-not an error. There is no `SpaceNotFound` or `AgentNotFound` wire code; the
+For RECALL and the other reads on a created space with no rows: an **empty
+answer**, not an error. There is no `SpaceNotFound` or `AgentNotFound` wire code; the
 `*NotFound` codes name a memory, context, subscription, snapshot, transaction,
 entity or statement (`crates/brain-protocol/src/shared/enums.rs:537-584`).
 

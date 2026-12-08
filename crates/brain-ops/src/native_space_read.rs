@@ -1,26 +1,40 @@
-//! Where a native read of the caller's memories and claims is answered.
+//! Where a native read of the caller's memories, claims and typed graph is
+//! answered.
 //!
-//! A memory or claim of a created space lives in that space's exact
-//! generation, so the caller's generation answers MEMORY_LIST and every
-//! STATEMENT_GET, _HISTORY and _LIST, in that generation's own
-//! `(namespace, space)`. Entities and relations are written to the namespace
-//! store, so ENTITY_*, RELATION_* and GRAPH_FETCH read there.
+//! A memory, claim, entity or relation of a created space lives in that
+//! space's exact generation, so the caller's generation answers MEMORY_LIST,
+//! every STATEMENT_GET, _HISTORY and _LIST, ENTITY_GET, _LIST and
+//! ENTITY_TYPE_LIST, an ENTITY_RESOLVE that does not create, GRAPH_FETCH, and
+//! every RELATION_GET, _LIST_FROM, _LIST_TO and _TRAVERSE, in that
+//! generation's own `(namespace, space)`.
+//!
+//! A space's ENTITY_RESOLVE answers from the exact, alias and trigram tiers;
+//! a candidate none of them match is NotFound.
 
-use brain_core::SubjectId;
-use brain_metadata::tables::memory::MemoryMetadata;
-use brain_metadata::{GenerationKeyError, RowScope, SubjectDataKeys, TextReader};
+use brain_metadata::tables::entity_mention::EntityKeys;
+use brain_metadata::{RowScope, TextReader};
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
-    MemoryListRequest, StatementGetRequest, StatementHistoryRequest, StatementListRequest,
+    EntityGetRequest, EntityListRequest, EntityResolveRequest, EntityTypeListRequest,
+    GraphFetchRequest, MemoryListRequest, RelationGetRequest, RelationListFromRequest,
+    RelationListToRequest, RelationTraverseRequest, StatementGetRequest, StatementHistoryRequest,
+    StatementListRequest,
 };
 
 use crate::dispatch::{authorize_native_request, RequestCaller};
 use crate::error::OpError;
+use crate::handlers::entity::{
+    entity_get_in, entity_list_in, entity_resolve_in, entity_type_list_in,
+};
+use crate::handlers::graph_fetch::graph_fetch_in;
 use crate::handlers::memory_list::memory_list_in;
+use crate::handlers::relation::{
+    relation_get_in, relation_list_from_in, relation_list_to_in, relation_traverse_in,
+};
 use crate::handlers::statement::{statement_get_in, statement_history_in, statement_list_in};
 
-/// An authorized read of the caller's memories or claims.
+/// An authorized read of the caller's memories, claims or typed graph.
 #[derive(Clone, Debug)]
 pub struct NativeSpaceRead(SpaceRead);
 
@@ -30,6 +44,17 @@ enum SpaceRead {
     StatementGet(StatementGetRequest),
     StatementHistory(StatementHistoryRequest),
     StatementList(StatementListRequest),
+    EntityGet(EntityGetRequest),
+    EntityList(EntityListRequest),
+    /// The caller's namespace name decides which entity types are declared.
+    EntityTypeList(EntityTypeListRequest, String),
+    /// Never `allow_create`: a space read does not mint an entity.
+    EntityResolve(EntityResolveRequest),
+    GraphFetch(GraphFetchRequest),
+    RelationGet(RelationGetRequest),
+    RelationListFrom(RelationListFromRequest),
+    RelationListTo(RelationListToRequest),
+    RelationTraverse(RelationTraverseRequest),
 }
 
 impl NativeSpaceRead {
@@ -41,7 +66,16 @@ impl NativeSpaceRead {
             RequestBody::MemoryList(_)
             | RequestBody::StatementGet(_)
             | RequestBody::StatementHistory(_)
-            | RequestBody::StatementList(_) => true,
+            | RequestBody::StatementList(_)
+            | RequestBody::EntityGet(_)
+            | RequestBody::EntityList(_)
+            | RequestBody::EntityTypeList(_)
+            | RequestBody::GraphFetch(_)
+            | RequestBody::RelationGet(_)
+            | RequestBody::RelationListFrom(_)
+            | RequestBody::RelationListTo(_)
+            | RequestBody::RelationTraverse(_) => true,
+            RequestBody::EntityResolve(request) => !request.allow_create,
             RequestBody::Hello(_)
             | RequestBody::Auth(_)
             | RequestBody::Encode(_)
@@ -53,7 +87,6 @@ impl NativeSpaceRead {
             | RequestBody::Link(_)
             | RequestBody::Unlink(_)
             | RequestBody::MemoryInspect(_)
-            | RequestBody::GraphFetch(_)
             | RequestBody::Subscribe(_)
             | RequestBody::Unsubscribe(_)
             | RequestBody::GetCapabilities(_)
@@ -69,14 +102,10 @@ impl NativeSpaceRead {
             | RequestBody::AdminRejectMerge(_)
             | RequestBody::AdminListPendingContradictions(_)
             | RequestBody::EntityCreate(_)
-            | RequestBody::EntityGet(_)
             | RequestBody::EntityUpdate(_)
             | RequestBody::EntityRename(_)
             | RequestBody::EntityMerge(_)
             | RequestBody::EntityUnmerge(_)
-            | RequestBody::EntityResolve(_)
-            | RequestBody::EntityList(_)
-            | RequestBody::EntityTypeList(_)
             | RequestBody::EntityTombstone(_)
             | RequestBody::StatementCreate(_)
             | RequestBody::StatementSupersede(_)
@@ -86,12 +115,8 @@ impl NativeSpaceRead {
             | RequestBody::StatementVoid(_)
             | RequestBody::StatementRetier(_)
             | RequestBody::RelationCreate(_)
-            | RequestBody::RelationGet(_)
             | RequestBody::RelationSupersede(_)
             | RequestBody::RelationTombstone(_)
-            | RequestBody::RelationListFrom(_)
-            | RequestBody::RelationListTo(_)
-            | RequestBody::RelationTraverse(_)
             | RequestBody::SchemaUpload(_)
             | RequestBody::SchemaGet(_)
             | RequestBody::SchemaList(_)
@@ -131,31 +156,55 @@ impl NativeSpaceRead {
             RequestBody::StatementGet(request) => SpaceRead::StatementGet(request),
             RequestBody::StatementHistory(request) => SpaceRead::StatementHistory(request),
             RequestBody::StatementList(request) => SpaceRead::StatementList(request),
-            _ => return Err(OpError::InvalidRequest(
-                "a space read is a MEMORY_LIST, STATEMENT_GET, STATEMENT_HISTORY or STATEMENT_LIST"
-                    .into(),
-            )),
+            RequestBody::EntityGet(request) => SpaceRead::EntityGet(request),
+            RequestBody::EntityList(request) => SpaceRead::EntityList(request),
+            RequestBody::EntityTypeList(request) => {
+                SpaceRead::EntityTypeList(request, caller.namespace.clone())
+            }
+            RequestBody::EntityResolve(request) if !request.allow_create => {
+                SpaceRead::EntityResolve(request)
+            }
+            RequestBody::GraphFetch(request) => SpaceRead::GraphFetch(request),
+            RequestBody::RelationGet(request) => SpaceRead::RelationGet(request),
+            RequestBody::RelationListFrom(request) => SpaceRead::RelationListFrom(request),
+            RequestBody::RelationListTo(request) => SpaceRead::RelationListTo(request),
+            RequestBody::RelationTraverse(request) => SpaceRead::RelationTraverse(request),
+            _ => {
+                return Err(OpError::InvalidRequest(
+                    "a space read is a MEMORY_LIST, a STATEMENT_GET, _HISTORY or _LIST, an \
+                     ENTITY_GET, _LIST or ENTITY_TYPE_LIST, an ENTITY_RESOLVE without \
+                     allow_create, a GRAPH_FETCH, or a RELATION_GET, _LIST_FROM, _LIST_TO or \
+                     _TRAVERSE"
+                        .into(),
+                ))
+            }
         }))
     }
 
     /// Answer from one read transaction of the generation that owns `scope`.
-    /// `keys` loads the generation's payload key of one memory subject.
+    /// `keys` holds the generation's name tags and opens every sealed text
+    /// and name under its own subject's payload key.
     ///
     /// # Errors
     /// The read's refusal: NotFound for an absent or foreign statement,
-    /// InvalidRequest for a bad limit, cursor, filter or predicate, and
-    /// Internal for a listed memory whose text does not open.
-    pub fn read<K: SubjectDataKeys>(
+    /// entity or relation, InvalidRequest for a bad limit, cursor, filter,
+    /// predicate or candidate name, and Internal for a listed memory whose text does not open.
+    pub fn read(
         self,
         txn: &redb::ReadTransaction,
         scope: RowScope,
-        keys: impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+        keys: &dyn EntityKeys,
     ) -> Result<ResponseBody, OpError> {
         Ok(match self.0 {
             SpaceRead::MemoryList(request) => {
-                let mut texts = GenerationTexts::new(txn, scope, keys);
+                // A text that exists and does not open refuses: an erased
+                // subject's memory is never listed as present and empty.
+                let texts = TextReader::open(txn, Some(keys), scope)
+                    .map_err(|e| OpError::Internal(format!("text read: {e}")))?;
                 ResponseBody::MemoryList(memory_list_in(txn, scope, request, |row| {
-                    texts.text_of(row)
+                    texts
+                        .get_string_of_row(row)
+                        .map_err(|e| OpError::Internal(format!("text read: {e}")))
                 })?)
             }
             SpaceRead::StatementGet(request) => {
@@ -167,48 +216,34 @@ impl NativeSpaceRead {
             SpaceRead::StatementList(request) => {
                 ResponseBody::StatementList(statement_list_in(txn, scope, request)?)
             }
-        })
-    }
-}
-
-/// Memory texts of one generation, each opened under its own subject's
-/// payload key. Consecutive rows of one subject share one loaded key.
-struct GenerationTexts<'t, K, F> {
-    txn: &'t redb::ReadTransaction,
-    scope: RowScope,
-    keys: F,
-    loaded: Option<(Option<SubjectId>, K)>,
-}
-
-impl<'t, K, F> GenerationTexts<'t, K, F>
-where
-    K: SubjectDataKeys,
-    F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
-{
-    fn new(txn: &'t redb::ReadTransaction, scope: RowScope, keys: F) -> Self {
-        Self {
-            txn,
-            scope,
-            keys,
-            loaded: None,
-        }
-    }
-
-    /// A text that exists and does not open refuses: an erased subject's
-    /// memory is never listed as present and empty.
-    fn text_of(&mut self, row: &MemoryMetadata) -> Result<Option<String>, OpError> {
-        let subject = row.subject();
-        let key = match &mut self.loaded {
-            Some((loaded, key)) if *loaded == subject => key,
-            slot => {
-                let key = (self.keys)(subject)
-                    .map_err(|e| OpError::Internal(format!("text key: {e}")))?;
-                &mut slot.insert((subject, key)).1
+            SpaceRead::EntityGet(request) => {
+                ResponseBody::EntityGet(entity_get_in(txn, scope, keys, request)?)
             }
-        };
-        TextReader::open(self.txn, Some(&*key), self.scope)
-            .and_then(|texts| texts.get_string_of_row(row))
-            .map_err(|e| OpError::Internal(format!("text read: {e}")))
+            SpaceRead::EntityList(request) => {
+                ResponseBody::EntityList(entity_list_in(txn, scope, keys, request)?)
+            }
+            SpaceRead::EntityTypeList(request, namespace) => {
+                ResponseBody::EntityTypeList(entity_type_list_in(txn, scope, &namespace, request)?)
+            }
+            SpaceRead::EntityResolve(request) => {
+                ResponseBody::EntityResolve(entity_resolve_in(txn, scope, keys, request)?)
+            }
+            SpaceRead::GraphFetch(request) => {
+                ResponseBody::GraphFetch(graph_fetch_in(txn, scope, keys, request)?)
+            }
+            SpaceRead::RelationGet(request) => {
+                ResponseBody::RelationGet(relation_get_in(txn, scope, keys, request)?)
+            }
+            SpaceRead::RelationListFrom(request) => {
+                ResponseBody::RelationListFrom(relation_list_from_in(txn, scope, keys, request)?)
+            }
+            SpaceRead::RelationListTo(request) => {
+                ResponseBody::RelationListTo(relation_list_to_in(txn, scope, keys, request)?)
+            }
+            SpaceRead::RelationTraverse(request) => {
+                ResponseBody::RelationTraverse(relation_traverse_in(txn, scope, keys, request)?)
+            }
+        })
     }
 }
 

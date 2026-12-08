@@ -134,16 +134,28 @@ fn rid() -> [u8; 16] {
     *uuid::Uuid::now_v7().as_bytes()
 }
 
+/// Register the default caller's namespace on the shard before it boots.
+fn prepare_namespace(data_dir: &std::path::Path) {
+    let shard_root = data_dir.join("0");
+    brain_storage::ensure_dirs(&shard_root).expect("shard directories");
+    let db =
+        brain_metadata::MetadataDb::open(shard_root.join("metadata.redb")).expect("shard registry");
+    let txn = db.write_txn().expect("write namespace");
+    brain_metadata::namespace::namespace_intern_or_get(&txn, "test", 1)
+        .expect("register test namespace");
+    txn.commit().expect("commit namespace");
+}
+
 /// A write lands on real key material, and the name comes back.
 ///
 /// A deployment with no keystore cannot mint the key for an exact space
-/// generation, so no space is provisioned, and the entity
-/// graph has no key source, so no name tag is computable and no mention can be
-/// sealed. Reading the spelling back is what proves the key material was used
+/// generation, so no space is provisioned and no entity can be written into
+/// one. Reading the spelling back is what proves the key material was used
 /// rather than merely present.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deployment_on_real_key_material_seals_and_reads_an_entity_name() {
     let data_dir = tempfile::tempdir().expect("tmp");
+    prepare_namespace(data_dir.path());
     let server = start_with_real_keystore(data_dir.path()).await;
 
     // The destruction-log replica is where the config named it, and the
@@ -162,9 +174,28 @@ async fn a_deployment_on_real_key_material_seals_and_reads_an_entity_name() {
         .expect("connect");
     complete_handshake(&mut client, &server.token).await;
 
+    // SPACE_CREATE publishes the exact generation and mints its key; every
+    // entity and memory write lands in it.
     let (op, resp) = round_trip(
         &mut client,
         1,
+        RequestBody::SpaceCreate(SpaceCreateRequest {
+            metadata: None,
+            request_id: rid(),
+            act_as: None,
+        }),
+    )
+    .await;
+    match resp {
+        ResponseBody::SpaceCreate(created) if op == Opcode::SpaceCreateResp.as_u16() => {
+            assert!(created.created);
+        }
+        other => panic!("space creation on real key material failed: {other:?}"),
+    }
+
+    let (op, resp) = round_trip(
+        &mut client,
+        3,
         RequestBody::EntityCreate(EntityCreateRequest {
             entity_type_id: PERSON_TYPE_ID,
             canonical_name: "Priya Raman".into(),
@@ -183,7 +214,7 @@ async fn a_deployment_on_real_key_material_seals_and_reads_an_entity_name() {
 
     let (op, resp) = round_trip(
         &mut client,
-        3,
+        5,
         RequestBody::EntityGet(EntityGetRequest {
             entity_id,
             act_as: None,
@@ -200,23 +231,6 @@ async fn a_deployment_on_real_key_material_seals_and_reads_an_entity_name() {
         other => panic!("entity get failed: 0x{op:04x} {other:?}"),
     }
 
-    // SPACE_CREATE publishes the exact generation and mints its key before ENCODE.
-    let (op, resp) = round_trip(
-        &mut client,
-        5,
-        RequestBody::SpaceCreate(SpaceCreateRequest {
-            metadata: None,
-            request_id: rid(),
-            act_as: None,
-        }),
-    )
-    .await;
-    match resp {
-        ResponseBody::SpaceCreate(created) if op == Opcode::SpaceCreateResp.as_u16() => {
-            assert!(created.created);
-        }
-        other => panic!("space creation on real key material failed: {other:?}"),
-    }
     let (op, resp) = round_trip(
         &mut client,
         7,

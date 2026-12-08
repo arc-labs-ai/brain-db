@@ -1,45 +1,36 @@
-//! `POST /v1/extract/backfill` — re-enqueue existing memories for
-//! the three-tier extractor pipeline.
+//! `POST /v1/extract/backfill` — put memories of one exact space back on its
+//! derivation queue.
 //!
-//! The selector arrives as query-string params (mirrors every other
-//! admin POST in this server — see `rebuild::handle`):
+//! The space is named by `?namespace=<name>&space=<32 hex>`, both required.
+//! Exactly one selector names the memories:
 //!
-//! - `?memory=<128-bit MemoryId u128>` — single memory by id.
-//! - `?since=<unix_nanos>` — every active memory with
-//!   `created_at_unix_nanos >= since`.
-//! - `?all` — every active memory in every shard.
+//! - `?memory=<128-bit MemoryId u128>` — one memory of the space.
+//! - `?since=<unix_nanos>` — every memory of the space created at or after
+//!   `since`.
+//! - `?all` — every memory of the space.
 //!
-//! Exactly one of the three forms must be present; the handler returns
-//! `400 Bad Request` otherwise.
+//! Only an active memory with no committed derivation is queued; a forgotten
+//! or already-derived memory is counted as skipped. A requeue that adds a
+//! queue row commits through the space's WAL before it answers, and every
+//! requeue that leaves a memory queued marks the space pending derivation.
 //!
-//! The single-memory form takes an optional tenant scope,
-//! `?memory=<id>&namespace=<name>` (the same `namespace` param
-//! `POST /v1/memories/{id}/restore` takes): the memory is re-enqueued only
-//! if it belongs to that namespace, and a memory that is absent, owned by
-//! another namespace, or under a never-interned namespace answers
-//! `404 Not Found` — indistinguishable, so a tenant-scoped caller can't
-//! probe other tenants' ids. Without `namespace` the form is global, as
-//! before. `namespace` with `?since` / `?all` is a `400`: those stay
-//! operator-global.
-//!
-//! The handler fans the request out to every configured shard (the
-//! memory-by-id form short-circuits on shards that don't own the id),
-//! sums the per-shard `enqueued` + `skipped` counts, and replies
+//! The handler fans the request out to every shard; the shard that holds the
+//! space answers, every other answers not found. The reply is
 //!
 //! ```json
 //! {"enqueued": <u64>, "skipped": <u64>, "shards": <usize>}
 //! ```
 //!
-//! The CLI prints this verbatim in JSON mode and renders a small KV
-//! table otherwise.
+//! where `enqueued` counts the selected memories on the queue afterwards.
 //!
-//! Fan-out is partial-tolerant. A backfill that some shards accept and
-//! others reject is a *partial success*, not a silent one: the response
-//! carries a top-level `"errors":[…]` array of the per-shard failures and
-//! its status is `207 Multi-Status`, so an operator can see the skipped
-//! shards rather than reading `200 OK` over a half-applied run. The route
-//! only fails outright with `500` when *every* shard errored; a clean
-//! all-shards fan-out stays `200 OK` with no `errors` key.
+//! Status codes:
+//! - `200 OK` — the space was found and requeued.
+//! - `207 Multi-Status` — found and requeued, but another shard errored; the
+//!   body carries a top-level `"errors"` array.
+//! - `400 Bad Request` — missing or malformed selector, namespace or space.
+//! - `404 Not Found` — the namespace, the space, or the `?memory` id is not
+//!   held, indistinguishably.
+//! - `500` — every shard errored.
 
 use std::sync::Arc;
 
@@ -49,8 +40,9 @@ use http::{Request, Response, StatusCode};
 use hyper::body::Incoming;
 use tracing::warn;
 
-use crate::admin::util::{error_response, json_response};
+use crate::admin::util::{error_response, json_response, space_selector};
 use crate::admin::AdminState;
+use crate::shard::SpaceRequeueOutcome;
 
 pub async fn handle(
     req: Request<Incoming>,
@@ -61,27 +53,28 @@ pub async fn handle(
         Ok(s) => s,
         Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
-    let namespace = match parse_namespace_scope(&query_str, &selector) {
-        Ok(ns) => ns,
+    let (namespace, space) = match space_selector(&query_str) {
+        Ok(selected) => selected,
         Err(msg) => return Ok(error_response(StatusCode::BAD_REQUEST, &format!("{msg}\n"))),
     };
 
-    let mut enqueued: u64 = 0;
-    let mut skipped: u64 = 0;
-    let mut namespace_matched: u64 = 0;
-    let mut succeeded: usize = 0;
+    let mut found: Option<(u64, u64)> = None;
+    let mut answered: usize = 0;
     let mut shard_errors: Vec<String> = Vec::new();
     for (idx, shard) in state.shards.iter().enumerate() {
         match shard
-            .extract_backfill(selector.clone(), namespace.clone())
+            .extract_backfill(namespace.clone(), space, selector.clone())
             .await
         {
-            Ok(report) => {
-                succeeded += 1;
-                enqueued = enqueued.saturating_add(report.enqueued);
-                skipped = skipped.saturating_add(report.skipped);
-                namespace_matched = namespace_matched.saturating_add(report.namespace_matched);
+            Ok(SpaceRequeueOutcome::Requeued(report)) => {
+                answered += 1;
+                let (queued, skipped) = found.unwrap_or_default();
+                found = Some((
+                    queued.saturating_add(report.queued),
+                    skipped.saturating_add(report.skipped),
+                ));
             }
+            Ok(SpaceRequeueOutcome::NotFound) => answered += 1,
             Err(e) => {
                 warn!(shard = idx, error = %e, "extract_backfill failed");
                 shard_errors.push(format!("shard {idx}: {e}"));
@@ -89,29 +82,26 @@ pub async fn handle(
         }
     }
 
-    if succeeded == 0 {
-        // No shard accepted the backfill. Per-shard detail already logged;
-        // keep it off the wire.
+    if answered == 0 {
         return Ok(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "extraction backfill failed\n",
         ));
     }
-
-    // Tenant-scoped single memory that no shard matched: absent, foreign, or
-    // an unknown namespace — all one `404`. Only claimed on a clean fan-out;
-    // if a shard errored it may have been the owner, so the partial-failure
-    // path below reports that instead of a possibly-wrong 404.
-    if namespace.is_some() && namespace_matched == 0 && shard_errors.is_empty() {
+    let Some((enqueued, skipped)) = found else {
+        // A shard that errored may hold the space; report the failure rather
+        // than a possibly wrong 404.
+        if !shard_errors.is_empty() {
+            return Ok(error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "extraction backfill failed\n",
+            ));
+        }
         return Ok(error_response(
             StatusCode::NOT_FOUND,
-            "no such memory in this namespace\n",
+            "no such space or memory\n",
         ));
-    }
-
-    // At least one shard accepted. A clean fan-out is `200 OK`; a partial
-    // one (some shards rejected the backfill) is `207 Multi-Status` carrying
-    // the per-shard failures, so the operator sees the skipped shards.
+    };
     let status = if shard_errors.is_empty() {
         StatusCode::OK
     } else {
@@ -216,49 +206,14 @@ fn parse_selector(query: &str) -> Result<BackfillSelector, String> {
     Ok(BackfillSelector::All)
 }
 
-/// Pull the optional `namespace=<name>` tenant scope. Only the single-memory
-/// selector may be scoped; an empty value, or a scope on `?since` / `?all`,
-/// is a `400`.
-fn parse_namespace_scope(
-    query: &str,
-    selector: &BackfillSelector,
-) -> Result<Option<String>, String> {
-    let Some(ns) = query
-        .split('&')
-        .filter(|s| !s.is_empty())
-        .find_map(|kv| kv.strip_prefix("namespace="))
-    else {
-        return Ok(None);
-    };
-    if ns.is_empty() {
-        return Err("empty namespace; pass ?namespace=<name> or omit it".into());
-    }
-    if !matches!(selector, BackfillSelector::Memory(_)) {
-        return Err("namespace scoping is only supported with ?memory=<id>".into());
-    }
-    Ok(Some(ns.to_owned()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn namespace_scope_only_with_memory_selector() {
-        let mem = BackfillSelector::Memory(7);
-        assert_eq!(parse_namespace_scope("memory=7", &mem).unwrap(), None);
-        assert_eq!(
-            parse_namespace_scope("memory=7&namespace=acme", &mem).unwrap(),
-            Some("acme".to_owned())
-        );
-        assert!(parse_namespace_scope("memory=7&namespace=", &mem).is_err());
-        assert!(parse_namespace_scope("all&namespace=acme", &BackfillSelector::All).is_err());
-        let since = BackfillSelector::Since {
-            since_unix_nanos: 0,
-        };
-        assert!(parse_namespace_scope("since=0&namespace=acme", &since).is_err());
-        // `namespace` is not itself a selector.
+    fn namespace_and_space_are_not_selectors() {
         assert!(parse_selector("namespace=acme").is_err());
+        assert!(parse_selector("space=000102030405060708090a0b0c0d0e0f").is_err());
     }
 
     #[test]

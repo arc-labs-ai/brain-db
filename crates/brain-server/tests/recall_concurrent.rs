@@ -17,7 +17,9 @@ use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
-use brain_protocol::envelope::request::{EncodeRequest, RecallRequest, TxnBeginRequest};
+use brain_protocol::envelope::request::{
+    EncodeRequest, RecallRequest, SpaceCreateRequest, TxnBeginRequest,
+};
 use brain_protocol::envelope::response::{RecallResponseFrame, ResponseBody};
 use brain_protocol::Frame;
 use brain_protocol::RequestBody;
@@ -28,9 +30,14 @@ use brain_server::config;
 
 mod support_harness;
 
-use support_harness::start;
+use support_harness::start_with_real_keystore;
+use tempfile::TempDir;
 
 const FLAG_EOS: u8 = 1 << 7;
+const OWNER_BUSY_MAX_RETRIES: u32 = 400;
+const OWNER_BUSY_BACKOFF_CAP: std::time::Duration = std::time::Duration::from_millis(100);
+/// Even, so a resent request keeps an odd (client-initiated) stream id.
+const OWNER_BUSY_STREAM_STEP: u32 = 1_000_000;
 
 // ---------------------------------------------------------------------------
 // Wire helpers — copied minimally from `recall_routing.rs` so each
@@ -113,7 +120,7 @@ async fn complete_handshake(client: &mut TcpStream, client_id: &str, token: &[u8
     assert_eq!(auth_ok.header.opcode_u16(), Opcode::AuthOk.as_u16());
 }
 
-async fn round_trip(
+async fn round_trip_once(
     client: &mut TcpStream,
     stream_id: u32,
     req: RequestBody,
@@ -129,6 +136,33 @@ async fn round_trip(
     )
     .expect("decode resp");
     (resp_opcode, body)
+}
+
+/// One request, resent while the space owner answers Overloaded: the owner
+/// serves one operation at a time and asks the client to retry. Each resend
+/// takes a fresh odd stream id above every id these tests assign.
+async fn round_trip(
+    client: &mut TcpStream,
+    stream_id: u32,
+    req: RequestBody,
+) -> (u16, ResponseBody) {
+    let mut attempt_stream_id = stream_id;
+    for _ in 0..OWNER_BUSY_MAX_RETRIES {
+        match round_trip_once(client, attempt_stream_id, req.clone()).await {
+            (opcode, ResponseBody::Error(error))
+                if opcode == Opcode::Error.as_u16()
+                    && error.code
+                        == brain_protocol::shared::enums::ErrorCodeWire::Overloaded as u16 =>
+            {
+                let hint =
+                    std::time::Duration::from_millis(error.retry_after_ms.unwrap_or(50).into());
+                tokio::time::sleep(hint.min(OWNER_BUSY_BACKOFF_CAP)).await;
+                attempt_stream_id += OWNER_BUSY_STREAM_STEP;
+            }
+            answer => return answer,
+        }
+    }
+    panic!("the space owner stayed busy through {OWNER_BUSY_MAX_RETRIES} retries");
 }
 
 fn recall_request(cue: &str, txn_id: Option<[u8; 16]>) -> RecallRequest {
@@ -157,6 +191,26 @@ fn recall_request(cue: &str, txn_id: Option<[u8; 16]>) -> RecallRequest {
         resolved_cell: None,
         claims_cursor: Vec::new(),
     }
+}
+
+/// Create the default key's space: every memory operation requires a created
+/// space.
+async fn create_space(client: &mut TcpStream) {
+    let response = round_trip(
+        client,
+        99,
+        RequestBody::SpaceCreate(SpaceCreateRequest {
+            metadata: None,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(&response, (opcode, ResponseBody::SpaceCreate(created))
+            if *opcode == Opcode::SpaceCreateResp.as_u16() && created.created),
+        "SPACE_CREATE failed: {response:?}"
+    );
 }
 
 async fn encode_text(client: &mut TcpStream, stream_id: u32, text: &str) {
@@ -216,7 +270,8 @@ fn is_retrieval_response(frame: &RecallResponseFrame) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_txn_and_non_txn_recalls_route_correctly() {
-    let server = Arc::new(start(1).await);
+    let data_dir = TempDir::new().expect("data dir");
+    let server = Arc::new(start_with_real_keystore(data_dir.path()).await);
 
     // Seed the shard once before fan-out.
     {
@@ -224,6 +279,7 @@ async fn concurrent_txn_and_non_txn_recalls_route_correctly() {
             .await
             .expect("connect setup");
         complete_handshake(&mut setup, "recall-c1-setup", &server.token).await;
+        create_space(&mut setup).await;
         seed_fixture(&mut setup).await;
 
         // Wait for the async text-indexer to commit before fanning out, so
@@ -269,7 +325,7 @@ async fn concurrent_txn_and_non_txn_recalls_route_correctly() {
 
             let txn_id = if use_txn {
                 let id = *uuid::Uuid::now_v7().as_bytes();
-                let (opcode, _body) = round_trip(
+                let (opcode, body) = round_trip(
                     &mut client,
                     1,
                     RequestBody::TxnBegin(TxnBeginRequest {
@@ -283,7 +339,11 @@ async fn concurrent_txn_and_non_txn_recalls_route_correctly() {
                     }),
                 )
                 .await;
-                assert_eq!(opcode, Opcode::TxnBeginResp.as_u16());
+                assert_eq!(
+                    opcode,
+                    Opcode::TxnBeginResp.as_u16(),
+                    "task {i}: TXN_BEGIN failed: {body:?}"
+                );
                 Some(id)
             } else {
                 None

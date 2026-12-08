@@ -736,6 +736,27 @@ pub fn relation_type_id_by_qname(
     Ok(found)
 }
 
+/// The reserved relation type `brain:name` when the system schema declares
+/// it. A reserved name the system schema does not declare is `None`, even
+/// when an open-vocabulary write coined a row under it.
+///
+/// # Errors
+/// `InvalidIdentifier` for an invalid name, and storage failures.
+pub fn relation_type_system_declared(
+    wtxn: &WriteTransaction,
+    name: &str,
+) -> Result<Option<RelationTypeId>, RelationTypeOpError> {
+    let scope = DeclScope::base(crate::system_schema::SYSTEM_SCHEMA_NAMESPACE);
+    let Some(id) = relation_type_id_by_qname(wtxn, scope, name)? else {
+        return Ok(None);
+    };
+    let row = wtxn
+        .open_table(RELATION_TYPES_TABLE)?
+        .get(&id.raw())?
+        .map(|g| g.value());
+    Ok(row.filter(|r| r.origin().is_schema_declared()).map(|_| id))
+}
+
 /// Drop a single schema-declared relation_type row identified by
 /// `(namespace, name)`. The scoped counterpart to
 /// [`relation_type_drop_schema_declared`], used by `SCHEMA_DROP` to

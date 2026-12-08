@@ -221,10 +221,38 @@ async fn encode(client: &mut TcpStream, stream_id: u32, text: &str) -> u128 {
         other => panic!("encode failed: opcode={opcode} body={other:?}"),
     }
 }
-fn claim_request(evidence: u128, request_id: [u8; 16]) -> StatementCreateRequest {
+/// The built-in Person entity type.
+const PERSON: u32 = 1;
+
+/// Creates the claim subject in the connection's space and returns its id.
+async fn create_subject(client: &mut TcpStream, stream_id: u32) -> [u8; 16] {
+    let request = RequestBody::EntityCreate(brain_protocol::EntityCreateRequest {
+        entity_type_id: PERSON,
+        canonical_name: "priya".into(),
+        aliases: Vec::new(),
+        attributes_blob: Vec::new(),
+        session_id: 0,
+        request_id: *uuid::Uuid::now_v7().as_bytes(),
+        act_as: None,
+    });
+    match round_trip(client, stream_id, request).await {
+        (opcode, ResponseBody::EntityCreate(created))
+            if opcode == Opcode::EntityCreateResp.as_u16() =>
+        {
+            created.entity_id
+        }
+        (opcode, body) => panic!("ENTITY_CREATE failed: opcode={opcode} body={body:?}"),
+    }
+}
+
+fn claim_request(
+    subject: [u8; 16],
+    evidence: u128,
+    request_id: [u8; 16],
+) -> StatementCreateRequest {
     StatementCreateRequest {
         kind: StatementKindWire::Fact,
-        subject: [0x31; 16],
+        subject,
         predicate: "facts:likes".into(),
         object: StatementObjectWire::Value(StatementValueWire::Text("tea".into())),
         confidence: 0.8,
@@ -355,6 +383,7 @@ async fn write_one_claim(space: [u8; 16]) -> Written {
     let fixture = Fixture::start().await;
     let mut client = fixture.client(space, true).await;
     let memory = encode(&mut client, 3, "the user drinks tea every morning").await;
+    let subject = create_subject(&mut client, 5).await;
     drop(client);
     let data_dir = fixture.data_dir;
     fixture.server.stop().await;
@@ -373,7 +402,8 @@ async fn write_one_claim(space: [u8; 16]) -> Written {
     )
     .await;
     let request_id = *uuid::Uuid::now_v7().as_bytes();
-    let (opcode, body) = create_claim(&mut client, 5, claim_request(memory, request_id)).await;
+    let (opcode, body) =
+        create_claim(&mut client, 5, claim_request(subject, memory, request_id)).await;
     let ResponseBody::StatementCreate(created) = body else {
         panic!("claim write failed: opcode={opcode} body={body:?}");
     };

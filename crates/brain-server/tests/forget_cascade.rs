@@ -21,7 +21,7 @@ use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
-use brain_protocol::envelope::request::RequestBody;
+use brain_protocol::envelope::request::{RequestBody, SpaceCreateRequest};
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::Frame;
 use brain_protocol::{
@@ -35,7 +35,7 @@ use brain_server::config;
 
 mod support_harness;
 
-use support_harness::start;
+use support_harness::{start_with_real_keystore, Server};
 
 const FLAG_EOS: u8 = 1 << 7;
 const PERSON_TYPE_ID: u32 = 1;
@@ -136,6 +136,45 @@ async fn handshake(client: &mut TcpStream, token: &[u8]) {
         read_one_frame(client).await.header.opcode_u16(),
         Opcode::AuthOk.as_u16()
     );
+}
+
+/// Create the authenticated caller's space; every memory operation runs in it.
+async fn create_space(client: &mut TcpStream, stream_id: u32) {
+    let req = SpaceCreateRequest {
+        metadata: None,
+        request_id: rid(),
+        act_as: None,
+    };
+    let (op, body) = round_trip(client, stream_id, RequestBody::SpaceCreate(req)).await;
+    match body {
+        ResponseBody::SpaceCreate(r) if op == Opcode::SpaceCreateResp.as_u16() => {
+            assert!(r.created, "SPACE_CREATE must publish a fresh space")
+        }
+        other => panic!("SPACE_CREATE failed: op={op} body={other:?}"),
+    }
+}
+
+fn prepare_namespace(data_dir: &std::path::Path) {
+    let shard_root = data_dir.join("0");
+    brain_storage::ensure_dirs(&shard_root).expect("shard directories");
+    let db =
+        brain_metadata::MetadataDb::open(shard_root.join("metadata.redb")).expect("shard registry");
+    let txn = db.write_txn().expect("write namespace");
+    brain_metadata::namespace::namespace_intern_or_get(&txn, "test", 1)
+        .expect("register test namespace");
+    txn.commit().expect("commit namespace");
+}
+
+/// Boot one shard on real key material and create the default caller's space.
+async fn start_active_space(data_dir: &std::path::Path) -> (Server, TcpStream) {
+    prepare_namespace(data_dir);
+    let server = start_with_real_keystore(data_dir).await;
+    let mut client = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect");
+    handshake(&mut client, &server.token).await;
+    create_space(&mut client, 97).await;
+    (server, client)
 }
 
 async fn encode(client: &mut TcpStream, stream_id: u32, text: &str) -> u128 {
@@ -257,11 +296,8 @@ async fn statement_tombstoned(client: &mut TcpStream, stream_id: u32, stmt_id: [
 /// in-shard cascade path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn forget_cascades_tombstone_to_orphaned_statement() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    handshake(&mut client, &server.token).await;
+    let data_dir = tempfile::TempDir::new().expect("tmp");
+    let (server, mut client) = start_active_space(data_dir.path()).await;
 
     // The memory that will back the statement's only evidence.
     let memory_id = encode(&mut client, 1, "Priya works with the platform team").await;

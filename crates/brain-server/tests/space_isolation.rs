@@ -2148,24 +2148,6 @@ async fn assert_healthy_custody_restart(root: &std::path::Path) {
         ([0x72; 16], "the river crosses the southern meadow"),
     ];
     let server = start_with_real_keystore(root).await;
-    let mut client = connect_custody_scope(&server, scopes[0].0).await;
-    let (opcode, body) = round_trip(
-        &mut client,
-        1,
-        RequestBody::EntityCreate(brain_protocol::EntityCreateRequest {
-            entity_type_id: 1,
-            canonical_name: "Priya Raman".into(),
-            aliases: Vec::new(),
-            attributes_blob: Vec::new(),
-            session_id: 0,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
-            act_as: None,
-        }),
-    )
-    .await;
-    assert_eq!(opcode, Opcode::EntityCreateResp.as_u16(), "{body:?}");
-    drop(client);
-
     let mut ids = Vec::with_capacity(scopes.len());
     for (space, text) in scopes {
         let mut client = connect_custody_scope(&server, space).await;
@@ -3807,29 +3789,49 @@ use brain_protocol::{
     StatementCreateRequest, StatementKindWire, StatementObjectWire, StatementValueWire, WantWire,
 };
 
-const CLAIM_SUBJECT: [u8; 16] = [0x31; 16];
 const CLAIM_PREDICATE: &str = "facts:likes";
+/// The built-in Person entity type.
+const PERSON: u32 = 1;
 
-async fn claim_client(server: &support_harness::Server, space: [u8; 16]) -> TcpStream {
+/// A connection to a freshly created space, and the claim subject created in it.
+async fn claim_client(server: &support_harness::Server, space: [u8; 16]) -> (TcpStream, [u8; 16]) {
     let token = server.mint("test", space, brain_metadata::api_keys::bits::FULL);
     let mut client = TcpStream::connect(server.data_plane_addr)
         .await
         .expect("connect claim client");
     handshake_as(&mut client, &token).await;
     create_space(&mut client, 1).await;
-    client
+    let request = RequestBody::EntityCreate(brain_protocol::EntityCreateRequest {
+        entity_type_id: PERSON,
+        canonical_name: "priya".into(),
+        aliases: Vec::new(),
+        attributes_blob: Vec::new(),
+        session_id: 0,
+        request_id: *uuid::Uuid::now_v7().as_bytes(),
+        act_as: None,
+    });
+    let subject = match round_trip(&mut client, 101, request).await {
+        (opcode, ResponseBody::EntityCreate(created))
+            if opcode == Opcode::EntityCreateResp.as_u16() =>
+        {
+            created.entity_id
+        }
+        (opcode, body) => panic!("ENTITY_CREATE failed: opcode={opcode} body={body:?}"),
+    };
+    (client, subject)
 }
 
-/// Writes one claim in the cell `CLAIM_SUBJECT`/`CLAIM_PREDICATE` and returns its statement id.
+/// Writes one claim in the cell `subject`/`CLAIM_PREDICATE` and returns its statement id.
 async fn write_claim(
     client: &mut TcpStream,
     stream_id: u32,
+    subject: [u8; 16],
     object: &str,
     evidence: u128,
 ) -> [u8; 16] {
     let request = StatementCreateRequest {
         kind: StatementKindWire::Fact,
-        subject: CLAIM_SUBJECT,
+        subject,
         predicate: CLAIM_PREDICATE.into(),
         object: StatementObjectWire::Value(StatementValueWire::Text(object.into())),
         confidence: 0.8,
@@ -3857,6 +3859,7 @@ async fn write_claim(
 }
 
 fn claim_recall_request(
+    subject: [u8; 16],
     cue: &str,
     want: Option<WantWire>,
     predicate: &str,
@@ -3868,7 +3871,7 @@ fn claim_recall_request(
         max_results,
         want,
         resolved_cell: Some(ResolvedCell {
-            subject: CLAIM_SUBJECT,
+            subject,
             predicate: predicate.into(),
         }),
         claims_cursor: cursor,
@@ -3894,16 +3897,23 @@ async fn recall_claims_over_native_request() {
     let data_dir = tempfile::tempdir().expect("isolated claim recall directory");
     seed_test_namespace(data_dir.path());
     let server = start_with_real_keystore(data_dir.path()).await;
-    let mut client = claim_client(&server, [0xC1; 16]).await;
+    let (mut client, subject) = claim_client(&server, [0xC1; 16]).await;
     let tea = encode(&mut client, 3, "the user drinks tea every morning").await;
     let coffee = encode(&mut client, 5, "the user drinks coffee every evening").await;
-    let tea_claim = write_claim(&mut client, 7, "tea", tea).await;
-    let coffee_claim = write_claim(&mut client, 9, "coffee", coffee).await;
+    let tea_claim = write_claim(&mut client, 7, subject, "tea", tea).await;
+    let coffee_claim = write_claim(&mut client, 9, subject, "coffee", coffee).await;
 
     let frame = claim_recall(
         &mut client,
         11,
-        claim_recall_request("tea", Some(WantWire::Set), CLAIM_PREDICATE, Vec::new(), 50),
+        claim_recall_request(
+            subject,
+            "tea",
+            Some(WantWire::Set),
+            CLAIM_PREDICATE,
+            Vec::new(),
+            50,
+        ),
     )
     .await;
     assert_eq!(frame.shape, AnswerShapeWire::Set);
@@ -3911,7 +3921,7 @@ async fn recall_claims_over_native_request() {
     assert_eq!(
         frame.cell,
         Some(ResolvedCell {
-            subject: CLAIM_SUBJECT,
+            subject,
             predicate: CLAIM_PREDICATE.into(),
         })
     );
@@ -3941,7 +3951,14 @@ async fn recall_claims_over_native_request() {
     let frame = claim_recall(
         &mut client,
         13,
-        claim_recall_request("", Some(WantWire::Set), CLAIM_PREDICATE, Vec::new(), 50),
+        claim_recall_request(
+            subject,
+            "",
+            Some(WantWire::Set),
+            CLAIM_PREDICATE,
+            Vec::new(),
+            50,
+        ),
     )
     .await;
     assert_eq!(frame.claims.len(), 2);
@@ -3952,6 +3969,7 @@ async fn recall_claims_over_native_request() {
         &mut client,
         15,
         claim_recall_request(
+            subject,
             "tea",
             Some(WantWire::Singular),
             CLAIM_PREDICATE,
@@ -3967,7 +3985,14 @@ async fn recall_claims_over_native_request() {
     let frame = claim_recall(
         &mut client,
         17,
-        claim_recall_request("tea", Some(WantWire::Set), "facts:unknown", Vec::new(), 50),
+        claim_recall_request(
+            subject,
+            "tea",
+            Some(WantWire::Set),
+            "facts:unknown",
+            Vec::new(),
+            50,
+        ),
     )
     .await;
     assert_eq!(frame.shape, AnswerShapeWire::Empty);
@@ -3975,11 +4000,18 @@ async fn recall_claims_over_native_request() {
     assert!(frame.claims.is_empty());
 
     // Another space never sees the cell.
-    let mut sibling = claim_client(&server, [0xC2; 16]).await;
+    let (mut sibling, _) = claim_client(&server, [0xC2; 16]).await;
     let frame = claim_recall(
         &mut sibling,
         3,
-        claim_recall_request("tea", Some(WantWire::Set), CLAIM_PREDICATE, Vec::new(), 50),
+        claim_recall_request(
+            subject,
+            "tea",
+            Some(WantWire::Set),
+            CLAIM_PREDICATE,
+            Vec::new(),
+            50,
+        ),
     )
     .await;
     assert_eq!(frame.shape, AnswerShapeWire::Empty);
@@ -4025,18 +4057,25 @@ async fn recall_claims_cursor_is_generation_bound() {
     let data_dir = tempfile::tempdir().expect("isolated claim cursor directory");
     seed_test_namespace(data_dir.path());
     let server = start_with_real_keystore(data_dir.path()).await;
-    let mut client = claim_client(&server, [0xC3; 16]).await;
+    let (mut client, subject) = claim_client(&server, [0xC3; 16]).await;
     let memory = encode(&mut client, 3, "the user likes tea coffee and cocoa").await;
     let mut written = Vec::new();
     for (index, object) in ["tea", "coffee", "cocoa"].into_iter().enumerate() {
-        written.push(write_claim(&mut client, 5 + 2 * index as u32, object, memory).await);
+        written.push(write_claim(&mut client, 5 + 2 * index as u32, subject, object, memory).await);
     }
     written.sort_unstable();
 
     let first = claim_recall(
         &mut client,
         11,
-        claim_recall_request("", Some(WantWire::Set), CLAIM_PREDICATE, Vec::new(), 2),
+        claim_recall_request(
+            subject,
+            "",
+            Some(WantWire::Set),
+            CLAIM_PREDICATE,
+            Vec::new(),
+            2,
+        ),
     )
     .await;
     assert_eq!(first.shape, AnswerShapeWire::Set);
@@ -4046,6 +4085,7 @@ async fn recall_claims_cursor_is_generation_bound() {
         &mut client,
         13,
         claim_recall_request(
+            subject,
             "",
             Some(WantWire::Set),
             CLAIM_PREDICATE,
@@ -4068,12 +4108,13 @@ async fn recall_claims_cursor_is_generation_bound() {
     );
 
     // The cursor is refused by any other generation, and when it is malformed.
-    let mut other = claim_client(&server, [0xC4; 16]).await;
+    let (mut other, _) = claim_client(&server, [0xC4; 16]).await;
     let error = preview_error(
         round_trip(
             &mut other,
             3,
             RequestBody::Recall(claim_recall_request(
+                subject,
                 "",
                 Some(WantWire::Set),
                 CLAIM_PREDICATE,
@@ -4095,6 +4136,7 @@ async fn recall_claims_cursor_is_generation_bound() {
                 &mut client,
                 15,
                 RequestBody::Recall(claim_recall_request(
+                    subject,
                     "",
                     Some(WantWire::Set),
                     CLAIM_PREDICATE,
@@ -4112,6 +4154,7 @@ async fn recall_claims_cursor_is_generation_bound() {
         &mut client,
         17,
         claim_recall_request(
+            subject,
             "",
             Some(WantWire::Set),
             CLAIM_PREDICATE,

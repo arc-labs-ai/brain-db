@@ -19,10 +19,10 @@
 //! runtime condition.
 
 use brain_protocol::schema::{parse_schema, validate_system_schema, ValidatedSchema};
-use redb::{Database, ReadableDatabase, WriteTransaction};
+use redb::{Database, WriteTransaction};
 
 use crate::schema::apply::{apply_schema_definitions, SchemaApplyError};
-use crate::schema::store::{schema_active, schema_upload, SchemaStoreError};
+use crate::schema::store::{schema_active_wtxn, schema_upload, SchemaStoreError};
 use crate::tables::scope::DeclScope;
 
 /// The embedded system-schema DSL source. Single source of truth
@@ -78,6 +78,29 @@ pub fn seed_system_schema(db: &Database) -> Result<(), SystemSchemaError> {
         wtxn.commit()?;
     }
 
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+
+    let wtxn = db.begin_write()?;
+    seed_system_schema_in(&wtxn, now)?;
+    wtxn.commit()?;
+    Ok(())
+}
+
+/// Seed the system schema inside the caller's write transaction, or reconcile
+/// it when the store already has an active `brain:` version. Every table must
+/// already be materialized.
+///
+/// The rows written depend only on the embedded source, the store's prior
+/// contents and `now_unix_nanos`: a fixed time over the same prior contents
+/// writes the same ids and bytes. A store that already holds this schema
+/// written at `now_unix_nanos` is left unchanged.
+pub fn seed_system_schema_in(
+    wtxn: &WriteTransaction,
+    now_unix_nanos: u64,
+) -> Result<(), SystemSchemaError> {
     let schema = parse_schema(SYSTEM_SCHEMA_SOURCE)
         .expect("system schema must parse — include_str!() content is compile-time");
     let validated = validate_system_schema(&schema).unwrap_or_else(|errs| {
@@ -86,28 +109,21 @@ pub fn seed_system_schema(db: &Database) -> Result<(), SystemSchemaError> {
         )
     });
 
-    let active = {
-        let rtxn = db.begin_read()?;
-        schema_active(&rtxn, DeclScope::base(SYSTEM_SCHEMA_NAMESPACE))?
-    };
-
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-
-    let wtxn = db.begin_write()?;
-    match active {
+    match schema_active_wtxn(wtxn, DeclScope::base(SYSTEM_SCHEMA_NAMESPACE))? {
         None => {
             // SPACE_BASE: the built-ins are the whole deployment's, not any
             // one space's. See the note on the other apply call below.
-            schema_upload(&wtxn, &validated, crate::tables::scope::SPACE_BASE, now)?;
+            schema_upload(
+                wtxn,
+                &validated,
+                crate::tables::scope::SPACE_BASE,
+                now_unix_nanos,
+            )?;
         }
         Some(version) => {
-            reconcile_system_schema(&wtxn, &validated, version, now)?;
+            reconcile_system_schema(wtxn, &validated, version, now_unix_nanos)?;
         }
     }
-    wtxn.commit()?;
     Ok(())
 }
 
@@ -184,8 +200,9 @@ fn upgrade_system_extractors(
 mod tests {
     use super::*;
     use crate::extractor::ops::ExtractorOpError;
-    use crate::schema::store::{schema_get, schema_list};
+    use crate::schema::store::{schema_active, schema_get, schema_list};
     use brain_core::EntityType;
+    use redb::ReadableDatabase;
     use redb::ReadableTable;
 
     #[test]

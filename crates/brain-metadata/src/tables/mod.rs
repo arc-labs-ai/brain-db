@@ -138,7 +138,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     use edge::{EDGES_REVERSE_TABLE, EDGES_TABLE};
     use entity::{
         ENTITIES_TABLE, ENTITY_ALIAS_TAGS_TABLE, ENTITY_BY_NAME_TAG_TABLE, ENTITY_BY_TYPE_TABLE,
-        ENTITY_TRIGRAMS_TABLE, ENTITY_VECTORS_TABLE,
+        ENTITY_MERGED_FROM_TABLE, ENTITY_TRIGRAMS_TABLE, ENTITY_VECTORS_TABLE,
     };
     use entity_mention::{
         ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTIONS_TABLE,
@@ -215,6 +215,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     let _ = wtxn.open_table(RELATIONS_BY_SUBJECT_TABLE)?;
     let _ = wtxn.open_table(ENTITY_TRIGRAMS_TABLE)?;
     let _ = wtxn.open_table(ENTITY_BY_TYPE_TABLE)?;
+    let _ = wtxn.open_table(ENTITY_MERGED_FROM_TABLE)?;
     let _ = wtxn.open_table(ENTITY_VECTORS_TABLE)?;
     let _ = wtxn.open_table(EXTRACTION_QUEUE_TABLE)?;
     let _ = wtxn.open_table(EXTRACTORS_TABLE)?;
@@ -288,4 +289,26 @@ pub(crate) fn fresh_db(dir: &tempfile::TempDir) -> redb::Database {
         wtxn.commit().expect("commit");
     }
     db
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::entity::{merged_from_bounds, ENTITY_MERGED_FROM_TABLE};
+    use super::scope::RowScope;
+    use redb::{ReadableDatabase, ReadableTable};
+
+    /// A survivor read opens the merged-from table on a read transaction, so
+    /// a freshly materialized store holds it, empty.
+    #[test]
+    fn materialize_creates_the_merged_from_table() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = super::fresh_db(&dir);
+        let rtxn = db.begin_read().unwrap();
+        let table = rtxn.open_table(ENTITY_MERGED_FROM_TABLE).unwrap();
+        let (lo, hi) = merged_from_bounds(
+            RowScope::from_bytes(1, [0xA1; 16]),
+            brain_core::EntityId::new(),
+        );
+        assert_eq!(table.range(lo..=hi).unwrap().count(), 0);
+    }
 }

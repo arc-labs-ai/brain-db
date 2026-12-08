@@ -81,29 +81,6 @@ impl PredicateWork {
     }
 }
 
-#[cfg(test)]
-mod observation_tests {
-    use super::*;
-
-    #[test]
-    fn exact_recall_observation_counters_saturate_predicate() {
-        let mut work = PredicateWork {
-            evaluations: u64::MAX - 1,
-            rejections: u64::MAX - 1,
-            accepted: u64::MAX - 1,
-            elapsed: Duration::MAX,
-        };
-        assert!(!work.evaluate(|| false));
-        assert!(!work.evaluate(|| false));
-        assert!(work.evaluate(|| true));
-        assert!(work.evaluate(|| true));
-        assert_eq!(work.accepted(), u64::MAX);
-        assert_eq!(work.evaluations(), u64::MAX);
-        assert_eq!(work.rejections(), u64::MAX);
-        assert_eq!(work.elapsed(), Duration::MAX);
-    }
-}
-
 pub struct LexicalTraversal<'a, C> {
     candidate_ceiling: usize,
     checkpoint: C,
@@ -348,4 +325,27 @@ fn term_key(term: &str) -> [u8; 32] {
 
 fn index_error(error: impl std::fmt::Display) -> ResidentSpaceRecordsError {
     ResidentSpaceRecordsError::SearchIndex(error.to_string())
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+
+    #[test]
+    fn exact_recall_observation_counters_saturate_predicate() {
+        let mut work = PredicateWork {
+            evaluations: u64::MAX - 1,
+            rejections: u64::MAX - 1,
+            accepted: u64::MAX - 1,
+            elapsed: Duration::MAX,
+        };
+        assert!(!work.evaluate(|| false));
+        assert!(!work.evaluate(|| false));
+        assert!(work.evaluate(|| true));
+        assert!(work.evaluate(|| true));
+        assert_eq!(work.accepted(), u64::MAX);
+        assert_eq!(work.evaluations(), u64::MAX);
+        assert_eq!(work.rejections(), u64::MAX);
+        assert_eq!(work.elapsed(), Duration::MAX);
+    }
 }

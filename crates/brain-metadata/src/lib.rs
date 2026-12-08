@@ -41,10 +41,16 @@ pub mod relation;
 pub mod schema;
 pub mod space;
 mod space_claim;
+mod space_derivation;
+mod space_derivation_hint;
+pub mod space_edit;
 mod space_encode_receipt;
+mod space_forget_cascade;
 mod space_placement;
 mod space_repair_journal;
+pub mod space_schema;
 mod space_txn_receipt;
+pub mod space_usage;
 pub mod statement;
 pub mod storage_version;
 pub mod system_schema;
@@ -96,9 +102,10 @@ pub use entity::erasure::{
 };
 pub use entity::keys::SubjectDestruction;
 pub use entity::lifecycle::{
-    entity_collect_orphaned, entity_erase_subject_phase1, entity_forget_grace_expire,
-    entity_forget_memory, entity_forget_revert, relation_attribute_to_subject,
-    relations_asserted_by, try_collect, Collected, CollectionReport, ErasureReport, ForgetReport,
+    entity_archive_memory, entity_collect_orphaned, entity_erase_subject_phase1,
+    entity_forget_grace_expire, entity_forget_memory, entity_forget_revert,
+    relation_attribute_to_subject, relations_asserted_by, try_collect, Collected, CollectionReport,
+    ErasureReport, ForgetReport,
 };
 pub use entity::ops::{
     entity_get, entity_get_inside_wtxn, entity_get_resolved, entity_get_resolved_with_chain,
@@ -140,7 +147,7 @@ pub use frames::{reclaim_memory_frames, FrameRefusal, ReclaimError, ReclaimRepor
 pub use generation_keys::{
     GenerationCredentialKey, GenerationCredentialRoute, GenerationKeyDestruction,
     GenerationKeyError, GenerationKeyScope, GenerationKeySnapshot, GenerationKeyState,
-    GenerationPayloadKey, GenerationRootKeys,
+    GenerationPayloadKey, GenerationReadKeys, GenerationRootKeys,
 };
 pub use llm_cache::scoped::{
     drop_row as llm_cache_drop_row, drop_space as llm_cache_drop_space,
@@ -221,9 +228,29 @@ pub use space_claim::{
     apply_space_claim_in_txn, commit_space_claim, read_space_claim_receipt, SpaceClaim,
     SpaceClaimCorruption, SpaceClaimError, SpaceClaimInvalid, SpaceClaimOutcome, SpaceClaimReceipt,
 };
+pub use space_derivation::{
+    apply_space_derivation_in_txn, apply_space_derivation_requeue, check_space_derivations,
+    check_space_derivations_restarting, commit_space_derivation, commit_space_derivations,
+    preview_space_derivation_requeue, read_space_derivation_receipt, DerivationOrigin,
+    DerivationRequeue, DerivationRequeueError, DerivationRequeueOutcome, DerivationSettlement,
+    DerivedCounts, DerivedEntity, DerivedGraph, DerivedNode, DerivedObject, DerivedRelation,
+    DerivedStatement, QualifiedName, SpaceDerivation, SpaceDerivationApplied,
+    SpaceDerivationBatchCheck, SpaceDerivationCorruption, SpaceDerivationError,
+    SpaceDerivationInvalid, SpaceDerivationOutcome, SpaceDerivationReceipt, SpaceStatementDocument,
+    MAX_DERIVATIONS_PER_RECORD, MAX_DERIVED_ENTITIES, MAX_DERIVED_RELATIONS,
+    MAX_DERIVED_STATEMENTS, MAX_DERIVED_TEXT_BYTES,
+};
+pub use space_derivation_hint::{
+    derivation_pending_clear, derivation_pending_list, derivation_pending_mark,
+    SpaceDerivationHintError,
+};
 pub use space_encode_receipt::{
     insert_space_encode_receipt, read_space_encode_receipt, ContentHitRequest, SpaceEncodeReceipt,
     SpaceEncodeReceiptError, SpaceEncodeReceiptInsert,
+};
+pub use space_forget_cascade::{
+    apply_space_forget_cascade, revert_space_forget, SpaceForgetCascade, SpaceForgetCascadeError,
+    SpaceForgetRevert, SpaceForgetTransition, SpaceMemoryState,
 };
 pub use space_placement::{
     CreatePlacement, PlacementCorruption, PlacementError, PlacementState, RecordsEvidence,

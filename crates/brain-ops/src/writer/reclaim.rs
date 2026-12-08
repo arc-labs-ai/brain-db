@@ -205,6 +205,24 @@ mod tests {
         db
     }
 
+    /// A soft FORGET of `id`: a memory-lifecycle write that contends with
+    /// a reclaim of the same memory.
+    fn soft_forget(id: MemoryId) -> Write {
+        Write::single(
+            WriteId::new(),
+            SpaceId::NIL,
+            Phase::Tombstone {
+                target: crate::write::TombstoneTarget::Memory {
+                    id,
+                    mode: crate::write::phase::TombstoneMode::Soft,
+                },
+                reason: 1,
+                at_unix_nanos: 30,
+            },
+        )
+        .with_namespace(id.namespace())
+    }
+
     fn exists(db: &MetadataDb, id: MemoryId) -> bool {
         db.read_txn()
             .unwrap()
@@ -227,7 +245,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reclaim_waits_for_durability_and_excludes_restore_before_deleting() {
+    async fn reclaim_waits_for_durability_and_excludes_a_forget_before_deleting() {
         let dir = tempfile::tempdir().unwrap();
         let (sink, drain) = channel_wal_sink();
         let writer = writer(&dir).with_wal_sink(sink);
@@ -242,16 +260,8 @@ mod tests {
         let barrier = async {
             let msg = drain.recv_async().await.unwrap();
             assert!(exists(&db, id), "teardown must wait for the WAL reply");
-            let restore = Write::single(
-                WriteId::new(),
-                SpaceId::NIL,
-                Phase::RestoreMemory {
-                    id,
-                    at_unix_nanos: 30,
-                },
-            );
             assert!(matches!(
-                writer.submit(restore).await,
+                writer.submit(soft_forget(id)).await,
                 Err(WriterError::Conflict(_))
             ));
             let payload = WalPayload::decode(msg.records[0].kind, &msg.records[0].payload).unwrap();
@@ -270,16 +280,8 @@ mod tests {
         assert!(exists(&db, id));
         assert!(aid_exists(&db, id));
         assert_eq!(writer.redb_committed_watermark().load(), 0);
-        let restore = Write::single(
-            WriteId::new(),
-            SpaceId::NIL,
-            Phase::RestoreMemory {
-                id,
-                at_unix_nanos: 30,
-            },
-        );
         assert!(matches!(
-            timeout(WAIT, writer.submit(restore)).await.unwrap(),
+            timeout(WAIT, writer.submit(soft_forget(id))).await.unwrap(),
             Err(WriterError::Conflict(_))
         ));
         drop(fence);
@@ -325,19 +327,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn completed_restore_retry_returns_its_cached_ack_during_lifecycle_contention() {
+    async fn completed_forget_retry_returns_its_cached_ack_during_lifecycle_contention() {
         let dir = tempfile::tempdir().unwrap();
         let writer = writer(&dir);
         let id = MemoryId::pack(0, 11, 1);
         seed(&writer, id);
-        let write = Write::single(
-            WriteId::new(),
-            SpaceId::NIL,
-            Phase::RestoreMemory {
-                id,
-                at_unix_nanos: 30,
-            },
-        );
+        let write = soft_forget(id);
         let first = writer.submit(write.clone()).await.unwrap();
         let _reserved = writer
             .reserve_memory_lifecycle(std::iter::once(id))

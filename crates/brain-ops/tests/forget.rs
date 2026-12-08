@@ -294,22 +294,10 @@ async fn assert_hard_forgotten(fix: &Fixture, memory_id: u128) {
         matches!(err, OpError::NotFound { what: "memory", .. }),
         "{err:?}"
     );
-
-    let tombstoned_at = row.tombstoned_at_unix_nanos.unwrap();
-    let outcome = brain_ops::handle_admin_restore(
-        &fix.ctx,
-        brain_core::MemoryId::from(memory_id),
-        brain_metadata::system_schema::SYSTEM_SCHEMA_NAMESPACE,
-        1,
-        tombstoned_at,
-    )
-    .await
-    .unwrap();
-    assert_eq!(outcome, brain_ops::AdminRestoreOutcome::HardForgotten);
 }
 
 #[test]
-fn hard_forget_after_soft_erases_text_and_refuses_restore() {
+fn hard_forget_after_soft_erases_text() {
     run_in_glommio(|| async {
         let fix = build_fixture();
         let memory_id = encode(&fix, [90; 16], "erase after soft forget").await;
@@ -895,55 +883,6 @@ fn forget_txn_commit_waits_for_admission_and_replay_returns_cached_response() {
         assert!(!has_hype_vectors(&fix, buffered));
         assert_eq!(fix.ctx.hype_cleanup().failures(), failures_before);
         assert!(lexical_rx.is_empty());
-        holder
-    });
-    holder.join().unwrap();
-}
-
-#[test]
-fn restore_waits_for_forget_cleanup_and_reactivates_without_aids() {
-    let holder = run_in_glommio(|| async {
-        let (fix, lexical_rx) = build_default_fixture_with_lexical();
-        let memory_id = encode(&fix, [75; 16], "restore HyPE owner").await;
-        seed_hype_vectors(&fix, memory_id, 2);
-        drain_written(&lexical_rx);
-        let failures_before = fix.ctx.hype_cleanup().failures();
-        let (release, done, holder) = hold_aid_writer(&fix).await;
-
-        let forget = glommio::spawn_local(
-            dispatch_forget(fix.ctx.clone(), memory_id, [76; 16]).in_current_span(),
-        );
-        assert!(matches!(
-            lexical_rx.recv_async().await.unwrap(),
-            MemoryTextOp::Forget { id, .. } if id.raw() == memory_id
-        ));
-        let row = memory_row(&fix, memory_id);
-        assert!(!row.is_active());
-        let mut restore = std::pin::pin!(brain_ops::handle_admin_restore(
-            &fix.ctx,
-            brain_core::MemoryId::from(memory_id),
-            brain_metadata::system_schema::SYSTEM_SCHEMA_NAMESPACE,
-            1,
-            row.tombstoned_at_unix_nanos.unwrap(),
-        ));
-        let early_ack = futures_lite::future::race(async { Some(restore.as_mut().await) }, async {
-            glommio::timer::sleep(std::time::Duration::from_millis(50)).await;
-            None
-        })
-        .await;
-        assert!(early_ack.is_none());
-        assert!(!memory_row(&fix, memory_id).is_active());
-
-        release.send(()).unwrap();
-        assert!(done.await.unwrap());
-        forget.await;
-        assert_eq!(
-            restore.await.unwrap(),
-            brain_ops::AdminRestoreOutcome::Restored
-        );
-        assert!(memory_row(&fix, memory_id).is_active());
-        assert!(!has_hype_vectors(&fix, memory_id));
-        assert_eq!(fix.ctx.hype_cleanup().failures(), failures_before);
         holder
     });
     holder.join().unwrap();

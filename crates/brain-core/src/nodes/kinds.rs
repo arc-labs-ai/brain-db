@@ -84,6 +84,17 @@ impl StatementKind {
         !matches!(self, Self::Custom(_))
     }
 
+    /// True iff the kind is the one its byte decodes to. `Custom(0..=5)`
+    /// carries a built-in byte and is not canonical: it is stored and read
+    /// back as the built-in kind.
+    #[must_use]
+    pub const fn is_canonical(self) -> bool {
+        match self {
+            Self::Custom(b) => b >= Self::FIRST_CUSTOM_BYTE,
+            _ => true,
+        }
+    }
+
     /// The behavioral semantics for a *built-in* kind. Returns `None` for
     /// [`StatementKind::Custom`] — those resolve via the kind registry in
     /// `brain-metadata`, which has access to the user's declaration.
@@ -293,6 +304,18 @@ mod tests {
         assert_eq!(StatementKind::from_u8(255), StatementKind::Custom(255));
         assert!(StatementKind::Attribute.is_builtin());
         assert!(!StatementKind::Custom(7).is_builtin());
+    }
+
+    #[test]
+    fn statement_kind_is_canonical_iff_it_round_trips() {
+        for b in 0..=u8::MAX {
+            let custom = StatementKind::Custom(b);
+            assert_eq!(
+                custom.is_canonical(),
+                StatementKind::from_u8(custom.as_u8()) == custom
+            );
+            assert!(StatementKind::from_u8(b).is_canonical());
+        }
     }
 
     #[test]

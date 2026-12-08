@@ -1135,6 +1135,28 @@ pub fn predicate_id_by_qname(
     Ok(found)
 }
 
+/// The reserved predicate `brain:name` when the system schema declares it.
+/// A reserved name the system schema does not declare is `None`, even when an
+/// open-vocabulary write coined a row under it.
+///
+/// # Errors
+/// [`PredicateOpError::InvalidIdentifier`] for an invalid name, and storage
+/// failures.
+pub fn predicate_system_declared(
+    wtxn: &WriteTransaction,
+    name: &str,
+) -> Result<Option<PredicateId>, PredicateOpError> {
+    let scope = DeclScope::base(crate::system_schema::SYSTEM_SCHEMA_NAMESPACE);
+    let Some(id) = predicate_id_by_qname(wtxn, scope, name)? else {
+        return Ok(None);
+    };
+    let row = wtxn
+        .open_table(PREDICATES_TABLE)?
+        .get(&id.raw())?
+        .map(|g| g.value());
+    Ok(row.filter(|r| r.origin().is_schema_declared()).map(|_| id))
+}
+
 /// Point a fresh open-vocab qname at an already-interned predicate id,
 /// creating NO new `PREDICATES_TABLE` row and NO new embedding.
 ///

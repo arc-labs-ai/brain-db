@@ -7,7 +7,10 @@ use crate::{NamespaceUuid, SpaceIdentity};
 
 use super::super::kinds::WalRecordKind;
 use super::super::record::{Lsn, WalRecord, MAX_PAYLOAD};
-use super::{ForgetPayload, LinkPayload, Reader, SpaceEncodePayload, UnlinkPayload, WalPayload};
+use super::{
+    ForgetPayload, LinkPayload, Reader, RestorePayload, SpaceEncodePayload, UnlinkPayload,
+    WalPayload,
+};
 
 const MARKER: &[u8] = b"space-native-transaction\0";
 const SCHEMA: u8 = 2;
@@ -20,6 +23,85 @@ pub enum SpaceTransactionOperationPayload {
     Forget(ForgetPayload),
     Link(LinkPayload),
     Unlink(UnlinkPayload),
+    /// Reverses a soft FORGET of one memory of this space.
+    Restore(RestorePayload),
+    /// Puts the selected memories of this space back on its derivation queue.
+    Requeue(DerivationRequeuePayload),
+}
+
+/// Which memories of a space a derivation requeue selects. The apply decides
+/// membership against the generation as it stands at the record's LSN, so a
+/// replay selects the same memories.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DerivationRequeueSelector {
+    /// One memory of the space.
+    Memory(MemoryId),
+    /// Every memory of the space created at or after this instant.
+    CreatedSince { unix_nanos: u64 },
+    /// Every memory of the space.
+    All,
+}
+
+/// Requeue the selected memories of one space for derivation. Only an active
+/// memory that has no derivation receipt is queued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DerivationRequeuePayload {
+    pub namespace_id: NamespaceId,
+    pub space_id: SpaceId,
+    pub selector: DerivationRequeueSelector,
+}
+
+impl DerivationRequeuePayload {
+    const ENCODED_LEN: usize = 4 + 16 + 1 + 16;
+
+    fn encode_to_bytes(self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(Self::ENCODED_LEN);
+        bytes.extend_from_slice(&self.namespace_id.raw().to_le_bytes());
+        bytes.extend_from_slice(&<[u8; 16]>::from(self.space_id));
+        match self.selector {
+            DerivationRequeueSelector::Memory(memory_id) => {
+                bytes.push(0);
+                bytes.extend_from_slice(&memory_id.to_be_bytes());
+            }
+            DerivationRequeueSelector::CreatedSince { unix_nanos } => {
+                bytes.push(1);
+                bytes.extend_from_slice(&unix_nanos.to_le_bytes());
+            }
+            DerivationRequeueSelector::All => bytes.push(2),
+        }
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, SpaceTransactionPayloadError> {
+        let truncated = |_| SpaceTransactionPayloadError::Truncated;
+        let mut reader = Reader::new(bytes);
+        let namespace_id = NamespaceId::from(reader.u32_le().map_err(truncated)?);
+        let space_id = SpaceId::from(reader.array16().map_err(truncated)?);
+        let selector = match reader.u8().map_err(truncated)? {
+            0 => DerivationRequeueSelector::Memory(MemoryId::from_be_bytes(
+                reader.array16().map_err(truncated)?,
+            )),
+            1 => DerivationRequeueSelector::CreatedSince {
+                unix_nanos: reader.u64_le().map_err(truncated)?,
+            },
+            2 => DerivationRequeueSelector::All,
+            _ => {
+                return Err(SpaceTransactionPayloadError::Invalid(
+                    "unknown REQUEUE selector",
+                ))
+            }
+        };
+        if !reader.is_at_end() {
+            return Err(SpaceTransactionPayloadError::Invalid(
+                "trailing REQUEUE bytes",
+            ));
+        }
+        Ok(Self {
+            namespace_id,
+            space_id,
+            selector,
+        })
+    }
 }
 
 /// One operation and its native idempotency identity within a transaction.
@@ -54,6 +136,33 @@ impl SpaceTransactionOperation {
             request_hash,
             created_at_unix_nanos,
             SpaceTransactionOperationPayload::Forget(payload),
+        )
+    }
+
+    pub fn restore(
+        payload: RestorePayload,
+        request_hash: [u8; 32],
+        created_at_unix_nanos: u64,
+    ) -> Result<Self, SpaceTransactionPayloadError> {
+        Self::new(
+            payload.request_id,
+            request_hash,
+            created_at_unix_nanos,
+            SpaceTransactionOperationPayload::Restore(payload),
+        )
+    }
+
+    pub fn requeue(
+        payload: DerivationRequeuePayload,
+        request_id: RequestId,
+        request_hash: [u8; 32],
+        created_at_unix_nanos: u64,
+    ) -> Result<Self, SpaceTransactionPayloadError> {
+        Self::new(
+            request_id,
+            request_hash,
+            created_at_unix_nanos,
+            SpaceTransactionOperationPayload::Requeue(payload),
         )
     }
 
@@ -135,6 +244,8 @@ impl SpaceTransactionOperation {
             SpaceTransactionOperationPayload::Forget(payload) => payload.namespace_id,
             SpaceTransactionOperationPayload::Link(payload) => payload.namespace_id,
             SpaceTransactionOperationPayload::Unlink(payload) => payload.namespace_id,
+            SpaceTransactionOperationPayload::Restore(payload) => payload.namespace_id,
+            SpaceTransactionOperationPayload::Requeue(payload) => payload.namespace_id,
         }
     }
 
@@ -144,6 +255,8 @@ impl SpaceTransactionOperation {
             SpaceTransactionOperationPayload::Forget(payload) => payload.space_id,
             SpaceTransactionOperationPayload::Link(payload) => payload.space_id,
             SpaceTransactionOperationPayload::Unlink(payload) => payload.space_id,
+            SpaceTransactionOperationPayload::Restore(payload) => payload.space_id,
+            SpaceTransactionOperationPayload::Requeue(payload) => payload.space_id,
         }
     }
 
@@ -159,6 +272,10 @@ impl SpaceTransactionOperation {
             SpaceTransactionOperationPayload::Unlink(payload) => {
                 (3, WalPayload::Unlink(*payload).encode_to_bytes())
             }
+            SpaceTransactionOperationPayload::Restore(payload) => {
+                (4, WalPayload::RestoreMemory(*payload).encode_to_bytes())
+            }
+            SpaceTransactionOperationPayload::Requeue(payload) => (5, payload.encode_to_bytes()),
         };
         let mut bytes = Vec::with_capacity(1 + 16 + 32 + 8 + 4 + nested.len());
         bytes.push(tag);
@@ -244,6 +361,21 @@ impl SpaceTransactionOperation {
                 WalPayload::Unlink(payload) => SpaceTransactionOperationPayload::Unlink(payload),
                 _ => return Err(SpaceTransactionPayloadError::Invalid("bad UNLINK member")),
             },
+            4 => match WalPayload::decode(WalRecordKind::RestoreMemory, nested)
+                .map_err(|error| SpaceTransactionPayloadError::Nested(error.to_string()))?
+            {
+                WalPayload::RestoreMemory(payload) if payload.request_id == request_id => {
+                    SpaceTransactionOperationPayload::Restore(payload)
+                }
+                _ => {
+                    return Err(SpaceTransactionPayloadError::Invalid(
+                        "RESTORE wrapper differs from its nested request identity",
+                    ));
+                }
+            },
+            5 => {
+                SpaceTransactionOperationPayload::Requeue(DerivationRequeuePayload::decode(nested)?)
+            }
             _ => {
                 return Err(SpaceTransactionPayloadError::Invalid(
                     "unknown operation tag",
@@ -387,6 +519,34 @@ impl SpaceTransactionPayload {
                         return Err(SpaceTransactionPayloadError::Invalid(
                             "FORGET memory belongs to another namespace",
                         ));
+                    }
+                }
+                SpaceTransactionOperationPayload::Restore(payload) => {
+                    validate_operation_scope(
+                        payload.space_id,
+                        payload.namespace_id,
+                        identity.space(),
+                        local_namespace,
+                    )?;
+                    if payload.memory_id.namespace() != local_namespace {
+                        return Err(SpaceTransactionPayloadError::Invalid(
+                            "RESTORE memory belongs to another namespace",
+                        ));
+                    }
+                }
+                SpaceTransactionOperationPayload::Requeue(payload) => {
+                    validate_operation_scope(
+                        payload.space_id,
+                        payload.namespace_id,
+                        identity.space(),
+                        local_namespace,
+                    )?;
+                    if let DerivationRequeueSelector::Memory(memory_id) = payload.selector {
+                        if memory_id.namespace() != local_namespace {
+                            return Err(SpaceTransactionPayloadError::Invalid(
+                                "REQUEUE memory belongs to another namespace",
+                            ));
+                        }
                     }
                 }
                 SpaceTransactionOperationPayload::Link(payload) => {
@@ -619,7 +779,8 @@ pub enum SpaceTransactionPayloadError {
 mod tests {
     use super::*;
     use crate::wal::payload::{
-        EncodePayload, ForgetMode, ForgetPayload, ForgetReason, LinkPayload, UnlinkPayload,
+        EncodePayload, ForgetMode, ForgetPayload, ForgetReason, LinkPayload, RestorePayload,
+        UnlinkPayload,
     };
     use crate::wal::record::{DecodeOutcome, Lsn, WalRecord};
     use brain_core::{EdgeKind, EdgeKindRef, EdgeOrigin, MemoryId, RequestId};
@@ -814,6 +975,182 @@ mod tests {
         assert!(matches!(
             decoded.members()[3].payload(),
             SpaceTransactionOperationPayload::Forget(_)
+        ));
+    }
+
+    #[test]
+    fn space_txn_restore_member_round_trips_and_checks_its_scope() {
+        let identity = fixture_identity(2, 3);
+        let namespace = NamespaceId::from(7);
+        let memory = MemoryId::pack(namespace.raw(), 9, 1);
+        let restore = |memory_id: MemoryId, space_id: SpaceId, request: u8| RestorePayload {
+            memory_id,
+            request_id: RequestId::from([request; 16]),
+            space_id,
+            namespace_id: namespace,
+        };
+        let members = vec![
+            SpaceTransactionOperation::forget(
+                ForgetPayload {
+                    memory_id: memory,
+                    request_id: RequestId::from([0x31; 16]),
+                    space_id: identity.space(),
+                    namespace_id: namespace,
+                    mode: ForgetMode::Soft,
+                    reason: ForgetReason::ClientRequest,
+                },
+                [0xB1; 32],
+                301,
+            )
+            .unwrap(),
+            SpaceTransactionOperation::restore(
+                restore(memory, identity.space(), 0x32),
+                [0xB2; 32],
+                302,
+            )
+            .unwrap(),
+        ];
+        let transaction = SpaceTransactionPayload::new_group(
+            identity,
+            TxnId(Uuid::from_bytes([0x42; 16])),
+            302,
+            members,
+        )
+        .unwrap();
+        let mut record = transaction.wal_record();
+        record.lsn = Lsn(5);
+        let DecodeOutcome::Record {
+            record: decoded_record,
+            ..
+        } = WalRecord::decode_one(&record.encode()).unwrap()
+        else {
+            panic!("expected a complete transaction frame");
+        };
+        let decoded = SpaceTransactionPayload::decode(&decoded_record.payload).unwrap();
+        assert_eq!(decoded.members(), transaction.members());
+        let SpaceTransactionOperationPayload::Restore(restored) = decoded.members()[1].payload()
+        else {
+            panic!("expected the RESTORE member");
+        };
+        assert_eq!(restored.memory_id, memory);
+        assert_eq!(
+            decoded.members()[1].request_id(),
+            RequestId::from([0x32; 16])
+        );
+        assert_eq!(decoded.members()[1].created_at_unix_nanos(), 302);
+
+        let foreign_space = SpaceTransactionOperation::restore(
+            restore(memory, SpaceId::from([9; 16]), 0x33),
+            [0xB3; 32],
+            302,
+        )
+        .unwrap();
+        assert!(SpaceTransactionPayload::new_group(
+            identity,
+            TxnId(Uuid::from_bytes([0x43; 16])),
+            302,
+            vec![foreign_space],
+        )
+        .is_err());
+        let foreign_namespace = SpaceTransactionOperation::restore(
+            restore(MemoryId::pack(8, 9, 1), identity.space(), 0x34),
+            [0xB4; 32],
+            302,
+        )
+        .unwrap();
+        assert!(SpaceTransactionPayload::new_group(
+            identity,
+            TxnId(Uuid::from_bytes([0x44; 16])),
+            302,
+            vec![foreign_namespace],
+        )
+        .is_err());
+
+        let mut bytes = decoded.members()[1].encode_to_bytes();
+        bytes[1] ^= 0xFF;
+        assert!(matches!(
+            SpaceTransactionOperation::decode(&bytes),
+            Err(SpaceTransactionPayloadError::Invalid(
+                "RESTORE wrapper differs from its nested request identity"
+            ))
+        ));
+    }
+
+    #[test]
+    fn space_txn_requeue_member_round_trips_every_selector() {
+        let identity = fixture_identity(2, 3);
+        let namespace = NamespaceId::from(7);
+        let requeue = |selector| DerivationRequeuePayload {
+            namespace_id: namespace,
+            space_id: identity.space(),
+            selector,
+        };
+        let selectors = [
+            DerivationRequeueSelector::Memory(MemoryId::pack(namespace.raw(), 9, 1)),
+            DerivationRequeueSelector::CreatedSince { unix_nanos: 77 },
+            DerivationRequeueSelector::All,
+        ];
+        let members = selectors
+            .iter()
+            .enumerate()
+            .map(|(index, selector)| {
+                SpaceTransactionOperation::requeue(
+                    requeue(*selector),
+                    RequestId::from([0x50 + index as u8; 16]),
+                    [0xC0 + index as u8; 32],
+                    400 + index as u64,
+                )
+                .unwrap()
+            })
+            .collect();
+        let transaction = SpaceTransactionPayload::new_group(
+            identity,
+            TxnId(Uuid::from_bytes([0x45; 16])),
+            402,
+            members,
+        )
+        .unwrap();
+        let mut record = transaction.wal_record();
+        record.lsn = Lsn(6);
+        let DecodeOutcome::Record {
+            record: decoded_record,
+            ..
+        } = WalRecord::decode_one(&record.encode()).unwrap()
+        else {
+            panic!("expected a complete transaction frame");
+        };
+        let decoded = SpaceTransactionPayload::decode(&decoded_record.payload).unwrap();
+        assert_eq!(decoded.members(), transaction.members());
+        for (member, selector) in decoded.members().iter().zip(selectors) {
+            assert_eq!(
+                member.payload(),
+                &SpaceTransactionOperationPayload::Requeue(requeue(selector))
+            );
+        }
+
+        let foreign = SpaceTransactionOperation::requeue(
+            requeue(DerivationRequeueSelector::Memory(MemoryId::pack(8, 9, 1))),
+            RequestId::from([0x5F; 16]),
+            [0xCF; 32],
+            402,
+        )
+        .unwrap();
+        assert!(SpaceTransactionPayload::new_group(
+            identity,
+            TxnId(Uuid::from_bytes([0x46; 16])),
+            402,
+            vec![foreign],
+        )
+        .is_err());
+
+        let mut bytes = decoded.members()[2].encode_to_bytes();
+        let selector_at = bytes.len() - 1;
+        bytes[selector_at] = 9;
+        assert!(matches!(
+            SpaceTransactionOperation::decode(&bytes),
+            Err(SpaceTransactionPayloadError::Invalid(
+                "unknown REQUEUE selector"
+            ))
         ));
     }
 

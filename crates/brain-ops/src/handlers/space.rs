@@ -183,7 +183,7 @@ mod tests {
     use brain_embed::{Dispatcher, VECTOR_DIM};
     use brain_index::{IndexParams, SharedHnsw};
     use brain_metadata::tables::memory::{
-        flags, space_timeline_key, MemoryMetadata, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
+        space_timeline_key, MemoryMetadata, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
     };
     use brain_metadata::tables::session::{
         session_range_bounds, session_scope_range_bounds, SESSIONS_TABLE, SESSION_BY_SCOPE_TABLE,
@@ -864,65 +864,6 @@ mod tests {
         for id in ids {
             assert!(purge_memory_present(&store, id));
         }
-    }
-
-    #[tokio::test]
-    async fn delete_allows_queued_frame_reclaim_to_pass_while_restore_holds_admission() {
-        use crate::handlers::restore::{handle_admin_restore, AdminRestoreOutcome};
-        use redb::ReadableTable;
-
-        let (_dir, ctx, _metadata) = build_ctx();
-        let ctx = as_caller(&ctx, 1, "doomed");
-        handle_space_create(create_req(), &ctx)
-            .await
-            .expect("create");
-        let space = space_id(1, "doomed");
-        let store = tenant_store_of(&ctx, 1);
-        let [id, ..] = seed_purge_memories(&store, space);
-        let wtxn = store.write_txn().expect("write txn");
-        {
-            let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
-            let mut row = table.get(id.to_be_bytes()).unwrap().unwrap().value();
-            row.flags &= !flags::ACTIVE;
-            row.tombstoned_at_unix_nanos = Some(10);
-            table.insert(id.to_be_bytes(), row).unwrap();
-        }
-        wtxn.commit().expect("commit tombstone");
-
-        let writer = real_writer_handle(&ctx).expect("writer");
-        let namespace = NamespaceId::from(1);
-        let space = SpaceId::from(space);
-        let initial_pass = writer.frame_reclaim_pass(namespace, space).await;
-        let mut restore = std::pin::pin!(handle_admin_restore(&ctx, id, "ns1", 100, 20));
-        assert!(poll_once(restore.as_mut()).await.is_none());
-        drop(initial_pass);
-
-        let mut delete = std::pin::pin!(handle_space_delete(delete_req(), &ctx));
-        assert!(poll_once(delete.as_mut()).await.is_none());
-        let mut reclaim = std::pin::pin!(writer.frame_reclaim_pass(namespace, space));
-        let pass = poll_once(reclaim.as_mut())
-            .await
-            .expect("purge must wait for admission before taking the frame gate");
-        let mut queued_reclaim = std::pin::pin!(writer.frame_reclaim_pass(namespace, space));
-        assert!(poll_once(queued_reclaim.as_mut()).await.is_none());
-        assert!(poll_once(restore.as_mut()).await.is_none());
-        assert!(poll_once(delete.as_mut()).await.is_none());
-        drop(pass);
-        let queued_pass = poll_once(queued_reclaim.as_mut())
-            .await
-            .expect("queued frame reclaim gets the gate before RESTORE");
-        assert!(poll_once(restore.as_mut()).await.is_none());
-        drop(queued_pass);
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            assert_eq!(
-                restore.await.expect("restore"),
-                AdminRestoreOutcome::Restored
-            );
-            assert!(delete.await.expect("delete").existed);
-        })
-        .await
-        .expect("restore and purge finish after frame reclaim");
     }
 
     /// Repeating a delete reports that the already-removed space is absent.

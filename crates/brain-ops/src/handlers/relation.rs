@@ -34,6 +34,7 @@ use brain_metadata::relation::types::{
     relation_types_active_for_schema, relation_types_active_for_schema_wtxn,
 };
 use brain_metadata::schema::store::{schema_active, schema_active_wtxn};
+use brain_metadata::tables::entity_mention::EntityKeys;
 use brain_metadata::DeclScope;
 use brain_planner::WriterError;
 use brain_protocol::envelope::response::EventType;
@@ -65,12 +66,9 @@ const LIST_LIMIT_MAX: u32 = 1000;
 const TRAVERSE_MAX_NODES: u32 = 1000;
 
 /// Whether relation `id`'s sidecar row belongs to the caller's
-/// `(namespace, space)` scope. `relation_get` returns a brain-core
-/// `Relation` with the scope dropped, so the tenant wall is enforced
-/// here by re-reading the sidecar's `namespace_id` / `space_id_bytes`.
-/// Fail-closed: a missing row or read error denies.
+/// `(namespace, space)` scope, read in its own transaction of the namespace
+/// store.
 fn relation_id_in_caller_scope(ctx: &OpsContext, id: RelationId) -> bool {
-    use brain_metadata::tables::relation::{RelationMetadata, RELATION_METADATA_TABLE};
     let Ok(rtxn) = ctx
         .executor
         .tenant_store()
@@ -78,17 +76,31 @@ fn relation_id_in_caller_scope(ctx: &OpsContext, id: RelationId) -> bool {
     else {
         return false;
     };
+    relation_id_in_scope(&rtxn, caller_scope(ctx), id)
+}
+
+/// Whether relation `id`'s sidecar row belongs to `scope`. `relation_get`
+/// returns a brain-core `Relation` with the scope dropped, so the tenant wall
+/// is enforced here by re-reading the sidecar's `namespace_id` /
+/// `space_id_bytes`. Fail-closed: a missing row or read error denies.
+fn relation_id_in_scope(
+    rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
+    id: RelationId,
+) -> bool {
+    use brain_metadata::tables::relation::{RelationMetadata, RELATION_METADATA_TABLE};
     let Ok(t) = rtxn.open_table(RELATION_METADATA_TABLE) else {
         return false;
     };
     let row: Option<RelationMetadata> = t.get(&id.to_bytes()).ok().flatten().map(|g| g.value());
-    match row {
-        Some(m) => {
-            m.namespace_id == ctx.executor.caller_namespace.raw()
-                && m.space_id_bytes == <[u8; 16]>::from(ctx.executor.caller_space)
-        }
-        None => false,
-    }
+    row.is_some_and(|m| {
+        m.namespace_id == scope.namespace_id && m.space_id_bytes == scope.space_id_bytes
+    })
+}
+
+/// The caller's `(namespace, space)`.
+fn caller_scope(ctx: &OpsContext) -> brain_metadata::RowScope {
+    brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space)
 }
 
 // Upper bound on the `relation_types` filter of a traverse request. Each
@@ -105,7 +117,7 @@ pub async fn handle_relation_create(
     req: RelationCreateRequest,
     ctx: &OpsContext,
 ) -> Result<RelationCreateResponse, OpError> {
-    let interval = validate_relation_create_request(&req)?;
+    let interval = relation_create_interval(&req)?;
     let now = now_unix_nanos();
     let (namespace, name) = split_qname(&req.relation_type)?;
 
@@ -262,37 +274,51 @@ pub async fn handle_relation_get(
     req: RelationGetRequest,
     ctx: &OpsContext,
 ) -> Result<RelationGetResponse, OpError> {
-    let id = RelationId::from(req.relation_id);
-
     let store = ctx.executor.tenant_store()?;
+    let keys = store.entity_keys()?;
     let rtxn = store
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
+    relation_get_in(&rtxn, caller_scope(ctx), keys, req)
+}
+
+/// RELATION_GET of one store's read transaction, walled to `scope`, with the
+/// relation's properties opened under `keys`. `follow_supersession` answers
+/// with the head of the relation's supersession chain.
+///
+/// # Errors
+/// NotFound for an absent relation and for one another `(namespace, space)`
+/// owns; PermanentFault for properties that do not open or a dangling chain;
+/// SupersessionChainCycle for a chain over its hop cap.
+pub fn relation_get_in(
+    rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
+    keys: &dyn EntityKeys,
+    req: RelationGetRequest,
+) -> Result<RelationGetResponse, OpError> {
+    let id = RelationId::from(req.relation_id);
 
     let (id, returned_via_supersession) = if req.follow_supersession {
-        if !relation_id_in_caller_scope(ctx, id) {
+        if !relation_id_in_scope(rtxn, scope, id) {
             return Err(map_relation_op_error(RelationOpError::NotFound(id)));
         }
-        let start = relation_get(&rtxn, id)
+        let start = relation_get(rtxn, id)
             .map_err(map_relation_op_error)?
             .ok_or_else(|| map_relation_op_error(RelationOpError::NotFound(id)))?;
-        let (head, followed) = resolve_supersession_head(&rtxn, id, start)?;
+        let (head, followed) = resolve_supersession_head(rtxn, id, start)?;
         (head.id, followed)
     } else {
         (id, false)
     };
 
-    let scope =
-        brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
-    let keys = store.entity_keys()?;
-    let mut current = relation_get_with_properties(&rtxn, scope, id, keys)
+    let mut current = relation_get_with_properties(rtxn, scope, id, keys)
         .map_err(|err| match err {
             RelationOpError::Properties(cause) => OpError::PermanentFault(cause.to_string()),
             other => map_relation_op_error(other),
         })?
         .ok_or_else(|| map_relation_op_error(RelationOpError::NotFound(id)))?;
     let properties = std::mem::take(&mut current.properties_blob);
-    let mut view = project_view(&rtxn, &mut RelationTypeQnames::new(), &current);
+    let mut view = project_view(rtxn, &mut RelationTypeQnames::new(), &current);
     view.properties_blob = properties;
     Ok(RelationGetResponse {
         relation: view,
@@ -308,7 +334,7 @@ pub async fn handle_relation_supersede(
     req: RelationSupersedeRequest,
     ctx: &OpsContext,
 ) -> Result<RelationSupersedeResponse, OpError> {
-    let interval = validate_relation_create_request(&req.new_relation)?;
+    let interval = relation_create_interval(&req.new_relation)?;
 
     let old_id = RelationId::from(req.old_relation_id);
     let now = now_unix_nanos();
@@ -550,12 +576,43 @@ pub async fn handle_relation_list_from(
     req: RelationListFromRequest,
     ctx: &OpsContext,
 ) -> Result<RelationListFromResponseFrame, OpError> {
+    let rtxn = ctx
+        .executor
+        .tenant_store()?
+        .read_txn()
+        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
+    relation_list_from(&rtxn, caller_scope(ctx), req)
+}
+
+/// RELATION_LIST_FROM of one store's read transaction: one keyset page of
+/// `scope`'s relations leaving `from_entity`. Relation lists carry no names,
+/// so `keys` is not read.
+///
+/// # Errors
+/// InvalidRequest for a time bound, a limit outside `1..=1000`, a malformed
+/// type filter, or a cursor that is stale or minted for another scope;
+/// RelationTypeNotInSchema for an undeclared type under an active schema.
+pub fn relation_list_from_in(
+    rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
+    _keys: &dyn EntityKeys,
+    req: RelationListFromRequest,
+) -> Result<RelationListFromResponseFrame, OpError> {
+    relation_list_from(rtxn, scope, req)
+}
+
+fn relation_list_from(
+    rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
+    req: RelationListFromRequest,
+) -> Result<RelationListFromResponseFrame, OpError> {
     validate_relation_list_time_bounds(
         req.time_range_start_unix_nanos,
         req.time_range_end_unix_nanos,
     )?;
     let (items, count, next_cursor) = run_list(
-        ctx,
+        rtxn,
+        scope,
         EntityId::from(req.from_entity),
         &req.relation_type_filter,
         req.include_superseded,
@@ -576,12 +633,41 @@ pub async fn handle_relation_list_to(
     req: RelationListToRequest,
     ctx: &OpsContext,
 ) -> Result<RelationListToResponseFrame, OpError> {
+    let rtxn = ctx
+        .executor
+        .tenant_store()?
+        .read_txn()
+        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
+    relation_list_to(&rtxn, caller_scope(ctx), req)
+}
+
+/// RELATION_LIST_TO of one store's read transaction: one keyset page of
+/// `scope`'s relations arriving at `to_entity`. Relation lists carry no
+/// names, so `keys` is not read.
+///
+/// # Errors
+/// As [`relation_list_from_in`].
+pub fn relation_list_to_in(
+    rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
+    _keys: &dyn EntityKeys,
+    req: RelationListToRequest,
+) -> Result<RelationListToResponseFrame, OpError> {
+    relation_list_to(rtxn, scope, req)
+}
+
+fn relation_list_to(
+    rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
+    req: RelationListToRequest,
+) -> Result<RelationListToResponseFrame, OpError> {
     validate_relation_list_time_bounds(
         req.time_range_start_unix_nanos,
         req.time_range_end_unix_nanos,
     )?;
     let (items, count, next_cursor) = run_list(
-        ctx,
+        rtxn,
+        scope,
         EntityId::from(req.to_entity),
         &req.relation_type_filter,
         req.include_superseded,
@@ -600,7 +686,8 @@ pub async fn handle_relation_list_to(
 
 #[allow(clippy::too_many_arguments)]
 fn run_list(
-    ctx: &OpsContext,
+    rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
     entity: EntityId,
     type_filter: &str,
     include_superseded: bool,
@@ -612,8 +699,6 @@ fn run_list(
     if limit == 0 || limit > LIST_LIMIT_MAX {
         return Err(OpError::InvalidRequest("limit must be in 1..=1000".into()));
     }
-    let scope =
-        brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
     let filter_sig = relation_list_filter_signature(
         type_filter,
         include_superseded,
@@ -621,13 +706,7 @@ fn run_list(
         from_side,
     );
     let resume_key = decode_relation_cursor(cursor, scope, &filter_sig)?;
-    let caller_space: [u8; 16] = ctx.executor.caller_space.into();
-
-    let rtxn = ctx
-        .executor
-        .tenant_store()?
-        .read_txn()
-        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
+    let caller_space = scope.space_id_bytes;
 
     let relation_type = if type_filter.is_empty() {
         None
@@ -637,9 +716,9 @@ fn run_list(
         // Schema-strict: unknown qname → PredicateNotInSchema-style
         // error. Schemaless: short-circuit with empty result set (no
         // matching rows are possible).
-        let active_version = schema_active(&rtxn, DeclScope::space(ns, caller_space))
+        let active_version = schema_active(rtxn, DeclScope::space(ns, caller_space))
             .map_err(|e| OpError::Internal(format!("schema_active: {e}")))?;
-        match relation_type_lookup_by_qname(&rtxn, DeclScope::space(ns, caller_space), name)
+        match relation_type_lookup_by_qname(rtxn, DeclScope::space(ns, caller_space), name)
             .map_err(OpError::from)?
         {
             Some(rt) => Some(rt.id),
@@ -670,7 +749,7 @@ fn run_list(
     // 1000 are reachable and each page costs one page's worth of scan.
     let page = if from_side {
         relation_list_from_page(
-            &rtxn,
+            rtxn,
             scope,
             entity,
             &filter,
@@ -680,7 +759,7 @@ fn run_list(
         )
     } else {
         relation_list_to_page(
-            &rtxn,
+            rtxn,
             scope,
             entity,
             &filter,
@@ -694,7 +773,7 @@ fn run_list(
     let mut qnames = RelationTypeQnames::new();
     let mut out = Vec::with_capacity(page.rows.len());
     for r in &page.rows {
-        out.push(project_view(&rtxn, &mut qnames, r));
+        out.push(project_view(rtxn, &mut qnames, r));
     }
     let count = out.len() as u32;
     let next_cursor = match (page.has_more, page.last_key) {
@@ -788,6 +867,36 @@ pub async fn handle_relation_traverse(
     req: RelationTraverseRequest,
     ctx: &OpsContext,
 ) -> Result<RelationTraverseResponseFrame, OpError> {
+    let rtxn = ctx
+        .executor
+        .tenant_store()?
+        .read_txn()
+        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
+    relation_traverse(&rtxn, caller_scope(ctx), req)
+}
+
+/// RELATION_TRAVERSE of one store's read transaction: the paths from
+/// `start_entity` over `scope`'s current relations, bounded by depth and
+/// node count. Paths carry no names, so `keys` is not read.
+///
+/// # Errors
+/// InvalidRequest for a time anchor, a depth, node count, filter size or
+/// direction out of range, or a malformed type; RelationTypeNotInSchema for
+/// an undeclared type under an active schema.
+pub fn relation_traverse_in(
+    rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
+    _keys: &dyn EntityKeys,
+    req: RelationTraverseRequest,
+) -> Result<RelationTraverseResponseFrame, OpError> {
+    relation_traverse(rtxn, scope, req)
+}
+
+fn relation_traverse(
+    rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
+    req: RelationTraverseRequest,
+) -> Result<RelationTraverseResponseFrame, OpError> {
     validate_relation_traverse_time(&req)?;
     if req.max_depth == 0 || req.max_depth > MAX_DEPTH as u32 {
         return Err(OpError::InvalidRequest(format!(
@@ -815,12 +924,7 @@ pub async fn handle_relation_traverse(
         }
     };
 
-    let caller_space: [u8; 16] = ctx.executor.caller_space.into();
-    let rtxn = ctx
-        .executor
-        .tenant_store()?
-        .read_txn()
-        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
+    let caller_space = scope.space_id_bytes;
 
     // Resolve type qnames → ids. Same dispatch as LIST: schemaless
     // unknown qnames just contribute zero matches; schema-strict
@@ -829,9 +933,9 @@ pub async fn handle_relation_traverse(
     for qname in &req.relation_types {
         validate_qname(qname)?;
         let (ns, name) = split_qname(qname)?;
-        let active_version = schema_active(&rtxn, DeclScope::space(ns, caller_space))
+        let active_version = schema_active(rtxn, DeclScope::space(ns, caller_space))
             .map_err(|e| OpError::Internal(format!("schema_active: {e}")))?;
-        match relation_type_lookup_by_qname(&rtxn, DeclScope::space(ns, caller_space), name)
+        match relation_type_lookup_by_qname(rtxn, DeclScope::space(ns, caller_space), name)
             .map_err(OpError::from)?
         {
             Some(rt) => type_ids.push(rt.id),
@@ -854,8 +958,8 @@ pub async fn handle_relation_traverse(
         current_only: !req.include_superseded,
     };
     let paths = traverse(
-        &rtxn,
-        brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space),
+        rtxn,
+        scope,
         EntityId::from(req.start_entity),
         &type_ids,
         direction,
@@ -879,7 +983,7 @@ pub async fn handle_relation_traverse(
         }
         let mut steps = Vec::with_capacity(p.steps.len());
         for s in p.steps {
-            let qname = qnames.resolve(&rtxn, s.relation_type);
+            let qname = qnames.resolve(rtxn, s.relation_type);
             steps.push(TraversalStepWire {
                 relation_id: s.relation_id.to_bytes(),
                 from: s.from.to_bytes(),
@@ -984,9 +1088,19 @@ fn validate_qname(q: &str) -> Result<(), OpError> {
     Ok(())
 }
 
-fn validate_relation_create_request(
-    req: &RelationCreateRequest,
-) -> Result<ValidityInterval, OpError> {
+/// The request-shape checks of a RELATION_CREATE, made before any store is
+/// read: a `namespace:name` relation type within its byte cap, a confidence
+/// in `[0, 1]`, a properties blob within its byte cap, and a validity
+/// interval that does not end before it starts.
+///
+/// # Errors
+/// `InvalidRequest` or `InvalidField` naming the offending field.
+pub fn validate_relation_create_request(req: &RelationCreateRequest) -> Result<(), OpError> {
+    relation_create_interval(req).map(|_| ())
+}
+
+/// The validity interval of a well-formed RELATION_CREATE.
+fn relation_create_interval(req: &RelationCreateRequest) -> Result<ValidityInterval, OpError> {
     validate_qname(&req.relation_type)?;
     if req.confidence.is_nan() || !(0.0..=1.0).contains(&req.confidence) {
         return Err(OpError::InvalidRequest(

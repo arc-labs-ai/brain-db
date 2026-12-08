@@ -62,9 +62,9 @@ use crate::context::WorkerContext;
 use crate::error::WorkerError;
 use crate::worker::Worker;
 
-/// — default 7-day FORGET grace window. Configurable per
-/// worker via [`SlotReclamationWorker::with_grace_period`].
-pub const DEFAULT_FORGET_GRACE: Duration = Duration::from_secs(7 * 24 * 3600);
+/// The default FORGET grace window, the one a restore honours. Configurable
+/// per worker via [`SlotReclamationWorker::with_grace_period`].
+pub const DEFAULT_FORGET_GRACE: Duration = brain_metadata::cascade::FORGET_GRACE;
 
 pub struct SlotReclamationWorker {
     config: WorkerConfig,

@@ -106,7 +106,7 @@ Non-admin registry ops, scoped to the caller's `(namespace, space)` and `act_as`
 | 0x0075 | `SESSION_DELETE_REQ` | C → S | Remove a session's memories + graph rows (soft by default) |
 | 0x00F5 | `SESSION_DELETE_RESP` | S → C | Delete ack (`existed`, `memories_forgotten`) |
 
-Sessions are created only through tenant-facing operations, explicitly by `SESSION_CREATE` or lazily by the first write that names the session. No operation renames a session. Spaces are also created lazily on first write. Explicit creation provisions metadata ahead of that write.
+Sessions are created only through tenant-facing operations, explicitly by `SESSION_CREATE` or lazily by the first write that names the session. No operation renames a session. Spaces are created only by `SPACE_CREATE`, which must precede any memory read or write in the space; a read or write in a space never created is refused with `InvalidArgument` (code 64, `0x0040`) and the message "space not found".
 
 ### 1.6b Tenant LLM provider credentials
 

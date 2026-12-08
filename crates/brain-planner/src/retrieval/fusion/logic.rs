@@ -14,6 +14,7 @@
 //!
 //! A lane's own score magnitude is discarded: only its rank enters the sum.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use brain_index::{RankedItem, RankedItemId};
@@ -35,6 +36,60 @@ pub struct FusedItem {
     /// scored it. `None` means RRF-only — `fused_score` is the rank
     /// key. When `Some`, the list was re-sorted by this score.
     pub rerank_score: Option<f32>,
+}
+
+impl FusedItem {
+    /// The semantic lane's cosine for this item; `None` when the semantic
+    /// lane did not score it.
+    #[must_use]
+    pub fn semantic_cosine(&self) -> Option<f32> {
+        self.contributing
+            .iter()
+            .find(|c| matches!(c.retriever, Retriever::Semantic))
+            .map(|c| c.raw_score)
+    }
+
+    /// This item's place in a best-first order keyed on `score`.
+    #[must_use]
+    pub fn recall_rank(&self, score: f64) -> RecallRank<[u8; 17]> {
+        RecallRank::new(score, self.semantic_cosine(), id_sort_key(&self.id))
+    }
+}
+
+/// The key a final recall order is decided on: the ranking score, then the
+/// semantic cosine, then the id.
+///
+/// Equal scores put the higher semantic cosine first, and a hit the semantic
+/// lane did not score after every hit it did; equal cosines fall back to the
+/// ascending id, so the order is deterministic.
+#[derive(Debug, Clone, Copy)]
+pub struct RecallRank<I> {
+    score: f64,
+    cosine: Option<f32>,
+    id: I,
+}
+
+impl<I: Ord> RecallRank<I> {
+    #[must_use]
+    pub fn new(score: f64, cosine: Option<f32>, id: I) -> Self {
+        Self { score, cosine, id }
+    }
+
+    /// `Less` when `self` ranks ahead of `other`.
+    #[must_use]
+    pub fn best_first(&self, other: &Self) -> Ordering {
+        other
+            .score
+            .partial_cmp(&self.score)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| match (self.cosine, other.cosine) {
+                (Some(left), Some(right)) => right.total_cmp(&left),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            })
+            .then_with(|| self.id.cmp(&other.id))
+    }
 }
 
 /// Per-retriever contribution to a fused item — surfaces in
@@ -66,9 +121,7 @@ pub struct RetrieverContribution {
 /// or the profile asked for. Only the semantic, lexical and graph
 /// weights are read here.
 ///
-/// Returns a `Vec<FusedItem>` sorted by `fused_score`
-/// descending; ties broken by `(id-discriminant, id-bytes)`
-/// ascending for deterministic output.
+/// Returns a `Vec<FusedItem>` in [`RecallRank`] order on `fused_score`.
 #[must_use]
 pub fn fuse_rrf(
     outputs: &[(Retriever, Vec<RankedItem>)],
@@ -111,16 +164,13 @@ fn weight_for(r: Retriever, w: &PerRetrieverWeights) -> f32 {
     }
 }
 
-/// Re-sort a fused list by `fused_score` descending, breaking ties by
-/// the same deterministic id key the fusion stage uses. Exposed so a
-/// post-fusion scoring pass (e.g. the recency boost) can re-establish
-/// the canonical order after mutating `fused_score`.
+/// Sort a fused list into [`RecallRank`] order on `fused_score`. A
+/// post-fusion scoring pass (e.g. the recency boost) calls this to
+/// re-establish the canonical order after mutating `fused_score`.
 pub fn sort_by_fused_score(items: &mut [FusedItem]) {
     items.sort_by(|a, b| {
-        b.fused_score
-            .partial_cmp(&a.fused_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| id_sort_key(&a.id).cmp(&id_sort_key(&b.id)))
+        a.recall_rank(a.fused_score)
+            .best_first(&b.recall_rank(b.fused_score))
     });
 }
 

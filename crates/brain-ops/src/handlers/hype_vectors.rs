@@ -273,7 +273,7 @@ mod tests {
     use tracing::span::{Attributes, Id, Record};
     use tracing::{Event, Level, Metadata, Subscriber};
 
-    use crate::apply::memory::{apply_restore_memory, apply_tombstone_memory};
+    use crate::apply::memory::apply_tombstone_memory;
     use crate::write::phase::TombstoneMode;
     use crate::write::{Phase, TombstoneTarget, Write, WriteId};
 
@@ -338,8 +338,8 @@ mod tests {
         txn.commit().unwrap();
     }
 
-    fn seed_forgotten(metadata: &MetadataDb, id: MemoryId) {
-        let row = MemoryMetadata::new_active(
+    fn active_row(id: MemoryId) -> MemoryMetadata {
+        MemoryMetadata::new_active(
             id,
             id.namespace(),
             SpaceId::NIL,
@@ -353,8 +353,11 @@ mod tests {
             0.5,
             0,
             1,
-        );
-        write_memory(metadata, &row);
+        )
+    }
+
+    fn seed_forgotten(metadata: &MetadataDb, id: MemoryId) {
+        write_memory(metadata, &active_row(id));
         let phase = Phase::Tombstone {
             target: TombstoneTarget::Memory {
                 id,
@@ -480,15 +483,7 @@ mod tests {
                 .await
                 .is_none());
 
-            let phase = Phase::RestoreMemory {
-                id,
-                at_unix_nanos: 11,
-            };
-            let write = Write::single(WriteId::new(), SpaceId::NIL, phase.clone())
-                .with_namespace(id.namespace());
-            let txn = metadata.write_txn().unwrap();
-            apply_restore_memory(&txn, &phase, &write).unwrap();
-            txn.commit().unwrap();
+            write_memory(&metadata, &active_row(id));
             drop(fence);
 
             delete.await.unwrap();

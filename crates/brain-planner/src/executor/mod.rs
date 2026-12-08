@@ -34,7 +34,8 @@ pub use resident_space_directory::{
 pub use resident_space_records::{
     ClaimOutcome, ClosedSpaceRecords, DrainingSpaceRecords, ExactRecallInputs, ExactRecallMetrics,
     ExactRecallOutput, RecallLaneMetrics, RecordsFrontier, RecordsPhaseSnapshot,
-    ResidentMemoryLifecycle, ResidentSpaceRecords, ResidentSpaceRecordsError, ResidentSpaceUse,
+    ResidentMemoryLifecycle, ResidentSpaceRead, ResidentSpaceRecords, ResidentSpaceRecordsError,
+    ResidentSpaceUse, ResidentSpaceWrite,
 };
 pub use result::{
     DerivedInference, EncodeResult, EvidenceItem, ForgetResult, InferenceKind, InferenceStep,
@@ -50,8 +51,10 @@ pub use space_store_budget::{
     SpaceStoreResource,
 };
 pub use space_use_permit::{
-    SpaceUseAdmission, SpaceUseDrain, SpaceUseDrained, SpaceUseGate, SpaceUsePermit,
-    SpaceUsePermitError, SpaceUseState,
+    SpaceAccessAdmission, SpaceAccessDrain, SpaceAccessDrained, SpaceAccessError, SpaceAccessGate,
+    SpaceAccessState, SpaceReadCapacity, SpaceReadPermit, SpaceUseAdmission, SpaceUseDrain,
+    SpaceUseDrained, SpaceUseGate, SpaceUsePermit, SpaceUsePermitError, SpaceUseState,
+    SpaceWritePermit,
 };
 pub use writer::{
     EdgeOutcome, EncodeOp, EncodeOpEdge, ForgetOp, ForgetOutcome, LinkOp, UnlinkOp, WriterError,

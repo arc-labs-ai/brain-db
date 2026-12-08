@@ -8,13 +8,15 @@
 //! full server: connection listener + admin + shards.
 //!
 //! Sequence:
-//!   1. `start_in(dir, 1)` — a full server on a persistent data dir.
-//!   2. Handshake + ENCODE several memories; collect the acknowledged ids.
+//!   1. `start_with_real_keystore(dir)` — a full one-shard server on a
+//!      persistent data dir and its real key material.
+//!   2. Handshake, SPACE_CREATE the key's space, then ENCODE several memories;
+//!      collect the acknowledged ids.
 //!   3. `Server::stop()` — the graceful drain (signal → listener/admin exit →
 //!      shard channels close → in-shard drain: scheduler → WAL flush → arena
 //!      msync → joiner returns).
-//!   4. `start_in(dir, 1)` again — a brand-new server binds the same dir and
-//!      replays the WAL / reseeds from the arena.
+//!   4. `start_with_real_keystore(dir)` again — a brand-new server binds the
+//!      same dir and replays the WAL / reseeds from the arena.
 //!   5. RECALL each memory's text and assert its id comes back.
 //!
 //! With the harness's zero-vector stub dispatcher, semantic ranking is
@@ -28,7 +30,7 @@ use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
 use brain_protocol::envelope::request::{
-    EncodeRequest, MemoryInspectRequest, RecallRequest, RequestBody,
+    EncodeRequest, MemoryInspectRequest, RecallRequest, RequestBody, SpaceCreateRequest,
 };
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::shared::enums::ErrorCategoryWire;
@@ -41,9 +43,13 @@ use brain_server::config;
 
 mod support_harness;
 
-use support_harness::start_in;
+use support_harness::start_with_real_keystore;
 
 const FLAG_EOS: u8 = 1 << 7;
+const OWNER_BUSY_MAX_RETRIES: u32 = 400;
+const OWNER_BUSY_BACKOFF_CAP: std::time::Duration = std::time::Duration::from_millis(100);
+/// Even, so a resent request keeps an odd (client-initiated) stream id.
+const OWNER_BUSY_STREAM_STEP: u32 = 1_000_000;
 
 async fn read_one_frame<S>(stream: &mut S) -> Frame
 where
@@ -72,7 +78,7 @@ async fn send_frame(client: &mut TcpStream, frame: Frame) {
     client.flush().await.expect("flush");
 }
 
-async fn round_trip(
+async fn round_trip_once(
     client: &mut TcpStream,
     stream_id: u32,
     req: RequestBody,
@@ -91,6 +97,33 @@ async fn round_trip(
     )
     .expect("decode resp");
     (resp_opcode, body)
+}
+
+/// One request, resent while the space owner answers Overloaded: the owner
+/// serves one operation at a time and asks the client to retry. Each resend
+/// takes a fresh odd stream id above every id these tests assign.
+async fn round_trip(
+    client: &mut TcpStream,
+    stream_id: u32,
+    req: RequestBody,
+) -> (u16, ResponseBody) {
+    let mut attempt_stream_id = stream_id;
+    for _ in 0..OWNER_BUSY_MAX_RETRIES {
+        match round_trip_once(client, attempt_stream_id, req.clone()).await {
+            (opcode, ResponseBody::Error(error))
+                if opcode == Opcode::Error.as_u16()
+                    && error.code
+                        == brain_protocol::shared::enums::ErrorCodeWire::Overloaded as u16 =>
+            {
+                let hint =
+                    std::time::Duration::from_millis(error.retry_after_ms.unwrap_or(50).into());
+                tokio::time::sleep(hint.min(OWNER_BUSY_BACKOFF_CAP)).await;
+                attempt_stream_id += OWNER_BUSY_STREAM_STEP;
+            }
+            answer => return answer,
+        }
+    }
+    panic!("the space owner stayed busy through {OWNER_BUSY_MAX_RETRIES} retries");
 }
 
 async fn handshake(client: &mut TcpStream, token: &[u8]) {
@@ -133,6 +166,37 @@ async fn handshake(client: &mut TcpStream, token: &[u8]) {
     .await;
     let auth_ok = read_one_frame(client).await;
     assert_eq!(auth_ok.header.opcode_u16(), Opcode::AuthOk.as_u16());
+}
+
+/// Send one ENCODE on `stream_id` without reading its response.
+async fn send_encode(client: &mut TcpStream, stream_id: u32, req: EncodeRequest) {
+    let frame = Frame::new(
+        Opcode::EncodeReq.as_u16(),
+        FLAG_EOS,
+        stream_id,
+        RequestBody::Encode(req).encode(),
+    );
+    send_frame(client, frame).await;
+}
+
+/// Create the key's space: every memory operation requires a created space,
+/// and the space survives a restart like any other committed state.
+async fn create_space(client: &mut TcpStream) {
+    let response = round_trip(
+        client,
+        99,
+        RequestBody::SpaceCreate(SpaceCreateRequest {
+            metadata: None,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(&response, (opcode, ResponseBody::SpaceCreate(created))
+            if *opcode == Opcode::SpaceCreateResp.as_u16() && created.created),
+        "SPACE_CREATE failed: {response:?}"
+    );
 }
 
 /// ENCODE `text`, requiring success, and return the acknowledged (durable)
@@ -277,7 +341,7 @@ async fn acknowledged_writes_survive_graceful_shutdown_and_restart() {
     // --- Server instance 1: encode + graceful shutdown ---
     let mut ids = Vec::new();
     {
-        let server = start_in(dir.path(), 1).await;
+        let server = start_with_real_keystore(dir.path()).await;
         let mut client = TcpStream::connect(server.data_plane_addr)
             .await
             .expect("connect 1");
@@ -286,6 +350,7 @@ async fn acknowledged_writes_survive_graceful_shutdown_and_restart() {
             &server.mint("test", space_id, brain_metadata::api_keys::bits::FULL),
         )
         .await;
+        create_space(&mut client).await;
 
         for (i, text) in memories.iter().enumerate() {
             // Client-initiated streams must be odd.
@@ -301,7 +366,7 @@ async fn acknowledged_writes_survive_graceful_shutdown_and_restart() {
 
     // --- Server instance 2: same dir, must recover every write ---
     {
-        let server = start_in(dir.path(), 1).await;
+        let server = start_with_real_keystore(dir.path()).await;
         let mut client = TcpStream::connect(server.data_plane_addr)
             .await
             .expect("connect 2");
@@ -361,7 +426,7 @@ async fn graceful_shutdown_with_no_writes_restarts_clean() {
     let space_id = *uuid::Uuid::now_v7().as_bytes();
 
     {
-        let server = start_in(dir.path(), 1).await;
+        let server = start_with_real_keystore(dir.path()).await;
         let mut client = TcpStream::connect(server.data_plane_addr)
             .await
             .expect("connect 1");
@@ -370,12 +435,13 @@ async fn graceful_shutdown_with_no_writes_restarts_clean() {
             &server.mint("test", space_id, brain_metadata::api_keys::bits::FULL),
         )
         .await;
+        create_space(&mut client).await;
         drop(client);
         server.stop().await;
     }
 
     {
-        let server = start_in(dir.path(), 1).await;
+        let server = start_with_real_keystore(dir.path()).await;
         let mut client = TcpStream::connect(server.data_plane_addr)
             .await
             .expect("connect 2");
@@ -410,10 +476,11 @@ async fn graceful_shutdown_with_no_writes_restarts_clean() {
 /// proves the shutdown ordering cancels the drain task before reclaiming the
 /// WAL and still flushes.
 ///
-/// The durability claim is over the writes the server ACKNOWLEDGED. A burst of
-/// sixteen is admission-controlled, so a loaded box may refuse some of them;
-/// a refusal carries no durability claim and is not a failure, while any other
-/// error on the write path is.
+/// The durability claim is over the writes the server ACKNOWLEDGED. A space's
+/// owner serves one operation at a time and refuses the rest of a pipelined
+/// burst as busy, as admission control may too; a busy refusal carries no
+/// durability claim, so that write is sent again on a fresh stream, keeping a
+/// write in flight until shutdown. Any other error on the write path fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn burst_encode_then_graceful_shutdown_does_not_panic_and_flushes() {
     let dir = TempDir::new().expect("tmp");
@@ -427,7 +494,7 @@ async fn burst_encode_then_graceful_shutdown_does_not_panic_and_flushes() {
     // Each acknowledged write, paired with the burst index that produced it.
     let mut durable_ids: Vec<(u32, u128)> = Vec::new();
     {
-        let server = start_in(dir.path(), 1).await;
+        let server = start_with_real_keystore(dir.path()).await;
         let mut client = TcpStream::connect(server.data_plane_addr)
             .await
             .expect("connect 1");
@@ -436,76 +503,69 @@ async fn burst_encode_then_graceful_shutdown_does_not_panic_and_flushes() {
             &server.mint("test", space_id, brain_metadata::api_keys::bits::FULL),
         )
         .await;
+        create_space(&mut client).await;
+
+        let burst_request = |i: u32| EncodeRequest {
+            text: format!("burst drain memory number {i} sentinel phrase zebra{i}"),
+            session_id: 0,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            txn_id: None,
+            occurred_at_unix_nanos: None,
+            act_as: None,
+            wait: brain_protocol::WaitMode::Ack,
+            allow_duplicates: true,
+        };
+        // Each open client stream, keyed by stream id, with the burst index and
+        // the request it carries. Client-initiated streams are odd.
+        let mut open: std::collections::HashMap<u32, (u32, EncodeRequest)> =
+            std::collections::HashMap::new();
+        let mut next_stream_id = 1u32;
 
         // Pipeline the whole burst without waiting for acks: back-to-back
         // frames on odd client stream ids.
         for i in 0..BURST {
-            let text = format!("burst drain memory number {i} sentinel phrase zebra{i}");
-            let req = EncodeRequest {
-                text,
-                session_id: 0,
-                request_id: *uuid::Uuid::now_v7().as_bytes(),
-                txn_id: None,
-                occurred_at_unix_nanos: None,
-                act_as: None,
-                wait: brain_protocol::WaitMode::Ack,
-                allow_duplicates: true,
-            };
-            send_frame(
-                &mut client,
-                Frame::new(
-                    Opcode::EncodeReq.as_u16(),
-                    FLAG_EOS,
-                    1 + i * 2,
-                    RequestBody::Encode(req).encode(),
-                ),
-            )
-            .await;
+            let req = burst_request(i);
+            send_encode(&mut client, next_stream_id, req.clone()).await;
+            open.insert(next_stream_id, (i, req));
+            next_stream_id += 2;
         }
 
-        // Read the head of the response stream and keep the ACKNOWLEDGED
-        // writes: an ack is fsynced-durable by contract, and the durability
-        // claim is about what the server acknowledged, never about how many
-        // frames arrived. WHICH of the sixteen ack first is not fixed — a
-        // shard processes the streams on one connection concurrently, so
-        // responses arrive in completion order, not send order. `stream_id` is
-        // what pairs a response with its request (every SDK demuxes on it for
-        // the same reason), so recover the burst index from the header rather
-        // than from arrival position.
+        // Read responses and keep the ACKNOWLEDGED writes: an ack is
+        // fsynced-durable by contract, and the durability claim is about what
+        // the server acknowledged, never about how many frames arrived.
+        // Responses arrive in completion order, not send order, so `stream_id`
+        // pairs a response with its request.
         //
-        // A burst of sixteen concurrent writes is admission-controlled, so the
-        // engine may REFUSE one rather than ack it when the box is loaded (a
-        // 4-way test sweep saturates it). A refusal is not an acknowledgement
-        // and carries no durability claim, so it is counted and skipped rather
-        // than failing the test — but only for the two categories that mean
-        // "too busy". Any other error is a genuine fault on the write path and
-        // still fails here, with its code and message. Reading a BUDGET of
-        // frames rather than a fixed count of acks keeps the unread tail in
-        // flight through the drain task at `stop()`, which is the race this
-        // test exists to catch.
-        const ACK_READ_BUDGET: u32 = BURST / 2;
-        let mut refusals: Vec<(u8, u16, String)> = Vec::new();
+        // A busy refusal (ResourceExhausted / Unavailable) is not an
+        // acknowledgement and carries no durability claim: that write is sent
+        // again on a fresh stream, so writes stay in flight through the drain
+        // task at `stop()`, which is the race this test exists to catch. Any
+        // other error is a genuine fault on the write path and fails here.
+        const FRAME_READ_BUDGET: u32 = BURST * 64;
+        let mut refusals = 0u32;
         let mut frames_read = 0u32;
-        while durable_ids.len() < ACKED_BEFORE_STOP as usize && frames_read < ACK_READ_BUDGET {
+        while durable_ids.len() < ACKED_BEFORE_STOP as usize && frames_read < FRAME_READ_BUDGET {
             let resp = read_one_frame(&mut client).await;
             frames_read += 1;
             let stream_id = resp.header.stream_id_u32();
-            assert!(
-                stream_id % 2 == 1 && stream_id < 1 + BURST * 2,
-                "response carried stream_id {stream_id}, which is not one of \
-                 the {BURST} client streams this burst opened"
-            );
+            let (index, req) = open.remove(&stream_id).unwrap_or_else(|| {
+                panic!("response carried stream_id {stream_id}, which no open burst write holds")
+            });
             let opcode = Opcode::from_u16(resp.header.opcode_u16()).expect("known opcode");
             let body = ResponseBody::decode(opcode, &resp.payload).expect("decode resp");
             match body {
                 ResponseBody::Encode(r) => {
-                    durable_ids.push(((stream_id - 1) / 2, r.memory_id));
+                    durable_ids.push((index, r.memory_id));
                 }
                 ResponseBody::Error(e)
                     if e.category == ErrorCategoryWire::ResourceExhausted as u8
                         || e.category == ErrorCategoryWire::Unavailable as u8 =>
                 {
-                    refusals.push((e.category, e.code, e.message.clone()));
+                    refusals += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    send_encode(&mut client, next_stream_id, req.clone()).await;
+                    open.insert(next_stream_id, (index, req));
+                    next_stream_id += 2;
                 }
                 other => panic!(
                     "burst encode on stream {stream_id} must ack with EncodeResp or be \
@@ -514,10 +574,10 @@ async fn burst_encode_then_graceful_shutdown_does_not_panic_and_flushes() {
             }
         }
         assert!(
-            !durable_ids.is_empty(),
-            "the engine acknowledged none of the first {ACK_READ_BUDGET} responses in a \
-             {BURST}-write burst, so this test proves nothing about durability; \
-             refusals seen: {refusals:?}"
+            durable_ids.len() == ACKED_BEFORE_STOP as usize,
+            "the engine acknowledged {} of {ACKED_BEFORE_STOP} writes within \
+             {FRAME_READ_BUDGET} responses ({refusals} busy refusals)",
+            durable_ids.len()
         );
         drop(client);
 
@@ -536,7 +596,7 @@ async fn burst_encode_then_graceful_shutdown_does_not_panic_and_flushes() {
     // proving the shutdown flushed the WAL/arena rather than aborting on a
     // borrow panic.
     {
-        let server = start_in(dir.path(), 1).await;
+        let server = start_with_real_keystore(dir.path()).await;
         let mut client = TcpStream::connect(server.data_plane_addr)
             .await
             .expect("connect 2");
@@ -551,9 +611,8 @@ async fn burst_encode_then_graceful_shutdown_does_not_panic_and_flushes() {
             let got = recall_ids_until_contains(&mut client, 1 + (slot as u32) * 2, &cue, id).await;
             assert!(
                 got.contains(&id),
-                "DATA LOSS: acknowledged burst write {id} (client stream {}) was not \
-                 recoverable after graceful shutdown; recall for \"{cue}\" returned {got:?}",
-                1 + index * 2
+                "DATA LOSS: acknowledged burst write {id} (burst index {index}) was not \
+                 recoverable after graceful shutdown; recall for \"{cue}\" returned {got:?}"
             );
         }
         drop(client);

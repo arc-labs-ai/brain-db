@@ -517,7 +517,7 @@ struct SpaceDeleteRequest {
 }
 ```
 
-`SPACE_CREATE` is idempotent: a create for an existing space returns the existing row with `created = false`. Spaces are also created lazily by the first write that names one, so an explicit create is for provisioning metadata ahead of time, not a precondition for writing.
+`SPACE_CREATE` is idempotent: a create for an existing space returns the existing row with `created = false`, and a retry with the `request_id` that created the space returns the original answer, `created = true`. A space must be created with `SPACE_CREATE` before any memory read or write in it; a read or write in a space never created is refused with `InvalidArgument` (code 64, `0x0040`) and the message "space not found". No write creates a space.
 
 `SPACE_DELETE` is GDPR erasure of the caller's effective space: every row under `(namespace, space)` is removed, hard and immediately. There is no soft mode.
 
@@ -1327,7 +1327,7 @@ struct MaterializeProceduralResponse {
 ```rust
 struct SpaceCreateResponse {
     space: String,                           // the human-readable structured space string, not the derived id
-    created: bool,                           // false on an idempotent replay
+    created: bool,                           // false when the space already existed; a retry of the creating request_id answers true again
     created_at_unix_nanos: u64,
     last_active_unix_nanos: u64,
     memory_count: u64,

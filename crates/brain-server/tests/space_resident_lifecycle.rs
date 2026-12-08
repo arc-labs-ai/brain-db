@@ -1208,6 +1208,28 @@ fn seed_claims(
     let (namespace, name) = predicate.split_once(':').unwrap();
     let db = fixture.pin(published).open_clean(cache()).unwrap();
     let txn = db.write_txn().unwrap();
+    let scope = brain_metadata::RowScope::new(
+        NamespaceId::from(LOCAL_NAMESPACE),
+        published.paths.identity().space(),
+    );
+    let entity = brain_core::Entity::new_active(
+        EntityId::from_bytes(subject),
+        brain_core::EntityType::PERSON_ID,
+        "priya".to_owned(),
+        brain_metadata::normalize_name("priya"),
+        1,
+    );
+    brain_metadata::entity::ops::entity_put_named(
+        &txn,
+        &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+        scope,
+        &entity,
+        Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
+        SessionId::DEFAULT,
+        MemoryId::from_raw(1),
+        0,
+    )
+    .unwrap();
     for (offset, cited) in evidence.iter().enumerate() {
         let claim = SpaceClaim::new(
             published.paths.identity(),
@@ -1647,9 +1669,11 @@ fn exact_recall_returns_expected_hits_from_pinned_generation() {
                 )],
             )
         } else {
+            // `semantic_only` and `first` tie on fused score (each is rank 1
+            // in one lane); the hit the semantic lane scored ranks first.
             (
                 vec![(semantic_only, "ocean", vec![(Semantic, 1, 1.0)])],
-                vec![(first, "orchard first", vec![(Lexical, 1, 1.0)])],
+                vec![(semantic_only, "ocean", vec![(Semantic, 1, 1.0)])],
             )
         };
         for (query, expected) in [

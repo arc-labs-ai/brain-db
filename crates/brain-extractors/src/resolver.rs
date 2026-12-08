@@ -64,6 +64,11 @@
 //! Merged candidates resolve to their live survivor. Tombstoned candidates
 //! are skipped.
 //!
+//! Every tier that resolves to an existing entity records the pass's memory
+//! as a citation of it, so an entity's mention count is the number of
+//! distinct memories that named it, however each spelled it. A repeat in the
+//! same memory updates that memory's citation and adds nothing.
+//!
 //! Steps 4 through 7 only ever consider the trigram candidate set, and
 //! every string-matching step plus the embedding auto-alias refuses to
 //! merge across differing digit runs: `eval-0916` and `eval-0917`,
@@ -1289,14 +1294,12 @@ pub fn resolve_or_create_with_deps(
     // Tier 1 — exact identity-tag lookup.
     if let Some(candidate) = lookup_name_tag_wtxn(wtxn, ctx, scope, type_id, &normalized)? {
         if let Some(id) = live_candidate(wtxn, candidate)? {
-            if id != candidate {
-                record_resolved_mention(
-                    wtxn,
-                    ctx.keys,
-                    id,
-                    &ctx.mention(surface_form, now_unix_nanos),
-                )?;
-            }
+            record_resolved_mention(
+                wtxn,
+                ctx.keys,
+                id,
+                &ctx.mention(surface_form, now_unix_nanos),
+            )?;
             return Ok(Resolution {
                 entity_id: id,
                 tier: ResolutionTier::Exact,
@@ -1308,14 +1311,12 @@ pub fn resolve_or_create_with_deps(
     // Tier 2 — alias lookup in ascending EntityId order.
     for candidate in lookup_alias_tag_wtxn(wtxn, ctx, scope, type_id, &normalized)? {
         if let Some(id) = live_candidate(wtxn, candidate)? {
-            if id != candidate {
-                record_resolved_mention(
-                    wtxn,
-                    ctx.keys,
-                    id,
-                    &ctx.mention(surface_form, now_unix_nanos),
-                )?;
-            }
+            record_resolved_mention(
+                wtxn,
+                ctx.keys,
+                id,
+                &ctx.mention(surface_form, now_unix_nanos),
+            )?;
             return Ok(Resolution {
                 entity_id: id,
                 tier: ResolutionTier::Alias,
@@ -2363,6 +2364,72 @@ mod tests {
         assert!(rendered.has_alias("P. Patel"));
     }
 
+    /// Every memory that resolves a name to an existing entity cites it,
+    /// whichever tier matched, and a memory repeating the name cites it
+    /// once: three memories give a mention count of three.
+    #[test]
+    fn resolved_entity_counts_each_citing_memory_once() {
+        use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+
+        let dir = TempDir::new().unwrap();
+        let db = db(&dir);
+        let keys = tkeys();
+        let scope = test_scope();
+        let wtxn = db.write_txn().unwrap();
+        {
+            let mut memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+            for memory in 1..=3 {
+                let id = brain_core::MemoryId::from_raw(memory);
+                let row = MemoryMetadata::new_active(
+                    id,
+                    scope.namespace(),
+                    scope.space(),
+                    brain_core::SessionId::DEFAULT,
+                    0,
+                    0,
+                    None,
+                    brain_core::TrustTier::Observed,
+                    brain_core::MemoryKind::Episodic,
+                    [0; 16],
+                    0.5,
+                    0,
+                    NOW,
+                );
+                memories.insert(&id.to_be_bytes(), &row).unwrap();
+            }
+        }
+        let mut resolved = Vec::new();
+        for (memory, spelling) in [
+            (1, "A. Johnson"),
+            (1, "A. Johnson"),
+            (2, "A. Johnson"),
+            (3, "a.  johnson"),
+        ] {
+            let ctx = MentionContext {
+                memory_id: brain_core::MemoryId::from_raw(memory),
+                ..mctx(&keys)
+            };
+            let resolution = resolve_or_create(
+                &wtxn,
+                &ctx,
+                scope,
+                spelling,
+                "brain:Person",
+                1.0,
+                NOW + memory as u64,
+            )
+            .unwrap();
+            resolved.push(resolution.entity_id);
+        }
+        wtxn.commit().unwrap();
+
+        assert!(resolved.iter().all(|id| *id == resolved[0]));
+        let entity = entity_get(&db.read_txn().unwrap(), &keys, resolved[0])
+            .unwrap()
+            .unwrap();
+        assert_eq!(entity.mention_count, 3);
+    }
+
     #[test]
     fn mention_cap_keeps_resolved_entity_without_recording_new_spelling() {
         use brain_metadata::entity::ops::{entity_mentions, MAX_ENTITY_MENTIONS};
@@ -2482,8 +2549,17 @@ mod tests {
             }
             assert_eq!(resolve().unwrap().entity_id, survivor);
 
+            // A merge refuses a chain past the hop cap, so the over-long
+            // chain a damaged store could hold is written directly.
             let beyond = named_person(&wtxn, &ctx, "Beyond the redirect limit");
-            merge_people(&wtxn, survivor, beyond);
+            {
+                use brain_metadata::tables::entity::flags;
+                let mut t = wtxn.open_table(ENTITIES_TABLE).unwrap();
+                let mut row = t.get(&survivor.to_bytes()).unwrap().unwrap().value();
+                row.merged_into_bytes = Some(beyond.to_bytes());
+                row.flags |= flags::MERGED;
+                t.insert(&survivor.to_bytes(), &row).unwrap();
+            }
             assert!(matches!(
                 resolve(),
                 Err(ResolverError::EntityOp(EntityOpError::MergeRedirectCycle(id))) if id == source
