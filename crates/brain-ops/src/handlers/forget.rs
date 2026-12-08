@@ -8,7 +8,10 @@ use std::sync::Arc;
 use brain_core::{EdgeKind, MemoryId};
 use brain_metadata::tables::edge::{list_memory_edges_from, list_memory_edges_to};
 use brain_metadata::tables::memory::{flags, MEMORIES_TABLE};
-use brain_planner::executor::{ResidentMemoryLifecycle, ResidentSpaceUse};
+use brain_planner::executor::{
+    ResidentMemoryLifecycle, ResidentMemorySnapshot, ResidentSpaceRead, ResidentSpaceRecordsError,
+    ResidentSpaceUse,
+};
 use brain_planner::{plan_forget_inner, ForgetOp, ForgetOutcome};
 use brain_protocol::envelope::request::{ForgetMode, ForgetRequest};
 use brain_protocol::envelope::response::ForgetResponse;
@@ -264,6 +267,88 @@ fn count_live_edges(
 
 type DirectedEdge = (MemoryId, EdgeKind, MemoryId);
 
+/// The committed rows of one exact generation that FORGET, LINK and UNLINK
+/// validation reads: a memory's lifecycle, whether an edge exists, and one
+/// snapshot around a memory and its incident edges. Each call reads its own
+/// snapshot of the generation; none writes.
+pub trait GenerationRows {
+    fn memory_lifecycle(
+        &self,
+        id: MemoryId,
+    ) -> Result<ResidentMemoryLifecycle, ResidentSpaceRecordsError>;
+
+    fn memory_edge_exists(
+        &self,
+        source: MemoryId,
+        kind: EdgeKind,
+        target: MemoryId,
+    ) -> Result<bool, ResidentSpaceRecordsError>;
+
+    fn with_memory_snapshot<T, E>(
+        &self,
+        anchor: MemoryId,
+        map_error: impl Fn(ResidentSpaceRecordsError) -> E,
+        read: impl FnOnce(ResidentMemorySnapshot<'_>) -> Result<T, E>,
+    ) -> Result<T, E>;
+}
+
+/// A transaction's or a request's read permit on the generation.
+impl GenerationRows for ResidentSpaceRead {
+    fn memory_lifecycle(
+        &self,
+        id: MemoryId,
+    ) -> Result<ResidentMemoryLifecycle, ResidentSpaceRecordsError> {
+        ResidentSpaceRead::memory_lifecycle(self, id)
+    }
+
+    fn memory_edge_exists(
+        &self,
+        source: MemoryId,
+        kind: EdgeKind,
+        target: MemoryId,
+    ) -> Result<bool, ResidentSpaceRecordsError> {
+        ResidentSpaceRead::memory_edge_exists(self, source, kind, target)
+    }
+
+    fn with_memory_snapshot<T, E>(
+        &self,
+        anchor: MemoryId,
+        map_error: impl Fn(ResidentSpaceRecordsError) -> E,
+        read: impl FnOnce(ResidentMemorySnapshot<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        ResidentSpaceRead::with_memory_snapshot(self, anchor, map_error, read)
+    }
+}
+
+/// The space writer's own use of the generation, validating the write it
+/// stages.
+impl GenerationRows for ResidentSpaceUse {
+    fn memory_lifecycle(
+        &self,
+        id: MemoryId,
+    ) -> Result<ResidentMemoryLifecycle, ResidentSpaceRecordsError> {
+        ResidentSpaceUse::memory_lifecycle(self, id)
+    }
+
+    fn memory_edge_exists(
+        &self,
+        source: MemoryId,
+        kind: EdgeKind,
+        target: MemoryId,
+    ) -> Result<bool, ResidentSpaceRecordsError> {
+        ResidentSpaceUse::memory_edge_exists(self, source, kind, target)
+    }
+
+    fn with_memory_snapshot<T, E>(
+        &self,
+        anchor: MemoryId,
+        map_error: impl Fn(ResidentSpaceRecordsError) -> E,
+        read: impl FnOnce(ResidentMemorySnapshot<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        ResidentSpaceUse::with_memory_snapshot(self, anchor, map_error, read)
+    }
+}
+
 struct ForgetOverlay {
     mode: Option<ForgetMode>,
     tombstoned: HashSet<MemoryId>,
@@ -289,7 +374,7 @@ impl ForgetOverlay {
 
     fn preview(
         mut self,
-        reader: &ResidentSpaceUse,
+        reader: &impl GenerationRows,
         id: MemoryId,
         mode: ForgetMode,
         checkpoint: impl FnMut() -> Result<(), OpError>,
@@ -336,7 +421,7 @@ impl ForgetOverlay {
 /// The outcome of forgetting `id` in one exact generation outside a
 /// transaction, and the live memory-to-memory edges the tombstone hides.
 pub fn exact_forget_outcome(
-    reader: &ResidentSpaceUse,
+    reader: &impl GenerationRows,
     id: MemoryId,
     mode: ForgetMode,
 ) -> Result<(ForgetOutcome, u32), OpError> {
@@ -457,7 +542,7 @@ enum ScopedForgetPreview {
 async fn preview_scoped_forget(
     ctx: &OpsContext,
     txn_id: [u8; 16],
-    reader: &ResidentSpaceUse,
+    reader: &ResidentSpaceRead,
     mut forget: BufferedForget,
 ) -> Result<ForgetResponse, OpError> {
     let authority = ctx.transaction_authority().ok_or(OpError::TxnNotFound)?;
@@ -478,7 +563,7 @@ async fn preview_scoped_forget(
             ScopedForgetPreview::Replay(response) => return Ok(response),
             ScopedForgetPreview::Scan(revision, overlay) => (revision, overlay),
         };
-        let owner = reader.share_for_blocking();
+        let owner = reader.clone();
         let worker_store = Arc::clone(store);
         let span = tracing::Span::current();
         let preview = glommio::executor()
@@ -539,4 +624,31 @@ fn preview_legacy_forget(
         forget.created_at_unix_nanos = now_unix_nanos();
         Ok(buf.record_forget(forget, outcome, edges_removed))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use brain_core::MemoryId;
+    use brain_planner::ForgetOutcome;
+    use brain_protocol::envelope::request::ForgetMode;
+
+    use super::exact_forget_outcome;
+    use crate::handlers::recall::tests::recall_test_resident_holding;
+
+    /// A read permit on the generation decides FORGET from the generation's
+    /// own rows: a live memory is tombstoned, an unknown one is not found.
+    #[test]
+    fn a_read_permit_decides_forget_from_the_generation() {
+        let (_root, _resident, reader) = recall_test_resident_holding(1);
+        let live = MemoryId::pack(7, 1, 1);
+        let unknown = MemoryId::pack(7, 2, 1);
+        assert!(matches!(
+            exact_forget_outcome(&reader, live, ForgetMode::Soft).unwrap(),
+            (ForgetOutcome::Tombstoned, 0)
+        ));
+        assert!(matches!(
+            exact_forget_outcome(&reader, unknown, ForgetMode::Soft).unwrap(),
+            (ForgetOutcome::MemoryNotFound, 0)
+        ));
+    }
 }

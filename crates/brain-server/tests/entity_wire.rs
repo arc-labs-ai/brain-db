@@ -292,25 +292,26 @@ async fn entity_create_get_round_trips_and_update_rename_are_refused() {
     // A direct entity write cites no memory.
     assert_eq!(created.mention_count, 0);
 
-    // A create carries exactly one spelling: an alias list alongside it is
-    // refused rather than dropped.
+    // A create records its alias list beside the canonical spelling.
     let mut with_aliases = create_request("Alicia", &[]);
     if let RequestBody::EntityCreate(request) = &mut with_aliases {
-        request.aliases = vec!["A.".into()];
+        request.aliases = vec!["A.".into(), "Ali".into()];
     }
     let (opcode, body) = round_trip(&mut client, 5, with_aliases).await;
-    assert_eq!(opcode, Opcode::Error.as_u16(), "an alias list is refused");
-    match &body {
-        ResponseBody::Error(e) => {
-            assert_eq!(e.code, ErrorCodeWire::InvalidArgument as u16, "{e:?}");
-            assert!(
-                e.message.contains("aliases must be empty"),
-                "and says why: {}",
-                e.message
-            );
-        }
-        other => panic!("expected an Error body, got {other:?}"),
-    }
+    assert_eq!(
+        opcode,
+        Opcode::EntityCreateResp.as_u16(),
+        "an alias list is accepted: {body:?}"
+    );
+    let ResponseBody::EntityCreate(aliased) = body else {
+        panic!("expected EntityCreateResp, got {body:?}");
+    };
+    assert_ne!(aliased.entity_id, entity_id);
+    let aliased = get_entity(&mut client, 21, aliased.entity_id).await;
+    assert_eq!(aliased.canonical_name.as_deref(), Some("Alicia"));
+    let mut aliases = aliased.aliases.clone();
+    aliases.sort();
+    assert_eq!(aliases, ["A.", "Ali"]);
 
     for (stream_id, request, operation) in [
         (7, update(entity_id, "A.", &[]), "ENTITY_UPDATE"),

@@ -1,11 +1,13 @@
 //! `__space_usage_receipts`: one row per committed usage batch.
 //!
-//! Key: the request id. Value: `TAG | identity (48) | namespace u32 |
+//! Key: `namespace u32 | space id (16) | request id (16)`, so a space's
+//! receipts are one contiguous range and a purge erases them by that range.
+//! Value: `TAG | identity (48) | namespace u32 |
 //! request id (16) | origin u8 | batch u64 | digest (32) | lsn u64 |
 //! recorded_at u64 | recorded u16 | unknown count u16 | unknown memories (16
 //! each)`, big-endian.
 
-use brain_core::{MemoryId, NamespaceId, RequestId};
+use brain_core::{MemoryId, NamespaceId, RequestId, SpaceId};
 use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
@@ -15,8 +17,9 @@ use super::{
     MAX_RECALL_HIT_MEMORIES,
 };
 
-pub const RECEIPTS: TableDefinition<&[u8; 16], &[u8]> =
+pub const RECEIPTS: TableDefinition<[u8; KEY_LEN], &[u8]> =
     TableDefinition::new("__space_usage_receipts");
+const KEY_LEN: usize = 4 + 16 + 16;
 const TAG: [u8; 4] = *b"BSUR";
 const HEADER_LEN: usize = 4 + 48 + 4 + 16 + 1 + 8 + 32 + 8 + 8 + 2 + 2;
 const REQUEST: u8 = 1;
@@ -74,15 +77,10 @@ pub fn read_space_usage_receipt(
     namespace: NamespaceId,
     request_id: RequestId,
 ) -> Result<Option<SpaceUsageReceipt>, SpaceUsageError> {
-    let key: [u8; 16] = request_id.into();
-    match txn.open_table(RECEIPTS) {
-        Ok(table) => table
-            .get(&key)?
-            .map(|row| decode(row.value(), identity, namespace, request_id))
-            .transpose(),
-        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+    let table = txn.open_table(RECEIPTS)?;
+    let row = table.get(key(namespace, identity.space(), request_id))?;
+    row.map(|row| decode(row.value(), identity, namespace, request_id))
+        .transpose()
 }
 
 /// The answer `batch` gave when its request id is already on record with the
@@ -92,9 +90,14 @@ pub fn repeat_answer(
     txn: &WriteTransaction,
     batch: &SpaceUsageBatch,
 ) -> Result<Option<SpaceUsageAnswer>, SpaceUsageError> {
-    let key: [u8; 16] = batch.request_id.into();
+    let target = &batch.target;
     let table = txn.open_table(RECEIPTS)?;
-    let Some(row) = table.get(&key)? else {
+    let Some(row) = table.get(key(
+        target.namespace,
+        target.identity.space(),
+        batch.request_id,
+    ))?
+    else {
         return Ok(None);
     };
     let receipt = decode(
@@ -142,10 +145,20 @@ pub fn write(
     for memory in &answer.unknown {
         bytes.extend_from_slice(&memory.to_be_bytes());
     }
-    let key: [u8; 16] = batch.request_id.into();
     let mut table = txn.open_table(RECEIPTS)?;
-    table.insert(&key, bytes.as_slice())?;
+    table.insert(
+        key(batch.target.namespace, identity.space(), batch.request_id),
+        bytes.as_slice(),
+    )?;
     Ok(())
+}
+
+fn key(namespace: NamespaceId, space: SpaceId, request_id: RequestId) -> [u8; KEY_LEN] {
+    let mut key = [0u8; KEY_LEN];
+    key[..4].copy_from_slice(&namespace.raw().to_be_bytes());
+    key[4..20].copy_from_slice(space.0.as_bytes());
+    key[20..].copy_from_slice(&<[u8; 16]>::from(request_id));
+    key
 }
 
 fn decode(
@@ -207,8 +220,10 @@ fn decode(
         return Err(encoding.into());
     }
     let unknown = bytes[HEADER_LEN..]
-        .chunks_exact(16)
-        .map(|chunk| MemoryId::from_be_bytes(chunk.try_into().expect("16-byte chunk")))
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .map(|chunk| MemoryId::from_be_bytes(*chunk))
         .collect();
     Ok(SpaceUsageReceipt {
         identity: owner,

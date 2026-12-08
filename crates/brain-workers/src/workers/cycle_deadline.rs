@@ -1,22 +1,22 @@
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
-pub(super) struct CycleDeadline {
+pub struct CycleDeadline {
     at: Instant,
 }
 
 impl CycleDeadline {
-    pub(super) fn new(started: Instant, max_runtime: Duration) -> Self {
+    pub fn new(started: Instant, max_runtime: Duration) -> Self {
         Self {
             at: started + max_runtime,
         }
     }
 
-    pub(super) fn remaining(self) -> Duration {
+    pub fn remaining(self) -> Duration {
         self.at.saturating_duration_since(Instant::now())
     }
 
-    pub(super) fn expired(self) -> bool {
+    pub fn expired(self) -> bool {
         self.remaining().is_zero()
     }
 }

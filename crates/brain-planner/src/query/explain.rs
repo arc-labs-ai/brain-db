@@ -5,6 +5,7 @@ use super::budget::Estimate;
 use super::logical::LogicalPlan;
 use super::physical::{AccessStrategy, ExactRecallPlan, PhysicalPlan, UnaryOperator};
 use super::scope::{QueryScope, RowPredicateSummary};
+use super::stats::SpaceStats;
 
 impl LogicalPlan {
     /// Render the scoped operator tree using only plan metadata.
@@ -27,13 +28,21 @@ impl PhysicalPlan {
 }
 
 impl ExactRecallPlan {
-    /// Render the known plan and the physical outcome contingent on an embedding.
+    /// Render the known plan and the physical outcome contingent on an embedding,
+    /// each with its estimated cost against the space's statistics. The embedding is
+    /// charged as a cache miss, since EXPLAIN does not embed.
     /// A claim lane is rendered beside the ranked pipeline, never inside it.
     #[must_use]
-    pub fn explain(&self, limit: NonZeroUsize, if_embedded: Option<&Self>) -> String {
+    pub fn explain(
+        &self,
+        limit: NonZeroUsize,
+        if_embedded: Option<&Self>,
+        stats: &SpaceStats,
+    ) -> String {
         let mut output = scope_header("PhysicalPlan", self.scope());
-        writeln!(output, "  effective_limit={limit} cost=unknown")
-            .expect("writing to a String cannot fail");
+        write!(output, "  effective_limit={limit} ").expect("writing to a String cannot fail");
+        write_cost(&mut output, self, stats).expect("writing to a String cannot fail");
+        output.push('\n');
         match self.pipeline() {
             None => output.push_str("  Empty estimate=exact(0)\n"),
             Some(plan) => render_physical(&mut output, plan, 1, false)
@@ -44,12 +53,21 @@ impl ExactRecallPlan {
             render_physical(&mut output, claim.leaf(), 2, false)
                 .expect("writing to a String cannot fail");
         }
-        if let Some(plan) = if_embedded.and_then(Self::pipeline) {
-            output.push_str("  If embedding is available choice=estimated/deferred\n");
-            render_physical(&mut output, plan, 2, true).expect("writing to a String cannot fail");
+        if let Some(embedded) = if_embedded {
+            if let Some(plan) = embedded.pipeline() {
+                output.push_str("  If embedding is available choice=estimated/deferred ");
+                write_cost(&mut output, embedded, stats).expect("writing to a String cannot fail");
+                output.push('\n');
+                render_physical(&mut output, plan, 2, true)
+                    .expect("writing to a String cannot fail");
+            }
         }
         output
     }
+}
+
+fn write_cost(output: &mut String, plan: &ExactRecallPlan, stats: &SpaceStats) -> fmt::Result {
+    write!(output, "cost={:.3}ms", plan.estimated_cost_ms(stats, false))
 }
 
 fn scope_header(kind: &str, scope: QueryScope) -> String {

@@ -8,8 +8,10 @@
 //! every RELATION_GET, _LIST_FROM, _LIST_TO and _TRAVERSE, in that
 //! generation's own `(namespace, space)`.
 //!
-//! A space's ENTITY_RESOLVE answers from the exact, alias and trigram tiers;
-//! a candidate none of them match is NotFound.
+//! A space's ENTITY_RESOLVE answers from the exact, alias and trigram tiers.
+//! When none of them match a candidate under a type hint, the read's
+//! [`EntityVectorResolve`] decides from the space's own entity vectors;
+//! without one the answer is NotFound.
 
 use brain_metadata::tables::entity_mention::EntityKeys;
 use brain_metadata::{RowScope, TextReader};
@@ -25,7 +27,7 @@ use brain_protocol::{
 use crate::dispatch::{authorize_native_request, RequestCaller};
 use crate::error::OpError;
 use crate::handlers::entity::{
-    entity_get_in, entity_list_in, entity_resolve_in, entity_type_list_in,
+    entity_get_in, entity_list_in, entity_resolve_in, entity_type_list_in, EntityVectorResolve,
 };
 use crate::handlers::graph_fetch::graph_fetch_in;
 use crate::handlers::memory_list::memory_list_in;
@@ -87,6 +89,7 @@ impl NativeSpaceRead {
             | RequestBody::Link(_)
             | RequestBody::Unlink(_)
             | RequestBody::MemoryInspect(_)
+            | RequestBody::MemoryFeedback(_)
             | RequestBody::Subscribe(_)
             | RequestBody::Unsubscribe(_)
             | RequestBody::GetCapabilities(_)
@@ -179,6 +182,17 @@ impl NativeSpaceRead {
                 ))
             }
         }))
+    }
+
+    /// The embedding tier this read continues with when its answer is a
+    /// NotFound: present only for an ENTITY_RESOLVE under a type hint. Taken
+    /// before [`Self::read`], which consumes the read.
+    #[must_use]
+    pub fn vector_resolve(&self) -> Option<EntityVectorResolve> {
+        match &self.0 {
+            SpaceRead::EntityResolve(request) => EntityVectorResolve::of(request.clone()),
+            _ => None,
+        }
     }
 
     /// Answer from one read transaction of the generation that owns `scope`.

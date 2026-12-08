@@ -66,6 +66,10 @@ const DEFAULT_MERGE_GRACE_SECS: u64 = 7 * 24 * 60 * 60;
 /// nearest and resolve to a unique candidate whose cosine clears 0.78.
 const EMBEDDING_TOP_K: usize = 5;
 const EMBEDDING_THRESHOLD: f32 = 0.78;
+/// The nearest entity vectors one tier-3 resolve reads: four per answer
+/// slot, so hits outside the scope, the type hint or the name band still
+/// leave room for in-band ones. Hits beyond this many are not read.
+pub const ENTITY_RESOLVE_VECTOR_HITS: usize = EMBEDDING_TOP_K * 4;
 /// Maximum number of resolution context characters consumed by tier-3 embedding.
 const RESOLUTION_CONTEXT_EMBED_CHARS: usize = 100;
 
@@ -185,14 +189,14 @@ fn require_entity_type(ctx: &OpsContext, entity_type: EntityTypeId) -> Result<()
 }
 
 /// The request-shape checks of an ENTITY_CREATE, made before any store is
-/// read: a non-empty canonical name within its byte cap, no alias list, and
-/// an attribute blob within its byte cap.
+/// read: a non-empty canonical name within its byte cap and an attribute
+/// blob within its byte cap. The aliases are bounded by the space-derived
+/// entity they become (`brain_metadata::space_derivation::DerivedEntity::with_aliases`).
 ///
 /// # Errors
 /// `InvalidRequest` or `InvalidField` naming the offending field.
 pub fn validate_entity_create_request(req: &EntityCreateRequest) -> Result<(), OpError> {
     check_entity_name("canonical_name", &req.canonical_name)?;
-    refuse_alias_list(&req.aliases)?;
     check_byte_len(
         "attributes_blob",
         req.attributes_blob.len(),
@@ -200,9 +204,17 @@ pub fn validate_entity_create_request(req: &EntityCreateRequest) -> Result<(), O
     )
 }
 
+/// An update records exactly one spelling, so a list of alternate names
+/// submitted alongside it is refused rather than dropped.
 fn validate_entity_update_request(req: &EntityUpdateRequest) -> Result<(), OpError> {
     check_entity_name("canonical_name", &req.canonical_name)?;
-    refuse_alias_list(&req.aliases)?;
+    if !req.aliases.is_empty() {
+        return Err(OpError::InvalidRequest(
+            "aliases must be empty: each spelling of a name is its own write, \
+             so send one ENTITY_UPDATE per alternate name"
+                .into(),
+        ));
+    }
     check_byte_len(
         "attributes_blob",
         req.attributes_blob.len(),
@@ -217,24 +229,6 @@ fn check_entity_name(field: &str, value: &str) -> Result<(), OpError> {
         )));
     }
     check_byte_len(field, value.len(), ENTITY_NAME_MAX_BYTES)
-}
-
-/// Every spelling of an entity's name is a mention of its own, sealed under
-/// one subject's data key. A create or an update records exactly one, which
-/// is also all the WAL body a replay re-decides from carries — so a list of
-/// alternate names submitted alongside the canonical one has nowhere to go
-/// and is refused rather than dropped. A caller that knows a thing by two
-/// names says so twice.
-fn refuse_alias_list(aliases: &[String]) -> Result<(), OpError> {
-    if aliases.is_empty() {
-        Ok(())
-    } else {
-        Err(OpError::InvalidRequest(
-            "aliases must be empty: each spelling of a name is its own write, \
-             so send one ENTITY_UPDATE per alternate name"
-                .into(),
-        ))
-    }
 }
 
 fn refuse_new_spelling_at_cap(
@@ -1166,8 +1160,9 @@ pub async fn handle_entity_resolve(
 /// `(namespace, space)` is never a candidate.
 ///
 /// A candidate no lexical tier matches answers NotFound. The embedding tier
-/// reads the per-shard entity vector index and the create fallback writes,
-/// so neither is reached from here.
+/// needs the candidate's embedding and the create fallback writes, so
+/// neither is reached from here; [`EntityVectorResolve`] continues a
+/// type-hinted resolve with the embedding tier.
 ///
 /// # Errors
 /// InvalidRequest for an empty or oversized candidate name or an oversized
@@ -1180,6 +1175,88 @@ pub fn entity_resolve_in(
 ) -> Result<EntityResolveResponse, OpError> {
     validate_entity_resolve_request(&req)?;
     Ok(resolve_by_name(rtxn, scope, keys, &req)?.unwrap_or_else(resolve_not_found))
+}
+
+/// The embedding tier of one ENTITY_RESOLVE that names an entity type.
+///
+/// It runs only after the lexical tiers answered NotFound
+/// ([`Self::runs_after`]): the caller embeds [`Self::embed_text`], searches
+/// the scope's entity vectors of the same embedding model for at most
+/// [`ENTITY_RESOLVE_VECTOR_HITS`] nearest, and decides with
+/// [`Self::resolve_in`]. A resolve without a type hint is decided by the
+/// exact tiers alone and has no embedding tier.
+#[derive(Clone, Debug)]
+pub struct EntityVectorResolve {
+    request: EntityResolveRequest,
+}
+
+impl EntityVectorResolve {
+    /// The embedding tier of `request`, or `None` when it names no entity
+    /// type.
+    #[must_use]
+    pub fn of(request: EntityResolveRequest) -> Option<Self> {
+        (request.entity_type_hint != 0).then_some(Self { request })
+    }
+
+    /// Whether `lexical`, the lexical tiers' answer to the same request,
+    /// leaves the decision to the embedding tier: only a NotFound does.
+    #[must_use]
+    pub fn runs_after(&self, lexical: &EntityResolveResponse) -> bool {
+        lexical.outcome == ResolutionOutcomeWire::NotFound
+    }
+
+    /// The text to embed: the candidate name, then at most the first 100
+    /// characters of the resolution context.
+    #[must_use]
+    pub fn embed_text(&self) -> std::borrow::Cow<'_, str> {
+        resolution_embed_text(&self.request)
+    }
+
+    /// The embedding tier's answer over `hits`, the `(entity, cosine)`
+    /// nearest neighbours of [`Self::embed_text`] among `scope`'s entity
+    /// vectors; see [`entity_resolve_by_vector_in`].
+    ///
+    /// # Errors
+    /// As [`entity_resolve_by_vector_in`].
+    pub fn resolve_in(
+        &self,
+        rtxn: &redb::ReadTransaction,
+        scope: brain_metadata::RowScope,
+        keys: &dyn EntityKeys,
+        hits: &[(EntityId, f32)],
+    ) -> Result<EntityResolveResponse, OpError> {
+        entity_resolve_by_vector_in(rtxn, scope, keys, &self.request, hits)
+    }
+}
+
+/// Tier 3 of an ENTITY_RESOLVE over one store's read transaction, walled to
+/// `scope`, given `hits`: the `(entity, cosine)` nearest neighbours of the
+/// request's embedding among stored vectors of the same embedding model.
+///
+/// The namespace tier-3 rule decides: only the
+/// [`ENTITY_RESOLVE_VECTOR_HITS`] highest-scoring hits are read; a hit counts
+/// when its cosine is at least 0.78, its entity belongs to `scope`, has the
+/// hinted type and a readable name, and that name or an alias shares enough
+/// trigrams with the candidate; merged hits count as their survivor. One
+/// counted entity is Resolved at tier 3, several (at most five) are
+/// Ambiguous, none is NotFound. A request without a type hint is NotFound:
+/// the exact tiers alone decide it.
+///
+/// # Errors
+/// InvalidRequest for an empty or oversized candidate name or an oversized
+/// resolution context; Internal for a store read that fails.
+pub fn entity_resolve_by_vector_in(
+    rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
+    keys: &dyn EntityKeys,
+    req: &EntityResolveRequest,
+    hits: &[(EntityId, f32)],
+) -> Result<EntityResolveResponse, OpError> {
+    validate_entity_resolve_request(req)?;
+    if req.entity_type_hint == 0 {
+        return Ok(resolve_not_found());
+    }
+    Ok(resolve_by_vector(rtxn, scope, keys, req, hits)?.unwrap_or_else(resolve_not_found))
 }
 
 fn validate_entity_resolve_request(req: &EntityResolveRequest) -> Result<(), OpError> {
@@ -1422,76 +1499,104 @@ async fn index_entity_embedding(ctx: &OpsContext, entity_id: EntityId, canonical
     }
 }
 
-/// Tier-3 embedding tie-break: embed `candidate + context_snippet`, search the
-/// per-shard entity vector index, and resolve to the unique candidate above
-/// `EMBEDDING_THRESHOLD`. Multiple in-band hits are `Ambiguous`; zero returns
-/// `None` so the caller falls through to the create fallback.
+/// Tier-3 embedding tie-break over the per-shard entity vector index: embed
+/// the candidate and its context, search the index, and decide with the
+/// shared tier-3 rule ([`resolve_by_vector`]). `None` means no hit counted,
+/// so the caller falls through to the create fallback.
 async fn resolve_via_embedding(
     ctx: &OpsContext,
     req: &EntityResolveRequest,
     index: &Arc<dyn EntityVectorIndex>,
 ) -> Result<Option<EntityResolveResponse>, OpError> {
-    let to_embed = if req.resolution_context.is_empty() {
-        std::borrow::Cow::Borrowed(req.candidate_name.as_str())
-    } else {
-        let context = req.resolution_context.as_str();
-        let end = context
-            .char_indices()
-            .nth(RESOLUTION_CONTEXT_EMBED_CHARS)
-            .map_or(context.len(), |(offset, _)| offset);
-        std::borrow::Cow::Owned(format!("{} {}", req.candidate_name, &context[..end]))
-    };
     let embedder = crate::handlers::embed_credential::embedder_for(
         ctx,
         &crate::handlers::embed_credential::caller_namespace_name(ctx),
         ctx.executor.caller_space.into(),
     );
-    let vector = crate::embedding::embed_reactor_safe(&embedder, &to_embed)
+    let vector = crate::embedding::embed_reactor_safe(&embedder, &resolution_embed_text(req))
         .await
         .map_err(|e| OpError::Internal(format!("resolver embed: {e}")))?;
-
-    // The per-shard entity HNSW mixes every tenant's entities and types, so a
-    // raw hit may belong to another `(namespace, space)` or a different entity
-    // type. Over-fetch, then filter every hit through the caller's scope wall
-    // AND the entity-type hint under a SINGLE read txn — the tenant wall is
-    // unconditional (resolution is per-(namespace, agent)), and the type hint
-    // stops a Person lookup aliasing onto a same-scope Organization neighbour.
-    // Mirrors the extraction resolver's embedding-tier filter.
-    let hits = index.search(&vector, EMBEDDING_TOP_K * 4);
-    let caller_ns = ctx.executor.caller_namespace.raw();
-    let caller_space = <[u8; 16]>::from(ctx.executor.caller_space);
-    let type_hint = req.entity_type_hint; // 0 == no hint (accept any type)
-    let candidate_norm = normalize_name(&req.candidate_name);
-    let candidate_trigrams = extract_trigrams(&candidate_norm);
+    // The per-shard index holds every tenant's entities of every type; the
+    // shared rule keeps only hits of the caller's scope and hinted type.
+    let hits = index.search(&vector, ENTITY_RESOLVE_VECTOR_HITS);
+    let scope =
+        brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
     let store = ctx.executor.tenant_store()?;
     let keys = store.entity_keys()?;
     let rtxn = store
         .read_txn()
         .map_err(|e| OpError::Internal(format!("resolver read_txn: {e}")))?;
+    resolve_by_vector(&rtxn, scope, keys, req, &hits)
+}
+
+/// The text tier 3 embeds: the candidate name, then a space and at most the
+/// first [`RESOLUTION_CONTEXT_EMBED_CHARS`] characters of the resolution
+/// context when there is one.
+fn resolution_embed_text(req: &EntityResolveRequest) -> std::borrow::Cow<'_, str> {
+    if req.resolution_context.is_empty() {
+        return std::borrow::Cow::Borrowed(req.candidate_name.as_str());
+    }
+    let context = req.resolution_context.as_str();
+    let end = context
+        .char_indices()
+        .nth(RESOLUTION_CONTEXT_EMBED_CHARS)
+        .map_or(context.len(), |(offset, _)| offset);
+    std::borrow::Cow::Owned(format!("{} {}", req.candidate_name, &context[..end]))
+}
+
+/// The tier-3 decision shared by the namespace and space paths, over the
+/// `(entity, cosine)` hits of the candidate's embedding.
+///
+/// The [`ENTITY_RESOLVE_VECTOR_HITS`] highest-scoring hits at or above
+/// `EMBEDDING_THRESHOLD` are read in score order. A hit counts only when its
+/// row belongs to `scope` and to the type hint (`0` accepts any type), its
+/// name is readable, the candidate shares at least
+/// `EMBEDDING_LEXICAL_CORROBORATION` trigram-Jaccard with that name and its
+/// aliases, and it is live; a merged hit counts as its survivor, once. A
+/// missing row drops the hit. One counted entity is Resolved at tier 3; two to
+/// `EMBEDDING_TOP_K` are Ambiguous with the best score as confidence; none is
+/// `None`.
+fn resolve_by_vector(
+    rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
+    keys: &dyn EntityKeys,
+    req: &EntityResolveRequest,
+    hits: &[(EntityId, f32)],
+) -> Result<Option<EntityResolveResponse>, OpError> {
+    let mut ranked: Vec<(EntityId, f32)> = hits
+        .iter()
+        .copied()
+        .filter(|(_, score)| *score >= EMBEDDING_THRESHOLD)
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ranked.truncate(ENTITY_RESOLVE_VECTOR_HITS);
+
+    let type_hint = req.entity_type_hint;
+    let candidate_trigrams = extract_trigrams(&normalize_name(&req.candidate_name));
     let mut in_band: Vec<(EntityId, f32)> = Vec::with_capacity(EMBEDDING_TOP_K);
-    for (id, score) in hits {
-        if score < EMBEDDING_THRESHOLD {
+    for (id, score) in ranked {
+        let Some((ns, space, ty)) = entity_scope_and_type(rtxn, id) else {
             continue;
-        }
-        let Some((ns, space, ty)) = entity_scope_and_type(&rtxn, id) else {
-            continue; // missing row → fail-closed (drop)
         };
-        let scope_ok = ns == caller_ns && space == caller_space;
+        let scope_ok = ns == scope.namespace_id && space == scope.space_id_bytes;
         let type_ok = type_hint == 0 || ty == type_hint;
         if !(scope_ok && type_ok) {
             continue;
         }
-        // Lexical corroboration: a raw-embedding hit alone aliases unrelated
-        // short names, so require the candidate to also share trigrams with the
-        // matched entity's surface forms. Missing row → fail-closed (drop).
-        let Some(cand_entity) = entity_get(&rtxn, keys, id).map_err(OpError::from)? else {
+        // An embedding hit alone aliases unrelated short names: the
+        // candidate must also share trigrams with the entity's readable
+        // name and aliases.
+        let Some(cand_entity) = entity_get(rtxn, keys, id).map_err(OpError::from)? else {
             continue;
         };
+        if cand_entity.canonical_name.is_none() {
+            continue;
+        }
         let cand_trigrams = trigrams_of_entity(&cand_entity);
         if jaccard(&candidate_trigrams, &cand_trigrams) < EMBEDDING_LEXICAL_CORROBORATION {
             continue;
         }
-        let Some(survivor) = live_resolve_candidate(&rtxn, keys, id)? else {
+        let Some(survivor) = live_resolve_candidate(rtxn, keys, id)? else {
             continue;
         };
         if in_band.iter().any(|(id, _)| *id == survivor) {
@@ -1502,27 +1607,26 @@ async fn resolve_via_embedding(
             break;
         }
     }
-    drop(rtxn);
 
-    match in_band.as_slice() {
-        [] => Ok(None),
-        [(id, score)] => Ok(Some(EntityResolveResponse {
+    Ok(match in_band.as_slice() {
+        [] => None,
+        [(id, score)] => Some(EntityResolveResponse {
             outcome: ResolutionOutcomeWire::Resolved,
             tier: 3,
             confidence: *score,
             resolved_entity: id.to_bytes(),
             candidate_ids: Vec::new(),
             audit_id: [0; 16],
-        })),
-        many => Ok(Some(EntityResolveResponse {
+        }),
+        many => Some(EntityResolveResponse {
             outcome: ResolutionOutcomeWire::Ambiguous,
             tier: 3,
             confidence: many[0].1,
             resolved_entity: [0; 16],
             candidate_ids: many.iter().map(|(id, _)| id.to_bytes()).collect(),
             audit_id: [0; 16],
-        })),
-    }
+        }),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1956,21 +2060,80 @@ mod tests {
     }
 
     #[test]
-    fn create_refuses_257_aliases() {
+    fn create_request_shape_leaves_aliases_to_the_space_bounds() {
         let req = EntityCreateRequest {
             entity_type_id: EntityType::PERSON_ID.raw(),
             canonical_name: "Priya Patel".into(),
-            aliases: (0..=MAX_ENTITY_MENTIONS)
-                .map(|n| format!("Alias {n}"))
-                .collect(),
+            aliases: vec!["Priya".into(), "P. Patel".into()],
             attributes_blob: Vec::new(),
             session_id: 0,
             request_id: [0; 16],
             act_as: None,
         };
-        assert!(matches!(
-            validate_entity_create_request(&req),
-            Err(OpError::InvalidRequest(reason)) if reason.starts_with("aliases must be empty")
-        ));
+        assert!(validate_entity_create_request(&req).is_ok());
+    }
+
+    #[test]
+    fn resolve_tier3_rule_accepts_any_type_without_a_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        let keys = fixture_entity_keys();
+        let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
+        let id = EntityId::new();
+        let wtxn = db.write_txn().unwrap();
+        entity_put(
+            &wtxn,
+            &keys,
+            scope,
+            id,
+            EntityType::PERSON_ID,
+            &MentionWrite::named(
+                FIXTURE_SUBJECT,
+                SessionId::DEFAULT,
+                MemoryId::from_raw(1),
+                1,
+                "Priya Patel",
+            ),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        let rtxn = db.read_txn().unwrap();
+        let request = |entity_type_hint| EntityResolveRequest {
+            candidate_name: "Priya Patell".into(),
+            resolution_context: String::new(),
+            entity_type_hint,
+            allow_create: false,
+            request_id: [0; 16],
+            act_as: None,
+        };
+
+        // The namespace path's rule: no hint accepts the entity of any type.
+        let answer = resolve_by_vector(&rtxn, scope, &keys, &request(0), &[(id, 0.9)])
+            .unwrap()
+            .expect("an in-band hit of any type counts without a hint");
+        assert_eq!(answer.outcome, ResolutionOutcomeWire::Resolved);
+        assert_eq!(answer.tier, 3);
+
+        // Without a hint the exact tiers alone decide a resolve.
+        let answer =
+            entity_resolve_by_vector_in(&rtxn, scope, &keys, &request(0), &[(id, 0.9)]).unwrap();
+        assert_eq!(answer.outcome, ResolutionOutcomeWire::NotFound);
+        let person = EntityType::PERSON_ID.raw();
+        let answer =
+            entity_resolve_by_vector_in(&rtxn, scope, &keys, &request(person), &[(id, 0.9)])
+                .unwrap();
+        assert_eq!(answer.resolved_entity, id.to_bytes());
+        let error = entity_resolve_by_vector_in(
+            &rtxn,
+            scope,
+            &keys,
+            &EntityResolveRequest {
+                candidate_name: " ".into(),
+                ..request(person)
+            },
+            &[(id, 0.9)],
+        )
+        .unwrap_err();
+        assert!(matches!(error, OpError::InvalidRequest(_)), "{error:?}");
     }
 }

@@ -22,7 +22,7 @@ use brain_protocol::schema::ExtractorTarget;
 use parking_lot::Mutex;
 use serde_json::Value;
 
-use super::extractor::{
+use super::{
     anchor_date_iso, collect_prior_entities, find_unfilled_placeholder, parse_verdict,
     relative_time_hint, render_prompt, truncate_chars, LlmExtractor, LlmExtractorInner,
     LLM_INPUT_TOKEN_BUDGET,
@@ -1706,7 +1706,7 @@ fn retract_with_explicit_high_confidence_survives() {
 fn named_entities_become_entity_mentions() {
     use crate::framework::{EntityMention, ExtractedItem};
     let one = |v: serde_json::Value| -> Option<(String, String)> {
-        super::extractor::project_named_entity(&v, 3, 1).map(|i| match i {
+        super::project_named_entity(&v, 3, 1).map(|i| match i {
             ExtractedItem::EntityMention(EntityMention {
                 text,
                 entity_type_qname,
@@ -1745,7 +1745,7 @@ fn named_entities_without_a_usable_name_or_type_are_dropped() {
         serde_json::json!({"name": "yesterday", "type": "brain:Event", "confidence": 0.9}),
     ] {
         assert!(
-            super::extractor::project_named_entity(&bad, 3, 1).is_none(),
+            super::project_named_entity(&bad, 3, 1).is_none(),
             "{bad} must yield no entity"
         );
     }
@@ -1764,7 +1764,7 @@ fn stringified_json_literals_are_not_types() {
     for literal in ["null", "true", "false"] {
         let v = serde_json::json!({"name": "Ann", "type": literal, "confidence": 0.9});
         assert!(
-            super::extractor::project_named_entity(&v, 3, 1).is_none(),
+            super::project_named_entity(&v, 3, 1).is_none(),
             "{literal:?} as a type must yield no entity"
         );
     }
@@ -1781,7 +1781,7 @@ fn words_resembling_json_literals_are_still_types() {
         ("Helvetica", "Type", "brain:Type"),
     ] {
         let v = serde_json::json!({"name": name, "type": ty, "confidence": 0.9});
-        match super::extractor::project_named_entity(&v, 3, 1) {
+        match super::project_named_entity(&v, 3, 1) {
             Some(ExtractedItem::EntityMention(EntityMention {
                 entity_type_qname, ..
             })) => assert_eq!(

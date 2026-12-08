@@ -232,10 +232,11 @@ pub struct MentionWrite {
     /// The subject whose memory supplied the spelling, and the one key
     /// that opens the payload.
     ///
-    /// `None` for a mention of an entity in the namespace's reserved
-    /// knowledge space: the name is the tenant's, so it names no
-    /// contributing end user and seals under the space-level payload key
-    /// instead. The two are refused in each other's place — see
+    /// `None` when the name is the tenant's own rather than an end user's:
+    /// always in the namespace's reserved knowledge space, and in any other
+    /// space for a name written with no end user. It seals under the
+    /// space-level payload key, which a space purge destroys and no subject
+    /// erasure reaches. A subject is refused in the knowledge space — see
     /// [`entity_mention_record`].
     pub subject: Option<SubjectId>,
     pub session: SessionId,
@@ -296,15 +297,14 @@ impl MentionWrite {
 /// away from the entity's identity tag becomes an **alias tag**, and its
 /// trigrams join the entity's fuzzy set.
 ///
-/// **The entity's space decides, and the write must agree with it.** An
-/// entity in the namespace's reserved knowledge space takes a mention
-/// naming no subject, sealed under the space-level payload key; an entity
-/// in any other space takes one naming a subject, sealed under that
-/// subject's data key. A write that disagrees is refused rather than
-/// re-keyed, because both reconciliations are losses: a subject on a
-/// knowledge-space mention makes one end user's erasure destroy the whole
-/// tenant's name for the entity, and no subject on an ordinary mention
-/// puts an end user's own spelling beyond the reach of their erasure.
+/// **A mention naming a subject seals under that subject's data key; one
+/// naming none is the tenant's and seals under the space-level payload
+/// key.** An entity in the namespace's reserved knowledge space takes only
+/// tenant mentions: a subject there is refused rather than re-keyed, because
+/// one end user's erasure would destroy the whole tenant's name for the
+/// entity. An entity in any other space takes both: an end user's spelling
+/// names that user, and a spelling written with no end user is the
+/// tenant's.
 ///
 /// Each subject has one stable row per normalized spelling. Every citing
 /// memory/session and its attribute intent is stored in its own indexed row.
@@ -315,11 +315,11 @@ impl MentionWrite {
 /// [`EntityOpError::NotFound`] if the entity has no row;
 /// [`EntityOpError::MentionCap`] if a distinct mention would exceed the cap;
 /// [`EntityOpError::Key`] carrying
-/// [`MentionKeyError::SubjectScopeMismatch`] when the write's subject and
-/// the entity's space disagree, [`MentionKeyError::NoSubjectKey`] if the
+/// [`MentionKeyError::SubjectScopeMismatch`] when the write names a subject
+/// for a knowledge-space entity, [`MentionKeyError::NoSubjectKey`] if the
 /// named subject's data key is not loaded — an erased subject cannot
 /// contribute a mention — or [`MentionKeyError::NoSpaceKey`] if the
-/// knowledge space's payload key is gone.
+/// space's payload key is gone for a tenant mention.
 pub fn entity_mention_record(
     wtxn: &WriteTransaction,
     keys: &dyn EntityKeys,
@@ -340,7 +340,7 @@ fn record_mention(
 ) -> Result<(), EntityOpError> {
     let entity_id = row.entity_id();
     let scope = row.scope();
-    if mention.subject.is_some() == scope.is_knowledge_space() {
+    if mention.subject.is_some() && scope.is_knowledge_space() {
         return Err(EntityOpError::Key(MentionKeyError::SubjectScopeMismatch));
     }
 
@@ -960,7 +960,7 @@ pub fn rendered_name_from(
         citing_memories.extend_from_slice(&mention.citing_memories);
         let spelling = payload.spelling;
         let normalized = normalize_name(&spelling);
-        let subject = stable
+        let subject_order = stable
             .subject()
             .unwrap_or(SubjectId::KNOWLEDGE_BASE)
             .to_bytes();
@@ -968,9 +968,10 @@ pub fn rendered_name_from(
             stable.first_seen_at(),
             normalized,
             spelling,
-            subject,
+            subject_order,
             last_seen_at,
             summary.latest_attributes.clone(),
+            stable.subject(),
         ));
     }
     // Sequence is allocated by write order and must not choose the canonical
@@ -983,7 +984,7 @@ pub fn rendered_name_from(
             &right.3,
         ))
     });
-    for (first_seen, norm, spelling, _subject, last_seen_at, attributes) in render_order {
+    for (first_seen, norm, spelling, _order, last_seen_at, attributes, subject) in render_order {
         if let Some((at, attributes)) = attributes {
             if latest_attributes
                 .as_ref()
@@ -997,6 +998,7 @@ pub fn rendered_name_from(
                 seen_norm.insert(norm);
                 out = Some(RenderedName {
                     canonical_name: spelling,
+                    subject,
                     aliases: Vec::new(),
                     attributes: Vec::new(),
                     mention_count: 0,
@@ -1033,6 +1035,24 @@ pub fn entity_rendered_name(
         return Ok(None);
     };
     let mentions = entity_mention_views(rtxn, keys, id)?;
+    Ok(rendered_name_from(
+        row.scope(),
+        keys,
+        &mentions,
+        MentionResidency::Live,
+    ))
+}
+
+/// [`entity_rendered_name`] as `wtxn` sees it, including its own writes.
+pub fn entity_rendered_name_inside_wtxn(
+    wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    id: EntityId,
+) -> Result<Option<RenderedName>, EntityOpError> {
+    let Some(row) = read_entity_inside_wtxn(wtxn, id)? else {
+        return Ok(None);
+    };
+    let mentions = entity_mention_views_inside_wtxn(wtxn, keys, id)?;
     Ok(rendered_name_from(
         row.scope(),
         keys,
@@ -2192,9 +2212,9 @@ pub fn entity_put(
 /// is a *rendered* view — a name plus the row it was rendered from — and a
 /// create is the one place a caller supplies both halves at once.
 ///
-/// `subject` is `None` for an entity in the namespace's reserved
-/// knowledge space, and `Some` everywhere else; the two are refused in
-/// each other's place.
+/// `subject` is `None` for a tenant's own name, and always `None` for an
+/// entity in the namespace's reserved knowledge space, where a subject is
+/// refused.
 ///
 /// # Errors
 /// [`EntityOpError::Unnamed`] if `entity` has no `canonical_name`: an

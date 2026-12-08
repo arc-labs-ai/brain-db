@@ -339,11 +339,7 @@ pub fn read_space_schema(
     rtxn: &ReadTransaction,
     scope: RowScope,
 ) -> Result<Option<ActiveSpaceSchema>, SpaceSchemaError> {
-    match rtxn.open_table(store::SCHEMAS) {
-        Ok(table) => store::read(&table, scope),
-        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+    store::read(&rtxn.open_table(store::SCHEMAS)?, scope)
 }
 
 /// What the truth ladder is told about `predicate` in `scope`, before the
@@ -357,12 +353,8 @@ pub fn space_predicate_facts(
     predicate: PredicateId,
 ) -> Result<PredicateFacts, SpaceSchemaError> {
     let registry = rtxn.open_table(PREDICATES_TABLE)?;
-    let overlay = match rtxn.open_table(store::PREDICATES) {
-        Ok(table) => Some(table),
-        Err(redb::TableError::TableDoesNotExist(_)) => None,
-        Err(error) => return Err(error.into()),
-    };
-    facts(&registry, overlay.as_ref(), scope, predicate)
+    let overlay = rtxn.open_table(store::PREDICATES)?;
+    facts(&registry, &overlay, scope, predicate)
 }
 
 /// [`space_predicate_facts`] inside a write transaction, which sees the
@@ -374,12 +366,12 @@ pub fn space_predicate_facts_in(
 ) -> Result<PredicateFacts, SpaceSchemaError> {
     let registry = wtxn.open_table(PREDICATES_TABLE)?;
     let overlay = wtxn.open_table(store::PREDICATES)?;
-    facts(&registry, Some(&overlay), scope, predicate)
+    facts(&registry, &overlay, scope, predicate)
 }
 
 fn facts<R, O>(
     registry: &R,
-    overlay: Option<&O>,
+    overlay: &O,
     scope: RowScope,
     predicate: PredicateId,
 ) -> Result<PredicateFacts, SpaceSchemaError>
@@ -392,13 +384,11 @@ where
         .map(|row| row.value())
         .ok_or(SpaceSchemaError::UnknownPredicate(predicate))?;
     let qname = format!("{}:{}", row.namespace, row.name);
-    if let Some(overlay) = overlay {
-        if let Some((cardinality, volatile)) = store::predicate(overlay, scope, &qname)? {
-            return Ok(PredicateFacts {
-                cardinality: cardinality.ladder(),
-                volatile,
-            });
-        }
+    if let Some((cardinality, volatile)) = store::predicate(overlay, scope, &qname)? {
+        return Ok(PredicateFacts {
+            cardinality: cardinality.ladder(),
+            volatile,
+        });
     }
     Ok(PredicateFacts {
         cardinality: if row.is_stateful {

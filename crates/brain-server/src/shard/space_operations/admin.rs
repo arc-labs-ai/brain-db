@@ -409,7 +409,7 @@ fn stage_admin_member(
     let record = payload.wal_record();
     let ready = take_ready(&mut owner.state);
     owner.last_admission = admission;
-    owner.state = ResidentState::PendingTransaction(PendingSpaceTransaction {
+    owner.state = ResidentState::PendingTransaction(Box::new(PendingSpaceTransaction {
         operation,
         keys: None,
         payload,
@@ -418,7 +418,7 @@ fn stage_admin_member(
         transaction_id: *transaction_id.0.as_bytes(),
         settlement: TransactionSettlement::Admin,
         lexical: Vec::new(),
-    });
+    }));
     Ok((record, admission))
 }
 

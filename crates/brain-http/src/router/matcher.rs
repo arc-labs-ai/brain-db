@@ -20,7 +20,7 @@ use http::Method;
 /// Result of matching one `(method, path)` pair against the registered
 /// routes. Indices into the corresponding handler list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MatchOutcome {
+pub enum MatchOutcome {
     /// An exact-match route fired; index into the `exact_handlers` vec.
     Exact(usize),
     /// A prefix-match route fired; index into the `prefix_handlers` vec.
@@ -34,19 +34,19 @@ pub(crate) enum MatchOutcome {
 
 /// Spec of one exact-match route — stored in `Router` as a `Vec`.
 #[derive(Debug, Clone)]
-pub(crate) struct ExactSpec {
+pub struct ExactSpec {
     pub method: Method,
     pub path: &'static str,
 }
 
 /// Spec of one prefix-match route.
 #[derive(Debug, Clone)]
-pub(crate) struct PrefixSpec {
+pub struct PrefixSpec {
     pub method: Method,
     pub prefix: &'static str,
 }
 
-pub(crate) fn match_route(
+pub fn match_route(
     exact: &[ExactSpec],
     prefix: &[PrefixSpec],
     method: &Method,
@@ -82,7 +82,7 @@ pub(crate) fn match_route(
 /// The methods registered for `path`, sorted and comma-joined for an
 /// `Allow` header. Only called once a path is known to match with the
 /// wrong method.
-pub(crate) fn allowed_methods(exact: &[ExactSpec], prefix: &[PrefixSpec], path: &str) -> String {
+pub fn allowed_methods(exact: &[ExactSpec], prefix: &[PrefixSpec], path: &str) -> String {
     let mut methods: Vec<&str> = exact
         .iter()
         .filter(|s| s.path == path)

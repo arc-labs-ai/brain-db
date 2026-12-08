@@ -516,6 +516,12 @@ fn conflicting_repeat_is_corruption() {
     assert_eq!(f.receipt(request).unwrap().lsn(), Lsn(2));
     assert_eq!(f.next_lsn(), 3);
 
+    let stale_generation = SpaceIdentity::new(
+        f.identity.namespace(),
+        f.identity.space(),
+        uuid::Uuid::now_v7(),
+    )
+    .unwrap();
     let stranger = SpaceIdentity::new(
         NamespaceUuid::allocate(),
         SpaceId::new(),
@@ -524,9 +530,22 @@ fn conflicting_repeat_is_corruption() {
     .unwrap();
     let rtxn = f.db.read_txn().unwrap();
     assert!(matches!(
-        read_space_edit_receipt(&rtxn, stranger, f.namespace, request),
+        read_space_edit_receipt(&rtxn, stale_generation, f.namespace, request),
         Err(SpaceEditError::Corruption(SpaceEditCorruption::WrongOwner))
     ));
+    assert!(
+        read_space_edit_receipt(&rtxn, stranger, f.namespace, request)
+            .unwrap()
+            .is_none(),
+        "another space holds no receipt under this request id"
+    );
+}
+
+/// A space no edit has reached reads every request id as unanswered.
+#[test]
+fn an_unedited_space_reads_no_receipt() {
+    let f = fixture();
+    assert!(f.receipt(RequestId::new()).is_none());
 }
 
 #[test]

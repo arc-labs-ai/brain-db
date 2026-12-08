@@ -105,7 +105,6 @@ impl NamespaceCustody {
     /// Read keys for one generation binding. Opening derives the name-tag key,
     /// which proves the generation root is live under `binding`; payload keys
     /// are read from this shared keystore on a cache miss and never minted.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn read_keys(
         &self,
         identity: SpaceIdentity,

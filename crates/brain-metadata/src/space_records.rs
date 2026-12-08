@@ -833,6 +833,7 @@ mod space_encode_commit {
                 .unwrap()
                 .is_none());
             assert_eq!(crate::extraction_queue_len(&txn).unwrap(), 0);
+            assert!(crate::link_queue(&txn, 1).unwrap().is_empty());
         }
     }
 
@@ -888,6 +889,7 @@ mod space_encode_commit {
         fingerprints: Vec<([u8; 64], crate::tables::fingerprint::FingerprintEntry)>,
         macs: Vec<([u8; 32], crate::tables::memory_payload::MemoryPayload)>,
         queue: Vec<(MemoryId, u64)>,
+        links: Vec<MemoryId>,
         next_lsn: u64,
         frame: Vec<u8>,
     }
@@ -925,6 +927,7 @@ mod space_encode_commit {
             })
             .collect();
         let queue = crate::extraction_queue_drain(&txn, 10).unwrap();
+        let links = crate::link_queue(&txn, 10).unwrap();
         let next_lsn = txn
             .open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)
             .unwrap()
@@ -947,6 +950,7 @@ mod space_encode_commit {
             fingerprints,
             macs,
             queue,
+            links,
             next_lsn,
             frame,
         }
@@ -1275,7 +1279,11 @@ mod space_encode_commit {
         assert_eq!(receipt.request_digest(), &body.request_hash);
         assert_eq!(
             receipt.queued_stages().collect::<Vec<_>>(),
-            [SpaceEncodeStage::Extractor]
+            [
+                SpaceEncodeStage::AutoEdge,
+                SpaceEncodeStage::TemporalEdge,
+                SpaceEncodeStage::Extractor
+            ]
         );
         let segment = {
             let txn = fixture.db.read_txn().unwrap();
@@ -1288,6 +1296,7 @@ mod space_encode_commit {
                 crate::extraction_queue_drain(&txn, 2).unwrap(),
                 [(receipt.memory_id(), CREATED)]
             );
+            assert_eq!(crate::link_queue(&txn, 2).unwrap(), [receipt.memory_id()]);
             let rows = txn.open_table(MEMORIES_TABLE).unwrap();
             let row = rows.get(id.to_be_bytes()).unwrap().unwrap().value();
             assert_eq!(row.encoded_at_lsn, LSN.raw());
@@ -1335,7 +1344,9 @@ mod space_encode_commit {
                 crate::extraction_queue_drain(&txn, 2).unwrap(),
                 [(id, CREATED)]
             );
+            assert_eq!(crate::link_queue(&txn, 2).unwrap(), [id]);
         }
+        assert_eq!(fixture.commit(body.clone()).unwrap(), receipt);
         assert_eq!(fixture.commit(body.clone()).unwrap(), receipt);
         let mut conflicting = body.clone();
         conflicting.request_hash[0] ^= 1;
@@ -1349,6 +1360,7 @@ mod space_encode_commit {
                 crate::extraction_queue_drain(&txn, 2).unwrap(),
                 [(id, CREATED)]
             );
+            assert_eq!(crate::link_queue(&txn, 2).unwrap(), [id]);
         }
         let (_, row) = fixture
             .pin
@@ -1360,18 +1372,24 @@ mod space_encode_commit {
         // A replay after settlement does not recreate the durable work.
         let txn = fixture.db.write_txn().unwrap();
         crate::extraction_queue_remove(&txn, id).unwrap();
+        txn.open_table(redb::TableDefinition::<[u8; 16], u64>::new(
+            "__space_link_queue",
+        ))
+        .unwrap()
+        .remove(id.to_be_bytes())
+        .unwrap();
         txn.commit().unwrap();
         assert_eq!(fixture.commit(body).unwrap(), receipt);
-        assert_eq!(
-            crate::extraction_queue_len(&fixture.db.read_txn().unwrap()).unwrap(),
-            0
-        );
+        let txn = fixture.db.read_txn().unwrap();
+        assert_eq!(crate::extraction_queue_len(&txn).unwrap(), 0);
+        assert!(crate::link_queue(&txn, 2).unwrap().is_empty());
+        drop(txn);
         assert_eq!(fs::read(frame_path).unwrap(), frame);
     }
 
     #[test]
     fn refuses_missing_or_unsupported_effects_before_commit() {
-        use SpaceEncodeStage::{AutoEdge, Extractor, Hype, TemporalEdge};
+        use SpaceEncodeStage::{AutoEdge, Extractor, TemporalEdge};
 
         let fixture = Fixture::new();
         let body = fixture.body();
@@ -1383,8 +1401,10 @@ mod space_encode_commit {
         assert_eq!(original[effects..effects + 2], payload.effects().encoded());
         let invalid_stages: &[&[SpaceEncodeStage]] = &[
             &[],
-            &[Extractor, Hype, AutoEdge],
-            &[Extractor, Hype, TemporalEdge],
+            &[Extractor],
+            &[Extractor, AutoEdge],
+            &[Extractor, TemporalEdge],
+            &[AutoEdge, TemporalEdge],
         ];
         for stages in invalid_stages {
             assert!(matches!(
@@ -1523,6 +1543,9 @@ mod space_encode_commit {
             .unwrap()
             .value();
         assert_eq!(next_lsn, 43);
+        let mut members = [first.memory_id, second.memory_id];
+        members.sort();
+        assert_eq!(crate::link_queue(&txn, 4).unwrap(), members);
         drop(txn);
 
         assert_eq!(
@@ -1530,6 +1553,7 @@ mod space_encode_commit {
             receipts
         );
         let replay = fixture.db.read_txn().unwrap();
+        assert_eq!(crate::link_queue(&replay, 4).unwrap(), members);
         assert_eq!(
             crate::memory_vector_pointer_get(&replay, first.memory_id)
                 .unwrap()
@@ -2242,5 +2266,167 @@ mod space_encode_commit {
             crate::verify_lexical_stamp(&txn, &WordAnalyzer { version: 1 }.stamp()),
             Err(LexicalPostingsError::StampAbsent)
         );
+    }
+
+    /// Memory ids by session, each list in memory-id order.
+    type SessionView = std::collections::BTreeMap<u64, Vec<MemoryId>>;
+
+    impl Fixture {
+        fn restore_group(&self, txn_byte: u8, id: MemoryId) -> SpaceTransactionPayload {
+            let identity = self.pin.identity();
+            SpaceTransactionPayload::new_group(
+                identity,
+                TxnId(uuid::Uuid::from_bytes([txn_byte; 16])),
+                987_700,
+                vec![SpaceTransactionOperation::restore(
+                    brain_storage::wal::payload::RestorePayload {
+                        memory_id: id,
+                        request_id: RequestId::from([txn_byte.wrapping_add(1); 16]),
+                        space_id: identity.space(),
+                        namespace_id: NAMESPACE,
+                    },
+                    [0xB2; 32],
+                    978,
+                )
+                .unwrap()],
+            )
+            .unwrap()
+        }
+    }
+
+    /// One generation's log records in order, and the index each must leave.
+    struct SessionScript {
+        records: Vec<(Lsn, SessionRecord)>,
+        expected: Vec<SessionView>,
+    }
+
+    enum SessionRecord {
+        Transaction(SpaceTransactionPayload),
+        Encode(EncodePayload),
+    }
+
+    impl Fixture {
+        fn session_script(&self) -> SessionScript {
+            let mut other_session = self.body_at(2, 103, "c");
+            other_session.session_id = SessionId(5);
+            let bodies = [
+                self.body_at(0, 101, "a"),
+                self.body_at(1, 102, "b"),
+                other_session,
+            ];
+            let single = self.body_at(3, 104, "d");
+            let [a, b, c] = bodies.each_ref().map(|body| body.memory_id);
+            let d = single.memory_id;
+            let transaction = SessionRecord::Transaction;
+            let records = vec![
+                (Lsn(60), transaction(self.encode_group(110, &bodies))),
+                (
+                    Lsn(61),
+                    transaction(self.forget_group(112, b, ForgetMode::Soft)),
+                ),
+                (
+                    Lsn(62),
+                    transaction(self.forget_group(114, c, ForgetMode::Hard)),
+                ),
+                (Lsn(63), transaction(self.restore_group(116, b))),
+                (Lsn(64), transaction(self.restore_group(118, c))),
+                (
+                    Lsn(65),
+                    transaction(self.forget_group(120, a, ForgetMode::Soft)),
+                ),
+                (LSN, SessionRecord::Encode(single)),
+            ];
+            let view = |sessions: &[(u64, &[MemoryId])]| -> SessionView {
+                sessions
+                    .iter()
+                    .map(|(session, ids)| (*session, ids.to_vec()))
+                    .collect()
+            };
+            let expected = vec![
+                view(&[(3, &[a, b]), (5, &[c])]),
+                view(&[(3, &[a]), (5, &[c])]),
+                view(&[(3, &[a])]),
+                view(&[(3, &[a, b])]),
+                view(&[(3, &[a, b])]),
+                view(&[(3, &[b])]),
+                view(&[(3, &[b, d])]),
+            ];
+            SessionScript { records, expected }
+        }
+
+        fn apply(&self, (lsn, record): &(Lsn, SessionRecord)) {
+            match record {
+                SessionRecord::Transaction(transaction) => {
+                    self.commit_transaction(*lsn, transaction).unwrap();
+                }
+                SessionRecord::Encode(body) => {
+                    assert_eq!(*lsn, LSN);
+                    self.commit(body.clone()).unwrap();
+                }
+            }
+        }
+
+        /// The session index as `first_n` reads it, and the active rows it
+        /// must equal, over every session any row names.
+        fn session_views(&self) -> (SessionView, SessionView) {
+            let txn = self.db.write_txn().unwrap();
+            let mut active = SessionView::new();
+            let mut sessions = std::collections::BTreeSet::new();
+            for entry in txn.open_table(MEMORIES_TABLE).unwrap().iter().unwrap() {
+                let (key, row) = entry.unwrap();
+                let row = row.value();
+                sessions.insert(row.session_id);
+                if row.is_active() {
+                    active
+                        .entry(row.session_id)
+                        .or_default()
+                        .push(MemoryId::from_be_bytes(key.value()));
+                }
+            }
+            let mut indexed = SessionView::new();
+            for session in sessions {
+                let ids =
+                    crate::session_memories_first_n(&txn, SessionId(session), usize::MAX).unwrap();
+                if !ids.is_empty() {
+                    indexed.insert(session, ids);
+                }
+            }
+            (indexed, active)
+        }
+
+        fn assert_session_index(&self, expected: &SessionView) {
+            let (indexed, active) = self.session_views();
+            assert_eq!(indexed, active, "the index equals the active memories");
+            assert_eq!(&indexed, expected);
+        }
+    }
+
+    #[test]
+    fn session_index_follows_encode_forget_and_restore() {
+        let live = Fixture::new();
+        let script = live.session_script();
+        for (record, expected) in script.records.iter().zip(&script.expected) {
+            live.apply(record);
+            live.assert_session_index(expected);
+        }
+        let end = script.expected.last().unwrap();
+        let live = live.reopen();
+        live.assert_session_index(end);
+    }
+
+    #[test]
+    fn session_index_replay_from_any_durable_prefix_matches_live() {
+        let records = Fixture::new().session_script().records.len();
+        for durable in 0..=records {
+            let fixture = Fixture::new();
+            let script = fixture.session_script();
+            for record in &script.records[..durable] {
+                fixture.apply(record);
+            }
+            for record in &script.records {
+                fixture.apply(record);
+            }
+            fixture.assert_session_index(script.expected.last().unwrap());
+        }
     }
 }

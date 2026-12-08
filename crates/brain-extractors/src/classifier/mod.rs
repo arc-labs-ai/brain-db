@@ -8,7 +8,7 @@
 //! - [`config`] — classifier settings and XDG model discovery.
 //! - [`model`] — `ClassifierModel` trait + `GlinerClassifier`
 //!   (forward pass) + `ClassifiedSpan` output type.
-//! - [`extractor`] — `ClassifierExtractor`, the `Extractor` impl that
+//! - `extractor` — [`ClassifierExtractor`], the `Extractor` impl that
 //!   loads a model from config and runs NER on memory text.
 //!
 //! ## Degraded state
@@ -22,7 +22,7 @@
 //! attempted, so nothing was dropped.
 
 pub mod config;
-pub mod extractor;
+mod extractor;
 pub mod model;
 pub mod offload;
 
@@ -55,7 +55,7 @@ pub const DEFAULT_GLINER_THRESHOLD: f32 = 0.75;
 /// Strip the first namespace prefix from a schema qname. `"brain:Person"`
 /// becomes `"Person"`; an input without a `':'` is returned unchanged.
 /// Only splits on the first colon so `"a:b:c"` becomes `"b:c"`.
-pub(super) fn simple_label(qname: &str) -> &str {
+fn simple_label(qname: &str) -> &str {
     qname.split_once(':').map(|(_, rest)| rest).unwrap_or(qname)
 }
 
@@ -65,7 +65,7 @@ pub(super) fn simple_label(qname: &str) -> &str {
 /// near-meaningless tokens to it, so custom schema types were never tagged.
 /// Single-word names (`Person`, `Organization`) come through unchanged, so
 /// the built-in labels — and their behaviour — are untouched.
-pub(super) fn gliner_label(qname: &str) -> String {
+fn gliner_label(qname: &str) -> String {
     let simple = simple_label(qname);
     let mut out = String::with_capacity(simple.len() + 4);
     let mut prev: Option<char> = None;

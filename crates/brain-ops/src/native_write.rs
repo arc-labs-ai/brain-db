@@ -6,7 +6,6 @@
 //! committed at all.
 
 use brain_core::{EdgeKind, MemoryId, RequestId, SpaceId};
-use brain_planner::executor::ResidentSpaceUse;
 use brain_planner::{ForgetOp, ForgetOutcome, LinkOp, UnlinkOp};
 use brain_protocol::envelope::request::{
     EdgeKindWire, ForgetMode, ForgetRequest, LinkRequest, RequestBody, UnlinkRequest,
@@ -17,7 +16,7 @@ use brain_protocol::envelope::response::{
 
 use crate::dispatch::{authorize_native_request, RequestCaller};
 use crate::error::OpError;
-use crate::handlers::forget::exact_forget_outcome;
+use crate::handlers::forget::{exact_forget_outcome, GenerationRows};
 use crate::handlers::link::{
     exact_link_replaces_edge, exact_unlink_removes_edge, validate_unlink, validated_link_weight,
 };
@@ -81,7 +80,8 @@ impl NativeMemoryWrite {
             | RequestBody::EntityUnmerge(_)
             | RequestBody::EntityTombstone(_)
             | RequestBody::RelationSupersede(_)
-            | RequestBody::RelationTombstone(_) => Self::Unsupported,
+            | RequestBody::RelationTombstone(_)
+            | RequestBody::MemoryFeedback(_) => Self::Unsupported,
             RequestBody::EntityResolve(request) => {
                 if request.allow_create {
                     Self::Unsupported
@@ -409,7 +409,7 @@ impl NativeSingleOperation {
     /// commits its no-op member, so a retry replays that answer.
     pub fn preview(
         &self,
-        reader: &ResidentSpaceUse,
+        reader: &impl GenerationRows,
         at_unix_nanos: u64,
     ) -> Result<SingleOperationPreview, OpError> {
         let member = Some(self.member_at(at_unix_nanos));

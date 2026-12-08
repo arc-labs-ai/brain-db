@@ -20,7 +20,9 @@ use brain_metadata::{
     SpaceProvisionOutcome, SpacePublicationContinuation, StagedSpaceRegistration,
 };
 use brain_ops::write::{Phase, SpaceEncodeIntent, Write, WriteId};
-use brain_planner::executor::{ProcessLexicalAnalyzer, ResidentSpaceRecords, ResidentSpaceUse};
+use brain_planner::executor::{
+    ProcessLexicalAnalyzer, ResidentSpaceRead, ResidentSpaceRecords, ResidentSpaceUse,
+};
 use brain_storage::wal::Lsn;
 use brain_storage::{NamespaceCatalog, SpaceGenerationPaths, SpaceIdentity};
 use tempfile::TempDir;
@@ -185,6 +187,11 @@ impl SeededSpace {
 
     pub fn acquire(&self) -> ResidentSpaceUse {
         self.resident.try_acquire(self.identity).unwrap()
+    }
+
+    /// One reader of the generation, as RECALL reads it.
+    pub fn read(&self) -> ResidentSpaceRead {
+        self.resident.try_read(self.identity).unwrap()
     }
 
     /// Commits one new ENCODE through the production commit path, so the

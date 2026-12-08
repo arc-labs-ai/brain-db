@@ -165,6 +165,7 @@ mod tests {
     #[test]
     fn router_routes_to_configured_anthropic() {
         let client: Arc<dyn LlmClient> = Arc::new(crate::AnthropicClient::with_endpoint(
+            Arc::new(crate::TenantGate::new(1, 1 << 20)),
             "claude-haiku-4-5",
             "test-key",
             "http://localhost",

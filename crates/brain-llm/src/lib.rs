@@ -32,14 +32,14 @@
 //!   endpoint at an operator-declared host, on the same runtime completions
 //!   use. Local CPU embedding stays the default; this is the option an
 //!   operator turns on.
-//! - [`providers`] — concrete impls (`AnthropicClient`, `OpenAIClient`),
-//!   plus the one runtime their HTTP runs on, built at the width
-//!   [`brain_core::bounds`] resolved for it and counted against the shard
-//!   executors and the other runtime tiers. The module also holds the bounded
-//!   pool of endpoint transports every tenant's client is built over, the
-//!   per-tenant ceiling each call is held to, and `negotiation` — what a model
-//!   will accept, learned from the features it refuses and remembered per
-//!   provider and model for the life of the process.
+//! - [`providers`] — concrete impls (`AnthropicClient`, `OpenAIClient`).
+//!   Their HTTP and the hosted embedder's run on one runtime, built at the
+//!   width [`brain_core::bounds`] resolved for it and counted against the
+//!   shard executors and the other runtime tiers. The module also holds the
+//!   bounded pool of endpoint transports every tenant's client is built
+//!   over, the per-tenant ceiling each call is held to, and `negotiation` —
+//!   what a model will accept, learned from the features it refuses and
+//!   remembered per provider and model for the life of the process.
 
 #![allow(
     clippy::module_name_repetitions,
@@ -56,6 +56,7 @@ pub mod error;
 pub mod inflight;
 pub mod prep;
 pub mod pricing;
+mod provider_http;
 pub mod providers;
 pub mod resolver;
 pub mod router;

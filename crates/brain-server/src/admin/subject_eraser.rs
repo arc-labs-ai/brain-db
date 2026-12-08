@@ -14,7 +14,7 @@ use brain_metadata::erasure_receipt::{
     ReceiptDraft, ReceiptLog, SignedReceipt, ERASURE_RECEIPTS_FILE,
 };
 use brain_metadata::legal_hold::{
-    legal_hold_release, legal_hold_set, legal_holds_in_space, HoldScope, LegalHold,
+    legal_hold_release, legal_hold_set, legal_holds_in_space, HoldScope, LegalHold, LegalHoldError,
 };
 use brain_metadata::namespace::{namespace_lookup_by_name, namespace_row};
 use brain_metadata::{LiveStoreReport, MetadataDb, Phase1Report, RowScope, SubjectId};
@@ -257,13 +257,17 @@ impl SubjectEraser for StoreSubjectEraser {
             .map_err(|e| failed("hold transaction", e))?;
         let placed = legal_hold_set(
             &wtxn,
+            store.paths.uuid(),
             RowScope::from_bytes(store.id.raw(), space),
             covers,
             set_by,
             reason,
             at_unix_ms,
         )
-        .map_err(|e| failed("hold set", e))?;
+        .map_err(|e| match e {
+            LegalHoldError::SpaceRetiring => EraseError::SpaceRetiring,
+            other => failed("hold set", other),
+        })?;
         wtxn.commit().map_err(|e| failed("hold commit", e))?;
         Ok(placed)
     }
@@ -311,7 +315,11 @@ mod tests {
 
     use brain_core::{MemoryId, SpaceId, VECTOR_DIM};
     use brain_embed::{Dispatcher, EmbedBatchFuture, EmbedFuture};
-    use brain_metadata::{hype_has_vectors, hype_vector_put};
+    use std::num::NonZeroU64;
+
+    use brain_metadata::{
+        begin_space_retirement, hype_has_vectors, hype_vector_put, SpacePlacements,
+    };
     use brain_ops::{DispatchOutcome, RequestCaller};
     use brain_protocol::envelope::request::{EncodeRequest, RequestBody, SpaceCreateRequest};
     use brain_protocol::envelope::response::ResponseBody;
@@ -420,6 +428,61 @@ mod tests {
             poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx).is_pending())).await,
             "erasure must wait while the worker permit is held"
         );
+    }
+
+    #[tokio::test]
+    async fn a_hold_on_a_retiring_space_is_refused_as_space_retiring() {
+        let dir = tempfile::tempdir().unwrap();
+        let keystore = KeystoreConfig {
+            dir: Some(dir.path().join("keystore")),
+            replica_dir: Some(dir.path().join("destruction-log")),
+            signing_seed: None,
+        };
+        let sources = Arc::new(keys::open(&keystore, dir.path(), None).unwrap());
+        let config = ShardSpawnConfig::new(dir.path().join("shard"), Arc::new(FixedDispatcher))
+            .with_key_sources(sources.clone())
+            .with_generation_custody(Some(sources.clone()));
+        let (shard, joiner) = spawn_shard(0, config).unwrap();
+        let subject = SubjectId::from_bytes([0x2b; 16]);
+        let (space, _) = encode_in_space(&shard, "retiring", subject).await;
+
+        {
+            let eraser = StoreSubjectEraser::new(Arc::new(vec![shard.clone()]), Some(sources));
+            let store = eraser.namespace(NAMESPACE).unwrap();
+            let placement =
+                SpacePlacements::new(store.db.db(), store.paths.uuid(), NonZeroU64::MIN)
+                    .unwrap()
+                    .lookup(SpaceId::from(space))
+                    .unwrap()
+                    .expect("the created space is placed");
+            begin_space_retirement(
+                store.db.db(),
+                placement.intent().identity(),
+                store.id,
+                [0xD1; 16],
+            )
+            .unwrap();
+
+            for covers in [HoldScope::Space, HoldScope::Subject(subject)] {
+                let refused = eraser.hold_set(
+                    NAMESPACE,
+                    space,
+                    covers,
+                    "operator",
+                    "test hold",
+                    1_700_000_000_000,
+                );
+                assert!(matches!(refused, Err(EraseError::SpaceRetiring)));
+            }
+            assert!(eraser.holds_in_space(NAMESPACE, space).unwrap().is_empty());
+        }
+
+        drop(shard);
+        tokio::task::spawn_blocking(move || joiner.join())
+            .in_current_span()
+            .await
+            .expect("blocking join")
+            .expect("shard joins cleanly");
     }
 
     #[tokio::test]

@@ -8,9 +8,10 @@
 //! the space's records have closed: a generation that is draining still
 //! holds it.
 //!
-//! The residency lock guards arithmetic only. A sweep may take a slot's
-//! state lock, briefly, while it holds this one; nothing takes this lock
-//! while it holds a slot's state lock.
+//! The residency lock guards arithmetic only: a draining generation's
+//! records close with the lock released. A sweep may take a slot's state
+//! lock, briefly, while it holds this one; nothing takes this lock while it
+//! holds a slot's state lock.
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -18,18 +19,18 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
 
-use brain_core::bounds::{space_registry_bounds, MachineBounds, SpaceRegistryBounds};
+use brain_core::bounds::{
+    space_registry_bounds, MachineBounds, SlotStoreBounds, SpaceRegistryBounds,
+};
 use brain_planner::executor::{
     DrainingSpaceRecords, SpaceAccessError, SpaceReadCapacity, SpaceStoreAdmission,
     SpaceStoreAdmissionClass, SpaceStoreBudget, SpaceStoreBudgetError, SpaceStoreCapacity,
     SpaceStoreCharge, SpaceStoreCloseAttempt, SpaceStoreOpenAttempt,
 };
 use brain_storage::SpaceIdentity;
+use parking_lot::Mutex;
 
 use super::slot::{SlotKind, SlotPhase, SpaceSlot};
-
-/// File descriptors one resident space record store holds.
-const FILE_DESCRIPTORS_PER_SLOT: u64 = 1;
 
 /// What one shard's registry may hold, queue and charge, from the shard's
 /// request lane and its slice of the space record cache share.
@@ -56,13 +57,29 @@ impl RegistryBounds {
     }
 
     /// What one resident space is charged against the shard's budget, from
-    /// admission until its records close.
+    /// admission until its records close: its page cache, segment offset
+    /// indexes and per-store state in bytes, and its record store plus
+    /// segment handles in descriptors.
     pub fn slot_charge(&self) -> SpaceStoreCharge {
-        SpaceStoreCharge::new(
-            self.limits.slot_charge_bytes().max(1),
-            FILE_DESCRIPTORS_PER_SLOT,
-        )
-        .expect("a slot charge is nonzero in bytes and descriptors")
+        SpaceStoreCharge::new(self.limits.slot_charge_bytes().max(1), self.slot_fds())
+            .expect("a slot charge is nonzero in bytes and descriptors")
+    }
+
+    /// What each resident space's record store opens with: its page cache,
+    /// segment handles, segment index bytes and read keys.
+    pub fn slot_store(&self) -> SlotStoreBounds {
+        self.limits.slot_store()
+    }
+
+    /// Read payload keys each resident space caches.
+    pub fn read_keys(&self) -> NonZeroUsize {
+        at_least_one(self.limits.read_keys_per_slot())
+    }
+
+    fn slot_fds(&self) -> u64 {
+        u64::try_from(self.limits.slot_fds())
+            .unwrap_or(u64::MAX)
+            .max(1)
     }
 
     /// Spaces the shard keeps resident at once.
@@ -108,7 +125,7 @@ impl RegistryBounds {
             resident,
             cold_opens,
             resident.saturating_mul(self.limits.slot_charge_bytes().max(1)),
-            resident.saturating_mul(FILE_DESCRIPTORS_PER_SLOT),
+            resident.saturating_mul(self.slot_fds()),
         );
         SpaceStoreBudget::new(total, SpaceStoreCapacity::default())
     }
@@ -328,23 +345,36 @@ impl<K: Copy + Eq + Hash, D: Drain> Residency<K, D> {
     /// Close every draining generation nothing uses any more and release
     /// its charge; the rest stay draining. Returns how many closed. Runs on
     /// the blocking pool.
-    pub fn poll_draining(&mut self) -> Result<usize, SpaceStoreBudgetError> {
-        let mut closed = 0;
-        let mut refused = None;
-        let capacity = self.draining.capacity();
-        let draining = std::mem::replace(&mut self.draining, Vec::with_capacity(capacity));
+    ///
+    /// The records close with `residency` unlocked, so admissions, reports
+    /// and other drains proceed while a close runs. A generation keeps its
+    /// charge until its close has finished.
+    pub fn poll_draining(residency: &Mutex<Self>) -> Result<usize, SpaceStoreBudgetError> {
+        let draining = std::mem::take(&mut residency.lock().draining);
+        if draining.is_empty() {
+            return Ok(0);
+        }
+        let mut closed = Vec::with_capacity(draining.len());
+        let mut pending = Vec::new();
         for (records, attempt) in draining {
             match records.try_close() {
-                Ok(()) => match self.budget.finish_close(&attempt) {
-                    Ok(()) => closed += 1,
-                    Err(error) => {
-                        refused.get_or_insert(error);
-                    }
-                },
-                Err(records) => self.draining.push((records, attempt)),
+                Ok(()) => closed.push(attempt),
+                Err(records) => pending.push((records, attempt)),
             }
         }
-        refused.map_or(Ok(closed), Err)
+        let mut residency = residency.lock();
+        residency.draining.append(&mut pending);
+        let mut refused = None;
+        let mut released = 0;
+        for attempt in &closed {
+            match residency.budget.finish_close(attempt) {
+                Ok(()) => released += 1,
+                Err(error) => {
+                    refused.get_or_insert(error);
+                }
+            }
+        }
+        refused.map_or(Ok(released), Err)
     }
 
     pub fn draining(&self) -> usize {
@@ -365,6 +395,7 @@ impl<K: Copy + Eq + Hash, D: Drain> Residency<K, D> {
 mod tests {
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
     use std::time::Instant;
 
     use brain_core::bounds::{resolve, Overrides, Probe};
@@ -469,20 +500,31 @@ mod tests {
         assert_eq!(bounds.lane_max_wait(), Duration::from_millis(2_000));
         assert_eq!(bounds.read_capacity().unwrap().get(), 19);
         assert_eq!(bounds.map_entries(), limits.map_entries());
+        assert_eq!(bounds.read_keys().get(), limits.read_keys_per_slot());
     }
 
     /// B2: each slot opens with a slice of the shard's share, not the whole
-    /// share, and the budget admits only as many slots as the share pays for.
+    /// share, and is charged its page cache, its segment offset indexes and
+    /// its overhead in bytes, and its record store plus segment handles in
+    /// descriptors. The budget admits only as many slots as the share pays
+    /// for, and every resident slot's descriptors fit the shard's slice of
+    /// the segment handle share.
     #[test]
     fn each_slot_is_charged_its_page_cache_and_overhead() {
         let share = 256 * MIB;
-        let bounds = bounds(share);
+        let machine = machine(share);
+        let limits = space_registry_bounds(&machine, 15);
+        let bounds = RegistryBounds::for_shard(&machine, 15);
         let slot_cache = bounds.slot_cache_bytes().get();
         assert_eq!(slot_cache, share / 64);
-        let charge = slot_cache + 256 * 1024;
+        let segment_index = slot_cache / 4;
+        assert_eq!(limits.segment_index_bytes_per_slot(), segment_index);
+        let charge = slot_cache + segment_index + 256 * 1024;
+        let fds = 1 + u64::try_from(limits.segment_handles_per_slot()).unwrap();
+        assert!(fds > 1, "a slot holds at least one segment handle");
         assert_eq!(
             bounds.slot_charge(),
-            SpaceStoreCharge::new(charge, 1).unwrap()
+            SpaceStoreCharge::new(charge, fds).unwrap()
         );
 
         let mut residency: Residency<u8, FakeDrain> = Residency::new(&bounds).unwrap();
@@ -499,7 +541,12 @@ mod tests {
         let reserved = residency.reserved();
         assert_eq!(reserved.cache_bytes(), charge * u64::try_from(max).unwrap());
         assert!(reserved.cache_bytes() <= share);
-        assert_eq!(reserved.file_descriptors(), u64::try_from(max).unwrap());
+        assert_eq!(
+            reserved.file_descriptors(),
+            fds * u64::try_from(max).unwrap()
+        );
+        let shard_fds = machine.segment_handle_fd_share / machine.shards.max(1);
+        assert!(reserved.file_descriptors() <= u64::try_from(shard_fds).unwrap());
         assert!(matches!(
             residency.admit(identity(200)),
             Err(SpaceStoreBudgetError::Exhausted(
@@ -645,7 +692,9 @@ mod tests {
             .unwrap();
         assert_eq!(residency.draining(), 2);
 
-        assert_eq!(residency.poll_draining().unwrap(), 1);
+        let residency = Mutex::new(residency);
+        assert_eq!(Residency::poll_draining(&residency).unwrap(), 1);
+        let mut residency = residency.into_inner();
         assert_eq!(residency.draining(), 1);
         let per_slot = full.cache_bytes() / u64::try_from(max).unwrap();
         assert_eq!(
@@ -662,15 +711,90 @@ mod tests {
             residency.admit(identity(101)),
             Err(SpaceStoreBudgetError::Exhausted(_))
         ));
-        assert_eq!(residency.poll_draining().unwrap(), 0);
+        let residency = Mutex::new(residency);
+        assert_eq!(Residency::poll_draining(&residency).unwrap(), 0);
 
         reader.store(0, Ordering::Relaxed);
-        assert_eq!(residency.poll_draining().unwrap(), 1);
+        assert_eq!(Residency::poll_draining(&residency).unwrap(), 1);
+        let mut residency = residency.into_inner();
         assert_eq!(residency.draining(), 0);
         assert!(matches!(
             residency.admit(identity(101)),
             Ok(SpaceStoreAdmission::Start(_))
         ));
+    }
+
+    /// Records whose close blocks until the test releases it, after telling
+    /// the test the close has started.
+    struct SlowDrain {
+        identity: SpaceIdentity,
+        started: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+
+    impl Drain for SlowDrain {
+        fn identity(&self) -> SpaceIdentity {
+            self.identity
+        }
+
+        fn try_close(self) -> Result<(), Self> {
+            self.started.send(()).unwrap();
+            self.release.recv().unwrap();
+            Ok(())
+        }
+    }
+
+    /// A slow close holds no lock a report or an admission needs, and the
+    /// closing generation keeps its charge until the close has finished.
+    #[test]
+    fn a_slow_close_does_not_block_a_concurrent_report() {
+        let bounds = bounds(GIB);
+        let mut residency: Residency<u8, SlowDrain> = Residency::new(&bounds).unwrap();
+        let SpaceStoreAdmission::Start(attempt) = residency.admit(identity(1)).unwrap() else {
+            panic!("a new space starts an open");
+        };
+        residency.mark_resident(1, &attempt).unwrap();
+        let charged = residency.reserved();
+        let (started_tx, started) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        assert!(residency.leave_ring(&1));
+        residency
+            .begin_drain(SlowDrain {
+                identity: identity(1),
+                started: started_tx,
+                release: release_rx,
+            })
+            .map_err(|(_, error)| error)
+            .unwrap();
+        let residency = Arc::new(Mutex::new(residency));
+
+        let closer = {
+            let residency = Arc::clone(&residency);
+            std::thread::spawn(move || Residency::poll_draining(&residency))
+        };
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        // The close is running: a report reads the ledger at once, and the
+        // closing generation is still charged.
+        let report = residency
+            .try_lock_for(Duration::from_secs(1))
+            .expect("a report is not blocked by a close")
+            .reserved();
+        assert_eq!(report, charged);
+        assert!(matches!(
+            residency.lock().admit(identity(2)),
+            Ok(SpaceStoreAdmission::Start(_))
+        ));
+
+        release.send(()).unwrap();
+        assert_eq!(closer.join().unwrap().unwrap(), 1);
+        let residency = residency.lock();
+        assert_eq!(residency.draining(), 0);
+        assert_eq!(
+            residency.reserved().cache_bytes(),
+            charged.cache_bytes(),
+            "only space 2's open is still charged"
+        );
     }
 
     #[test]

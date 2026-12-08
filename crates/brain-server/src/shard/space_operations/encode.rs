@@ -1,6 +1,8 @@
-//! Space ENCODE and content-hit writes: staging under the owner lock, the WAL
-//! append, and settlement of the pending admission.
+//! Space ENCODE and content-hit writes: the native ENCODE flow, the staging
+//! of each write against its space's generation, and the apply of a staged
+//! ENCODE once its WAL record syncs.
 
+use std::convert::Infallible;
 use std::sync::Arc;
 
 use brain_core::{NamespaceId, RequestId, SubjectId, TrustTier, VECTOR_DIM};
@@ -10,36 +12,99 @@ use brain_ops::index::text_indexer::LexicalChange;
 #[cfg(test)]
 use brain_ops::write::Phase;
 use brain_ops::write::SpaceEncodeIntent;
-use brain_ops::writer::{wal_map::space_encode_to_wal_payload, WalSink, WalSinkError};
+use brain_ops::writer::{wal_map::space_encode_to_wal_payload, WalSinkError};
 use brain_ops::{OpError, OpsContext, RealWriterHandle, RequestCaller};
+use brain_planner::executor::context::NamespaceStores;
 use brain_planner::executor::ResidentSpaceUse;
 use brain_protocol::{EncodeRequest, EncodeResponse, WaitMode};
-use brain_storage::wal::{payload::SpaceEncodeEffects, Lsn, WalRecord};
+use brain_storage::wal::{
+    payload::{SpaceEncodeEffects, SpaceEncodePayload},
+    Lsn,
+};
+use brain_storage::SpaceIdentity;
 
 use super::custody::CustodyError;
 use super::errors::{custody_refusal, owner_busy, owner_faulted, unavailable, use_refusal};
+use super::registry::{JobClass, SlotKey};
 use super::transaction::{buffered_encode_ack, transaction_authority};
-use super::{
-    ready_state, take_ready, ContentHitQuery, EncodeAdmission, EncodeTicket, FaultedSpace,
-    PayloadKeys, PendingEncode, ResidentState, SpaceOperations, SpaceOwner,
-};
+use super::writes::{Effect, LaneCtx, Stage, StageError, WriteFault};
 #[cfg(test)]
 use super::{require_scope, ContentHitQueryInput};
+use super::{ContentHitQuery, PayloadKeys, SpaceOperations, SpaceOwner};
 
-enum PreparedEncode {
-    Repeat(SpaceEncodeReceipt),
-    Append {
-        ticket: EncodeTicket,
-        record: WalRecord,
+/// An ENCODE with ACK that inserts one memory unless its request already
+/// has a receipt or its content binds to an existing memory.
+pub enum EncodeWrite {
+    /// A validated, embedded native ENCODE. Its memory slot is reserved from
+    /// `writer` only once staging decides to insert.
+    Native {
+        caller: RequestCaller,
+        prepared: Box<PreparedNativeEncode>,
+        vector: Box<[f32; VECTOR_DIM]>,
+        writer: Arc<RealWriterHandle>,
+    },
+    /// A built intent, already authorized for its actor, whose memory
+    /// identifier the caller allocated; refused when that slot's identifier
+    /// has changed.
+    #[cfg(test)]
+    Intent {
+        intent: SpaceEncodeIntent,
+        subject: Option<SubjectId>,
     },
 }
 
-enum NativeEncodeCheck {
-    Receipt(SpaceEncodeReceipt),
-    NeedsInsert {
-        operation: ResidentSpaceUse,
-        has_active_schema: bool,
+/// An ENCODE's probe: it answers the request's prior receipt or binds the
+/// request to a memory with the same content, and never inserts a memory.
+pub enum ContentHitWrite {
+    /// The probe a native ENCODE runs before it embeds.
+    Native {
+        caller: RequestCaller,
+        facts: Box<EncodeFacts>,
     },
+    /// A content-hit query against a known generation, already authorized
+    /// for its actor.
+    #[cfg(test)]
+    Query(ContentHitQuery),
+}
+
+/// What an ENCODE's probe checks, taken from its prepared request.
+#[derive(Clone, Copy)]
+pub struct EncodeFacts {
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    request_id: RequestId,
+    request_digest: [u8; 32],
+    subject: Option<MemorySubject>,
+    tier: TrustTier,
+    query: Option<ContentHitQuery>,
+}
+
+impl EncodeFacts {
+    pub fn of(prepared: &PreparedNativeEncode) -> Self {
+        Self {
+            identity: prepared.identity(),
+            namespace: prepared.namespace(),
+            request_id: prepared.request_id(),
+            request_digest: *prepared.request_digest(),
+            subject: prepared.subject(),
+            tier: prepared.tier(),
+            query: ContentHitQuery::from_prepared(prepared),
+        }
+    }
+}
+
+/// A staged ENCODE: its admitted payload keys, its WAL payload and the
+/// lexical changes it makes once applied.
+pub struct PendingEncode {
+    keys: PayloadKeys,
+    payload: SpaceEncodePayload,
+    request_id: RequestId,
+    lexical: Vec<LexicalChange>,
+}
+
+enum Probe {
+    Receipt(SpaceEncodeReceipt),
+    Insert { has_active_schema: bool },
 }
 
 impl ContentHitQuery {
@@ -140,20 +205,12 @@ impl SpaceOperations {
                 .encode_in_transaction(caller, txn_id, prepared, ctx, writer)
                 .await;
         }
-        let owner = self.clone();
-        let prepared_caller = caller.clone();
-        let (prepared, receipt) = glommio::executor()
-            .spawn_blocking(move || {
-                let mut state = owner.owner.try_lock().ok_or_else(owner_busy)?;
-                let receipt =
-                    match owner.check_native_encode(&mut state, &prepared_caller, &prepared)? {
-                        NativeEncodeCheck::Receipt(receipt) => Some(receipt),
-                        NativeEncodeCheck::NeedsInsert { .. } => None,
-                    };
-                Ok::<_, OpError>((prepared, receipt))
-            })
-            .await?;
-        if let Some(receipt) = receipt {
+        let key = SlotKey::new(namespace, caller.space_id)?;
+        let probe = ContentHitWrite::Native {
+            caller: caller.clone(),
+            facts: Box::new(EncodeFacts::of(&prepared)),
+        };
+        if let Some(receipt) = self.submit(key, probe, JobClass::Foreground, None).await? {
             return Ok(encode_ack(&receipt));
         }
         if writer
@@ -164,12 +221,14 @@ impl SpaceOperations {
                 "selected ENCODE embedding model does not match the shard's active model".into(),
             ));
         }
-        let vector = prepared.embed().await?;
-        let owner = self.clone();
-        let staged = glommio::executor()
-            .spawn_blocking(move || owner.stage_native_encode(&caller, prepared, vector, &writer))
-            .await?;
-        let receipt = self.finish_staged_encode(staged).await?;
+        let vector = Box::new(prepared.embed().await?);
+        let write = EncodeWrite::Native {
+            caller,
+            prepared: Box::new(prepared),
+            vector,
+            writer,
+        };
+        let receipt = self.submit(key, write, JobClass::Foreground, None).await?;
         Ok(encode_ack(&receipt))
     }
 
@@ -217,7 +276,8 @@ impl SpaceOperations {
                     authenticated_namespace,
                     identity,
                 )?;
-                let has_active_schema = preflight_owner.schema_presence(
+                let has_active_schema = schema_presence(
+                    &preflight_owner.stores,
                     &operation,
                     authenticated_namespace,
                     &schema_name,
@@ -267,8 +327,12 @@ impl SpaceOperations {
                     authenticated_namespace,
                     identity,
                 )?;
-                let has_active_schema =
-                    owner.schema_presence(&operation, authenticated_namespace, &schema_name);
+                let has_active_schema = schema_presence(
+                    &owner.stores,
+                    &operation,
+                    authenticated_namespace,
+                    &schema_name,
+                );
                 let slot = writer.reserve_memory_slot().map_err(|error| {
                     OpError::ExecError(brain_planner::ExecError::WriterFailed(error))
                 })?;
@@ -293,7 +357,7 @@ impl SpaceOperations {
         ))
     }
 
-    /// Resolve a content hit through the same checked owner used by ENCODE.
+    /// Resolve a content hit through the same space write path ENCODE uses.
     #[cfg(test)]
     pub async fn content_hit(
         self: Arc<Self>,
@@ -303,226 +367,15 @@ impl SpaceOperations {
         caller.require(brain_metadata::api_keys::bits::ENCODE, "ENCODE")?;
         require_scope(&caller)?;
         caller.require_space(query.identity.space(), "ENCODE")?;
-        glommio::executor()
-            .spawn_blocking(move || self.bind_content_hit(&caller, &query))
-            .await
-    }
-
-    #[cfg(test)]
-    fn bind_content_hit(
-        &self,
-        caller: &RequestCaller,
-        query: &ContentHitQuery,
-    ) -> Result<Option<SpaceEncodeReceipt>, OpError> {
-        let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
-        let namespace = self.authenticated_namespace(&owner, caller)?;
-        query.authorize_actor(caller, namespace)?;
-        let operation = self.acquire_encode(&mut owner, caller, namespace, query.identity)?;
-        if let Some(receipt) = repeated_encode(&operation, query.request_id, &query.request_digest)?
-        {
-            return Ok(Some(receipt));
-        }
-        self.bind_content_at(&mut owner, &operation, query)
-    }
-
-    fn bind_content_at(
-        &self,
-        owner: &mut SpaceOwner,
-        operation: &ResidentSpaceUse,
-        query: &ContentHitQuery,
-    ) -> Result<Option<SpaceEncodeReceipt>, OpError> {
-        let result = {
-            let ready = ready_state(&mut owner.state);
-            let request = brain_metadata::ContentHitRequest::new(
-                query.identity,
-                query.namespace,
-                query.request_id,
-                query.request_digest,
-                query.content_hash,
-                query.session_id,
-                query.subject,
-            )
-            .map_err(unavailable)?;
-            let subject = query.subject.map(MemorySubject::subject);
-            let payload_key = if operation
-                .content_hit_mac_present(subject)
-                .map_err(unavailable)?
-            {
-                let binding = ready.binding;
-                Some(
-                    ready
-                        .custody
-                        .write(|keystore, ring| {
-                            GenerationRootKeys::new(query.identity, keystore, ring)?
-                                .replay_payload_key(binding, subject)
-                        })
-                        .map_err(custody_refusal)?,
-                )
-            } else {
-                None
-            };
-            operation.commit_content_hit(
-                ready.placement,
-                &request,
-                query.has_active_schema,
-                payload_key
-                    .as_ref()
-                    .map(|keys| keys as &dyn brain_metadata::SubjectDataKeys),
-            )
-        };
-        self.finish_content_hit(owner, query.request_id, result)
-    }
-
-    fn acquire_encode(
-        &self,
-        owner: &mut SpaceOwner,
-        caller: &RequestCaller,
-        namespace: NamespaceId,
-        identity: brain_storage::SpaceIdentity,
-    ) -> Result<ResidentSpaceUse, OpError> {
-        let ready = self.ready_for(owner, namespace, caller.space_id)?;
-        if ready.resident.identity() != identity {
-            return Err(OpError::Unauthorized(
-                "ENCODE requires the prepared space generation".into(),
-            ));
-        }
-        ready.resident.try_acquire(identity).map_err(use_refusal)
-    }
-
-    fn check_native_encode(
-        &self,
-        owner: &mut SpaceOwner,
-        caller: &RequestCaller,
-        prepared: &PreparedNativeEncode,
-    ) -> Result<NativeEncodeCheck, OpError> {
-        let namespace = self.authenticated_namespace(owner, caller)?;
-        let query = ContentHitQuery::from_prepared(prepared);
-        if let Some(query) = &query {
-            query.authorize_actor(caller, namespace)?;
-        } else {
-            require_encode_actor(
-                caller,
-                namespace,
-                prepared.namespace(),
-                prepared.subject(),
-                prepared.tier(),
-            )?;
-        }
-        let operation = self.acquire_encode(owner, caller, namespace, prepared.identity())?;
-        if let Some(receipt) =
-            repeated_encode(&operation, prepared.request_id(), prepared.request_digest())?
-        {
-            return Ok(NativeEncodeCheck::Receipt(receipt));
-        }
-        let has_active_schema = self.schema_presence(&operation, namespace, &caller.namespace);
-        if let Some(query) = query {
-            if let Some(receipt) =
-                self.bind_content_at(owner, &operation, &query.with_schema(has_active_schema))?
-            {
-                return Ok(NativeEncodeCheck::Receipt(receipt));
-            }
-        }
-        Ok(NativeEncodeCheck::NeedsInsert {
-            operation,
-            has_active_schema,
-        })
-    }
-
-    fn schema_presence(
-        &self,
-        operation: &ResidentSpaceUse,
-        namespace: NamespaceId,
-        name: &str,
-    ) -> bool {
-        let lookup = || -> Result<bool, String> {
-            if let Some(present) = operation
-                .declared_schema(name)
-                .map_err(|error| error.to_string())?
-            {
-                return Ok(present);
-            }
-            let control = self
-                .stores
-                .get(namespace)
-                .map_err(|error| error.to_string())?;
-            let txn = control.read_txn().map_err(|error| error.to_string())?;
-            Ok(brain_metadata::schema::declared::declared_vocabulary_exact(
-                &txn,
-                brain_metadata::DeclScope::base(name),
-            )
-            .map_err(|error| error.to_string())?
-            .is_some_and(|schema| !schema.is_empty()))
-        };
-        match lookup() {
-            Ok(present) => present,
-            Err(error) => {
-                tracing::warn!(namespace_id = namespace.raw(), error = %error, "schema presence unresolved for space ENCODE");
-                false
-            }
-        }
-    }
-
-    fn stage_native_encode(
-        &self,
-        caller: &RequestCaller,
-        prepared: PreparedNativeEncode,
-        vector: [f32; VECTOR_DIM],
-        writer: &RealWriterHandle,
-    ) -> Result<PreparedEncode, OpError> {
-        let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
-        let (operation, has_active_schema) =
-            match self.check_native_encode(&mut owner, caller, &prepared)? {
-                NativeEncodeCheck::Receipt(receipt) => return Ok(PreparedEncode::Repeat(receipt)),
-                NativeEncodeCheck::NeedsInsert {
-                    operation,
-                    has_active_schema,
-                } => (operation, has_active_schema),
-            };
-        let slot = writer
-            .reserve_memory_slot()
-            .map_err(|error| OpError::ExecError(brain_planner::ExecError::WriterFailed(error)))?;
-        let memory_id = operation.memory_id_for_slot(slot).map_err(unavailable)?;
-        let request_id = prepared.request_id();
-        let identity = prepared.identity();
-        let subject = prepared.subject().map(MemorySubject::subject);
-        let write = prepared.into_write(memory_id, vector, brain_ops::clock::now_unix_nanos())?;
-        let intent = SpaceEncodeIntent::new(identity, self.stores.catalog(), request_id, write)
-            .map_err(unavailable)?;
-        self.stage_exact_encode(&mut owner, operation, &intent, subject, has_active_schema)
-    }
-
-    pub fn finish_content_hit(
-        &self,
-        owner: &mut SpaceOwner,
-        request_id: RequestId,
-        result: Result<
-            Option<SpaceEncodeReceipt>,
-            brain_planner::executor::ResidentSpaceRecordsError,
-        >,
-    ) -> Result<Option<SpaceEncodeReceipt>, OpError> {
-        match result {
-            Ok(receipt) => Ok(receipt),
-            Err(brain_planner::executor::ResidentSpaceRecordsError::EncodeReceipt(
-                brain_metadata::SpaceEncodeReceiptError::Conflict,
-            )) => Err(OpError::Conflict(
-                "ENCODE request_id was used with different inputs".into(),
-            )),
-            Err(
-                error @ brain_planner::executor::ResidentSpaceRecordsError::EncodeReceipt(
-                    brain_metadata::SpaceEncodeReceiptError::Commit(_),
-                ),
-            ) => {
-                let ready = take_ready(&mut owner.state);
-                owner.state = ResidentState::Faulted(FaultedSpace {
-                    ready,
-                    request_id,
-                    lsn: None,
-                });
-                tracing::error!(error = %error, "content-hit receipt commit requires reconciliation");
-                Err(owner_faulted())
-            }
-            Err(error) => Err(unavailable(error)),
-        }
+        let key = self.slot_key(&caller).await?;
+        query.authorize_actor(&caller, key.namespace())?;
+        self.submit(
+            key,
+            ContentHitWrite::Query(query),
+            JobClass::Foreground,
+            None,
+        )
+        .await
     }
 
     /// The detached shard dispatch owns this future through terminal storage
@@ -533,165 +386,146 @@ impl SpaceOperations {
         caller: RequestCaller,
         intent: SpaceEncodeIntent,
     ) -> Result<SpaceEncodeReceipt, OpError> {
-        let owner = Arc::clone(&self);
-        let prepared = glommio::executor()
-            .spawn_blocking(move || owner.prepare_encode(&caller, &intent))
-            .await?;
-        self.finish_staged_encode(prepared).await
-    }
-
-    async fn finish_staged_encode(
-        self: Arc<Self>,
-        prepared: PreparedEncode,
-    ) -> Result<SpaceEncodeReceipt, OpError> {
-        let (ticket, record) = match prepared {
-            PreparedEncode::Repeat(receipt) => return Ok(receipt),
-            PreparedEncode::Append { ticket, record } => (ticket, record),
-        };
-        let outcome = self.wal.append(record).await;
-        #[cfg(feature = "wal-crash-test-hooks")]
-        if let (Some(marker), Ok(lsn)) = (&self.wal_sync_marker, &outcome) {
-            std::fs::write(marker, lsn.raw().to_string())
-                .expect("write post-sync crash-test marker");
-            loop {
-                glommio::timer::sleep(std::time::Duration::from_secs(60)).await;
-            }
-        }
-        let owner = Arc::clone(&self);
-        let (receipt, lexical) = glommio::executor()
-            .spawn_blocking(move || owner.finish_encode(ticket, outcome))
-            .await?;
-        self.lexical.publish_all(lexical, None).await;
-        Ok(receipt)
-    }
-
-    #[cfg(test)]
-    fn prepare_encode(
-        &self,
-        caller: &RequestCaller,
-        intent: &SpaceEncodeIntent,
-    ) -> Result<PreparedEncode, OpError> {
         caller.require(brain_metadata::api_keys::bits::ENCODE, "ENCODE")?;
-        require_scope(caller)?;
-        let request = intent.request_key();
-        let identity = request.identity();
-        caller.require_space(identity.space(), "ENCODE")?;
-        let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
-        let namespace = self.authenticated_namespace(&owner, caller)?;
-        let subject = authorize_encode(caller, namespace, intent)?;
-        let operation = self.acquire_encode(&mut owner, caller, namespace, identity)?;
-        if let Some(receipt) =
-            repeated_encode(&operation, request.request_id(), intent.request_hash())?
-        {
-            return Ok(PreparedEncode::Repeat(receipt));
-        }
-        let candidate = operation
-            .memory_id_for_slot(intent.memory_id().slot())
-            .map_err(unavailable)?;
-        if candidate != intent.memory_id() {
-            return Err(OpError::Conflict(
-                "ENCODE memory slot version has changed".into(),
-            ));
-        }
-        self.stage_exact_encode(&mut owner, operation, intent, subject, false)
+        require_scope(&caller)?;
+        caller.require_space(intent.request_key().identity().space(), "ENCODE")?;
+        let key = self.slot_key(&caller).await?;
+        let subject = authorize_encode(&caller, key.namespace(), &intent)?;
+        self.submit(
+            key,
+            EncodeWrite::Intent { intent, subject },
+            JobClass::Foreground,
+            None,
+        )
+        .await
     }
 
-    fn stage_exact_encode(
+    fn acquire_encode(
         &self,
         owner: &mut SpaceOwner,
-        operation: ResidentSpaceUse,
-        intent: &SpaceEncodeIntent,
-        subject: Option<SubjectId>,
-        has_active_schema: bool,
-    ) -> Result<PreparedEncode, OpError> {
-        let request = intent.request_key();
-        let identity = request.identity();
-        let sequence = owner
-            .last_admission
-            .checked_add(1)
-            .ok_or_else(|| OpError::PermanentFault("space admission sequence exhausted".into()))?;
-        let ready = ready_state(&mut owner.state);
-        let binding = ready.binding;
-        let keys = ready.custody.write(|keystore, ring| {
-            PayloadKeys::admit(
-                &mut GenerationRootKeys::new(identity, keystore, ring)?,
-                binding,
-                subject,
-            )
-        });
-        let keys = match keys {
-            Ok(keys) => keys,
-            Err(CustodyError::Uncertain(error)) => {
-                drop(operation);
-                let ready = take_ready(&mut owner.state);
-                owner.state = ResidentState::Faulted(FaultedSpace {
-                    ready,
-                    request_id: request.request_id(),
-                    lsn: None,
-                });
-                tracing::error!(error = %error, "space payload custody publication needs reconciliation");
-                return Err(owner_faulted());
-            }
-            Err(error) => return Err(custody_refusal(error)),
-        };
-        let payload = space_encode_to_wal_payload(intent, &keys)
-            .map_err(unavailable)?
-            .with_effects(SpaceEncodeEffects::extraction(has_active_schema));
-        let record = payload.wal_record();
-        let namespace = ready_state(&mut owner.state).namespace;
-        self.mark_derivation_pending(&mut owner.derivation, namespace, identity.space())?;
-        let ready = take_ready(&mut owner.state);
-        let admission = EncodeAdmission { sequence, request };
-        owner.last_admission = sequence;
-        owner.state = ResidentState::Pending(PendingEncode {
-            operation,
-            keys,
-            payload,
-            ready,
-            admission,
-            lexical: LexicalChange::of_write(intent.write()),
-        });
-        Ok(PreparedEncode::Append {
-            ticket: EncodeTicket(admission),
-            record,
-        })
-    }
-
-    /// Settle the pending ENCODE. A committed ENCODE also answers the lexical
-    /// changes its records made.
-    pub fn finish_encode(
-        &self,
-        ticket: EncodeTicket,
-        outcome: Result<Lsn, WalSinkError>,
-    ) -> Result<(SpaceEncodeReceipt, Vec<LexicalChange>), OpError> {
-        let mut owner = self.owner.lock();
-        if !matches!(&owner.state, ResidentState::Pending(pending) if pending.admission == ticket.0)
-        {
-            return Err(OpError::Internal(
-                "ENCODE completion does not match the pending admission".into(),
+        caller: &RequestCaller,
+        namespace: NamespaceId,
+        identity: SpaceIdentity,
+    ) -> Result<ResidentSpaceUse, OpError> {
+        let ready = self.ready_for(owner, namespace, caller.space_id)?;
+        if ready.resident.identity() != identity {
+            return Err(OpError::Unauthorized(
+                "ENCODE requires the prepared space generation".into(),
             ));
         }
-        let ResidentState::Pending(pending) =
-            std::mem::replace(&mut owner.state, ResidentState::Empty)
-        else {
-            unreachable!("verified pending admission while holding its lock");
+        ready.resident.try_acquire(identity).map_err(use_refusal)
+    }
+}
+
+impl EncodeWrite {
+    /// Answer a prior receipt or a content hit, or admit the request's
+    /// payload key, mark the space for derivation and yield its WAL record.
+    pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<SpaceEncodeReceipt, PendingEncode> {
+        self.try_stage(ctx).into()
+    }
+
+    fn try_stage(
+        self,
+        ctx: &mut LaneCtx<'_>,
+    ) -> Result<Stage<SpaceEncodeReceipt, PendingEncode>, StageError> {
+        match self {
+            Self::Native {
+                caller,
+                prepared,
+                vector,
+                writer,
+            } => {
+                let has_active_schema = match probe(ctx, &caller, &EncodeFacts::of(&prepared))? {
+                    Probe::Receipt(receipt) => return Ok(Stage::Answer(Ok(receipt))),
+                    Probe::Insert { has_active_schema } => has_active_schema,
+                };
+                let slot = writer.reserve_memory_slot().map_err(|error| {
+                    OpError::ExecError(brain_planner::ExecError::WriterFailed(error))
+                })?;
+                let memory_id = ctx
+                    .records()
+                    .memory_id_for_slot(slot)
+                    .map_err(unavailable)?;
+                let request_id = prepared.request_id();
+                let identity = prepared.identity();
+                let subject = prepared.subject().map(MemorySubject::subject);
+                let write =
+                    prepared.into_write(memory_id, *vector, brain_ops::clock::now_unix_nanos())?;
+                let intent =
+                    SpaceEncodeIntent::new(identity, ctx.stores().catalog(), request_id, write)
+                        .map_err(unavailable)?;
+                stage_intent(ctx, &intent, subject, has_active_schema)
+            }
+            #[cfg(test)]
+            Self::Intent { intent, subject } => {
+                let request = intent.request_key();
+                require_generation(ctx, request.identity())?;
+                if let Some(receipt) =
+                    repeated_encode(ctx.records(), request.request_id(), intent.request_hash())?
+                {
+                    return Ok(Stage::Answer(Ok(receipt)));
+                }
+                let candidate = ctx
+                    .records()
+                    .memory_id_for_slot(intent.memory_id().slot())
+                    .map_err(unavailable)?;
+                if candidate != intent.memory_id() {
+                    return Err(
+                        OpError::Conflict("ENCODE memory slot version has changed".into()).into(),
+                    );
+                }
+                stage_intent(ctx, &intent, subject, false)
+            }
+        }
+    }
+}
+
+impl ContentHitWrite {
+    /// Answer the request's prior receipt or its content hit, or `None` when
+    /// the request must insert. A receipt that fails to commit faults the
+    /// space.
+    pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<Option<SpaceEncodeReceipt>, Infallible> {
+        self.try_stage(ctx).into()
+    }
+
+    fn try_stage(
+        self,
+        ctx: &mut LaneCtx<'_>,
+    ) -> Result<Stage<Option<SpaceEncodeReceipt>, Infallible>, StageError> {
+        let receipt = match self {
+            Self::Native { caller, facts } => match probe(ctx, &caller, &facts)? {
+                Probe::Receipt(receipt) => Some(receipt),
+                Probe::Insert { .. } => None,
+            },
+            #[cfg(test)]
+            Self::Query(query) => {
+                require_generation(ctx, query.identity)?;
+                match repeated_encode(ctx.records(), query.request_id, &query.request_digest)? {
+                    Some(receipt) => Some(receipt),
+                    None => bind_content(ctx, &query)?,
+                }
+            }
         };
-        let PendingEncode {
-            operation,
+        Ok(Stage::Answer(Ok(receipt)))
+    }
+}
+
+impl PendingEncode {
+    /// Apply the ENCODE at its synced LSN. An unresolved append or a failed
+    /// apply faults the space; a storage fault is answered as the shard's.
+    pub fn finish(
+        self,
+        ctx: &LaneCtx<'_>,
+        outcome: Result<Lsn, WalSinkError>,
+    ) -> (Effect, Result<SpaceEncodeReceipt, OpError>) {
+        let Self {
             keys,
             payload,
-            ready,
-            admission,
+            request_id,
             lexical,
-        } = pending;
-        let (lsn, result) = match outcome {
-            Ok(lsn) => {
-                let result = operation.commit_encode(ready.placement, lsn, &payload, &keys);
-                (Some(lsn), result.map_err(|error| {
-                    tracing::error!(wal_lsn = lsn.raw(), error = %error, "synced space ENCODE needs replay reconciliation");
-                    owner_faulted()
-                }))
-            }
+        } = self;
+        let lsn = match outcome {
+            Ok(lsn) => lsn,
             Err(error) => {
                 tracing::error!(error = %error, "space ENCODE WAL disposition is unresolved");
                 let refusal = match error {
@@ -700,29 +534,225 @@ impl SpaceOperations {
                     }
                     _ => owner_faulted(),
                 };
-                (None, Err(refusal))
+                let fault = WriteFault::new(request_id, None);
+                return (
+                    Effect::Faulted {
+                        fault,
+                        applied: None,
+                    },
+                    Err(refusal),
+                );
             }
         };
-        if result.is_ok() {
-            self.derivation_backlog.measure(ready.namespace, &operation);
-        }
-        drop(operation);
-        drop(keys);
-        match result {
+        match ctx
+            .records()
+            .commit_encode(ctx.placement(), lsn, &payload, &keys)
+        {
             Ok(receipt) => {
-                self.watermark
-                    .commit(receipt.lsn().raw(), receipt.lsn().raw());
-                owner.state = ResidentState::Ready(ready);
-                Ok((receipt, lexical))
+                ctx.measure_backlog();
+                (
+                    Effect::Applied {
+                        lsn: receipt.lsn(),
+                        lexical,
+                    },
+                    Ok(receipt),
+                )
             }
             Err(error) => {
-                owner.state = ResidentState::Faulted(FaultedSpace {
-                    ready,
-                    request_id: admission.request.request_id(),
-                    lsn,
-                });
-                Err(error)
+                tracing::error!(wal_lsn = lsn.raw(), error = %error, "synced space ENCODE needs replay reconciliation");
+                let fault = WriteFault::new(request_id, Some(lsn));
+                (
+                    Effect::Faulted {
+                        fault,
+                        applied: None,
+                    },
+                    Err(owner_faulted()),
+                )
             }
+        }
+    }
+}
+
+/// The probe every native ENCODE runs: the caller is the prepared actor of
+/// the generation it was prepared for, a prior receipt answers the request,
+/// and a content hit binds it.
+fn probe(
+    ctx: &mut LaneCtx<'_>,
+    caller: &RequestCaller,
+    facts: &EncodeFacts,
+) -> Result<Probe, StageError> {
+    let namespace = ctx.namespace();
+    match &facts.query {
+        Some(query) => query.authorize_actor(caller, namespace)?,
+        None => require_encode_actor(
+            caller,
+            namespace,
+            facts.namespace,
+            facts.subject,
+            facts.tier,
+        )?,
+    }
+    require_generation(ctx, facts.identity)?;
+    if let Some(receipt) = repeated_encode(ctx.records(), facts.request_id, &facts.request_digest)?
+    {
+        return Ok(Probe::Receipt(receipt));
+    }
+    let has_active_schema =
+        schema_presence(ctx.stores(), ctx.records(), namespace, &caller.namespace);
+    if let Some(query) = facts.query {
+        if let Some(receipt) = bind_content(ctx, &query.with_schema(has_active_schema))? {
+            return Ok(Probe::Receipt(receipt));
+        }
+    }
+    Ok(Probe::Insert { has_active_schema })
+}
+
+fn require_generation(ctx: &LaneCtx<'_>, identity: SpaceIdentity) -> Result<(), OpError> {
+    if ctx.identity() != identity {
+        return Err(OpError::Unauthorized(
+            "ENCODE requires the prepared space generation".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Bind the request to a memory of the same content. A receipt the
+/// generation fails to commit faults the space.
+fn bind_content(
+    ctx: &LaneCtx<'_>,
+    query: &ContentHitQuery,
+) -> Result<Option<SpaceEncodeReceipt>, StageError> {
+    let request = brain_metadata::ContentHitRequest::new(
+        query.identity,
+        query.namespace,
+        query.request_id,
+        query.request_digest,
+        query.content_hash,
+        query.session_id,
+        query.subject,
+    )
+    .map_err(unavailable)?;
+    let subject = query.subject.map(MemorySubject::subject);
+    let payload_key = if ctx
+        .records()
+        .content_hit_mac_present(subject)
+        .map_err(unavailable)?
+    {
+        let binding = ctx.binding();
+        Some(
+            ctx.custody()
+                .write(|keystore, ring| {
+                    GenerationRootKeys::new(query.identity, keystore, ring)?
+                        .replay_payload_key(binding, subject)
+                })
+                .map_err(custody_refusal)?,
+        )
+    } else {
+        None
+    };
+    let result = ctx.records().commit_content_hit(
+        ctx.placement(),
+        &request,
+        query.has_active_schema,
+        payload_key
+            .as_ref()
+            .map(|keys| keys as &dyn brain_metadata::SubjectDataKeys),
+    );
+    match result {
+        Ok(receipt) => Ok(receipt),
+        Err(brain_planner::executor::ResidentSpaceRecordsError::EncodeReceipt(
+            brain_metadata::SpaceEncodeReceiptError::Conflict,
+        )) => {
+            Err(OpError::Conflict("ENCODE request_id was used with different inputs".into()).into())
+        }
+        Err(
+            error @ brain_planner::executor::ResidentSpaceRecordsError::EncodeReceipt(
+                brain_metadata::SpaceEncodeReceiptError::Commit(_),
+            ),
+        ) => {
+            tracing::error!(error = %error, "content-hit receipt commit requires reconciliation");
+            Err(StageError::Faulted(WriteFault::new(query.request_id, None)))
+        }
+        Err(error) => Err(unavailable(error).into()),
+    }
+}
+
+/// Admit the request's payload key, mark the space for derivation and yield
+/// the ENCODE's WAL record. A custody publication whose outcome is unknown
+/// faults the space.
+fn stage_intent(
+    ctx: &mut LaneCtx<'_>,
+    intent: &SpaceEncodeIntent,
+    subject: Option<SubjectId>,
+    has_active_schema: bool,
+) -> Result<Stage<SpaceEncodeReceipt, PendingEncode>, StageError> {
+    let request = intent.request_key();
+    let identity = request.identity();
+    let binding = ctx.binding();
+    let keys = ctx.custody().write(|keystore, ring| {
+        PayloadKeys::admit(
+            &mut GenerationRootKeys::new(identity, keystore, ring)?,
+            binding,
+            subject,
+        )
+    });
+    let keys = match keys {
+        Ok(keys) => keys,
+        Err(CustodyError::Uncertain(error)) => {
+            tracing::error!(error = %error, "space payload custody publication needs reconciliation");
+            return Err(StageError::Faulted(WriteFault::new(
+                request.request_id(),
+                None,
+            )));
+        }
+        Err(error) => return Err(custody_refusal(error).into()),
+    };
+    let payload = space_encode_to_wal_payload(intent, &keys)
+        .map_err(unavailable)?
+        .with_effects(SpaceEncodeEffects::derivations(has_active_schema));
+    let record = payload.wal_record();
+    ctx.mark_derivation()?;
+    Ok(Stage::Append {
+        record,
+        pending: PendingEncode {
+            keys,
+            payload,
+            request_id: request.request_id(),
+            lexical: LexicalChange::of_write(intent.write()),
+        },
+    })
+}
+
+/// Whether the namespace declares a schema for `name`: the generation's own
+/// declaration first, then the namespace control store's. An unresolved
+/// lookup reads as no schema.
+fn schema_presence(
+    stores: &NamespaceStores,
+    operation: &ResidentSpaceUse,
+    namespace: NamespaceId,
+    name: &str,
+) -> bool {
+    let lookup = || -> Result<bool, String> {
+        if let Some(present) = operation
+            .declared_schema(name)
+            .map_err(|error| error.to_string())?
+        {
+            return Ok(present);
+        }
+        let control = stores.get(namespace).map_err(|error| error.to_string())?;
+        let txn = control.read_txn().map_err(|error| error.to_string())?;
+        Ok(brain_metadata::schema::declared::declared_vocabulary_exact(
+            &txn,
+            brain_metadata::DeclScope::base(name),
+        )
+        .map_err(|error| error.to_string())?
+        .is_some_and(|schema| !schema.is_empty()))
+    };
+    match lookup() {
+        Ok(present) => present,
+        Err(error) => {
+            tracing::warn!(namespace_id = namespace.raw(), error = %error, "schema presence unresolved for space ENCODE");
+            false
         }
     }
 }

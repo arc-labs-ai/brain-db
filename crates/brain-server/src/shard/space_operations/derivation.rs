@@ -1,4 +1,4 @@
-//! Claims, graph writes and derivation on a space owner, and the spaces
+//! Claims, graph writes and derivation as writes of a space, and the spaces
 //! awaiting derivation.
 
 use std::collections::BTreeSet;
@@ -12,12 +12,12 @@ use brain_core::{
 use brain_metadata::{
     derivation_pending_clear, derivation_pending_list, derivation_pending_mark,
     read_space_derivation_receipt, DerivationOrigin, DerivationSettlement, DerivedEntity,
-    DerivedGraph, DerivedNode, DerivedRelation, QualifiedName, SpaceDerivation,
-    SpaceDerivationApplied,
+    DerivedGraph, DerivedNode, DerivedRelation, EntityKeys, QualifiedName, SpaceDerivation,
+    SpaceDerivationApplied, MAX_DERIVATIONS_PER_RECORD,
 };
 use brain_metadata::{GenerationRootKeys, SpaceClaim as GenerationClaim};
 use brain_ops::handlers::statement::validate_statement_create_request;
-use brain_ops::writer::{WalSink, WalSinkError};
+use brain_ops::writer::WalSinkError;
 use brain_ops::{OpError, RequestCaller};
 use brain_planner::executor::ResidentSpaceUse;
 use brain_protocol::envelope::response::ResponseBody;
@@ -28,24 +28,27 @@ use brain_protocol::{
 use brain_storage::wal::{
     payload::{
         ClaimWriter, SpaceClaim as WalClaim, SpaceClaimPayload, SpaceClaimPayloadError,
-        SpaceDerivationOrigin, SpaceDerivationPayload,
+        SpaceDerivationEntry, SpaceDerivationOrigin, SpaceDerivationPayload,
+        SpaceDerivationPayloadError, MAX_DERIVATION_RECORD_BYTES,
     },
     Lsn, WalRecord,
 };
 use brain_storage::SpaceIdentity;
 use brain_workers::workers::{
-    SpaceDerivationCommitted, SpaceDerivationInput, SpaceDerivationPortError, SpaceDerivationTarget,
+    DerivationMemberOutcome, SpaceDerivationCommitted, SpaceDerivationInput,
+    SpaceDerivationPortError, SpaceDerivationTarget,
 };
 
 use super::custody::CustodyError;
 use super::errors::{
-    claim_error, custody_refusal, derivation_error, invalid_field, invalid_graph, owner_busy,
-    owner_faulted, port_error, port_owner_busy, port_unavailable, port_use_refusal, unavailable,
-    use_refusal,
+    claim_error, custody_refusal, derivation_error, invalid_field, invalid_graph, owner_faulted,
+    port_error, port_owner_busy, port_unavailable, port_use_refusal, unavailable,
 };
+use super::registry::{JobClass, SlotKey};
+use super::writes::{Effect, LaneCtx, Stage, StageError, WriteFault};
 use super::{
-    now_unix_nanos, owner_serves, ready_state, require_scope, take_ready, FaultedSpace,
-    PendingClaim, PendingDerivation, ResidentState, SpaceOperations, SpaceOwner,
+    now_unix_nanos, owner_serves, ready_state, require_scope, ResidentState, SpaceOperations,
+    SpaceOwner,
 };
 
 /// Spaces known to hold memories awaiting derivation. The durable record is
@@ -61,19 +64,79 @@ pub struct PendingSpaces {
 /// The most marked spaces the owner holds in memory.
 const MAX_PENDING_SPACES: usize = 4096;
 
-/// A derivation staged under the owner, waiting for its WAL append.
-struct StagedDerivation {
-    admission: u64,
-    record: WalRecord,
+/// A STATEMENT_CREATE as a claim of the caller's generation.
+pub struct ClaimWrite {
+    request: StatementCreateRequest,
+    writer: ClaimWriter,
 }
 
-/// A graph write either answers a recorded request or appends its record.
-enum PreparedGraph {
-    Repeat(Box<ResponseBody>),
-    Append {
-        staged: StagedDerivation,
-        answer: GraphAnswer,
-    },
+/// A checked claim waiting for its WAL record's disposition, and the answer
+/// it gives once applied.
+pub struct PendingClaim {
+    claim: GenerationClaim,
+    request_id: RequestId,
+    response: StatementCreateResponse,
+}
+
+/// An ENTITY_CREATE or RELATION_CREATE as a request-origin derivation of the
+/// caller's generation. A recorded request is answered without a record.
+pub struct GraphWrite {
+    request: GraphRequest,
+    origin: DerivationOrigin,
+    subject: Option<SubjectId>,
+}
+
+/// A graph write's one-member record waiting for its disposition.
+pub struct PendingGraph {
+    record: PendingRecord,
+    answer: GraphAnswer,
+}
+
+/// An extractor batch: 1..=[`MAX_DERIVATIONS_PER_RECORD`] memories' settlements
+/// for one generation, committed as one WAL record.
+pub struct DerivationBatch {
+    settlements: Vec<(MemoryId, DerivationSettlement)>,
+}
+
+/// A batch's answer: an outcome per member of the answered prefix, or the
+/// extractor's refusal of the whole batch.
+pub type BatchAnswer = Result<Vec<DerivationMemberOutcome>, SpaceDerivationPortError>;
+
+/// A batch's record waiting for its disposition, with an answer per member
+/// of the answered prefix.
+pub struct PendingDerivations {
+    record: PendingRecord,
+    answers: Vec<MemberAnswer>,
+}
+
+/// Clears the space's derivation hint when its queue is empty. Answers
+/// whether the hint was cleared: a write that queued a memory since the
+/// caller saw the queue empty keeps it.
+pub struct HintClear;
+
+/// The members of one staged derivation record, in record order.
+struct PendingRecord {
+    members: Vec<SpaceDerivation>,
+}
+
+/// How one batch member is answered once its record is applied.
+enum MemberAnswer {
+    /// The member is in the record; it answers with its applied rows, in record order.
+    Recorded,
+    Refused(String),
+}
+
+/// Why a derivation record could not be built: it exceeds the record limit,
+/// or staging refused it.
+enum RecordError {
+    TooLarge(usize),
+    Stage(StageError),
+}
+
+impl From<OpError> for RecordError {
+    fn from(error: OpError) -> Self {
+        Self::Stage(error.into())
+    }
 }
 
 /// Which id a committed graph write answers with.
@@ -83,19 +146,12 @@ enum GraphAnswer {
     Relation,
 }
 
-enum PreparedClaim {
-    Repeat(StatementCreateResponse),
-    Append {
-        admission: u64,
-        record: WalRecord,
-        response: StatementCreateResponse,
-    },
-}
-
 impl SpaceOperations {
     /// Serve a STATEMENT_CREATE as a claim of the caller's generation. The WAL record is durable
-    /// before the response, and a failed apply faults the owner until replay reconciles it.
+    /// before the response, and a failed apply faults the space until replay reconciles it.
     /// A claim is read only through its declared cell, so it has no keyword-index document.
+    /// The caller is the authenticated identity, the `act_as` target when the request names one,
+    /// so the claim lands only in that identity's own space.
     pub async fn write_claim(
         self: Arc<Self>,
         caller: RequestCaller,
@@ -108,154 +164,27 @@ impl SpaceOperations {
         };
         caller.require(brain_metadata::api_keys::bits::ENCODE, "GRAPH_WRITE")?;
         require_scope(&caller)?;
-        if request.act_as.is_some() {
-            return Err(OpError::InvalidRequest(
-                "act_as is not supported on exact-space STATEMENT_CREATE".into(),
-            ));
-        }
-        let owner = self.clone();
-        let prepared = glommio::executor()
-            .spawn_blocking(move || owner.stage_claim(&caller, request))
-            .await?;
-        let (admission, record, response) = match prepared {
-            PreparedClaim::Repeat(response) => return Ok(response),
-            PreparedClaim::Append {
-                admission,
-                record,
-                response,
-            } => (admission, record, response),
-        };
-        let outcome = self.wal.append(record).await;
-        glommio::executor()
-            .spawn_blocking(move || self.finish_claim(admission, outcome))
-            .await?;
-        Ok(response)
-    }
-
-    fn stage_claim(
-        &self,
-        caller: &RequestCaller,
-        request: StatementCreateRequest,
-    ) -> Result<PreparedClaim, OpError> {
         validate_statement_create_request(&request)?;
         let writer = caller.claim_writer()?;
-        let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
-        let namespace = self.authenticated_namespace(&owner, caller)?;
-        let ready = self.ready_for(&mut owner, namespace, caller.space_id)?;
-        let identity = ready.resident.identity();
-        let operation = ready.resident.try_acquire(identity).map_err(use_refusal)?;
-        let request_id = RequestId::from(request.request_id);
         if request.request_id == [0; 16] {
             return Err(OpError::InvalidRequest(
                 "STATEMENT_CREATE requires a nonzero request_id".into(),
             ));
         }
-        let digest = claim_request_digest(&request, &writer);
-        if let Some(receipt) = operation.claim_receipt(request_id).map_err(unavailable)? {
-            if receipt.request_digest() == digest {
-                return Ok(PreparedClaim::Repeat(claim_response(&receipt)));
-            }
-            return Err(OpError::Conflict(
-                "STATEMENT_CREATE request_id was used with different inputs".into(),
-            ));
-        }
-        let statement_id = StatementId::new();
-        let (payload, claim) = claim_from_request(
-            &request,
-            identity,
-            namespace,
-            digest,
-            statement_id,
-            now_unix_nanos()?,
-            writer,
-        )?;
-        let checked = operation.check_claim(&claim).map_err(claim_error)?;
-        let admission = owner
-            .last_admission
-            .checked_add(1)
-            .ok_or_else(|| OpError::PermanentFault("space admission sequence exhausted".into()))?;
-        let record = payload.wal_record();
-        let ready = take_ready(&mut owner.state);
-        owner.last_admission = admission;
-        owner.state = ResidentState::PendingClaim(PendingClaim {
-            operation,
-            claim,
-            ready,
-            admission,
-            request_id,
-        });
-        Ok(PreparedClaim::Append {
-            admission,
-            record,
-            response: claim_response(&checked),
-        })
-    }
-
-    fn finish_claim(
-        &self,
-        admission: u64,
-        outcome: Result<Lsn, WalSinkError>,
-    ) -> Result<(), OpError> {
-        let mut owner = self.owner.lock();
-        if !matches!(&owner.state, ResidentState::PendingClaim(pending) if pending.admission == admission)
-        {
-            return Err(OpError::Internal(
-                "claim completion does not match the pending admission".into(),
-            ));
-        }
-        let ResidentState::PendingClaim(pending) =
-            std::mem::replace(&mut owner.state, ResidentState::Empty)
-        else {
-            unreachable!("verified pending claim while holding its lock");
-        };
-        let PendingClaim {
-            operation,
-            claim,
-            ready,
-            request_id,
-            ..
-        } = pending;
-        let (lsn, result) = match outcome {
-            Ok(lsn) => {
-                let result = operation.commit_claim(ready.placement, lsn, &claim);
-                (Some(lsn), result.map_err(|error| {
-                    tracing::error!(wal_lsn = lsn.raw(), error = %error, "synced space claim needs replay reconciliation");
-                    owner_faulted()
-                }))
-            }
-            Err(error) => {
-                tracing::error!(error = %error, "space claim WAL disposition is unresolved");
-                let refusal = match error {
-                    WalSinkError::StorageFaulted { detail } => {
-                        OpError::ShardStorageFaulted { detail }
-                    }
-                    _ => owner_faulted(),
-                };
-                (None, Err(refusal))
-            }
-        };
-        drop(operation);
-        match result {
-            Ok(receipt) => {
-                self.watermark
-                    .commit(receipt.lsn().raw(), receipt.lsn().raw());
-                owner.state = ResidentState::Ready(ready);
-                Ok(())
-            }
-            Err(error) => {
-                owner.state = ResidentState::Faulted(FaultedSpace {
-                    ready,
-                    request_id,
-                    lsn,
-                });
-                Err(error)
-            }
-        }
+        let key = self.slot_key(&caller).await?;
+        self.submit(
+            key,
+            ClaimWrite { request, writer },
+            JobClass::Foreground,
+            None,
+        )
+        .await
     }
 
     /// Serve an ENTITY_CREATE or RELATION_CREATE as a request-origin derivation of the caller's
     /// generation. The WAL record is durable before the response; a repeated request id with the
-    /// same inputs answers the recorded write, and with other inputs is a conflict.
+    /// same inputs answers the recorded write, and with other inputs is a conflict. An entity
+    /// created with no end user is the tenant's own name, sealed under the space payload key.
     pub async fn write_graph(
         self: Arc<Self>,
         caller: RequestCaller,
@@ -264,67 +193,17 @@ impl SpaceOperations {
         caller.require(brain_metadata::api_keys::bits::ENCODE, "GRAPH_WRITE")?;
         require_scope(&caller)?;
         let request = GraphRequest::prepare(body)?;
-        let owner = self.clone();
-        let prepared = glommio::executor()
-            .spawn_blocking(move || owner.stage_graph(&caller, &request))
-            .await?;
-        let (staged, answer) = match prepared {
-            PreparedGraph::Repeat(response) => return Ok(*response),
-            PreparedGraph::Append { staged, answer } => (staged, answer),
-        };
-        let applied = self.append_derivation(staged).await?;
-        answer.respond(&applied)
-    }
-
-    fn stage_graph(
-        &self,
-        caller: &RequestCaller,
-        request: &GraphRequest,
-    ) -> Result<PreparedGraph, OpError> {
-        let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
-        let namespace = self.authenticated_namespace(&owner, caller)?;
-        self.ready_for(&mut owner, namespace, caller.space_id)?;
-        let ready = ready_state(&mut owner.state);
-        let identity = ready.resident.identity();
-        let operation = ready.resident.try_acquire(identity).map_err(use_refusal)?;
         let origin = DerivationOrigin::Request {
             request_id: request.request_id(),
-            request_digest: request.digest(caller),
+            request_digest: request.digest(&caller),
         };
-        let receipt = operation.with_scoped_snapshot(unavailable, |txn, _| {
-            read_space_derivation_receipt(txn, identity, origin).map_err(unavailable)
-        })?;
-        if let Some(receipt) = receipt {
-            if receipt.origin() != origin {
-                return Err(OpError::Conflict(
-                    "graph write request_id was used with different inputs".into(),
-                ));
-            }
-            let binding = ready.binding;
-            return ready
-                .custody
-                .write(|keystore, ring| {
-                    let root = GenerationRootKeys::new(identity, keystore, ring)?;
-                    let keys = root.entity_keys(binding)?;
-                    Ok(request
-                        .repeat_answer(&operation, identity, namespace, origin, caller, &keys))
-                })
-                .map_err(custody_refusal)?
-                .map(|response| PreparedGraph::Repeat(Box::new(response)));
-        }
-        let derivation = request.derivation(
-            &operation,
-            identity,
-            namespace,
+        let write = GraphWrite {
+            request,
             origin,
-            caller.mention_subject(),
-            now_unix_nanos()?,
-        )?;
-        let staged = self.stage_derivation(&mut owner, operation, derivation, true)?;
-        Ok(PreparedGraph::Append {
-            staged,
-            answer: request.answer(),
-        })
+            subject: caller.mention_subject(),
+        };
+        let key = self.slot_key(&caller).await?;
+        self.submit(key, write, JobClass::Foreground, None).await
     }
 
     /// The spaces with memories awaiting derivation, the resident space first.
@@ -363,108 +242,86 @@ impl SpaceOperations {
     }
 
     /// At most `limit` queued memories of the target's generation, with their
-    /// plaintext. An empty answer means the queue is drained and the space's
-    /// pending hint is cleared.
+    /// plaintext. An empty answer means the queue is drained; the space's
+    /// pending hint is then cleared unless a write queued a memory since.
     pub async fn derivation_inputs(
         self: Arc<Self>,
         target: SpaceDerivationTarget,
         limit: NonZeroUsize,
     ) -> Result<Vec<SpaceDerivationInput>, SpaceDerivationPortError> {
-        glommio::executor()
-            .spawn_blocking(move || {
-                let mut owner = self.owner.try_lock().ok_or_else(port_owner_busy)?;
-                self.ready_for_derivation(&mut owner, target)?;
-                let ready = ready_state(&mut owner.state);
-                let identity = ready.resident.identity();
-                let operation = ready
-                    .resident
-                    .try_acquire(identity)
-                    .map_err(port_use_refusal)?;
-                let queued = operation
-                    .derivation_queue(limit.get())
-                    .map_err(port_unavailable)?;
-                if queued.is_empty() {
-                    drop(operation);
-                    self.clear_pending_space(&mut owner.derivation, target)
-                        .map_err(port_error)?;
-                    self.derivation_backlog.clear(target);
-                    return Ok(Vec::new());
-                }
-                let namespace_name = self
-                    .namespace_name(target.namespace())
-                    .map_err(port_error)?;
-                let binding = ready.binding;
-                ready
-                    .custody
-                    .write(|keystore, ring| {
-                        let root = GenerationRootKeys::new(identity, keystore, ring)?;
-                        let keys = root.entity_keys(binding)?;
-                        let mut inputs = Vec::with_capacity(queued.len());
-                        for memory_id in queued {
-                            let content = match operation.memory_content_get(memory_id, &keys) {
-                                Ok(content) => content,
-                                Err(error) => return Ok(Err(port_unavailable(error))),
-                            };
-                            // A queued memory that is no longer active carries no text;
-                            // its commit settles the queue row as stale.
-                            let input = match content {
-                                Some((row, text, _)) => SpaceDerivationInput::new(
-                                    memory_id,
-                                    Arc::from(text.unwrap_or_default()),
-                                    namespace_name.clone(),
-                                    row.session(),
-                                    row.kind().unwrap_or(MemoryKind::Episodic),
-                                    row.subject(),
-                                    row.created_at_unix_nanos,
-                                    row.occurred_at_unix_nanos,
-                                ),
-                                None => SpaceDerivationInput::new(
-                                    memory_id,
-                                    Arc::from(""),
-                                    namespace_name.clone(),
-                                    SessionId::DEFAULT,
-                                    MemoryKind::Episodic,
-                                    None,
-                                    0,
-                                    None,
-                                ),
-                            };
-                            inputs.push(input);
-                        }
-                        Ok(Ok(inputs))
-                    })
-                    .map_err(port_unavailable)?
-            })
+        let reader = Arc::clone(&self);
+        let inputs = glommio::executor()
+            .spawn_blocking(move || reader.load_inputs(target, limit))
+            .await?;
+        if !inputs.is_empty() {
+            return Ok(inputs);
+        }
+        let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
+        match self
+            .submit(key, HintClear, JobClass::Background, None)
             .await
+        {
+            Ok(_) => Ok(Vec::new()),
+            Err(error) => Err(self.port_refusal(target, error).await),
+        }
     }
 
-    /// Commit one memory's derivation to the target's generation. The record is
-    /// durable in the WAL before its rows; a memory no longer active settles
-    /// only its queue row.
-    pub async fn commit_derivation(
+    /// Commit 1..=[`MAX_DERIVATIONS_PER_RECORD`] memories' derivations to the
+    /// target's generation as one WAL record, answered in input order.
+    ///
+    /// The members are checked in order against the generation, each after
+    /// the members before it; a refused member is answered `Refused` and left
+    /// out of the record. The record is durable in the WAL before its rows,
+    /// which commit together. A member that would carry the record past
+    /// [`MAX_DERIVATION_RECORD_BYTES`] ends the answer: it and the members after
+    /// it stay queued. A first member over that limit on its own is refused and
+    /// ends the answer. A memory no longer active settles only its queue row.
+    pub async fn commit_derivations(
         self: Arc<Self>,
         target: SpaceDerivationTarget,
-        memory_id: MemoryId,
-        settlement: DerivationSettlement,
-    ) -> Result<SpaceDerivationCommitted, SpaceDerivationPortError> {
-        let owner = Arc::clone(&self);
-        let staged = glommio::executor()
-            .spawn_blocking(move || owner.stage_extraction(target, memory_id, settlement))
-            .await?;
-        let applied = self.append_derivation(staged).await.map_err(port_error)?;
-        let counts = applied.outcome().receipt().counts();
-        Ok(SpaceDerivationCommitted::new(
-            counts,
-            applied.into_documents(),
-        ))
+        settlements: Vec<(MemoryId, DerivationSettlement)>,
+    ) -> Result<Vec<DerivationMemberOutcome>, SpaceDerivationPortError> {
+        if settlements.is_empty() || settlements.len() > MAX_DERIVATIONS_PER_RECORD {
+            return Err(SpaceDerivationPortError::Refused(format!(
+                "a derivation batch holds 1..={MAX_DERIVATIONS_PER_RECORD} memories, not {}",
+                settlements.len()
+            )));
+        }
+        let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
+        let batch = DerivationBatch { settlements };
+        match self.submit(key, batch, JobClass::Background, None).await {
+            Ok(answer) => answer,
+            Err(error) => Err(self.port_refusal(target, error).await),
+        }
     }
 
-    fn stage_extraction(
+    /// How the extractor hears a refused derivation write. A space that no
+    /// longer exists loses its pending hint.
+    async fn port_refusal(
+        self: &Arc<Self>,
+        target: SpaceDerivationTarget,
+        error: OpError,
+    ) -> SpaceDerivationPortError {
+        if !matches!(error, OpError::NotFound { what: "space", .. }) {
+            return port_error(error);
+        }
+        let owner = Arc::clone(self);
+        glommio::executor()
+            .spawn_blocking(move || {
+                let mut owner_state = owner.owner.lock();
+                owner.forget_target(&mut owner_state.derivation, target, &error);
+            })
+            .await;
+        SpaceDerivationPortError::SpaceGone
+    }
+
+    /// Read at most `limit` queued memories of the target's generation and
+    /// decrypt their plaintext.
+    fn load_inputs(
         &self,
         target: SpaceDerivationTarget,
-        memory_id: MemoryId,
-        settlement: DerivationSettlement,
-    ) -> Result<StagedDerivation, SpaceDerivationPortError> {
+        limit: NonZeroUsize,
+    ) -> Result<Vec<SpaceDerivationInput>, SpaceDerivationPortError> {
         let mut owner = self.owner.try_lock().ok_or_else(port_owner_busy)?;
         self.ready_for_derivation(&mut owner, target)?;
         let ready = ready_state(&mut owner.state);
@@ -473,35 +330,59 @@ impl SpaceOperations {
             .resident
             .try_acquire(identity)
             .map_err(port_use_refusal)?;
-        // A memory forgotten before its drain settles Stale under the
-        // space payload key, which is admitted for it when absent.
-        let (subject, session, settlement, admit_space_key) =
-            match operation.memory_get(memory_id).map_err(port_unavailable)? {
-                Some(row) => (row.subject(), row.session(), settlement, false),
-                None => (
-                    None,
-                    SessionId::DEFAULT,
-                    DerivationSettlement::Abandoned {
-                        reason: "memory is no longer active".into(),
-                    },
-                    true,
-                ),
-            };
-        let derivation = SpaceDerivation::new(
-            identity,
-            target.namespace(),
-            DerivationOrigin::Extraction { memory_id },
-            subject,
-            session,
-            now_unix_nanos().map_err(port_error)?,
-            settlement,
-        )
-        .map_err(|invalid| SpaceDerivationPortError::Refused(invalid.to_string()))?;
-        self.stage_derivation(&mut owner, operation, derivation, admit_space_key)
-            .map_err(port_error)
+        let queued = operation
+            .derivation_queue(limit.get())
+            .map_err(port_unavailable)?;
+        if queued.is_empty() {
+            return Ok(Vec::new());
+        }
+        let namespace_name = self
+            .namespace_name(target.namespace())
+            .map_err(port_error)?;
+        let binding = ready.binding;
+        ready
+            .custody
+            .write(|keystore, ring| {
+                let root = GenerationRootKeys::new(identity, keystore, ring)?;
+                let keys = root.entity_keys(binding)?;
+                let mut inputs = Vec::with_capacity(queued.len());
+                for memory_id in queued {
+                    let content = match operation.memory_content_get(memory_id, &keys) {
+                        Ok(content) => content,
+                        Err(error) => return Ok(Err(port_unavailable(error))),
+                    };
+                    // A queued memory that is no longer active carries no text;
+                    // its commit settles the queue row as stale.
+                    let input = match content {
+                        Some((row, text, _)) => SpaceDerivationInput::new(
+                            memory_id,
+                            Arc::from(text.unwrap_or_default()),
+                            namespace_name.clone(),
+                            row.session(),
+                            row.kind().unwrap_or(MemoryKind::Episodic),
+                            row.subject(),
+                            row.created_at_unix_nanos,
+                            row.occurred_at_unix_nanos,
+                        ),
+                        None => SpaceDerivationInput::new(
+                            memory_id,
+                            Arc::from(""),
+                            namespace_name.clone(),
+                            SessionId::DEFAULT,
+                            MemoryKind::Episodic,
+                            None,
+                            0,
+                            None,
+                        ),
+                    };
+                    inputs.push(input);
+                }
+                Ok(Ok(inputs))
+            })
+            .map_err(port_unavailable)?
     }
 
-    /// Select the target's generation for a derivation step. A space that no
+    /// Select the target's generation for a derivation read. A space that no
     /// longer exists loses its pending hint.
     fn ready_for_derivation(
         &self,
@@ -512,186 +393,26 @@ impl SpaceOperations {
         match self.ready_for(owner, target.namespace(), target.space()) {
             Ok(_) => Ok(()),
             Err(error @ OpError::NotFound { .. }) => {
-                if let Err(clear) = self.clear_pending_space(&mut owner.derivation, target) {
-                    tracing::debug!(error = %clear, "pending hint of a removed space was not cleared");
-                    owner.derivation.spaces.remove(&target);
-                }
-                self.derivation_backlog.clear(target);
-                tracing::debug!(error = %error, space = %target.space().0, "derivation target no longer exists");
+                self.forget_target(&mut owner.derivation, target, &error);
                 Err(SpaceDerivationPortError::SpaceGone)
             }
             Err(error) => Err(port_error(error)),
         }
     }
 
-    /// Check the derivation against the ready generation, seal it, and stage
-    /// it for its WAL append. The owner must hold its target `Ready`.
-    fn stage_derivation(
+    /// Drop the hint and backlog of a space that no longer exists.
+    fn forget_target(
         &self,
-        owner: &mut SpaceOwner,
-        operation: ResidentSpaceUse,
-        derivation: SpaceDerivation,
-        admit_subject: bool,
-    ) -> Result<StagedDerivation, OpError> {
-        let admission = owner
-            .last_admission
-            .checked_add(1)
-            .ok_or_else(|| OpError::PermanentFault("space admission sequence exhausted".into()))?;
-        let ready = ready_state(&mut owner.state);
-        let identity = ready.resident.identity();
-        let binding = ready.binding;
-        if admit_subject {
-            let admitted = ready.custody.write(|keystore, ring| {
-                GenerationRootKeys::new(identity, keystore, ring)?
-                    .admit_payload_key(binding, derivation.subject())
-            });
-            match admitted {
-                Ok(_) => {}
-                Err(CustodyError::Uncertain(error)) => {
-                    drop(operation);
-                    let ready = take_ready(&mut owner.state);
-                    owner.state = ResidentState::Faulted(FaultedSpace {
-                        ready,
-                        request_id: derivation_request_id(derivation.origin()),
-                        lsn: None,
-                    });
-                    tracing::error!(error = %error, "space payload custody publication needs reconciliation");
-                    return Err(owner_faulted());
-                }
-                Err(error) => return Err(custody_refusal(error)),
-            }
+        pending: &mut PendingSpaces,
+        target: SpaceDerivationTarget,
+        gone: &OpError,
+    ) {
+        if let Err(clear) = self.clear_pending_space(pending, target) {
+            tracing::debug!(error = %clear, "pending hint of a removed space was not cleared");
+            pending.spaces.remove(&target);
         }
-        let sealed = ready
-            .custody
-            .write(|keystore, ring| {
-                let root = GenerationRootKeys::new(identity, keystore, ring)?;
-                let keys = root.entity_keys(binding)?;
-                Ok(operation
-                    .check_derivation(&derivation, &keys)
-                    .map_err(derivation_error)
-                    .and_then(|_| {
-                        derivation
-                            .seal_body(&keys)
-                            .map_err(|error| derivation_error(error.into()))
-                    }))
-            })
-            .map_err(custody_refusal)??;
-        let payload = SpaceDerivationPayload::new(
-            identity,
-            derivation.namespace(),
-            wal_origin(derivation.origin()),
-            derivation.subject().map(SubjectId::to_bytes),
-            derivation.derived_at_unix_nanos(),
-            sealed,
-        )
-        .map_err(unavailable)?;
-        let record = payload.wal_record();
-        let ready = take_ready(&mut owner.state);
-        owner.last_admission = admission;
-        owner.state = ResidentState::PendingDerivation(PendingDerivation {
-            operation,
-            derivation,
-            ready,
-            admission,
-        });
-        Ok(StagedDerivation { admission, record })
-    }
-
-    /// Sync a staged derivation's WAL record, then apply it to its generation.
-    async fn append_derivation(
-        self: &Arc<Self>,
-        staged: StagedDerivation,
-    ) -> Result<SpaceDerivationApplied, OpError> {
-        let StagedDerivation { admission, record } = staged;
-        let outcome = self.wal.append(record).await;
-        #[cfg(feature = "wal-crash-test-hooks")]
-        if let (Some(marker), Ok(lsn)) = (&self.wal_sync_marker, &outcome) {
-            std::fs::write(marker, lsn.raw().to_string())
-                .expect("write post-sync derivation crash-test marker");
-            loop {
-                glommio::timer::sleep(std::time::Duration::from_secs(60)).await;
-            }
-        }
-        let owner = Arc::clone(self);
-        glommio::executor()
-            .spawn_blocking(move || owner.finish_derivation(admission, outcome))
-            .await
-    }
-
-    fn finish_derivation(
-        &self,
-        admission: u64,
-        outcome: Result<Lsn, WalSinkError>,
-    ) -> Result<SpaceDerivationApplied, OpError> {
-        let mut owner = self.owner.lock();
-        if !matches!(&owner.state, ResidentState::PendingDerivation(pending) if pending.admission == admission)
-        {
-            return Err(OpError::Internal(
-                "derivation completion does not match the pending admission".into(),
-            ));
-        }
-        let ResidentState::PendingDerivation(pending) =
-            std::mem::replace(&mut owner.state, ResidentState::Empty)
-        else {
-            unreachable!("verified pending derivation while holding its lock");
-        };
-        let PendingDerivation {
-            operation,
-            derivation,
-            ready,
-            ..
-        } = pending;
-        let request_id = derivation_request_id(derivation.origin());
-        let (lsn, result) = match outcome {
-            Ok(lsn) => {
-                let identity = ready.resident.identity();
-                let binding = ready.binding;
-                let placement = ready.placement;
-                let result = ready
-                    .custody
-                    .write(|keystore, ring| {
-                        let root = GenerationRootKeys::new(identity, keystore, ring)?;
-                        let keys = root.entity_keys(binding)?;
-                        Ok(operation.commit_derivation(placement, lsn, &derivation, &keys))
-                    })
-                    .map_err(|error| error.to_string())
-                    .and_then(|committed| committed.map_err(|error| error.to_string()));
-                (Some(lsn), result.map_err(|error| {
-                    tracing::error!(wal_lsn = lsn.raw(), error = %error, "synced space derivation needs replay reconciliation");
-                    owner_faulted()
-                }))
-            }
-            Err(error) => {
-                tracing::error!(error = %error, "space derivation WAL disposition is unresolved");
-                let refusal = match error {
-                    WalSinkError::StorageFaulted { detail } => {
-                        OpError::ShardStorageFaulted { detail }
-                    }
-                    _ => owner_faulted(),
-                };
-                (None, Err(refusal))
-            }
-        };
-        if result.is_ok() {
-            self.derivation_backlog.measure(ready.namespace, &operation);
-        }
-        drop(operation);
-        match result {
-            Ok(applied) => {
-                let lsn = applied.outcome().receipt().lsn();
-                self.watermark.commit(lsn.raw(), lsn.raw());
-                owner.state = ResidentState::Ready(ready);
-                Ok(applied)
-            }
-            Err(error) => {
-                owner.state = ResidentState::Faulted(FaultedSpace {
-                    ready,
-                    request_id,
-                    lsn,
-                });
-                Err(error)
-            }
-        }
+        self.derivation_backlog.clear(target);
+        tracing::debug!(error = %gone, space = %target.space().0, "derivation target no longer exists");
     }
 
     /// Record durably that `space` holds memories awaiting derivation, before
@@ -721,7 +442,7 @@ impl SpaceOperations {
 
     /// Remove a drained or removed space's hint. Once a truncated set empties,
     /// the next target listing reloads the hints it could not hold.
-    fn clear_pending_space(
+    pub fn clear_pending_space(
         &self,
         pending: &mut PendingSpaces,
         target: SpaceDerivationTarget,
@@ -774,6 +495,528 @@ impl SpaceOperations {
         pending.loaded = true;
         Ok(())
     }
+}
+
+impl ClaimWrite {
+    /// Answer a recorded request, or check the claim against the generation
+    /// and yield its WAL record. A reused request id with other inputs is a
+    /// conflict.
+    pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<StatementCreateResponse, PendingClaim> {
+        self.try_stage(ctx).into()
+    }
+
+    fn try_stage(
+        self,
+        ctx: &LaneCtx<'_>,
+    ) -> Result<Stage<StatementCreateResponse, PendingClaim>, StageError> {
+        let Self { request, writer } = self;
+        let records = ctx.records();
+        let request_id = RequestId::from(request.request_id);
+        let digest = claim_request_digest(&request, &writer);
+        if let Some(receipt) = records.claim_receipt(request_id).map_err(unavailable)? {
+            if receipt.request_digest() == digest {
+                return Ok(Stage::Answer(Ok(claim_response(&receipt))));
+            }
+            return Err(OpError::Conflict(
+                "STATEMENT_CREATE request_id was used with different inputs".into(),
+            )
+            .into());
+        }
+        let (payload, claim) = claim_from_request(
+            &request,
+            ctx.identity(),
+            ctx.namespace(),
+            digest,
+            StatementId::new(),
+            now_unix_nanos()?,
+            writer,
+        )?;
+        let checked = records.check_claim(&claim).map_err(claim_error)?;
+        Ok(Stage::Append {
+            record: payload.wal_record(),
+            pending: PendingClaim {
+                claim,
+                request_id,
+                response: claim_response(&checked),
+            },
+        })
+    }
+}
+
+impl PendingClaim {
+    /// Apply the claim at its synced LSN. An unresolved append or a failed
+    /// apply faults the space; a storage fault is answered as the shard's.
+    pub fn finish(
+        self,
+        ctx: &LaneCtx<'_>,
+        outcome: Result<Lsn, WalSinkError>,
+    ) -> (Effect, Result<StatementCreateResponse, OpError>) {
+        let Self {
+            claim,
+            request_id,
+            response,
+        } = self;
+        let lsn = match outcome {
+            Ok(lsn) => lsn,
+            Err(error) => {
+                tracing::error!(error = %error, "space claim WAL disposition is unresolved");
+                return unresolved(request_id, error);
+            }
+        };
+        match ctx.records().commit_claim(ctx.placement(), lsn, &claim) {
+            Ok(receipt) => (
+                Effect::Applied {
+                    lsn: receipt.lsn(),
+                    lexical: Vec::new(),
+                },
+                Ok(response),
+            ),
+            Err(error) => {
+                tracing::error!(wal_lsn = lsn.raw(), error = %error, "synced space claim needs replay reconciliation");
+                apply_failed(request_id, lsn)
+            }
+        }
+    }
+}
+
+impl GraphWrite {
+    /// Answer a recorded request, or check the write as a one-member record
+    /// against the generation and yield it. A reused request id with other
+    /// inputs is a conflict.
+    pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<ResponseBody, PendingGraph> {
+        self.try_stage(ctx).into()
+    }
+
+    fn try_stage(
+        self,
+        ctx: &mut LaneCtx<'_>,
+    ) -> Result<Stage<ResponseBody, PendingGraph>, StageError> {
+        let Self {
+            request,
+            origin,
+            subject,
+        } = self;
+        let records = ctx.records();
+        let identity = ctx.identity();
+        let namespace = ctx.namespace();
+        let receipt = records.with_scoped_snapshot(unavailable, |txn, _| {
+            read_space_derivation_receipt(txn, identity, origin).map_err(unavailable)
+        })?;
+        if let Some(receipt) = receipt {
+            if receipt.origin() != origin {
+                return Err(OpError::Conflict(
+                    "graph write request_id was used with different inputs".into(),
+                )
+                .into());
+            }
+            let binding = ctx.binding();
+            let answer = ctx
+                .custody()
+                .write(|keystore, ring| {
+                    let root = GenerationRootKeys::new(identity, keystore, ring)?;
+                    let keys = root.entity_keys(binding)?;
+                    Ok(request.repeat_answer(records, identity, namespace, origin, subject, &keys))
+                })
+                .map_err(custody_refusal)?;
+            return Ok(Stage::Answer(answer));
+        }
+        let derivation = request.derivation(
+            records,
+            identity,
+            namespace,
+            origin,
+            subject,
+            now_unix_nanos()?,
+        )?;
+        admit_payload_key(
+            ctx,
+            Some(derivation.subject()),
+            derivation_request_id(origin),
+        )?;
+        let entry = match check_and_seal(ctx, std::slice::from_ref(&derivation))?.pop() {
+            Some(entry) => entry?,
+            None => return Err(OpError::Internal("a graph write checks one member".into()).into()),
+        };
+        let derived_at = derivation.derived_at_unix_nanos();
+        let record =
+            derivation_record(ctx, derived_at, vec![entry]).map_err(|error| match error {
+                RecordError::TooLarge(len) => OpError::InvalidRequest(format!(
+                    "graph write of {len} bytes exceeds the derivation record limit"
+                ))
+                .into(),
+                RecordError::Stage(error) => error,
+            })?;
+        Ok(Stage::Append {
+            record,
+            pending: PendingGraph {
+                record: PendingRecord {
+                    members: vec![derivation],
+                },
+                answer: request.answer(),
+            },
+        })
+    }
+}
+
+impl PendingGraph {
+    /// Apply the graph write at its synced LSN and answer the id it wrote.
+    pub fn finish(
+        self,
+        ctx: &LaneCtx<'_>,
+        outcome: Result<Lsn, WalSinkError>,
+    ) -> (Effect, Result<ResponseBody, OpError>) {
+        let (effect, applied) = self.record.finish(ctx, outcome);
+        let answer = applied.and_then(|applied| {
+            let applied = applied
+                .first()
+                .ok_or_else(|| OpError::Internal("a graph write applied no member".into()))?;
+            self.answer.respond(applied)
+        });
+        (effect, answer)
+    }
+}
+
+impl DerivationBatch {
+    /// Check the members in input order, each after the accepted members
+    /// before it, and yield the record of the accepted prefix that fits the
+    /// record limit. A batch with no accepted member is answered at once.
+    pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<BatchAnswer, PendingDerivations> {
+        self.try_stage(ctx).into()
+    }
+
+    fn try_stage(
+        self,
+        ctx: &mut LaneCtx<'_>,
+    ) -> Result<Stage<BatchAnswer, PendingDerivations>, StageError> {
+        let records = ctx.records();
+        let identity = ctx.identity();
+        let namespace = ctx.namespace();
+        let derived_at = now_unix_nanos()?;
+        let mut answers = Vec::with_capacity(self.settlements.len());
+        let mut members = Vec::with_capacity(self.settlements.len());
+        let mut admit_space_key = false;
+        for (memory_id, settlement) in self.settlements {
+            // A memory forgotten before its drain settles Stale under the
+            // space payload key, which is admitted for it when absent.
+            let (subject, session, settlement) =
+                match records.memory_get(memory_id).map_err(unavailable)? {
+                    Some(row) => (row.subject(), row.session(), settlement),
+                    None => {
+                        admit_space_key = true;
+                        (
+                            None,
+                            SessionId::DEFAULT,
+                            DerivationSettlement::Abandoned {
+                                reason: "memory is no longer active".into(),
+                            },
+                        )
+                    }
+                };
+            let derivation = SpaceDerivation::new(
+                identity,
+                namespace,
+                DerivationOrigin::Extraction { memory_id },
+                subject,
+                session,
+                derived_at,
+                settlement,
+            );
+            match derivation {
+                Ok(derivation) => {
+                    answers.push(MemberAnswer::Recorded);
+                    members.push(derivation);
+                }
+                Err(invalid) => answers.push(MemberAnswer::Refused(invalid.to_string())),
+            }
+        }
+        let Some(first) = members.first() else {
+            return Ok(Stage::Answer(Ok(Ok(refused_only(answers)))));
+        };
+        admit_payload_key(
+            ctx,
+            admit_space_key.then_some(None),
+            derivation_request_id(first.origin()),
+        )?;
+        let checked = check_and_seal(ctx, &members)?;
+
+        // Members in input order, each with its sealed entry or its refusal.
+        let mut checked = members.into_iter().zip(checked);
+        let mut recorded = Vec::new();
+        let mut entries = Vec::new();
+        let mut answered = 0;
+        for answer in &mut answers {
+            answered += 1;
+            if !matches!(answer, MemberAnswer::Recorded) {
+                continue;
+            }
+            let (member, entry) = checked
+                .next()
+                .expect("one checked member per recorded answer");
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => match port_error(error) {
+                    SpaceDerivationPortError::Refused(reason) => {
+                        *answer = MemberAnswer::Refused(reason);
+                        continue;
+                    }
+                    other => return Ok(Stage::Answer(Ok(Err(other)))),
+                },
+            };
+            entries.push(entry);
+            let len = SpaceDerivationPayload::record_len(&entries);
+            if len <= MAX_DERIVATION_RECORD_BYTES {
+                recorded.push(member);
+                continue;
+            }
+            entries.pop();
+            if entries.is_empty() {
+                *answer = MemberAnswer::Refused(format!(
+                    "derivation of {len} bytes exceeds the derivation record limit"
+                ));
+                break;
+            }
+            answered -= 1;
+            break;
+        }
+        answers.truncate(answered);
+        if recorded.is_empty() {
+            return Ok(Stage::Answer(Ok(Ok(refused_only(answers)))));
+        }
+        let record = match derivation_record(ctx, derived_at, entries) {
+            Ok(record) => record,
+            Err(RecordError::TooLarge(len)) => {
+                return Ok(Stage::Answer(Ok(Err(
+                    SpaceDerivationPortError::Unavailable(format!(
+                        "a packed derivation record of {len} bytes exceeds its limit"
+                    )),
+                ))))
+            }
+            Err(RecordError::Stage(error)) => return Err(error),
+        };
+        Ok(Stage::Append {
+            record,
+            pending: PendingDerivations {
+                record: PendingRecord { members: recorded },
+                answers,
+            },
+        })
+    }
+}
+
+impl PendingDerivations {
+    /// Apply the batch's record at its synced LSN and answer each member of
+    /// the answered prefix, in input order.
+    pub fn finish(
+        self,
+        ctx: &LaneCtx<'_>,
+        outcome: Result<Lsn, WalSinkError>,
+    ) -> (Effect, Result<BatchAnswer, OpError>) {
+        let (effect, applied) = self.record.finish(ctx, outcome);
+        let answer = applied.map(|applied| {
+            let mut applied = applied.into_iter();
+            self.answers
+                .into_iter()
+                .map(|answer| match answer {
+                    MemberAnswer::Recorded => {
+                        let applied = applied.next().ok_or_else(|| {
+                            SpaceDerivationPortError::Unavailable(
+                                "a derivation record applied fewer members than it holds".into(),
+                            )
+                        })?;
+                        let counts = applied.outcome().receipt().counts();
+                        Ok(DerivationMemberOutcome::Committed(
+                            SpaceDerivationCommitted::new(counts, applied.into_documents()),
+                        ))
+                    }
+                    MemberAnswer::Refused(reason) => Ok(DerivationMemberOutcome::Refused(reason)),
+                })
+                .collect()
+        });
+        (effect, answer)
+    }
+}
+
+impl HintClear {
+    /// Re-read the queue under the space's writer and clear the hint only
+    /// when it is still empty.
+    pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<bool, std::convert::Infallible> {
+        let cleared = match ctx.records().derivation_queue(1) {
+            Ok(queued) if queued.is_empty() => ctx.clear_derivation_hint().map(|()| true),
+            Ok(_) => Ok(false),
+            Err(error) => Err(unavailable(error)),
+        };
+        Stage::Answer(cleared)
+    }
+}
+
+impl PendingRecord {
+    /// Commit the members to their generation in one transaction at the
+    /// record's synced LSN, in record order, then re-measure the space's
+    /// derivation queue. An unresolved append or a failed apply faults the
+    /// space.
+    fn finish(
+        self,
+        ctx: &LaneCtx<'_>,
+        outcome: Result<Lsn, WalSinkError>,
+    ) -> (Effect, Result<Vec<SpaceDerivationApplied>, OpError>) {
+        let request_id = derivation_request_id(
+            self.members
+                .first()
+                .expect("a staged derivation record holds a member")
+                .origin(),
+        );
+        let lsn = match outcome {
+            Ok(lsn) => lsn,
+            Err(error) => {
+                tracing::error!(error = %error, "space derivation WAL disposition is unresolved");
+                return unresolved(request_id, error);
+            }
+        };
+        let identity = ctx.identity();
+        let binding = ctx.binding();
+        let placement = ctx.placement();
+        let records = ctx.records();
+        let committed = ctx
+            .custody()
+            .write(|keystore, ring| {
+                let root = GenerationRootKeys::new(identity, keystore, ring)?;
+                let keys = root.entity_keys(binding)?;
+                Ok(records.commit_derivations(placement, lsn, &self.members, &keys))
+            })
+            .map_err(|error| error.to_string())
+            .and_then(|committed| committed.map_err(|error| error.to_string()));
+        match committed {
+            Ok(applied) => {
+                ctx.measure_backlog();
+                (
+                    Effect::Applied {
+                        lsn,
+                        lexical: Vec::new(),
+                    },
+                    Ok(applied),
+                )
+            }
+            Err(error) => {
+                tracing::error!(wal_lsn = lsn.raw(), error = %error, "synced space derivation needs replay reconciliation");
+                apply_failed(request_id, lsn)
+            }
+        }
+    }
+}
+
+/// A write whose WAL disposition is unknown faults the space; a storage
+/// fault is answered as the shard's.
+fn unresolved<T>(request_id: RequestId, error: WalSinkError) -> (Effect, Result<T, OpError>) {
+    let refusal = match error {
+        WalSinkError::StorageFaulted { detail } => OpError::ShardStorageFaulted { detail },
+        _ => owner_faulted(),
+    };
+    (
+        Effect::Faulted {
+            fault: WriteFault::new(request_id, None),
+            applied: None,
+        },
+        Err(refusal),
+    )
+}
+
+/// A synced record the generation failed to apply faults the space until
+/// replay reconciles it.
+fn apply_failed<T>(request_id: RequestId, lsn: Lsn) -> (Effect, Result<T, OpError>) {
+    (
+        Effect::Faulted {
+            fault: WriteFault::new(request_id, Some(lsn)),
+            applied: None,
+        },
+        Err(owner_faulted()),
+    )
+}
+
+/// The answer of a batch whose every member was refused.
+fn refused_only(answers: Vec<MemberAnswer>) -> Vec<DerivationMemberOutcome> {
+    answers
+        .into_iter()
+        .map(|answer| match answer {
+            MemberAnswer::Refused(reason) => DerivationMemberOutcome::Refused(reason),
+            MemberAnswer::Recorded => {
+                unreachable!("a batch with a recorded member stages its record")
+            }
+        })
+        .collect()
+}
+
+/// Admit the payload key of `subject` (`None` is the space payload key)
+/// before its record is sealed. An admission whose publication is uncertain
+/// faults the space under `request_id`.
+fn admit_payload_key(
+    ctx: &LaneCtx<'_>,
+    subject: Option<Option<SubjectId>>,
+    request_id: RequestId,
+) -> Result<(), StageError> {
+    let Some(subject) = subject else {
+        return Ok(());
+    };
+    let identity = ctx.identity();
+    let binding = ctx.binding();
+    let admitted = ctx.custody().write(|keystore, ring| {
+        GenerationRootKeys::new(identity, keystore, ring)?.admit_payload_key(binding, subject)
+    });
+    match admitted {
+        Ok(_) => Ok(()),
+        Err(CustodyError::Uncertain(error)) => {
+            tracing::error!(error = %error, "space payload custody publication needs reconciliation");
+            Err(StageError::Faulted(WriteFault::new(request_id, None)))
+        }
+        Err(error) => Err(custody_refusal(error).into()),
+    }
+}
+
+/// Check the members against the generation as one record, each after the
+/// accepted members before it, and seal the ones it accepts, in input order.
+/// The accepted members commit together.
+fn check_and_seal(
+    ctx: &LaneCtx<'_>,
+    members: &[SpaceDerivation],
+) -> Result<Vec<Result<SpaceDerivationEntry, OpError>>, OpError> {
+    let identity = ctx.identity();
+    let binding = ctx.binding();
+    let records = ctx.records();
+    ctx.custody()
+        .write(|keystore, ring| {
+            let root = GenerationRootKeys::new(identity, keystore, ring)?;
+            let keys = root.entity_keys(binding)?;
+            Ok(records.check_derivations(members, &keys).map(|checked| {
+                let mut refusals: Vec<_> = members.iter().map(|_| None).collect();
+                for (index, error) in checked.into_parts().1 {
+                    refusals[index] = Some(error);
+                }
+                members
+                    .iter()
+                    .zip(refusals)
+                    .map(|(derivation, refusal)| match refusal {
+                        Some(error) => Err(derivation_error(error.into())),
+                        None => seal_entry(derivation, &keys),
+                    })
+                    .collect()
+            }))
+        })
+        .map_err(custody_refusal)?
+        .map_err(derivation_error)
+}
+
+/// The WAL record of the checked members' sealed `entries`, in record order,
+/// all derived at `derived_at`.
+fn derivation_record(
+    ctx: &LaneCtx<'_>,
+    derived_at: u64,
+    entries: Vec<SpaceDerivationEntry>,
+) -> Result<WalRecord, RecordError> {
+    let payload = SpaceDerivationPayload::new(ctx.identity(), ctx.namespace(), derived_at, entries)
+        .map_err(|error| match error {
+            SpaceDerivationPayloadError::RecordTooLarge { len } => RecordError::TooLarge(len),
+            other => RecordError::from(unavailable(other)),
+        })?;
+    Ok(payload.wal_record())
 }
 
 fn claim_response(receipt: &brain_metadata::SpaceClaimReceipt) -> StatementCreateResponse {
@@ -1020,6 +1263,10 @@ impl GraphRequest {
                 hasher.update(b"E");
                 hasher.update(&request.entity_type_id.to_le_bytes());
                 put(&mut hasher, request.canonical_name.as_bytes());
+                hasher.update(&(request.aliases.len() as u32).to_le_bytes());
+                for alias in &request.aliases {
+                    put(&mut hasher, alias.as_bytes());
+                }
                 put(&mut hasher, &request.attributes_blob);
                 hasher.update(&request.session_id.to_le_bytes());
             }
@@ -1063,7 +1310,9 @@ impl GraphRequest {
                     request.attributes_blob.clone(),
                     1.0,
                 )
-                .map_err(invalid_graph)?;
+                .map_err(invalid_graph)?
+                .with_aliases(request.aliases.clone())
+                .map_err(|invalid| invalid_field("aliases", &invalid))?;
                 (
                     DerivedGraph::new(vec![entity], Vec::new(), Vec::new()),
                     request.session_id,
@@ -1121,7 +1370,7 @@ impl GraphRequest {
         identity: SpaceIdentity,
         namespace: NamespaceId,
         origin: DerivationOrigin,
-        caller: &RequestCaller,
+        subject: Option<SubjectId>,
         keys: &dyn brain_metadata::tables::entity_mention::EntityKeys,
     ) -> Result<ResponseBody, OpError> {
         let request_id = self.request_id();
@@ -1175,7 +1424,7 @@ impl GraphRequest {
                                 DerivationOrigin::Extraction { .. } => [1; 32],
                             },
                         },
-                        caller.mention_subject(),
+                        subject,
                         SessionId::DEFAULT,
                         now_unix_nanos()?,
                         DerivationSettlement::Graph(
@@ -1261,6 +1510,22 @@ fn minted_id(domain: &[u8], identity: SpaceIdentity, request_id: RequestId) -> [
     id[6] = (id[6] & 0x0f) | 0x80;
     id[8] = (id[8] & 0x3f) | 0x80;
     id
+}
+
+/// The member's WAL entry, its body sealed under its subject's key.
+fn seal_entry(
+    derivation: &SpaceDerivation,
+    keys: &dyn EntityKeys,
+) -> Result<SpaceDerivationEntry, OpError> {
+    let sealed = derivation
+        .seal_body(keys)
+        .map_err(|error| derivation_error(error.into()))?;
+    SpaceDerivationEntry::new(
+        wal_origin(derivation.origin()),
+        derivation.subject().map(SubjectId::to_bytes),
+        sealed,
+    )
+    .map_err(unavailable)
 }
 
 fn wal_origin(origin: DerivationOrigin) -> SpaceDerivationOrigin {

@@ -3,46 +3,45 @@
 #![deny(clippy::await_holding_lock)]
 
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::ops::Bound;
 #[cfg(feature = "wal-crash-test-hooks")]
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
-use brain_core::{MemoryId, NamespaceId, RequestId, SessionId, SpaceId, TrustTier};
+use brain_core::bounds::SlotStoreBounds;
+use brain_core::{NamespaceId, RequestId, SessionId, SpaceId, TrustTier};
 use brain_crypto::{FileReplica, GenerationBindingId, GenerationKeystore, KeyRing};
-use brain_metadata::SpaceDerivation;
+#[cfg(feature = "wal-crash-test-hooks")]
+use brain_metadata::SpacePlacements;
 use brain_metadata::{
-    select_active_space, tables::memory::MemorySubject, GenerationRootKeys, PlacementState,
-    PublishedSpaceRecords, SpaceClaim as GenerationClaim, SpacePlacement, SpacePlacements,
-    SpaceProvisionOutcome, SpacePublicationContinuation, SpaceRecordsError,
-    SpaceRepairJournalError, SpaceRepairTarget, StagedSpaceRegistration,
+    select_active_space, tables::memory::MemorySubject, GenerationReadKeys, PlacementState,
+    PublishedSpaceRecords, SpacePlacement, SpaceRecordsError, SpaceRepairJournalError,
+    SpaceRepairTarget,
 };
 use brain_ops::handlers::txn::TxnAuthority;
 use brain_ops::index::text_indexer::{LexicalChange, LexicalUpdates};
-use brain_ops::write::SpaceEncodeRequestKey;
-use brain_ops::writer::ChannelWalSink;
-use brain_ops::{OpError, OpsContext, RedbCommittedWatermark, RequestCaller};
+use brain_ops::writer::{ChannelWalSink, WalSink, WalSinkError};
+use brain_ops::{OpError, RedbCommittedWatermark, RequestCaller};
 use brain_planner::executor::context::NamespaceStores;
-use brain_planner::executor::{ResidentSpaceRecords, ResidentSpaceRecordsError, ResidentSpaceUse};
-use brain_protocol::envelope::response::TxnAbortResponse;
-use brain_protocol::ops::memory::{RecallRequest, RecallResponseFrame};
-use brain_protocol::{
-    MemoryInspectRequest, MemoryInspectResponse, QueryExplainRequest, QueryExplainResponse,
-    SpaceCreateRequest, SpaceCreateResponse,
+use brain_planner::executor::{
+    ResidentSpaceRead, ResidentSpaceRecords, ResidentSpaceRecordsError, ResidentSpaceUse,
 };
+use brain_protocol::envelope::response::TxnAbortResponse;
 use brain_protocol::{TxnBeginRequest, TxnBeginResponse};
-use brain_storage::wal::{payload::SpaceEncodePayload, Lsn};
+use brain_storage::wal::{Lsn, WalRecord};
+#[cfg(feature = "wal-crash-test-hooks")]
 use brain_storage::SpaceIdentity;
+use brain_workers::workers::SpaceDerivationTarget;
 use parking_lot::Mutex;
 #[cfg(test)]
 use {
-    brain_core::{EntityId, ExtractorId, StatementId, StatementKind, SubjectId},
-    brain_metadata::{DerivationSettlement, DerivedGraph, DerivedNode},
+    brain_core::{EntityId, ExtractorId, MemoryId, StatementId, StatementKind, SubjectId},
+    brain_metadata::{DerivationSettlement, DerivedGraph, DerivedNode, GenerationRootKeys},
     brain_ops::write::{Phase, SpaceEncodeIntent},
     brain_protocol::envelope::response::ResponseBody,
-    brain_protocol::{EncodeRequest, WaitMode},
-    brain_workers::workers::{SpaceDerivationPortError, SpaceDerivationTarget},
+    brain_protocol::{EncodeRequest, MemoryInspectRequest, WaitMode},
+    brain_storage::wal::payload::SpaceEncodePayload,
+    std::sync::atomic::Ordering,
 };
 
 use super::keys::KeystoreKeySources;
@@ -51,15 +50,19 @@ use super::space_recovery::ReconciledSpaceWal;
 mod adapters;
 mod admin;
 mod backlog;
+mod create;
 mod custody;
 mod derivation;
 mod encode;
 mod errors;
 mod payload_keys;
+mod reads;
 mod registry;
 #[cfg(test)]
 mod tests;
 mod transaction;
+mod usage;
+mod writes;
 #[cfg(test)]
 pub use tests::published_encode_fixture;
 
@@ -69,13 +72,20 @@ pub use backlog::SpaceDerivationBacklog;
 use custody::{CustodyCache, NamespaceCustody};
 use derivation::PendingSpaces;
 use errors::{
-    custody_refusal, owner_busy, owner_faulted, selection_failure, space_not_created, unavailable,
-    use_refusal,
+    custody_refusal, owner_busy, owner_faulted, selection_failure, unavailable, use_refusal,
 };
 pub use payload_keys::PayloadKeys;
 #[cfg(test)]
+use reads::RecallCancellation;
+use registry::{JobClass, LaneWork, PublishedRead, SlotKey};
+#[cfg(test)]
 use transaction::transaction_authority;
 use transaction::{SettledTransaction, TransactionSettlement};
+pub use usage::usage_batch_of_record;
+use usage::PendingUsage;
+use writes::{
+    DerivationMarks, Effect, LaneCtx, LaneReply, PendingWrite, SlotJob, SlotWrite, Staged, WriteEnv,
+};
 
 /// One resident engine and its namespace custody per shard.
 pub struct SpaceOperations {
@@ -91,30 +101,6 @@ pub struct SpaceOperations {
     wal_sync_marker: Option<PathBuf>,
 }
 
-struct RecallCancellation {
-    token: Arc<AtomicBool>,
-}
-
-impl RecallCancellation {
-    fn new() -> Self {
-        Self {
-            token: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    fn token(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.token)
-    }
-}
-
-impl Drop for RecallCancellation {
-    fn drop(&mut self) {
-        self.token.store(true, Ordering::Relaxed);
-        #[cfg(feature = "wal-crash-test-hooks")]
-        tracing::debug!("recall worker cancellation signalled");
-    }
-}
-
 pub struct SpaceOwner {
     state: ResidentState,
     last_admission: u64,
@@ -124,47 +110,30 @@ pub struct SpaceOwner {
 enum ResidentState {
     Empty,
     Ready(ReadySpace),
-    Pending(PendingEncode),
-    PendingTransaction(PendingSpaceTransaction),
-    PendingClaim(PendingClaim),
-    PendingDerivation(PendingDerivation),
+    Writing(HeldWrite),
+    PendingTransaction(Box<PendingSpaceTransaction>),
+    PendingUsage(Box<PendingUsage>),
     Faulted(FaultedSpace),
     RepairFaulted,
 }
 
 struct ReadySpace {
-    resident: ResidentSpaceRecords,
+    resident: Arc<ResidentSpaceRecords>,
+    keys: Arc<GenerationReadKeys>,
     custody: NamespaceCustody,
     namespace: NamespaceId,
     placement: SpacePlacement,
     binding: GenerationBindingId,
 }
 
+/// A staged write whose WAL record is being appended: the space's writer
+/// is held until the record's disposition is applied.
 // Release the counted use before the resident engine and custody.
-struct PendingEncode {
+struct HeldWrite {
     operation: ResidentSpaceUse,
-    keys: PayloadKeys,
-    payload: SpaceEncodePayload,
-    ready: ReadySpace,
-    admission: EncodeAdmission,
-    lexical: Vec<LexicalChange>,
-}
-
-// Release the counted use before the resident engine and custody.
-struct PendingClaim {
-    operation: ResidentSpaceUse,
-    claim: GenerationClaim,
     ready: ReadySpace,
     admission: u64,
-    request_id: RequestId,
-}
-
-// Release the counted use before the resident engine and custody.
-struct PendingDerivation {
-    operation: ResidentSpaceUse,
-    derivation: SpaceDerivation,
-    ready: ReadySpace,
-    admission: u64,
+    write: &'static str,
 }
 
 struct PendingSpaceTransaction {
@@ -183,14 +152,6 @@ struct FaultedSpace {
     request_id: RequestId,
     lsn: Option<Lsn>,
 }
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct EncodeAdmission {
-    sequence: u64,
-    request: SpaceEncodeRequestKey,
-}
-
-pub struct EncodeTicket(EncodeAdmission);
 
 /// Content facts prepared before embedding or memory identifier allocation.
 #[derive(Clone, Copy)]
@@ -357,22 +318,21 @@ impl SpaceOperations {
             .map(|(authority, _reader)| authority)
     }
 
-    /// Revalidate a native transaction and acquire a counted read handle from
-    /// the same active exact generation before handlers inspect committed rows.
+    /// Revalidate a native transaction and admit one reader of the same
+    /// active exact generation, held for the request, before handlers
+    /// inspect committed rows.
     pub async fn authorize_transaction_request_with_reader(
         self: Arc<Self>,
         caller: RequestCaller,
         txn_id: [u8; 16],
         store: Arc<brain_ops::TxnStore>,
-    ) -> Result<(TxnAuthority, Arc<ResidentSpaceUse>), OpError> {
-        require_scope(&caller)?;
+    ) -> Result<(TxnAuthority, ResidentSpaceRead), OpError> {
+        let key = self.slot_key(&caller).await?;
+        let published = self.published(key, None).await?;
         glommio::executor()
             .spawn_blocking(move || {
-                let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
-                let namespace = self.authenticated_namespace(&owner, &caller)?;
-                let ready = self.ready_for(&mut owner, namespace, caller.space_id)?;
                 let request = brain_ops::handlers::txn::TxnRequestScope::new(
-                    namespace,
+                    key.namespace(),
                     caller.space_id,
                     caller.space_string.clone(),
                     caller.mention_subject(),
@@ -380,14 +340,14 @@ impl SpaceOperations {
                     caller.connection_id,
                 )?;
                 let authority = store.scoped_authority_for_request(txn_id, &request)?;
-                let identity = ready.resident.identity();
+                let identity = published.identity();
                 #[cfg(feature = "wal-crash-test-hooks")]
                 let identity = self.fixture_selected_identity(identity)?;
                 if authority.identity() != identity {
                     return Err(OpError::TxnNotFound);
                 }
-                let reader = ready.resident.try_acquire(identity).map_err(use_refusal)?;
-                Ok((authority, Arc::new(reader)))
+                let read = published.read()?;
+                Ok((authority, read.records().clone()))
             })
             .await
     }
@@ -409,220 +369,23 @@ impl SpaceOperations {
         store.abort_scoped(transaction_id, &authority)
     }
 
-    /// Publish and admit a space through the same blocking owner that serves
-    /// its exact generation. Scope is validated before any control or custody
-    /// file is opened or initialized.
-    pub async fn create(
-        self: Arc<Self>,
-        caller: RequestCaller,
-        request: SpaceCreateRequest,
-    ) -> Result<SpaceCreateResponse, OpError> {
-        let prepared = brain_ops::dispatch::prepare_native_space_create(caller.clone(), request)?;
-        let (namespace_name, space, label, request) = prepared.into_parts();
-        let now_unix_nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(unavailable)?
-            .as_nanos();
-        let now_unix_nanos = u64::try_from(now_unix_nanos)
-            .map_err(|_| OpError::PermanentFault("space creation clock exceeds u64".into()))?;
-        glommio::executor()
-            .spawn_blocking(move || {
-                self.create_blocking(
-                    caller,
-                    namespace_name,
-                    space,
-                    label,
-                    request,
-                    now_unix_nanos,
-                )
-            })
-            .await
-    }
-
-    fn create_blocking(
-        &self,
-        caller: RequestCaller,
-        namespace_name: String,
-        space: SpaceId,
-        label: String,
-        request: SpaceCreateRequest,
-        now_unix_nanos: u64,
-    ) -> Result<SpaceCreateResponse, OpError> {
-        let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
-        owner_serves(&owner)?;
-        if caller.namespace != namespace_name || caller.space_id != space {
-            return Err(OpError::Unauthorized(
-                "SPACE_CREATE effective scope changed after validation".into(),
-            ));
-        }
-        // SPACE_CREATE is the one operation that brings the caller's namespace
-        // into existence; every other operation refuses an unknown namespace.
-        let namespace = self.stores.admit_namespace(&caller.namespace)?;
-        self.custody
-            .sources()
-            .ok_or_else(|| unavailable("generation custody is unavailable"))?;
-        let catalog = self.stores.catalog();
-        let paths = catalog
-            .lookup(namespace)
-            .ok_or_else(|| unavailable("namespace address is unavailable"))?;
-        let control = self.stores.get(namespace).map_err(unavailable)?;
-
-        // This is the explicit namespace-space creation boundary. A partial
-        // pair is corruption and remains a refusal in SpacePlacements.
-        let placements = SpacePlacements::new(control.db(), paths.uuid(), NonZeroU64::MIN)
-            .map_err(unavailable)?;
-        placements.initialize().map_err(unavailable)?;
-
-        let previous = std::mem::replace(&mut owner.state, ResidentState::Empty);
-        let custody = match previous {
-            ResidentState::Ready(ready) if ready.namespace == namespace => {
-                // The generation engine closes before publication can open a
-                // new generation; the exact namespace custody stays owned.
-                drop(ready.resident);
-                ready.custody
-            }
-            other => {
-                drop(other);
-                let custody = self.custody.open_or_initialize(&paths, || {
-                    let (existing, _) = placements
-                        .placement_page(None, NonZeroUsize::MIN)
-                        .map_err(unavailable)?
-                        .into_parts();
-                    Ok(!existing.is_empty())
-                })?;
-                self.custody.release_idle();
-                custody
-            }
-        };
-
-        let registration = StagedSpaceRegistration::new(
-            paths.uuid(),
-            space,
-            request.request_id,
-            now_unix_nanos,
-            label,
-            request.metadata,
-        )
-        .map_err(unavailable)?;
-        let publish = |keystore: &mut GenerationKeystore<Arc<FileReplica>>,
-                       ring: &KeyRing|
-         -> Result<_, OpError> {
-            let mut publication = SpacePublicationContinuation::new(
-                &control,
-                catalog,
-                namespace,
-                keystore,
-                ring,
-                NonZeroUsize::new(brain_metadata::page_cache::metadata_bytes())
-                    .unwrap_or(NonZeroUsize::MIN),
-                NonZeroU64::MIN,
-            )
-            .map_err(unavailable)?;
-            match publication
-                .provision_first(registration)
-                .map_err(unavailable)?
-            {
-                SpaceProvisionOutcome::Published(receipt) => publication
-                    .active_after_publication(receipt)
-                    .map_err(unavailable),
-                SpaceProvisionOutcome::Active(active) => Ok(active),
-                SpaceProvisionOutcome::Pending(_) => Err(OpError::Overloaded(
-                    "space publication is pending for this exact scope".into(),
-                )),
-            }
-        };
-        let active = custody
-            .write(|keystore, ring| Ok(publish(keystore, ring)))
-            .map_err(custody_refusal)??;
-        // `ready_for` takes this namespace's cached custody and validates the
-        // current Active placement against this boot's WAL reconciliation.
-        drop(custody);
-        let ready = self.ready_for(&mut owner, namespace, space)?;
-        if ready.placement != active.placement()
-            || ready.resident.identity() != active.placement().intent().identity()
-        {
-            return Err(OpError::Conflict(
-                "space placement changed during native creation".into(),
-            ));
-        }
-        let operation = ready
-            .resident
-            .try_acquire(ready.resident.identity())
-            .map_err(use_refusal)?;
-        let (created, row) = operation
-            .read_active_creation(active)
-            .map_err(unavailable)?;
-        Ok(SpaceCreateResponse {
-            space: row.space_string,
-            created,
-            created_at_unix_nanos: row.created_at_unix_nanos,
-            last_active_unix_nanos: row.last_active_unix_nanos,
-            memory_count: row.memory_count,
-            session_count: row.session_count,
-        })
-    }
-
-    pub async fn inspect(
-        self: Arc<Self>,
-        caller: RequestCaller,
-        request: MemoryInspectRequest,
-    ) -> Result<MemoryInspectResponse, OpError> {
-        caller.require(brain_metadata::api_keys::bits::RECALL, "MEMORY_INSPECT")?;
-        require_scope(&caller)?;
-        glommio::executor()
-            .spawn_blocking(move || {
-                self.with_resident(&caller, |resident, scope, binding| {
-                    brain_ops::handlers::memory_inspect::inspect_resident(
-                        MemoryId::from_raw(request.memory_id),
-                        resident,
-                        |subject| scope.replay_payload_key(binding, subject),
-                    )
-                })
-            })
-            .await
-    }
-
-    /// Serve a memory, claim or graph read from the caller's exact generation,
-    /// in that generation's own namespace and space.
-    pub async fn read_space(
-        self: Arc<Self>,
-        caller: RequestCaller,
-        read: brain_ops::NativeSpaceRead,
-    ) -> Result<brain_protocol::envelope::response::ResponseBody, OpError> {
-        glommio::executor()
-            .spawn_blocking(move || {
-                self.with_resident(&caller, |resident, keys, binding| {
-                    let keys = keys.entity_keys(binding).map_err(unavailable)?;
-                    resident.with_scoped_snapshot(unavailable, |txn, scope| {
-                        read.read(txn, scope, &keys)
-                    })
-                })
-            })
-            .await
-    }
-
     /// Close resources on the blocking owner after dispatch admission drains.
     pub async fn close(self: Arc<Self>) {
         glommio::executor()
             .spawn_blocking(move || {
                 let state = std::mem::replace(&mut self.owner.lock().state, ResidentState::Empty);
                 match state {
-                    ResidentState::Pending(pending) => {
+                    ResidentState::Writing(held) => {
                         tracing::error!(
-                            space = %pending.admission.request.identity().space().0,
-                            "space owner closed with an unresolved ENCODE"
+                            space = %held.ready.resident.identity().space().0,
+                            write = held.write,
+                            "space owner closed with an unresolved write"
                         );
                     }
-                    ResidentState::PendingClaim(pending) => {
+                    ResidentState::PendingUsage(pending) => {
                         tracing::error!(
-                            request_id = %pending.request_id.0,
-                            "space owner closed with an unresolved claim"
-                        );
-                    }
-                    ResidentState::PendingDerivation(pending) => {
-                        tracing::error!(
-                            space = %pending.derivation.identity().space().0,
-                            "space owner closed with an unresolved derivation"
+                            request_id = %pending.request_id().0,
+                            "space owner closed with unresolved feedback"
                         );
                     }
                     ResidentState::PendingTransaction(pending) => {
@@ -647,144 +410,6 @@ impl SpaceOperations {
                 }
             })
             .await;
-    }
-
-    pub async fn explain(
-        self: Arc<Self>,
-        caller: RequestCaller,
-        request: QueryExplainRequest,
-        deadline_at: std::time::Instant,
-    ) -> Result<QueryExplainResponse, OpError> {
-        caller.require(brain_metadata::api_keys::bits::RECALL, "QUERY_EXPLAIN")?;
-        require_scope(&caller)?;
-        let cancellation = RecallCancellation::new();
-        let deadline =
-            brain_planner::executor::QueryDeadline::new(deadline_at, cancellation.token());
-        deadline.check().map_err(OpError::RecallInterrupted)?;
-        let span = tracing::Span::current();
-        glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    deadline.check().map_err(OpError::RecallInterrupted)?;
-                    let namespace = self.resolve_authenticated_namespace(&caller)?;
-                    let identity = self.plan_scope(namespace, caller.space_id)?;
-                    deadline.check().map_err(OpError::RecallInterrupted)?;
-                    let result = brain_ops::handlers::query::handle_query_explain(
-                        request,
-                        identity,
-                        deadline_at,
-                    );
-                    deadline.check().map_err(OpError::RecallInterrupted)?;
-                    result
-                })
-            })
-            .await
-    }
-
-    fn plan_scope(&self, namespace: NamespaceId, space: SpaceId) -> Result<SpaceIdentity, OpError> {
-        let catalog = self.stores.catalog();
-        let paths = catalog
-            .lookup(namespace)
-            .ok_or_else(|| unavailable("namespace address is unavailable"))?;
-        let (_, control, _) = self
-            .stores
-            .next_open_namespace(Bound::Included(namespace), namespace)
-            .ok_or_else(|| unavailable("namespace control store is unavailable"))?;
-        if paths.metadata_db() != control.path() {
-            return Err(unavailable(
-                brain_metadata::ActiveSpaceSelectionError::ControlLocatorMismatch,
-            ));
-        }
-        let placements = SpacePlacements::new(control.db(), paths.uuid(), NonZeroU64::MIN)
-            .map_err(unavailable)?;
-        let placement = placements
-            .lookup(space)
-            .map_err(unavailable)?
-            .ok_or_else(space_not_created)?;
-        if !matches!(placement.state(), PlacementState::Active(_)) {
-            return Err(unavailable(
-                brain_metadata::ActiveSpaceSelectionError::PendingPlacement,
-            ));
-        }
-        Ok(placement.intent().identity())
-    }
-
-    pub async fn recall(
-        self: Arc<Self>,
-        caller: RequestCaller,
-        request: RecallRequest,
-        ctx: &OpsContext,
-        deadline_at: std::time::Instant,
-    ) -> Result<RecallResponseFrame, OpError> {
-        caller.require(brain_metadata::api_keys::bits::RECALL, "RECALL")?;
-        require_scope(&caller)?;
-        let cancellation = RecallCancellation::new();
-        let deadline =
-            brain_planner::executor::QueryDeadline::new(deadline_at, cancellation.token());
-        deadline.check().map_err(OpError::RecallInterrupted)?;
-        let (pinned_reader, txn_context) = if let Some(txn_id) = request.txn_id {
-            let authority = ctx
-                .transaction_authority()
-                .cloned()
-                .ok_or(OpError::TxnNotFound)?;
-            let reader = ctx
-                .transaction_space_reader(txn_id)?
-                .ok_or(OpError::TxnNotFound)?;
-            (
-                Some(Arc::new(reader.share_for_blocking())),
-                Some(brain_ops::handlers::recall::RecallTxnContext::new(
-                    txn_id,
-                    authority,
-                    Arc::clone(&ctx.txn_store),
-                )),
-            )
-        } else {
-            (None, None)
-        };
-        let query = glommio::timer::timeout(
-            deadline_at.saturating_duration_since(std::time::Instant::now()),
-            async {
-                Ok::<_, glommio::GlommioError<()>>(
-                    brain_ops::handlers::recall::ResidentRecall::prepare(request, &caller, ctx)
-                        .await,
-                )
-            },
-        )
-        .await
-        .map_err(|_| {
-            OpError::RecallInterrupted(brain_planner::executor::QueryInterrupted::Deadline)
-        })??;
-        deadline.check().map_err(OpError::RecallInterrupted)?;
-        let span = tracing::Span::current();
-        glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| {
-                    deadline.check().map_err(OpError::RecallInterrupted)?;
-                    self.with_recall_resident(
-                        &caller,
-                        pinned_reader.as_deref(),
-                        |reader, scope, binding| {
-                            let result = query.execute(reader, deadline, txn_context, |subject| {
-                                #[cfg(feature = "wal-crash-test-hooks")]
-                                tracing::debug!("recall worker key lookup");
-                                scope.replay_payload_key(binding, subject)
-                            });
-                            #[cfg(feature = "wal-crash-test-hooks")]
-                            tracing::debug!(
-                                cancelled = matches!(
-                                    &result,
-                                    Err(OpError::RecallInterrupted(
-                                        brain_planner::executor::QueryInterrupted::Cancelled
-                                    ))
-                                ),
-                                "recall worker finished"
-                            );
-                            result
-                        },
-                    )
-                })
-            })
-            .await
     }
 
     /// Refuse a statement edit addressed to a claim by id. A claim lives in its generation, which
@@ -818,52 +443,6 @@ impl SpaceOperations {
         brain_metadata::namespace::namespace_name(&txn, namespace)
             .map_err(unavailable)?
             .ok_or_else(|| unavailable("namespace has no registered name"))
-    }
-
-    fn with_recall_resident<T>(
-        &self,
-        caller: &RequestCaller,
-        pinned: Option<&ResidentSpaceUse>,
-        read: impl FnOnce(
-            &ResidentSpaceUse,
-            &GenerationRootKeys<'_, Arc<FileReplica>>,
-            GenerationBindingId,
-        ) -> Result<T, OpError>,
-    ) -> Result<T, OpError> {
-        require_scope(caller)?;
-        let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
-        let namespace = self.authenticated_namespace(&owner, caller)?;
-        let ready = self.ready_for(&mut owner, namespace, caller.space_id)?;
-        let identity = ready.resident.identity();
-        let owned;
-        let operation = match pinned {
-            Some(pinned) if pinned.identity() == identity => pinned,
-            Some(_) => return Err(OpError::TxnNotFound),
-            None => {
-                owned = ready.resident.try_acquire(identity).map_err(use_refusal)?;
-                &owned
-            }
-        };
-        let binding = ready.binding;
-        ready
-            .custody
-            .write(|keystore, ring| {
-                let keys = GenerationRootKeys::new(identity, keystore, ring)?;
-                Ok(read(operation, &keys, binding))
-            })
-            .map_err(custody_refusal)?
-    }
-
-    fn with_resident<T>(
-        &self,
-        caller: &RequestCaller,
-        read: impl FnOnce(
-            &ResidentSpaceUse,
-            &GenerationRootKeys<'_, Arc<FileReplica>>,
-            GenerationBindingId,
-        ) -> Result<T, OpError>,
-    ) -> Result<T, OpError> {
-        self.with_recall_resident(caller, None, read)
     }
 
     fn authenticated_namespace(
@@ -910,11 +489,19 @@ impl SpaceOperations {
             return Err(unavailable("namespace has no existing control store"));
         }
         let control = self.stores.get(namespace).map_err(unavailable)?;
+        // A generation stays resident while a read of it holds its published
+        // read; until that read ends the owner serves no other space.
+        if let ResidentState::Ready(ready) = &owner.state {
+            let serving = (ready.namespace, ready.resident.identity().space());
+            if serving != (namespace, space) && Arc::strong_count(&ready.resident) > 1 {
+                return Err(owner_busy());
+            }
+        }
         let previous = std::mem::replace(&mut owner.state, ResidentState::Empty);
         let (custody, cached) = match previous {
             ResidentState::Ready(ready) if ready.namespace == namespace => (
                 ready.custody,
-                Some((ready.resident, ready.placement, ready.binding)),
+                Some((ready.resident, ready.keys, ready.placement, ready.binding)),
             ),
             other => {
                 drop(other);
@@ -983,11 +570,12 @@ impl SpaceOperations {
         let (placement, binding, pin) = match selection {
             Ok(selection) => selection,
             Err(error) => {
-                if let Some((resident, placement, binding)) = cached {
+                if let Some((resident, keys, placement, binding)) = cached {
                     // Failure to select a different space does not revoke this resident.
                     if resident.identity().space() != space {
                         owner.state = ResidentState::Ready(ReadySpace {
                             resident,
+                            keys,
                             custody,
                             namespace,
                             placement,
@@ -998,21 +586,27 @@ impl SpaceOperations {
                 return Err(error);
             }
         };
-        let resident = match cached {
-            Some((resident, previous, _)) if previous == placement => resident,
+        let (resident, keys) = match cached {
+            Some((resident, keys, previous, _)) if previous == placement => (resident, keys),
             other => {
                 drop(other);
-                self.open_cold_space(owner, namespace, placement, pin, || {
+                let resident = self.open_cold_space(owner, namespace, placement, pin, || {
                     let (reselected, _, pin) = select()?;
                     if reselected != placement {
                         return Err(unavailable("space placement changed before repair"));
                     }
                     Ok(pin)
-                })?
+                })?;
+                let cache = SlotStoreBounds::for_machine(brain_core::bounds::active()).read_keys();
+                let keys = custody
+                    .read_keys(resident.identity(), binding, cache)
+                    .map_err(unavailable)?;
+                (Arc::new(resident), Arc::new(keys))
             }
         };
         owner.state = ResidentState::Ready(ReadySpace {
             resident,
+            keys,
             custody,
             namespace,
             placement,
@@ -1023,20 +617,7 @@ impl SpaceOperations {
 
     #[cfg(feature = "wal-crash-test-hooks")]
     fn fixture_selected_identity(&self, selected: SpaceIdentity) -> Result<SpaceIdentity, OpError> {
-        let paths = brain_storage::NamespacePaths::at(
-            self.stores.catalog().shard_root(),
-            selected.namespace(),
-        );
-        let marker = paths
-            .root()
-            .join(format!("replace-generation-{}", selected.space().0));
-        let bytes = match std::fs::read(marker) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(selected),
-            Err(error) => return Err(unavailable(error)),
-        };
-        let generation = uuid::Uuid::from_slice(&bytes).map_err(unavailable)?;
-        SpaceIdentity::new(selected.namespace(), selected.space(), generation).map_err(unavailable)
+        fixture_selected_identity(&self.stores, selected)
     }
 
     fn open_cold_space(
@@ -1112,6 +693,337 @@ impl SpaceOperations {
     }
 }
 
+/// The read seam over the shard's one space owner.
+impl SpaceOperations {
+    /// The published read of the space `key` names: its Active exact
+    /// generation, that generation's read keys, and the last LSN it applied.
+    ///
+    /// A reader admits itself with [`PublishedRead::read`] and does its
+    /// blocking work on the blocking pool, holding the published read until
+    /// that work ends; each read runs on its own snapshot of the generation
+    /// beside the space's writer and sees every write answered before the
+    /// read was admitted. Over this owner, a request for another space is
+    /// refused `Overloaded` while a published read is held. A space that was never created is
+    /// refused NotFound, and a space whose generation cannot be opened or
+    /// keyed is refused Unavailable. After a fault, every read of the space
+    /// is refused `PermanentFault` until restart replays it.
+    ///
+    /// `deadline` is the request's deadline, if it has one. Over this owner,
+    /// which serves one space at a time, it is not used: a read that finds
+    /// the owner mid-write or resolving another request is refused
+    /// `Overloaded`.
+    async fn published(
+        self: &Arc<Self>,
+        key: SlotKey,
+        _deadline: Option<Instant>,
+    ) -> Result<Arc<PublishedRead>, OpError> {
+        let owner = Arc::clone(self);
+        glommio::executor()
+            .spawn_blocking(move || owner.published_on_owner(key))
+            .await
+    }
+
+    /// The owner's published read of `key`, opening its generation if the
+    /// owner holds another.
+    fn published_on_owner(&self, key: SlotKey) -> Result<Arc<PublishedRead>, OpError> {
+        let mut owner = self.owner.try_lock().ok_or_else(owner_busy)?;
+        owner_serves(&owner)?;
+        let ready = self.ready_for(&mut owner, key.namespace(), key.space())?;
+        let identity = ready.resident.identity();
+        let applied = ready
+            .resident
+            .try_read(identity)
+            .and_then(|read| {
+                read.with_phase_snapshot(|error| error, |snapshot| snapshot.frontier())
+            })
+            .map_err(unavailable)?
+            .next_lsn()
+            .saturating_sub(1);
+        Ok(Arc::new(PublishedRead::new(
+            identity,
+            ready.namespace,
+            ready.placement,
+            ready.binding,
+            Arc::clone(&ready.resident),
+            Arc::clone(&ready.keys),
+            Lsn(applied),
+        )))
+    }
+}
+
+/// The write seam over the shard's one space owner.
+impl SpaceOperations {
+    /// Run one write `job` on the space `key` names and answer its result.
+    ///
+    /// The job is staged, its WAL record (if any) appended and synced, then
+    /// applied, all while the space's writer is held; writes to one space
+    /// are applied in the order they are admitted. The answer comes after
+    /// the space's committed watermark and lexical indexes reflect the
+    /// write. A refusal before staging leaves the space unchanged, and a
+    /// refused transaction commit leaves its transaction open. After a
+    /// fault, every later write to the space is refused `PermanentFault`
+    /// until restart replays it.
+    ///
+    /// `class` picks the write's seat and `deadline` is the request's
+    /// deadline, if it has one. Over this owner, which admits one write at a
+    /// time, neither is used: a write that finds the owner mid-write or the
+    /// shard serving another space's write is refused `Overloaded`.
+    async fn submit<J: SlotJob>(
+        self: &Arc<Self>,
+        key: SlotKey,
+        job: J,
+        _class: JobClass,
+        _deadline: Option<Instant>,
+    ) -> Result<J::Output, OpError> {
+        let (reply, answer) = LaneReply::channel();
+        let write = job.into_write(reply);
+        let owner = Arc::clone(self);
+        let staged = glommio::executor()
+            .spawn_blocking(move || owner.stage_on_owner(key, write))
+            .await;
+        if let Some((record, pending, admission)) = staged {
+            let outcome = self.wal.append(record).await;
+            self.hold_after_sync(&outcome).await;
+            let owner = Arc::clone(self);
+            let (lexical, finished) = glommio::executor()
+                .spawn_blocking(move || owner.finish_on_owner(admission, pending, outcome))
+                .await;
+            self.lexical.publish_all(lexical, None).await;
+            if let Some(finished) = finished {
+                finished.send();
+            }
+        }
+        answer
+            .recv_async()
+            .await
+            .unwrap_or_else(|_| Err(OpError::Internal("space write ended unanswered".into())))
+    }
+
+    /// The space an authenticated caller addresses: its namespace by name and
+    /// its space.
+    async fn slot_key(self: &Arc<Self>, caller: &RequestCaller) -> Result<SlotKey, OpError> {
+        require_scope(caller)?;
+        let operations = Arc::clone(self);
+        let resolving = caller.clone();
+        let namespace = glommio::executor()
+            .spawn_blocking(move || operations.resolve_authenticated_namespace(&resolving))
+            .await?;
+        SlotKey::new(namespace, caller.space_id)
+    }
+
+    /// Stage `write` on the owner. A write that yields a WAL record leaves
+    /// the owner holding it, and is returned with its admission; every other
+    /// write is answered here.
+    fn stage_on_owner(
+        &self,
+        key: SlotKey,
+        write: SlotWrite,
+    ) -> Option<(WalRecord, PendingWrite, u64)> {
+        let Some(mut guard) = self.owner.try_lock() else {
+            write.refuse(owner_busy());
+            return None;
+        };
+        let owner = &mut *guard;
+        if let Err(refusal) = owner_serves(owner) {
+            write.refuse(refusal);
+            return None;
+        }
+        let Some(admission) = owner.last_admission.checked_add(1) else {
+            write.refuse(OpError::PermanentFault(
+                "space admission sequence exhausted".into(),
+            ));
+            return None;
+        };
+        let operation = match self
+            .ready_for(owner, key.namespace(), key.space())
+            .and_then(|ready| {
+                ready
+                    .resident
+                    .try_acquire(ready.resident.identity())
+                    .map_err(use_refusal)
+            }) {
+            Ok(operation) => operation,
+            Err(refusal) => {
+                write.refuse(refusal);
+                return None;
+            }
+        };
+        let staged = {
+            let mut marks = OwnerMarks::new(self, &mut owner.derivation);
+            let ready = ready_state(&mut owner.state);
+            let mut ctx = LaneCtx::new(
+                &operation,
+                &ready.custody,
+                ready.namespace,
+                ready.placement,
+                ready.binding,
+                WriteEnv::new(&self.stores, &self.derivation_backlog, &mut marks),
+            );
+            writes::stage(&mut ctx, write)
+        };
+        match staged {
+            Staged::Answered(answer) => {
+                drop(operation);
+                answer.send();
+                None
+            }
+            Staged::Faulted { fault, answer } => {
+                drop(operation);
+                let ready = take_ready(&mut owner.state);
+                owner.state = ResidentState::Faulted(FaultedSpace {
+                    ready,
+                    request_id: fault.request_id(),
+                    lsn: fault.lsn(),
+                });
+                answer.send();
+                None
+            }
+            Staged::Append { record, pending } => {
+                let ready = take_ready(&mut owner.state);
+                owner.last_admission = admission;
+                owner.state = ResidentState::Writing(HeldWrite {
+                    operation,
+                    ready,
+                    admission,
+                    write: pending.operation(),
+                });
+                Some((record, pending, admission))
+            }
+        }
+    }
+
+    /// Apply the owner's held write given its WAL record's disposition.
+    /// Returns the lexical changes to publish and the answer to send after.
+    fn finish_on_owner(
+        &self,
+        admission: u64,
+        pending: PendingWrite,
+        outcome: Result<Lsn, WalSinkError>,
+    ) -> (Vec<LexicalChange>, Option<writes::Answer>) {
+        let mut guard = self.owner.lock();
+        let owner = &mut *guard;
+        if !matches!(&owner.state, ResidentState::Writing(held) if held.admission == admission) {
+            pending.refuse(OpError::Internal(
+                "space write completion does not match the pending admission".into(),
+            ));
+            return (Vec::new(), None);
+        }
+        let ResidentState::Writing(held) =
+            std::mem::replace(&mut owner.state, ResidentState::Empty)
+        else {
+            unreachable!("verified the held write while holding its lock");
+        };
+        let HeldWrite {
+            operation, ready, ..
+        } = held;
+        let (effect, answer) = {
+            let mut marks = OwnerMarks::new(self, &mut owner.derivation);
+            let ctx = LaneCtx::new(
+                &operation,
+                &ready.custody,
+                ready.namespace,
+                ready.placement,
+                ready.binding,
+                WriteEnv::new(&self.stores, &self.derivation_backlog, &mut marks),
+            );
+            writes::finish(&ctx, pending, outcome).into_parts()
+        };
+        drop(operation);
+        let lexical = self.settle_owner(owner, ready, effect);
+        (lexical, Some(answer))
+    }
+
+    /// Return the owner to serving after a write's effect, or fault it.
+    /// Advances the committed watermark through every LSN the generation
+    /// applied, and answers the lexical changes to publish.
+    fn settle_owner(
+        &self,
+        owner: &mut SpaceOwner,
+        ready: ReadySpace,
+        effect: Effect,
+    ) -> Vec<LexicalChange> {
+        match effect {
+            Effect::Applied { lsn, lexical } => {
+                self.watermark.commit(lsn.raw(), lsn.raw());
+                owner.state = ResidentState::Ready(ready);
+                lexical
+            }
+            Effect::Faulted { fault, applied } => {
+                if let Some(lsn) = applied {
+                    self.watermark.commit(lsn.raw(), lsn.raw());
+                }
+                owner.state = ResidentState::Faulted(FaultedSpace {
+                    ready,
+                    request_id: fault.request_id(),
+                    lsn: fault.lsn(),
+                });
+                Vec::new()
+            }
+        }
+    }
+
+    /// Under the crash-test hooks, a configured marker records a synced
+    /// LSN and the write never settles, as if the process died after sync.
+    async fn hold_after_sync(&self, outcome: &Result<Lsn, WalSinkError>) {
+        #[cfg(feature = "wal-crash-test-hooks")]
+        if let (Some(marker), Ok(lsn)) = (&self.wal_sync_marker, outcome) {
+            std::fs::write(marker, lsn.raw().to_string())
+                .expect("write post-sync crash-test marker");
+            loop {
+                glommio::timer::sleep(std::time::Duration::from_secs(60)).await;
+            }
+        }
+        #[cfg(not(feature = "wal-crash-test-hooks"))]
+        let _ = outcome;
+    }
+}
+
+/// The owner's derivation marks: a durable hint per marked space, and the
+/// in-memory set that spares a repeat mark its write.
+struct OwnerMarks<'a> {
+    operations: &'a SpaceOperations,
+    pending: &'a mut PendingSpaces,
+}
+
+impl<'a> OwnerMarks<'a> {
+    fn new(operations: &'a SpaceOperations, pending: &'a mut PendingSpaces) -> Self {
+        Self {
+            operations,
+            pending,
+        }
+    }
+}
+
+impl DerivationMarks for OwnerMarks<'_> {
+    fn mark(&mut self, namespace: NamespaceId, space: SpaceId) -> Result<(), OpError> {
+        self.operations
+            .mark_derivation_pending(self.pending, namespace, space)
+    }
+
+    fn clear(&mut self, target: SpaceDerivationTarget) -> Result<(), OpError> {
+        self.operations.clear_pending_space(self.pending, target)
+    }
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+fn fixture_selected_identity(
+    stores: &NamespaceStores,
+    selected: SpaceIdentity,
+) -> Result<SpaceIdentity, OpError> {
+    let paths =
+        brain_storage::NamespacePaths::at(stores.catalog().shard_root(), selected.namespace());
+    let marker = paths
+        .root()
+        .join(format!("replace-generation-{}", selected.space().0));
+    let bytes = match std::fs::read(marker) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(selected),
+        Err(error) => return Err(unavailable(error)),
+    };
+    let generation = uuid::Uuid::from_slice(&bytes).map_err(unavailable)?;
+    SpaceIdentity::new(selected.namespace(), selected.space(), generation).map_err(unavailable)
+}
+
 fn repair_fault(owner: &mut SpaceOwner, error: impl std::fmt::Display) -> OpError {
     owner.state = ResidentState::RepairFaulted;
     tracing::error!(error = %error, "space records repair admission failed");
@@ -1153,10 +1065,9 @@ fn now_unix_nanos() -> Result<u64, OpError> {
 /// An owner that is mid-operation or faulted serves no new request.
 fn owner_serves(owner: &SpaceOwner) -> Result<(), OpError> {
     match &owner.state {
-        ResidentState::Pending(_)
+        ResidentState::Writing(_)
         | ResidentState::PendingTransaction(_)
-        | ResidentState::PendingClaim(_)
-        | ResidentState::PendingDerivation(_) => Err(owner_busy()),
+        | ResidentState::PendingUsage(_) => Err(owner_busy()),
         ResidentState::Faulted(_) | ResidentState::RepairFaulted => Err(owner_faulted()),
         ResidentState::Empty | ResidentState::Ready(_) => Ok(()),
     }

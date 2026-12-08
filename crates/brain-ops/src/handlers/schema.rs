@@ -1404,6 +1404,42 @@ mod tests {
             assert!(listed.total >= 1, "own namespace lists its schema versions");
         }
 
+        /// A caller's own space with no declared schema reads as a not-found
+        /// naming the schema, not as an invalid request; once a schema is
+        /// declared the same read returns it.
+        #[tokio::test]
+        async fn own_space_get_without_schema_is_not_found_then_returns_the_schema() {
+            let (_dir, ctx, _md) = build_ctx_for("acme");
+            let get = || SchemaGetRequest {
+                namespace: String::new(),
+                version: 0,
+                act_as: None,
+            };
+
+            let err = handle_schema_get(get(), &ctx)
+                .await
+                .expect_err("a space with no schema has nothing to read");
+            assert!(
+                matches!(err, OpError::NotFound { what: "schema", .. }),
+                "expected a schema NotFound, got {err:?}"
+            );
+            assert_eq!(err.error_code(), crate::error::ErrorCode::NotFound);
+
+            let uploaded = handle_schema_upload(upload_req(ACME_V1), &ctx)
+                .await
+                .expect("upload");
+            let got = handle_schema_get(get(), &ctx)
+                .await
+                .expect("the declared schema reads back");
+            assert_eq!(got.namespace, "acme");
+            assert_eq!(got.schema_version, uploaded.schema_version);
+            assert!(
+                got.schema_document.contains("prefers"),
+                "{}",
+                got.schema_document
+            );
+        }
+
         fn schema_page_request(cursor: Vec<u8>) -> SchemaListRequest {
             SchemaListRequest {
                 namespace: String::new(),

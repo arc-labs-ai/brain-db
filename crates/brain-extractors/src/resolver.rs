@@ -20,20 +20,25 @@
 //!    exists. Two differently-typed entities sharing a normalized name
 //!    are a genuine homograph and fall through.
 //! 4. **Trigram fuzzy** (`Alias`) — trigram-overlap candidates from
-//!    `entity_trigrams`, scored by Jaccard. A best score at or above
+//!    `entity_trigrams`, found by a search capped at
+//!    [`TrigramBounds::DEFAULT`] (entities matching at least half the
+//!    query's trigrams), scored by Jaccard. A best score at or above
 //!    [`DEFAULT_FUZZY_THRESHOLD`] adds the surface form as an alias and
 //!    returns that entity.
 //! 5. **Token-containment coref** (`Alias`) — a surface whose normalized
 //!    tokens are a strict subset of EXACTLY ONE candidate's canonical
-//!    name ("Niraj" → "Niraj Georgian").
+//!    name ("Niraj" → "Niraj Georgian"). Skipped when the trigram search
+//!    hit a cap, since a capped set cannot prove "exactly one".
 //! 6. **Diminutive coref** (`Alias`, Person only) — a single-token
 //!    surface of at least `MIN_DIMINUTIVE_LEN` chars that is a strict
 //!    prefix of EXACTLY ONE candidate's first name ("Mel" → "Melanie").
+//!    Skipped, like step 5, when the trigram search hit a cap.
 //! 7. **Retroactive nickname absorption** (`Alias`, Person only) — the
 //!    mirror of step 6, for when the nickname was stored first: a fuller
 //!    name aliases onto the pre-existing single-token nickname it
-//!    extends, unless that nickname is already bound to a different
-//!    fuller form.
+//!    extends, found by an exact name-tag lookup of each prefix of the
+//!    fuller name's first token, unless that nickname is already bound to
+//!    a different fuller form.
 //! 8. **Embedding HNSW** (`Embedding`) — only when the caller wires an
 //!    entity HNSW and an embedder. The surface form is embedded and the
 //!    HNSW asked for the top-K nearest entities, `type_id`-filtered. A
@@ -69,8 +74,8 @@
 //! distinct memories that named it, however each spelled it. A repeat in the
 //! same memory updates that memory's citation and adds nothing.
 //!
-//! Steps 4 through 7 only ever consider the trigram candidate set, and
-//! every string-matching step plus the embedding auto-alias refuses to
+//! Steps 4 through 6 only ever consider the trigram candidate set, step 7
+//! only the name-tag hits for its prefixes, and every string-matching step plus the embedding auto-alias refuses to
 //! merge across differing digit runs: `eval-0916` and `eval-0917`,
 //! `run 41` and `run 42` are distinct however close they look.
 //!
@@ -106,11 +111,12 @@ use brain_metadata::entity::ops::{
     EntityOpError, MentionWrite, MERGE_REDIRECT_MAX_HOPS,
 };
 use brain_metadata::entity::review::{enqueue_merge_proposal, MergeReviewError};
-use brain_metadata::entity::trigram::TrigramOpError;
+use brain_metadata::entity::trigram::{
+    bounded_candidates_wtxn, TrigramBounds, TrigramCandidates, TrigramOpError,
+};
 use brain_metadata::entity::types::{entity_type_intern, entity_type_lookup, EntityTypeOpError};
 use brain_metadata::tables::entity::{
     EntityMetadata, ENTITIES_TABLE, ENTITY_ALIAS_TAGS_TABLE, ENTITY_BY_NAME_TAG_TABLE,
-    ENTITY_TRIGRAMS_TABLE,
 };
 use brain_metadata::tables::entity_mention::{EntityKeys, SubjectId};
 use brain_metadata::tables::merge_review_queue::proposal_tier;
@@ -700,44 +706,46 @@ fn lookup_alias_tag_wtxn(
     Ok(out)
 }
 
-/// Wtxn-friendly mirror of `candidates_for_query`.
+/// Tier-4 candidates for `normalized` under `(scope, type_id)`, inside the
+/// caller's write transaction and within [`TrigramBounds::DEFAULT`]: the
+/// read count is capped whatever the size of the space.
 fn trigram_candidates_wtxn(
     wtxn: &WriteTransaction,
     scope: RowScope,
     type_id: EntityTypeId,
     normalized: &str,
-) -> Result<HashSet<EntityId>, ResolverError> {
-    let qg = trigrams::extract_trigrams(normalized);
-    let mut out = HashSet::new();
-    if qg.is_empty() {
-        return Ok(out);
-    }
-    let t = wtxn.open_table(ENTITY_TRIGRAMS_TABLE)?;
-    for tg in qg {
-        let lo = (
-            scope.namespace_id,
-            scope.space_id_bytes,
-            type_id.raw(),
-            tg,
-            [0u8; 16],
-        );
-        let hi = (
-            scope.namespace_id,
-            scope.space_id_bytes,
-            type_id.raw(),
-            tg,
-            [0xFFu8; 16],
-        );
-        for entry in t.range(lo..=hi)? {
-            let (k, _) = entry?;
-            let (k_ns, k_space, k_type, k_tg, k_id) = k.value();
-            if k_ns == scope.namespace_id
-                && k_space == scope.space_id_bytes
-                && k_type == type_id.raw()
-                && k_tg == tg
-            {
-                out.insert(EntityId::from(k_id));
-            }
+) -> Result<TrigramCandidates, ResolverError> {
+    Ok(bounded_candidates_wtxn(
+        wtxn,
+        scope,
+        type_id,
+        normalized,
+        TrigramBounds::DEFAULT,
+    )?)
+}
+
+/// Live single-token nicknames under `(scope, type_id)` that strictly
+/// prefix `first_token`: one exact name-tag lookup per prefix of at least
+/// [`MIN_DIMINUTIVE_LEN`] characters, so the reads grow with the name, not
+/// with the space. Each entry is the candidate and its live identity.
+fn nickname_candidates_wtxn(
+    wtxn: &WriteTransaction,
+    ctx: &MentionContext<'_>,
+    scope: RowScope,
+    type_id: EntityTypeId,
+    first_token: &str,
+) -> Result<Vec<(EntityId, EntityId)>, ResolverError> {
+    let mut out = Vec::new();
+    for (chars, (end, _)) in first_token.char_indices().enumerate() {
+        if chars < MIN_DIMINUTIVE_LEN {
+            continue;
+        }
+        let prefix = &first_token[..end];
+        let Some(candidate) = lookup_name_tag_wtxn(wtxn, ctx, scope, type_id, prefix)? else {
+            continue;
+        };
+        if let Some(id) = live_candidate(wtxn, candidate)? {
+            out.push((candidate, id));
         }
     }
     Ok(out)
@@ -1366,18 +1374,23 @@ pub fn resolve_or_create_with_deps(
     // Tier 3a — trigram fuzzy lookup. A candidate above
     // `DEFAULT_FUZZY_THRESHOLD` is returned as the match, and the surface
     // form is recorded when the mention cap allows it.
-    let candidate_ids = trigram_candidates_wtxn(wtxn, scope, type_id, &normalized)?;
+    let found = trigram_candidates_wtxn(wtxn, scope, type_id, &normalized)?;
+    // Tiers 3a' and 3a'' merge only onto EXACTLY ONE matching candidate,
+    // which a search that skipped a stop-trigram or dropped qualifiers past
+    // the cap cannot prove: they abstain on an incomplete candidate set.
+    let candidates_complete = found.stop_trigrams() == 0 && !found.truncated();
     // Numbers in a name are identifiers: `eval-0916` and `eval-0917`,
     // `env-v1` and `env-v2` are distinct however close their trigrams. No
     // string tier below may merge across differing digit runs.
-    let mut candidates = Vec::with_capacity(candidate_ids.len());
-    for candidate in candidate_ids {
+    let mut candidates = Vec::with_capacity(found.candidates().len());
+    for &(candidate, _) in found.candidates() {
         if rendered_digit_runs_compatible(wtxn, ctx, candidate, &normalized)? {
             if let Some(id) = live_candidate(wtxn, candidate)? {
                 candidates.push((candidate, id));
             }
         }
     }
+    let q_tokens: Vec<&str> = normalized.split_whitespace().collect();
     if !candidates.is_empty() {
         let query_tgs = trigrams::extract_trigrams(&normalized);
         if !query_tgs.is_empty() {
@@ -1425,8 +1438,7 @@ pub fn resolve_or_create_with_deps(
         // conservative. Merge ONLY when EXACTLY ONE candidate contains the
         // surface tokens — "John" with both "John Smith" and "John Doe" is
         // genuinely ambiguous, so fall through to create rather than guess.
-        let q_tokens: Vec<&str> = normalized.split_whitespace().collect();
-        if !q_tokens.is_empty() {
+        if candidates_complete && !q_tokens.is_empty() {
             let mut containment: Option<EntityId> = None;
             let mut ambiguous = false;
             for &(candidate, cid) in &candidates {
@@ -1489,7 +1501,8 @@ pub fn resolve_or_create_with_deps(
         // unreliable, and the exactly-one-in-scope prefix is a stricter
         // identity signal than cosine here — the same reasoning tier-3a'
         // already relies on for token containment.
-        if surface_type_is_person(entity_type_qname)
+        if candidates_complete
+            && surface_type_is_person(entity_type_qname)
             && q_tokens.len() == 1
             && normalized.chars().count() >= MIN_DIMINUTIVE_LEN
         {
@@ -1531,76 +1544,81 @@ pub fn resolve_or_create_with_deps(
                 }
             }
         }
+    }
 
-        // Tier 3a''' — retroactive nickname absorption (Person only). The
-        // mirror of tier 3a''. Tier 3a'' merges a NEW nickname onto an
-        // EXISTING full name; it can only fire when the full name arrived
-        // first. When the ORDER is reversed — "Mel" mentioned before
-        // "Melanie" — "Mel" mints its own node and the later "Melanie" node
-        // never absorbs it, so the person fragments across two entities.
-        // Here, when a fuller name arrives, we look for the pre-existing
-        // single-token nickname it extends and alias the fuller surface onto
-        // THAT node, collapsing both to one entity. Same `entity_add_alias`
-        // mechanism as every other coref tier — no new storage path.
-        //
-        // Deliberately narrow so it can never merge two DISTINCT people:
-        //   * Person type only.
-        //   * the nickname candidate is a SINGLE token, >= MIN_DIMINUTIVE_LEN
-        //     chars, and a STRICT prefix of the new name's FIRST token
-        //     ("mel" -> "melanie", never equal).
-        //   * EXACTLY ONE such nickname candidate — two ("mel" AND "mela"
-        //     both prefixing "melanie") is ambiguous, so abstain and mint.
-        //   * the nickname node must not already be BOUND to a different
-        //     fuller form. Once "Mel" has absorbed "Melanie", a later
-        //     "Melissa" must NOT also fold in — that would put two distinct
-        //     people behind one nickname. The first fuller to arrive claims
-        //     the nickname; distinct later fullers stay separate. (This is
-        //     the residual over-merge boundary: the FIRST fuller always
-        //     wins the bare nickname even if a later, equally-plausible
-        //     fuller would have been just as valid — an unavoidable cost of
-        //     resolving the nickname the moment its first fuller appears.)
-        if surface_type_is_person(entity_type_qname) {
-            if let Some(&q_first) = q_tokens.first() {
-                let mut nickname: Option<(EntityId, String)> = None;
-                let mut ambiguous = false;
-                for &(candidate, cid) in &candidates {
-                    let Some(cn) = read_entity_rendered_name(wtxn, ctx, candidate)? else {
-                        continue;
-                    };
-                    let c_norm = normalize_name(&cn);
-                    let mut c_toks = c_norm.split_whitespace();
-                    // Single-token candidate only: a phrase ("Mel Gibson") is
-                    // a full name, not a bare nickname, so it never absorbs.
-                    let (Some(c_only), None) = (c_toks.next(), c_toks.next()) else {
-                        continue;
-                    };
-                    if c_only.chars().count() < MIN_DIMINUTIVE_LEN {
-                        continue;
-                    }
-                    // Strict prefix of the new name's first token.
-                    if c_only != q_first && q_first.starts_with(c_only) {
-                        if nickname.is_some() {
-                            ambiguous = true;
-                            break;
-                        }
-                        nickname = Some((cid, c_only.to_string()));
-                    }
+    // Tier 3a''' — retroactive nickname absorption (Person only). The
+    // mirror of tier 3a''. Tier 3a'' merges a NEW nickname onto an
+    // EXISTING full name; it can only fire when the full name arrived
+    // first. When the ORDER is reversed — "Mel" mentioned before
+    // "Melanie" — "Mel" mints its own node and the later "Melanie" node
+    // never absorbs it, so the person fragments across two entities.
+    // Here, when a fuller name arrives, we look for the pre-existing
+    // single-token nickname it extends and alias the fuller surface onto
+    // THAT node, collapsing both to one entity. Same `entity_add_alias`
+    // mechanism as every other coref tier — no new storage path.
+    //
+    // Deliberately narrow so it can never merge two DISTINCT people:
+    //   * Person type only.
+    //   * the nickname is found by an exact name-tag lookup of each prefix
+    //     of the new name's first token, never by a scan.
+    //   * the nickname candidate is a SINGLE token, >= MIN_DIMINUTIVE_LEN
+    //     chars, and a STRICT prefix of the new name's FIRST token
+    //     ("mel" -> "melanie", never equal).
+    //   * EXACTLY ONE such nickname candidate — two ("mel" AND "mela"
+    //     both prefixing "melanie") is ambiguous, so abstain and mint.
+    //   * the nickname node must not already be BOUND to a different
+    //     fuller form. Once "Mel" has absorbed "Melanie", a later
+    //     "Melissa" must NOT also fold in — that would put two distinct
+    //     people behind one nickname. The first fuller to arrive claims
+    //     the nickname; distinct later fullers stay separate. (This is
+    //     the residual over-merge boundary: the FIRST fuller always
+    //     wins the bare nickname even if a later, equally-plausible
+    //     fuller would have been just as valid — an unavoidable cost of
+    //     resolving the nickname the moment its first fuller appears.)
+    if surface_type_is_person(entity_type_qname) {
+        if let Some(&q_first) = q_tokens.first() {
+            let mut nickname: Option<(EntityId, String)> = None;
+            let mut ambiguous = false;
+            for (candidate, cid) in nickname_candidates_wtxn(wtxn, ctx, scope, type_id, q_first)? {
+                if !rendered_digit_runs_compatible(wtxn, ctx, candidate, &normalized)? {
+                    continue;
                 }
-                if !ambiguous {
-                    if let Some((cid, nick_tok)) = nickname {
-                        if nickname_entity_free_for_fuller(wtxn, ctx, cid, &nick_tok, q_first)? {
-                            record_resolved_mention(
-                                wtxn,
-                                ctx.keys,
-                                cid,
-                                &ctx.mention(surface_form, now_unix_nanos),
-                            )?;
-                            return Ok(Resolution {
-                                entity_id: cid,
-                                tier: ResolutionTier::Alias,
-                                confidence: 1.0,
-                            });
-                        }
+                let Some(cn) = read_entity_rendered_name(wtxn, ctx, candidate)? else {
+                    continue;
+                };
+                let c_norm = normalize_name(&cn);
+                let mut c_toks = c_norm.split_whitespace();
+                // Single-token candidate only: a phrase ("Mel Gibson") is
+                // a full name, not a bare nickname, so it never absorbs.
+                let (Some(c_only), None) = (c_toks.next(), c_toks.next()) else {
+                    continue;
+                };
+                if c_only.chars().count() < MIN_DIMINUTIVE_LEN {
+                    continue;
+                }
+                // Strict prefix of the new name's first token.
+                if c_only != q_first && q_first.starts_with(c_only) {
+                    if nickname.is_some() {
+                        ambiguous = true;
+                        break;
+                    }
+                    nickname = Some((cid, c_only.to_string()));
+                }
+            }
+            if !ambiguous {
+                if let Some((cid, nick_tok)) = nickname {
+                    if nickname_entity_free_for_fuller(wtxn, ctx, cid, &nick_tok, q_first)? {
+                        record_resolved_mention(
+                            wtxn,
+                            ctx.keys,
+                            cid,
+                            &ctx.mention(surface_form, now_unix_nanos),
+                        )?;
+                        return Ok(Resolution {
+                            entity_id: cid,
+                            tier: ResolutionTier::Alias,
+                            confidence: 1.0,
+                        });
                     }
                 }
             }
@@ -3486,6 +3504,94 @@ mod tests {
             "tier-3 should add the surface form as an alias; got {:?}",
             got.aliases
         );
+    }
+
+    /// Index `n` ids under the trigrams of `name` (index rows only, no
+    /// entity rows). Every id sorts after any minted UUIDv7 id.
+    fn seed_trigram_rows(d: &MetadataDb, n: usize, name: &str) {
+        use brain_metadata::entity::trigram::index_entity_trigrams;
+        let tgs = trigrams::extract_trigrams(name);
+        let wtxn = d.write_txn().unwrap();
+        for i in 0..n as u64 {
+            let mut bytes = [0xFF; 16];
+            bytes[8..].copy_from_slice(&i.to_be_bytes());
+            let id = EntityId::from(bytes);
+            index_entity_trigrams(&wtxn, test_scope(), EntityType::PERSON_ID, id, &tgs).unwrap();
+        }
+        wtxn.commit().unwrap();
+    }
+
+    #[test]
+    fn trigram_tier_index_reads_do_not_grow_with_the_space() {
+        let query = "priya";
+        let q = trigrams::extract_trigrams(query).len();
+        let per_trigram = TrigramBounds::DEFAULT.postings_per_trigram();
+        let mut reads = Vec::new();
+        for n in [300, 3_000] {
+            let dir = TempDir::new().unwrap();
+            let d = db(&dir);
+            seed_trigram_rows(&d, n, query);
+            let wtxn = d.write_txn().unwrap();
+            let found =
+                trigram_candidates_wtxn(&wtxn, test_scope(), EntityType::PERSON_ID, query).unwrap();
+            assert_eq!(
+                found.stop_trigrams(),
+                q,
+                "n={n}: every trigram is past the cap"
+            );
+            assert!(found.candidates().is_empty());
+            reads.push(found.postings_read());
+            // The full gauntlet over the same space still resolves, minting.
+            let res = resolve_or_create(
+                &wtxn,
+                &mctx(&tkeys()),
+                test_scope(),
+                "Priya",
+                "brain:Person",
+                0.8,
+                NOW,
+            )
+            .unwrap();
+            assert_eq!(res.tier, ResolutionTier::Created);
+        }
+        assert_eq!(
+            reads[0], reads[1],
+            "index reads must not grow with data held"
+        );
+        assert_eq!(reads[0], q * (per_trigram + 1));
+    }
+
+    #[test]
+    fn capped_trigram_search_abstains_from_exactly_one_tiers() {
+        // "Niraj Georgian" is the only live entity whose tokens contain
+        // "niraj", but more index rows qualify than the candidate cap keeps,
+        // so the set cannot prove it is the only one: mint, never merge.
+        let dir = TempDir::new().unwrap();
+        let d = db(&dir);
+        let full_id = {
+            let wtxn = d.write_txn().unwrap();
+            let id = named_person(&wtxn, &mctx(&tkeys()), "Niraj Georgian");
+            wtxn.commit().unwrap();
+            id
+        };
+        seed_trigram_rows(&d, TrigramBounds::DEFAULT.candidates(), "niraj");
+        let wtxn = d.write_txn().unwrap();
+        let found =
+            trigram_candidates_wtxn(&wtxn, test_scope(), EntityType::PERSON_ID, "niraj").unwrap();
+        assert!(found.truncated());
+        assert!(found.candidates().iter().any(|(id, _)| *id == full_id));
+        let res = resolve_or_create(
+            &wtxn,
+            &mctx(&tkeys()),
+            test_scope(),
+            "Niraj",
+            "brain:Person",
+            0.8,
+            NOW + 1,
+        )
+        .unwrap();
+        assert_eq!(res.tier, ResolutionTier::Created);
+        assert_ne!(res.entity_id, full_id);
     }
 
     #[test]

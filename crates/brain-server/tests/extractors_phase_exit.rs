@@ -196,8 +196,12 @@ impl Client {
                 assert!(!response.was_deduplicated);
                 assert_eq!(
                     response.pending_stages,
-                    [StageKind::Extractor],
-                    "a space memory promises extraction"
+                    [
+                        StageKind::AutoEdge,
+                        StageKind::TemporalEdge,
+                        StageKind::Extractor
+                    ],
+                    "a space memory promises its derivation stages"
                 );
                 response.memory_id
             }
@@ -304,8 +308,10 @@ fn wal_extractions(data_dir: &Path) -> BTreeMap<u128, usize> {
     {
         let payload =
             SpaceDerivationPayload::decode(&record.payload).expect("decode derivation payload");
-        if let SpaceDerivationOrigin::Extraction { memory_id } = payload.origin() {
-            *counts.entry(memory_id.raw()).or_insert(0) += 1;
+        for entry in payload.entries() {
+            if let SpaceDerivationOrigin::Extraction { memory_id } = entry.origin() {
+                *counts.entry(memory_id.raw()).or_insert(0) += 1;
+            }
         }
     }
     counts

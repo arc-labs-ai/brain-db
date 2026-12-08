@@ -1,17 +1,21 @@
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::{Duration, Instant};
 
 use brain_core::SpaceId;
+use brain_storage::wal::Lsn;
 use brain_storage::{NamespaceUuid, SpaceIdentity};
 use uuid::Uuid;
 
-use super::super::super::logical::{
-    AnnTopK, ClaimCell, ClaimLookup, Filter, Fuse, GraphExpand, Hydrate, LexicalTopK, Limit,
-    TxnOverlay,
-};
-use super::super::RowPredicateSummary;
 use super::*;
-use crate::recall_limits::GRAPH_FANOUT;
+use crate::config::PlannerConfig;
+use crate::error::PlanError;
+use crate::recall_limits::{
+    CANDIDATES, CLAIM_ROWS, GRAPH_EDGE_ENTRIES, GRAPH_FANOUT, LEXICAL_CANDIDATES, RETURNED_EDGES,
+    SCAN_ROWS, TEXT_BYTES, TXN_OVERLAY_ENTRIES,
+};
+use crate::retrieval::fusion::DEFAULT_K;
+
+const RRF_K: NonZeroU32 = NonZeroU32::new(DEFAULT_K).expect("positive default RRF constant");
 
 fn bound(generation: u128, dimension: Option<usize>) -> BoundQuery {
     let namespace = NamespaceUuid::parse_dir_name("00000000-0000-0000-0000-000000000001").unwrap();
@@ -84,7 +88,7 @@ fn unary_budget(plan: &PhysicalPlan, operator: UnaryOperator) -> OperatorBudget 
         panic!("expected {operator:?}, got {plan:?}");
     };
     assert_eq!(node.operator(), operator);
-    node.budget
+    plan.budget()
 }
 
 fn visit(plan: &PhysicalPlan, check: &mut impl FnMut(&PhysicalPlan)) {
@@ -623,6 +627,259 @@ fn graph_seeds_must_be_the_sibling_direct_lanes() {
                 operator: "GraphExpand",
                 cause: UnsupportedShape::GraphInputNotDirectLanes,
             })
+        );
+    }
+}
+
+fn recall_envelope() -> QueryBudget {
+    QueryBudget::new(OperatorBudget::new(
+        CANDIDATES,
+        CANDIDATES,
+        TEXT_BYTES,
+        RETURNED_EDGES,
+    ))
+}
+
+fn observed(rows: u64, vector_rows: u64, lexical: LexicalState) -> SpaceStats {
+    SpaceStats::observed(
+        SpaceCounts::new(rows, vector_rows, 0, 0).unwrap(),
+        lexical,
+        VectorResidency::OnDisk,
+        Lsn(1),
+        1,
+    )
+    .unwrap()
+}
+
+fn planned(
+    bound: &BoundQuery,
+    logical: &LogicalPlan,
+    claim: Option<&ClaimLookup>,
+    stats: SpaceStats,
+) -> Result<ExactRecallPlan, ExactRecallLoweringError> {
+    let config = PlannerConfig::default();
+    let context = SpacePlanContext::new(&config, stats, recall_envelope());
+    PhysicalPlan::lower_exact_recall_planned(bound, logical, claim, &context)
+        .map(|planned| planned.into_plan())
+}
+
+fn leaf_estimates(plan: &PhysicalPlan) -> Vec<(AccessStrategy, Estimate)> {
+    let mut leaves = Vec::new();
+    visit(plan, &mut |node| {
+        if let PhysicalPlan::Access(access) = node {
+            leaves.push((access.strategy(), node.estimate()));
+        }
+    });
+    leaves
+}
+
+#[test]
+fn planned_lowering_refuses_vector_scan_over_cap() {
+    let cue_only = bound(3, None);
+    let bound = bound(3, Some(384));
+    let claim = ClaimLookup::new(&bound, declared_cell()).unwrap();
+    let over = observed(SCAN_ROWS + 1, SCAN_ROWS + 1, LexicalState::Ready);
+    let refused = Err(ExactRecallLoweringError::InvalidShape {
+        operator: "AnnTopK",
+        cause: UnsupportedShape::ScanRowsExceeded {
+            rows: 4097,
+            cap: 4096,
+        },
+    });
+    for logical in [
+        recall(&bound, true),
+        graph_recall(&bound, seeds(&bound), 1),
+        hydrate_ranked(
+            &bound,
+            LogicalPlan::AnnTopK(AnnTopK::new(&bound, 384, 12).unwrap()),
+        ),
+    ] {
+        assert_eq!(planned(&bound, &logical, None, over), refused);
+        assert_eq!(planned(&bound, &logical, Some(&claim), over), refused);
+        assert!(planned(
+            &bound,
+            &logical,
+            None,
+            observed(SCAN_ROWS + 1, SCAN_ROWS, LexicalState::Ready)
+        )
+        .is_ok());
+    }
+
+    let lexical_only = planned(
+        &cue_only,
+        &recall(&cue_only, false),
+        None,
+        observed(100_000, 100_000, LexicalState::Ready),
+    );
+    assert!(lexical_only.is_ok());
+}
+
+#[test]
+fn planned_scan_leaves_carry_exact_estimates() {
+    let bound = bound(3, Some(384));
+    for (rows, vector_rows) in [(0, 0), (10, 7), (SCAN_ROWS + 9, SCAN_ROWS)] {
+        let plan = planned(
+            &bound,
+            &recall(&bound, true),
+            None,
+            observed(rows, vector_rows, LexicalState::Ready),
+        )
+        .unwrap();
+        assert_eq!(
+            leaf_estimates(plan.pipeline().unwrap()),
+            vec![
+                (
+                    AccessStrategy::ExactVectorScan { row_cap: SCAN_ROWS },
+                    Estimate::Exact(vector_rows),
+                ),
+                (
+                    AccessStrategy::GenerationPostings,
+                    Estimate::Estimated(rows.min(LEXICAL_CANDIDATES)),
+                ),
+            ]
+        );
+    }
+    let huge = planned(
+        &bound,
+        &recall(&bound, true),
+        None,
+        observed(LEXICAL_CANDIDATES + 1, 1, LexicalState::Ready),
+    )
+    .unwrap();
+    assert_eq!(
+        leaf_estimates(huge.pipeline().unwrap())[1].1,
+        Estimate::Estimated(LEXICAL_CANDIDATES)
+    );
+    let without_postings = planned(
+        &bound,
+        &recall(&bound, true),
+        None,
+        observed(10, 7, LexicalState::Absent),
+    )
+    .unwrap();
+    assert_eq!(
+        leaf_estimates(without_postings.pipeline().unwrap())[1].1,
+        Estimate::Unknown
+    );
+}
+
+#[test]
+fn unknown_stats_lower_exactly_as_without_stats() {
+    let cue_only = bound(4, None);
+    let bound = bound(3, Some(384));
+    let claim = ClaimLookup::new(&bound, declared_cell()).unwrap();
+    let cases = [
+        (&bound, recall(&bound, true), None),
+        (&bound, recall(&bound, false), Some(&claim)),
+        (&bound, graph_recall(&bound, seeds(&bound), 1), None),
+        (&cue_only, recall(&cue_only, false), None),
+    ];
+    for (bound, logical, claim) in cases {
+        let before = PhysicalPlan::lower_exact_recall_with_claims(bound, &logical, claim).unwrap();
+        let unknown = planned(bound, &logical, claim, SpaceStats::unknown()).unwrap();
+        assert_eq!(unknown, before);
+        let no_stats = SpaceStats::unknown();
+        assert_eq!(
+            unknown.explain(bound.limit(), None, &no_stats),
+            before.explain(bound.limit(), None, &no_stats)
+        );
+        let mut estimates = Vec::new();
+        visit(unknown.pipeline().unwrap(), &mut |node| {
+            estimates.push(node.estimate())
+        });
+        assert!(estimates
+            .iter()
+            .all(|estimate| *estimate == Estimate::Unknown));
+
+        let known = planned(bound, &logical, claim, observed(10, 7, LexicalState::Ready)).unwrap();
+        assert_ne!(known, before);
+        let known_text = known
+            .explain(bound.limit(), None, &no_stats)
+            .replace("estimate=exact(7)", "estimate=unknown")
+            .replace("estimate=estimated(10)", "estimate=unknown");
+        assert_eq!(known_text, before.explain(bound.limit(), None, &no_stats));
+    }
+}
+
+#[test]
+fn planned_lowering_stores_the_admitted_estimate() {
+    let bound = bound(3, Some(384));
+    let config = PlannerConfig::default();
+    for stats in [
+        SpaceStats::unknown(),
+        observed(1_000, 1_000, LexicalState::Ready),
+    ] {
+        let context = SpacePlanContext::new(&config, stats, recall_envelope());
+        let planned =
+            PhysicalPlan::lower_exact_recall_planned(&bound, &recall(&bound, true), None, &context)
+                .unwrap();
+        let recomputed = planned.plan().estimated_cost_ms(&stats, false);
+        assert!(planned.estimated_cost_ms() > 0.0);
+        assert!((planned.estimated_cost_ms() - recomputed).abs() < f32::EPSILON);
+    }
+}
+
+#[test]
+fn planned_lowering_refuses_plans_over_the_cost_budget() {
+    let bound = bound(3, Some(384));
+    let stats = observed(SCAN_ROWS, SCAN_ROWS, LexicalState::Ready);
+    let admitted_config = PlannerConfig::default();
+    let admitted = SpacePlanContext::new(&admitted_config, stats, recall_envelope());
+    let estimate =
+        PhysicalPlan::lower_exact_recall_planned(&bound, &recall(&bound, true), None, &admitted)
+            .unwrap()
+            .estimated_cost_ms();
+    for (budget_ms, refused) in [(estimate, false), (estimate - 0.5, true)] {
+        let config = PlannerConfig {
+            cost_budget_ms: budget_ms,
+            ..PlannerConfig::default()
+        };
+        let context = SpacePlanContext::new(&config, stats, recall_envelope());
+        let result =
+            PhysicalPlan::lower_exact_recall_planned(&bound, &recall(&bound, true), None, &context);
+        if refused {
+            assert_eq!(
+                result.unwrap_err(),
+                ExactRecallLoweringError::Cost(PlanError::QueryTooExpensive {
+                    estimated_ms: estimate,
+                    budget_ms,
+                })
+            );
+        } else {
+            assert!(result.is_ok());
+        }
+    }
+}
+
+#[test]
+fn planned_lexical_leaf_estimates_document_frequency() {
+    let bound = bound(3, None);
+    let stats = |counts| {
+        SpaceStats::observed(
+            counts,
+            LexicalState::Ready,
+            VectorResidency::OnDisk,
+            Lsn(1),
+            1,
+        )
+        .unwrap()
+    };
+    let counts = SpaceCounts::new(100_000, 0, 0, 0).unwrap();
+    for (counts, expected) in [
+        (counts, LEXICAL_CANDIDATES),
+        (counts.with_lexical_postings_estimate(40), 40),
+        (
+            counts.with_lexical_postings_estimate(LEXICAL_CANDIDATES + 1),
+            LEXICAL_CANDIDATES,
+        ),
+    ] {
+        let plan = planned(&bound, &recall(&bound, false), None, stats(counts)).unwrap();
+        assert_eq!(
+            leaf_estimates(plan.pipeline().unwrap()),
+            vec![(
+                AccessStrategy::GenerationPostings,
+                Estimate::Estimated(expected),
+            )]
         );
     }
 }

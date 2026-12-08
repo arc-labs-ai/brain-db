@@ -63,6 +63,7 @@ use super::space_derivation::{
     plan_space_graph, DerivationMemberOutcome, SpaceDerivationCommitted, SpaceDerivationInput,
     SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationTarget, SPACE_TARGETS_PER_CYCLE,
 };
+use super::space_entity_index::{SpaceEntityIndexPort, SpaceEntityPhase};
 use crate::workers::hype::{HypeCallBudget, HypeGenOutcome, HypeGenerator, HypeInterruption};
 use brain_core::{
     AuditId, EntityId, ExtractorId, Memory as CoreMemory, MemoryId, MemoryKind, Salience,
@@ -321,6 +322,9 @@ pub struct ExtractorWorker {
     space_classifier_progress: Mutex<ClassifierProgressState>,
     /// When each space whose write queue was full may be reached again.
     space_backoff: Mutex<SpaceBackoff>,
+    /// The exact-space entity-vector phase. `None` leaves exact-space entity
+    /// embed queues undrained; production shards always wire it.
+    space_entity_index: Option<SpaceEntityPhase>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -529,6 +533,7 @@ impl ExtractorWorker {
             space_derivation: None,
             space_classifier_progress: Mutex::new(ClassifierProgressState::new(progress_capacity)),
             space_backoff: Mutex::new(SpaceBackoff::default()),
+            space_entity_index: None,
         }
     }
 
@@ -538,6 +543,16 @@ impl ExtractorWorker {
     #[must_use]
     pub fn with_space_derivation(mut self, port: Rc<dyn SpaceDerivationPort>) -> Self {
         self.space_derivation = Some(port);
+        self
+    }
+
+    /// Wire the exact-space entity-vector owner. Each cycle then embeds the
+    /// queued entity names of up to
+    /// [`SPACE_ENTITY_TARGETS_PER_CYCLE`](super::space_entity_index::SPACE_ENTITY_TARGETS_PER_CYCLE)
+    /// spaces after the derivation phase, inside the same deadline.
+    #[must_use]
+    pub fn with_space_entity_index(mut self, port: Rc<dyn SpaceEntityIndexPort>) -> Self {
+        self.space_entity_index = Some(SpaceEntityPhase::new(port));
         self
     }
 
@@ -836,6 +851,12 @@ async fn do_extractor_cycle_inner(
         space.log(phase_started.elapsed().as_millis() as u64);
         work.drained += space.settled;
         work.deferred += space.deferred;
+    }
+
+    if let Some(entity_phase) = worker.space_entity_index.as_ref() {
+        let phase_started = Instant::now();
+        let entities = entity_phase.run(ctx, &stop_launching).await;
+        entities.log(phase_started.elapsed().as_millis() as u64);
     }
 
     if let Some((hype, cycle)) = refresh.as_mut() {
@@ -1447,8 +1468,8 @@ type SpaceSettle<'a> = (
 /// - A refused abandonment, or an unavailable owner, backs the member off; a
 ///   member whose retry budget is spent is abandoned in the follow-up batch.
 /// - A full write queue ends the phase with the owner's retry hint.
-/// - A gone space, or an answer covering only part of the batch, stops the
-///   space's drain; the unanswered members stay queued.
+/// - Members the owner left unanswered stay queued for a later cycle.
+/// - A gone space stops the space's drain.
 async fn commit_space_batch(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
@@ -1504,10 +1525,7 @@ async fn commit_space_batch(
                         }
                     }
                 }
-                if answered < inputs.len() {
-                    report.deferred += inputs.len() - answered;
-                    return Ok(SpaceDrain::Stop);
-                }
+                report.deferred += inputs.len() - answered;
             }
             Err(SpaceDerivationPortError::QueueFull { retry_after_ms }) => {
                 return Err(SpaceQueueFull { retry_after_ms })
@@ -17506,12 +17524,11 @@ define kind audit_entry {
             assert!(port.queued(target()).is_empty());
         }
 
-        /// An answer covering only part of a batch commits those members and
-        /// ends the space's drain for the cycle: the rest of that batch and
-        /// the later micro-batches stay queued, and the next cycle commits
-        /// them.
+        /// Members the owner leaves unanswered stay queued and count as
+        /// deferred; the space's later micro-batches still commit, and the
+        /// next cycle commits the unanswered members.
         #[test]
-        fn space_drain_partial_answer_leaves_the_rest_queued() {
+        fn space_drain_unanswered_members_stay_queued() {
             let env = setup(brain_core::ExtractorKind::Pattern, None);
             let port = FakePort::new(
                 env.running.clone(),
@@ -17519,22 +17536,120 @@ define kind audit_entry {
             );
             port.answer_limit.set(Some(1));
             let report = phase(&env, &port, 32, 2);
-            assert_eq!(report.settled, 1);
+            assert_eq!(report.settled, 2);
             assert_eq!(report.deferred, 1);
             assert_eq!(
                 port.batches(),
-                vec![vec![graph_member(1), graph_member(2)]],
-                "the next micro-batch is not committed after a partial answer",
+                vec![
+                    vec![graph_member(1), graph_member(2)],
+                    vec![graph_member(3)],
+                ],
             );
-            assert_eq!(
-                port.queued(target()),
-                vec![MemoryId::pack(7, 2, 1), MemoryId::pack(7, 3, 1)],
-            );
+            assert_eq!(port.queued(target()), vec![MemoryId::pack(7, 2, 1)]);
 
             let report = phase(&env, &port, 32, 2);
-            assert_eq!(report.settled, 2);
+            assert_eq!(report.settled, 1);
+            assert_eq!(report.deferred, 0);
             assert!(port.queued(target()).is_empty());
-            assert_eq!(port.commits().len(), 4);
+        }
+
+        /// One cycle runs the entity-vector phase after the derivation phase
+        /// and commits each queued entity once, embedded by the namespace's
+        /// model.
+        #[test]
+        fn space_drain_cycle_embeds_queued_entities_after_the_derivation_phase() {
+            use brain_core::EntityId;
+
+            use crate::workers::space_entity_index::{
+                EntityEmbedCandidate, EntityEmbedLoad, EntityVector, SpaceEntityIndexPort,
+            };
+
+            struct EntityPort {
+                derivation: Rc<FakePort>,
+                queue: RefCell<Vec<EntityEmbedCandidate>>,
+                loads_before_derivation: Cell<usize>,
+                committed: RefCell<Vec<(EntityId, [u8; 16])>>,
+            }
+
+            impl SpaceEntityIndexPort for EntityPort {
+                fn pending_spaces(
+                    &self,
+                    _limit: NonZeroUsize,
+                ) -> PortFuture<'_, Vec<SpaceDerivationTarget>> {
+                    Box::pin(async move { Ok(vec![target()]) })
+                }
+
+                fn load(
+                    &self,
+                    _target: SpaceDerivationTarget,
+                    limit: NonZeroUsize,
+                ) -> PortFuture<'_, EntityEmbedLoad> {
+                    Box::pin(async move {
+                        if self.derivation.commits().len() < 3 {
+                            self.loads_before_derivation
+                                .set(self.loads_before_derivation.get() + 1);
+                        }
+                        let queue = self.queue.borrow();
+                        let taken = queue.iter().take(limit.get()).cloned().collect();
+                        Ok(EntityEmbedLoad::new("acme".into(), taken))
+                    })
+                }
+
+                fn commit(
+                    &self,
+                    _target: SpaceDerivationTarget,
+                    model_fp: [u8; 16],
+                    vectors: Vec<EntityVector>,
+                ) -> PortFuture<'_, usize> {
+                    Box::pin(async move {
+                        let done: Vec<EntityId> =
+                            vectors.iter().map(EntityVector::entity).collect();
+                        self.queue
+                            .borrow_mut()
+                            .retain(|c| !done.contains(&c.entity()));
+                        self.committed
+                            .borrow_mut()
+                            .extend(done.iter().map(|entity| (*entity, model_fp)));
+                        Ok(done.len())
+                    })
+                }
+            }
+
+            let mut env = setup(brain_core::ExtractorKind::Pattern, None);
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![(target(), vec![input(1), input(2), input(3)])],
+            );
+            let entities: Vec<EntityId> =
+                (1..=3u8).map(|n| EntityId::from_bytes([n; 16])).collect();
+            let entity_port = Rc::new(EntityPort {
+                derivation: port.clone(),
+                queue: RefCell::new(
+                    entities
+                        .iter()
+                        .map(|e| EntityEmbedCandidate::new(*e, "Alice Johnson".into(), None))
+                        .collect(),
+                ),
+                loads_before_derivation: Cell::new(0),
+                committed: RefCell::new(Vec::new()),
+            });
+            env.worker = env
+                .worker
+                .with_space_derivation(port.clone())
+                .with_space_entity_index(entity_port.clone());
+            let drained = glommio::LocalExecutor::default()
+                .run(async { env.worker.run_cycle(&env.ctx).await.unwrap() });
+            assert_eq!(drained, 3);
+            assert_eq!(entity_port.loads_before_derivation.get(), 0);
+            let committed = entity_port.committed.borrow().clone();
+            assert_eq!(
+                committed,
+                entities
+                    .iter()
+                    .map(|e| (*e, [0xEF; 16]))
+                    .collect::<Vec<_>>(),
+            );
+            assert!(entity_port.queue.borrow().is_empty());
         }
     }
 }

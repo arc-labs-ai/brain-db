@@ -227,8 +227,8 @@ async fn service_connection(server: &support_harness::Server) -> Client {
     Client::connect(server, &token).await
 }
 
-/// A connection holding the space's own key, for the operations `act_as`
-/// does not carry on an exact space (STATEMENT_CREATE).
+/// A connection holding the space's own key, writing as itself rather than
+/// through `act_as`.
 async fn space_key_connection(server: &support_harness::Server, space: &str) -> Client {
     let token = server.mint(NAMESPACE, space_id(space), bits::FULL);
     Client::connect(server, &token).await
@@ -880,7 +880,7 @@ async fn entity_create_answers_the_stored_id_and_replays_by_request_id() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn entity_create_refuses_unknown_types_bad_names_and_a_missing_subject() {
+async fn entity_create_refuses_unknown_types_and_bad_names() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let server = start_with_real_keystore(data_dir.path()).await;
     let mut svc = service_connection(&server).await;
@@ -912,18 +912,6 @@ async fn entity_create_refuses_unknown_types_bad_names_and_a_missing_subject() {
             what,
         );
     }
-    let subjectless = refused(
-        svc.call(entity_create_as(
-            act_as_for(NAMESPACE, TARGET, ""),
-            "Alice",
-            PERSON,
-            rid(),
-        ))
-        .await,
-        ErrorCodeWire::InvalidArgument,
-        "a write naming no end user",
-    );
-    assert!(subjectless.message.contains("subject"), "{subjectless:?}");
     assert!(
         list_entities(&mut svc, TARGET).await.is_empty(),
         "a refused create writes nothing"

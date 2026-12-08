@@ -45,14 +45,14 @@ use crate::error::OpError;
 ///
 /// Rows outside the caller's `(namespace, space)` are not in the contest, and
 /// a target outside it reads as absent.
-pub(crate) struct Contest {
+pub struct Contest {
     /// Every tier present, the target's included. Never empty.
-    pub tiers: Vec<TrustTier>,
+    tiers: Vec<TrustTier>,
 }
 
 impl Contest {
     /// The highest tier present. This is what the gate is taken against.
-    pub(crate) fn highest_tier(&self) -> TrustTier {
+    fn highest_tier(&self) -> TrustTier {
         self.tiers
             .iter()
             .copied()
@@ -65,7 +65,7 @@ impl Contest {
 ///
 /// `Err(NotFound)` when the target does not exist or belongs to another
 /// tenant — a caller never learns which (**I5**).
-pub(crate) fn load_contest(ctx: &OpsContext, target: StatementId) -> Result<Contest, OpError> {
+pub fn load_contest(ctx: &OpsContext, target: StatementId) -> Result<Contest, OpError> {
     let absent = || OpError::NotFound {
         what: "statement",
         detail: format!("{target:?}"),
@@ -210,7 +210,7 @@ fn cell_members(
 /// `RESOLVE` is checked here as well as at dispatch: this is the only place
 /// that knows the contest, so a future call site that reaches a handler
 /// directly still cannot skip the whole gate.
-pub(crate) fn require_currency_move(
+pub fn require_currency_move(
     ctx: &OpsContext,
     op: &'static str,
     permissions: u32,

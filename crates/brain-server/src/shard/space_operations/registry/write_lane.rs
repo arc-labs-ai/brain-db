@@ -29,7 +29,6 @@ const RETRY_AFTER_CEILING_MS: u32 = 5_000;
 const EWMA_WEIGHT: u64 = 8;
 
 /// Which seats a job occupies.
-#[cfg_attr(not(test), expect(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobClass {
     /// A client write; counted against the lane's depth.

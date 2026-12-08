@@ -53,21 +53,21 @@ const HYPE_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const HYPE_MIN_CALL_BUDGET: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
-pub(super) struct HypeCallBudget<'a> {
+pub struct HypeCallBudget<'a> {
     deadline: CycleDeadline,
     metrics: &'a ExtractorMetrics,
     ctx: Option<&'a WorkerContext>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HypeInterruption {
+pub enum HypeInterruption {
     Shutdown,
     Deferred,
     TimedOut,
 }
 
 impl<'a> HypeCallBudget<'a> {
-    pub(super) fn new(
+    pub fn new(
         deadline: CycleDeadline,
         metrics: &'a ExtractorMetrics,
         ctx: Option<&'a WorkerContext>,
@@ -285,7 +285,7 @@ impl HypeGenerator {
     /// are embedded into the same HyPE pool the read path probes, so a
     /// multi-hop query resolves to a single cheap ANN lookup with no read-side
     /// LLM call.
-    pub(super) async fn generate_for(
+    pub async fn generate_for(
         &self,
         namespace: &str,
         memory_id: MemoryId,
@@ -486,7 +486,7 @@ impl HypeGenerator {
     /// old rows (delete-then-put) and the live index points are swapped via
     /// [`HypeHnswIndex::refresh_memory`]. A matching hash is a cheap no-op (one
     /// redb point read, no LLM). Best-effort, like [`Self::generate_for`].
-    pub(super) async fn refresh_for(
+    pub async fn refresh_for(
         &self,
         namespace: &str,
         memory_id: MemoryId,

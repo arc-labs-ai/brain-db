@@ -4,10 +4,10 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use brain_core::MemoryId;
-use brain_metadata::{DerivationSettlement, MAX_DERIVATIONS_PER_RECORD};
+use brain_metadata::DerivationSettlement;
 use brain_workers::workers::{
     DerivationMemberOutcome, PortFuture, SpaceDerivationInput, SpaceDerivationPort,
-    SpaceDerivationPortError, SpaceDerivationTarget,
+    SpaceDerivationTarget,
 };
 
 use super::SpaceOperations;
@@ -28,6 +28,8 @@ impl SpaceDerivationPort for SpaceDerivationAdapter {
         Box::pin(Arc::clone(&self.owner).derivation_targets(limit))
     }
 
+    /// Reads the target's queued memories from its generation; a drained
+    /// queue clears the target's hint through a write of the space.
     fn load(
         &self,
         target: SpaceDerivationTarget,
@@ -36,47 +38,13 @@ impl SpaceDerivationPort for SpaceDerivationAdapter {
         Box::pin(Arc::clone(&self.owner).derivation_inputs(target, limit))
     }
 
-    /// Commits the members one derivation record each, in input order.
-    ///
-    /// A refused member is answered `Refused` and the next member follows. Any
-    /// other failure on the first member is the batch's error; on a later
-    /// member it ends the answer there, so the members already committed are
-    /// answered and the rest stay queued.
+    /// Commits the members as one derivation record of the target's
+    /// generation, a background write of the space, answered in input order.
     fn commit_batch(
         &self,
         target: SpaceDerivationTarget,
         settlements: Vec<(MemoryId, DerivationSettlement)>,
     ) -> PortFuture<'_, Vec<DerivationMemberOutcome>> {
-        Box::pin(async move {
-            if settlements.is_empty() || settlements.len() > MAX_DERIVATIONS_PER_RECORD {
-                return Err(SpaceDerivationPortError::Refused(format!(
-                    "a derivation batch holds 1..={MAX_DERIVATIONS_PER_RECORD} memories, not {}",
-                    settlements.len()
-                )));
-            }
-            let mut outcomes = Vec::with_capacity(settlements.len());
-            for (memory_id, settlement) in settlements {
-                let committed = Arc::clone(&self.owner)
-                    .commit_derivation(target, memory_id, settlement)
-                    .await;
-                match committed {
-                    Ok(committed) => outcomes.push(DerivationMemberOutcome::Committed(committed)),
-                    Err(SpaceDerivationPortError::Refused(reason)) => {
-                        outcomes.push(DerivationMemberOutcome::Refused(reason));
-                    }
-                    Err(error) if outcomes.is_empty() => return Err(error),
-                    Err(error) => {
-                        tracing::debug!(
-                            %error,
-                            answered = outcomes.len(),
-                            space = %target.space().0,
-                            "derivation batch ended early; its remaining members stay queued",
-                        );
-                        break;
-                    }
-                }
-            }
-            Ok(outcomes)
-        })
+        Box::pin(Arc::clone(&self.owner).commit_derivations(target, settlements))
     }
 }

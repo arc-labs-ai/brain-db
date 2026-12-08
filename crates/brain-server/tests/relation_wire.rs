@@ -16,6 +16,7 @@ use brain_protocol::connection::handshake::{
 };
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::{ErrorCodeWire, ResponseBody};
+use brain_protocol::shared::enums::ErrorCategoryWire;
 use brain_protocol::EvidenceRefWire;
 use brain_protocol::Frame;
 use brain_protocol::{
@@ -663,6 +664,9 @@ async fn create_many_to_one_auto_supersedes() {
     server.stop().await;
 }
 
+/// A missing relation is an untagged not-found, carried by the generic
+/// `MemoryNotFound` in the NotFound category (spec/04_wire_protocol/08_typed_graph_frames.md
+/// RELATION_GET errors).
 #[tokio::test(flavor = "current_thread")]
 async fn get_missing_returns_error() {
     let Space {
@@ -684,7 +688,8 @@ async fn get_missing_returns_error() {
     assert_eq!(op, Opcode::Error.as_u16());
     match body {
         ResponseBody::Error(e) => {
-            assert_eq!(e.code, ErrorCodeWire::InvalidArgument as u16, "{e:?}");
+            assert_eq!(e.code, ErrorCodeWire::MemoryNotFound as u16, "{e:?}");
+            assert_eq!(e.category, ErrorCategoryWire::NotFound as u8, "{e:?}");
             assert!(e.message.to_lowercase().contains("relation"), "{e:?}");
         }
         other => panic!("{other:?}"),

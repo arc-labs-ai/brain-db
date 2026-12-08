@@ -1927,11 +1927,12 @@ fn exact_recall_analysis_preserves_results() {
     let published = fixture.publish(2);
     let identity = published.paths.identity();
     let keys = recall_keys(None).unwrap();
-    for (slot, text) in [
+    let rows = [
         (1, "orchard apple"),
         (2, "orchard pear"),
         (3, "orchard plum"),
-    ] {
+    ];
+    for (slot, text) in rows {
         put_generation_content(
             &fixture,
             &published,
@@ -1942,8 +1943,14 @@ fn exact_recall_analysis_preserves_results() {
             Some(recall_unit_vector()),
         );
     }
+    let written = rows.len() as u64;
+    // Recall plans against the generation's statistics: every written row carries a
+    // vector, so the vector scan reads exactly `written` rows, and with no cue-term
+    // frequencies the lexical lane is estimated to read every row.
+    let lexical_estimate = format!("estimated({written})");
+    let semantic_estimate = format!("exact({written})");
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation = resident.try_read(identity).unwrap();
     let root = TempDir::new().unwrap();
     let ctx = keyed_ops_context_for_tests(Arc::new(RecallObservationEmbedder), root.path()).ctx;
     let caller = brain_ops::RequestCaller::from_scope(
@@ -2031,9 +2038,9 @@ fn exact_recall_analysis_preserves_results() {
             assert!(observations.is_empty());
             continue;
         }
-        let assert_measurement = |name: &str, rows, candidates, bytes| {
+        let assert_measurement = |name: &str, expected: &str, rows, candidates, bytes| {
             let (estimate, values) = observations[name].split_once(':').unwrap();
-            assert_eq!(estimate, "unknown");
+            assert_eq!(estimate, expected, "{name}");
             let values: Vec<u64> = values
                 .split(',')
                 .map(|value| value.parse().unwrap())
@@ -2044,28 +2051,29 @@ fn exact_recall_analysis_preserves_results() {
                 (rows, candidates, bytes, 0)
             );
         };
-        let accepted = if floor == 1.0 { 0 } else { 3 };
+        let accepted = if floor == 1.0 { 0 } else { written };
         let lexical = if cue == "!!!" { 0 } else { accepted };
         if cue == "!!!" {
-            assert_measurement("lexical-access", 0, 0, 0);
+            assert_measurement("lexical-access", &lexical_estimate, 0, 0, 0);
             assert_eq!(observations["lexical-filter"], "unknown:skipped");
         } else {
-            assert_measurement("lexical-access", 3, lexical, 0);
-            assert_measurement("lexical-filter", accepted, 3, 0);
+            assert_measurement("lexical-access", &lexical_estimate, written, lexical, 0);
+            assert_measurement("lexical-filter", "unknown", accepted, written, 0);
         }
         if single_lane {
             assert!(!observations.contains_key("semantic-access"));
             assert!(!observations.contains_key("semantic-filter"));
             assert!(!observations.contains_key("fuse"));
-            assert_measurement("single-lane-rrf", accepted, lexical, 0);
+            assert_measurement("single-lane-rrf", "unknown", accepted, lexical, 0);
         } else {
-            assert_measurement("semantic-access", 3, accepted, 0);
-            assert_measurement("semantic-filter", accepted, 3, 0);
-            assert_measurement("fuse", accepted, accepted + lexical, 0);
+            assert_measurement("semantic-access", &semantic_estimate, written, accepted, 0);
+            assert_measurement("semantic-filter", "unknown", accepted, written, 0);
+            assert_measurement("fuse", "unknown", accepted, accepted + lexical, 0);
         }
-        assert_measurement("limit", expected_memories as u64, accepted, 0);
+        assert_measurement("limit", "unknown", expected_memories as u64, accepted, 0);
         assert_measurement(
             "hydrate",
+            "unknown",
             expected_memories as u64,
             expected_memories as u64,
             25 * u64::from(expected_memories != 0),
@@ -2317,21 +2325,21 @@ fn overlay_recall_matches_post_commit_ranking() {
         (2, "orchard grove"),
         (3, "orchard"),
     ];
-    seed_recall_document_rows(&fixture, &published, committed, |_| None);
     let vector = recall_unit_vector();
-    for slot in 1..=3 {
+    for (slot, text) in committed {
         put_generation_content(
             &fixture,
             &published,
             &keys,
             recall_id(slot),
             None,
-            None,
+            Some(text),
             Some(vector),
         );
     }
+    let model = resident_memory_row(&published, recall_id(1), 20).embedding_model_fp;
     let mut query = RecallFixtureQuery::lexical("orchard grove");
-    query.vector = Some(([3; 16], &vector));
+    query.vector = Some((model, &vector));
     query.limit = 8;
     let resident = fixture.open(&published);
     let operation = resident.try_acquire(identity).unwrap();
@@ -2342,7 +2350,6 @@ fn overlay_recall_matches_post_commit_ranking() {
         let id = recall_id(slot);
         let mut row = resident_memory_row(&published, id, 20);
         row.text_size = text.len() as u32;
-        row.embedding_model_fp = [3; 16];
         inputs
             .overlay_encode(row, text.to_owned(), vector, Vec::new())
             .unwrap();
@@ -4187,12 +4194,16 @@ fn exact_recall_postings_work_is_independent_of_unrelated_rows() {
     assert_eq!(counts, vec![(2, 0, 2), (2, 0, 2)]);
 }
 
+/// The row budget is refused before the lexical lane reads its postings
+/// stamp. An over-budget text row matched by its postings is refused before
+/// any payload key opens its text: the space term key is the only key opened.
 #[test]
 fn generation_search_checks_row_and_text_budgets_before_payload_keys() {
     let fixture = Fixture::new();
-    for (number, rows, text_size, resource, ceiling) in [
-        (2, 4097, 0, "row", 4096),
-        (4, 1, 8 * 1024 * 1024 + 1, "text byte", 8 * 1024 * 1024),
+    const TEXT_CAP: u32 = 8 * 1024 * 1024;
+    for (number, rows, text_size, resource, ceiling, term_keys) in [
+        (2, 4097, 0, "row", 4096, 0),
+        (4, 1, TEXT_CAP + 1, "response text byte", TEXT_CAP, 1),
     ] {
         let published = fixture.publish(number);
         let (db, pin) = fixture.pin(&published).open_clean_pinned(cache()).unwrap();
@@ -4205,6 +4216,11 @@ fn generation_search_checks_row_and_text_budgets_before_payload_keys() {
                 row.text_size = text_size;
                 table.insert(id.to_be_bytes(), &row).unwrap();
             }
+        }
+        if term_keys > 0 {
+            let id = MemoryId::pack(LOCAL_NAMESPACE, 1, 1);
+            let keys = recall_keys(None).unwrap();
+            file_fixture_postings(&txn, &published, &keys, id, "known term");
         }
         txn.commit().unwrap();
         drop(db);
@@ -4219,13 +4235,19 @@ fn generation_search_checks_row_and_text_budgets_before_payload_keys() {
             limit: 1,
             ..RecallFixtureQuery::lexical("known term")
         };
+        let calls = Cell::new(0);
         assert_recall_refusal(
             &operation,
             identity,
             query,
-            |_| panic!("over-budget rows must never ask for payload keys"),
-            |error| assert_recall_budget(error, resource, ceiling),
+            |subject| {
+                calls.set(calls.get() + 1);
+                assert!(subject.is_none(), "only the space term key may open");
+                recall_keys(subject)
+            },
+            |error| assert_recall_budget(error, resource, u64::from(ceiling)),
         );
+        assert_eq!(calls.get(), term_keys, "{resource}: payload keys requested");
     }
 }
 
@@ -4659,7 +4681,7 @@ async fn check_scoped_forget_scan_expiry(incoming: bool, degree: u64) {
     drop(pin);
 
     let resident = fixture.open(&published);
-    let reader = Arc::new(resident.try_acquire(identity).unwrap());
+    let reader = resident.try_read(identity).unwrap();
     let clock = Arc::new(ForgetScanClock {
         start: Instant::now(),
         executor: thread::current().id(),

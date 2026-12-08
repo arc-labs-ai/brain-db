@@ -604,6 +604,10 @@ pub struct ShardSpawnConfig {
     /// this is a `CachingDispatcher` over the configured endpoint; tests
     /// inject a file-local stub.
     dispatcher: Arc<dyn Dispatcher>,
+    /// The process's one cue store. The operator dispatcher caches in it,
+    /// and so does every tenant dispatcher this shard resolves, each under
+    /// its own scope; one byte budget bounds them all.
+    cue_cache: Arc<brain_embed::dispatcher::CueCache>,
     /// Operator gate on the cross-encoder rerank capability. Operator
     /// flips `enabled = false` to opt out — recall then orders by RRF
     /// alone, with no rerank stage and no error. Enabled-but-fails-to-load
@@ -986,6 +990,7 @@ impl Default for IndexSpawnConfig {
 /// Process-wide dependencies shared by all shards.
 pub struct ShardDeps {
     dispatcher: Arc<dyn Dispatcher>,
+    cue_cache: Arc<brain_embed::dispatcher::CueCache>,
     summarizer: Arc<dyn Summarizer>,
     embedding_identity: Option<brain_llm::embedding::VectorSpaceIdentity>,
     credentials: Option<Arc<credential_resolver::ShardCredentials>>,
@@ -998,6 +1003,7 @@ impl ShardDeps {
     #[must_use]
     pub fn new(
         dispatcher: Arc<dyn Dispatcher>,
+        cue_cache: Arc<brain_embed::dispatcher::CueCache>,
         summarizer: Arc<dyn Summarizer>,
         embedding_identity: Option<brain_llm::embedding::VectorSpaceIdentity>,
         credentials: Option<Arc<credential_resolver::ShardCredentials>>,
@@ -1006,6 +1012,7 @@ impl ShardDeps {
     ) -> Self {
         Self {
             dispatcher,
+            cue_cache,
             summarizer,
             embedding_identity,
             credentials,
@@ -1030,7 +1037,9 @@ impl ShardSpawnConfig {
     /// Construct with arena under `data_dir`, every other knob
     /// defaulted. The caller supplies the embedding `dispatcher` because a
     /// real one is an endpoint, a credential and a measured vector space
-    /// that cannot reasonably default; tests pass in their own stub.
+    /// that cannot reasonably default; tests pass in their own stub. The cue
+    /// store is disabled, so tenant cues reach the tenant's endpoint every
+    /// time.
     #[must_use]
     pub fn new(data_dir: impl Into<PathBuf>, dispatcher: Arc<dyn Dispatcher>) -> Self {
         Self {
@@ -1061,6 +1070,10 @@ impl ShardSpawnConfig {
             extractor_tuning: ExtractorTuningSpawnConfig::default(),
             index: IndexSpawnConfig::default(),
             dispatcher,
+            cue_cache: Arc::new(brain_embed::dispatcher::CueCache::new(
+                0,
+                std::num::NonZeroUsize::MIN,
+            )),
             rerank: RerankSpawnConfig::default(),
             llm: LlmSpawnConfig::default(),
             embedding_identity: None,
@@ -1219,6 +1232,7 @@ impl ShardSpawnConfig {
                 tantivy_commit_ms: cfg.index.tantivy_commit_ms,
             },
             dispatcher: deps.dispatcher,
+            cue_cache: deps.cue_cache,
             rerank: RerankSpawnConfig {
                 enabled: cfg.rerank.enabled,
             },
@@ -3742,6 +3756,21 @@ impl RecoverySinks for ShardRecoverySinks {
             .apply_derivation(&self.stores, lsn, record)
     }
 
+    fn apply_space_usage(
+        &self,
+        lsn: brain_storage::wal::record::Lsn,
+        record: &brain_storage::wal::payload::SpaceUsagePayload,
+    ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        self.space
+            .as_ref()
+            .ok_or_else(|| {
+                brain_storage::recovery::MetadataSinkError::ScopeMismatch(
+                    "generation custody is unavailable during startup".into(),
+                )
+            })?
+            .apply_usage(&self.stores, lsn, record)
+    }
+
     fn namespace_sink(
         &self,
         namespace: brain_core::NamespaceId,
@@ -4086,6 +4115,7 @@ impl WalReplyDisposition {
                     | WalRecordKind::SpaceTransaction
                     | WalRecordKind::SpaceClaim
                     | WalRecordKind::SpaceDerivation
+                    | WalRecordKind::SpaceUsage
             ) {
                 disposition = Self::MustReplay;
             }
@@ -4504,6 +4534,7 @@ pub fn spawn_shard(
     // matter how many spawn.
     let dispatcher_for_closure = cfg.dispatcher.clone();
     let embedding_identity_for_closure = cfg.embedding_identity.clone();
+    let cue_cache_for_closure = cfg.cue_cache.clone();
     // `IndexParams` is `Copy`, so the move-closure gets its own copy.
     let index_params_for_closure = cfg.index_params;
     let pending_capacity_for_closure = cfg.pending_capacity;
@@ -5076,12 +5107,16 @@ pub fn spawn_shard(
                 .clone()
                 .zip(embedding_identity_for_closure.clone())
                 .map(|(credentials, bound_identity)| {
-                    Arc::new(self::tenant_embedder::StoreTenantEmbedderResolver::new(
-                        credentials,
-                        Arc::new(self::credential_resolver::PooledEmbedTransports::new()),
-                        bound_identity,
-                        dispatcher.fingerprint(),
-                    ))
+                    Arc::new(
+                        self::tenant_embedder::StoreTenantEmbedderResolver::with_cue_cache(
+                            credentials,
+                            Arc::new(self::credential_resolver::PooledEmbedTransports::new()),
+                            bound_identity,
+                            dispatcher.fingerprint(),
+                            cue_cache_for_closure.clone(),
+                            self::tenant_embedder::DEFAULT_TENANT_DISPATCHERS,
+                        ),
+                    )
                         as Arc<dyn brain_ops::embed_credential::TenantEmbedderResolver>
                 });
 
@@ -6444,6 +6479,14 @@ async fn shard_main_loop(
                                     .await
                                     .map(brain_ops::DispatchOutcome::single)
                             }
+                            // Feedback is counted in the caller's exact
+                            // generation or not at all.
+                            RequestBody::MemoryFeedback(feedback) => space_operations
+                                .record_feedback(caller, feedback)
+                                .await
+                                .map(|response| brain_ops::DispatchOutcome::single(
+                                    brain_protocol::envelope::response::ResponseBody::MemoryFeedback(response),
+                                )),
                             edit
                                 if brain_ops::NativeMemoryWrite::of(&edit)
                                     == brain_ops::NativeMemoryWrite::Unsupported =>
@@ -7152,6 +7195,7 @@ mod tests {
             WalRecordKind::SpaceTransaction,
             WalRecordKind::SpaceClaim,
             WalRecordKind::SpaceDerivation,
+            WalRecordKind::SpaceUsage,
         ] {
             let watermark = RedbCommittedWatermark::sealed_through(10);
             let (reply, receiver) = flume::bounded(1);
@@ -7980,6 +8024,10 @@ mod tests {
     fn stub_shard_deps() -> ShardDeps {
         ShardDeps::new(
             stub_dispatcher(),
+            Arc::new(brain_embed::dispatcher::CueCache::new(
+                0,
+                std::num::NonZeroUsize::MIN,
+            )),
             Arc::new(DisabledSummarizer),
             None,
             None,

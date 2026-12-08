@@ -151,14 +151,14 @@ impl MemoryReplica {
     /// Test seam: the trait offers no such operation, so this is the only way
     /// to produce the rewritten chain the open check must refuse.
     #[cfg(test)]
-    pub(crate) fn forge(&self, seq: u64, record: &SignedRecord) {
+    pub fn forge(&self, seq: u64, record: &SignedRecord) {
         self.records.lock().unwrap().insert(seq, record.to_bytes());
     }
 
     /// Drop the record at `seq`, bypassing the append-only contract. Test
     /// seam, as [`MemoryReplica::forge`] is.
     #[cfg(test)]
-    pub(crate) fn erase(&self, seq: u64) {
+    pub fn erase(&self, seq: u64) {
         self.records.lock().unwrap().remove(&seq);
     }
 

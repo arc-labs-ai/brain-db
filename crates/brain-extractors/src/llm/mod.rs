@@ -14,17 +14,14 @@
 //!
 //! ## Submodules
 //!
-//! - [`extractor`] — `LlmExtractor`, `LlmExtractorInner`,
-//!   `BuildRequestStats`, and the `Extractor` trait impl.
-//! - [`cache`] — idempotency cache helpers over `LlmCacheDb`.
+//! - `extractor` — [`LlmExtractor`], [`LlmExtractorInner`],
+//!   [`BuildRequestStats`], and the `Extractor` trait impl.
+//! - `cache` — idempotency cache helpers over `LlmCacheDb`.
 //! - [`validation`] — JSON-schema validation helper.
 
-pub mod cache;
-pub mod extractor;
+mod cache;
+mod extractor;
 pub mod validation;
-
-#[cfg(test)]
-mod tests;
 
 pub use extractor::{BuildRequestStats, LlmExtractor, LlmExtractorInner, DEFAULT_LLM_MAX_TOKENS};
 pub use validation::ResponseSchema;

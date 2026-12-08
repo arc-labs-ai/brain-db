@@ -7,10 +7,14 @@ use std::sync::Arc;
 use brain_core::{NamespaceId, SubjectId};
 use brain_crypto::GenerationBindingId;
 use brain_metadata::{
-    commit_space_claim, commit_space_derivation, read_space_claim_receipt,
+    commit_space_claim, commit_space_derivations, read_space_claim_receipt,
     read_space_derivation_receipt, read_space_encode_receipt,
     recovery::memory::{SpaceRangeRefusal, SpaceTransactionEffects},
     select_active_space,
+    space_usage::{
+        commit_space_usage, read_space_usage_receipt, SpaceUsageBatch, SpaceUsageCorruption,
+        SpaceUsageError,
+    },
     tables::{
         extraction_queue::EXTRACTION_QUEUE_TABLE, memory::MEMORIES_TABLE,
         statement::STATEMENTS_TABLE,
@@ -30,7 +34,7 @@ use brain_storage::recovery::{
 use brain_storage::wal::{
     payload::{
         SpaceClaimPayload, SpaceDerivationOrigin, SpaceDerivationPayload, SpaceEncodePayload,
-        SpaceTransactionOperationPayload, SpaceTransactionPayload,
+        SpaceTransactionOperationPayload, SpaceTransactionPayload, SpaceUsagePayload,
     },
     record::Lsn,
     WalReader,
@@ -39,7 +43,7 @@ use brain_storage::{NamespaceCatalog, ShardPaths};
 use redb::ReadableTable;
 
 use super::keys::{KeystoreKeySources, NamespaceGenerationCustody};
-use super::space_operations::PayloadKeys;
+use super::space_operations::{usage_batch_of_record, PayloadKeys};
 use super::{ShardError, ShardRecoverySinks};
 
 /// Startup proof bound to the exact catalog and shared metadata owner used by replay.
@@ -309,8 +313,9 @@ impl SpaceRecovery {
             .apply_claim(lsn, record)
     }
 
-    /// Replays one derivation into the generation that owns it, through the
-    /// same apply as the live owner. The record's local namespace owns it.
+    /// Replays one derivation record into the generation that owns it, every
+    /// entry at the record's LSN in one commit. The record's local namespace
+    /// owns it.
     pub fn apply_derivation(
         &self,
         stores: &NamespaceStores,
@@ -323,6 +328,23 @@ impl SpaceRecovery {
             .as_mut()
             .expect("ensure_owner installs the exact generation")
             .apply_derivation(lsn, record)
+    }
+
+    /// Replays one feedback record into the generation that owns it. The
+    /// record's local namespace owns it, and its body rebuilds the batch the
+    /// owner counted; a body that does not rebuild is corruption.
+    pub fn apply_usage(
+        &self,
+        stores: &NamespaceStores,
+        lsn: Lsn,
+        record: &SpaceUsagePayload,
+    ) -> Result<(), MetadataSinkError> {
+        self.ensure_owner(stores, record.identity(), record.local_namespace(), lsn)?;
+        let mut current = self.current.borrow_mut();
+        current
+            .as_mut()
+            .expect("ensure_owner installs the exact generation")
+            .apply_usage(lsn, record)
     }
 
     fn ensure_owner(
@@ -541,9 +563,10 @@ impl ReplayGeneration {
         }
     }
 
-    /// Opens the sealed body under this generation's entity keys and commits
-    /// it at the record's LSN. Under a pending repair the committed receipt is
-    /// verified instead, and nothing is written.
+    /// Opens each entry's sealed body under this generation's entity keys,
+    /// its own subject's key for each, and commits every entry at the record's
+    /// LSN in one transaction: all of them or none. Under a pending repair the
+    /// committed receipts are verified instead, and nothing is written.
     fn apply_derivation(
         &mut self,
         lsn: Lsn,
@@ -560,54 +583,99 @@ impl ReplayGeneration {
         let (keystore, ring) = self.custody.parts_mut();
         let root = GenerationRootKeys::new(identity, keystore, ring).map_err(scope)?;
         let keys = root.entity_keys(self.binding).map_err(scope)?;
-        let derivation = SpaceDerivation::open(
-            identity,
-            self.namespace,
-            derivation_origin(record.origin()),
-            record.subject().map(SubjectId::from_bytes),
-            record.derived_at_unix_nanos(),
-            record.sealed_body(),
-            &keys,
-        )
-        .map_err(refused)?;
+        let derivations = record
+            .entries()
+            .iter()
+            .map(|entry| {
+                SpaceDerivation::open(
+                    identity,
+                    self.namespace,
+                    derivation_origin(entry.origin()),
+                    entry.subject().map(SubjectId::from_bytes),
+                    record.derived_at_unix_nanos(),
+                    entry.sealed_body(),
+                    &keys,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(refused)?;
         let txn = self.db.write_txn().map_err(unavailable)?;
         self.pin
             .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
-        commit_space_derivation(txn, &derivation, &keys, lsn).map_err(refused)?;
+        commit_space_derivations(txn, &derivations, &keys, lsn).map_err(refused)?;
         Ok(())
     }
 
-    /// A derivation inside a pending repair must already hold its receipt at
-    /// the record's LSN, and an extraction origin's queue row must be settled.
+    /// A derivation record inside a pending repair must already hold every
+    /// entry's receipt at the record's LSN, and each extraction origin's queue
+    /// row must be settled.
     fn verify_derivation(
         &self,
         lsn: Lsn,
         record: &SpaceDerivationPayload,
     ) -> Result<(), MetadataSinkError> {
         let identity = self.pin.identity();
-        let origin = derivation_origin(record.origin());
         let txn = self.db.read_txn().map_err(unavailable)?;
-        let receipt = read_space_derivation_receipt(&txn, identity, origin)
-            .map_err(|error| derivation_refusal(identity, lsn, error))?;
-        let queue_settled = match origin {
-            DerivationOrigin::Extraction { memory_id } => {
-                match txn.open_table(EXTRACTION_QUEUE_TABLE) {
-                    Ok(queue) => queue
-                        .get(memory_id.to_be_bytes())
-                        .map_err(unavailable)?
-                        .is_none(),
-                    Err(redb::TableError::TableDoesNotExist(_)) => true,
-                    Err(error) => return Err(unavailable(error)),
-                }
+        for entry in record.entries() {
+            let origin = derivation_origin(entry.origin());
+            if !derivation_committed(&txn, identity, origin, lsn)? {
+                return Err(scope(format!(
+                    "pending repair requires exact committed derivation evidence in generation {} at lsn {}",
+                    identity.generation(),
+                    lsn.raw()
+                )));
             }
-            DerivationOrigin::Request { .. } => true,
-        };
-        let matches = receipt.is_some_and(|receipt| {
-            receipt.identity() == identity && receipt.origin() == origin && receipt.lsn() == lsn
+        }
+        Ok(())
+    }
+
+    /// Counts the record's batch at its LSN unless its receipt already holds
+    /// it. Under a pending repair the committed receipt is verified instead,
+    /// and nothing is written.
+    fn apply_usage(
+        &mut self,
+        lsn: Lsn,
+        record: &SpaceUsagePayload,
+    ) -> Result<(), MetadataSinkError> {
+        if let Some(ceiling) = self.verify_through {
+            if lsn.raw() > ceiling.raw() {
+                return Err(scope("WAL record exceeds its pending space repair ceiling"));
+            }
+        }
+        let identity = self.pin.identity();
+        let batch = usage_batch_of_record(record).map_err(|error| {
+            MetadataSinkError::Corruption(format!(
+                "space usage at lsn {} refused by generation {}: {error}",
+                lsn.raw(),
+                identity.generation()
+            ))
+        })?;
+        if self.verify_through.is_some() {
+            return self.verify_usage(lsn, &batch);
+        }
+        let txn = self.db.write_txn().map_err(unavailable)?;
+        self.pin
+            .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
+        commit_space_usage(txn, &batch, lsn)
+            .map_err(|error| usage_refusal(identity, lsn, error))?;
+        Ok(())
+    }
+
+    /// A feedback record inside a pending repair must already hold its
+    /// receipt, with the record's content, at the record's LSN.
+    fn verify_usage(&self, lsn: Lsn, batch: &SpaceUsageBatch) -> Result<(), MetadataSinkError> {
+        let identity = self.pin.identity();
+        let txn = self.db.read_txn().map_err(unavailable)?;
+        let receipt = read_space_usage_receipt(&txn, identity, self.namespace, batch.request_id())
+            .map_err(|error| usage_refusal(identity, lsn, error))?;
+        let committed = receipt.is_some_and(|receipt| {
+            receipt.origin() == batch.origin()
+                && receipt.digest() == batch.digest()
+                && receipt.lsn() == lsn
         });
-        if !matches || !queue_settled {
+        if !committed {
             return Err(scope(format!(
-                "pending repair requires exact committed derivation evidence in generation {} at lsn {}",
+                "pending repair requires exact committed usage evidence in generation {} at lsn {}",
                 identity.generation(),
                 lsn.raw()
             )));
@@ -745,6 +813,35 @@ impl ReplayGeneration {
     }
 }
 
+/// Whether `origin`'s receipt in this generation records `lsn`, with an
+/// extraction origin's queue row settled.
+fn derivation_committed(
+    txn: &redb::ReadTransaction,
+    identity: brain_storage::SpaceIdentity,
+    origin: DerivationOrigin,
+    lsn: Lsn,
+) -> Result<bool, MetadataSinkError> {
+    let receipt = read_space_derivation_receipt(txn, identity, origin)
+        .map_err(|error| derivation_refusal(identity, lsn, error))?;
+    let queue_settled = match origin {
+        DerivationOrigin::Extraction { memory_id } => {
+            match txn.open_table(EXTRACTION_QUEUE_TABLE) {
+                Ok(queue) => queue
+                    .get(memory_id.to_be_bytes())
+                    .map_err(unavailable)?
+                    .is_none(),
+                Err(redb::TableError::TableDoesNotExist(_)) => true,
+                Err(error) => return Err(unavailable(error)),
+            }
+        }
+        DerivationOrigin::Request { .. } => true,
+    };
+    let matches = receipt.is_some_and(|receipt| {
+        receipt.identity() == identity && receipt.origin() == origin && receipt.lsn() == lsn
+    });
+    Ok(matches && queue_settled)
+}
+
 fn derivation_origin(origin: SpaceDerivationOrigin) -> DerivationOrigin {
     match origin {
         SpaceDerivationOrigin::Extraction { memory_id } => {
@@ -815,6 +912,36 @@ fn derivation_refusal(
         | SpaceDerivationError::Predicate(_)
         | SpaceDerivationError::RelationType(_)
         | SpaceDerivationError::Edge(_) => MetadataSinkError::Corruption(detail),
+    }
+}
+
+/// Storage faults are transient. A batch the generation cannot count as
+/// written (a conflicting repeat, an unreadable stored row or receipt) is
+/// corruption. A batch invalid for this owner does not belong to it.
+fn usage_refusal(
+    identity: brain_storage::SpaceIdentity,
+    lsn: Lsn,
+    error: SpaceUsageError,
+) -> MetadataSinkError {
+    let detail = format!(
+        "space usage at lsn {} refused by generation {}: {error}",
+        lsn.raw(),
+        identity.generation()
+    );
+    match error {
+        SpaceUsageError::Table(_) | SpaceUsageError::Storage(_) | SpaceUsageError::Commit(_) => {
+            MetadataSinkError::Transient(detail)
+        }
+        SpaceUsageError::Corruption(
+            SpaceUsageCorruption::ConflictingRepeat
+            | SpaceUsageCorruption::ReceiptEncoding
+            | SpaceUsageCorruption::WrongOwner
+            | SpaceUsageCorruption::RequestKeyMismatch
+            | SpaceUsageCorruption::RowEncoding,
+        ) => MetadataSinkError::Corruption(detail),
+        SpaceUsageError::Invalid(_) | SpaceUsageError::MissingLsn => {
+            MetadataSinkError::ScopeMismatch(detail)
+        }
     }
 }
 
@@ -2913,15 +3040,8 @@ mod tests {
             later.wal_record(),
         ]);
         let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
-        pin.commit_space_encode_with_keys(
-            &db,
-            fixture.namespace,
-            placement,
-            Lsn(1),
-            &encode,
-            &keys,
-        )
-        .unwrap();
+        pin.commit_encode_indexed(&db, fixture.namespace, placement, Lsn(1), &encode, &keys)
+            .unwrap();
         pin.commit_space_transaction_without_keys(
             &db,
             fixture.namespace,
@@ -2930,7 +3050,7 @@ mod tests {
             &forget,
         )
         .unwrap();
-        pin.commit_space_encode_with_keys(&db, fixture.namespace, placement, Lsn(3), &later, &keys)
+        pin.commit_encode_indexed(&db, fixture.namespace, placement, Lsn(3), &later, &keys)
             .unwrap();
         drop(db);
         drop(pin);
@@ -3923,6 +4043,7 @@ mod tests {
             DerivedObject, DerivedStatement, EntityKeys, QualifiedName, SpaceDerivationOutcome,
             SpaceDerivationReceipt,
         };
+        use brain_storage::wal::payload::SpaceDerivationEntry;
 
         use super::*;
 
@@ -3991,19 +4112,97 @@ mod tests {
             .unwrap()
         }
 
+        /// A request-origin derivation that settles without a graph.
+        fn request_derivation(
+            fixture: &Fixture,
+            identity: SpaceIdentity,
+            tag: u8,
+        ) -> SpaceDerivation {
+            SpaceDerivation::new(
+                identity,
+                fixture.namespace,
+                DerivationOrigin::Request {
+                    request_id: RequestId::from([tag; 16]),
+                    request_digest: [tag; 32],
+                },
+                None,
+                SessionId(2),
+                DERIVED_AT,
+                DerivationSettlement::Abandoned {
+                    reason: "withdrawn".into(),
+                },
+            )
+            .unwrap()
+        }
+
+        fn wal_origin(origin: DerivationOrigin) -> SpaceDerivationOrigin {
+            match origin {
+                DerivationOrigin::Extraction { memory_id } => {
+                    SpaceDerivationOrigin::Extraction { memory_id }
+                }
+                DerivationOrigin::Request {
+                    request_id,
+                    request_digest,
+                } => SpaceDerivationOrigin::Request {
+                    request_id,
+                    request_hash: request_digest,
+                },
+            }
+        }
+
+        /// The WAL record the live owner would append for `members`.
+        fn record_of(
+            fixture: &Fixture,
+            members: impl FnOnce(SpaceIdentity) -> Vec<SpaceDerivation>,
+        ) -> SpaceDerivationPayload {
+            with_generation(fixture, |identity, _, keys| {
+                let entries = members(identity)
+                    .iter()
+                    .map(|member| {
+                        SpaceDerivationEntry::new(
+                            wal_origin(member.origin()),
+                            member.subject().map(SubjectId::to_bytes),
+                            member.seal_body(keys).unwrap(),
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+                SpaceDerivationPayload::new(identity, fixture.namespace, DERIVED_AT, entries)
+                    .unwrap()
+            })
+        }
+
         /// The WAL record the live owner would append for `text`.
         fn derivation_payload(fixture: &Fixture, text: &str) -> SpaceDerivationPayload {
-            with_generation(fixture, |identity, _, keys| {
-                let sealed = derivation(fixture, identity, text).seal_body(keys).unwrap();
-                SpaceDerivationPayload::new(
+            record_of(fixture, |identity| {
+                vec![derivation(fixture, identity, text)]
+            })
+        }
+
+        /// The memory's extraction, then two requests tagged `first` and `second`.
+        fn three(
+            fixture: &Fixture,
+            identity: SpaceIdentity,
+            first: u8,
+            second: u8,
+        ) -> Vec<SpaceDerivation> {
+            vec![
+                derivation(fixture, identity, "a meeting"),
+                request_derivation(fixture, identity, first),
+                request_derivation(fixture, identity, second),
+            ]
+        }
+
+        fn request_receipt(fixture: &Fixture, tag: u8) -> Option<SpaceDerivationReceipt> {
+            with_generation(fixture, |identity, db, _| {
+                let txn = db.read_txn().unwrap();
+                read_space_derivation_receipt(
+                    &txn,
                     identity,
-                    fixture.namespace,
-                    SpaceDerivationOrigin::Extraction {
-                        memory_id: fixture.memory(),
+                    DerivationOrigin::Request {
+                        request_id: RequestId::from([tag; 16]),
+                        request_digest: [tag; 32],
                     },
-                    None,
-                    DERIVED_AT,
-                    sealed,
                 )
                 .unwrap()
             })
@@ -4169,6 +4368,109 @@ mod tests {
         }
 
         #[test]
+        fn derivation_replay_of_a_three_entry_record_is_idempotent() {
+            let fixture = seeded();
+            let record = record_of(&fixture, |identity| three(&fixture, identity, 0x61, 0x62));
+            assert_eq!(record.entries().len(), 3);
+
+            replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
+            let applied = derived_state(&fixture);
+            assert_eq!(applied.statements.len(), 1);
+            assert!(
+                !applied.queued,
+                "the extraction entry settles its queue row"
+            );
+            assert_eq!(applied.receipt.unwrap().lsn(), DERIVATION_LSN);
+            for tag in [0x61, 0x62] {
+                let receipt = request_receipt(&fixture, tag).expect("every entry is committed");
+                assert_eq!(
+                    receipt.lsn(),
+                    DERIVATION_LSN,
+                    "every entry shares the record LSN"
+                );
+            }
+
+            replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
+            assert_eq!(
+                derived_state(&fixture),
+                applied,
+                "a second replay writes nothing"
+            );
+
+            let outcomes = with_generation(&fixture, |identity, db, keys| {
+                commit_space_derivations(
+                    db.write_txn().unwrap(),
+                    &three(&fixture, identity, 0x61, 0x62),
+                    keys,
+                    Lsn(5),
+                )
+                .unwrap()
+            });
+            assert_eq!(outcomes.len(), 3);
+            for applied in &outcomes {
+                assert!(
+                    matches!(applied.outcome(), SpaceDerivationOutcome::ExactRepeat(receipt)
+                        if receipt.lsn() == DERIVATION_LSN),
+                    "{:?}",
+                    applied.outcome()
+                );
+            }
+        }
+
+        #[test]
+        fn derivation_replay_of_a_record_commits_every_entry_or_none() {
+            let fixture = seeded();
+            let record = derivation_payload(&fixture, "a meeting");
+            replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
+            let committed = derived_state(&fixture);
+
+            // A fresh request before an extraction that conflicts with its receipt.
+            let conflicting = record_of(&fixture, |identity| {
+                vec![
+                    request_derivation(&fixture, identity, 0x63),
+                    derivation(&fixture, identity, "a different meeting"),
+                ]
+            });
+            let refused = replay(&fixture, None, Lsn(3), &conflicting).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::Corruption(_)),
+                "{refused:?}"
+            );
+            assert_eq!(derived_state(&fixture), committed);
+            assert_eq!(
+                request_receipt(&fixture, 0x63),
+                None,
+                "the refused record commits none of its entries"
+            );
+        }
+
+        #[test]
+        fn derivation_replay_verifies_every_entry_of_a_pending_repair() {
+            let fixture = seeded();
+            let record = record_of(&fixture, |identity| three(&fixture, identity, 0x61, 0x62));
+            replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
+            let committed = derived_state(&fixture);
+            let intent = record_intent(&fixture, DERIVATION_LSN);
+
+            replay(&fixture, Some(intent), DERIVATION_LSN, &record).unwrap();
+            assert_eq!(derived_state(&fixture), committed);
+
+            // The last entry was never committed.
+            let unproven = record_of(&fixture, |identity| three(&fixture, identity, 0x61, 0x64));
+            let refused = replay(&fixture, Some(intent), DERIVATION_LSN, &unproven).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::ScopeMismatch(detail)
+                    if detail.starts_with("pending repair requires exact committed derivation evidence")),
+                "{refused:?}"
+            );
+            assert_eq!(
+                request_receipt(&fixture, 0x64),
+                None,
+                "verification writes nothing"
+            );
+        }
+
+        #[test]
         fn derivation_replay_refuses_an_unsettled_pending_repair() {
             let fixture = seeded();
             let record = derivation_payload(&fixture, "a meeting");
@@ -4184,6 +4486,186 @@ mod tests {
                 derived_state(&fixture),
                 before,
                 "verification writes nothing"
+            );
+        }
+    }
+
+    mod usage {
+        use brain_metadata::space_usage::{usage_of, SpaceMemoryUsage, SpaceUsageOutcome};
+
+        use super::*;
+
+        const USAGE_REQUEST: RequestId = RequestId(uuid::Uuid::from_bytes([0x71; 16]));
+        const USAGE_DIGEST: [u8; 32] = [0x72; 32];
+        const USAGE_AT: u64 = 50;
+        const USAGE_LSN: Lsn = Lsn(2);
+        const USED: u8 = 0;
+
+        /// A `SpaceUsage` record body: `schema | digest | count | (memory | verdict)*`.
+        fn body(items: &[(MemoryId, u8)]) -> Vec<u8> {
+            let mut body = vec![1];
+            body.extend_from_slice(&USAGE_DIGEST);
+            body.push(u8::try_from(items.len()).unwrap());
+            for (memory, verdict) in items {
+                body.extend_from_slice(&memory.to_be_bytes());
+                body.push(*verdict);
+            }
+            body
+        }
+
+        fn usage_record(
+            fixture: &Fixture,
+            encode: &SpaceEncodePayload,
+            request: RequestId,
+            body: Vec<u8>,
+        ) -> SpaceUsagePayload {
+            SpaceUsagePayload::new(
+                encode.identity(),
+                fixture.namespace,
+                request,
+                USAGE_AT,
+                body,
+            )
+            .unwrap()
+        }
+
+        fn used_record(fixture: &Fixture, encode: &SpaceEncodePayload) -> SpaceUsagePayload {
+            usage_record(
+                fixture,
+                encode,
+                USAGE_REQUEST,
+                body(&[(fixture.memory(), USED)]),
+            )
+        }
+
+        fn replay(
+            fixture: &Fixture,
+            pending: Option<SpaceRepairIntent>,
+            lsn: Lsn,
+            record: &SpaceUsagePayload,
+        ) -> Result<(), MetadataSinkError> {
+            let shared = Arc::new(MetadataDb::open(fixture.layout.metadata_db()).unwrap());
+            let stores = NamespaceStores::try_new(shared, &fixture.root.path().join("0")).unwrap();
+            let recovery = SpaceRecovery::new(fixture.custody.clone(), pending);
+            recovery.apply_usage(&stores, lsn, record)
+        }
+
+        /// The memory's usage row and the request's receipt LSN.
+        fn counted(fixture: &Fixture) -> (Option<SpaceMemoryUsage>, Option<Lsn>) {
+            let (pin, _, _) =
+                select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+            let identity = pin.identity();
+            let (db, _pin) = pin.open_clean_pinned(CACHE).unwrap();
+            let txn = db.read_txn().unwrap();
+            let scope =
+                RowScope::from_bytes(fixture.namespace.raw(), <[u8; 16]>::from(identity.space()));
+            let row = usage_of(&txn, scope, fixture.memory()).unwrap();
+            let receipt =
+                read_space_usage_receipt(&txn, identity, fixture.namespace, USAGE_REQUEST)
+                    .unwrap()
+                    .map(|receipt| receipt.lsn());
+            (row, receipt)
+        }
+
+        #[test]
+        fn usage_replay_counts_an_uncommitted_record_once_at_boot() {
+            let fixture = Fixture::new();
+            let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+            let record = used_record(&fixture, &encode);
+            fixture.write_wal(vec![encode.wal_record(), record.wal_record()]);
+            let (handle, joiner) = spawn_shard(0, fixture.spawn_config(Arc::new(ReadEmbedder)))
+                .unwrap_or_else(|error| panic!("feedback replay refused the boot: {error}"));
+            drop(handle);
+            joiner.join().unwrap();
+
+            let (row, receipt) = counted(&fixture);
+            let row = row.expect("replay counts the feedback");
+            assert_eq!((row.used, row.not_used, row.wrong), (1, 0, 0));
+            assert_eq!(row.applied_lsn, USAGE_LSN.raw());
+            assert_eq!(receipt, Some(USAGE_LSN));
+
+            replay(&fixture, None, USAGE_LSN, &record).unwrap();
+            assert_eq!(
+                counted(&fixture),
+                (Some(row), Some(USAGE_LSN)),
+                "a second replay counts nothing"
+            );
+
+            let (pin, _, _) =
+                select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+            let (db, _pin) = pin.open_clean_pinned(CACHE).unwrap();
+            let batch = usage_batch_of_record(&record).unwrap();
+            let outcome = commit_space_usage(db.write_txn().unwrap(), &batch, Lsn(5)).unwrap();
+            assert!(
+                matches!(outcome, SpaceUsageOutcome::ExactRepeat(_)),
+                "{outcome:?}"
+            );
+        }
+
+        #[test]
+        fn usage_replay_refuses_a_corrupt_body_as_corruption() {
+            let fixture = Fixture::new();
+            let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+            let corrupt = usage_record(
+                &fixture,
+                &encode,
+                USAGE_REQUEST,
+                body(&[(fixture.memory(), 9)]),
+            );
+            fixture.write_wal(vec![encode.wal_record(), corrupt.wal_record()]);
+            match spawn_shard(0, fixture.spawn_config(Arc::new(ReadEmbedder))) {
+                Err(ShardError::Recovery(RecoveryError::SinkError {
+                    lsn: 2,
+                    source: MetadataSinkError::Corruption(detail),
+                })) => assert!(detail.contains("verdict 9 is unknown"), "{detail}"),
+                Err(error) => panic!("unexpected startup refusal: {error}"),
+                Ok(_) => panic!("replay accepted a usage record it cannot decode"),
+            }
+        }
+
+        #[test]
+        fn usage_replay_conflicting_repeat_is_corruption() {
+            let fixture = Fixture::new();
+            let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+            drop(seed_fixture_target(&fixture, &encode));
+            replay(&fixture, None, USAGE_LSN, &used_record(&fixture, &encode)).unwrap();
+            let applied = counted(&fixture);
+
+            let mut other = body(&[(fixture.memory(), USED)]);
+            other[1] ^= 0xFF;
+            let conflicting = usage_record(&fixture, &encode, USAGE_REQUEST, other);
+            let refused = replay(&fixture, None, Lsn(3), &conflicting).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::Corruption(_)),
+                "{refused:?}"
+            );
+            assert_eq!(counted(&fixture), applied, "a refusal counts nothing");
+        }
+
+        #[test]
+        fn usage_replay_verifies_pending_repair() {
+            let fixture = Fixture::new();
+            let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+            drop(seed_fixture_target(&fixture, &encode));
+            let record = used_record(&fixture, &encode);
+            replay(&fixture, None, USAGE_LSN, &record).unwrap();
+            let committed = counted(&fixture);
+            let intent = record_intent(&fixture, USAGE_LSN);
+
+            replay(&fixture, Some(intent), USAGE_LSN, &record).unwrap();
+            assert_eq!(counted(&fixture), committed, "verification counts nothing");
+
+            let unproven = usage_record(
+                &fixture,
+                &encode,
+                RequestId::from([0x73; 16]),
+                body(&[(fixture.memory(), USED)]),
+            );
+            let refused = replay(&fixture, Some(intent), USAGE_LSN, &unproven).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::ScopeMismatch(detail)
+                    if detail.starts_with("pending repair requires exact committed usage evidence")),
+                "{refused:?}"
             );
         }
     }

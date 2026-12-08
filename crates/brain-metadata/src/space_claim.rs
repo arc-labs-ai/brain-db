@@ -35,7 +35,11 @@ use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::scope::{DeclScope, RowScope};
 use crate::tables::statement::STATEMENTS_TABLE;
 
-const RECEIPTS: TableDefinition<&[u8; 16], &[u8]> = TableDefinition::new("__space_claim_receipts");
+/// Key: `namespace u32 | space id (16) | request id (16)`, so a space's
+/// receipts are one contiguous range.
+const RECEIPTS: TableDefinition<&[u8; KEY_LEN], &[u8]> =
+    TableDefinition::new("__space_claim_receipts");
+const KEY_LEN: usize = 4 + 16 + 16;
 const TAG: [u8; 4] = *b"BCLM";
 /// Tag, owner identity (48), namespace, request id, digest, requested statement id,
 /// predicate id, LSN, stored statement id, ending tag.
@@ -370,7 +374,7 @@ pub fn apply_space_claim_in_txn(
     if lsn.raw() == 0 {
         return Err(SpaceClaimError::MissingLsn);
     }
-    let key: [u8; 16] = claim.request_id.into();
+    let key = receipt_key(claim.namespace, claim.identity.space(), claim.request_id);
     let stored = {
         let table = txn.open_table(RECEIPTS)?;
         let result = table
@@ -516,15 +520,30 @@ pub fn read_space_claim_receipt(
     namespace: NamespaceId,
     request_id: RequestId,
 ) -> Result<Option<SpaceClaimReceipt>, SpaceClaimError> {
-    let key: [u8; 16] = request_id.into();
-    match txn.open_table(RECEIPTS) {
-        Ok(table) => table
-            .get(&key)?
-            .map(|v| decode_receipt(v.value(), identity, namespace, request_id))
-            .transpose(),
-        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+    let key = receipt_key(namespace, identity.space(), request_id);
+    txn.open_table(RECEIPTS)?
+        .get(&key)?
+        .map(|v| decode_receipt(v.value(), identity, namespace, request_id))
+        .transpose()
+}
+
+/// Creates the receipt table, so a read transaction finds it on a store no
+/// claim has reached yet.
+pub fn materialize_space_claim_receipts(txn: &WriteTransaction) -> Result<(), redb::TableError> {
+    txn.open_table(RECEIPTS)?;
+    Ok(())
+}
+
+fn receipt_key(
+    namespace: NamespaceId,
+    space: brain_core::SpaceId,
+    request_id: RequestId,
+) -> [u8; KEY_LEN] {
+    let mut key = [0u8; KEY_LEN];
+    key[..4].copy_from_slice(&namespace.raw().to_be_bytes());
+    key[4..20].copy_from_slice(space.0.as_bytes());
+    key[20..].copy_from_slice(&<[u8; 16]>::from(request_id));
+    key
 }
 
 fn encode_receipt(receipt: &SpaceClaimReceipt) -> Result<Vec<u8>, SpaceClaimError> {
@@ -1641,10 +1660,10 @@ mod tests {
             .currency
     }
 
-    fn raw_receipt(db: &crate::MetadataDb, request: RequestId) -> Vec<u8> {
+    fn raw_receipt(db: &crate::MetadataDb, claim: &SpaceClaim) -> Vec<u8> {
         let rtxn = db.read_txn().unwrap();
         let table = rtxn.open_table(RECEIPTS).unwrap();
-        let key: [u8; 16] = request.into();
+        let key = receipt_key(claim.namespace, claim.identity.space(), claim.request_id);
         let bytes = table.get(&key).unwrap().unwrap().value().to_vec();
         bytes
     }
@@ -1679,13 +1698,13 @@ mod tests {
         assert_eq!(history, vec![observed.statement_id, asserted.statement_id]);
         drop(rtxn);
 
-        let bytes = raw_receipt(&db, asserted.request_id);
+        let bytes = raw_receipt(&db, &asserted);
         let repeat = match apply(&db, &asserted, 4) {
             SpaceClaimOutcome::ExactRepeat(receipt) => receipt,
             SpaceClaimOutcome::Inserted(_) => panic!("a repeated request writes nothing"),
         };
         assert_eq!(repeat, won);
-        assert_eq!(raw_receipt(&db, asserted.request_id), bytes);
+        assert_eq!(raw_receipt(&db, &asserted), bytes);
         let rtxn = db.read_txn().unwrap();
         assert_eq!(
             read_space_claim_receipt(&rtxn, identity, namespace, asserted.request_id).unwrap(),
@@ -1986,5 +2005,23 @@ mod tests {
             stored[RECEIPT_HEADER_LEN - 2] ^= 1;
             assert!(encoding(decode(&stored)));
         }
+    }
+
+    #[test]
+    fn space_claim_receipt_read_on_a_fresh_store_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        let identity = SpaceIdentity::new(
+            NamespaceUuid::allocate(),
+            SpaceId::new(),
+            uuid::Uuid::now_v7(),
+        )
+        .unwrap();
+        let rtxn = db.read_txn().unwrap();
+        assert!(
+            read_space_claim_receipt(&rtxn, identity, NamespaceId::from(7), RequestId::new())
+                .unwrap()
+                .is_none()
+        );
     }
 }

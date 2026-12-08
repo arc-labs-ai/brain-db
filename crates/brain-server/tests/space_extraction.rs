@@ -458,8 +458,10 @@ fn wal_extractions(data_dir: &Path) -> BTreeMap<u128, usize> {
     {
         let payload =
             SpaceDerivationPayload::decode(&record.payload).expect("decode derivation payload");
-        if let SpaceDerivationOrigin::Extraction { memory_id } = payload.origin() {
-            *counts.entry(memory_id.raw()).or_insert(0) += 1;
+        for entry in payload.entries() {
+            if let SpaceDerivationOrigin::Extraction { memory_id } = entry.origin() {
+                *counts.entry(memory_id.raw()).or_insert(0) += 1;
+            }
         }
     }
     counts
@@ -498,8 +500,12 @@ async fn extract_once(svc: &mut Client) -> (u128, ExtractedView) {
     let response = svc.encode(TARGET, TEXT).await;
     assert_eq!(
         response.pending_stages,
-        [StageKind::Extractor],
-        "a space memory promises extraction only"
+        [
+            StageKind::AutoEdge,
+            StageKind::TemporalEdge,
+            StageKind::Extractor
+        ],
+        "a space memory promises auto edges, temporal edges and extraction"
     );
     let memory = response.memory_id;
     svc.wait_for_entities(TARGET).await;

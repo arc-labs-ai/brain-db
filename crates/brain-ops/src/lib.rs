@@ -35,6 +35,7 @@ pub mod handlers;
 pub mod index;
 pub mod memory_artifact;
 pub mod metrics;
+mod native_feedback;
 mod native_space_read;
 mod native_write;
 pub mod resolution;
@@ -80,6 +81,7 @@ pub use metrics::{
     ITEM_KIND_LABELS, QUERY_OUTCOME_LABELS, RESOLVER_OUTCOME_LABELS, RETRIEVER_LABELS, TIER_LABELS,
     TIER_STATUS_LABELS, WRITE_STAGE_LABELS,
 };
+pub use native_feedback::{check_feedback, commit_feedback, FeedbackCommit, NativeFeedback};
 pub use native_space_read::NativeSpaceRead;
 pub use native_write::{
     NativeMemoryWrite, NativeSingleOperation, SingleOperationMember, SingleOperationPreview,

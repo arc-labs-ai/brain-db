@@ -49,6 +49,7 @@ use brain_storage::frames::segment::{read_tip, write_tip, VectorSegment};
 use brain_storage::frames::writer::FrameKey;
 use brain_storage::frames::{encode_body, Tip};
 use brain_storage::layout::SpacePaths;
+use brain_storage::NamespaceUuid;
 use redb::ReadableTable;
 
 const NS: &str = "acme";
@@ -200,7 +201,16 @@ fn stored_row(db: &MetadataDb, id: MemoryId) -> MemoryMetadata {
 /// Place a hold and commit it.
 fn hold(db: &MetadataDb, covers: HoldScope, set_by: &str, reason: &str) -> bool {
     let wtxn = db.write_txn().unwrap();
-    let placed = legal_hold_set(&wtxn, scope(), covers, set_by, reason, AT_MS).unwrap();
+    let placed = legal_hold_set(
+        &wtxn,
+        NamespaceUuid::from_bytes([0x5A; 16]),
+        scope(),
+        covers,
+        set_by,
+        reason,
+        AT_MS,
+    )
+    .unwrap();
     wtxn.commit().unwrap();
     placed
 }

@@ -40,6 +40,8 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 #[cfg(target_os = "linux")]
+use crate::space_session_index::refile_session_memory;
+#[cfg(target_os = "linux")]
 use crate::space_txn_receipt::{
     read_space_txn_receipt_for_repair, space_txn_receipt_eviction_floor,
 };
@@ -51,10 +53,11 @@ use {
         PublishedSpaceRecords, SpaceEncodeReceipt, SpaceEncodeReceiptInsert, SpaceForgetTransition,
         SpacePlacement, SpaceTxnReceipt, SpaceTxnReceiptInsert,
     },
-    brain_core::{MemoryId, NamespaceId},
+    brain_core::{MemoryId, NamespaceId, SessionId, SpaceId},
     brain_storage::{
         wal::payload::{
-            SpaceEncodePayload, SpaceTransactionOperationPayload, SpaceTransactionPayload,
+            ForgetReason, SpaceEncodePayload, SpaceTransactionOperation,
+            SpaceTransactionOperationPayload, SpaceTransactionPayload,
         },
         wal::Lsn,
         PinnedSpaceGeneration,
@@ -286,6 +289,8 @@ where
         &effects.surviving_encode_payloads,
     )
     .map_err(refuse)?;
+    verify_session_listed_forgets(read, namespace, identity, &effects.session_listed)
+        .map_err(refuse)?;
     Ok(())
 }
 
@@ -343,7 +348,8 @@ fn verify_range_transaction(
             | SpaceTransactionOperationPayload::Unlink(_)
             | SpaceTransactionOperationPayload::Forget(_)
             | SpaceTransactionOperationPayload::Restore(_)
-            | SpaceTransactionOperationPayload::Requeue(_) => {}
+            | SpaceTransactionOperationPayload::Requeue(_)
+            | SpaceTransactionOperationPayload::ForgetSession { .. } => {}
         }
     }
 
@@ -361,6 +367,13 @@ pub struct SpaceTransactionEffects {
     forgotten: HashMap<MemoryId, (u64, Option<u64>)>,
     forget_idempotency: HashMap<[u8; 16], (MemoryId, u64, Lsn)>,
     surviving_encode_payloads: HashSet<MemoryId>,
+    /// The session of each memory encoded in the folded range.
+    encoded_sessions: HashMap<MemoryId, SessionId>,
+    /// Memories a session FORGET listed whose state before it the range does
+    /// not hold, with that FORGET's session. Each one that belongs to that
+    /// session in this space is inactive once the range is applied, unless a
+    /// later RESTORE names it.
+    session_listed: HashMap<MemoryId, SessionId>,
 }
 
 #[cfg(target_os = "linux")]
@@ -375,6 +388,8 @@ impl SpaceTransactionEffects {
             forgotten: HashMap::new(),
             forget_idempotency: HashMap::new(),
             surviving_encode_payloads: HashSet::new(),
+            encoded_sessions: HashMap::new(),
+            session_listed: HashMap::new(),
         }
     }
 
@@ -414,6 +429,8 @@ impl SpaceTransactionEffects {
                         .map_err(|error| MetadataSinkError::ScopeMismatch(error.to_string()))?;
                     self.forgotten.remove(&body.memory_id);
                     self.surviving_encode_payloads.insert(body.memory_id);
+                    self.encoded_sessions
+                        .insert(body.memory_id, body.session_id);
                     for edge_payload in &body.edges {
                         let data = edge_payload_to_data(edge_payload, body.created_at_unix_nanos);
                         for pair in edge::link_key_pairs(
@@ -474,6 +491,36 @@ impl SpaceTransactionEffects {
                     // A restore reverses a soft FORGET only; a hard one stays.
                     if matches!(self.forgotten.get(&payload.memory_id), Some((_, None))) {
                         self.forgotten.remove(&payload.memory_id);
+                    }
+                    self.session_listed.remove(&payload.memory_id);
+                }
+                SpaceTransactionOperationPayload::ForgetSession {
+                    session_id,
+                    mode,
+                    memories,
+                    ..
+                } => {
+                    let transition = ForgetTransition {
+                        timestamp_ns: member.created_at_unix_nanos(),
+                        mode: *mode,
+                    };
+                    for memory_id in memories {
+                        let Some(session) = self.encoded_sessions.get(memory_id) else {
+                            self.session_listed.insert(*memory_id, *session_id);
+                            continue;
+                        };
+                        // The apply forgets a listed memory only while it is
+                        // active in the session.
+                        if session != session_id || self.forgotten.contains_key(memory_id) {
+                            continue;
+                        }
+                        self.forgotten.insert(
+                            *memory_id,
+                            (transition.timestamp_ns, transition.hard_at(None)),
+                        );
+                        if transition.erases_payload() {
+                            self.surviving_encode_payloads.remove(memory_id);
+                        }
                     }
                 }
                 SpaceTransactionOperationPayload::Requeue(_) => {}
@@ -1081,6 +1128,42 @@ impl FingerprintLedger {
                         )),
                     );
                 }
+                SpaceTransactionOperationPayload::ForgetSession {
+                    session_id,
+                    memories,
+                    ..
+                } => {
+                    for memory_id in memories {
+                        // The apply forgets only a memory of this space and
+                        // session; a forgotten memory's entry is already gone.
+                        let row = rows
+                            .get(memory_id.to_be_bytes())
+                            .map_err(transient)?
+                            .map(|row| row.value())
+                            .filter(|row| {
+                                row.namespace_id == namespace.raw()
+                                    && row.space_id_bytes == <[u8; 16]>::from(identity.space())
+                                    && row.session_id == session_id.raw()
+                            });
+                        let Some(row) = row else {
+                            continue;
+                        };
+                        let key = match memory_keys.remove(memory_id) {
+                            Some(key) => key,
+                            None => match FingerprintChange::forget(&row) {
+                                Some(change) => change.key,
+                                None => continue,
+                            },
+                        };
+                        let current = match expected.get(&key) {
+                            Some(entry) => *entry,
+                            None => final_entry(read, &key)?,
+                        };
+                        if FingerprintChange::removes(current.as_ref(), *memory_id) {
+                            expected.insert(key, None);
+                        }
+                    }
+                }
                 SpaceTransactionOperationPayload::Link(_)
                 | SpaceTransactionOperationPayload::Unlink(_)
                 | SpaceTransactionOperationPayload::Requeue(_) => {}
@@ -1215,6 +1298,38 @@ fn verify_transaction_forgets(
     Ok(())
 }
 
+/// Every memory a session FORGET listed outside the range's own ENCODEs that
+/// belongs to that session in this space is inactive.
+#[cfg(target_os = "linux")]
+fn verify_session_listed_forgets(
+    read: &redb::ReadTransaction,
+    namespace: NamespaceId,
+    identity: brain_storage::SpaceIdentity,
+    listed: &HashMap<MemoryId, SessionId>,
+) -> Result<(), MetadataSinkError> {
+    if listed.is_empty() {
+        return Ok(());
+    }
+    let rows = read.open_table(MEMORIES_TABLE).map_err(transient)?;
+    for (memory_id, session_id) in listed {
+        let row = rows
+            .get(memory_id.to_be_bytes())
+            .map_err(transient)?
+            .map(|row| row.value());
+        let selected = row.as_ref().is_some_and(|row| {
+            row.namespace_id == namespace.raw()
+                && row.space_id_bytes == <[u8; 16]>::from(identity.space())
+                && row.session_id == session_id.raw()
+        });
+        if selected && row.is_some_and(|row| row.is_active()) {
+            return Err(MetadataSinkError::Corruption(
+                "pending repair requires every listed session FORGET memory to be inactive".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 struct ForgetTransition {
     timestamp_ns: u64,
@@ -1329,6 +1444,16 @@ impl<'a> EncodeTarget<'a> {
             Self::Shard(_) => db.subject_keys(),
             #[cfg(target_os = "linux")]
             Self::Published(_, keys, _) => Some(keys),
+        }
+    }
+
+    /// Whether this write promises similarity and temporal links: a space
+    /// generation does, a shard store does not.
+    fn derives_links(self) -> bool {
+        match self {
+            Self::Shard(_) => false,
+            #[cfg(target_os = "linux")]
+            Self::Published(..) => true,
         }
     }
 
@@ -1681,6 +1806,7 @@ impl PublishedSpaceRecords {
             body,
             EncodeTarget::Published(self.generation(), keys, lexical),
         )?;
+        refile_session_memory(&txn, body.memory_id).map_err(transient)?;
         db.bump_next_lsn_in_txn(&txn, lsn.raw())?;
         txn.commit().map_err(transient)?;
         Ok(receipt)
@@ -1816,6 +1942,7 @@ impl PublishedSpaceRecords {
                                     body,
                                     EncodeTarget::Published(self.generation(), keys, lexical),
                                 )?;
+                                refile_session_memory(&txn, body.memory_id).map_err(transient)?;
                                 receipts.push(receipt);
                             }
                             _ => {
@@ -1832,17 +1959,23 @@ impl PublishedSpaceRecords {
                             member.created_at_unix_nanos(),
                             payload,
                         )?;
-                        let hard = matches!(payload.mode, ForgetMode::Hard);
-                        if let Some(transition) = SpaceForgetTransition::of(prior, hard) {
-                            apply_space_forget_cascade(
-                                &txn,
-                                forget_scope(payload),
-                                payload.memory_id,
-                                transition,
-                                member.created_at_unix_nanos(),
-                            )
-                            .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+                        cascade_space_forget(&txn, payload, prior, member.created_at_unix_nanos())?;
+                    }
+                    SpaceTransactionOperationPayload::ForgetSession {
+                        namespace_id,
+                        space_id,
+                        session_id,
+                        mode,
+                        memories,
+                    } => {
+                        SessionForget {
+                            namespace_id: *namespace_id,
+                            space_id: *space_id,
+                            session_id: *session_id,
+                            mode: *mode,
+                            memories,
                         }
+                        .apply(db, &txn, lsn.raw(), member)?;
                     }
                     SpaceTransactionOperationPayload::Restore(payload) => {
                         let restored = MetadataDb::apply_restore_in_txn(
@@ -1851,6 +1984,7 @@ impl PublishedSpaceRecords {
                             member.created_at_unix_nanos(),
                             payload,
                         )?;
+                        refile_session_memory(&txn, payload.memory_id).map_err(transient)?;
                         if restored {
                             revert_space_forget(
                                 &txn,
@@ -1898,6 +2032,97 @@ impl PublishedSpaceRecords {
         txn.commit().map_err(transient)?;
         Ok(receipts)
     }
+}
+
+/// One session FORGET member of a space transaction.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct SessionForget<'a> {
+    namespace_id: NamespaceId,
+    space_id: SpaceId,
+    session_id: SessionId,
+    mode: ForgetMode,
+    memories: &'a [MemoryId],
+}
+
+#[cfg(target_os = "linux")]
+impl SessionForget<'_> {
+    /// Forgets each listed memory that is active in `txn` and belongs to the
+    /// session in this space, with its FORGET cascade, and answers the
+    /// memories it forgot in list order. Any other listed memory is left as
+    /// it is. The member's request is answered by the transaction receipt,
+    /// not by a per-memory entry.
+    fn apply(
+        self,
+        db: &MetadataDb,
+        txn: &redb::WriteTransaction,
+        lsn: u64,
+        member: &SpaceTransactionOperation,
+    ) -> Result<Vec<MemoryId>, MetadataSinkError> {
+        let timestamp_ns = member.created_at_unix_nanos();
+        let mut forgotten = Vec::with_capacity(self.memories.len());
+        for &memory_id in self.memories {
+            if !self.selects(txn, memory_id)? {
+                continue;
+            }
+            let forget = ForgetPayload {
+                memory_id,
+                request_id: member.request_id(),
+                space_id: self.space_id,
+                namespace_id: self.namespace_id,
+                mode: self.mode,
+                reason: ForgetReason::ClientRequest,
+            };
+            let prior = db.forget_memory_in_txn(txn, lsn, timestamp_ns, &forget)?;
+            cascade_space_forget(txn, &forget, prior, timestamp_ns)?;
+            forgotten.push(memory_id);
+        }
+        Ok(forgotten)
+    }
+
+    /// Whether `memory_id` is an active memory of the session in this space.
+    fn selects(
+        self,
+        txn: &redb::WriteTransaction,
+        memory_id: MemoryId,
+    ) -> Result<bool, MetadataSinkError> {
+        let row = txn
+            .open_table(MEMORIES_TABLE)
+            .map_err(transient)?
+            .get(memory_id.to_be_bytes())
+            .map_err(transient)?
+            .map(|row| row.value());
+        Ok(row.is_some_and(|row| {
+            row.is_active()
+                && row.namespace_id == self.namespace_id.raw()
+                && row.space_id_bytes == <[u8; 16]>::from(self.space_id)
+                && row.session_id == self.session_id.raw()
+        }))
+    }
+}
+
+/// Files a forgotten memory's session entry by its new state and runs the
+/// FORGET cascade its transition calls for, in the FORGET's transaction.
+#[cfg(target_os = "linux")]
+pub fn cascade_space_forget(
+    txn: &redb::WriteTransaction,
+    payload: &ForgetPayload,
+    prior: SpaceMemoryState,
+    timestamp_ns: u64,
+) -> Result<(), MetadataSinkError> {
+    refile_session_memory(txn, payload.memory_id).map_err(transient)?;
+    let hard = payload.mode == ForgetMode::Hard;
+    if let Some(transition) = SpaceForgetTransition::of(prior, hard) {
+        apply_space_forget_cascade(
+            txn,
+            forget_scope(payload),
+            payload.memory_id,
+            transition,
+            timestamp_ns,
+        )
+        .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
+    }
+    Ok(())
 }
 
 impl MetadataDb {
@@ -2252,6 +2477,11 @@ impl MetadataDb {
         // This keyed upsert is the source of truth for pending extraction;
         // replaying the same WAL record therefore cannot duplicate work.
         crate::extraction_queue_enqueue(wtxn, memory_id, timestamp_ns).map_err(transient)?;
+        // A generation write's link promise is the same kind of keyed upsert,
+        // committed in this transaction so the ack never outlives its work row.
+        if target.derives_links() {
+            crate::link_queue_enqueue(wtxn, memory_id, timestamp_ns).map_err(transient)?;
+        }
 
         // Registry rows are created on first sight, and counts rise only
         // when the memory row comes into being in this transaction.
@@ -2423,7 +2653,25 @@ impl MetadataDb {
         Ok(())
     }
 
+    /// Tombstones `p`'s memory and records `p`'s request as answered.
     fn apply_forget_in_txn(
+        &self,
+        wtxn: &redb::WriteTransaction,
+        lsn: u64,
+        timestamp_ns: u64,
+        p: &ForgetPayload,
+    ) -> Result<SpaceMemoryState, MetadataSinkError> {
+        let prior = self.forget_memory_in_txn(wtxn, lsn, timestamp_ns, p)?;
+        let entry = forget_idempotency_entry(p.memory_id, timestamp_ns, lsn);
+        let mut t = wtxn.open_table(IDEMPOTENCY_TABLE).map_err(transient)?;
+        t.insert(&<[u8; 16]>::from(p.request_id), &entry)
+            .map_err(transient)?;
+        Ok(prior)
+    }
+
+    /// Tombstones `p`'s memory, when the record's scope owns it, and answers
+    /// its state before the FORGET. Writes no idempotency entry.
+    pub fn forget_memory_in_txn(
         &self,
         wtxn: &redb::WriteTransaction,
         lsn: u64,
@@ -2581,14 +2829,6 @@ impl MetadataDb {
                 }
                 memory_vector_pointer_remove(wtxn, p.memory_id).map_err(transient)?;
             }
-        }
-
-        // Idempotency entry.
-        {
-            let entry = forget_idempotency_entry(p.memory_id, timestamp_ns, lsn);
-            let mut t = wtxn.open_table(IDEMPOTENCY_TABLE).map_err(transient)?;
-            t.insert(&<[u8; 16]>::from(p.request_id), &entry)
-                .map_err(transient)?;
         }
 
         Ok(prior)
@@ -3114,6 +3354,479 @@ mod tests {
         let mut ledger = FingerprintLedger::default();
         ledger.fold(&read, identity, namespace, transaction, &effects, keys)?;
         ledger.verify(&read)
+    }
+
+    const SESSION_NS: NamespaceId = NamespaceId(1);
+
+    fn session_space() -> SpaceId {
+        SpaceId::from([1; 16])
+    }
+
+    fn session_db() -> (tempfile::TempDir, MetadataDb) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+        (dir, db)
+    }
+
+    fn seed_session_memory(db: &MetadataDb, space: SpaceId, slot: u64, session: u64) -> MemoryId {
+        let memory_id = MemoryId::pack(SESSION_NS.raw(), slot, 1);
+        let write = db.write_txn().unwrap();
+        crate::test_support::write_memory(&write, RowScope::new(SESSION_NS, space), memory_id)
+            .unwrap();
+        {
+            let mut rows = write.open_table(MEMORIES_TABLE).unwrap();
+            let mut row = rows.get(memory_id.to_be_bytes()).unwrap().unwrap().value();
+            row.session_id = session;
+            rows.insert(memory_id.to_be_bytes(), row).unwrap();
+        }
+        refile_session_memory(&write, memory_id).unwrap();
+        write.commit().unwrap();
+        memory_id
+    }
+
+    fn session_forget_member(
+        session: u64,
+        mode: ForgetMode,
+        memories: Vec<MemoryId>,
+        request: u8,
+    ) -> SpaceTransactionOperation {
+        SpaceTransactionOperation::forget_session(
+            SESSION_NS,
+            session_space(),
+            SessionId(session),
+            mode,
+            memories,
+            RequestId::from([request; 16]),
+            [request; 32],
+            1_700_000_000_000_000_100 + u64::from(request),
+        )
+        .unwrap()
+    }
+
+    fn apply_session_forget(
+        db: &MetadataDb,
+        lsn: u64,
+        member: &SpaceTransactionOperation,
+    ) -> Vec<MemoryId> {
+        let SpaceTransactionOperationPayload::ForgetSession {
+            namespace_id,
+            space_id,
+            session_id,
+            mode,
+            memories,
+        } = member.payload()
+        else {
+            panic!("expected a session FORGET member");
+        };
+        let write = db.write_txn().unwrap();
+        let forgotten = SessionForget {
+            namespace_id: *namespace_id,
+            space_id: *space_id,
+            session_id: *session_id,
+            mode: *mode,
+            memories,
+        }
+        .apply(db, &write, lsn, member)
+        .unwrap();
+        write.commit().unwrap();
+        forgotten
+    }
+
+    fn session_row(db: &MetadataDb, memory_id: MemoryId) -> MemoryMetadata {
+        db.read_txn()
+            .unwrap()
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(memory_id.to_be_bytes())
+            .unwrap()
+            .unwrap()
+            .value()
+    }
+
+    fn session_index(db: &MetadataDb, session: u64) -> Vec<MemoryId> {
+        crate::space_session_index::session_memories_first_n(
+            &db.read_txn().unwrap(),
+            SessionId(session),
+            1_000,
+        )
+        .unwrap()
+    }
+
+    fn stage_session_forget(db: &MetadataDb, session: u64, limit: u16) -> Vec<MemoryId> {
+        crate::space_session_index::select_session_forget(
+            &db.read_txn().unwrap(),
+            SessionId(session),
+            limit,
+        )
+        .unwrap()
+    }
+
+    fn restore_session_memory(db: &MetadataDb, memory_id: MemoryId, lsn: u64) -> bool {
+        let write = db.write_txn().unwrap();
+        let restored = MetadataDb::apply_restore_in_txn(
+            &write,
+            lsn,
+            1_700_000_000_000_000_900,
+            &RestorePayload {
+                memory_id,
+                request_id: RequestId::from([0x77; 16]),
+                space_id: session_space(),
+                namespace_id: SESSION_NS,
+            },
+        )
+        .unwrap();
+        refile_session_memory(&write, memory_id).unwrap();
+        write.commit().unwrap();
+        restored
+    }
+
+    #[test]
+    fn forget_session_replay_forgets_exactly_the_listed_set() {
+        let seed = |db: &MetadataDb| {
+            let mut session = Vec::new();
+            for slot in [4, 2, 5, 1, 3] {
+                session.push(seed_session_memory(db, session_space(), slot, 5));
+            }
+            session.sort();
+            (session, seed_session_memory(db, session_space(), 9, 6))
+        };
+        let (_live_dir, live) = session_db();
+        let (_replay_dir, replay) = session_db();
+        let (session, other) = seed(&live);
+        assert_eq!(seed(&replay), (session.clone(), other));
+
+        let listed = stage_session_forget(&live, 5, 3);
+        assert_eq!(listed, session[..3]);
+        let member = session_forget_member(5, ForgetMode::Soft, listed.clone(), 0x41);
+        // The session gains a memory below every listed one before the
+        // record applies, and again before the replay.
+        let gained = seed_session_memory(&live, session_space(), 0, 5);
+        assert_eq!(seed_session_memory(&replay, session_space(), 0, 5), gained);
+        assert_eq!(stage_session_forget(&live, 5, 3)[0], gained);
+
+        assert_eq!(apply_session_forget(&live, 20, &member), listed);
+        assert_eq!(apply_session_forget(&replay, 20, &member), listed);
+        for memory_id in session.iter().chain([&gained, &other]) {
+            assert_eq!(
+                session_row(&live, *memory_id),
+                session_row(&replay, *memory_id)
+            );
+        }
+        for memory_id in &listed {
+            assert!(!session_row(&live, *memory_id).is_active());
+        }
+        let mut remaining = vec![gained];
+        remaining.extend_from_slice(&session[3..]);
+        assert_eq!(session_index(&live, 5), remaining);
+        assert_eq!(session_index(&replay, 5), remaining);
+
+        let before = session_row(&live, listed[0]);
+        assert!(apply_session_forget(&live, 21, &member).is_empty());
+        assert_eq!(session_row(&live, listed[0]), before);
+        assert_eq!(session_index(&live, 5), remaining);
+        assert!(session_row(&live, other).is_active());
+        assert_eq!(session_index(&live, 6), vec![other]);
+    }
+
+    #[test]
+    fn forget_session_soft_is_revertible() {
+        let (_dir, db) = session_db();
+        let memories = [1, 2].map(|slot| seed_session_memory(&db, session_space(), slot, 5));
+        let member = session_forget_member(5, ForgetMode::Soft, memories.to_vec(), 0x43);
+        assert_eq!(apply_session_forget(&db, 30, &member), memories);
+        for memory_id in memories {
+            let row = session_row(&db, memory_id);
+            assert!(!row.is_active());
+            assert!(!row.is_hard_forgotten());
+            assert_eq!(
+                row.tombstoned_at_unix_nanos,
+                Some(member.created_at_unix_nanos())
+            );
+            assert_eq!(row.forgot_at_unix_nanos, None);
+        }
+        assert!(session_index(&db, 5).is_empty());
+
+        assert!(restore_session_memory(&db, memories[0], 31));
+        assert!(session_row(&db, memories[0]).is_active());
+        assert_eq!(session_index(&db, 5), vec![memories[0]]);
+        assert!(!session_row(&db, memories[1]).is_active());
+    }
+
+    #[test]
+    fn forget_session_hard_is_final() {
+        let (_dir, db) = session_db();
+        let memory_id = seed_session_memory(&db, session_space(), 1, 5);
+        let member = session_forget_member(5, ForgetMode::Hard, vec![memory_id], 0x44);
+        assert_eq!(apply_session_forget(&db, 40, &member), vec![memory_id]);
+        let row = session_row(&db, memory_id);
+        assert!(!row.is_active());
+        assert!(row.is_hard_forgotten());
+        assert_eq!(
+            row.forgot_at_unix_nanos,
+            Some(member.created_at_unix_nanos())
+        );
+
+        assert!(!restore_session_memory(&db, memory_id, 41));
+        assert!(!session_row(&db, memory_id).is_active());
+        assert!(session_index(&db, 5).is_empty());
+        assert!(apply_session_forget(&db, 42, &member).is_empty());
+    }
+
+    #[test]
+    fn forget_session_hard_leaves_a_soft_forgotten_listed_memory_as_it_is() {
+        let (_dir, db) = session_db();
+        let memory_id = seed_session_memory(&db, session_space(), 1, 5);
+        let soft = session_forget_member(5, ForgetMode::Soft, vec![memory_id], 0x46);
+        assert_eq!(apply_session_forget(&db, 43, &soft), vec![memory_id]);
+        let soft_row = session_row(&db, memory_id);
+        let hard = session_forget_member(5, ForgetMode::Hard, vec![memory_id], 0x47);
+        assert!(apply_session_forget(&db, 44, &hard).is_empty());
+        assert_eq!(session_row(&db, memory_id), soft_row);
+        assert!(!soft_row.is_hard_forgotten());
+    }
+
+    #[test]
+    fn forget_session_leaves_other_sessions_and_spaces() {
+        let (_dir, db) = session_db();
+        let target = seed_session_memory(&db, session_space(), 1, 5);
+        let sibling_session = seed_session_memory(&db, session_space(), 2, 6);
+        let foreign_space = seed_session_memory(&db, SpaceId::from([2; 16]), 3, 5);
+        let absent = MemoryId::pack(SESSION_NS.raw(), 4, 1);
+        let sibling_before = session_row(&db, sibling_session);
+        let foreign_before = session_row(&db, foreign_space);
+
+        let member = session_forget_member(
+            5,
+            ForgetMode::Hard,
+            vec![target, sibling_session, foreign_space, absent],
+            0x45,
+        );
+        assert_eq!(apply_session_forget(&db, 50, &member), vec![target]);
+        assert!(!session_row(&db, target).is_active());
+        assert_eq!(session_row(&db, sibling_session), sibling_before);
+        assert_eq!(session_row(&db, foreign_space), foreign_before);
+        assert_eq!(session_index(&db, 6), vec![sibling_session]);
+        let read = db.read_txn().unwrap();
+        assert!(read
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(absent.to_be_bytes())
+            .unwrap()
+            .is_none());
+        let idempotency = read.open_table(IDEMPOTENCY_TABLE).unwrap();
+        assert!(idempotency
+            .get(&<[u8; 16]>::from(member.request_id()))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn forget_session_repair_effects_follow_the_listed_memories_exactly() {
+        let (namespace, space, identity) = fingerprint_test_identity();
+        let memory_id = MemoryId::pack(namespace.raw(), 1, 1);
+        let unlisted = MemoryId::pack(namespace.raw(), 2, 1);
+        let body = fingerprint_test_body(memory_id, namespace, space, 23, [24; 32]);
+        let session_forget = |session: SessionId, mode, memories, request: u8| {
+            SpaceTransactionOperation::forget_session(
+                namespace,
+                space,
+                session,
+                mode,
+                memories,
+                RequestId::from([request; 16]),
+                [request; 32],
+                100 + u64::from(request),
+            )
+            .unwrap()
+        };
+        let listed =
+            |mode, request| session_forget(body.session_id, mode, vec![memory_id], request);
+        let effects = |members| {
+            let transaction = fingerprint_test_transaction(identity, members);
+            project_space_transaction(Lsn(1), &transaction, identity, namespace).unwrap()
+        };
+        let forgotten = |members| effects(members).forgotten.get(&memory_id).copied();
+        let encode = || fingerprint_test_encode(identity, body.clone());
+
+        assert_eq!(
+            forgotten(vec![encode(), listed(ForgetMode::Soft, 30)]),
+            Some((130, None))
+        );
+        assert_eq!(
+            forgotten(vec![encode(), listed(ForgetMode::Hard, 30)]),
+            Some((130, Some(130)))
+        );
+        // A listed memory that is no longer active is left as it is.
+        assert_eq!(
+            forgotten(vec![
+                encode(),
+                listed(ForgetMode::Soft, 30),
+                listed(ForgetMode::Hard, 31),
+            ]),
+            Some((130, None))
+        );
+        assert_eq!(
+            forgotten(vec![
+                encode(),
+                fingerprint_test_forget(memory_id, namespace, space, 29, ForgetMode::Soft),
+                listed(ForgetMode::Hard, 30),
+            ]),
+            Some((129, None))
+        );
+        assert_eq!(
+            forgotten(vec![
+                encode(),
+                listed(ForgetMode::Hard, 30),
+                fingerprint_test_forget(memory_id, namespace, space, 32, ForgetMode::Soft),
+            ]),
+            Some((132, Some(130)))
+        );
+        assert_eq!(
+            forgotten(vec![
+                encode(),
+                listed(ForgetMode::Soft, 30),
+                SpaceTransactionOperation::restore(
+                    RestorePayload {
+                        memory_id,
+                        request_id: RequestId::from([31; 16]),
+                        space_id: space,
+                        namespace_id: namespace,
+                    },
+                    [31; 32],
+                    131,
+                )
+                .unwrap(),
+                listed(ForgetMode::Hard, 32),
+            ]),
+            Some((132, Some(132)))
+        );
+        // Another session, or a list without the memory, leaves it live.
+        assert_eq!(
+            forgotten(vec![
+                encode(),
+                session_forget(SessionId(9), ForgetMode::Hard, vec![memory_id], 33),
+            ]),
+            None
+        );
+        let unlisted_effects = effects(vec![
+            encode(),
+            session_forget(body.session_id, ForgetMode::Hard, vec![unlisted], 34),
+        ]);
+        assert_eq!(unlisted_effects.forgotten.get(&memory_id), None);
+        assert!(unlisted_effects.encode_survives(memory_id));
+        assert_eq!(
+            unlisted_effects.session_listed.get(&unlisted),
+            Some(&body.session_id)
+        );
+        assert!(!effects(vec![encode(), listed(ForgetMode::Hard, 35)]).encode_survives(memory_id));
+    }
+
+    #[test]
+    fn forget_session_repair_requires_listed_memories_outside_the_range_inactive() {
+        let (_dir, db) = session_db();
+        let target = seed_session_memory(&db, session_space(), 1, 5);
+        let sibling = seed_session_memory(&db, session_space(), 2, 6);
+        let identity = SpaceIdentity::new(
+            NamespaceUuid::from_bytes([2; 16]),
+            session_space(),
+            uuid::Uuid::from_bytes([3; 16]),
+        )
+        .unwrap();
+        let listed: HashMap<MemoryId, SessionId> =
+            [(target, SessionId(5)), (sibling, SessionId(5))]
+                .into_iter()
+                .collect();
+        let session_transaction = |members| {
+            SpaceTransactionPayload::new_group(
+                identity,
+                TxnId(uuid::Uuid::from_bytes([22; 16])),
+                1_800_000_000_000_000_000,
+                members,
+            )
+            .unwrap()
+        };
+        let verify = |db: &MetadataDb| {
+            verify_session_listed_forgets(&db.read_txn().unwrap(), SESSION_NS, identity, &listed)
+        };
+        assert!(matches!(verify(&db), Err(MetadataSinkError::Corruption(_))));
+        let member = session_forget_member(5, ForgetMode::Soft, vec![target, sibling], 0x48);
+        assert_eq!(apply_session_forget(&db, 60, &member), vec![target]);
+        verify(&db).unwrap();
+        assert!(session_row(&db, sibling).is_active());
+
+        let mut effects = SpaceTransactionEffects::new(identity, SESSION_NS);
+        effects
+            .fold(Lsn(2), &session_transaction(vec![member]))
+            .unwrap();
+        assert_eq!(effects.session_listed, listed);
+        let restore = SpaceTransactionOperation::restore(
+            RestorePayload {
+                memory_id: target,
+                request_id: RequestId::from([0x49; 16]),
+                space_id: session_space(),
+                namespace_id: SESSION_NS,
+            },
+            [0x49; 32],
+            1_700_000_000_000_000_200,
+        )
+        .unwrap();
+        effects
+            .fold(Lsn(3), &session_transaction(vec![restore]))
+            .unwrap();
+        assert_eq!(effects.session_listed.get(&target), None);
+    }
+
+    #[test]
+    fn forget_session_repair_fingerprints_require_the_removed_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("memory.redb")).unwrap();
+        let (namespace, space, identity) = fingerprint_test_identity();
+        let memory_id = MemoryId::pack(namespace.raw(), 1, 1);
+        let keys = InMemoryEntityKeys::new([22; 32]);
+        let body = fingerprint_test_body(memory_id, namespace, space, 23, [24; 32]);
+        let (key, _) = seed_fingerprint_test_row(&db, &body, &keys);
+        let session_forget = |session: SessionId, request: u8| {
+            SpaceTransactionOperation::forget_session(
+                namespace,
+                space,
+                session,
+                ForgetMode::Soft,
+                vec![memory_id],
+                RequestId::from([request; 16]),
+                [request; 32],
+                100 + u64::from(request),
+            )
+            .unwrap()
+        };
+        let member = session_forget(body.session_id, 34);
+        let encode = || fingerprint_test_encode(identity, body.clone());
+        let transaction = fingerprint_test_transaction(identity, vec![encode(), member]);
+        let other_session = fingerprint_test_transaction(
+            identity,
+            vec![encode(), session_forget(SessionId(9), 35)],
+        );
+        {
+            let write = db.write_txn().unwrap();
+            refile_session_memory(&write, memory_id).unwrap();
+            write.commit().unwrap();
+        }
+        assert!(forget_fingerprint_entry(&db, &key).is_some());
+        assert!(matches!(
+            verify_fingerprint_test(&db, namespace, identity, &transaction, Some(&keys)),
+            Err(MetadataSinkError::Corruption(_))
+        ));
+        verify_fingerprint_test(&db, namespace, identity, &other_session, Some(&keys)).unwrap();
+
+        assert_eq!(
+            apply_session_forget(&db, 2, &transaction.members()[1]),
+            vec![memory_id]
+        );
+        assert_eq!(forget_fingerprint_entry(&db, &key), None);
+        verify_fingerprint_test(&db, namespace, identity, &transaction, Some(&keys)).unwrap();
+        assert!(matches!(
+            verify_fingerprint_test(&db, namespace, identity, &other_session, Some(&keys)),
+            Err(MetadataSinkError::Corruption(_))
+        ));
     }
 
     #[test]

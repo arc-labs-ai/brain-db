@@ -551,3 +551,101 @@ fn the_purge_helper_removes_a_forgotten_memorys_row() {
         "a forgotten memory is never counted"
     );
 }
+
+/// A store no usage batch has reached reads no row, an empty page and no
+/// receipt.
+#[test]
+fn a_fresh_store_reads_no_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+    let namespace = NamespaceId::from(7);
+    let space = SpaceId::new();
+    let identity =
+        SpaceIdentity::new(NamespaceUuid::allocate(), space, uuid::Uuid::now_v7()).unwrap();
+    let scope = RowScope::new(namespace, space);
+    let rtxn = db.read_txn().unwrap();
+    let memory = MemoryId::pack(namespace.raw(), 1, 1);
+    assert_eq!(usage_of(&rtxn, scope, memory).unwrap(), None);
+    assert!(usage_rows(&rtxn, scope, None, 8).unwrap().is_empty());
+    assert!(
+        read_space_usage_receipt(&rtxn, identity, namespace, RequestId::from([1; 16]))
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A sibling space of the fixture's namespace, sharing its store.
+struct Sibling {
+    identity: SpaceIdentity,
+    scope: RowScope,
+}
+
+impl Fixture {
+    fn sibling(&self) -> Sibling {
+        let space = SpaceId::new();
+        Sibling {
+            identity: SpaceIdentity::new(NamespaceUuid::allocate(), space, uuid::Uuid::now_v7())
+                .unwrap(),
+            scope: RowScope::new(self.namespace, space),
+        }
+    }
+
+    /// Writes an active memory at `slot` into `sibling`'s space and counts
+    /// one use of it under request id `id`.
+    fn sibling_use(&self, sibling: &Sibling, slot: u64, id: u8, lsn: u64) -> MemoryId {
+        let wtxn = self.db.write_txn().unwrap();
+        let memory =
+            crate::test_support::write_memory(&wtxn, sibling.scope, self.memory(slot)).unwrap();
+        wtxn.commit().unwrap();
+        let target = UsageTarget {
+            identity: sibling.identity,
+            namespace: self.namespace,
+            at_unix_nanos: T0,
+        };
+        let batch = SpaceUsageBatch::feedback(
+            target,
+            RequestId::from([id; 16]),
+            [id.wrapping_add(100); 32],
+            &[UsageFeedback {
+                memory,
+                verdict: UsageVerdict::Used,
+            }],
+        )
+        .unwrap();
+        let outcome = self.commit(&batch, lsn).unwrap();
+        assert!(matches!(outcome, SpaceUsageOutcome::Applied(_)));
+        memory
+    }
+}
+
+/// Two spaces of one namespace may use the same request id: each batch is
+/// counted in its own space and answered from its own receipt.
+#[test]
+fn a_request_id_is_scoped_to_its_space() {
+    let fx = fixture();
+    let [mine] = fx.seed(&[1])[..] else {
+        unreachable!()
+    };
+    fx.commit(&fx.feedback(1, 1, &[(mine, UsageVerdict::Used)]), 10)
+        .unwrap();
+    let sibling = fx.sibling();
+    let theirs = fx.sibling_use(&sibling, 2, 1, 11);
+
+    let rtxn = fx.db.read_txn().unwrap();
+    let request_id = RequestId::from([1; 16]);
+    let own = read_space_usage_receipt(&rtxn, fx.identity, fx.namespace, request_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(own.lsn(), Lsn(10));
+    let other = read_space_usage_receipt(&rtxn, sibling.identity, fx.namespace, request_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(other.lsn(), Lsn(11));
+    assert_eq!(
+        usage_of(&rtxn, sibling.scope, theirs)
+            .unwrap()
+            .unwrap()
+            .used,
+        1
+    );
+}

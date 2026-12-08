@@ -18,7 +18,7 @@ use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 use crate::tables::scope::RowScope;
 use crate::tables::statement::{StatementMetadata, STATEMENTS_TABLE};
 
-use super::crud::{
+use super::row_write::{
     flip_by_subject_to_noncurrent, insert_new_statement, recompute_confidence_from_evidence,
     validate_statement_shape,
 };

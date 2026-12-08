@@ -162,45 +162,6 @@ pub fn remove_all_entity_trigrams(
 // redb reads.
 // ---------------------------------------------------------------------------
 
-/// All EntityIds whose trigram set contains `trigram` under
-/// `(scope, type_id)`. Range-scans the multi-value index at prefix
-/// `(namespace, space, type_id, trigram, *)`.
-pub fn lookup_candidates_by_trigram(
-    rtxn: &ReadTransaction,
-    scope: RowScope,
-    type_id: EntityTypeId,
-    trigram: [u8; 3],
-) -> Result<Vec<EntityId>, TrigramOpError> {
-    let t = rtxn.open_table(ENTITY_TRIGRAMS_TABLE)?;
-    let lo = (
-        scope.namespace_id,
-        scope.space_id_bytes,
-        type_id.raw(),
-        trigram,
-        [0u8; 16],
-    );
-    let hi = (
-        scope.namespace_id,
-        scope.space_id_bytes,
-        type_id.raw(),
-        trigram,
-        [0xFFu8; 16],
-    );
-    let mut out = Vec::new();
-    for entry in t.range(lo..=hi)? {
-        let (k, _) = entry?;
-        let (k_ns, k_space, k_type, k_tg, k_id) = k.value();
-        if k_ns == scope.namespace_id
-            && k_space == scope.space_id_bytes
-            && k_type == type_id.raw()
-            && k_tg == trigram
-        {
-            out.push(EntityId::from(k_id));
-        }
-    }
-    Ok(out)
-}
-
 /// The caps on one trigram candidate search. Every search reads at most
 /// `query_trigrams × (postings_per_trigram + 1)` index rows and returns at
 /// most `candidates` entities, whatever the size of the space.
@@ -330,6 +291,33 @@ pub fn bounded_candidates(
     query_normalized: &str,
     bounds: TrigramBounds,
 ) -> Result<TrigramCandidates, TrigramOpError> {
+    let t = rtxn.open_table(ENTITY_TRIGRAMS_TABLE)?;
+    search(&t, scope, type_id, query_normalized, bounds)
+}
+
+/// [`bounded_candidates`] inside a write transaction, so a resolve and the
+/// writes it leads to commit atomically. Same caps, same result.
+pub fn bounded_candidates_wtxn(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    type_id: EntityTypeId,
+    query_normalized: &str,
+    bounds: TrigramBounds,
+) -> Result<TrigramCandidates, TrigramOpError> {
+    let t = wtxn.open_table(ENTITY_TRIGRAMS_TABLE)?;
+    search(&t, scope, type_id, query_normalized, bounds)
+}
+
+fn search<T>(
+    t: &T,
+    scope: RowScope,
+    type_id: EntityTypeId,
+    query_normalized: &str,
+    bounds: TrigramBounds,
+) -> Result<TrigramCandidates, TrigramOpError>
+where
+    T: ReadableTable<(u32, [u8; 16], u32, [u8; 3], [u8; 16]), ()>,
+{
     let mut query: Vec<[u8; 3]> = extract_trigrams(query_normalized).into_iter().collect();
     query.sort_unstable();
     query.truncate(bounds.query_trigrams);
@@ -340,7 +328,6 @@ pub fn bounded_candidates(
     if query.is_empty() {
         return Ok(out);
     }
-    let t = rtxn.open_table(ENTITY_TRIGRAMS_TABLE)?;
     let mut matches: HashMap<EntityId, u16> = HashMap::new();
     let mut postings: Vec<EntityId> = Vec::with_capacity(bounds.postings_per_trigram + 1);
     for tg in query {
@@ -489,11 +476,11 @@ mod tests {
     // ----- redb integration --------------------------------------------
 
     #[test]
-    fn index_then_lookup_round_trips() {
+    fn index_then_search_round_trips() {
         let dir = TempDir::new().unwrap();
         let db = fresh_db(&dir);
         let id = EntityId::new();
-        let trigrams: HashSet<[u8; 3]> = [*b"pri", *b"riy", *b"iya"].into_iter().collect();
+        let trigrams = extract_trigrams("priya");
 
         let s = test_scope();
         let wtxn = db.write_txn().unwrap();
@@ -501,10 +488,45 @@ mod tests {
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
-        for tg in &trigrams {
-            let ids = lookup_candidates_by_trigram(&rtxn, s, EntityType::PERSON_ID, *tg).unwrap();
-            assert_eq!(ids, vec![id]);
-        }
+        let found = bounded_candidates(
+            &rtxn,
+            s,
+            EntityType::PERSON_ID,
+            "priya",
+            TrigramBounds::DEFAULT,
+        )
+        .unwrap();
+        let n = u16::try_from(trigrams.len()).unwrap();
+        assert_eq!(found.candidates(), &[(id, n)]);
+    }
+
+    #[test]
+    fn write_txn_search_matches_read_txn_search() {
+        let dir = TempDir::new().unwrap();
+        let db = fresh_db(&dir);
+        seed(&db, 3, "priya nair");
+        seed(&db, 2, "paris");
+        let rtxn = db.read_txn().unwrap();
+        let read = bounded_candidates(
+            &rtxn,
+            test_scope(),
+            EntityType::PERSON_ID,
+            "priya",
+            TrigramBounds::DEFAULT,
+        )
+        .unwrap();
+        drop(rtxn);
+        let wtxn = db.write_txn().unwrap();
+        let write = bounded_candidates_wtxn(
+            &wtxn,
+            test_scope(),
+            EntityType::PERSON_ID,
+            "priya",
+            TrigramBounds::DEFAULT,
+        )
+        .unwrap();
+        assert_eq!(read.candidates().len(), 3);
+        assert_eq!(read, write);
     }
 
     #[test]
@@ -524,13 +546,8 @@ mod tests {
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
-        for tg in &trigrams {
-            assert!(
-                lookup_candidates_by_trigram(&rtxn, s, EntityType::PERSON_ID, *tg)
-                    .unwrap()
-                    .is_empty()
-            );
-        }
+        let t = rtxn.open_table(ENTITY_TRIGRAMS_TABLE).unwrap();
+        assert!(t.iter().unwrap().next().is_none(), "every row removed");
     }
 
     #[test]
@@ -625,7 +642,7 @@ mod tests {
     }
 
     #[test]
-    fn lookup_filters_by_type_id() {
+    fn search_filters_by_type_id() {
         let dir = TempDir::new().unwrap();
         let db = fresh_db(&dir);
 
@@ -649,8 +666,7 @@ mod tests {
 
         let person = EntityId::new();
         let project = EntityId::new();
-        let tg = *b"pri";
-        let trigrams: HashSet<[u8; 3]> = [tg].into_iter().collect();
+        let trigrams = extract_trigrams("priya");
 
         let s = test_scope();
         let wtxn = db.write_txn().unwrap();
@@ -659,10 +675,9 @@ mod tests {
         wtxn.commit().unwrap();
 
         let rtxn = db.read_txn().unwrap();
-        let person_cands =
-            lookup_candidates_by_trigram(&rtxn, s, EntityType::PERSON_ID, tg).unwrap();
-        assert_eq!(person_cands, vec![person]);
-        let project_cands = lookup_candidates_by_trigram(&rtxn, s, EntityTypeId(7), tg).unwrap();
-        assert_eq!(project_cands, vec![project]);
+        let person_cands = candidates_for_query(&rtxn, s, EntityType::PERSON_ID, "priya").unwrap();
+        assert_eq!(person_cands, [person].into_iter().collect::<HashSet<_>>());
+        let project_cands = candidates_for_query(&rtxn, s, EntityTypeId(7), "priya").unwrap();
+        assert_eq!(project_cands, [project].into_iter().collect::<HashSet<_>>());
     }
 }

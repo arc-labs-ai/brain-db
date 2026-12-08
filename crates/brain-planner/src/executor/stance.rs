@@ -344,10 +344,9 @@ pub fn classify(observation: &Profile, candidate_text: &str, sim: f32) -> Stance
 /// One memory's text, opened under its own subject's data key.
 ///
 /// `Ok(None)` is a memory with no text, or with an empty one. A text that
-/// exists and does not open is an error: it used to be the same `None` a
-/// missing row gave, and a destroyed subject key reading as "no text" is how
-/// a sealed class comes to look like an absent one.
-pub(crate) fn memory_text(
+/// exists and does not open is an error, so a memory whose subject key was
+/// destroyed never reads as one with no text.
+pub fn memory_text(
     texts: &TextReader<'_>,
     id: MemoryId,
 ) -> Result<Option<String>, MemoryPayloadError> {
@@ -357,11 +356,7 @@ pub(crate) fn memory_text(
 /// When the memory's event happened (`occurred_at`, falling back to the
 /// record time) — the recency axis for stale-vs-current. `None` when the
 /// row is missing or outside `scope`.
-pub(crate) fn memory_time(
-    rtxn: &redb::ReadTransaction,
-    scope: RowScope,
-    id: MemoryId,
-) -> Option<u64> {
+pub fn memory_time(rtxn: &redb::ReadTransaction, scope: RowScope, id: MemoryId) -> Option<u64> {
     let table = rtxn.open_table(MEMORIES_TABLE).ok()?;
     let guard = table.get(id.to_be_bytes()).ok()??;
     let row = guard.value();

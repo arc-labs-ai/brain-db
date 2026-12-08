@@ -11,8 +11,10 @@
 //!   `0x23..=0x25` are the three currency-moving statement operations
 //!   (§6c): resolve-conflict, retroactive invalidation and re-tier.
 //! - **0x60..=0x63** — registry kinds (space / session), also opaque-bodied.
-//! - **0x64..=0x6D** — typed memory lifecycle and space generation records.
-//!   `0x6B..=0x6D` are the space edit, schema and usage requests.
+//! - **0x64..=0x6F** — typed memory lifecycle and space generation records.
+//!   `0x6B..=0x6D` are the space edit, schema and usage requests; `0x6E`
+//!   retires one space generation; `0x6F` erases one subject from one space
+//!   generation.
 //! - **128..** — reserved for v2+ (incompatible format).
 //!
 //! opaque-body bodies are treated as opaque `Vec<u8>` payloads by
@@ -126,6 +128,12 @@ pub enum WalRecordKind {
     SpaceSchema = 0x6C,
     /// One batch of usage feedback on a space's memories, scoped to one physical generation.
     SpaceUsage = 0x6D,
+    /// The retirement of one physical generation of a space: once synced, the generation's keys,
+    /// placement and files are destroyed.
+    SpaceRetire = 0x6E,
+    /// The erasure of one subject from one physical generation of a space: once synced, the
+    /// subject's keys in that generation are destroyed and its rows are swept.
+    SpaceSubjectErase = 0x6F,
 }
 
 impl WalRecordKind {
@@ -182,6 +190,8 @@ impl WalRecordKind {
             0x6B => Self::SpaceEdit,
             0x6C => Self::SpaceSchema,
             0x6D => Self::SpaceUsage,
+            0x6E => Self::SpaceRetire,
+            0x6F => Self::SpaceSubjectErase,
             _ => return None,
         })
     }
@@ -254,6 +264,8 @@ pub const ALL_KINDS: &[WalRecordKind] = &[
     WalRecordKind::SpaceEdit,
     WalRecordKind::SpaceSchema,
     WalRecordKind::SpaceUsage,
+    WalRecordKind::SpaceRetire,
+    WalRecordKind::SpaceSubjectErase,
 ];
 
 #[cfg(test)]
@@ -313,6 +325,8 @@ mod tests {
         assert_eq!(WalRecordKind::SpaceEdit.as_u8(), 0x6B);
         assert_eq!(WalRecordKind::SpaceSchema.as_u8(), 0x6C);
         assert_eq!(WalRecordKind::SpaceUsage.as_u8(), 0x6D);
+        assert_eq!(WalRecordKind::SpaceRetire.as_u8(), 0x6E);
+        assert_eq!(WalRecordKind::SpaceSubjectErase.as_u8(), 0x6F);
     }
 
     #[test]
@@ -331,7 +345,7 @@ mod tests {
         assert_eq!(WalRecordKind::from_u8(0x26), None);
         assert_eq!(WalRecordKind::from_u8(0x41), None); // extractor toggle removed
         assert_eq!(WalRecordKind::from_u8(0x52), None); // beyond 0x51 stage-completed
-        assert_eq!(WalRecordKind::from_u8(0x6E), None); // first past the space kinds
+        assert_eq!(WalRecordKind::from_u8(0x70), None); // first past the space kinds
         assert_eq!(WalRecordKind::from_u8(0x7F), None);
         assert_eq!(WalRecordKind::from_u8(128), None); // reserved for v2+
         assert_eq!(WalRecordKind::from_u8(255), None);
@@ -344,8 +358,8 @@ mod tests {
         let seen: std::collections::HashSet<u8> = ALL_KINDS.iter().map(|k| k.as_u8()).collect();
         assert_eq!(
             seen.len(),
-            46,
-            "14 substrate + 18 graph + 4 registry + 10 typed memory and space kinds"
+            48,
+            "14 substrate + 18 graph + 4 registry + 12 typed memory and space kinds"
         );
         for v in [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
             assert!(
@@ -356,7 +370,7 @@ mod tests {
         for v in [
             0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x30, 0x31,
             0x32, 0x40, 0x50, 0x51, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
-            0x6A, 0x6B, 0x6C, 0x6D,
+            0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F,
         ] {
             assert!(
                 seen.contains(&v),
@@ -378,6 +392,8 @@ mod tests {
             WalRecordKind::SpaceEdit,
             WalRecordKind::SpaceSchema,
             WalRecordKind::SpaceUsage,
+            WalRecordKind::SpaceRetire,
+            WalRecordKind::SpaceSubjectErase,
         ] {
             assert!(!k.has_opaque_body(), "{k:?} should not have opaque body");
         }

@@ -65,7 +65,7 @@ pub fn method_not_allowed(allow: &str) -> Response<ResponseBody> {
 /// Escape `s` for a JSON string literal: the two structural characters
 /// (`"`, `\`) and the control characters JSON forbids unescaped, so an
 /// arbitrary error `Display` cannot break the document.
-pub(crate) fn json_escape(s: &str) -> String {
+pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     for c in s.chars() {
         match c {

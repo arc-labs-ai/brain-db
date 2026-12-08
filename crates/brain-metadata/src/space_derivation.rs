@@ -13,8 +13,8 @@ use brain_storage::{wal::Lsn, SpaceIdentity};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 use crate::entity::ops::{
-    entity_get_inside_wtxn, entity_identity_get_inside_wtxn, entity_resolve_or_create,
-    EntityOpError, MentionWrite,
+    entity_get_inside_wtxn, entity_identity_get_inside_wtxn, entity_mention_record,
+    entity_resolve_or_create, normalize_name, EntityOpError, MentionWrite,
 };
 use crate::entity::types::entity_type_lookup;
 use crate::extraction::queue::{extraction_queue_remove, ExtractionQueueError};
@@ -23,6 +23,8 @@ use crate::relation::types::{
     relation_type_intern_or_get, relation_type_system_declared, RelationTypeOpError,
 };
 use crate::schema::predicate::{predicate_intern_or_get, PredicateOpError};
+use crate::space_edit::{EntitySpelling, ENTITY_SPELLINGS_MAX, ENTITY_SPELLING_MAX_BYTES};
+use crate::space_entity_vectors::entity_embed_enqueue;
 use crate::statement::{pack_evidence_ids, statement_create, StatementOpError};
 use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 use crate::tables::edge::{
@@ -62,7 +64,7 @@ const RECEIPTS: TableDefinition<[u8; 17], &[u8]> =
 const RECEIPT_TAG: [u8; 4] = *b"BDRV";
 const RECEIPT_LEN: usize = 4 + 16 + 16 + 16 + 4 + 17 + 32 + 32 + 8 + 16 + 1;
 const BODY_PURPOSE: &str = "brain:space-derivation:v1";
-const BODY_VERSION: u8 = 1;
+const BODY_VERSION: u8 = 2;
 const DIGEST_DOMAIN: &[u8] = b"brain:space-derivation-digest:v1";
 /// The entity type no declared type uses; it separates receipt digests from
 /// entity name tags under the same tag key.
@@ -113,8 +115,13 @@ pub enum SpaceDerivationInvalid {
     ZeroDigest,
     #[error("extraction memory id must be non-nil")]
     NilMemory,
-    #[error("entities, relations and entity statements require a non-nil subject")]
+    #[error("extracted entities, relations and entity statements require a non-nil subject")]
     SubjectRequired,
+    #[error(
+        "aliases: at most {ENTITY_SPELLINGS_MAX}, each non-blank and at most \
+         {ENTITY_SPELLING_MAX_BYTES} bytes"
+    )]
+    Aliases,
     #[error("evidence count is invalid for the derivation origin")]
     EvidenceCount,
     #[error("evidence memory {:032x} is not an active memory of this space", .0.raw())]
@@ -244,6 +251,7 @@ pub struct DerivedEntity {
     id: EntityId,
     entity_type: QualifiedName,
     spelling: String,
+    aliases: Vec<String>,
     attributes: Vec<u8>,
     confidence: f32,
 }
@@ -263,9 +271,33 @@ impl DerivedEntity {
             id,
             entity_type,
             spelling,
+            aliases: Vec::new(),
             attributes,
             confidence,
         })
+    }
+
+    /// The entity's further spellings: at most [`ENTITY_SPELLINGS_MAX`], each
+    /// non-blank and at most [`ENTITY_SPELLING_MAX_BYTES`]. Spellings equal once
+    /// normalized, to each other or to the entity's own spelling, are kept once.
+    pub fn with_aliases(mut self, aliases: Vec<String>) -> Result<Self, SpaceDerivationInvalid> {
+        if aliases.len() > ENTITY_SPELLINGS_MAX {
+            return Err(SpaceDerivationInvalid::Aliases);
+        }
+        let mut seen = HashSet::with_capacity(aliases.len() + 1);
+        seen.insert(normalize_name(&self.spelling));
+        let mut kept = Vec::with_capacity(aliases.len());
+        for alias in aliases {
+            let alias = EntitySpelling::new(alias)
+                .map_err(|_| SpaceDerivationInvalid::Aliases)?
+                .as_str()
+                .to_owned();
+            if seen.insert(normalize_name(&alias)) {
+                kept.push(alias);
+            }
+        }
+        self.aliases = kept;
+        Ok(self)
     }
 
     pub fn id(&self) -> EntityId {
@@ -276,6 +308,9 @@ impl DerivedEntity {
     }
     pub fn spelling(&self) -> &str {
         &self.spelling
+    }
+    pub fn aliases(&self) -> &[String] {
+        &self.aliases
     }
     pub fn attributes(&self) -> &[u8] {
         &self.attributes
@@ -633,7 +668,13 @@ impl SpaceDerivation {
                 require_text(reason)?;
             }
             DerivationSettlement::Graph(graph) => {
-                if subject.is_none() && graph.has_entity_nodes() {
+                // A requested entity without a subject is the space's own name,
+                // sealed under the space payload key; every other entity node
+                // belongs to the subject whose data it came from.
+                if subject.is_none()
+                    && graph.has_entity_nodes()
+                    && (extraction || !graph.relations.is_empty())
+                {
                     return Err(SpaceDerivationInvalid::SubjectRequired);
                 }
                 let memory_node = graph
@@ -956,6 +997,11 @@ pub fn apply_space_derivation_in_txn(
             apply_graph(txn, derivation, graph, keys, lsn, scope, source)?
         }
     };
+    // Every resolved entity without a vector waits for one; a merged or
+    // tombstoned entity never does.
+    for entity in &rows.entities {
+        entity_embed_enqueue(txn, *entity, derivation.derived_at_unix_nanos)?;
+    }
     if let Some((memory_id, _)) = source {
         extraction_queue_remove(txn, memory_id)?;
     }
@@ -1017,32 +1063,50 @@ fn apply_graph(
     let mut counts = DerivedCounts::default();
 
     let mut entities = Vec::with_capacity(graph.entities.len());
-    if let Some(subject) = derivation.subject {
-        for entity in &graph.entities {
-            let entity_type = entity_type_id(txn, scope, &entity.entity_type, source.is_some())?;
-            let payload = if entity.attributes.is_empty() {
-                MentionPayload::named(entity.spelling.clone())
-            } else {
-                MentionPayload::new(
-                    entity.spelling.clone(),
-                    AttributeIntent::Set(entity.attributes.clone()),
-                )
-            };
-            let mention = MentionWrite {
-                subject: Some(subject),
-                session: derivation.session,
-                memory_id: source.map_or(NO_CITING_MEMORY, |(id, _)| id),
-                recorded_at_unix_nanos: at,
-                payload,
-            };
-            let id = entity_resolve_or_create(txn, keys, scope, entity.id, entity_type, &mention)?;
-            if let Some((memory_id, _)) = source {
-                link_mention(txn, memory_id, id, entity.confidence, at)?;
-            }
-            entities.push(id);
-            counts.entities += 1;
-            counts.mentions += 1;
+    for entity in &graph.entities {
+        let entity_type = entity_type_id(txn, scope, &entity.entity_type, source.is_some())?;
+        let payload = if entity.attributes.is_empty() {
+            MentionPayload::named(entity.spelling.clone())
+        } else {
+            MentionPayload::new(
+                entity.spelling.clone(),
+                AttributeIntent::Set(entity.attributes.clone()),
+            )
+        };
+        let mention = |payload, recorded_at_unix_nanos| MentionWrite {
+            subject: derivation.subject,
+            session: derivation.session,
+            memory_id: source.map_or(NO_CITING_MEMORY, |(id, _)| id),
+            recorded_at_unix_nanos,
+            payload,
+        };
+        let id = entity_resolve_or_create(
+            txn,
+            keys,
+            scope,
+            entity.id,
+            entity_type,
+            &mention(payload, at),
+        )?;
+        // Each alias is recorded after the name it aliases, so a new entity
+        // renders that name as its canonical one.
+        for (alias, after) in entity.aliases.iter().zip(1u64..) {
+            entity_mention_record(
+                txn,
+                keys,
+                id,
+                &mention(
+                    MentionPayload::named(alias.clone()),
+                    at.saturating_add(after),
+                ),
+            )?;
         }
+        if let Some((memory_id, _)) = source {
+            link_mention(txn, memory_id, id, entity.confidence, at)?;
+        }
+        entities.push(id);
+        counts.entities += 1;
+        counts.mentions += 1 + u32::try_from(entity.aliases.len()).unwrap_or(u32::MAX);
     }
     let node = |node: DerivedNode| match node {
         DerivedNode::Derived(ordinal) => entities[usize::from(ordinal)],
@@ -1504,6 +1568,10 @@ fn encode_body(session: SessionId, settlement: &DerivationSettlement) -> Vec<u8>
                 out.extend_from_slice(&e.id.to_bytes());
                 put_bytes(&mut out, e.entity_type.as_str().as_bytes());
                 put_bytes(&mut out, e.spelling.as_bytes());
+                put_len(&mut out, e.aliases.len());
+                for alias in &e.aliases {
+                    put_bytes(&mut out, alias.as_bytes());
+                }
                 put_bytes(&mut out, &e.attributes);
                 out.extend_from_slice(&e.confidence.to_bits().to_be_bytes());
             }
@@ -1598,15 +1666,16 @@ fn decode_body(bytes: &[u8]) -> Result<(SessionId, DerivationSettlement), SpaceD
                 let id = EntityId::from_bytes(r.array().ok_or_else(corrupt)?);
                 let entity_type = QualifiedName::parse(&r.string().ok_or_else(corrupt)?)?;
                 let spelling = r.string().ok_or_else(corrupt)?;
+                let mut aliases = Vec::new();
+                for _ in 0..r.len().ok_or_else(corrupt)? {
+                    aliases.push(r.string().ok_or_else(corrupt)?);
+                }
                 let attributes = r.bytes().ok_or_else(corrupt)?.to_vec();
                 let confidence = r.f32().ok_or_else(corrupt)?;
-                entities.push(DerivedEntity::new(
-                    id,
-                    entity_type,
-                    spelling,
-                    attributes,
-                    confidence,
-                )?);
+                entities.push(
+                    DerivedEntity::new(id, entity_type, spelling, attributes, confidence)?
+                        .with_aliases(aliases)?,
+                );
             }
             let mut statements = Vec::new();
             for _ in 0..r.len().ok_or_else(corrupt)? {
@@ -3802,6 +3871,71 @@ mod tests {
                     .unwrap()
             )
             .is_ok());
+
+            let request = DerivationOrigin::Request {
+                request_id: RequestId(uuid::Uuid::from_bytes([0x73; 16])),
+                request_digest: [0x73; 32],
+            };
+            let requested = |graph: DerivedGraph| {
+                derivation(
+                    request,
+                    None,
+                    SessionId(1),
+                    AT,
+                    DerivationSettlement::Graph(graph),
+                )
+            };
+            assert!(
+                requested(DerivedGraph::new(vec![entity_n(0)], vec![], vec![]).unwrap()).is_ok(),
+                "a requested entity is the space's own name and needs no subject"
+            );
+            assert!(matches!(
+                requested(
+                    DerivedGraph::new(
+                        vec![],
+                        vec![],
+                        vec![relation_between([3; 16], existing(4), existing(5))],
+                    )
+                    .unwrap()
+                ),
+                Err(I::SubjectRequired)
+            ));
+        }
+
+        #[test]
+        fn derived_entity_aliases_are_bounded_and_kept_once() {
+            let entity = entity_n(0)
+                .with_aliases(vec![
+                    "Ada".into(),
+                    " ada ".into(),
+                    "PERSON 0".into(),
+                    "Countess".into(),
+                ])
+                .unwrap();
+            assert_eq!(entity.aliases(), ["Ada", "Countess"]);
+
+            let at_bound: Vec<String> = (0..ENTITY_SPELLINGS_MAX)
+                .map(|i| format!("alias {i}"))
+                .collect();
+            assert_eq!(
+                entity_n(0)
+                    .with_aliases(at_bound.clone())
+                    .unwrap()
+                    .aliases(),
+                at_bound.as_slice()
+            );
+            let mut over = at_bound;
+            over.push("one more".into());
+            for aliases in [
+                over,
+                vec!["   ".into()],
+                vec!["a".repeat(ENTITY_SPELLING_MAX_BYTES + 1)],
+            ] {
+                assert!(matches!(entity_n(0).with_aliases(aliases), Err(I::Aliases)));
+            }
+            assert!(entity_n(0)
+                .with_aliases(vec!["a".repeat(ENTITY_SPELLING_MAX_BYTES)])
+                .is_ok());
         }
 
         // -------------------------------------------------------------------

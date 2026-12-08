@@ -157,17 +157,22 @@ where
 mod test_vectors {
     use brain_core::VECTOR_DIM;
 
-    pub(super) struct Xorshift(pub(super) u64);
+    pub struct Xorshift(u64);
 
     impl Xorshift {
-        pub(super) fn next(&mut self) -> u64 {
+        #[must_use]
+        pub fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        pub fn next(&mut self) -> u64 {
             self.0 ^= self.0 << 13;
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
             self.0
         }
 
-        pub(super) fn vector(&mut self) -> [f32; VECTOR_DIM] {
+        pub fn vector(&mut self) -> [f32; VECTOR_DIM] {
             let mut vector =
                 core::array::from_fn(|_| (self.next() as u32 as f32 / u32::MAX as f32) * 2.0 - 1.0);
             normalize(&mut vector);
@@ -175,7 +180,7 @@ mod test_vectors {
         }
     }
 
-    pub(super) fn normalize(vector: &mut [f32; VECTOR_DIM]) {
+    pub fn normalize(vector: &mut [f32; VECTOR_DIM]) {
         let norm = vector.iter().map(|lane| lane * lane).sum::<f32>().sqrt();
         assert!(norm > 0.0);
         for lane in vector {
@@ -184,7 +189,7 @@ mod test_vectors {
     }
 
     #[must_use]
-    pub(super) fn dot(vector: &[f32; VECTOR_DIM], query: &[f32; VECTOR_DIM]) -> f32 {
+    pub fn dot(vector: &[f32; VECTOR_DIM], query: &[f32; VECTOR_DIM]) -> f32 {
         vector
             .iter()
             .zip(query)
@@ -284,7 +289,7 @@ mod tests {
 
     #[test]
     fn random_normalized_dot_products_have_small_error() {
-        let mut random = Xorshift(0x91a4_73dc_2e05_b68f);
+        let mut random = Xorshift::new(0x91a4_73dc_2e05_b68f);
         let mut total_error = 0.0_f32;
         let mut max_error = 0.0_f32;
         for _ in 0..64 {
@@ -302,7 +307,7 @@ mod tests {
 
     #[test]
     fn planted_near_duplicate_survives_top_ten_code_ranking() {
-        let mut random = Xorshift(0xd37b_4681_5ace_920f);
+        let mut random = Xorshift::new(0xd37b_4681_5ace_920f);
         let query = random.vector();
         let mut codes: Vec<_> = (0_u64..200)
             .map(|row| (row, Code::encode(&random.vector()).unwrap()))
@@ -348,7 +353,7 @@ mod tests {
 
     #[test]
     fn five_candidate_shortlist_recovers_the_exact_winner_ranked_fifth_by_code() {
-        let mut random = Xorshift(0x59a7_c123_d684_0bef);
+        let mut random = Xorshift::new(0x59a7_c123_d684_0bef);
         let mut query = [0.0; VECTOR_DIM];
         query[1] = 1.0;
         query[2] = 1.0;

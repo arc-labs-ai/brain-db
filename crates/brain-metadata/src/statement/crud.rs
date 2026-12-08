@@ -1,4 +1,4 @@
-//! Statement creation + primary-row read + shared invariant helpers.
+//! Statement creation + primary-row read + index helpers.
 //!
 //! Handles per-op index write paths plus evidence handling: the inline
 //! cap, overflow spill, and reverse-index population.
@@ -9,7 +9,7 @@ use brain_core::{
 use brain_core::{EvidenceEntry, EvidenceRef, Predicate, Statement, StatementObject, SubjectRef};
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
-use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::statement::{
     cell_index_key, confidence_bucket, evidence_overflow_key, metadata_from_statement,
     statement_from_metadata, tombstone_reason, EvidenceOverflow, StatementMetadata,
@@ -21,6 +21,10 @@ use crate::tables::statement::{
 };
 
 use super::resolve::CellEnding;
+use super::row_write::{
+    insert_new_statement, memory_in_scope, recompute_confidence_from_evidence,
+    require_resident_memories, validate_statement_shape,
+};
 use super::StatementOpError;
 use crate::tables::scope::RowScope;
 
@@ -201,7 +205,7 @@ pub fn statement_create_resolved(
     }
 
     let kind_single = crate::schema::kind::kind_supersedes_w(wtxn, s.kind)?;
-    super::resolve::resolve_cell(
+    super::cell::resolve_cell(
         wtxn,
         scope,
         session,
@@ -224,33 +228,9 @@ pub const fn statement_schema_version(requested: u32) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// Internal helpers (shared with sibling modules via `pub(super)`).
+// Internal helpers.
 // ---------------------------------------------------------------------------
 
-/// Half-open validity interval `[from, to)` for a claim. An unset
-/// `valid_from` defaults to `extracted_at` (the claim became true no later
-/// than when it was ingested); an unset `valid_to` is open-ended.
-pub(super) fn fact_validity_interval(s: &Statement) -> (u64, u64) {
-    let from = s.valid_from_unix_nanos.unwrap_or(s.extracted_at_unix_nanos);
-    let to = s.valid_to_unix_nanos.unwrap_or(u64::MAX);
-    (from, to)
-}
-
-/// Whether two claims' validity intervals overlap. Uses half-open
-/// `[from, to)` semantics, so sequential claims (`old.valid_to ==
-/// new.valid_from`, or `old.valid_to < new.valid_from`) do not overlap, while
-/// a still-open `valid_to = None` claim overlaps any later one.
-///
-/// This decides which pairs the ladder is asked about, never the outcome of a
-/// pair: two claims over disjoint intervals are not two values of one cell at
-/// one time.
-pub(super) fn fact_intervals_overlap(a: &Statement, b: &Statement) -> bool {
-    let (a_from, a_to) = fact_validity_interval(a);
-    let (b_from, b_to) = fact_validity_interval(b);
-    a_from < b_to && b_from < a_to
-}
-
-/// Per-kind invariants validated before any storage access.
 /// The current Event already recording `s`'s occurrence — the same object at
 /// the same `event_at` — in `s`'s `(subject, predicate)` cell, if one exists.
 ///
@@ -263,54 +243,13 @@ fn current_event_for_occurrence(
     subject: EntityId,
     s: &Statement,
 ) -> Result<Option<StatementId>, StatementOpError> {
-    let cell = super::resolve::load_current_cell(wtxn, scope, subject, s.predicate, s.kind)?;
+    let cell = super::cell::load_current_cell(wtxn, scope, subject, s.predicate, s.kind)?;
     Ok(cell
         .into_iter()
         .find(|c| {
             c.id != s.id && c.object == s.object && c.event_at_unix_nanos == s.event_at_unix_nanos
         })
         .map(|c| c.id))
-}
-
-pub(super) fn validate_statement_shape(s: &Statement) -> Result<(), StatementOpError> {
-    if !(0.0..=1.0).contains(&s.confidence) || s.confidence.is_nan() {
-        return Err(StatementOpError::InvalidArgument(
-            "confidence must be in [0, 1] and not NaN",
-        ));
-    }
-    match s.kind {
-        // An Event MAY carry no distinct event_at: a dateless or same-day action
-        // (whose only resolved date equals the memory's own message anchor) still
-        // IS an event — it happened at a time we simply couldn't pin to a distinct
-        // calendar date. Storing it as an Event with `event_at = None` keeps the
-        // temporal role available so the read answers "when" from the evidence
-        // memory's own `occurred_at`, instead of losing the fact by demoting it to
-        // a timeless Fact. Only a NON-Event is forbidden a time.
-        StatementKind::Event => {
-            // Events are point-in-time, not validity ranges: they carry
-            // event_at (or nothing), never valid_from / valid_to.
-            if s.valid_from_unix_nanos.is_some() || s.valid_to_unix_nanos.is_some() {
-                return Err(StatementOpError::InvalidArgument(
-                    "Event may not set valid_from_unix_nanos / valid_to_unix_nanos",
-                ));
-            }
-        }
-        _ => {
-            if s.event_at_unix_nanos.is_some() {
-                return Err(StatementOpError::InvalidArgument(
-                    "only Event may set event_at_unix_nanos",
-                ));
-            }
-        }
-    }
-    if let (Some(from), Some(to)) = (s.valid_from_unix_nanos, s.valid_to_unix_nanos) {
-        if from > to {
-            return Err(StatementOpError::InvalidArgument(
-                "valid_from must be <= valid_to",
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// Enforce predicate constraints and object reference residence.
@@ -390,21 +329,6 @@ fn validate_against_predicate(
         StatementObject::Value(_) => {}
     }
     Ok(())
-}
-
-/// Insert a fresh statement row + every secondary index in one call.
-/// Used by both `statement_create` (root path) and `statement_supersede`
-/// (new-statement path).
-pub(super) fn insert_new_statement(
-    wtxn: &WriteTransaction,
-    scope: RowScope,
-    session: brain_core::SessionId,
-    s: &Statement,
-) -> Result<(), StatementOpError> {
-    // Explicit supersession also inserts through this path. No statement or
-    // subject or reverse-evidence index entry may name a foreign memory.
-    require_resident_memories(wtxn, scope, s)?;
-    write_statement_rows(wtxn, scope, session, s)
 }
 
 /// Write a new statement's primary row and every secondary index: subject,
@@ -952,160 +876,6 @@ pub fn flip_by_subject_to_current(
     Ok(())
 }
 
-/// Recompute a statement's confidence via noisy-OR over its evidence,
-/// **iff** the evidence carries per-entry metadata. Wire callers send
-/// `EvidenceRef::Inline` with `confidence_milli = 0` (per-entry metadata
-/// dropped on the wire), so this is a no-op for them; in-process callers
-/// (extractors / tests) populate the field. Shared by `statement_create`
-/// and `statement_supersede` so the aggregation hookup lives in one
-/// place.
-pub(super) fn recompute_confidence_from_evidence(
-    wtxn: &WriteTransaction,
-    scope: RowScope,
-    stmt: &mut Statement,
-    now_unix_nanos: u64,
-) -> Result<(), StatementOpError> {
-    if evidence_has_per_entry_metadata(wtxn, scope, &stmt.evidence)? {
-        let entries = resolve_evidence_entries(wtxn, scope, &stmt.evidence)?;
-        stmt.confidence = brain_core::aggregate_confidence(
-            &entries,
-            now_unix_nanos,
-            stmt.kind,
-            &brain_core::ConfidenceConfig::default_v1(),
-        );
-    }
-    Ok(())
-}
-
-/// Flip a statement's `by_subject` index entry from current (`is_current
-/// = 1`) to non-current (`0`). Shared by `statement_tombstone` and the
-/// old-row path of `statement_supersede` — the deactivation flip is the
-/// same in both.
-///
-/// The claim stays in its cell and only changes half: a displaced claim is
-/// what tells a cell that was emptied apart from a cell that never existed.
-pub(super) fn flip_by_subject_to_noncurrent(
-    wtxn: &WriteTransaction,
-    scope: RowScope,
-    subject_entity_bytes: [u8; 16],
-    kind: u8,
-    predicate_id: u32,
-    statement_id_bytes: &[u8; 16],
-) -> Result<(), StatementOpError> {
-    {
-        let mut bys = wtxn.open_table(STATEMENTS_BY_SUBJECT_TABLE)?;
-        bys.remove(&(
-            scope.namespace_id,
-            scope.space_id_bytes,
-            subject_entity_bytes,
-            kind,
-            predicate_id,
-            1u8,
-            *statement_id_bytes,
-        ))?;
-        bys.insert(
-            &(
-                scope.namespace_id,
-                scope.space_id_bytes,
-                subject_entity_bytes,
-                kind,
-                predicate_id,
-                0u8,
-                *statement_id_bytes,
-            ),
-            statement_id_bytes,
-        )?;
-    }
-    cell_index_set_current(
-        wtxn,
-        scope,
-        subject_entity_bytes,
-        predicate_id,
-        0,
-        statement_id_bytes,
-    )?;
-    Ok(())
-}
-
-/// True iff any inline evidence entry carries per-entry metadata
-/// (`confidence_milli > 0`). Overflow rows are assumed to carry full
-/// metadata (the four parallel vectors store confidence_milli per
-/// entry). Noisy-OR aggregation gates on this signal — see the design
-/// note in `statement_create`.
-pub(super) fn evidence_has_per_entry_metadata(
-    wtxn: &WriteTransaction,
-    scope: RowScope,
-    evidence: &EvidenceRef,
-) -> Result<bool, StatementOpError> {
-    match evidence {
-        EvidenceRef::Inline(entries) => Ok(entries.iter().any(|e| e.confidence_milli > 0)),
-        EvidenceRef::Overflow(id) => {
-            let t = wtxn.open_table(EVIDENCE_OVERFLOW_TABLE)?;
-            let row: Option<EvidenceOverflow> = t
-                .get(&evidence_overflow_key(scope, id.to_bytes()))?
-                .map(|g| g.value());
-            let Some(over) = row else {
-                return Ok(false);
-            };
-            Ok(over.confidences_milli.iter().any(|&c| c > 0))
-        }
-    }
-}
-
-/// Materialise the `EvidenceEntry` slice an evidence ref refers to.
-/// Inline → clone; Overflow → load + project the four parallel vectors.
-pub(super) fn resolve_evidence_entries(
-    wtxn: &WriteTransaction,
-    scope: RowScope,
-    evidence: &EvidenceRef,
-) -> Result<Vec<EvidenceEntry>, StatementOpError> {
-    match evidence {
-        EvidenceRef::Inline(entries) => Ok(entries.to_vec()),
-        EvidenceRef::Overflow(id) => {
-            let t = wtxn.open_table(EVIDENCE_OVERFLOW_TABLE)?;
-            let row: Option<EvidenceOverflow> = t
-                .get(&evidence_overflow_key(scope, id.to_bytes()))?
-                .map(|g| g.value());
-            let Some(over) = row else {
-                return Err(StatementOpError::InvalidArgument(
-                    "evidence overflow id references missing row",
-                ));
-            };
-            Ok(over.to_entries())
-        }
-    }
-}
-
-/// Memory subjects and citations must belong to the statement's namespace
-/// and space, regardless of forget flags. Absent and non-resident memories
-/// produce the same refusal naming only the supplied memory id (I5).
-fn require_resident_memories(
-    wtxn: &WriteTransaction,
-    scope: RowScope,
-    statement: &Statement,
-) -> Result<(), StatementOpError> {
-    let entries = resolve_evidence_entries(wtxn, scope, &statement.evidence)?;
-    let subject = match statement.subject {
-        SubjectRef::Memory(id) => Some(id),
-        _ => None,
-    };
-    let memories = wtxn.open_table(MEMORIES_TABLE)?;
-    for id in subject
-        .into_iter()
-        .chain(entries.into_iter().map(|entry| entry.memory_id))
-    {
-        let row = memories.get(&id.to_be_bytes())?;
-        if !row.is_some_and(|row| memory_in_scope(&row.value(), scope)) {
-            return Err(StatementOpError::UnknownEvidenceMemory(id));
-        }
-    }
-    Ok(())
-}
-
-fn memory_in_scope(memory: &MemoryMetadata, scope: RowScope) -> bool {
-    memory.namespace_id == scope.namespace_id && memory.space_id_bytes == scope.space_id_bytes
-}
-
 /// Read through the caller's write transaction so earlier writes are visible.
 /// For each reference, a missing entity and an entity outside the writing scope
 /// both yield `None` and lead to the same refusal with the same requested ID.
@@ -1139,6 +909,7 @@ fn predicate_get_via(
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::super::list::{statement_history, statement_list, StatementListFilter};
+    use super::super::row_write::resolve_evidence_entries;
     use super::super::supersede::statement_supersede;
     use super::super::tombstone::statement_tombstone;
     use super::*;
@@ -1366,7 +1137,7 @@ mod tests {
                 RowScope::from_bytes(test_scope().namespace_id, [0xCD; 16]),
                 memory_id,
             );
-            let error = super::super::resolve::resolve_cell(
+            let error = super::super::cell::resolve_cell(
                 &wtxn,
                 test_scope(),
                 SessionId::DEFAULT,
@@ -1396,7 +1167,7 @@ mod tests {
                 .insert(&memory_id.to_be_bytes(), &memory)
                 .unwrap();
             assert_eq!(
-                super::super::resolve::resolve_cell(
+                super::super::cell::resolve_cell(
                     &wtxn,
                     test_scope(),
                     SessionId::DEFAULT,
@@ -1956,88 +1727,6 @@ mod tests {
         let contesting =
             super::super::list::statements_contesting(&rtxn, test_scope(), subj, pred).unwrap();
         assert_eq!(contesting.len(), 2);
-    }
-
-    /// The subject's own delegated channel correcting itself IS an update:
-    /// rung 3's second trigger fires without the predicate being declared
-    /// volatile, because in a hosted deployment every such write is observed
-    /// by construction and without it the commonest write in the system would
-    /// be terminal. The deciding rung is asserted, so reaching the same
-    /// answer through the tier rung still fails.
-    #[test]
-    fn the_subjects_own_channel_correcting_itself_supersedes() {
-        let (_dir, mut db) = open_db();
-        let subj = make_entity(&mut db, "priya");
-        let employer1 = make_entity(&mut db, "acme");
-        let employer2 = make_entity(&mut db, "globex");
-        let pred = intern_fact_entity_pred_with_stateful(&mut db, "works_at", true);
-        let own = brain_core::WriterChannel::delegated(9, 9, SubjectRef::Entity(subj));
-
-        let mut f1 = fresh_fact(subj, pred, employer1);
-        f1.writer = own;
-        f1.valid_from_unix_nanos = Some(T0);
-        let wtxn = db.write_txn().unwrap();
-        statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f1, T0).unwrap();
-        wtxn.commit().unwrap();
-
-        let mut f2 = fresh_fact(subj, pred, employer2);
-        f2.writer = own;
-        f2.valid_from_unix_nanos = Some(T0 + 1_000);
-        let wtxn = db.write_txn().unwrap();
-        statement_create(
-            &wtxn,
-            test_scope(),
-            brain_core::SessionId::DEFAULT,
-            &f2,
-            T0 + 1_000,
-        )
-        .unwrap();
-        wtxn.commit().unwrap();
-
-        let verdict = crate::statement::resolve::decide(
-            &f2,
-            std::slice::from_ref(&f1),
-            &crate::statement::resolve::predicate_facts(
-                false,
-                &brain_core::Predicate {
-                    id: pred,
-                    namespace: "test".into(),
-                    name: "works_at".into(),
-                    kind_constraint: Some(StatementKind::Fact),
-                    object_type_constraint_byte: 1,
-                    object_entity_type_id: 0,
-                    subject_entity_type_id: 0,
-                    schema_version: 1,
-                    description: String::new(),
-                    is_stateful: true,
-                    volatile: false,
-                },
-            ),
-            &brain_core::NoHierarchy,
-            T0 + 1_000,
-        );
-        assert_eq!(
-            verdict,
-            crate::statement::resolve::CellVerdict::Win {
-                superseded: vec![f1.id],
-                rung: brain_core::Rung::WorldTime,
-            },
-            "rung 3's same-channel trigger must be what decides"
-        );
-
-        let rtxn = db.read_txn().unwrap();
-        let f1_back = statement_get(&rtxn, f1.id).unwrap().unwrap();
-        let f2_back = statement_get(&rtxn, f2.id).unwrap().unwrap();
-        assert_eq!(f1_back.superseded_by, Some(f2.id));
-        assert_eq!(f1_back.currency, brain_core::Currency::Superseded);
-        assert_eq!(f1_back.state_since_unix_nanos, T0 + 1_000);
-        assert_eq!(
-            f1_back.valid_to_unix_nanos,
-            Some(T0 + 1_000),
-            "the displaced claim ends where the winner begins"
-        );
-        assert_eq!(f2_back.currency, brain_core::Currency::Current);
-        assert!(f2_back.is_current(T0 + 1_000));
     }
 
     #[test]
@@ -2985,54 +2674,6 @@ mod tests {
             crate::statement::statement_embed_queue_len(&rtxn).unwrap(),
             2
         );
-    }
-
-    // -- S1: Event validity invariants (validate_statement_shape) ---------
-
-    #[test]
-    fn event_with_valid_from_rejected() {
-        let subj = EntityId::new();
-        let pred = PredicateId::from(1);
-        let mut s = fresh_event(subj, pred, T0 + 10);
-        s.valid_from_unix_nanos = Some(T0);
-        assert!(
-            matches!(
-                validate_statement_shape(&s),
-                Err(StatementOpError::InvalidArgument(_))
-            ),
-            "an Event carrying valid_from must be rejected"
-        );
-    }
-
-    #[test]
-    fn event_with_valid_to_rejected() {
-        let subj = EntityId::new();
-        let pred = PredicateId::from(1);
-        let mut s = fresh_event(subj, pred, T0 + 10);
-        s.valid_to_unix_nanos = Some(T0 + 20);
-        assert!(matches!(
-            validate_statement_shape(&s),
-            Err(StatementOpError::InvalidArgument(_))
-        ));
-    }
-
-    #[test]
-    fn event_with_only_event_at_accepted() {
-        let subj = EntityId::new();
-        let pred = PredicateId::from(1);
-        let s = fresh_event(subj, pred, T0 + 10);
-        assert!(validate_statement_shape(&s).is_ok());
-    }
-
-    #[test]
-    fn fact_with_validity_accepted() {
-        let subj = EntityId::new();
-        let obj = EntityId::new();
-        let pred = PredicateId::from(1);
-        let mut s = fresh_fact(subj, pred, obj);
-        s.valid_from_unix_nanos = Some(T0);
-        s.valid_to_unix_nanos = Some(T0 + 100);
-        assert!(validate_statement_shape(&s).is_ok());
     }
 
     // -- S5: extracted_at is record time, independent of valid_from -------

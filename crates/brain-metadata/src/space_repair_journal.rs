@@ -1,10 +1,15 @@
 //! One durable exact-generation repair intent in the shard metadata store.
+//!
+//! The intent names one generation of one space. Erasing that space erases
+//! the intent with it: the generation it would repair no longer exists, and
+//! an intent left behind would refuse every other space's repair on the
+//! shard.
 
 use std::ops::Range;
 
 use brain_core::{NamespaceId, SpaceId};
 use brain_storage::{wal::Lsn, NamespaceUuid, ShardPaths, SpaceIdentity};
-use redb::{Durability, ReadableTable, TableDefinition};
+use redb::{Durability, ReadableTable, TableDefinition, WriteTransaction};
 use uuid::Uuid;
 
 use crate::{MetadataDb, PlacementState, RecordsEvidence, SpacePlacement};
@@ -164,6 +169,37 @@ fn field<const N: usize>(row: &[u8; ROW_LENGTH], range: Range<usize>) -> [u8; N]
         .expect("fixed repair intent field width")
 }
 
+/// Creates the repair intent table, so a read transaction finds it on a store
+/// no repair has reached yet.
+pub fn materialize_space_repair_intent(txn: &WriteTransaction) -> Result<(), redb::TableError> {
+    txn.open_table(PENDING_REPAIR)?;
+    Ok(())
+}
+
+/// Removes the pending repair intent when it targets the space
+/// `(namespace_id, space_id)`, in the shard store transaction that erases the
+/// space; answers whether one was removed. An intent for any other space
+/// remains, and a malformed intent is refused rather than removed.
+pub fn purge_space_repair_intent(
+    txn: &WriteTransaction,
+    namespace_id: u32,
+    space_id: [u8; 16],
+) -> Result<bool, SpaceRepairJournalError> {
+    let mut table = txn.open_table(PENDING_REPAIR)?;
+    let targets_space = match table.get(())? {
+        Some(stored) => {
+            let target = SpaceRepairIntent::decode(stored.value())?.target;
+            target.namespace.raw() == namespace_id
+                && target.identity.space() == SpaceId::from(space_id)
+        }
+        None => false,
+    };
+    if targets_space {
+        table.remove(())?;
+    }
+    Ok(targets_space)
+}
+
 /// Holds the shard-level singleton backing the serving owner's repair admission.
 pub struct SpaceRepairJournal<'db> {
     db: &'db MetadataDb,
@@ -187,11 +223,7 @@ impl<'db> SpaceRepairJournal<'db> {
 
     pub fn pending(&self) -> Result<Option<SpaceRepairIntent>, SpaceRepairJournalError> {
         let txn = self.db.read_txn()?;
-        let table = match txn.open_table(PENDING_REPAIR) {
-            Ok(table) => table,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
+        let table = txn.open_table(PENDING_REPAIR)?;
         let stored = table.get(())?;
         stored.map(|stored| self.decode(stored.value())).transpose()
     }
@@ -375,10 +407,12 @@ mod tests {
         let journal = SpaceRepairJournal::new(&db, &paths, SHARD_ID).unwrap();
         assert_eq!(journal.pending().unwrap(), None);
         let txn = db.read_txn().unwrap();
-        assert!(matches!(
-            txn.open_table(PENDING_REPAIR),
-            Err(redb::TableError::TableDoesNotExist(_))
-        ));
+        assert!(txn
+            .open_table(PENDING_REPAIR)
+            .unwrap()
+            .get(())
+            .unwrap()
+            .is_none());
         drop(txn);
         let wrong_paths = ShardPaths::at(paths.metadata_db().with_extension("foreign"));
         assert!(matches!(
@@ -427,6 +461,54 @@ mod tests {
                 .value(),
             malformed
         );
+    }
+
+    fn purge(db: &MetadataDb, namespace: NamespaceId, space: SpaceId) -> bool {
+        let txn = db.write_txn().unwrap();
+        let removed = purge_space_repair_intent(&txn, namespace.raw(), space.into()).unwrap();
+        txn.commit().unwrap();
+        removed
+    }
+
+    #[test]
+    fn space_repair_journal_purge_removes_only_the_erased_spaces_intent() {
+        let (_dir, paths, db) = fixture();
+        let journal = SpaceRepairJournal::new(&db, &paths, SHARD_ID).unwrap();
+        let repair_target = target(2);
+        let space = repair_target.identity().space();
+        assert!(!purge(&db, NAMESPACE_ID, space), "an empty journal");
+
+        let original = journal.begin(repair_target, Lsn(5)).unwrap();
+        assert!(!purge(&db, NAMESPACE_ID, target(3).identity().space()));
+        assert!(!purge(&db, NamespaceId(8), space));
+        assert_eq!(journal.pending().unwrap(), Some(original));
+
+        assert!(purge(&db, NAMESPACE_ID, space));
+        assert_eq!(journal.pending().unwrap(), None);
+        let next = journal.begin(target(3), Lsn(6)).unwrap();
+        assert_eq!(journal.pending().unwrap(), Some(next));
+    }
+
+    #[test]
+    fn space_repair_journal_purge_refuses_a_malformed_intent() {
+        let (_dir, paths, db) = fixture();
+        let journal = SpaceRepairJournal::new(&db, &paths, SHARD_ID).unwrap();
+        let repair_target = target(2);
+        let mut malformed = journal.begin(repair_target, Lsn(5)).unwrap().encode();
+        malformed[..4].fill(0);
+        let txn = db.write_txn().unwrap();
+        txn.open_table(PENDING_REPAIR)
+            .unwrap()
+            .insert((), malformed.as_slice())
+            .unwrap();
+        assert!(matches!(
+            purge_space_repair_intent(
+                &txn,
+                NAMESPACE_ID.raw(),
+                repair_target.identity().space().into()
+            ),
+            Err(SpaceRepairJournalError::MalformedIntent)
+        ));
     }
 
     #[test]

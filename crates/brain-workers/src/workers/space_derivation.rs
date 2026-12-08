@@ -180,9 +180,9 @@ pub enum DerivationMemberOutcome {
 /// - `load` returning no input means the space's queue is drained and its
 ///   pending hint is cleared.
 /// - `commit_batch` takes 1..=[`MAX_DERIVATIONS_PER_RECORD`] distinct memories
-///   of one space and answers one outcome per member, in input order. An
-///   error commits no member. An answer shorter than the batch commits only
-///   the members it answers; the rest stay queued.
+///   of one space and answers one outcome per member, in input order, for a
+///   prefix of the batch. An answered member is committed or refused; the
+///   unanswered members stay queued. An error commits no member.
 ///
 /// [`MAX_DERIVATIONS_PER_RECORD`]: brain_metadata::MAX_DERIVATIONS_PER_RECORD
 pub trait SpaceDerivationPort {

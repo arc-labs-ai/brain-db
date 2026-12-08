@@ -12,6 +12,7 @@ use redb::ReadableTable;
 use crate::apply::edge::{require_live_owned_endpoint, EndpointRefusal};
 use crate::context::OpsContext;
 use crate::error::OpError;
+use crate::handlers::forget::GenerationRows;
 use crate::handlers::writer_handle::real_writer_handle;
 use crate::state::idempotency::{hash_link_request, hash_unlink_request};
 use crate::txn::{BufferedLink, BufferedReplay, BufferedUnlink, TxnBuffer};
@@ -314,7 +315,7 @@ fn transaction_endpoint_state(
 }
 
 fn exact_endpoint_states(
-    reader: &brain_planner::executor::ResidentSpaceUse,
+    reader: &impl GenerationRows,
     source: MemoryId,
     target: MemoryId,
 ) -> Result<[TransactionEndpointState; 2], OpError> {
@@ -622,7 +623,7 @@ pub fn validate_unlink(req: &UnlinkRequest) -> Result<(), OpError> {
 /// existing edge. Both endpoints must be live memories of that generation;
 /// a missing or foreign endpoint is NotFound, a forgotten one is refused.
 pub fn exact_link_replaces_edge(
-    reader: &brain_planner::executor::ResidentSpaceUse,
+    reader: &impl GenerationRows,
     source: MemoryId,
     kind: EdgeKind,
     target: MemoryId,
@@ -648,7 +649,7 @@ pub fn exact_link_replaces_edge(
 /// endpoints are not both live memories of the generation is not the
 /// caller's to remove and answers like an absent edge.
 pub fn exact_unlink_removes_edge(
-    reader: &brain_planner::executor::ResidentSpaceUse,
+    reader: &impl GenerationRows,
     source: MemoryId,
     kind: EdgeKind,
     target: MemoryId,
@@ -700,6 +701,25 @@ mod tests {
                 "{op} gave {err:?}"
             );
         }
+    }
+
+    /// A read permit on the generation decides LINK and UNLINK from the
+    /// generation's own rows: two live memories with no edge between them
+    /// link without replacing one and unlink nothing; an unknown endpoint is
+    /// NotFound for LINK and removes nothing for UNLINK.
+    #[test]
+    fn a_read_permit_decides_link_from_the_generation() {
+        let (_root, _resident, reader) =
+            crate::handlers::recall::tests::recall_test_resident_holding(2);
+        let (first, second) = (MemoryId::pack(7, 1, 1), MemoryId::pack(7, 2, 1));
+        let unknown = MemoryId::pack(7, 3, 1);
+        assert!(!exact_link_replaces_edge(&reader, first, EdgeKind::Caused, second).unwrap());
+        assert!(!exact_unlink_removes_edge(&reader, first, EdgeKind::Caused, second).unwrap());
+        assert!(matches!(
+            exact_link_replaces_edge(&reader, first, EdgeKind::Caused, unknown),
+            Err(OpError::NotFound { .. })
+        ));
+        assert!(!exact_unlink_removes_edge(&reader, unknown, EdgeKind::Caused, second).unwrap());
     }
 
     #[test]

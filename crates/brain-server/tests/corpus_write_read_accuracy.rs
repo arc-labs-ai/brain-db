@@ -58,10 +58,12 @@
 
 #![cfg(target_os = "linux")]
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use brain_embed::dispatcher::{CueCache, DispatcherScope};
 use brain_embed::Dispatcher;
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
@@ -318,9 +320,13 @@ async fn build_real_dispatcher(base_url: &str, api_key: String) -> Arc<dyn Dispa
         other => panic!("the embedding endpoint did not answer the startup probe: {other:?}"),
     };
     let api = brain_llm::ApiDispatcher::with_transport(provider, transport, &identity);
-    Arc::new(brain_embed::CachingDispatcher::new(
+    Arc::new(brain_embed::CachingDispatcher::scoped(
         api,
-        4096 * brain_embed::ENTRY_BYTES as u64,
+        Arc::new(CueCache::new(
+            4096 * brain_embed::ENTRY_BYTES as u64,
+            NonZeroUsize::MIN,
+        )),
+        DispatcherScope::Operator,
     ))
 }
 

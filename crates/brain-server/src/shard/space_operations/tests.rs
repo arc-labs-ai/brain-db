@@ -84,14 +84,16 @@ impl Fixture {
             .unwrap()
             .initialize()
             .unwrap();
-        let mut custody = keys.initialize_generation_custody(&paths).unwrap();
-        let (keystore, ring) = custody.parts_mut();
+        let (_, mut keystore, ring) = keys
+            .initialize_generation_custody(&paths)
+            .unwrap()
+            .into_parts();
         let mut publish = SpacePublicationContinuation::new(
             &control,
             stores.catalog(),
             namespace,
-            keystore,
-            ring,
+            &mut keystore,
+            &ring,
             CACHE,
             LIMIT,
         )
@@ -215,6 +217,52 @@ impl Fixture {
     fn frame_paths(&self, identity: SpaceIdentity) -> SpaceGenerationPaths {
         SpaceGenerationPaths::new(self.stores.catalog().shard_root(), &self.paths, identity)
             .unwrap()
+    }
+
+    /// Read `identity`'s committed generation as a cold open finds it on disk:
+    /// the active placement, its published records and the namespace keystore.
+    /// Every owner that held the generation is closed first.
+    fn stored<T>(
+        &self,
+        identity: SpaceIdentity,
+        read: impl FnOnce(
+            &ResidentSpaceUse,
+            &GenerationRootKeys<'_, Arc<FileReplica>>,
+            GenerationBindingId,
+        ) -> T,
+    ) -> T {
+        let control = self.stores.get(self.namespace).unwrap();
+        let (_, mut keystore, ring) = self
+            .keys
+            .open_generation_custody_existing(&self.paths)
+            .unwrap()
+            .into_parts();
+        let selected = select_active_space(
+            &control,
+            self.stores.catalog(),
+            self.namespace,
+            identity.space(),
+            &mut keystore,
+            &ring,
+            NonZeroU64::MIN,
+        )
+        .unwrap();
+        let PlacementState::Active(evidence) = selected.placement().state() else {
+            panic!("a published space has an active placement");
+        };
+        let binding = GenerationBindingId::from_bytes(evidence.key_binding()).unwrap();
+        let resident = ResidentSpaceRecords::open(
+            selected.pin().unwrap(),
+            self.namespace,
+            self.stores.catalog(),
+            CACHE,
+            1,
+        )
+        .unwrap();
+        assert_eq!(resident.identity(), identity);
+        let operation = resident.try_acquire(identity).unwrap();
+        let keys = GenerationRootKeys::new(identity, &mut keystore, &ring).unwrap();
+        read(&operation, &keys, binding)
     }
 }
 
@@ -1334,10 +1382,10 @@ fn content_query(
 fn counted_content_hit_uses_true_sibling_generations_without_wal_or_new_keys() {
     let fixture = Fixture::new();
     run_on_shard(move || async move {
-        let (owner, drain) = fixture.owner();
         let first = fixture.caller(fixture.first, None);
         assert_eq!(fixture.first.namespace(), fixture.sibling.namespace());
-        assert!(owner
+        let (probe, probe_drain) = fixture.owner();
+        assert!(probe
             .clone()
             .content_hit(
                 first.clone(),
@@ -1346,21 +1394,14 @@ fn counted_content_hit_uses_true_sibling_generations_without_wal_or_new_keys() {
             .await
             .unwrap()
             .is_none());
-        let reader = owner.clone();
-        let caller = first.clone();
-        glommio::executor()
-            .spawn_blocking(move || {
-                reader
-                    .with_resident(&caller, |operation, keys, binding| {
-                        assert!(!operation.content_hit_mac_present(None).unwrap());
-                        assert!(keys.replay_payload_key(binding, None).is_err());
-                        Ok(())
-                    })
-                    .unwrap();
-            })
-            .await;
-        assert!(drain.try_recv().is_err());
-        assert_eq!(owner.watermark.load(), 0);
+        assert!(probe_drain.try_recv().is_err());
+        assert_eq!(probe.watermark.load(), 0);
+        probe.close().await;
+        fixture.stored(fixture.first, |operation, keys, binding| {
+            assert!(!operation.content_hit_mac_present(None).unwrap());
+            assert!(keys.replay_payload_key(binding, None).is_err());
+        });
+        let (owner, drain) = fixture.owner();
         for (identity, lsn) in [(fixture.first, 1), (fixture.sibling, 2)] {
             let caller = fixture.caller(identity, None);
             let intent = fixture.intent_policy(
@@ -1483,7 +1524,7 @@ fn counted_content_hit_uses_true_sibling_generations_without_wal_or_new_keys() {
 }
 
 #[test]
-fn counted_content_hit_checks_authority_and_faults_uncertain_commit() {
+fn counted_content_hit_checks_authority() {
     let fixture = Fixture::new();
     run_on_shard(move || async move {
         let (owner, drain) = fixture.owner();
@@ -1504,7 +1545,6 @@ fn counted_content_hit_checks_authority_and_faults_uncertain_commit() {
                 .await,
             Err(OpError::Unauthorized(_))
         ));
-        assert!(matches!(owner.owner.lock().state, ResidentState::Empty));
         let foreign = RequestCaller::from_scope(
             fixture.first.space(),
             [7; 16],
@@ -1546,34 +1586,15 @@ fn counted_content_hit_checks_authority_and_faults_uncertain_commit() {
                 .await,
             Err(OpError::Unauthorized(_))
         ));
-        let faulted = owner.clone();
-        glommio::executor()
-            .spawn_blocking(move || {
-                let mut state = faulted.owner.lock();
-                let uncertain = brain_metadata::SpaceEncodeReceiptError::Commit(
-                    redb::CommitError::Storage(redb::StorageError::Io(std::io::Error::other(
-                        "fixture uncertain content binding commit",
-                    ))),
-                );
-                let result = Err(
-                    brain_planner::executor::ResidentSpaceRecordsError::EncodeReceipt(uncertain),
-                );
-                assert!(matches!(
-                    faulted.finish_content_hit(&mut state, RequestId::from([40; 16]), result),
-                    Err(OpError::PermanentFault(_))
-                ));
-            })
-            .await;
-        assert!(matches!(
-            owner
-                .clone()
-                .content_hit(
-                    caller,
-                    content_query(fixture.first, fixture.namespace, 40, 41, false)
-                )
-                .await,
-            Err(OpError::PermanentFault(_))
-        ));
+        assert!(owner
+            .clone()
+            .content_hit(
+                caller,
+                content_query(fixture.first, fixture.namespace, 40, 41, false)
+            )
+            .await
+            .unwrap()
+            .is_none());
         assert!(drain.try_recv().is_err());
         assert_eq!(owner.watermark.load(), 0);
         owner.close().await;
@@ -1870,7 +1891,14 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
     assert_eq!(inserted.session_id, request.session_id);
     assert_eq!(inserted.embedding_model_fp, embedder.fingerprint());
     assert!(inserted.has_active_schema);
-    assert_eq!(inserted.pending_stages, [StageKind::Extractor]);
+    assert_eq!(
+        inserted.pending_stages,
+        [
+            StageKind::AutoEdge,
+            StageKind::TemporalEdge,
+            StageKind::Extractor
+        ]
+    );
     assert!(!inserted.was_deduplicated);
     assert!(inserted.trace.is_none());
     let DispatchOutcome::Single(ResponseBody::Encode(repeated)) =
@@ -2028,43 +2056,52 @@ fn effective_memory_subject_commits_knowledge_writes_with_only_a_space_key() {
         }
         owner.close().await;
 
-        let (reopened, _) = fixture.owner();
-        let reader = reopened.clone();
-        let candidates = callers.map(|(slot, caller)| {
+        let candidates = callers.clone().map(|(slot, caller)| {
             (
                 fixture.memory(slot),
                 caller.mention_subject().unwrap(),
                 caller.trust_tier(),
             )
         });
-        let reader_scope = fixture.first_party_caller(fixture.knowledge);
-        glommio::executor()
-            .spawn_blocking(move || {
-                reader
-                    .with_resident(&reader_scope, |operation, keys, binding| {
-                        let payload_key = keys.replay_payload_key(binding, None).unwrap();
-                        for (id, actor, tier) in candidates {
-                            assert!(keys.replay_payload_key(binding, Some(actor)).is_err());
-                            let (row, text, vector) = operation
-                                .memory_content_get(id, &payload_key)
-                                .unwrap()
-                                .unwrap();
-                            assert_eq!(row.subject(), None);
-                            assert_eq!(row.tier().unwrap(), tier);
-                            assert_eq!(text.as_deref(), Some(TEXT));
-                            assert_eq!(vector, Some(VECTOR));
-                        }
-                        Ok(())
-                    })
+        fixture.stored(fixture.knowledge, |operation, keys, binding| {
+            let payload_key = keys.replay_payload_key(binding, None).unwrap();
+            for (id, actor, tier) in candidates {
+                assert!(keys.replay_payload_key(binding, Some(actor)).is_err());
+                let (row, text, vector) = operation
+                    .memory_content_get(id, &payload_key)
+                    .unwrap()
                     .unwrap();
-            })
-            .await;
+                assert_eq!(row.subject(), None);
+                assert_eq!(row.tier().unwrap(), tier);
+                assert_eq!(text.as_deref(), Some(TEXT));
+                assert_eq!(vector, Some(VECTOR));
+            }
+        });
+
+        let (reopened, drain) = fixture.owner();
+        for (slot, caller) in callers {
+            let inspected = reopened
+                .clone()
+                .inspect(
+                    caller,
+                    MemoryInspectRequest {
+                        memory_id: fixture.memory(slot).raw(),
+                        act_as: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(inspected.memory_id, fixture.memory(slot).raw());
+            assert_eq!(inspected.text, TEXT);
+            assert_eq!(inspected.artifact.vector, VECTOR.to_vec());
+        }
+        assert!(drain.try_recv().is_err());
         reopened.close().await;
     });
 }
 
 #[test]
-fn never_created_space_is_refused_as_not_found_not_as_retryable_storage() {
+fn never_created_space_is_refused_as_an_invalid_argument_not_as_retryable_storage() {
     let fixture = Fixture::new();
     run_on_shard(move || async move {
         let (owner, drain) = fixture.owner();
@@ -2075,20 +2112,47 @@ fn never_created_space_is_refused_as_not_found_not_as_retryable_storage() {
             NAMESPACE.into(),
             brain_metadata::api_keys::bits::ENCODE | brain_metadata::api_keys::bits::RECALL,
         );
-        let reader = owner.clone();
-        let error = glommio::executor()
-            .spawn_blocking(move || reader.with_resident(&never_created, |_, _, _| Ok(())))
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(&error, OpError::NotFound { what: "space", .. }),
-            "{error:?}"
-        );
-        assert_eq!(error.error_code(), brain_ops::error::ErrorCode::NotFound);
-        assert_eq!(
-            error.to_string(),
-            "space not found: this space was never created; create it with SPACE_CREATE first"
-        );
+        let list = brain_ops::NativeSpaceRead::prepare(
+            &never_created,
+            brain_protocol::envelope::request::RequestBody::EntityTypeList(
+                brain_protocol::EntityTypeListRequest { act_as: None },
+            ),
+        )
+        .unwrap();
+        let errors = [
+            owner
+                .clone()
+                .inspect(
+                    never_created.clone(),
+                    MemoryInspectRequest {
+                        memory_id: fixture.memory(1).raw(),
+                        act_as: None,
+                    },
+                )
+                .await
+                .map(drop)
+                .unwrap_err(),
+            owner
+                .clone()
+                .read_space(never_created, list)
+                .await
+                .map(drop)
+                .unwrap_err(),
+        ];
+        for error in errors {
+            assert!(
+                matches!(&error, OpError::NotFound { what: "space", .. }),
+                "{error:?}"
+            );
+            assert_eq!(
+                error.error_code(),
+                brain_ops::error::ErrorCode::InvalidRequest
+            );
+            assert_eq!(
+                error.to_string(),
+                "space not found: this space was never created; create it with SPACE_CREATE first"
+            );
+        }
         assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
         owner.close().await;
     });
@@ -2114,68 +2178,24 @@ fn only_a_missing_placement_is_refused_as_a_space_that_was_never_created() {
     }
 }
 
-/// A space whose operation lane is full is backpressure for an operator
-/// write: it waits for the lane, and answers space write backpressure when it
-/// never frees.
+/// An operator restore of an absent memory and a requeue of an empty space
+/// both answer from the space's records without a WAL record.
 #[test]
-fn operator_writes_on_a_full_space_wait_and_answer_space_busy() {
+fn operator_writes_with_nothing_to_change_answer_without_wal() {
     use brain_storage::wal::payload::DerivationRequeueSelector;
 
     let fixture = Fixture::new();
     run_on_shard(move || async move {
         let (owner, drain) = fixture.owner();
-        let namespace = fixture.namespace;
         let space = fixture.first.space();
-        let memory = fixture.memory(1);
-        let holder = owner.clone();
-        let hold = move || {
-            let mut state = holder.owner.lock();
-            let ready = holder.ready_for(&mut state, namespace, space).unwrap();
-            ready
-                .resident
-                .try_acquire(ready.resident.identity())
-                .unwrap()
-        };
-        let held = glommio::executor().spawn_blocking(hold.clone()).await;
-        let error = owner
-            .clone()
-            .restore_memory(NAMESPACE.into(), space, memory)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(
-                error,
-                OpError::SpaceWriteBackpressure {
-                    cause: brain_ops::BackpressureCause::Busy,
-                    ..
-                }
-            ),
-            "{error:?}"
-        );
-        assert_eq!(error.error_code(), brain_ops::error::ErrorCode::Overloaded);
-        drop(held);
-
-        let held = glommio::executor().spawn_blocking(hold.clone()).await;
-        glommio::spawn_local(async move {
-            glommio::timer::sleep(Duration::from_millis(50)).await;
-            drop(held);
-        })
-        .detach();
         assert_eq!(
             owner
                 .clone()
-                .restore_memory(NAMESPACE.into(), space, memory)
+                .restore_memory(NAMESPACE.into(), space, fixture.memory(1))
                 .await
                 .unwrap(),
             brain_ops::AdminRestoreOutcome::NotFound
         );
-
-        let held = glommio::executor().spawn_blocking(hold).await;
-        glommio::spawn_local(async move {
-            glommio::timer::sleep(Duration::from_millis(50)).await;
-            drop(held);
-        })
-        .detach();
         assert_eq!(
             owner
                 .clone()
@@ -2185,6 +2205,7 @@ fn operator_writes_on_a_full_space_wait_and_answer_space_busy() {
             SpaceRequeueOutcome::Requeued(SpaceRequeueReport::default())
         );
         assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+        assert_eq!(owner.watermark.load(), 0);
         owner.close().await;
     });
 }
@@ -2195,10 +2216,18 @@ fn effective_memory_subject_refuses_registered_foreign_namespace_before_keys_or_
     run_on_shard(move || async move {
         let (owner, drain) = fixture.owner();
         let valid = fixture.first_party_caller(fixture.knowledge);
-        let caller = valid.clone();
-        let reader = owner.clone();
-        glommio::executor()
-            .spawn_blocking(move || reader.with_resident(&caller, |_, _, _| Ok(())))
+        let types = || {
+            brain_ops::NativeSpaceRead::prepare(
+                &valid,
+                brain_protocol::envelope::request::RequestBody::EntityTypeList(
+                    brain_protocol::EntityTypeListRequest { act_as: None },
+                ),
+            )
+            .unwrap()
+        };
+        let before = owner
+            .clone()
+            .read_space(valid.clone(), types())
             .await
             .unwrap();
         let request = RequestId::from([1; 16]);
@@ -2215,32 +2244,25 @@ fn effective_memory_subject_refuses_registered_foreign_namespace_before_keys_or_
             Err(OpError::Unauthorized(detail)) if detail.contains("authenticated namespace")
         ));
         assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
-        {
-            let admission = owner.owner.lock();
-            let ResidentState::Ready(ready) = &admission.state else {
-                panic!("foreign caller must leave the cached owner ready");
-            };
-            assert_eq!(ready.resident.identity(), fixture.knowledge);
-        }
-        let reader = owner.clone();
-        glommio::executor()
-            .spawn_blocking(move || {
-                let foreign_path = fixture
-                    .stores
-                    .catalog()
-                    .lookup(fixture.foreign_namespace)
-                    .unwrap();
-                assert!(!foreign_path.metadata_db().exists());
-                reader
-                    .with_resident(&valid, |operation, keys, binding| {
-                        assert!(keys.replay_payload_key(binding, None).is_err());
-                        assert!(operation.encode_receipt(request).unwrap().is_none());
-                        Ok(())
-                    })
-                    .unwrap();
-            })
-            .await;
+        assert_eq!(
+            owner
+                .clone()
+                .read_space(valid.clone(), types())
+                .await
+                .unwrap(),
+            before
+        );
+        let foreign_path = fixture
+            .stores
+            .catalog()
+            .lookup(fixture.foreign_namespace)
+            .unwrap();
+        assert!(!foreign_path.metadata_db().exists());
         owner.close().await;
+        fixture.stored(fixture.knowledge, |operation, keys, binding| {
+            assert!(keys.replay_payload_key(binding, None).is_err());
+            assert!(operation.encode_receipt(request).unwrap().is_none());
+        });
     });
 }
 
@@ -2268,32 +2290,39 @@ fn shared_resident_admission_commits_both_payload_keys_and_reopens_receipts() {
         }
         owner.close().await;
 
-        // A fresh owner can read the exact keys and data using existing-only custody.
+        // The committed generation holds both payload keys and both rows.
+        fixture.stored(fixture.first, |operation, source, binding| {
+            for (slot, subject) in [(1, None), (2, Some(subject))] {
+                let keys = source.replay_payload_key(binding, subject).unwrap();
+                let (row, text, vector) = operation
+                    .memory_content_get(fixture.memory(slot), &keys)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(row.encoded_at_lsn, slot);
+                assert_eq!(row.subject(), subject);
+                assert_eq!(text.as_deref(), Some(TEXT));
+                assert_eq!(vector, Some(VECTOR));
+            }
+        });
+
+        // A fresh owner serves the same rows and receipts using existing-only custody.
         let (reopened, drain) = fixture.owner();
         for (slot, subject) in [(1, None), (2, Some(subject))] {
             let caller = fixture.caller(fixture.first, subject);
             let request = RequestId::from([slot as u8; 16]);
-            let reader = reopened.clone();
-            let scope_caller = caller.clone();
-            let memory = fixture.memory(slot);
-            glommio::executor()
-                .spawn_blocking(move || {
-                    reader
-                        .with_resident(&scope_caller, |operation, source, binding| {
-                            let keys = source.replay_payload_key(binding, subject).unwrap();
-                            let (row, text, vector) = operation
-                                .memory_content_get(memory, &keys)
-                                .unwrap()
-                                .unwrap();
-                            assert_eq!(row.encoded_at_lsn, slot);
-                            assert_eq!(row.subject(), subject);
-                            assert_eq!(text.as_deref(), Some(TEXT));
-                            assert_eq!(vector, Some(VECTOR));
-                            Ok(())
-                        })
-                        .unwrap();
-                })
-                .await;
+            let inspected = reopened
+                .clone()
+                .inspect(
+                    caller.clone(),
+                    MemoryInspectRequest {
+                        memory_id: fixture.memory(slot).raw(),
+                        act_as: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(inspected.text, TEXT);
+            assert_eq!(inspected.artifact.vector, VECTOR.to_vec());
             let repeat = fixture.intent(fixture.first, &caller, slot, request, 11);
             let receipt = reopened
                 .clone()
@@ -2350,32 +2379,23 @@ fn shared_resident_admission_refuses_wrong_scope_and_actor_before_wal() {
             ));
             assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
         }
-        let probe = owner.clone();
-        glommio::executor()
-            .spawn_blocking(move || {
-                probe
-                    .with_resident(&caller, |operation, keys, binding| {
-                        assert!(operation.encode_receipt(request).unwrap().is_none());
-                        assert!(keys.replay_payload_key(binding, None).is_err());
-                        assert!(keys
-                            .replay_payload_key(binding, subject.mention_subject())
-                            .is_err());
-                        Ok(())
-                    })
-                    .unwrap();
-            })
-            .await;
         owner.close().await;
+        fixture.stored(fixture.first, |operation, keys, binding| {
+            assert!(operation.encode_receipt(request).unwrap().is_none());
+            assert!(keys.replay_payload_key(binding, None).is_err());
+            assert!(keys
+                .replay_payload_key(binding, subject.mention_subject())
+                .is_err());
+        });
     });
 }
 
 #[test]
-fn shared_resident_admission_pending_blocks_sibling_and_survives_observer_drop() {
+fn shared_resident_admission_survives_observer_drop() {
     let fixture = Fixture::new();
     run_on_shard(move || async move {
         let (owner, drain) = fixture.owner();
         let caller = fixture.caller(fixture.first, None);
-        let sibling = fixture.caller(fixture.sibling, None);
         let request = RequestId::from([1; 16]);
         let intent = fixture.intent(fixture.first, &caller, 1, request, 11);
         let (permit_tx, permit_rx) = dispatch_permit_channel(1);
@@ -2394,29 +2414,7 @@ fn shared_resident_admission_pending_blocks_sibling_and_survives_observer_drop()
             permit_rx.try_recv(),
             Err(flume::TryRecvError::Empty)
         ));
-        let contender = fixture.intent(fixture.sibling, &sibling, 2, request, 12);
-        assert!(matches!(
-            owner.clone().persist_encode(sibling, contender).await,
-            Err(OpError::Overloaded(_))
-        ));
-        let stale_owner = owner.clone();
-        glommio::executor()
-            .spawn_blocking(move || {
-                let stale = {
-                    let state = stale_owner.owner.lock();
-                    let ResidentState::Pending(pending) = &state.state else {
-                        panic!("generation must stay pending until WAL completion");
-                    };
-                    let mut impostor = pending.admission;
-                    impostor.sequence += 1;
-                    EncodeTicket(impostor)
-                };
-                assert!(matches!(
-                    stale_owner.finish_encode(stale, Ok(Lsn(99))),
-                    Err(OpError::Internal(_))
-                ));
-            })
-            .await;
+        assert_eq!(owner.watermark.load(), 0);
 
         deliver(message, &owner, Lsn(1));
         permit_rx.recv_async().await.unwrap();
@@ -2428,6 +2426,10 @@ fn shared_resident_admission_pending_blocks_sibling_and_survives_observer_drop()
         assert_eq!(receipt.lsn(), Lsn(1));
         assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
         owner.close().await;
+        fixture.stored(fixture.first, |operation, _, _| {
+            let receipt = operation.encode_receipt(request).unwrap().unwrap();
+            assert_eq!(receipt.lsn(), Lsn(1));
+        });
     });
 }
 
@@ -2459,21 +2461,7 @@ fn shared_resident_admission_commit_failure_retains_checkpoint_gap_and_owner() {
         owner.watermark.reserve(2, 2);
         owner.watermark.commit(2, 2);
         assert_eq!(owner.watermark.load(), 0);
-        {
-            let state = owner.owner.lock();
-            let ResidentState::Faulted(faulted) = &state.state else {
-                panic!("accepted failed record must retain its exact owner");
-            };
-            assert_eq!(faulted.request_id, request);
-            assert_eq!(faulted.ready.resident.identity(), fixture.first);
-            assert_eq!(faulted.lsn, Some(Lsn(1)));
-        }
-        let sibling = fixture.caller(fixture.sibling, None);
-        let contender = fixture.intent(fixture.sibling, &sibling, 2, request, 12);
-        assert!(matches!(
-            owner.clone().persist_encode(sibling, contender).await,
-            Err(OpError::PermanentFault(_))
-        ));
+        assert_space_faulted(&fixture, &owner, request).await;
         assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
         owner.clone().close().await;
         assert_eq!(owner.watermark.load(), 0);
@@ -2494,14 +2482,8 @@ fn shared_resident_admission_ambiguous_append_faults_without_claiming_a_commit()
         // Losing the reply yields no trustworthy LSN at the submitting owner.
         drop(message.reply);
         assert!(matches!(write.await, Err(OpError::PermanentFault(_))));
-        {
-            let state = owner.owner.lock();
-            let ResidentState::Faulted(faulted) = &state.state else {
-                panic!("lost append result must fault the exact resident");
-            };
-            assert_eq!(faulted.request_id, request);
-            assert_eq!(faulted.lsn, None);
-        }
+        assert_space_faulted(&fixture, &owner, request).await;
+        assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
         assert_eq!(owner.watermark.load(), 0);
         owner.close().await;
     });
@@ -2524,27 +2506,50 @@ fn shared_resident_admission_canceled_pending_future_keeps_replay_obligation() {
         owner.watermark.reserve(2, 2);
         owner.watermark.commit(2, 2);
         assert_eq!(owner.watermark.load(), 0);
-        let probe = owner.clone();
-        let expected = fixture.first;
-        glommio::executor()
-            .spawn_blocking(move || {
-                let state = probe.owner.lock();
-                let ResidentState::Pending(pending) = &state.state else {
-                    panic!("cancellation must retain the admitted owner and use");
-                };
-                assert_eq!(pending.operation.identity(), expected);
-                assert!(pending.operation.encode_receipt(request).unwrap().is_none());
-            })
-            .await;
+        assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
         owner.clone().close().await;
         assert_eq!(owner.watermark.load(), 0);
+        // The synced record was never applied: it stays for WAL replay.
+        fixture.stored(fixture.first, |operation, keys, binding| {
+            assert!(operation.encode_receipt(request).unwrap().is_none());
+            let payload_key = keys.replay_payload_key(binding, None).unwrap();
+            assert!(operation
+                .memory_content_get(fixture.memory(1), &payload_key)
+                .unwrap()
+                .is_none());
+        });
     });
+}
+
+/// A faulted space answers PermanentFault to a read and to a write, and the
+/// write issues no WAL record.
+async fn assert_space_faulted(fixture: &Fixture, owner: &Arc<SpaceOperations>, request: RequestId) {
+    let caller = fixture.caller(fixture.first, None);
+    let retry = fixture.intent(fixture.first, &caller, 1, request, 11);
+    assert!(matches!(
+        owner.clone().persist_encode(caller.clone(), retry).await,
+        Err(OpError::PermanentFault(_))
+    ));
+    assert!(matches!(
+        owner
+            .clone()
+            .inspect(
+                caller,
+                MemoryInspectRequest {
+                    memory_id: fixture.memory(1).raw(),
+                    act_as: None,
+                },
+            )
+            .await,
+        Err(OpError::PermanentFault(_))
+    ));
 }
 
 mod derivation {
     use super::*;
     use brain_metadata::{DerivedStatement, QualifiedName};
     use brain_protocol::envelope::request::RequestBody;
+    use brain_workers::workers::DerivationMemberOutcome;
 
     const SUBJECT: [u8; 16] = [9; 16];
 
@@ -2685,18 +2690,22 @@ mod derivation {
             assert_eq!(input.subject(), Some(SubjectId::from_bytes(SUBJECT)));
             assert_eq!(input.namespace_name(), NAMESPACE);
 
-            let commit = glommio::spawn_local(owner.clone().commit_derivation(
-                first,
-                fixture.memory(1),
-                extracted_graph(),
-            ));
+            let commit = glommio::spawn_local(
+                owner
+                    .clone()
+                    .commit_derivations(first, vec![(fixture.memory(1), extracted_graph())]),
+            );
             let message = drain.recv_async().await.unwrap();
             let [record] = message.records.as_slice() else {
                 panic!("a derivation issues one WAL record");
             };
             assert_eq!(record.kind, WalRecordKind::SpaceDerivation);
             deliver(message, &owner, Lsn(2));
-            let committed = commit.await.unwrap();
+            let outcomes = commit.await.unwrap();
+            let [DerivationMemberOutcome::Committed(committed)] = outcomes.as_slice() else {
+                panic!("one member commits: {outcomes:?}");
+            };
+            let committed = committed.clone();
             assert_eq!(committed.counts().entities, 1);
             assert_eq!(committed.counts().statements, 1);
             let documents = committed.into_documents();
@@ -2726,6 +2735,185 @@ mod derivation {
                 .unwrap()
                 .is_empty());
             assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+            owner.close().await;
+        });
+    }
+
+    /// An extraction relation between two entities no generation holds.
+    fn unknown_endpoints() -> DerivationSettlement {
+        let relation = brain_metadata::DerivedRelation::new(
+            brain_core::RelationId::new(),
+            QualifiedName::parse("brain:related_to").unwrap(),
+            DerivedNode::Existing(EntityId::new()),
+            DerivedNode::Existing(EntityId::new()),
+            0.5,
+            ExtractorId::from(1),
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap();
+        DerivationSettlement::Graph(
+            DerivedGraph::new(Vec::new(), Vec::new(), vec![relation]).unwrap(),
+        )
+    }
+
+    #[test]
+    fn commit_batch_is_one_record() {
+        let fixture = Fixture::new();
+        run_on_shard(move || async move {
+            let (owner, drain) = fixture.owner();
+            for slot in 1..=4 {
+                encode(&fixture, &owner, &drain, slot, slot).await;
+            }
+            let first = target(&fixture, fixture.first);
+            let adapter = SpaceDerivationAdapter::new(owner.clone());
+            let settlements = vec![
+                (fixture.memory(1), extracted_graph()),
+                (fixture.memory(2), extracted_graph()),
+                (fixture.memory(3), unknown_endpoints()),
+                (fixture.memory(4), extracted_graph()),
+            ];
+            let commit = glommio::spawn_local(async move {
+                use brain_workers::workers::SpaceDerivationPort as _;
+                adapter.commit_batch(first, settlements).await
+            });
+
+            let message = drain.recv_async().await.unwrap();
+            let [record] = message.records.as_slice() else {
+                panic!("a derivation batch issues one WAL record");
+            };
+            assert_eq!(record.kind, WalRecordKind::SpaceDerivation);
+            let payload =
+                brain_storage::wal::payload::SpaceDerivationPayload::decode(&record.payload)
+                    .unwrap();
+            let origins: Vec<_> = payload.entries().iter().map(|e| e.origin()).collect();
+            assert_eq!(
+                origins,
+                [1, 2, 4].map(|slot| {
+                    brain_storage::wal::payload::SpaceDerivationOrigin::Extraction {
+                        memory_id: fixture.memory(slot),
+                    }
+                }),
+                "the refused member is left out of the record"
+            );
+            assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+            deliver(message, &owner, Lsn(5));
+
+            let outcomes = commit.await.unwrap();
+            assert_eq!(outcomes.len(), 4, "{outcomes:?}");
+            for (index, outcome) in outcomes.iter().enumerate() {
+                match (index, outcome) {
+                    (2, DerivationMemberOutcome::Refused(reason)) => {
+                        assert!(reason.contains("entity"), "{reason}");
+                    }
+                    (2, other) => panic!("the unknown endpoints are refused: {other:?}"),
+                    (_, DerivationMemberOutcome::Committed(committed)) => {
+                        assert_eq!(committed.counts().statements, 1);
+                    }
+                    (_, other) => panic!("member {index} commits: {other:?}"),
+                }
+            }
+            assert_eq!(owner.watermark.load(), 5);
+
+            let limit = NonZeroUsize::new(8).unwrap();
+            let queued: Vec<_> = owner
+                .clone()
+                .derivation_inputs(first, limit)
+                .await
+                .unwrap()
+                .iter()
+                .map(|input| input.memory_id())
+                .collect();
+            assert_eq!(
+                queued,
+                [fixture.memory(3)],
+                "only the refused member stays queued"
+            );
+            owner.close().await;
+        });
+    }
+
+    /// A fact about `entity`, an entity this settlement does not create.
+    fn fact_about(entity: EntityId) -> DerivationSettlement {
+        let statement = DerivedStatement::new(
+            StatementId::new(),
+            StatementKind::Fact,
+            DerivedNode::Existing(entity),
+            QualifiedName::parse("test:located_in").unwrap(),
+            brain_metadata::DerivedObject::Text("Shelbyville".into()),
+            0.8,
+            ExtractorId::from(1),
+            false,
+            None,
+        )
+        .unwrap();
+        DerivationSettlement::Graph(
+            DerivedGraph::new(Vec::new(), vec![statement], Vec::new()).unwrap(),
+        )
+    }
+
+    #[test]
+    fn commit_batch_checks_each_member_after_the_members_before_it() {
+        let fixture = Fixture::new();
+        run_on_shard(move || async move {
+            let (owner, drain) = fixture.owner();
+            for slot in 1..=2 {
+                encode(&fixture, &owner, &drain, slot, slot).await;
+            }
+            let first = target(&fixture, fixture.first);
+            let created = EntityId::new();
+            let creates = DerivationSettlement::Graph(
+                DerivedGraph::new(
+                    vec![brain_metadata::DerivedEntity::new(
+                        created,
+                        QualifiedName::parse("brain:Organization-unknown").unwrap(),
+                        "Acme Corporation".into(),
+                        Vec::new(),
+                        0.9,
+                    )
+                    .unwrap()],
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .unwrap(),
+            );
+            let commit = glommio::spawn_local(owner.clone().commit_derivations(
+                first,
+                vec![
+                    (fixture.memory(1), creates),
+                    (fixture.memory(2), fact_about(created)),
+                ],
+            ));
+            let message = drain.recv_async().await.unwrap();
+            let [record] = message.records.as_slice() else {
+                panic!("a derivation batch issues one WAL record");
+            };
+            let payload =
+                brain_storage::wal::payload::SpaceDerivationPayload::decode(&record.payload)
+                    .unwrap();
+            assert_eq!(
+                payload.entries().len(),
+                2,
+                "the fact about the entity the first member creates is recorded"
+            );
+            deliver(message, &owner, Lsn(3));
+
+            let outcomes = commit.await.unwrap();
+            let [DerivationMemberOutcome::Committed(creator), DerivationMemberOutcome::Committed(fact)] =
+                outcomes.as_slice()
+            else {
+                panic!("both members commit: {outcomes:?}");
+            };
+            assert_eq!(creator.counts().entities, 1);
+            assert_eq!(fact.counts().statements, 1);
+            assert_eq!(owner.watermark.load(), 3);
+            assert!(owner
+                .clone()
+                .derivation_inputs(first, NonZeroUsize::new(4).unwrap())
+                .await
+                .unwrap()
+                .is_empty());
             owner.close().await;
         });
     }
@@ -2768,96 +2956,16 @@ mod derivation {
             assert!(reopened.derivation_backlog().complete());
 
             let first = target(&fixture, fixture.first);
-            let commit = glommio::spawn_local(reopened.clone().commit_derivation(
-                first,
-                fixture.memory(1),
-                extracted_graph(),
-            ));
+            let commit = glommio::spawn_local(
+                reopened
+                    .clone()
+                    .commit_derivations(first, vec![(fixture.memory(1), extracted_graph())]),
+            );
             let message = drain.recv_async().await.unwrap();
             deliver(message, &reopened, Lsn(3));
             commit.await.unwrap();
             assert_eq!(reopened.derivation_backlog().depth(), 1);
             reopened.close().await;
-        });
-    }
-
-    #[test]
-    fn derivation_is_busy_while_a_claim_is_pending() {
-        let fixture = Fixture::new();
-        run_on_shard(move || async move {
-            let (owner, drain) = fixture.owner();
-            encode(&fixture, &owner, &drain, 1, 1).await;
-            let creator = subject_caller(&fixture, fixture.first);
-            let concept = concept_type(&owner, &creator).await;
-            let create = glommio::spawn_local(owner.clone().write_graph(
-                creator,
-                RequestBody::EntityCreate(brain_protocol::EntityCreateRequest {
-                    entity_type_id: concept,
-                    canonical_name: "Bob Smith".into(),
-                    aliases: Vec::new(),
-                    attributes_blob: Vec::new(),
-                    session_id: 0,
-                    request_id: [4; 16],
-                    act_as: None,
-                }),
-            ));
-            deliver(drain.recv_async().await.unwrap(), &owner, Lsn(2));
-            let ResponseBody::EntityCreate(subject) = create.await.unwrap() else {
-                panic!("ENTITY_CREATE answers an entity id");
-            };
-            let caller = fixture.caller(fixture.first, None);
-            let claim = RequestBody::StatementCreate(brain_protocol::StatementCreateRequest {
-                kind: brain_protocol::StatementKindWire::Fact,
-                subject: subject.entity_id,
-                predicate: "test:predicate".into(),
-                object: brain_protocol::StatementObjectWire::Value(
-                    brain_protocol::StatementValueWire::Text("value".into()),
-                ),
-                confidence: 0.9,
-                evidence: brain_protocol::EvidenceRefWire::Inline(vec![fixture
-                    .memory(1)
-                    .to_be_bytes()]),
-                extractor_id: 0,
-                valid_from_unix_nanos: 0,
-                valid_to_unix_nanos: 0,
-                event_at_unix_nanos: 0,
-                schema_version: 0,
-                session_id: 0,
-                request_id: [3; 16],
-                act_as: None,
-            });
-            let write = glommio::spawn_local(owner.clone().write_claim(caller, claim));
-            let message = drain.recv_async().await.unwrap();
-            let first = target(&fixture, fixture.first);
-            let limit = NonZeroUsize::new(4).unwrap();
-            assert!(matches!(
-                owner.clone().derivation_targets(limit).await,
-                Err(SpaceDerivationPortError::QueueFull {
-                    retry_after_ms: 1000
-                })
-            ));
-            assert!(matches!(
-                owner.clone().derivation_inputs(first, limit).await,
-                Err(SpaceDerivationPortError::QueueFull {
-                    retry_after_ms: 1000
-                })
-            ));
-            assert!(matches!(
-                owner
-                    .clone()
-                    .commit_derivation(first, fixture.memory(1), extracted_graph())
-                    .await,
-                Err(SpaceDerivationPortError::QueueFull {
-                    retry_after_ms: 1000
-                })
-            ));
-            deliver(message, &owner, Lsn(3));
-            write.await.unwrap();
-            assert_eq!(
-                owner.clone().derivation_targets(limit).await.unwrap(),
-                [first]
-            );
-            owner.close().await;
         });
     }
 
@@ -2914,17 +3022,37 @@ mod derivation {
             let sibling = subject_caller(&fixture, fixture.sibling);
             assert!(entity_names(&owner, &sibling, concept).await.is_empty());
 
-            // Without a subject no graph row can be sealed.
+            // An entity created with no end user is the tenant's own name.
             let anonymous = fixture.caller(fixture.first, None);
-            let mut refused = create("Carol");
-            if let RequestBody::EntityCreate(request) = &mut refused {
-                request.request_id = [5; 16];
-            }
-            assert!(matches!(
-                owner.clone().write_graph(anonymous, refused).await,
-                Err(OpError::InvalidRequest(_))
-            ));
+            let tenant = || {
+                let mut body = create("Carol");
+                if let RequestBody::EntityCreate(request) = &mut body {
+                    request.request_id = [5; 16];
+                }
+                body
+            };
+            let write =
+                glommio::spawn_local(owner.clone().write_graph(anonymous.clone(), tenant()));
+            let message = drain.recv_async().await.unwrap();
+            deliver(message, &owner, Lsn(2));
+            let ResponseBody::EntityCreate(tenant_created) = write.await.unwrap() else {
+                panic!("ENTITY_CREATE without a subject answers an entity id");
+            };
+            let ResponseBody::EntityCreate(tenant_repeat) = owner
+                .clone()
+                .write_graph(anonymous.clone(), tenant())
+                .await
+                .unwrap()
+            else {
+                panic!("a repeated ENTITY_CREATE without a subject answers an entity id");
+            };
+            assert_eq!(tenant_repeat.entity_id, tenant_created.entity_id);
             assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+            let tenant_names = entity_names(&owner, &anonymous, concept).await;
+            assert!(tenant_names.contains(&(
+                EntityId::from(tenant_created.entity_id),
+                Some("Carol".into())
+            )));
             owner.close().await;
         });
     }

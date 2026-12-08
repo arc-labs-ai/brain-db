@@ -16,8 +16,7 @@ use std::time::Duration;
 use brain_embed::EmbedError;
 
 use crate::embedding::endpoint::AuthScheme;
-use crate::providers::openai::parse_retry_after;
-use crate::providers::runtime::run_on_provider_runtime;
+use crate::provider_http::{parse_retry_after, run_on_provider_runtime};
 
 /// One POST to a provider's embeddings endpoint.
 ///

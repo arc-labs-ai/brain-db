@@ -28,7 +28,7 @@ use brain_metadata::tables::edge::{
 };
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::{ArtifactReader, GenerationKeyError, SubjectDataKeys, TextReader};
-use brain_planner::executor::ResidentSpaceUse;
+use brain_planner::executor::ResidentSpaceRead;
 use brain_protocol::envelope::response::EncodeStageArtifact;
 use brain_protocol::shared::primitives::EdgeKindWire;
 use brain_protocol::{
@@ -72,10 +72,10 @@ const MAX_EDGES_PER_DIRECTION: usize = 256;
 
 const _: () = assert!(MAX_EDGES_PER_DIRECTION <= FRAME_EDGE_CEILING_PER_DIRECTION);
 
-/// Project an inspection from the blocking owner's selected generation.
+/// Project an inspection through one read permit on the caller's generation.
 pub fn inspect_resident<K: SubjectDataKeys>(
     memory_id: MemoryId,
-    resident: &ResidentSpaceUse,
+    resident: &ResidentSpaceRead,
     keys: impl FnOnce(Option<SubjectId>) -> Result<K, GenerationKeyError>,
 ) -> Result<MemoryInspectResponse, OpError> {
     let limit = NonZeroUsize::new(MAX_EDGES_PER_DIRECTION).unwrap();

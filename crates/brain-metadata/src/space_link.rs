@@ -15,8 +15,8 @@ use brain_storage::{wal::Lsn, SpaceIdentity};
 use redb::{ReadTransaction, ReadableTable, Table, TableDefinition, WriteTransaction};
 
 use crate::tables::edge::{
-    derived_by, link, origin as edge_origin, range_bounds, zero_disambiguator, EdgeData, EdgeKey,
-    EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE,
+    derived_by, link, origin as edge_origin, range_bounds, reverse_index_key, zero_disambiguator,
+    EdgeData, EdgeKey, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE,
 };
 use crate::tables::memory::{space_timeline_key, MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::scope::RowScope;
@@ -1020,6 +1020,84 @@ fn at_cap(
 }
 
 // ---------------------------------------------------------------------------
+// Withdrawal.
+// ---------------------------------------------------------------------------
+
+/// What withdrawing a memory set from the derived graph removed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DerivedUnlink {
+    edges: usize,
+    dequeued: usize,
+}
+
+impl DerivedUnlink {
+    /// Derived edge rows removed from the forward index; a symmetric edge
+    /// counts once per stored direction.
+    #[must_use]
+    pub fn edges(&self) -> usize {
+        self.edges
+    }
+    /// Memories of the set that were waiting in the link queue.
+    #[must_use]
+    pub fn dequeued(&self) -> usize {
+        self.dequeued
+    }
+}
+
+/// Removes every derived memory-to-memory edge with an endpoint in
+/// `memories`, from the forward and the reverse index, and withdraws each
+/// memory from the link queue so no later record links it. Explicit edges and
+/// edges to entities stay. The work is the set's incident edges; a repeat
+/// removes nothing.
+pub fn unlink_derived_memory_edges(
+    txn: &WriteTransaction,
+    memories: &[MemoryId],
+) -> Result<DerivedUnlink, SpaceLinkError> {
+    let mut edges = txn.open_table(EDGES_TABLE)?;
+    let mut reverse = txn.open_table(EDGES_REVERSE_TABLE)?;
+    let mut doomed: Vec<EdgeKey> = Vec::new();
+    for memory in memories {
+        let anchor = NodeRef::Memory(*memory);
+        let (lo, hi) = range_bounds(anchor, None);
+        for entry in edges.range(lo.as_slice()..=hi.as_slice())? {
+            let (key, data) = entry?;
+            let key = EdgeKey::decode(key.value()).map_err(EdgeOpError::from)?;
+            if key.from == anchor && is_derived_memory_edge(&key, &data.value()) {
+                doomed.push(key);
+            }
+        }
+        for entry in reverse.range(lo.as_slice()..=hi.as_slice())? {
+            let (key, data) = entry?;
+            let key = EdgeKey::decode(key.value()).map_err(EdgeOpError::from)?;
+            if key.from == anchor && is_derived_memory_edge(&key, &data.value()) {
+                doomed.push(reverse_index_key(key));
+            }
+        }
+    }
+    let mut removed = DerivedUnlink::default();
+    for forward in doomed {
+        if edges.remove(forward.encode().as_slice())?.is_some() {
+            removed.edges += 1;
+        }
+        reverse.remove(reverse_index_key(forward).encode().as_slice())?;
+    }
+    let mut queue = txn.open_table(QUEUE)?;
+    for memory in memories {
+        if queue.remove(memory.to_be_bytes())?.is_some() {
+            removed.dequeued += 1;
+        }
+    }
+    Ok(removed)
+}
+
+fn is_derived_memory_edge(key: &EdgeKey, data: &EdgeData) -> bool {
+    matches!(
+        (key.kind, key.to),
+        (EdgeKindRef::Builtin(_), NodeRef::Memory(_))
+    ) && data.origin == edge_origin::AUTO_DERIVED
+}
+
+// ---------------------------------------------------------------------------
 // Receipts.
 // ---------------------------------------------------------------------------
 
@@ -1892,5 +1970,96 @@ mod tests {
         for gap in [0, 1, window / 3, window] {
             FollowedLink::new(mem(1), policy.weight_at(gap).unwrap()).unwrap();
         }
+    }
+
+    fn explicit_link(db: &crate::MetadataDb, from: u64, to: u64) {
+        let txn = db.write_txn().unwrap();
+        {
+            let mut edges = txn.open_table(EDGES_TABLE).unwrap();
+            let mut reverse = txn.open_table(EDGES_REVERSE_TABLE).unwrap();
+            link(
+                &mut edges,
+                &mut reverse,
+                NodeRef::Memory(mem(from)),
+                EdgeKindRef::Builtin(EdgeKind::FollowedBy),
+                NodeRef::Memory(mem(to)),
+                zero_disambiguator(),
+                &crate::tables::edge::client_edge_data(0.5, edge_origin::EXPLICIT, AT),
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    fn unlink(db: &crate::MetadataDb, memories: &[u64]) -> DerivedUnlink {
+        let ids: Vec<MemoryId> = memories.iter().map(|slot| mem(*slot)).collect();
+        let txn = db.write_txn().unwrap();
+        let removed = unlink_derived_memory_edges(&txn, &ids).unwrap();
+        txn.commit().unwrap();
+        removed
+    }
+
+    #[test]
+    fn unlink_removes_every_derived_edge_of_the_set_in_both_indexes_and_dequeues_it() {
+        let (_dir, db) = fixture(&[seed(1), seed(2), seed(3), seed(4), seed(5)]);
+        commit(
+            &db,
+            &batch(0xC1, vec![source(2, &[(1, 0.9)], Some((1, 0.8)))]),
+            40,
+        );
+        commit(
+            &db,
+            &batch(0xC2, vec![source(4, &[(3, 0.7)], Some((3, 0.6)))]),
+            41,
+        );
+        explicit_link(&db, 1, 3);
+        assert_eq!(queued(&db), vec![mem(1), mem(3), mem(5)]);
+
+        let removed = unlink(&db, &[1]);
+        assert_eq!((removed.edges(), removed.dequeued()), (3, 1));
+        assert!(edge(&db, 1, EdgeKind::SimilarTo, 2).is_none());
+        assert!(edge(&db, 2, EdgeKind::SimilarTo, 1).is_none());
+        assert!(edge(&db, 1, EdgeKind::FollowedBy, 2).is_none());
+        assert_eq!(degree(&db, 2, EdgeKind::SimilarTo), 0);
+        let rtxn = db.read_txn().unwrap();
+        for anchor in [1, 2] {
+            let incoming = crate::tables::edge::list_memory_edges_to(&rtxn, mem(anchor), None, 0)
+                .unwrap()
+                .rows;
+            let derived: Vec<_> = incoming
+                .iter()
+                .filter(|(_, _, data)| data.origin == edge_origin::AUTO_DERIVED)
+                .collect();
+            assert!(derived.is_empty(), "reverse rows of {anchor}: {derived:?}");
+        }
+        drop(rtxn);
+
+        // The explicit edge and the other memories' derived edges stay.
+        assert_eq!(
+            edge(&db, 1, EdgeKind::FollowedBy, 3).unwrap().origin,
+            edge_origin::EXPLICIT
+        );
+        assert!(edge(&db, 4, EdgeKind::SimilarTo, 3).is_some());
+        assert!(edge(&db, 3, EdgeKind::SimilarTo, 4).is_some());
+        assert!(edge(&db, 3, EdgeKind::FollowedBy, 4).is_some());
+        assert_eq!(queued(&db), vec![mem(3), mem(5)]);
+
+        // A repeat removes nothing.
+        assert_eq!(unlink(&db, &[1]), DerivedUnlink::default());
+    }
+
+    #[test]
+    fn unlink_of_both_endpoints_counts_each_stored_row_once() {
+        let (_dir, db) = fixture(&[seed(1), seed(2), seed(3)]);
+        commit(
+            &db,
+            &batch(0xC3, vec![source(2, &[(1, 0.9)], Some((1, 0.8)))]),
+            40,
+        );
+        let removed = unlink(&db, &[1, 2, 3]);
+        assert_eq!((removed.edges(), removed.dequeued()), (3, 2));
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(rows(&rtxn, EDGES_TABLE), 0);
+        assert_eq!(rows(&rtxn, EDGES_REVERSE_TABLE), 0);
     }
 }

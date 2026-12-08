@@ -516,8 +516,10 @@ fn wal_extractions(data_dir: &Path) -> BTreeMap<u128, usize> {
     {
         let payload =
             SpaceDerivationPayload::decode(&record.payload).expect("decode derivation payload");
-        if let SpaceDerivationOrigin::Extraction { memory_id } = payload.origin() {
-            *counts.entry(memory_id.raw()).or_insert(0) += 1;
+        for entry in payload.entries() {
+            if let SpaceDerivationOrigin::Extraction { memory_id } = entry.origin() {
+                *counts.entry(memory_id.raw()).or_insert(0) += 1;
+            }
         }
     }
     counts
@@ -881,7 +883,7 @@ async fn restart_mid_backlog_drains_each_memory_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn space_encode_promises_only_extraction() {
+async fn space_encode_promises_edge_and_extraction_stages() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let server = start_with_real_keystore(data_dir.path()).await;
     let mut svc = Client::connect(&server).await;
@@ -894,7 +896,14 @@ async fn space_encode_promises_only_extraction() {
             None,
         )
         .await;
-    assert_eq!(response.pending_stages, [StageKind::Extractor]);
+    assert_eq!(
+        response.pending_stages,
+        [
+            StageKind::AutoEdge,
+            StageKind::TemporalEdge,
+            StageKind::Extractor
+        ]
+    );
     assert_eq!(response.space_id, space_id(TARGET));
     drop(svc);
     server.stop().await;

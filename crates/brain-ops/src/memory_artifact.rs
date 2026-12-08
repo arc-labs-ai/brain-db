@@ -685,7 +685,7 @@ fn prune_dangling_edges(bundle: &mut EncodeStageArtifact) {
 }
 
 #[cfg(test)]
-pub(crate) fn enrichment_to_graph(
+pub fn enrichment_to_graph(
     enr: Option<brain_protocol::envelope::response::GraphEnrichment>,
 ) -> EncodeStageGraph {
     enrichment_to_graph_counted(enr).0
@@ -693,7 +693,7 @@ pub(crate) fn enrichment_to_graph(
 
 /// [`enrichment_to_graph`] plus the number of edges skipped because an
 /// entity endpoint did not resolve to a node.
-pub(crate) fn enrichment_to_graph_counted(
+fn enrichment_to_graph_counted(
     enr: Option<brain_protocol::envelope::response::GraphEnrichment>,
 ) -> (EncodeStageGraph, usize) {
     let Some(enr) = enr else {

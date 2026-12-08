@@ -6,13 +6,14 @@
 //! 0. **Polarity** — the same object asserted and denied is a contest at once,
 //!    scoped to that object and not to the cell.
 //! 1. **Tier** — a higher trust tier wins outright, except against a claim
-//!    written through the subject's own delegated channel in a single-valued
-//!    cell, which yields a contest rather than losing silently. Tier orders the
-//!    values of a single-valued cell and two claims naming one object in any
-//!    cell. In a multi-valued cell, claims naming different objects are
-//!    different values and all stay current whatever their tiers, and one
-//!    object named at two tiers is ordered by tier whichever channel wrote
-//!    either claim, so a contest never reaches the cell's other values.
+//!    written through the subject's own delegated channel that names a
+//!    different value of a single-valued cell, which yields a contest rather
+//!    than losing silently. Tier orders the values of a single-valued cell and
+//!    two claims naming one object in any cell. One object named at two tiers
+//!    is ordered by tier whichever channel wrote either claim: naming the same
+//!    value is no dispute. In a multi-valued cell, claims naming different
+//!    objects are different values and all stay current whatever their tiers,
+//!    so a contest never reaches the cell's other values.
 //! 2. **Refinement** — reached only when the tiers are equal, so a correction
 //!    at a higher tier is never filed as evidence for the claim it corrects.
 //!    The finer claim holds the cell and the coarser one is implied by it,
@@ -232,11 +233,15 @@ pub fn resolve(
         } else {
             (Side::Right, left)
         };
-        // The subject's own channel is never defeated silently. Only a
-        // single-valued cell can displace its value: in a multi-valued cell the
-        // pair names one object, the value it states holds either way, and the
-        // higher tier orders the pair without touching the cell's other values.
-        if predicate.single_valued() && loser.writer.is_own_channel_for(loser.subject) {
+        // The subject's own channel is never defeated silently: a lower-tier
+        // claim through it that names a different value of a single-valued
+        // cell contests the cell. A pair naming one object disputes nothing —
+        // the value the subject's channel states holds either way — so the
+        // higher tier orders it in any cell.
+        if !same_object
+            && predicate.single_valued()
+            && loser.writer.is_own_channel_for(loser.subject)
+        {
             return Verdict::at(Rung::Tier, Outcome::Contested(ContestScope::Cell));
         }
         return Verdict::at(Rung::Tier, Outcome::Holds(holder));
@@ -826,13 +831,6 @@ mod tests {
         let v = resolve(&high.c(), &own_low.c(), &multi(), &NoHierarchy, NOW);
         assert_eq!(v.outcome, Outcome::Holds(Side::Left));
 
-        let single_cell = resolve(&own_low.c(), &high.c(), &single(false), &NoHierarchy, NOW);
-        assert_eq!(
-            single_cell.outcome,
-            Outcome::Contested(ContestScope::Cell),
-            "a single-valued cell still contests rather than defeat the subject silently"
-        );
-
         let untouched = B::new(&s, &other, TrustTier::Reported);
         let built = [own_low, high, untouched];
         let set = resolve_set(&uncontested_cell(&built), &multi(), &NoHierarchy, NOW);
@@ -843,6 +841,54 @@ mod tests {
             "the higher tier holds the shared object and the other value stays current"
         );
         assert!(set.one_claim.is_empty());
+    }
+
+    /// In a single-valued cell, the subject's own channel naming the value a
+    /// higher-tier claim also names disputes nothing: tier orders the pair from
+    /// either side, and the cell holds that value uncontested.
+    #[test]
+    fn single_valued_same_object_own_channel_is_ordered_not_contested() {
+        let (s, shared) = (subj(1), ent(7));
+        let high = B::new(&s, &shared, TrustTier::Asserted);
+        let own_low = B::new(&s, &shared, TrustTier::Observed).by(own(s));
+
+        let v = resolve(&own_low.c(), &high.c(), &single(false), &NoHierarchy, NOW);
+        assert_eq!(v.rung, Rung::Tier);
+        assert_eq!(v.outcome, Outcome::Holds(Side::Right));
+        let v = resolve(&high.c(), &own_low.c(), &single(false), &NoHierarchy, NOW);
+        assert_eq!(v.rung, Rung::Tier);
+        assert_eq!(v.outcome, Outcome::Holds(Side::Left));
+
+        let built = [own_low, high];
+        let set = resolve_set(&uncontested_cell(&built), &single(false), &NoHierarchy, NOW);
+        assert_eq!(set.contest, None, "naming the same value is no dispute");
+        assert_eq!(set.standings, vec![Standing::Displaced, Standing::Current]);
+        assert!(set.one_claim.is_empty());
+    }
+
+    /// In a single-valued cell, the subject's own channel naming a different
+    /// value than a higher-tier claim contests the whole cell from either side
+    /// of the pair, and in a whole-cell run no value stays current.
+    #[test]
+    fn single_valued_different_object_own_channel_contests_the_cell() {
+        let s = subj(1);
+        let (backend_value, subject_value) = (ent(20), ent(21));
+        let high = B::new(&s, &backend_value, TrustTier::Asserted);
+        let own_low = B::new(&s, &subject_value, TrustTier::Observed).by(own(s));
+
+        for (l, r) in [(&own_low, &high), (&high, &own_low)] {
+            let v = resolve(&l.c(), &r.c(), &single(false), &NoHierarchy, NOW);
+            assert_eq!(v.rung, Rung::Tier);
+            assert_eq!(v.outcome, Outcome::Contested(ContestScope::Cell));
+        }
+
+        let built = [own_low, high];
+        let set = resolve_set(&uncontested_cell(&built), &single(false), &NoHierarchy, NOW);
+        assert!(
+            set.contest.is_some(),
+            "the subject's channel forces a contest"
+        );
+        assert!(!set.standings.contains(&Standing::Current));
     }
 
     /// A delegated channel for a different subject carries no exception.
@@ -1148,6 +1194,12 @@ mod tests {
             (
                 B::new(&s, &a, TrustTier::Asserted),
                 B::new(&s, &b, TrustTier::Observed).by(own(s)),
+                single(false),
+            ),
+            // rung 1 — the subject's own channel naming the same object lower
+            (
+                B::new(&s, &o, TrustTier::Asserted),
+                B::new(&s, &o, TrustTier::Observed).by(own(s)),
                 single(false),
             ),
             // rung 2 — one object asserted twice

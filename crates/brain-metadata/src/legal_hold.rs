@@ -6,7 +6,9 @@
 //! every one of the four mechanisms on every row; a scope-level hold is one
 //! check at the top of each pass.
 //!
-//! A hold requires `ADMIN` and is recorded with who set it and when.
+//! A hold requires `ADMIN` and is recorded with who set it and when. A hold
+//! is refused on a space whose placement is retiring: the delete already
+//! claimed it, and the hold check and the claim share redb's single writer.
 //!
 //! **What a hold refuses, it refuses whole.** An erasure request for a subject
 //! under hold is refused with the hold named — never queued, never partially
@@ -43,8 +45,13 @@
 
 use std::fmt::Write as _;
 
+use brain_core::SpaceId;
+use brain_storage::NamespaceUuid;
 use redb::{ReadableTable, TableDefinition};
+use uuid::Uuid;
 
+use crate::space_placement::PlacementError;
+use crate::space_retirement::placement_retiring;
 use crate::tables::entity_mention::SubjectId;
 use crate::tables::scope::RowScope;
 
@@ -162,6 +169,14 @@ pub enum LegalHoldError {
     #[error("a stored legal hold names an unreadable scope")]
     Unreadable,
 
+    /// The space is being deleted, so no hold can be placed on it.
+    #[error("space is being deleted")]
+    SpaceRetiring,
+
+    /// The space's placement could not be read.
+    #[error("legal hold placement: {0}")]
+    Placement(#[from] PlacementError),
+
     /// redb failed.
     #[error("legal hold storage: {0}")]
     Storage(String),
@@ -205,22 +220,49 @@ where
     Ok(holds)
 }
 
+fn in_space<T>(table: &T, scope: RowScope) -> Result<Vec<LegalHold>, LegalHoldError>
+where
+    T: ReadableTable<(u32, [u8; 16], [u8; 17]), LegalHoldRow>,
+{
+    let start = (scope.namespace_id, scope.space_id_bytes, [0u8; 17]);
+    let end = (scope.namespace_id, scope.space_id_bytes, [0xFFu8; 17]);
+    let mut holds = Vec::new();
+    for entry in table
+        .range(start..=end)
+        .map_err(|e| storage("reading hold range", &e))?
+    {
+        let (key, value) = entry.map_err(|e| storage("reading hold range entry", &e))?;
+        let covers = HoldScope::from_tail(key.value().2).ok_or(LegalHoldError::Unreadable)?;
+        holds.push(materialize(scope, covers, value.value()));
+    }
+    Ok(holds)
+}
+
 /// Place a legal hold on a scope, preserving the first attribution forever.
 ///
-/// An existing hold is left exactly as it stands and returns `Ok(false)`.
-/// The caller commits the supplied transaction.
+/// `namespace` is the placement address of `scope`'s namespace. A space whose
+/// placement is retiring is refused with nothing written. An existing hold is
+/// left exactly as it stands and returns `Ok(false)`. The caller commits the
+/// supplied transaction.
 ///
 /// # Errors
-/// Returns [`LegalHoldError::Storage`] when redb cannot open, read, or write
-/// the hold table.
+/// Returns [`LegalHoldError::SpaceRetiring`] for a space being deleted,
+/// [`LegalHoldError::Placement`] when its placement cannot be read, or
+/// [`LegalHoldError::Storage`] when redb cannot open, read, or write the hold
+/// table.
 pub fn legal_hold_set(
     wtxn: &redb::WriteTransaction,
+    namespace: NamespaceUuid,
     scope: RowScope,
     covers: HoldScope,
     set_by: &str,
     reason: &str,
     at_unix_ms: u64,
 ) -> Result<bool, LegalHoldError> {
+    let space = SpaceId(Uuid::from_bytes(scope.space_id_bytes));
+    if placement_retiring(wtxn, namespace, space)? {
+        return Err(LegalHoldError::SpaceRetiring);
+    }
     let mut table = wtxn
         .open_table(LEGAL_HOLDS_TABLE)
         .map_err(|e| storage("opening hold table", &e))?;
@@ -286,18 +328,26 @@ pub fn legal_holds_in_space(
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
         Err(e) => return Err(storage("opening hold table", &e)),
     };
-    let start = (scope.namespace_id, scope.space_id_bytes, [0u8; 17]);
-    let end = (scope.namespace_id, scope.space_id_bytes, [0xFFu8; 17]);
-    let mut holds = Vec::new();
-    for entry in table
-        .range(start..=end)
-        .map_err(|e| storage("reading hold range", &e))?
-    {
-        let (key, value) = entry.map_err(|e| storage("reading hold range entry", &e))?;
-        let covers = HoldScope::from_tail(key.value().2).ok_or(LegalHoldError::Unreadable)?;
-        holds.push(materialize(scope, covers, value.value()));
-    }
-    Ok(holds)
+    in_space(&table, scope)
+}
+
+/// List every hold in a space inside the caller's write transaction, with the
+/// space-wide hold first. A space with any hold, space-wide or for one
+/// subject, cannot be deleted.
+///
+/// # Errors
+/// Returns [`LegalHoldError::Unreadable`] for an unrecognised key tail, or
+/// [`LegalHoldError::Storage`] when redb cannot read the table or range.
+pub fn legal_holds_in_space_in_write(
+    wtxn: &redb::WriteTransaction,
+    scope: RowScope,
+) -> Result<Vec<LegalHold>, LegalHoldError> {
+    let table = match wtxn.open_table(LEGAL_HOLDS_TABLE) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(e) => return Err(storage("opening hold table", &e)),
+    };
+    in_space(&table, scope)
 }
 
 /// Consult the space-wide and subject-specific holds before an erasure.
@@ -358,6 +408,10 @@ mod tests {
     use brain_core::NamespaceId;
     use redb::ReadableDatabase;
 
+    fn namespace() -> NamespaceUuid {
+        NamespaceUuid::from_bytes([0xCD; 16])
+    }
+
     fn scope() -> RowScope {
         RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16])
     }
@@ -377,6 +431,7 @@ mod tests {
         let wtxn = db.begin_write().unwrap();
         assert!(legal_hold_set(
             &wtxn,
+            namespace(),
             scope(),
             HoldScope::Subject(subject_one()),
             "alice",
@@ -400,7 +455,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = fresh_db(&dir);
         let wtxn = db.begin_write().unwrap();
-        legal_hold_set(&wtxn, scope(), HoldScope::Space, "alice", "case-1", 7).unwrap();
+        legal_hold_set(
+            &wtxn,
+            namespace(),
+            scope(),
+            HoldScope::Space,
+            "alice",
+            "case-1",
+            7,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         let rtxn = db.begin_read().unwrap();
         for subject in [subject_one(), subject_two()] {
@@ -416,6 +480,7 @@ mod tests {
         let wtxn = db.begin_write().unwrap();
         assert!(legal_hold_set(
             &wtxn,
+            namespace(),
             scope(),
             HoldScope::Subject(subject_one()),
             "first",
@@ -425,6 +490,7 @@ mod tests {
         .unwrap());
         assert!(!legal_hold_set(
             &wtxn,
+            namespace(),
             scope(),
             HoldScope::Subject(subject_one()),
             "second",
@@ -459,6 +525,7 @@ mod tests {
         let wtxn = db.begin_write().unwrap();
         legal_hold_set(
             &wtxn,
+            namespace(),
             scope(),
             HoldScope::Subject(subject_one()),
             "alice",
@@ -499,6 +566,7 @@ mod tests {
         let wtxn = db.begin_write().unwrap();
         legal_hold_set(
             &wtxn,
+            namespace(),
             scope(),
             HoldScope::Subject(subject_one()),
             "subject",
@@ -506,7 +574,16 @@ mod tests {
             2,
         )
         .unwrap();
-        legal_hold_set(&wtxn, scope(), HoldScope::Space, "space", "broad", 1).unwrap();
+        legal_hold_set(
+            &wtxn,
+            namespace(),
+            scope(),
+            HoldScope::Space,
+            "space",
+            "broad",
+            1,
+        )
+        .unwrap();
         wtxn.commit().unwrap();
         let rtxn = db.begin_read().unwrap();
         let holds = legal_holds_covering(&rtxn, scope(), subject_one()).unwrap();

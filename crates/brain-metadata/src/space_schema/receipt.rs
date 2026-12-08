@@ -1,9 +1,11 @@
 //! `__space_schema_receipts`: one row per committed schema request.
 //!
-//! Key: the request id. Value: `TAG | identity (48) | namespace u32 |
-//! request id (16) | digest (32) | lsn u64 | mode u8 | version u32`.
+//! Key: `namespace u32 | space id (16) | request id (16)`, so a space's
+//! receipts are one contiguous range and a purge erases them by that range.
+//! Value: `TAG | identity (48) | namespace u32 | request id (16) |
+//! digest (32) | lsn u64 | mode u8 | version u32`.
 
-use brain_core::{NamespaceId, RequestId};
+use brain_core::{NamespaceId, RequestId, SpaceId};
 use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
@@ -13,8 +15,9 @@ use super::{
     SpaceSchemaRequest,
 };
 
-pub const RECEIPTS: TableDefinition<&[u8; 16], &[u8]> =
+pub const RECEIPTS: TableDefinition<[u8; KEY_LEN], &[u8]> =
     TableDefinition::new("__space_schema_receipts");
+const KEY_LEN: usize = 4 + 16 + 16;
 const TAG: [u8; 4] = *b"BSSR";
 const LEN: usize = 4 + 48 + 4 + 16 + 32 + 8 + 1 + 4;
 
@@ -71,15 +74,10 @@ pub fn read_space_schema_receipt(
     namespace: NamespaceId,
     request_id: RequestId,
 ) -> Result<Option<SpaceSchemaReceipt>, SpaceSchemaError> {
-    let key: [u8; 16] = request_id.into();
-    match txn.open_table(RECEIPTS) {
-        Ok(table) => table
-            .get(&key)?
-            .map(|row| decode(row.value(), identity, namespace, request_id))
-            .transpose(),
-        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+    let table = txn.open_table(RECEIPTS)?;
+    let row = table.get(key(namespace, identity.space(), request_id))?;
+    row.map(|row| decode(row.value(), identity, namespace, request_id))
+        .transpose()
 }
 
 /// The version `request` created when its request id is already on record
@@ -90,9 +88,13 @@ pub fn repeat_version(
     request: &SpaceSchemaRequest,
 ) -> Result<Option<u32>, SpaceSchemaError> {
     let origin = &request.origin;
-    let key: [u8; 16] = origin.request_id.into();
     let table = txn.open_table(RECEIPTS)?;
-    let Some(row) = table.get(&key)? else {
+    let Some(row) = table.get(key(
+        origin.namespace,
+        origin.identity.space(),
+        origin.request_id,
+    ))?
+    else {
         return Ok(None);
     };
     let receipt = decode(
@@ -126,10 +128,20 @@ pub fn write(
     bytes.extend_from_slice(&lsn.raw().to_be_bytes());
     bytes.push(request.mode.kind().as_u8());
     bytes.extend_from_slice(&version.to_be_bytes());
-    let key: [u8; 16] = origin.request_id.into();
     let mut table = txn.open_table(RECEIPTS)?;
-    table.insert(&key, bytes.as_slice())?;
+    table.insert(
+        key(origin.namespace, origin.identity.space(), origin.request_id),
+        bytes.as_slice(),
+    )?;
     Ok(())
+}
+
+fn key(namespace: NamespaceId, space: SpaceId, request_id: RequestId) -> [u8; KEY_LEN] {
+    let mut key = [0u8; KEY_LEN];
+    key[..4].copy_from_slice(&namespace.raw().to_be_bytes());
+    key[4..20].copy_from_slice(space.0.as_bytes());
+    key[20..].copy_from_slice(&<[u8; 16]>::from(request_id));
+    key
 }
 
 fn decode(

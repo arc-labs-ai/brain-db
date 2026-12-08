@@ -158,16 +158,16 @@ impl Frontier {
 }
 
 #[cfg(test)]
-pub(crate) struct Xorshift(u64);
+pub struct Xorshift(u64);
 
 #[cfg(test)]
 impl Xorshift {
     #[must_use]
-    pub(crate) fn new(seed: u64) -> Self {
+    pub fn new(seed: u64) -> Self {
         Self(seed)
     }
 
-    pub(crate) fn next(&mut self) -> u64 {
+    pub fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;

@@ -462,3 +462,229 @@ fn entity_resolve_answers_from_the_generation_and_stops_at_its_wall() {
         .unwrap_err();
     assert!(matches!(error, OpError::InvalidRequest(_)), "{error:?}");
 }
+
+fn put_person(db: &MetadataDb, id: EntityId, name: &str, scope: RowScope) {
+    let wtxn = db.write_txn().unwrap();
+    let entity = Entity::new_active(
+        id,
+        EntityType::PERSON_ID,
+        name.to_owned(),
+        normalize_name(name),
+        1,
+    );
+    entity_put_named(
+        &wtxn,
+        &fixture_entity_keys(),
+        scope,
+        &entity,
+        Some(FIXTURE_SUBJECT),
+        SessionId::DEFAULT,
+        MemoryId::from_raw(2),
+        1,
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+}
+
+fn lexical(
+    txn: &redb::ReadTransaction,
+    name: &str,
+    hint: u32,
+) -> brain_protocol::EntityResolveResponse {
+    let ResponseBody::EntityResolve(answer) = prepare(entity_resolve(name, hint, false))
+        .read(txn, own_scope(), &fixture_entity_keys())
+        .unwrap()
+    else {
+        panic!("an ENTITY_RESOLVE answers one resolution");
+    };
+    answer
+}
+
+fn by_vector(
+    txn: &redb::ReadTransaction,
+    keys: &dyn EntityKeys,
+    name: &str,
+    hint: u32,
+    hits: &[(EntityId, f32)],
+) -> brain_protocol::EntityResolveResponse {
+    prepare(entity_resolve(name, hint, false))
+        .vector_resolve()
+        .expect("a type-hinted resolve has an embedding tier")
+        .resolve_in(txn, own_scope(), keys, hits)
+        .unwrap()
+}
+
+#[test]
+fn only_a_type_hinted_resolve_continues_to_the_vector_tier() {
+    let person = EntityType::PERSON_ID.raw();
+    assert!(prepare(entity_resolve("Alice", 0, false))
+        .vector_resolve()
+        .is_none());
+    assert!(prepare(entity_get(EntityId::from_bytes([1; 16])))
+        .vector_resolve()
+        .is_none());
+
+    let tier = prepare(entity_resolve("Alice", person, false))
+        .vector_resolve()
+        .unwrap();
+    let fixture = graph_fixture();
+    let txn = fixture.db.read_txn().unwrap();
+    assert!(tier.runs_after(&lexical(&txn, "Alice Jonson", person)));
+    assert!(!tier.runs_after(&lexical(&txn, "Alice Johnson", person)));
+    assert_eq!(tier.embed_text(), "Alice");
+
+    let mut request = EntityResolveRequest {
+        candidate_name: "Alice".to_owned(),
+        resolution_context: "é".repeat(150),
+        entity_type_hint: person,
+        allow_create: false,
+        request_id: [9; 16],
+        act_as: None,
+    };
+    let text = prepare(RequestBody::EntityResolve(request.clone()))
+        .vector_resolve()
+        .unwrap()
+        .embed_text()
+        .into_owned();
+    assert_eq!(text, format!("Alice {}", "é".repeat(100)));
+    request.entity_type_hint = 0;
+    let answer = crate::handlers::entity::entity_resolve_by_vector_in(
+        &txn,
+        own_scope(),
+        &fixture_entity_keys(),
+        &request,
+        &[(fixture.alice, 0.99)],
+    )
+    .unwrap();
+    assert_eq!(answer.outcome, ResolutionOutcomeWire::NotFound);
+}
+
+#[test]
+fn a_unique_in_band_hit_resolves_at_tier_3() {
+    let fixture = graph_fixture();
+    let txn = fixture.db.read_txn().unwrap();
+    let keys = fixture_entity_keys();
+    let person = EntityType::PERSON_ID.raw();
+    assert_eq!(
+        lexical(&txn, "Alice Jonson", person).outcome,
+        ResolutionOutcomeWire::NotFound
+    );
+
+    // Bob shares no trigrams with the candidate, so his hit does not count.
+    let answer = by_vector(
+        &txn,
+        &keys,
+        "Alice Jonson",
+        person,
+        &[(fixture.bob, 0.95), (fixture.alice, 0.9)],
+    );
+    assert_eq!(answer.outcome, ResolutionOutcomeWire::Resolved);
+    assert_eq!(answer.tier, 3);
+    assert_eq!(answer.confidence, 0.9);
+    assert_eq!(answer.resolved_entity, fixture.alice.to_bytes());
+    assert!(answer.candidate_ids.is_empty());
+}
+
+#[test]
+fn two_in_band_hits_are_ambiguous_best_first() {
+    let fixture = graph_fixture();
+    let alicia = EntityId::from_bytes([0xa2; 16]);
+    put_person(&fixture.db, alicia, "Alicia Johnston", own_scope());
+    let txn = fixture.db.read_txn().unwrap();
+    let keys = fixture_entity_keys();
+    let person = EntityType::PERSON_ID.raw();
+
+    let answer = by_vector(
+        &txn,
+        &keys,
+        "Alice Jonson",
+        person,
+        &[(fixture.alice, 0.8), (alicia, 0.95), (fixture.alice, 0.79)],
+    );
+    assert_eq!(answer.outcome, ResolutionOutcomeWire::Ambiguous);
+    assert_eq!(answer.tier, 3);
+    assert_eq!(answer.confidence, 0.95);
+    assert_eq!(answer.resolved_entity, [0; 16]);
+    assert_eq!(
+        answer.candidate_ids,
+        vec![alicia.to_bytes(), fixture.alice.to_bytes()]
+    );
+}
+
+#[test]
+fn a_foreign_type_scope_or_score_is_not_found() {
+    let fixture = graph_fixture();
+    let txn = fixture.db.read_txn().unwrap();
+    let keys = fixture_entity_keys();
+    let person = EntityType::PERSON_ID.raw();
+
+    for (name, hint, hits) in [
+        // Alice is a Person, not the hinted type.
+        ("Alice Jonson", person + 1, vec![(fixture.alice, 0.95)]),
+        // Carol belongs to the sibling space.
+        ("Carol Jone", person, vec![(fixture.foreign, 0.99)]),
+        // Under the 0.78 band.
+        ("Alice Jonson", person, vec![(fixture.alice, 0.77)]),
+        ("Alice Jonson", person, vec![(fixture.alice, f32::NAN)]),
+        // No row.
+        (
+            "Alice Jonson",
+            person,
+            vec![(EntityId::from_bytes([0xee; 16]), 0.99)],
+        ),
+        ("Alice Jonson", person, vec![]),
+    ] {
+        let answer = by_vector(&txn, &keys, name, hint, &hits);
+        assert_eq!(
+            answer.outcome,
+            ResolutionOutcomeWire::NotFound,
+            "{name} {hits:?}"
+        );
+        assert_eq!(answer.resolved_entity, [0; 16]);
+        assert_eq!(answer.tier, 0);
+    }
+}
+
+#[test]
+fn the_vector_tier_reads_only_the_nearest_hits() {
+    let fixture = graph_fixture();
+    let txn = fixture.db.read_txn().unwrap();
+    let keys = fixture_entity_keys();
+    let person = EntityType::PERSON_ID.raw();
+    let limit = crate::handlers::entity::ENTITY_RESOLVE_VECTOR_HITS;
+
+    let mut hits = vec![(fixture.alice, 0.9)];
+    hits.extend(std::iter::repeat_n((fixture.foreign, 0.99), limit - 1));
+    let answer = by_vector(&txn, &keys, "Alice Jonson", person, &hits);
+    assert_eq!(answer.outcome, ResolutionOutcomeWire::Resolved);
+
+    hits.push((fixture.foreign, 0.99));
+    let answer = by_vector(&txn, &keys, "Alice Jonson", person, &hits);
+    assert_eq!(answer.outcome, ResolutionOutcomeWire::NotFound);
+}
+
+#[test]
+fn an_entity_whose_name_does_not_open_is_not_a_tier_3_answer() {
+    let fixture = graph_fixture();
+    let txn = fixture.db.read_txn().unwrap();
+    let person = EntityType::PERSON_ID.raw();
+    // The name-tag key without the subject's data key.
+    let erased = brain_metadata::InMemoryEntityKeys::new([0x5A; 32]);
+
+    let answer = by_vector(
+        &txn,
+        &erased,
+        "Alice Jonson",
+        person,
+        &[(fixture.alice, 0.95)],
+    );
+    assert_eq!(answer.outcome, ResolutionOutcomeWire::NotFound);
+    let answer = by_vector(
+        &txn,
+        &fixture_entity_keys(),
+        "Alice Jonson",
+        person,
+        &[(fixture.alice, 0.95)],
+    );
+    assert_eq!(answer.outcome, ResolutionOutcomeWire::Resolved);
+}

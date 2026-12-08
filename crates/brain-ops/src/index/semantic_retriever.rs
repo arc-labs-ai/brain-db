@@ -2124,9 +2124,8 @@ pub(crate) fn cosine_prenorm(a: &[f32; VECTOR_DIM], a_norm: f32, b: &[f32; VECTO
 }
 
 fn memory_kind_to_u8(kind: brain_core::MemoryKind) -> u8 {
-    // Mirror brain-metadata::tables::memory::memory_kind_to_u8
-    // (which is `pub(crate)` so we duplicate the 3-arm match
-    // here rather than expose it crate-wide).
+    // The same byte per kind as brain-metadata's memory table
+    // (`tables::memory::memory_kind_to_u8`).
     match kind {
         brain_core::MemoryKind::Episodic => 0,
         brain_core::MemoryKind::Semantic => 1,

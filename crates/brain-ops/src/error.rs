@@ -18,7 +18,7 @@ use thiserror::Error;
 use brain_core::{MemoryId, NamespaceId};
 use brain_planner::executor::writer::WriteRefusal;
 use brain_planner::executor::{QueryExecutionError, QueryInterrupted, ResidentSpaceRecordsError};
-use brain_planner::query::ExactRecallLoweringError;
+use brain_planner::query::{ExactRecallLoweringError, UnsupportedShape};
 use brain_planner::{ExecError, PlanError, WriterError};
 use brain_storage::SpaceIdentity;
 
@@ -375,8 +375,11 @@ pub enum ErrorCode {
     InternalError,
 }
 
+/// A space that was never created is refused as an invalid argument: the caller
+/// fixes it with SPACE_CREATE, and no not-found code names a space.
 fn not_found_code(what: &str) -> ErrorCode {
     match what {
+        "space" => ErrorCode::InvalidRequest,
         "memory" => ErrorCode::MemoryNotFound,
         "entity" | "subject entity" => ErrorCode::EntityNotFound,
         "statement" => ErrorCode::StatementNotFound,
@@ -639,6 +642,8 @@ mod tests {
             ("statement", ErrorCode::StatementNotFound),
             ("subscription", ErrorCode::SubscriptionNotFound),
             ("relation", ErrorCode::NotFound),
+            ("schema", ErrorCode::NotFound),
+            ("space", ErrorCode::InvalidRequest),
         ] {
             let handler = OpError::NotFound {
                 what,
@@ -680,6 +685,43 @@ mod tests {
         let plan = OpError::from(PlanError::Unsupported("plan shape"));
         assert_eq!(memory.error_code(), ErrorCode::MemoryNotFound);
         assert_eq!(plan.error_code(), ErrorCode::InvalidRequest);
+    }
+
+    #[test]
+    fn over_budget_recall_lowering_is_a_plan_refusal() {
+        let over = || PlanError::QueryTooExpensive {
+            estimated_ms: 1400.0,
+            budget_ms: 1000.0,
+        };
+        let refused = OpError::from(ExactRecallLoweringError::Cost(over()));
+        assert!(matches!(&refused, OpError::PlanError(plan) if *plan == over()));
+        assert_eq!(refused.error_code(), ErrorCode::InvalidRequest);
+        let message = refused.to_string();
+        assert!(message.contains("1400.0"), "{message}");
+        assert!(message.contains("1000.0"), "{message}");
+
+        let fault = OpError::from(ExactRecallLoweringError::MissingCue);
+        assert!(matches!(
+            &fault,
+            OpError::RecallLowering(ExactRecallLoweringError::MissingCue)
+        ));
+        assert_eq!(fault.error_code(), ErrorCode::InternalError);
+
+        let oversized = OpError::from(ExactRecallLoweringError::InvalidShape {
+            operator: "AnnTopK",
+            cause: UnsupportedShape::ScanRowsExceeded {
+                rows: 4097,
+                cap: 4096,
+            },
+        });
+        assert!(matches!(
+            &oversized,
+            OpError::RecallQuota(ResidentSpaceRecordsError::SearchBudget {
+                resource: "row",
+                limit: 4096,
+            })
+        ));
+        assert_eq!(oversized.error_code(), ErrorCode::QuotaExceeded);
     }
 
     #[test]
@@ -1152,6 +1194,26 @@ mod permanent_fault_tests {
             redb::TableError::TableDoesNotExist("x".into()),
         );
         assert!(matches!(OpError::from(error), OpError::PermanentFault(_)));
+    }
+}
+
+/// A plan over the cost budget is the caller's to narrow, so it reaches the wire as
+/// an invalid request naming the estimate and the budget. A vector scan over a space
+/// larger than one exact scan reads is the same row-budget refusal execution gives.
+/// Every other lowering failure is an internal fault.
+impl From<ExactRecallLoweringError> for OpError {
+    fn from(error: ExactRecallLoweringError) -> Self {
+        match error {
+            ExactRecallLoweringError::Cost(plan) => OpError::PlanError(plan),
+            ExactRecallLoweringError::InvalidShape {
+                cause: UnsupportedShape::ScanRowsExceeded { cap, .. },
+                ..
+            } => OpError::RecallQuota(ResidentSpaceRecordsError::SearchBudget {
+                resource: "row",
+                limit: cap,
+            }),
+            other => OpError::RecallLowering(other),
+        }
     }
 }
 

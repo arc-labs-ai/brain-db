@@ -18,11 +18,11 @@ struct ActAs {
 
 The selector field is named `space`, not `space_id`. `space_id` is the derived 16-byte storage id (`UUIDv5(namespace, space)`) everywhere else in this protocol; the input string that it is derived from is a different value and carries a different name. The server derives `space_id` at request ingress and never parses the string for sub-scopes.
 
-`act_as: Option<ActAs>` appears on **every tenant-scoped request** — all 57 of them:
+`act_as: Option<ActAs>` appears on **every tenant-scoped request** — all 58 of them:
 
 | Family | Requests carrying `act_as` |
 |---|---|
-| Cognitive | `ENCODE`, `ENCODE_VECTOR_DIRECT`, `RECALL`, `PLAN`, `REASON`, `FORGET`, `LINK`, `UNLINK`, `MEMORY_LIST`, `MEMORY_INSPECT` |
+| Cognitive | `ENCODE`, `ENCODE_VECTOR_DIRECT`, `RECALL`, `PLAN`, `REASON`, `FORGET`, `LINK`, `UNLINK`, `MEMORY_LIST`, `MEMORY_INSPECT`, `MEMORY_FEEDBACK` |
 | Registry | `SPACE_CREATE`, `SPACE_LIST`, `SPACE_DELETE`, `SESSION_CREATE`, `SESSION_LIST`, `SESSION_DELETE` |
 | LLM credential | `LLM_CREDENTIAL_PUT`, `LLM_CREDENTIAL_GET`, `LLM_CREDENTIAL_DELETE`, `LLM_CREDENTIAL_VERIFY` |
 | Schema | `SCHEMA_UPLOAD`, `SCHEMA_GET`, `SCHEMA_LIST`, `SCHEMA_VALIDATE`, `SCHEMA_REPLACE`, `SCHEMA_DROP` |
@@ -450,6 +450,30 @@ Three outcomes, deliberately kept apart:
 - **The memory does not exist, belongs to another `(namespace, space)`, or has been forgotten** — `MemoryNotFound`. A tombstoned memory is gone for this verb exactly as it is for `RECALL` and for `MEMORY_LIST`; answering a forgotten memory with an empty-artifact success would collide with the second case above, which is the one condition this response shape exists to express.
 
 A foreign-tenant id is deliberately indistinguishable from a missing one.
+
+### 28a. MEMORY_FEEDBACK_REQ (0x29)
+
+```rust
+struct MemoryFeedbackRequest {
+    request_id: RequestId,                   // nonzero; feedback is idempotent on it
+    recall_request_id: Option<RequestId>,    // optional (omitted when absent): the recall being judged
+    items: Vec<MemoryFeedbackItem>,          // 1..=64, each naming a distinct memory
+    act_as: Option<ActAs>,
+}
+
+struct MemoryFeedbackItem {
+    memory_id: MemoryId,
+    verdict: FeedbackVerdict,                // Used = 0 | NotUsed = 1 | Wrong = 2
+    statement_id: Option<StatementId>,       // optional (omitted when absent): the claim the verdict is about
+}
+```
+
+The caller's verdicts on memories a recall returned. They feed recall ranking in the caller's `(namespace, space)`; they change no memory and no claim. Requires the `ENCODE` permission bit, because the request writes.
+
+- A nil `request_id`, an empty `items`, more than 64 items, or a memory named twice refuses the whole frame as `MalformedPayload`. Nothing is recorded from a refused frame.
+- A `verdict` byte outside `0..=2` refuses the whole frame. There is no unknown-verdict fallback: a misread verdict would move ranking the wrong way.
+- `Wrong` is a ranking signal, not a correction. The response names the current claims the `Wrong` memories evidence; the caller changes them with `STATEMENT_SUPERSEDE` or `STATEMENT_RETRACT`.
+- A repeat of a `request_id` counts once and is answered from the first application's receipt.
 
 ### 29. GET_CAPABILITIES_REQ (0x32)
 
@@ -1260,6 +1284,19 @@ The budget is spent per direction rather than across the pair. A single combined
 `annotation` is a per-edge label the wire type permits and no write path sets on a memory↔memory edge. The annotated edges the extractor writes are `Mentions` edges anchored on entities, which this view does not carry. The field is present because the edge record carries it, not because this verb populates it.
 
 There is no `found: bool` on this response. An absent, foreign or forgotten memory is `MemoryNotFound`; an empty `artifact` means the bundle has not been written yet.
+
+### 63a. MEMORY_FEEDBACK_RESP (0xA9)
+
+```rust
+struct MemoryFeedbackResponse {
+    recorded: u32,                           // items applied
+    unknown: Vec<MemoryId>,                  // memories absent from the caller's space; not recorded
+    wrong_claims: Vec<StatementId>,          // at most 32 current claims the Wrong memories evidence
+    recorded_at_unix_nanos: u64,             // when the feedback was first applied; a repeat answers the same time
+}
+```
+
+`recorded + unknown.len()` is at most 64, the item ceiling of the request, and `wrong_claims` carries at most 32 claims. A frame outside either bound is refused as `MalformedPayload`. Unary: one frame per request.
 
 ### 64. GET_CAPABILITIES_RESP (0xB2)
 

@@ -127,6 +127,7 @@ pub trait SubjectEraser: Send + Sync {
     /// keeps its original setter and instant.
     ///
     /// # Errors
+    /// [`EraseError::SpaceRetiring`] when the space is being deleted, or
     /// [`EraseError::Failed`] when the hold cannot be written.
     fn hold_set(
         &self,
@@ -166,7 +167,12 @@ pub trait SubjectEraser: Send + Sync {
 pub enum EraseError {
     Held(LegalHold),
     UnknownNamespace,
-    Failed { stage: &'static str, detail: String },
+    /// The space is being deleted, so no hold can be placed on it.
+    SpaceRetiring,
+    Failed {
+        stage: &'static str,
+        detail: String,
+    },
 }
 
 impl std::fmt::Display for EraseError {
@@ -174,6 +180,7 @@ impl std::fmt::Display for EraseError {
         match self {
             Self::Held(hold) => write!(f, "{hold}"),
             Self::UnknownNamespace => f.write_str("unknown namespace"),
+            Self::SpaceRetiring => f.write_str("space is being deleted"),
             Self::Failed { stage, detail } => write!(f, "{stage}: {detail}"),
         }
     }
@@ -298,6 +305,11 @@ struct EraseReply {
 #[derive(Debug, Serialize)]
 struct HoldsReply {
     holds: Vec<HoldView>,
+}
+#[derive(Debug, Serialize)]
+struct HoldConflictReply {
+    error: &'static str,
+    detail: &'static str,
 }
 #[derive(Debug, Serialize)]
 struct HoldSetReply {
@@ -573,7 +585,8 @@ pub async fn holds_list(
 /// admin secret authorises and names nobody.
 ///
 /// Empty fields, a setter over 256 bytes, or a reason over 4096 bytes
-/// return 400. An unknown namespace returns 404.
+/// return 400. An unknown namespace returns 404. A space that is being
+/// deleted returns 409 `space_retiring` with nothing written.
 ///
 /// An existing hold is left as it stands and answers `200` rather than
 /// `201`: the attribution that matters is the first setter's.
@@ -698,6 +711,15 @@ fn map_hold_error(error: EraseError) -> Response<ResponseBody> {
         EraseError::UnknownNamespace => {
             error_response(StatusCode::NOT_FOUND, "unknown namespace\n")
         }
+        EraseError::SpaceRetiring => json_response(
+            StatusCode::CONFLICT,
+            serde_json::to_string(&HoldConflictReply {
+                error: "space_retiring",
+                detail: "the space is being deleted: no hold can be placed on it, and nothing \
+                         was written",
+            })
+            .unwrap_or_else(|_| "{}".into()),
+        ),
         error => error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error}\n")),
     }
 }
@@ -890,6 +912,21 @@ mod tests {
             })
             .status(),
             StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hold_on_a_retiring_space_answers_409_space_retiring() {
+        let response = map_hold_error(EraseError::SpaceRetiring);
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = read_to_bytes(response.into_body(), MAX_BODY_BYTES)
+            .await
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["error"], "space_retiring");
+        assert_eq!(
+            reply["detail"],
+            "the space is being deleted: no hold can be placed on it, and nothing was written"
         );
     }
 

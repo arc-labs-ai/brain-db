@@ -402,3 +402,99 @@ fn undeclared_predicates_stay_multi_valued() {
         Err(SpaceSchemaError::UnknownPredicate(_))
     ));
 }
+
+/// A store no schema request has reached reads no schema, no receipt, and
+/// the registry's facts for every predicate.
+#[test]
+fn a_fresh_store_reads_no_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+    let namespace = NamespaceId::from(7);
+    let space = SpaceId::new();
+    let identity =
+        SpaceIdentity::new(NamespaceUuid::allocate(), space, uuid::Uuid::now_v7()).unwrap();
+    let scope = RowScope::new(namespace, space);
+    let wtxn = db.write_txn().unwrap();
+    let role = predicate_intern_or_get(
+        &wtxn,
+        DeclScope::space("org", scope.space_id_bytes),
+        "role",
+        1,
+        T0,
+    )
+    .unwrap();
+    wtxn.commit().unwrap();
+
+    let rtxn = db.read_txn().unwrap();
+    assert_eq!(read_space_schema(&rtxn, scope).unwrap(), None);
+    assert!(
+        read_space_schema_receipt(&rtxn, identity, namespace, RequestId::from([1; 16]))
+            .unwrap()
+            .is_none()
+    );
+    assert!(!space_predicate_facts(&rtxn, scope, role)
+        .unwrap()
+        .single_valued());
+}
+
+impl Fixture {
+    /// A request of `identity`'s space, a sibling of the fixture's space in
+    /// the same namespace.
+    fn request_in(
+        &self,
+        identity: SpaceIdentity,
+        id: u8,
+        mode: SpaceSchemaMode,
+        version: u32,
+    ) -> SpaceSchemaRequest {
+        let origin = SpaceSchemaOrigin {
+            identity,
+            namespace: self.namespace,
+            request_id: RequestId::from([id; 16]),
+            request_digest: [id.wrapping_add(100); 32],
+            at_unix_nanos: T0,
+        };
+        SpaceSchemaRequest::new(origin, mode, version).unwrap()
+    }
+
+    fn sibling(&self) -> SpaceIdentity {
+        SpaceIdentity::new(
+            NamespaceUuid::allocate(),
+            SpaceId::new(),
+            uuid::Uuid::now_v7(),
+        )
+        .unwrap()
+    }
+}
+
+/// Two spaces of one namespace may use the same request id: each answers
+/// from its own receipt.
+#[test]
+fn a_request_id_is_scoped_to_its_space() {
+    let fx = fixture();
+    let sibling = fx.sibling();
+    let mine = fx.request(1, SpaceSchemaMode::Merge(decls(&["org:person"], vec![])), 1);
+    let theirs = fx.request_in(
+        sibling,
+        1,
+        SpaceSchemaMode::Replace(decls(&["org:team"], vec![])),
+        1,
+    );
+    fx.commit(&mine, 10).unwrap();
+    assert_eq!(
+        fx.commit(&theirs, 11).unwrap(),
+        SpaceSchemaOutcome::Applied { version: 1 }
+    );
+
+    let rtxn = fx.db.read_txn().unwrap();
+    let request_id = RequestId::from([1; 16]);
+    let own = read_space_schema_receipt(&rtxn, fx.identity, fx.namespace, request_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(own.mode(), SpaceSchemaModeKind::Merge);
+    let other = read_space_schema_receipt(&rtxn, sibling, fx.namespace, request_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(other.mode(), SpaceSchemaModeKind::Replace);
+    assert_eq!(other.lsn(), Lsn(11));
+}

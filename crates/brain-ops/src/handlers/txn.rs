@@ -3896,7 +3896,7 @@ mod tests {
                     (number as u128).to_be_bytes(),
                     MIN_TIMEOUT_SECONDS,
                     conn,
-                    NamespaceId::SYSTEM,
+                    NamespaceId::from(number as u32 / MAX_OPEN_TXNS_PER_NAMESPACE + 1),
                     || None,
                 )
                 .unwrap();

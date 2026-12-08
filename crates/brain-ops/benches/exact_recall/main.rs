@@ -194,7 +194,7 @@ mod linux {
     fn recall_once(
         fixture: &brain_ops::test_support::KeyedOpsFixture,
         caller: &RequestCaller,
-        operation: &brain_planner::executor::ResidentSpaceUse,
+        reader: &brain_planner::executor::ResidentSpaceRead,
         trace: bool,
     ) -> Result<brain_protocol::ops::memory::RecallResponseFrame, brain_ops::OpError> {
         let prepared = futures_lite::future::block_on(ResidentRecall::prepare(
@@ -203,7 +203,7 @@ mod linux {
             &fixture.ctx,
         ))?;
         prepared.execute(
-            operation,
+            reader,
             QueryDeadline::new(Instant::now() + DEADLINE, Arc::default()),
             None,
             recall_keys,
@@ -217,11 +217,12 @@ mod linux {
         let (_root, fixture) = context(mode == Mode::Hybrid);
         let caller = caller(space);
         let operation = space.acquire();
+        let reader = space.read();
         let recall = |trace: bool| {
             if mode == Mode::LexicalCold {
                 space.commit_encode(&operation);
             }
-            let response = recall_once(&fixture, &caller, &operation, trace).unwrap();
+            let response = recall_once(&fixture, &caller, &reader, trace).unwrap();
             assert!(
                 !response.memories.is_empty(),
                 "{} at {} rows returned no hits",
@@ -242,7 +243,7 @@ mod linux {
             }
             let io_before = ThreadIo::read();
             let started = Instant::now();
-            let response = recall_once(&fixture, &caller, &operation, false).unwrap();
+            let response = recall_once(&fixture, &caller, &reader, false).unwrap();
             times.push(started.elapsed());
             tally.add(io_before, ThreadIo::read());
             assert!(
@@ -290,8 +291,8 @@ mod linux {
     fn run_refused(space: &SeededSpace) {
         let (_root, fixture) = context(true);
         let caller = caller(space);
-        let operation = space.acquire();
-        let outcome = recall_once(&fixture, &caller, &operation, false);
+        let reader = space.read();
+        let outcome = recall_once(&fixture, &caller, &reader, false);
         match outcome {
             Err(brain_ops::OpError::RecallQuota(cause)) => println!(
                 "rows={} arm=hybrid-refused result=refused error=RecallQuota cause=\"{cause}\"",

@@ -1,9 +1,11 @@
 //! `__space_edit_receipts`: one row per committed edit request.
 //!
-//! Key: the request id. Value: `TAG | identity (48) | namespace u32 |
+//! Key: `namespace u32 | space id (16) | request id (16)`, so a space's
+//! receipts are one contiguous range.
+//! Value: `TAG | identity (48) | namespace u32 |
 //! request id (16) | digest (32) | lsn u64 | operation u8 | answer`.
 
-use brain_core::{NamespaceId, RequestId};
+use brain_core::{NamespaceId, RequestId, SpaceId};
 use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
@@ -11,7 +13,9 @@ use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 use super::answer;
 use super::{SpaceEdit, SpaceEditAnswer, SpaceEditCorruption, SpaceEditError, SpaceEditKind};
 
-const RECEIPTS: TableDefinition<&[u8; 16], &[u8]> = TableDefinition::new("__space_edit_receipts");
+const RECEIPTS: TableDefinition<[u8; KEY_LEN], &[u8]> =
+    TableDefinition::new("__space_edit_receipts");
+const KEY_LEN: usize = 4 + 16 + 16;
 const TAG: [u8; 4] = *b"BEDT";
 const HEADER_LEN: usize = 4 + 48 + 4 + 16 + 32 + 8 + 1;
 /// The longest stored answer: an entity merge.
@@ -69,9 +73,8 @@ pub fn read_space_edit_receipt(
     namespace: NamespaceId,
     request_id: RequestId,
 ) -> Result<Option<SpaceEditReceipt>, SpaceEditError> {
-    let key: [u8; 16] = request_id.into();
     let table = txn.open_table(RECEIPTS)?;
-    let row = table.get(&key)?;
+    let row = table.get(key(namespace, identity.space(), request_id))?;
     row.map(|row| decode(row.value(), identity, namespace, request_id))
         .transpose()
 }
@@ -90,9 +93,13 @@ pub fn repeat_answer(
     edit: &SpaceEdit,
 ) -> Result<Option<SpaceEditAnswer>, SpaceEditError> {
     let origin = &edit.origin;
-    let key: [u8; 16] = origin.request_id.into();
     let table = txn.open_table(RECEIPTS)?;
-    let Some(row) = table.get(&key)? else {
+    let Some(row) = table.get(key(
+        origin.namespace,
+        origin.identity.space(),
+        origin.request_id,
+    ))?
+    else {
         return Ok(None);
     };
     let receipt = decode(
@@ -126,10 +133,20 @@ pub fn write(
     bytes.extend_from_slice(&lsn.raw().to_be_bytes());
     bytes.push(edit.op.kind().as_u8());
     answer::encode(answer, &mut bytes);
-    let key: [u8; 16] = origin.request_id.into();
     let mut table = txn.open_table(RECEIPTS)?;
-    table.insert(&key, bytes.as_slice())?;
+    table.insert(
+        key(origin.namespace, origin.identity.space(), origin.request_id),
+        bytes.as_slice(),
+    )?;
     Ok(())
+}
+
+fn key(namespace: NamespaceId, space: SpaceId, request_id: RequestId) -> [u8; KEY_LEN] {
+    let mut key = [0u8; KEY_LEN];
+    key[..4].copy_from_slice(&namespace.raw().to_be_bytes());
+    key[4..20].copy_from_slice(space.0.as_bytes());
+    key[20..].copy_from_slice(&<[u8; 16]>::from(request_id));
+    key
 }
 
 fn decode(

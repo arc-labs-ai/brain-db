@@ -55,7 +55,7 @@ const DEFAULT_CACHE_TTL_SECS: u64 = 7 * 24 * 60 * 60; // 7 days.
 /// is conservative on purpose: Haiku-class models stay sub-second
 /// under ~4k input tokens; pushing past that trades latency for
 /// signal that the bounded-context worker already filtered for.
-pub(super) const LLM_INPUT_TOKEN_BUDGET: u64 = 4_000;
+pub const LLM_INPUT_TOKEN_BUDGET: u64 = 4_000;
 
 /// Per-neighbor character cap in the rendered prompt section. The
 /// fetch helper truncates at the storage layer (200 chars); this is
@@ -80,7 +80,7 @@ pub struct LlmExtractor {
     extractor_version: u32,
     confidence_threshold: f32,
     cache_ttl: Duration,
-    pub(super) inner: Option<Arc<LlmExtractorInner>>,
+    inner: Option<Arc<LlmExtractorInner>>,
     degraded_reason: Option<String>,
     /// When this extractor fires on the ENCODE path. Threaded from the
     /// `ExtractorDef`'s `trigger` field by the materializer; defaults to
@@ -252,7 +252,7 @@ impl LlmExtractor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn build_request(
+    fn build_request(
         &self,
         inner: &LlmExtractorInner,
         // Model id of the credential resolved for this call — not
@@ -639,7 +639,7 @@ const JUDGE_ROLE_BLOCK: &str = "You are a knowledge-graph supersession judge for
 /// match one of the three verdicts so a model that drifted into
 /// free-form explanation surfaces as a Parse error rather than
 /// silently picking a default.
-pub(super) fn parse_verdict(s: &str) -> Result<JudgeVerdict, JudgeError> {
+pub fn parse_verdict(s: &str) -> Result<JudgeVerdict, JudgeError> {
     let cleaned: String = s
         .chars()
         .filter(|c| c.is_ascii_alphabetic())
@@ -715,7 +715,7 @@ fn render_value(v: &StatementValue) -> String {
 /// would muddy its prompt. Returns an empty slice when no prior tier
 /// ran (e.g. first tier in the pipeline) or no entities were extracted
 /// for this memory.
-pub(super) fn collect_prior_entities<'a>(
+pub fn collect_prior_entities<'a>(
     ctx: &'a ExtractionContext<'a>,
     memory_id: brain_core::MemoryId,
 ) -> Vec<&'a EntityMention> {
@@ -870,7 +870,7 @@ fn format_rolling_summary_section(summary: &str) -> String {
 /// date. Returns `None` when neither timestamp is usable (both zero, or the
 /// instant falls outside the representable range) — the caller then renders
 /// the placeholder empty and the prompt rule no-ops.
-pub(super) fn anchor_date_iso(mem: &Memory) -> Option<String> {
+pub fn anchor_date_iso(mem: &Memory) -> Option<String> {
     let nanos = mem.occurred_at_unix_nanos.filter(|n| *n > 0).or_else(|| {
         mem.created_at_unix_ms
             .checked_mul(1_000_000)
@@ -889,7 +889,7 @@ pub(super) fn anchor_date_iso(mem: &Memory) -> Option<String> {
 /// Render a "T-Nh" / "T-Nm" / "T-Ns" relative-time hint between two
 /// monotonic timestamps. Both arguments are unix nanos; an `older >
 /// now` case (clock skew) collapses to "T+0".
-pub(super) fn relative_time_hint(now_unix_nanos: u64, older_unix_nanos: u64) -> String {
+pub fn relative_time_hint(now_unix_nanos: u64, older_unix_nanos: u64) -> String {
     let Some(delta_ns) = now_unix_nanos.checked_sub(older_unix_nanos) else {
         return "T+0".into();
     };
@@ -915,7 +915,7 @@ pub(super) fn relative_time_hint(now_unix_nanos: u64, older_unix_nanos: u64) -> 
 /// UTF-8-safe char-count truncation with an ellipsis suffix on
 /// overflow. Mirrors the storage-layer helper of the same name in
 /// `brain_ops::apply::encode_helpers`.
-pub(super) fn truncate_chars(s: &str, max_chars: usize) -> String {
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();
     }
@@ -934,7 +934,7 @@ pub(super) fn truncate_chars(s: &str, max_chars: usize) -> String {
 /// request exceeds [`LLM_INPUT_TOKEN_BUDGET`] the function drops the
 /// summary first, then trims neighbors from the lowest-similarity
 /// end until the request fits.
-pub(super) fn render_prompt_with_context(
+pub fn render_prompt_with_context(
     template: &str,
     memory_text: &str,
     prior_entities: &[&EntityMention],
@@ -1068,7 +1068,7 @@ fn approx_tokens_of(s: &str) -> u64 {
 /// classify actions as Event and set `event_at` for relative expressions
 /// ("last Saturday", "in June") the pattern extractor missed. Empty when
 /// the memory carries no usable timestamp — the prompt rule then no-ops.
-pub(super) fn substitute_schema_placeholders(
+pub fn substitute_schema_placeholders(
     template: &str,
     declared_entity_types: Option<&str>,
     candidate_predicates: Option<&str>,
@@ -1085,7 +1085,7 @@ pub(super) fn substitute_schema_placeholders(
         .replace("{ANCHOR_DATE}", anchor_date.unwrap_or(""))
 }
 
-pub(super) fn render_prompt(
+pub fn render_prompt(
     template: &str,
     memory_text: &str,
     prior_entities: &[&EntityMention],
@@ -1142,7 +1142,7 @@ fn format_prior_entities_section(prior_entities: &[&EntityMention]) -> String {
 /// uppercase + underscores only — that's the convention the templating
 /// layer reserves. Lowercase / mixed-case curly fragments are left
 /// alone so JSON examples in the prompt body don't get flagged.
-pub(super) fn find_unfilled_placeholder(s: &str) -> Option<String> {
+pub fn find_unfilled_placeholder(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -1279,7 +1279,7 @@ fn read_event_at(v: &Value) -> Option<u64> {
 /// entity type is offered under. The namespace is rewritten to the caller's
 /// own tenant downstream in `resolver::resolve_entity_type`, so `brain:` here
 /// means "unqualified", not "shared across tenants".
-pub(crate) fn project_named_entity(
+pub fn project_named_entity(
     v: &Value,
     extractor_id: u32,
     extractor_version: u32,
@@ -1944,3 +1944,6 @@ fn extraction_failure_class(e: &LlmError) -> ExtractionFailureClass {
 }
 
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests;

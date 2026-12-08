@@ -60,9 +60,9 @@ use serde_json::{json, Value};
 use crate::client::{model_id_hash, LlmClient, LlmFuture};
 use crate::error::LlmError;
 use crate::pricing::ModelPricing;
+use crate::provider_http::{parse_retry_after, run_on_provider_runtime};
 use crate::providers::negotiation::{self, Feature, Features, Negotiable, Negotiator, SendFuture};
 use crate::providers::pool::TenantGate;
-use crate::providers::runtime::run_on_provider_runtime;
 use crate::types::{LlmRequest, LlmResponse, LlmRole, SystemBlock};
 
 const API_VERSION: &str = "2023-06-01";
@@ -76,7 +76,7 @@ pub struct AnthropicClient {
     api_key: String,
     model: String,
     model_id_hash: u64,
-    tenant_gate: Option<Arc<TenantGate>>,
+    tenant_gate: Arc<TenantGate>,
 }
 
 impl std::fmt::Debug for AnthropicClient {
@@ -91,10 +91,12 @@ impl std::fmt::Debug for AnthropicClient {
 
 impl AnthropicClient {
     /// Build over a transport the caller owns, so every tenant reaching this
-    /// endpoint sends on one connection pool. Returns `None` for an empty key:
-    /// a key that cannot sign a request is not a credential.
+    /// endpoint sends on one connection pool, holding every call to the
+    /// tenant's `gate`. Returns `None` for an empty key: a key that cannot sign
+    /// a request is not a credential.
     pub fn over(
         http: reqwest::Client,
+        gate: Arc<TenantGate>,
         model: impl Into<String>,
         api_key: impl Into<String>,
         base_url: impl Into<String>,
@@ -111,21 +113,14 @@ impl AnthropicClient {
             api_key: key,
             model_id_hash: hash,
             model: model_s,
-            tenant_gate: None,
+            tenant_gate: gate,
         })
     }
 
     /// Construct with an explicit endpoint (for tests against
-    /// mock servers).
+    /// mock servers), holding every call to `gate`.
     pub fn with_endpoint(
-        model: impl Into<String>,
-        api_key: impl Into<String>,
-        base_url: impl Into<String>,
-    ) -> Self {
-        Self::new(model, api_key.into(), base_url)
-    }
-
-    fn new(
+        gate: Arc<TenantGate>,
         model: impl Into<String>,
         api_key: impl Into<String>,
         base_url: impl Into<String>,
@@ -138,13 +133,8 @@ impl AnthropicClient {
             api_key: api_key.into(),
             model_id_hash: hash,
             model: model_s,
-            tenant_gate: None,
+            tenant_gate: gate,
         }
-    }
-
-    pub(super) fn with_tenant_gate(mut self, gate: Arc<TenantGate>) -> Self {
-        self.tenant_gate = Some(gate);
-        self
     }
 
     /// The endpoint one completion is sent to.
@@ -257,10 +247,7 @@ impl LlmClient for AnthropicClient {
                 let weight = crate::inflight::request_bytes(&request);
                 // Take the tenant ceiling first. A call waiting for its
                 // tenant's capacity holds none of the process-wide budget.
-                let _tenant_slot = match tenant_gate {
-                    Some(gate) => Some(gate.enter_call(weight).await),
-                    None => None,
-                };
+                let _tenant_slot = tenant_gate.enter_call(weight).await;
                 // Admission charges bytes against the machine's budget
                 // independently of call count. Parking applies backpressure:
                 // the durable queue retains deferred work. The request
@@ -628,15 +615,6 @@ fn decode_anthropic_response(
         });
     }
     Ok(resp)
-}
-
-fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> u64 {
-    headers
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(|secs| secs * 1000)
-        .unwrap_or(0)
 }
 
 /// Cache hit ratio of an Anthropic response: cached reads divided by
@@ -1142,35 +1120,13 @@ mod tests {
         assert!((cache_hit_ratio(&r) - 0.7).abs() < 1e-9);
     }
 
-    #[test]
-    fn parse_retry_after_returns_zero_when_absent() {
-        let headers = reqwest::header::HeaderMap::new();
-        assert_eq!(parse_retry_after(&headers), 0);
-    }
-
-    #[test]
-    fn parse_retry_after_converts_seconds_to_ms() {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("retry-after", "5".parse().unwrap());
-        assert_eq!(parse_retry_after(&headers), 5_000);
-    }
-
-    #[test]
-    fn parse_retry_after_zero_on_unparseable_value() {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(
-            "retry-after",
-            "Wed, 21 Oct 2026 07:28:00 GMT".parse().unwrap(),
-        );
-        assert_eq!(parse_retry_after(&headers), 0);
-    }
-
     /// A namespace whose registered endpoint names the cloud metadata address
     /// is refused before a connection is attempted, and the call is terminal:
     /// the same endpoint is named on every retry.
     #[tokio::test]
     async fn an_endpoint_naming_cloud_metadata_is_refused() {
         let client = AnthropicClient::with_endpoint(
+            Arc::new(TenantGate::new(1, 1 << 20)),
             "claude-haiku-4-5",
             "sk-supersecret-value",
             "http://169.254.169.254",
@@ -1374,6 +1330,7 @@ mod tests {
         assert!(
             AnthropicClient::over(
                 http.clone(),
+                Arc::new(TenantGate::new(1, 1 << 20)),
                 "claude-haiku-4-5",
                 "",
                 "https://llm.acme.example/v1"
@@ -1381,14 +1338,20 @@ mod tests {
             .is_none(),
             "an empty key is not a credential"
         );
+        let gate = Arc::new(TenantGate::new(1, 1 << 20));
         let built = AnthropicClient::over(
             http,
+            Arc::clone(&gate),
             "claude-haiku-4-5",
             "sk-tenant",
             "https://llm.acme.example/v1",
         )
         .expect("a non-empty key builds");
         assert_eq!(built.model(), "claude-haiku-4-5");
+        assert!(
+            Arc::ptr_eq(&built.tenant_gate, &gate),
+            "a pooled client holds every call to the tenant's gate"
+        );
     }
 }
 
@@ -1498,7 +1461,12 @@ mod negotiation_over_the_wire {
         let (base, seen) =
             a_model_that_refuses_forced_tool_calls(Duration::ZERO, Duration::from_secs(3)).await;
         let model = "claude-stalls-body";
-        let client = AnthropicClient::with_endpoint(model, "sk-test", base);
+        let client = AnthropicClient::with_endpoint(
+            Arc::new(TenantGate::new(1, 1 << 20)),
+            model,
+            "sk-test",
+            base,
+        );
         let mut request = LlmRequest::new(model, "hello");
         let budget = Duration::from_millis(500);
         request.timeout = budget;
@@ -1517,7 +1485,12 @@ mod negotiation_over_the_wire {
             a_model_that_refuses_forced_tool_calls(Duration::from_millis(400), Duration::ZERO)
                 .await;
         let model = "claude-slow-negotiation";
-        let client = AnthropicClient::with_endpoint(model, "sk-test", base);
+        let client = AnthropicClient::with_endpoint(
+            Arc::new(TenantGate::new(1, 1 << 20)),
+            model,
+            "sk-test",
+            base,
+        );
         let mut request = extraction_request(model);
         let budget = Duration::from_millis(700);
         request.timeout = budget;
@@ -1541,7 +1514,12 @@ mod negotiation_over_the_wire {
         let (base, seen) =
             a_model_that_refuses_forced_tool_calls(Duration::ZERO, Duration::ZERO).await;
         let model = "claude-refuses-forced-tools-a";
-        let client = AnthropicClient::with_endpoint(model, "sk-test", base);
+        let client = AnthropicClient::with_endpoint(
+            Arc::new(TenantGate::new(1, 1 << 20)),
+            model,
+            "sk-test",
+            base,
+        );
 
         let resp = client
             .complete(extraction_request(model))
@@ -1567,7 +1545,12 @@ mod negotiation_over_the_wire {
         let (base, seen) =
             a_model_that_refuses_forced_tool_calls(Duration::ZERO, Duration::ZERO).await;
         let model = "claude-refuses-forced-tools-b";
-        let client = AnthropicClient::with_endpoint(model, "sk-test", base);
+        let client = AnthropicClient::with_endpoint(
+            Arc::new(TenantGate::new(1, 1 << 20)),
+            model,
+            "sk-test",
+            base,
+        );
 
         client
             .complete(extraction_request(model))
@@ -1601,6 +1584,7 @@ mod endpoint_tests {
     fn a_registered_credential_is_reached_at_the_host_it_names() {
         let client = AnthropicClient::over(
             crate::egress::pooled_client(4),
+            Arc::new(TenantGate::new(1, 1 << 20)),
             "claude-haiku-4-5",
             "sk-tenant",
             "https://llm.acme.example/v1",
@@ -1617,6 +1601,7 @@ mod endpoint_tests {
     fn an_empty_key_yields_no_client_whatever_host_it_names() {
         assert!(AnthropicClient::over(
             crate::egress::pooled_client(4),
+            Arc::new(TenantGate::new(1, 1 << 20)),
             "claude-haiku-4-5",
             "",
             "https://llm.acme.example/v1",
@@ -1631,6 +1616,7 @@ mod endpoint_tests {
     fn a_versioned_base_is_reached_one_version_deep() {
         let client = AnthropicClient::over(
             crate::egress::pooled_client(4),
+            Arc::new(TenantGate::new(1, 1 << 20)),
             "claude-haiku-4-5",
             "sk-tenant",
             "https://api.anthropic.com/v1",
@@ -1653,6 +1639,7 @@ mod endpoint_tests {
     fn a_deployment_prefix_is_kept_whole() {
         let client = AnthropicClient::over(
             crate::egress::pooled_client(4),
+            Arc::new(TenantGate::new(1, 1 << 20)),
             "claude-haiku-4-5",
             "sk-tenant",
             "https://gateway.acme.example/anthropic/v1",

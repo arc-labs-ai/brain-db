@@ -537,6 +537,12 @@ pub async fn dispatch(
                 .map(|b| single(ResponseBody::MemoryInspect(b)))
         }
 
+        // Feedback is counted only in a created space's exact generation,
+        // which the shard's space owner serves.
+        RequestBody::MemoryFeedback(_) => Err(OpError::InvalidRequest(
+            "MEMORY_FEEDBACK requires the exact space owner".into(),
+        )),
+
         RequestBody::GraphFetch(r) => crate::handlers::graph_fetch::handle_graph_fetch(r, ctx)
             .map(|b| single(ResponseBody::GraphFetch(b))),
 
@@ -1133,6 +1139,7 @@ fn required_permission(req: &RequestBody) -> Option<(u32, &'static str)> {
         RequestBody::MemoryList(_) => (perm_bits::RECALL, "MEMORY_LIST"),
         // Per-memory inspection — same read capability.
         RequestBody::MemoryInspect(_) => (perm_bits::RECALL, "MEMORY_INSPECT"),
+        RequestBody::MemoryFeedback(_) => (perm_bits::ENCODE, "MEMORY_FEEDBACK"),
 
         // Streaming reads.
         RequestBody::Subscribe(_) | RequestBody::Unsubscribe(_) | RequestBody::CancelStream(_) => {
@@ -1366,6 +1373,60 @@ mod tests {
                 dispatch(req, caller, &ctx).await,
                 Err(OpError::InvalidRequest(reason)) if reason == "api key has no user identity; re-mint it"
             ));
+        });
+    }
+
+    fn feedback_req(memory_id: u128) -> RequestBody {
+        RequestBody::MemoryFeedback(
+            brain_protocol::envelope::request::MemoryFeedbackRequest::new(
+                [3; 16],
+                None,
+                vec![brain_protocol::envelope::request::MemoryFeedbackItem {
+                    memory_id,
+                    verdict: brain_protocol::envelope::request::FeedbackVerdictWire::Used,
+                    statement_id: None,
+                }],
+                None,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn memory_feedback_requires_the_encode_bit() {
+        let memory = brain_core::MemoryId::pack(7, 1, 1).raw();
+        let recall_only = strict(perm_bits::RECALL, "acme", space(1));
+        assert!(matches!(
+            enforce_permission(&recall_only, &feedback_req(memory)),
+            Err(OpError::Unauthorized(_))
+        ));
+        let encode = strict(perm_bits::ENCODE, "acme", space(1));
+        enforce_permission(&encode, &feedback_req(memory)).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memory_feedback_is_routed_to_the_exact_space_owner() {
+        crate::test_support::run_in_glommio(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = crate::handlers::entity::entity_handler_test_context(dir.path());
+            let caller = RequestCaller::from_scope(
+                space(1),
+                [0; 16],
+                [7; 16],
+                "acme".into(),
+                perm_bits::ENCODE,
+            );
+            let memory = brain_core::MemoryId::pack(7, 1, 1).raw();
+            let answer = dispatch(feedback_req(memory), caller, &ctx).await;
+            assert!(
+                matches!(
+                    &answer,
+                    Err(OpError::InvalidRequest(reason))
+                        if reason == "MEMORY_FEEDBACK requires the exact space owner"
+                ),
+                "{answer:?}"
+            );
         });
     }
 

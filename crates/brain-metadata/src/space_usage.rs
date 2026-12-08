@@ -602,11 +602,7 @@ pub fn usage_of(
     scope: RowScope,
     memory: MemoryId,
 ) -> Result<Option<SpaceMemoryUsage>, SpaceUsageError> {
-    match rtxn.open_table(store::ROWS) {
-        Ok(table) => store::read(&table, scope, memory),
-        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+    store::read(&rtxn.open_table(store::ROWS)?, scope, memory)
 }
 
 /// Up to `limit` usage rows of `scope` in ascending memory order, starting
@@ -625,11 +621,7 @@ pub fn usage_rows(
         }
         .into());
     }
-    match rtxn.open_table(store::ROWS) {
-        Ok(table) => store::page(&table, scope, after, limit),
-        Err(redb::TableError::TableDoesNotExist(_)) => Ok(Vec::new()),
-        Err(error) => Err(error.into()),
-    }
+    store::page(&rtxn.open_table(store::ROWS)?, scope, after, limit)
 }
 
 /// Removes `memory`'s usage row in `scope`, in the transaction that forgets

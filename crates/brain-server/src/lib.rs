@@ -270,6 +270,7 @@ pub fn run() -> ExitCode {
     // is installed, so every figure this boot resolves describes one machine
     // rather than two moments of a live sensor.
     let available = machine::available_memory_bytes();
+    let fd_soft_limit = machine::fd_soft_limit();
     // Every sizing value this process runs with, resolved from one reading of
     // the machine and the operator's `[shard]` overrides. The table carries
     // the page caches, lexical writer heaps, derivation budget and every
@@ -280,7 +281,7 @@ pub fn run() -> ExitCode {
     // The whole table is logged and served at `GET /v1/bounds`, because a
     // sizing value nobody reports is one nobody can tell is wrong.
     let bounds = brain_core::bounds::resolve(
-        &machine::probe(available, cfg.storage.shards()),
+        &machine::probe(available, fd_soft_limit, cfg.storage.shards()),
         &brain_core::bounds::Overrides {
             wal_batch_bytes: cfg
                 .shard
@@ -289,6 +290,21 @@ pub fn run() -> ExitCode {
             llm_fanout: cfg.workers.extractor.batch_size,
         },
     );
+    // Every shard keeps two spaces resident with a segment handle each, so a
+    // descriptor limit that cannot hold that refuses the boot here, before any
+    // shard opens a file, rather than as space faults under load.
+    if let Err(shortfall) = brain_core::bounds::check_descriptors(&bounds) {
+        tracing::error!(
+            fd_soft_limit = shortfall.fd_soft_limit,
+            fd_soft_limit_sensed = bounds.fd_soft_limit.is_some(),
+            fd_reserve = shortfall.fd_reserve,
+            segment_handle_fd_share = shortfall.segment_handle_fd_share,
+            shards = shortfall.shards,
+            needed = shortfall.needed,
+            "refusing to start: {shortfall}"
+        );
+        return ExitCode::FAILURE;
+    }
     if brain_core::bounds::install(bounds) {
         tracing::info!(
             cores = bounds.cores,
@@ -312,6 +328,10 @@ pub fn run() -> ExitCode {
             metadata_page_cache_bytes = bounds.metadata_page_cache_bytes,
             llm_page_cache_bytes = bounds.llm_page_cache_bytes,
             text_writer_heap_bytes = bounds.text_writer_heap_bytes,
+            fd_soft_limit = bounds.fd_soft_limit,
+            fd_reserve = bounds.fd_reserve,
+            segment_handle_fd_share = bounds.segment_handle_fd_share,
+            max_connections = bounds.max_connections,
             conn_worker_threads = bounds.conn_worker_threads,
             provider_worker_threads = bounds.provider_worker_threads,
             bridge_worker_threads = bounds.bridge_worker_threads,
@@ -381,9 +401,9 @@ pub fn run() -> ExitCode {
         // endpoint cannot be reached or whose space has moved fails to start
         // — the substrate has no honest fallback that still produces
         // meaningful recall results.
-        // The embedding cache holds one vector per cued text for the whole
-        // process, so its budget is the share undivided rather than a slice
-        // per shard.
+        // The embedding cache holds one vector per cued text and scope for
+        // the whole process, the operator's and every tenant's together, so
+        // its budget is the share undivided rather than a slice per shard.
         let embed_cache = machine::embed_cache_for(available);
         tracing::info!(
             cache_bytes = embed_cache,
@@ -506,6 +526,10 @@ mod linux_main {
     pub struct BoundEmbedder {
         /// What every shard embeds through.
         pub dispatcher: Arc<dyn brain_embed::Dispatcher>,
+        /// The process's one cue store: the operator view above caches in it,
+        /// and every shard's tenant dispatchers cache in it under their own
+        /// scopes.
+        cue_cache: Arc<brain_embed::dispatcher::CueCache>,
         vector_space: ActiveVectorSpace,
     }
 
@@ -580,9 +604,9 @@ mod linux_main {
         }
     }
 
-    /// Build the embedder this deployment configured, behind a
-    /// `CachingDispatcher` bounded to `cache_bytes` so process-wide repeated
-    /// query embeds skip the endpoint.
+    /// Build the embedder this deployment configured, behind the operator's
+    /// view of `cue_cache` so process-wide repeated query embeds skip the
+    /// endpoint.
     ///
     /// The cache covers single cue texts only — `embed_batch` is a
     /// passthrough — so the write path, which embeds through the batch
@@ -591,7 +615,7 @@ mod linux_main {
     async fn build_dispatcher(
         cfg: &super::config::EmbedderConfig,
         data_dir: &std::path::Path,
-        cache_bytes: u64,
+        cue_cache: Arc<brain_embed::dispatcher::CueCache>,
     ) -> Result<BoundEmbedder, EmbedderInitError> {
         let super::config::EmbedderConfig::Openai(openai) = cfg;
         let endpoint = openai
@@ -602,7 +626,7 @@ mod linux_main {
                 brain_llm::Provider::OpenAi.name(),
                 brain_llm::OpenAiEmbeddings::AUTH,
             ));
-        build_api_dispatcher(openai, endpoint, data_dir, cache_bytes, transport).await
+        build_api_dispatcher(openai, endpoint, data_dir, cue_cache, transport).await
     }
 
     /// The hosted path over a supplied transport.
@@ -621,7 +645,7 @@ mod linux_main {
         openai: &super::config::OpenaiEmbedderConfig,
         endpoint: brain_llm::EmbedEndpoint,
         data_dir: &std::path::Path,
-        cache_bytes: u64,
+        cue_cache: Arc<brain_embed::dispatcher::CueCache>,
         transport: Arc<dyn brain_llm::EmbedTransport>,
     ) -> Result<BoundEmbedder, EmbedderInitError> {
         let api_key = openai
@@ -728,7 +752,12 @@ mod linux_main {
         let api =
             brain_llm::ApiDispatcher::with_transport(provider, transport, vector_space.identity());
         Ok(BoundEmbedder {
-            dispatcher: Arc::new(brain_embed::CachingDispatcher::new(api, cache_bytes)),
+            dispatcher: Arc::new(brain_embed::CachingDispatcher::scoped(
+                api,
+                cue_cache.clone(),
+                brain_embed::dispatcher::DispatcherScope::Operator,
+            )),
+            cue_cache,
             vector_space,
         })
     }
@@ -782,9 +811,15 @@ mod linux_main {
         let tuning = cfg.extractors.classifier.clone();
         let embedder_config = cfg.embedder.clone();
         let data_dir = cfg.storage.data_dir.clone();
+        // One cue store for the whole process, striped so the shards cueing
+        // at once mostly take different locks.
+        let cue_cache = Arc::new(brain_embed::dispatcher::CueCache::for_shards(
+            embed_cache,
+            cfg.storage.shards(),
+        ));
         let pending = PendingDependencies::start(
             runtime.handle(),
-            async move { build_dispatcher(&embedder_config, &data_dir, embed_cache).await },
+            async move { build_dispatcher(&embedder_config, &data_dir, cue_cache).await },
             move || load_classifier(&tuning),
         );
         let tls = match build_tls(&cfg) {
@@ -956,7 +991,7 @@ mod linux_main {
         // what the server can honour whatever mix of streams a client opens,
         // so that is what is advertised — a client is never refused a stream
         // the handshake promised it.
-        let limits = ConnectionLimits::default();
+        let limits = ConnectionLimits::for_bounds(brain_core::bounds::active());
         let mut caps = ServerCapabilities::v1_default(
             format!("brain-server/{}", env!("CARGO_PKG_VERSION")),
             vec![AuthMethod::Token],
@@ -1304,6 +1339,7 @@ mod linux_main {
         let shard_count = cfg.storage.shards();
         let deps = ShardDeps::new(
             embedder.dispatcher.clone(),
+            embedder.cue_cache.clone(),
             summarizer.clone(),
             Some(embedder.identity().clone()),
             Some(credentials.clone()),
@@ -1631,7 +1667,10 @@ mod linux_main {
                 entry,
                 endpoint,
                 data_dir,
-                1 << 20,
+                Arc::new(brain_embed::dispatcher::CueCache::new(
+                    1 << 20,
+                    std::num::NonZeroUsize::MIN,
+                )),
                 transport as Arc<dyn brain_llm::EmbedTransport>,
             ))
         }

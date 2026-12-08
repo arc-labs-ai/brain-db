@@ -448,14 +448,12 @@ impl PublishedRead {
 
 /// One admitted reader of a slot's generation and its read keys. Clones share
 /// the one read permit, which frees with the last clone.
-#[expect(dead_code)]
 #[derive(Clone)]
 pub struct SlotRead {
     read: ResidentSpaceRead,
     keys: Arc<GenerationReadKeys>,
 }
 
-#[expect(dead_code)]
 impl SlotRead {
     pub fn records(&self) -> &ResidentSpaceRead {
         &self.read

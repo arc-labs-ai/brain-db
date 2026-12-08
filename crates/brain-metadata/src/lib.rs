@@ -45,11 +45,16 @@ mod space_derivation;
 mod space_derivation_hint;
 pub mod space_edit;
 mod space_encode_receipt;
+mod space_entity_vectors;
 mod space_forget_cascade;
 mod space_link;
 mod space_placement;
 mod space_repair_journal;
+mod space_retirement;
 pub mod space_schema;
+mod space_session_index;
+#[cfg(target_os = "linux")]
+mod space_subject_erasure;
 mod space_txn_receipt;
 pub mod space_usage;
 mod space_work_hint;
@@ -255,6 +260,16 @@ pub use space_encode_receipt::{
     insert_space_encode_receipt, read_space_encode_receipt, ContentHitRequest, SpaceEncodeReceipt,
     SpaceEncodeReceiptError, SpaceEncodeReceiptInsert,
 };
+pub use space_entity_vectors::{
+    apply_space_entity_vectors_in_txn, check_space_entity_vectors, commit_space_entity_vectors,
+    entity_embed_enqueue, entity_embed_queue, entity_vector_rows,
+    materialize_space_entity_vector_tables, read_space_entity_vectors_receipt, EmbedCandidate,
+    EmbedRequest, EntityVectorEntry, EntityVectorPage, EntityVectorRow, EntityVectorSettlement,
+    SealedSpaceEntityVectors, SpaceEntityVectors, SpaceEntityVectorsApplied,
+    SpaceEntityVectorsCorruption, SpaceEntityVectorsError, SpaceEntityVectorsInvalid,
+    SpaceEntityVectorsOutcome, SpaceEntityVectorsReceipt, ENTITY_VECTOR_FRAME_CLASS,
+    MAX_ENTITY_VECTORS_PER_RECORD,
+};
 pub use space_forget_cascade::{
     apply_space_forget_cascade, revert_space_forget, SpaceForgetCascade, SpaceForgetCascadeError,
     SpaceForgetRevert, SpaceForgetTransition, SpaceMemoryState,
@@ -268,11 +283,22 @@ pub use space_link::{
     MAX_SIMILAR_PER_SOURCE, MAX_SIMILAR_TO_DEGREE,
 };
 pub use space_placement::{
-    CreatePlacement, PlacementCorruption, PlacementError, PlacementState, RecordsEvidence,
-    ReservePlacement, SpacePlacement, SpacePlacementPage, SpacePlacements,
+    CreatePlacement, PlacementCorruption, PlacementError, PlacementRemoval, PlacementState,
+    RecordsEvidence, ReservePlacement, SpacePlacement, SpacePlacementPage, SpacePlacements,
 };
 pub use space_repair_journal::{
-    SpaceRepairIntent, SpaceRepairJournal, SpaceRepairJournalError, SpaceRepairTarget,
+    purge_space_repair_intent, SpaceRepairIntent, SpaceRepairJournal, SpaceRepairJournalError,
+    SpaceRepairTarget,
+};
+pub use space_retirement::{
+    abort_space_retirement, begin_space_retirement, finish_space_retirement, placement_retiring,
+    SpaceRetirementError,
+};
+pub use space_session_index::{select_session_forget, session_memories_first_n};
+#[cfg(target_os = "linux")]
+pub use space_subject_erasure::{
+    space_subject_sweep, GenerationSubjectErased, SpaceSubjectErasureError, SubjectSweep,
+    SubjectSweepLimit, SubjectSweepStep, MAX_SUBJECT_SWEEP_MEMORIES,
 };
 pub use space_txn_receipt::{
     insert_space_txn_receipt, read_space_txn_receipt, SpaceTxnReceipt, SpaceTxnReceiptError,

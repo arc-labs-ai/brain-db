@@ -197,5 +197,6 @@ mod tests;
 #[path = "lower.rs"]
 mod lower;
 pub use lower::{
-    ClaimLane, ClaimedRecall, ExactRecallLoweringError, ExactRecallPlan, UnsupportedShape,
+    ClaimLane, ClaimedRecall, ExactRecallLoweringError, ExactRecallPlan, PlannedRecall,
+    UnsupportedShape, EXACT_RECALL_BUDGET,
 };

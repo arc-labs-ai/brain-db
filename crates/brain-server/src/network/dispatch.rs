@@ -1372,8 +1372,11 @@ fn error_frame_from_op_error(opcode: Opcode, stream_id: u32, e: &OpError) -> Fra
 
     let op_code = e.error_code();
     let (code, retry_after_ms) = match op_code {
-        OpCode::InvalidRequest | OpCode::NotFound => (ErrorCode::InvalidArgument, None),
-        OpCode::MemoryNotFound => (ErrorCode::MemoryNotFound, None),
+        OpCode::InvalidRequest => (ErrorCode::InvalidArgument, None),
+        // A not-found with no code of its own (a schema, relation or predicate)
+        // carries the generic `MemoryNotFound` in the NotFound category; the
+        // message names what was missing.
+        OpCode::NotFound | OpCode::MemoryNotFound => (ErrorCode::MemoryNotFound, None),
         OpCode::EntityNotFound => (ErrorCode::EntityNotFound, None),
         OpCode::StatementNotFound => (ErrorCode::StatementNotFound, None),
         OpCode::SubscriptionNotFound => (ErrorCode::SubscriptionNotFound, None),
@@ -2860,6 +2863,32 @@ mod tests {
         };
         assert_eq!(error.code, ErrorCodeWire::Overloaded as u16);
         assert_eq!(error.retry_after_ms, Some(1000));
+    }
+
+    /// A not-found with no code of its own, such as a schema read on a space
+    /// that declared none, reaches the wire in the NotFound category under the
+    /// generic `MemoryNotFound`, with a message naming what was missing.
+    #[test]
+    fn an_untagged_not_found_reaches_the_wire_as_not_found() {
+        use brain_ops::error::OpError;
+
+        let missing = OpError::NotFound {
+            what: "schema",
+            detail: "no active schema for namespace \"acme\"".into(),
+        };
+        let frame = error_frame_from_op_error(Opcode::SchemaGetReq, 3, &missing);
+        let ResponseBody::Error(error) =
+            ResponseBody::decode(Opcode::Error, &frame.payload).unwrap()
+        else {
+            panic!("expected a not-found error");
+        };
+        assert_eq!(error.code, ErrorCodeWire::MemoryNotFound as u16);
+        assert_eq!(error.category, ErrorCategoryWire::NotFound as u8);
+        assert!(
+            error.message.starts_with("schema not found"),
+            "{}",
+            error.message
+        );
     }
 
     /// A space write refused as backpressure reaches the wire as Overloaded

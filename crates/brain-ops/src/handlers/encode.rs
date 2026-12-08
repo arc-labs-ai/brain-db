@@ -1287,7 +1287,6 @@ pub fn encode_ack(receipt: &SpaceEncodeReceipt) -> EncodeResponse {
             .queued_stages()
             .map(|stage| match stage {
                 SpaceEncodeStage::Extractor => StageKind::Extractor,
-                SpaceEncodeStage::Hype => StageKind::Hype,
                 SpaceEncodeStage::AutoEdge => StageKind::AutoEdge,
                 SpaceEncodeStage::TemporalEdge => StageKind::TemporalEdge,
             })
@@ -1635,6 +1634,58 @@ mod tests {
             uuid::Uuid::from_bytes([6; 16]),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn space_ack_promises_every_derivation_stage() {
+        use brain_storage::wal::payload::{EncodePayload, SpaceEncodePayload};
+
+        let space = SpaceId::from([7; 16]);
+        let identity = native_encode_identity(space);
+        let namespace = NamespaceId::from(17);
+        let memory_id = MemoryId::pack(namespace.raw(), 3, 1);
+        let body = EncodePayload {
+            memory_id,
+            request_id: RequestId::from([9; 16]),
+            space_id: space,
+            namespace_id: namespace,
+            session_id: SessionId::from(41),
+            kind: MemoryKind::Episodic,
+            salience_initial: 0.5,
+            embedding_model_fp: [3; 16],
+            sealed_text: vec![1; 48],
+            text_len: 5,
+            sealed_vector: vec![],
+            vector_dims: 0,
+            edges: vec![],
+            request_hash: [4; 32],
+            response_payload: vec![],
+            deduplicate: false,
+            content_hash: None,
+            occurred_at_unix_nanos: None,
+            created_at_unix_nanos: 1_000,
+            subject: None,
+            tier: 1,
+        };
+        let record = SpaceEncodePayload::new(identity, RequestId::from([8; 16]), body).unwrap();
+        let receipt = SpaceEncodeReceipt::from_payload(
+            namespace,
+            brain_storage::wal::Lsn(12),
+            &SpaceEncodePayload::decode(&record.encode_to_bytes()).unwrap(),
+        )
+        .unwrap();
+        let ack = encode_ack(&receipt);
+        assert_eq!(
+            ack.pending_stages,
+            [
+                StageKind::AutoEdge,
+                StageKind::TemporalEdge,
+                StageKind::Extractor
+            ]
+        );
+        assert_eq!(ack.memory_id, memory_id.raw());
+        assert_eq!(ack.lsn, 12);
+        assert!(!ack.was_deduplicated);
     }
 
     #[test]

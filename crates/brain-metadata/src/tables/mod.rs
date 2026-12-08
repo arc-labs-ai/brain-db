@@ -124,6 +124,8 @@ macro_rules! impl_redb_rkyv_value {
 ///
 /// Memory embeddings have no row table to materialize. Their frame pointers are
 /// materialized here, and vector bytes live in the owning space's segments.
+/// Entity vectors' queue, pointer, receipt and placement tables are
+/// materialized here as well.
 ///
 /// Tables that live in their own redb files — api_keys, llm_credentials,
 /// llm_cache, erasure_receipts and the aid cache above — self-init inside
@@ -279,11 +281,18 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     let _ = wtxn.open_table(WORKER_CHECKPOINTS_TABLE)?;
     let _ = wtxn.open_table(COUNTER_RECONCILE_CURSOR_TABLE)?;
     crate::space_edit::materialize_space_edit_receipts(wtxn)?;
+    crate::space_txn_receipt::materialize_space_txn_receipts(wtxn)?;
+    crate::space_claim::materialize_space_claim_receipts(wtxn)?;
+    #[cfg(target_os = "linux")]
+    crate::SpaceCreateReceipt::materialize_table(wtxn)?;
     crate::entity::duplicates::materialize_merge_proposal_tables(wtxn)?;
     crate::space_schema::materialize_space_schema_tables(wtxn)?;
     crate::space_usage::materialize_space_usage_tables(wtxn)?;
     crate::space_link::materialize_space_link_tables(wtxn)?;
     crate::space_work_hint::materialize_work_pending_table(wtxn)?;
+    crate::space_repair_journal::materialize_space_repair_intent(wtxn)?;
+    crate::space_session_index::materialize_space_session_index(wtxn)?;
+    crate::space_entity_vectors::materialize_space_entity_vector_tables(wtxn)?;
     Ok(())
 }
 
@@ -306,7 +315,7 @@ pub(crate) fn fresh_db(dir: &tempfile::TempDir) -> redb::Database {
 mod tests {
     use super::entity::{merged_from_bounds, ENTITY_MERGED_FROM_TABLE};
     use super::scope::RowScope;
-    use redb::{ReadableDatabase, ReadableTable};
+    use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata};
 
     /// A survivor read opens the merged-from table on a read transaction, so
     /// a freshly materialized store holds it, empty.
@@ -373,5 +382,83 @@ mod tests {
         assert!(crate::work_pending_list(&rtxn, None, None, 8)
             .unwrap()
             .is_empty());
+    }
+
+    /// Transaction, claim and create receipts are read on a read transaction
+    /// with no missing-table fallback, so a freshly materialized store holds
+    /// all four tables, empty.
+    #[test]
+    fn materialize_creates_the_txn_claim_and_create_receipt_tables() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = super::fresh_db(&dir);
+        let rtxn = db.begin_read().unwrap();
+        let identity = brain_storage::SpaceIdentity::new(
+            brain_storage::NamespaceUuid::allocate(),
+            brain_core::SpaceId::new(),
+            uuid::Uuid::now_v7(),
+        )
+        .unwrap();
+        let transaction = brain_core::TxnId(uuid::Uuid::now_v7());
+        assert!(crate::read_space_txn_receipt(&rtxn, identity, transaction)
+            .unwrap()
+            .is_none());
+        assert!(
+            crate::space_txn_receipt::space_txn_receipt_eviction_floor(&rtxn)
+                .unwrap()
+                .is_none()
+        );
+        assert!(crate::read_space_claim_receipt(
+            &rtxn,
+            identity,
+            brain_core::NamespaceId::from(7),
+            brain_core::RequestId::new(),
+        )
+        .unwrap()
+        .is_none());
+        #[cfg(target_os = "linux")]
+        {
+            let create: redb::TableDefinition<&[u8; 16], &[u8]> =
+                redb::TableDefinition::new("__space_create_receipts");
+            assert_eq!(rtxn.open_table(create).unwrap().len().unwrap(), 0);
+        }
+    }
+
+    /// The entity vector queue, pointers, receipts and placement index are
+    /// read on a read transaction with no missing-table fallback, so a
+    /// freshly materialized store answers every reader empty.
+    #[test]
+    fn materialize_creates_the_entity_vector_tables() {
+        use crate::space_entity_vectors::{
+            entity_embed_queue, entity_vector_placements, entity_vector_pointer,
+            entity_vector_rows, read_space_entity_vectors_receipt,
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = super::fresh_db(&dir);
+        let rtxn = db.begin_read().unwrap();
+        let keys = super::entity_mention::InMemoryEntityKeys::new([0x5A; 32]);
+        assert!(entity_embed_queue(&rtxn, &keys, 8).unwrap().is_empty());
+        let identity = brain_storage::SpaceIdentity::new(
+            brain_storage::NamespaceUuid::allocate(),
+            brain_core::SpaceId::new(),
+            uuid::Uuid::now_v7(),
+        )
+        .unwrap();
+        assert!(read_space_entity_vectors_receipt(&rtxn, identity, [7; 16])
+            .unwrap()
+            .is_none());
+        let entity = brain_core::EntityId::new();
+        assert!(entity_vector_pointer(&rtxn, entity).unwrap().is_none());
+        let scope = RowScope::new(brain_core::NamespaceId::from(7), identity.space());
+        let frames = brain_storage::layout::SpacePaths::at(dir.path().join("ns"), identity.space());
+        let page = entity_vector_rows(&rtxn, &frames, scope, &keys, None, 8).unwrap();
+        assert!(page.rows.is_empty());
+        assert!(page.resume_after.is_none());
+        let placements = entity_vector_placements(&rtxn, scope).unwrap();
+        assert!(placements.last_segment().unwrap().is_none());
+        assert!(placements.first_segment(0, u64::MAX).unwrap().is_none());
+        assert!(placements.first_at_or_after(0, 0).unwrap().is_none());
+        let (rows, next) = placements.frame_rows(0, 0, u64::MAX).unwrap();
+        assert!(rows.is_empty());
+        assert!(next.is_none());
     }
 }
