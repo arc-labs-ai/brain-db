@@ -158,8 +158,17 @@ pub async fn fetch_extractor_context(
         filters: SemanticFiltersConfigSlot(filters),
         ..cfg
     };
+    // The neighbour lookup embeds on the operator's key, cached under the
+    // extracted row's namespace.
+    let embedder = crate::handlers::embed_credential::operator_embedder_for(
+        ctx,
+        &crate::handlers::embed_credential::namespace_name_for(
+            ctx,
+            brain_core::NamespaceId::from(scope.namespace_id),
+        ),
+    );
     let query = SemanticQuery::Vector(Box::new(
-        crate::embedding::embed_query_reactor_safe(&ctx.executor.embedder, cue_text)
+        crate::embedding::embed_query_reactor_safe(&embedder, cue_text)
             .await
             .map_err(|e| ExtractorContextError::Semantic(format!("{e}")))?,
     ));

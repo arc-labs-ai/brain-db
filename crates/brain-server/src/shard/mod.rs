@@ -600,10 +600,12 @@ pub struct ShardSpawnConfig {
     /// Text → vector dispatcher used inside the shard's executor.
     ///
     /// The same `Arc` is cloned into every shard at process startup, so one
-    /// endpoint binding and one cue cache serve all N shards. In production
-    /// this is a `CachingDispatcher` over the configured endpoint; tests
-    /// inject a file-local stub.
+    /// endpoint binding serves all N shards. In production this is the
+    /// configured endpoint's dispatcher; tests inject a file-local stub.
     dispatcher: Arc<dyn Dispatcher>,
+    /// The process's cue cache. Every shard holds the same one, and every
+    /// embedder a shard hands out is scoped through it by namespace.
+    cue_cache: Arc<brain_embed::CueCache>,
     /// Operator gate on the cross-encoder rerank capability. Operator
     /// flips `enabled = false` to opt out — recall then orders by RRF
     /// alone, with no rerank stage and no error. Enabled-but-fails-to-load
@@ -991,6 +993,7 @@ pub struct ShardDeps {
     credentials: Option<Arc<credential_resolver::ShardCredentials>>,
     key_sources: Option<Arc<dyn brain_planner::executor::context::NamespaceKeySources>>,
     classifier: ShardClassifier,
+    cue_cache: Arc<brain_embed::CueCache>,
 }
 
 impl ShardDeps {
@@ -1003,6 +1006,7 @@ impl ShardDeps {
         credentials: Option<Arc<credential_resolver::ShardCredentials>>,
         key_sources: Option<Arc<dyn brain_planner::executor::context::NamespaceKeySources>>,
         classifier: ShardClassifier,
+        cue_cache: Arc<brain_embed::CueCache>,
     ) -> Self {
         Self {
             dispatcher,
@@ -1011,6 +1015,7 @@ impl ShardDeps {
             credentials,
             key_sources,
             classifier,
+            cue_cache,
         }
     }
 }
@@ -1061,6 +1066,7 @@ impl ShardSpawnConfig {
             extractor_tuning: ExtractorTuningSpawnConfig::default(),
             index: IndexSpawnConfig::default(),
             dispatcher,
+            cue_cache: Arc::new(brain_embed::CueCache::disabled()),
             rerank: RerankSpawnConfig::default(),
             llm: LlmSpawnConfig::default(),
             embedding_identity: None,
@@ -1219,6 +1225,7 @@ impl ShardSpawnConfig {
                 tantivy_commit_ms: cfg.index.tantivy_commit_ms,
             },
             dispatcher: deps.dispatcher,
+            cue_cache: deps.cue_cache,
             rerank: RerankSpawnConfig {
                 enabled: cfg.rerank.enabled,
             },
@@ -1589,6 +1596,9 @@ pub struct ShardHandle {
     /// `RealWriterHandle`, which records into it on every submit;
     /// `/metrics` reads it here.
     writer_metrics: Arc<brain_ops::WriterMetrics>,
+    /// The process's cue cache, the same one every shard holds. `/metrics`
+    /// reads its counts here.
+    cue_cache: Arc<brain_embed::CueCache>,
 }
 
 impl ShardHandle {
@@ -1622,6 +1632,7 @@ impl ShardHandle {
             retriever_metrics: Arc::new(brain_ops::RetrieverMetrics::new()),
             query_metrics: Arc::new(brain_ops::QueryMetrics::new()),
             writer_metrics: Arc::new(brain_ops::WriterMetrics::new()),
+            cue_cache: Arc::new(brain_embed::CueCache::disabled()),
         }
     }
 
@@ -1756,6 +1767,12 @@ impl ShardHandle {
     #[must_use]
     pub fn llm_cache_sweep_metrics(&self) -> Option<Arc<brain_ops::LlmCacheSweepMetrics>> {
         self.llm_cache_sweep_metrics.clone()
+    }
+
+    /// The process's cue cache, shared by every shard.
+    #[must_use]
+    pub fn cue_cache(&self) -> &brain_embed::CueCache {
+        &self.cue_cache
     }
 
     /// Read-only handle to the StatementEmbedWorker's metric state.
@@ -4498,11 +4515,13 @@ pub fn spawn_shard(
     let erasure_writer_for_closure = erasure_writer.clone();
     let erasure_retriever = Arc::new(std::sync::OnceLock::new());
     let erasure_retriever_for_closure = erasure_retriever.clone();
-    // Clone the process-wide dispatcher Arc into the executor closure.
-    // The CachingDispatcher built once at startup is shared across every
-    // shard, so one cue cache and one bound vector space serve them all no
-    // matter how many spawn.
+    // Clone the process-wide dispatcher and cue cache into the executor
+    // closure. Both are built once at startup and shared across every shard,
+    // so one cue cache and one bound vector space serve them all no matter
+    // how many spawn.
     let dispatcher_for_closure = cfg.dispatcher.clone();
+    let cue_cache_for_closure = cfg.cue_cache.clone();
+    let cue_cache_for_handle = cfg.cue_cache.clone();
     let embedding_identity_for_closure = cfg.embedding_identity.clone();
     // `IndexParams` is `Copy`, so the move-closure gets its own copy.
     let index_params_for_closure = cfg.index_params;
@@ -5101,6 +5120,7 @@ pub fn spawn_shard(
                 .with_llm_credential_resolver(llm_resolver_for_ops)
                 .with_llm_credentials(llm_credentials_for_ops)
                 .with_tenant_embedder_resolver(tenant_embedder_for_ops)
+                .with_cue_cache(cue_cache_for_closure)
                 .with_entity_vector_index(std::sync::Arc::new(
                     self::adapters::ShardEntityVectorIndex::new(entity_hnsw_for_shard.clone()),
                 ))
@@ -5351,8 +5371,8 @@ pub fn spawn_shard(
                 snapshot_source.clone(),
                 redb_committed_watermark.clone(),
             );
-            // CacheEvictionSource stays Disabled* until a
-            // real CachingDispatcher is wired per shard.
+            // The cue cache has no age-based prune, so the eviction
+            // source is the disabled one.
             let cache_eviction_source: Arc<dyn CacheEvictionSource> =
                 Arc::new(DisabledCacheEvictionSource);
 
@@ -5903,6 +5923,7 @@ pub fn spawn_shard(
         retriever_metrics: retriever_metrics_for_handle,
         query_metrics: query_metrics_for_handle,
         writer_metrics: writer_metrics_for_handle,
+        cue_cache: cue_cache_for_handle,
     };
     let joiner = ShardJoiner {
         shard_id,
@@ -7951,8 +7972,8 @@ mod tests {
 
     /// File-local stub: substrate tests don't exercise embedding quality
     /// and must not reach a billed endpoint per `cargo test` invocation.
-    /// Production paths go through the `CachingDispatcher` over the
-    /// configured endpoint, built once at startup.
+    /// Production paths go through the configured endpoint's dispatcher,
+    /// built once at startup and scoped through the cue cache.
     struct TestStubDispatcher {
         fingerprint: [u8; 16],
     }
@@ -7985,6 +8006,7 @@ mod tests {
             None,
             None,
             ShardClassifier::default(),
+            Arc::new(brain_embed::CueCache::disabled()),
         )
     }
 

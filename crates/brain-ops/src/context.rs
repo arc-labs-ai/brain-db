@@ -238,6 +238,9 @@ pub struct OpsContext {
     /// Resolves the embedder a tenant's writes and reads run through.
     /// `None` means every tenant embeds on the operator's key.
     pub tenant_embedder_resolver: Option<Arc<dyn TenantEmbedderResolver>>,
+    /// The process's cue cache, which every embedder this shard hands out is
+    /// scoped through, one namespace at a time. Disabled unless installed.
+    pub cue_cache: Arc<brain_embed::CueCache>,
     /// What to do with a write whose tenant has registered no embedding
     /// credential. The operator's call, because it decides who pays.
     pub no_embed_credential_policy: NoEmbedCredentialPolicy,
@@ -491,6 +494,7 @@ impl OpsContext {
             embed_provider_registry: None,
             embed_key_probe: None,
             tenant_embedder_resolver: None,
+            cue_cache: Arc::new(brain_embed::CueCache::disabled()),
             no_embed_credential_policy: NoEmbedCredentialPolicy::FallbackToOperator,
             llm_credentials: None,
             lexical: LexicalUpdates::default(),
@@ -653,6 +657,13 @@ impl OpsContext {
         resolver: Option<Arc<dyn TenantEmbedderResolver>>,
     ) -> Self {
         self.tenant_embedder_resolver = resolver;
+        self
+    }
+
+    /// Install the process's cue cache.
+    #[must_use]
+    pub fn with_cue_cache(mut self, cache: Arc<brain_embed::CueCache>) -> Self {
+        self.cue_cache = cache;
         self
     }
 

@@ -24,11 +24,21 @@
 //! requested scope. Callers choose their own absence policy and decide how
 //! to handle lookup or construction faults.
 //!
-//! # Rotation needs no invalidation protocol
+//! # A replaced credential leaves nothing behind
 //!
-//! A rotation needs no invalidation protocol: the cache key carries the
-//! credential's registration instant, so a re-registered key is a new entry
-//! and the old one is unreachable.
+//! One dispatcher is held per namespace and credential scope. A resolution
+//! that finds a different credential at that scope — re-registered, re-pointed
+//! or re-scoped — replaces the held dispatcher, and one that finds no
+//! credential drops it, so a revoked key's client does not outlive the
+//! revocation.
+//!
+//! # A tenant dispatcher names its credential, never its key
+//!
+//! Every tenant dispatcher reports a credential identity: a digest of the
+//! namespace, the scope, the dialect, the endpoint, the model and the
+//! registration instant. A re-registered key at the same endpoint is a new
+//! identity, so the cue cache never answers a cue embedded under the old one.
+//! The key material is not an input.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -40,6 +50,7 @@ use brain_llm::embedding::{
 use brain_llm::{EmbedEndpoint, EndpointError};
 use brain_metadata::llm_credential::{CredentialStatus, LlmCredentialAccess};
 use brain_metadata::tables::llm_credential::{CredentialPurpose, ProviderKind};
+use brain_metadata::tables::scope::SPACE_BASE;
 use brain_ops::embed_credential::{TenantEmbedderResolutionError, TenantEmbedderResolver};
 use parking_lot::Mutex;
 
@@ -79,13 +90,17 @@ pub struct SharedEgressTransports {
     transports: Mutex<HashMap<(ProviderKind, String), Arc<dyn EmbedTransport>>>,
 }
 
-/// Names a dispatcher by namespace, scope, dialect, endpoint, model, and the
-/// credential's registration instant.
-///
-/// A dispatcher can only be reused for a credential identical in all of them,
-/// so a rotation, a re-pointed endpoint, or a re-scoped row each reaches a
-/// different entry.
-type DispatcherKey = (String, [u8; 16], ProviderKind, String, String, u64);
+/// The dispatcher held for one credential scope, and the credential it was
+/// built from. It serves a resolution only while that resolution answers the
+/// same credential.
+struct HeldDispatcher {
+    status: CredentialStatus,
+    dispatcher: Arc<dyn Dispatcher>,
+}
+
+/// Held dispatchers by namespace, then by the space the credential row lives
+/// at ([`SPACE_BASE`] for the namespace-wide row).
+type HeldDispatchers = HashMap<String, HashMap<[u8; 16], HeldDispatcher>>;
 
 /// Resolves tenant credentials into dispatchers bound to this shard's embedder.
 pub struct StoreTenantEmbedderResolver {
@@ -98,8 +113,8 @@ pub struct StoreTenantEmbedderResolver {
     bound_identity: VectorSpaceIdentity,
     /// The fingerprint every dispatcher handed out by this resolver reports.
     shard_embedding_model_fp: [u8; 16],
-    /// Cached dispatchers keyed by the complete credential identity.
-    dispatchers: Mutex<HashMap<DispatcherKey, Arc<dyn Dispatcher>>>,
+    /// At most one dispatcher per namespace and credential scope.
+    dispatchers: Mutex<HeldDispatchers>,
 }
 
 /// Hosts a tenant's embedder while answering the shard's bound fingerprint.
@@ -108,6 +123,8 @@ struct ShardBoundEmbedder {
     inner: ApiDispatcher<OpenAiEmbeddings>,
     /// The shard fingerprint stamped onto rows embedded through this client.
     fingerprint: [u8; 16],
+    /// The credential this client embeds under, as the cue cache keys it.
+    credential_identity: [u8; 16],
 }
 
 /// Renders the shared transport cache with a count and never a credential.
@@ -160,7 +177,15 @@ impl EmbedTransportPool for SharedEgressTransports {
 impl std::fmt::Debug for StoreTenantEmbedderResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StoreTenantEmbedderResolver")
-            .field("cached_dispatchers", &self.dispatchers.lock().len())
+            .field(
+                "cached_dispatchers",
+                &self
+                    .dispatchers
+                    .lock()
+                    .values()
+                    .map(HashMap::len)
+                    .sum::<usize>(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -220,8 +245,34 @@ impl StoreTenantEmbedderResolver {
         Ok(Arc::new(ShardBoundEmbedder {
             inner: ApiDispatcher::with_transport(provider, transport, &self.bound_identity),
             fingerprint: self.shard_embedding_model_fp,
+            credential_identity: credential_identity(namespace, status),
         }))
     }
+}
+
+/// The identity of the credential `status` describes in `namespace`: a digest
+/// of where it is registered, what it reaches and when it was registered.
+/// Re-registering, re-pointing or re-scoping yields a different identity. The
+/// key material and its fingerprint are not inputs.
+fn credential_identity(namespace: &str, status: &CredentialStatus) -> [u8; 16] {
+    let mut hasher =
+        blake3::Hasher::new_derive_key("brain-db tenant embedding credential identity v1");
+    for field in [
+        namespace.as_bytes(),
+        status.kind.as_str().as_bytes(),
+        status.provider.as_bytes(),
+        status.base_url.as_bytes(),
+        status.model.as_bytes(),
+    ] {
+        hasher.update(&(field.len() as u64).to_le_bytes());
+        hasher.update(field);
+    }
+    hasher.update(&status.space);
+    hasher.update(&status.created_at_unix_nanos.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut identity = [0u8; 16];
+    identity.copy_from_slice(&digest.as_bytes()[..16]);
+    identity
 }
 
 fn redacted_endpoint_error(error: EndpointError) -> TenantEmbedderResolutionError {
@@ -238,33 +289,61 @@ fn redacted_endpoint_error(error: EndpointError) -> TenantEmbedderResolutionErro
 }
 
 impl TenantEmbedderResolver for StoreTenantEmbedderResolver {
-    /// Returns the embedder for this tenant at this scope. A cache hit costs
-    /// one point read and avoids opening the sealed key.
+    /// Returns the embedder for this tenant at this scope. A held dispatcher
+    /// for the same credential costs one point read and avoids opening the
+    /// sealed key. A resolution drops every held dispatcher it shows to be
+    /// superseded: the one at the requested space when a broader row now
+    /// answers, both when no row answers, and the held one at the answering
+    /// scope when its credential differs.
     fn embedder_for(
         &self,
         namespace: &str,
         space: [u8; 16],
     ) -> Result<Option<Arc<dyn Dispatcher>>, TenantEmbedderResolutionError> {
-        let Some(status) = self
+        let resolved = self
             .credentials
             .resolve(namespace, space, CredentialPurpose::Embedding)
-            .map_err(TenantEmbedderResolutionError::CredentialLookup)?
-        else {
+            .map_err(TenantEmbedderResolutionError::CredentialLookup)?;
+        {
+            let mut held = self.dispatchers.lock();
+            if let Some(scopes) = held.get_mut(namespace) {
+                match &resolved {
+                    None => {
+                        scopes.remove(&space);
+                        scopes.remove(&SPACE_BASE);
+                    }
+                    Some(status) => {
+                        if status.space != space {
+                            scopes.remove(&space);
+                        }
+                        if let Some(found) = scopes.get(&status.space) {
+                            if found.status == *status {
+                                return Ok(Some(found.dispatcher.clone()));
+                            }
+                            scopes.remove(&status.space);
+                        }
+                    }
+                }
+                if scopes.is_empty() {
+                    held.remove(namespace);
+                }
+            }
+        }
+        let Some(status) = resolved else {
             return Ok(None);
         };
-        let key = (
-            namespace.to_string(),
-            status.space,
-            status.kind,
-            status.base_url.clone(),
-            status.model.clone(),
-            status.created_at_unix_nanos,
-        );
-        if let Some(dispatcher) = self.dispatchers.lock().get(&key) {
-            return Ok(Some(dispatcher.clone()));
-        }
         let dispatcher = self.build(namespace, space, &status)?;
-        self.dispatchers.lock().insert(key, dispatcher.clone());
+        self.dispatchers
+            .lock()
+            .entry(namespace.to_owned())
+            .or_default()
+            .insert(
+                status.space,
+                HeldDispatcher {
+                    status,
+                    dispatcher: dispatcher.clone(),
+                },
+            );
         Ok(Some(dispatcher))
     }
 }
@@ -318,6 +397,11 @@ impl Dispatcher for ShardBoundEmbedder {
     /// States whether embedding occupies the caller's thread.
     fn occupies_calling_thread(&self) -> bool {
         self.inner.occupies_calling_thread()
+    }
+
+    /// Names the tenant credential this client embeds under.
+    fn credential_identity(&self) -> Option<[u8; 16]> {
+        Some(self.credential_identity)
     }
 
     /// Returns the shard fingerprint stamped onto vectors from this dispatcher.
@@ -779,9 +863,14 @@ mod tests {
         assert!(transport.keys().is_empty());
     }
 
-    /// A replacement registration reaches the new key without cache invalidation.
+    fn cached_dispatchers(resolver: &StoreTenantEmbedderResolver) -> String {
+        format!("{resolver:?}")
+    }
+
+    /// A re-registered key reaches the new key, reports a new credential
+    /// identity, and replaces the dispatcher that held the old key.
     #[test]
-    fn a_rotation_reaches_the_new_key_without_an_invalidation_protocol() {
+    fn a_rotation_changes_the_credential_identity_and_drops_the_old_dispatcher() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let access = access(&dir, ring());
         let transport = ScriptedTransport::new();
@@ -794,12 +883,11 @@ mod tests {
             "sk-first-key",
             NOW,
         );
-        embed_once(
-            &resolver
-                .embedder_for(NS, SPACE_BASE)
-                .expect("tenant resolution")
-                .expect("the first tenant embedder"),
-        );
+        let first = resolver
+            .embedder_for(NS, SPACE_BASE)
+            .expect("tenant resolution")
+            .expect("the first tenant embedder");
+        embed_once(&first);
         register(
             &access,
             DeclScope::base(NS),
@@ -808,13 +896,105 @@ mod tests {
             "sk-second-key",
             NOW + 1,
         );
-        embed_once(
-            &resolver
-                .embedder_for(NS, SPACE_BASE)
-                .expect("tenant resolution")
-                .expect("the rotated tenant embedder"),
-        );
+        let rotated = resolver
+            .embedder_for(NS, SPACE_BASE)
+            .expect("tenant resolution")
+            .expect("the rotated tenant embedder");
+        embed_once(&rotated);
         assert_eq!(transport.keys(), vec!["sk-first-key", "sk-second-key"]);
+
+        let (old_id, new_id) = (first.credential_identity(), rotated.credential_identity());
+        assert!(
+            old_id.is_some() && new_id.is_some(),
+            "a tenant names its credential"
+        );
+        assert_ne!(old_id, new_id, "a rotation is a new credential identity");
+        assert!(
+            cached_dispatchers(&resolver).contains("cached_dispatchers: 1"),
+            "the superseded dispatcher must be dropped: {}",
+            cached_dispatchers(&resolver)
+        );
+        // The same credential resolved again is the same dispatcher.
+        let again = resolver.embedder_for(NS, SPACE_BASE).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&again, &rotated));
+        assert_eq!(again.credential_identity(), new_id);
+    }
+
+    /// A revoked credential's dispatcher, which holds the revoked key, is
+    /// dropped by the first resolution that finds no credential.
+    #[test]
+    fn a_deleted_credential_drops_its_dispatcher() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let access = access(&dir, ring());
+        let transport = ScriptedTransport::new();
+        let resolver = resolver(access.clone(), &transport);
+        register(
+            &access,
+            DeclScope::base(NS),
+            CredentialPurpose::Embedding,
+            BASE_URL,
+            "sk-tenant-embedding",
+            NOW,
+        );
+        register(
+            &access,
+            DeclScope::space(NS, TENANT_SPACE),
+            CredentialPurpose::Embedding,
+            BASE_URL,
+            "sk-space-scoped",
+            NOW,
+        );
+        assert!(resolver.embedder_for(NS, TENANT_SPACE).unwrap().is_some());
+        assert!(resolver.embedder_for(NS, SPACE_BASE).unwrap().is_some());
+        assert!(cached_dispatchers(&resolver).contains("cached_dispatchers: 2"));
+
+        // The space row goes: its space now resolves the base, and the
+        // space's dispatcher is dropped.
+        assert!(access
+            .delete(
+                DeclScope::space(NS, TENANT_SPACE),
+                CredentialPurpose::Embedding
+            )
+            .unwrap());
+        assert!(resolver.embedder_for(NS, TENANT_SPACE).unwrap().is_some());
+        assert!(cached_dispatchers(&resolver).contains("cached_dispatchers: 1"));
+
+        // The base row goes: nothing resolves and nothing is held.
+        assert!(access
+            .delete(DeclScope::base(NS), CredentialPurpose::Embedding)
+            .unwrap());
+        assert!(resolver.embedder_for(NS, TENANT_SPACE).unwrap().is_none());
+        assert!(cached_dispatchers(&resolver).contains("cached_dispatchers: 0"));
+    }
+
+    /// The identity is a function of where and when the credential was
+    /// registered, never of the key: two keys registered alike share one, and
+    /// it holds no byte run of the key.
+    #[test]
+    fn the_credential_identity_never_carries_the_key() {
+        let status = |created_at| CredentialStatus {
+            purpose: CredentialPurpose::Embedding,
+            kind: ProviderKind::OpenAi,
+            provider: PROVIDER.to_owned(),
+            base_url: BASE_URL.to_owned(),
+            model: MODEL.to_owned(),
+            fingerprint: "abcd".to_owned(),
+            created_at_unix_nanos: created_at,
+            space: SPACE_BASE,
+        };
+        let one = credential_identity(NS, &status(NOW));
+        let mut other_fingerprint = status(NOW);
+        other_fingerprint.fingerprint = "wxyz".to_owned();
+        assert_eq!(
+            one,
+            credential_identity(NS, &other_fingerprint),
+            "the key's fingerprint is not an input"
+        );
+        assert_ne!(one, credential_identity(NS, &status(NOW + 1)));
+        assert_ne!(one, credential_identity(OTHER_NS, &status(NOW)));
+        let mut moved = status(NOW);
+        moved.base_url = OTHER_BASE_URL.to_owned();
+        assert_ne!(one, credential_identity(NS, &moved));
     }
 
     /// Two spaces inheriting one base row share the dispatcher cached for that resolved scope.

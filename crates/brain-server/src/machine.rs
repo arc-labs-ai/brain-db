@@ -316,6 +316,17 @@ impl BootMemory {
         self.grants.iter().map(brain_core::CacheGrant::bytes).sum()
     }
 
+    /// Bytes the boot reserved for `consumer`: what that consumer may grow
+    /// to, and so what it is sized by.
+    #[must_use]
+    pub fn granted(&self, consumer: brain_core::CacheConsumer) -> u64 {
+        self.grants
+            .iter()
+            .filter(|grant| grant.consumer() == consumer)
+            .map(brain_core::CacheGrant::bytes)
+            .sum()
+    }
+
     /// The one boot line: the ceiling, each consumer's reservation, what is
     /// left, and the cache each per-namespace store opens with, which the
     /// budget does not reserve.
@@ -1341,6 +1352,22 @@ mod tests {
     /// namespace's aid and credential stores per shard. The sum is checked
     /// against the consumers counted one by one, so a consumer the boot
     /// reservation forgets fails here rather than under memory pressure.
+    /// The cue cache is sized by what the boot reserved for it, so the cache
+    /// and the ledger cannot disagree about its bytes.
+    #[test]
+    fn boot_memory_reports_the_embedding_cache_grant() {
+        use brain_core::CacheConsumer as C;
+        let gib = 1024 * 1024 * 1024;
+        let boot =
+            reserve_boot_memory(Some(gib), &resolved(Some(gib), 2)).expect("a gibibyte fits");
+        assert_eq!(boot.granted(C::EmbeddingCache), embed_cache_for(Some(gib)));
+        assert_eq!(
+            boot.granted(C::EmbeddingCache),
+            boot.budget.reserved_by(C::EmbeddingCache)
+        );
+        assert_eq!(boot.granted(C::AidsPageCaches), 0, "never reserved at boot");
+    }
+
     #[test]
     fn the_shares_together_fit_inside_the_machine() {
         use brain_core::CacheConsumer as C;

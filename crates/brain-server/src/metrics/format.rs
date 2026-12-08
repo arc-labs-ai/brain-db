@@ -71,6 +71,7 @@ pub async fn format(snap: &Snapshot<'_>) -> String {
     emit_temporal_edge_metrics(&mut s, snap.shards);
     emit_causal_edge_metrics(&mut s, snap.shards);
     emit_statement_embed_metrics(&mut s, snap.shards);
+    emit_cue_cache_metrics(&mut s, snap.shards);
     emit_confidence_sweep_metrics(&mut s, snap.shards);
     emit_llm_cache_sweep_metrics(&mut s, snap.shards);
     emit_retriever_metrics(&mut s, snap.shards);
@@ -1520,6 +1521,77 @@ fn emit_query_metrics(out: &mut String, shards: &[ShardHandle]) {
 /// `reason`. Process-global rather than per-shard: the projections that
 /// record it hold no shard handle, so there is no `shard` label to carry.
 /// Same read-a-global shape as [`emit_derivation_admission`].
+/// The process's embedding cue cache, by who each vector was billed to. Every
+/// shard holds the same cache, so it is read once, from the first shard. No
+/// series carries a namespace.
+fn emit_cue_cache_metrics(out: &mut String, shards: &[ShardHandle]) {
+    let stats = shards
+        .first()
+        .map(|shard| shard.cue_cache().stats())
+        .unwrap_or_default();
+    write_cue_cache_metrics(out, &stats);
+}
+
+fn write_cue_cache_metrics(out: &mut String, stats: &brain_embed::CueStats) {
+    use brain_embed::CueBilling;
+    emit_header(
+        out,
+        "brain_embed_cue_cache_hits_total",
+        "Single-text embeds answered from the cue cache, by who the vector was billed to.",
+        "counter",
+    );
+    for billing in CueBilling::ALL {
+        let label = billing.as_str();
+        let _ = writeln!(
+            out,
+            "brain_embed_cue_cache_hits_total{{billing=\"{label}\"}} {}",
+            stats.of(billing).hits
+        );
+    }
+    emit_header(
+        out,
+        "brain_embed_cue_cache_misses_total",
+        "Single-text embeds the cue cache sent to the provider, failed calls included; each is a billed call.",
+        "counter",
+    );
+    for billing in CueBilling::ALL {
+        let label = billing.as_str();
+        let _ = writeln!(
+            out,
+            "brain_embed_cue_cache_misses_total{{billing=\"{label}\"}} {}",
+            stats.of(billing).misses
+        );
+    }
+    emit_header(
+        out,
+        "brain_embed_cue_cache_evictions_total",
+        "Cue cache rows displaced by its byte budget, by the billing of the displaced row.",
+        "counter",
+    );
+    for billing in CueBilling::ALL {
+        let label = billing.as_str();
+        let _ = writeln!(
+            out,
+            "brain_embed_cue_cache_evictions_total{{billing=\"{label}\"}} {}",
+            stats.of(billing).evictions
+        );
+    }
+    emit_header(
+        out,
+        "brain_embed_cue_cache_entries",
+        "Cue cache rows resident now.",
+        "gauge",
+    );
+    for billing in CueBilling::ALL {
+        let label = billing.as_str();
+        let _ = writeln!(
+            out,
+            "brain_embed_cue_cache_entries{{billing=\"{label}\"}} {}",
+            stats.of(billing).entries
+        );
+    }
+}
+
 fn emit_read_degrade_metrics(out: &mut String) {
     let snap = brain_ops::metrics::read_degrade::global().snapshot();
     emit_header(
@@ -1969,6 +2041,61 @@ mod tests {
 
     /// Every degradation reason has to reach the scrape, or an operator
     /// cannot tell which kind of corruption they are looking at.
+    /// One series per billing kind and nothing else: a namespace label would
+    /// publish which tenants embed and how often.
+    #[test]
+    fn cue_cache_families_are_labelled_by_billing_only() {
+        struct Byo;
+        impl brain_embed::Dispatcher for Byo {
+            fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+                Box::pin(async { Ok([0.0; brain_embed::VECTOR_DIM]) })
+            }
+            fn embed_batch<'a>(
+                &'a self,
+                texts: &'a [&'a str],
+            ) -> brain_embed::EmbedBatchFuture<'a> {
+                Box::pin(async move { Ok(vec![[0.0; brain_embed::VECTOR_DIM]; texts.len()]) })
+            }
+            fn query_prefix(&self) -> &str {
+                ""
+            }
+            fn credential_identity(&self) -> Option<[u8; 16]> {
+                Some([1; 16])
+            }
+            fn fingerprint(&self) -> [u8; 16] {
+                [0; 16]
+            }
+        }
+        let cache = brain_embed::CueCache::new(4 * brain_embed::ENTRY_BYTES as u64).unwrap();
+        let tenant = cache.scoped("acme", std::sync::Arc::new(Byo));
+        futures_lite::future::block_on(tenant.embed_query("cue")).unwrap();
+        futures_lite::future::block_on(tenant.embed_query("cue")).unwrap();
+
+        let mut out = String::new();
+        write_cue_cache_metrics(&mut out, &cache.stats());
+        for needle in [
+            "# TYPE brain_embed_cue_cache_hits_total counter",
+            "# TYPE brain_embed_cue_cache_entries gauge",
+            "brain_embed_cue_cache_hits_total{billing=\"byo\"} 1",
+            "brain_embed_cue_cache_misses_total{billing=\"byo\"} 1",
+            "brain_embed_cue_cache_entries{billing=\"byo\"} 1",
+            "brain_embed_cue_cache_hits_total{billing=\"operator\"} 0",
+            "brain_embed_cue_cache_evictions_total{billing=\"operator\"} 0",
+        ] {
+            assert!(out.contains(needle), "missing {needle} in:\n{out}");
+        }
+        assert!(
+            !out.contains("acme"),
+            "no series may name a namespace:\n{out}"
+        );
+        assert!(!out.contains("namespace"), "{out}");
+
+        // No shard spawned: every series is present at zero.
+        let mut empty = String::new();
+        emit_cue_cache_metrics(&mut empty, &[]);
+        assert!(empty.contains("brain_embed_cue_cache_misses_total{billing=\"operator\"} 0"));
+    }
+
     #[test]
     fn read_degrade_family_exposes_every_reason() {
         use brain_ops::metrics::read_degrade::{global, ReadDegradeReason};

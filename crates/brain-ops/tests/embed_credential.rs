@@ -1255,3 +1255,199 @@ fn per_read_resolution_costs_a_namespace_read_and_a_point_read() {
         );
     });
 }
+
+// ---------------------------------------------------------------------------
+// The cue cache
+// ---------------------------------------------------------------------------
+
+/// A tenant's embedder: names its credential and counts its calls.
+struct ByoDispatcher {
+    identity: [u8; 16],
+    calls: Arc<AtomicUsize>,
+}
+
+impl Dispatcher for ByoDispatcher {
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async move { Ok([1.0; VECTOR_DIM]) })
+    }
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async move { Ok(vec![[1.0; VECTOR_DIM]; texts.len()]) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
+    }
+    fn credential_identity(&self) -> Option<[u8; 16]> {
+        Some(self.identity)
+    }
+    fn fingerprint(&self) -> [u8; 16] {
+        [0; 16]
+    }
+}
+
+/// The fixture with a live cue cache of `entries` rows installed.
+fn build_cached(outcome: VerifyOutcome, measured: Option<&str>, entries: u64) -> Fixture {
+    let mut fix = build(outcome, measured);
+    let cache = brain_embed::CueCache::new(entries * brain_embed::ENTRY_BYTES as u64)
+        .expect("the system random source answers");
+    fix.ctx = fix.ctx.with_cue_cache(Arc::new(cache));
+    fix
+}
+
+/// Embed `cue` as a query in `namespace` through the read path's selection.
+async fn cue(ctx: &OpsContext, namespace: &str, text: &str) {
+    embedder_for(ctx, namespace, SPACE_BASE)
+        .embed_query(text)
+        .await
+        .expect("the embedder answers");
+}
+
+#[test]
+fn a_tenant_cue_is_served_from_the_cache_on_the_second_call() {
+    // BYO-key cues are billed to the tenant's own account; a repeated cue
+    // must not be billed twice.
+    brain_ops::test_support::run_in_glommio(|| async {
+        let mut fix = build_cached(VerifyOutcome::Ok, Some(HOUSE_SPACE), 16);
+        intern(&fix.metadata, NS);
+        let tenant_embeds = Arc::new(AtomicUsize::new(0));
+        fix.ctx = fix
+            .ctx
+            .with_tenant_embedder_resolver(Some(Arc::new(OneTenantEmbedder {
+                embedder: Arc::new(ByoDispatcher {
+                    identity: [7; 16],
+                    calls: tenant_embeds.clone(),
+                }),
+                namespace: NS.to_string(),
+            })));
+
+        cue(&fix.ctx, NS, "who owns billing").await;
+        cue(&fix.ctx, NS, "who owns billing").await;
+        assert_eq!(
+            tenant_embeds.load(Ordering::Relaxed),
+            1,
+            "the tenant's provider is reached once"
+        );
+        let byo = fix.ctx.cue_cache.stats().of(brain_embed::CueBilling::Byo);
+        assert_eq!((byo.misses, byo.hits, byo.entries), (1, 1, 1));
+
+        // Through RECALL as well: a repeated cue reaches the provider no more.
+        send(&fix.ctx, caller(NS, bits::FULL), recall_body("ship date"))
+            .await
+            .expect("a recall must be served");
+        let after_first = tenant_embeds.load(Ordering::Relaxed);
+        send(&fix.ctx, caller(NS, bits::FULL), recall_body("ship date"))
+            .await
+            .expect("a recall must be served");
+        assert_eq!(tenant_embeds.load(Ordering::Relaxed), after_first);
+        assert_eq!(fix.operator_embeds.load(Ordering::Relaxed), 0);
+    });
+}
+
+#[test]
+fn a_cue_cached_for_one_namespace_is_not_served_to_another() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let fix = build_cached(VerifyOutcome::Ok, Some(HOUSE_SPACE), 16);
+        cue(&fix.ctx, NS, "who owns billing").await;
+        cue(&fix.ctx, "globex", "who owns billing").await;
+        assert_eq!(
+            fix.operator_embeds.load(Ordering::Relaxed),
+            2,
+            "each namespace pays for its own cue"
+        );
+        let operator = fix
+            .ctx
+            .cue_cache
+            .stats()
+            .of(brain_embed::CueBilling::Operator);
+        assert_eq!((operator.misses, operator.hits), (2, 0));
+    });
+}
+
+#[test]
+fn rotation_purges_the_namespaces_cues() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let fix = build_cached(VerifyOutcome::Ok, Some(HOUSE_SPACE), 16);
+        intern(&fix.metadata, NS);
+        cue(&fix.ctx, NS, "who owns billing").await;
+        cue(&fix.ctx, "globex", "who owns billing").await;
+        assert_eq!(fix.ctx.cue_cache.stats().entries(), 2);
+
+        for key in [KEY, "sk-embed-rotated-not-real"] {
+            send(
+                &fix.ctx,
+                caller(NS, bits::FULL),
+                put_body("house-openai", key),
+            )
+            .await
+            .expect("the key registers");
+            assert_eq!(
+                fix.ctx.cue_cache.stats().entries(),
+                1,
+                "registration leaves only the other namespace's row"
+            );
+            cue(&fix.ctx, NS, "who owns billing").await;
+        }
+
+        // The other namespace's row survived both registrations.
+        let before = fix.operator_embeds.load(Ordering::Relaxed);
+        cue(&fix.ctx, "globex", "who owns billing").await;
+        assert_eq!(fix.operator_embeds.load(Ordering::Relaxed), before);
+    });
+}
+
+#[test]
+fn deletion_purges_the_namespaces_cues() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let fix = build_cached(VerifyOutcome::Ok, Some(HOUSE_SPACE), 16);
+        intern(&fix.metadata, NS);
+        send(
+            &fix.ctx,
+            caller(NS, bits::FULL),
+            put_body("house-openai", KEY),
+        )
+        .await
+        .expect("the key registers");
+        cue(&fix.ctx, NS, "who owns billing").await;
+        cue(&fix.ctx, "globex", "who owns billing").await;
+        assert_eq!(fix.ctx.cue_cache.stats().entries(), 2);
+
+        match send(&fix.ctx, caller(NS, bits::FULL), delete_body())
+            .await
+            .expect("revoke")
+        {
+            ResponseBody::EmbedCredentialDelete(r) => assert!(r.existed),
+            other => panic!("expected EmbedCredentialDelete, got {other:?}"),
+        }
+        assert_eq!(fix.ctx.cue_cache.stats().entries(), 1);
+
+        let before = fix.operator_embeds.load(Ordering::Relaxed);
+        cue(&fix.ctx, NS, "who owns billing").await;
+        assert_eq!(
+            fix.operator_embeds.load(Ordering::Relaxed),
+            before + 1,
+            "the revoked namespace's cue is embedded again"
+        );
+    });
+}
+
+#[test]
+fn a_refused_registration_purges_nothing() {
+    brain_ops::test_support::run_in_glommio(|| async {
+        let fix = build_cached(VerifyOutcome::Unauthorized, None, 16);
+        intern(&fix.metadata, NS);
+        cue(&fix.ctx, NS, "who owns billing").await;
+        send(
+            &fix.ctx,
+            caller(NS, bits::FULL),
+            put_body("house-openai", KEY),
+        )
+        .await
+        .expect_err("a rejected key is refused");
+        assert_eq!(
+            fix.ctx.cue_cache.stats().entries(),
+            1,
+            "a refused registration changed no credential, so no cue is purged"
+        );
+    });
+}

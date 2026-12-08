@@ -1,7 +1,8 @@
 //! Model binding for caller-supplied cue vectors.
 //!
-//! The vector cache lives in `brain_embed::CachingDispatcher`, which owns its
-//! byte budget, eviction, retrieval roles, and stored-vector fingerprint check.
+//! The vector cache lives in `brain_embed::CueCache`, which owns its byte
+//! budget, eviction, and a key over namespace, credential, model fingerprint,
+//! retrieval role and text.
 //! This module holds only the model binding for the index being queried. It
 //! borrows vectors without storing them or retaining cue text. Callers must
 //! supply the fingerprint of the dispatcher that produced each vector.

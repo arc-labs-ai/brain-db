@@ -345,6 +345,7 @@ dependencies = [
 name = "brain-embed"
 version = "0.4.3"
 dependencies = [
+ "aws-lc-rs",
  "blake3",
  "brain-core",
  "futures-lite",
@@ -352,6 +353,7 @@ dependencies = [
  "parking_lot",
  "thiserror 1.0.69",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

@@ -31,6 +31,14 @@
 //! An embeddings request is only ever framed in the OpenAI embeddings shape,
 //! so an embedding credential's dialect is fixed and is not something a
 //! tenant selects.
+//!
+//! # Every embedder handed out is scoped to its namespace
+//!
+//! The embedders this module selects answer single embeds from the process's
+//! cue cache, keyed on the namespace and on the credential the embedder bills
+//! to. Registering or revoking a credential purges every cached cue of the
+//! namespace, so no vector embedded under the previous credential is served
+//! after the change.
 
 use brain_metadata::llm_credential::{CredentialStatus, CredentialWrite, LlmCredentialError};
 use brain_metadata::tables::llm_credential::{CredentialPurpose, ProviderKind};
@@ -225,6 +233,7 @@ pub async fn handle_embed_credential_put(
         )
         .map_err(storage_error)?;
 
+    let purged_cues = ctx.cue_cache.purge_namespace(namespace);
     tracing::info!(
         target: "brain_ops::embed_credential",
         namespace,
@@ -234,6 +243,7 @@ pub async fn handle_embed_credential_put(
         vector_space = %measured_vector_space,
         probed = ?probe,
         replaced,
+        purged_cues,
         "registered a tenant embedding credential",
     );
 
@@ -299,9 +309,11 @@ pub fn handle_embed_credential_delete(
         .map_err(storage_error)?;
 
     if existed {
+        let purged_cues = ctx.cue_cache.purge_namespace(namespace);
         tracing::info!(
             target: "brain_ops::embed_credential",
             namespace,
+            purged_cues,
             "revoked a tenant embedding credential",
         );
     }
@@ -365,20 +377,20 @@ pub fn embed_billing_for_write(
     }
 }
 
-/// Select the embedder for a read on behalf of `(namespace, space)`.
+/// Select the embedder for a read on behalf of `(namespace, space)`, scoped
+/// to `namespace` in the cue cache.
 ///
 /// Reads can use the shard embedder when tenant resolution is absent or
 /// unavailable. The write credential policy applies to write selection.
 #[must_use]
-pub fn embedder_for<'a>(
-    ctx: &'a OpsContext,
+pub fn embedder_for(
+    ctx: &OpsContext,
     namespace: &str,
     space: [u8; 16],
-) -> std::borrow::Cow<'a, std::sync::Arc<dyn brain_embed::Dispatcher>> {
-    use std::borrow::Cow;
+) -> std::sync::Arc<dyn brain_embed::Dispatcher> {
     if let Some(resolver) = ctx.tenant_embedder_resolver.as_deref() {
         match resolver.embedder_for(namespace, space) {
-            Ok(Some(dispatcher)) => return Cow::Owned(dispatcher),
+            Ok(Some(dispatcher)) => return ctx.cue_cache.scoped(namespace, dispatcher),
             Ok(None) => {}
             Err(error) => tracing::warn!(
                 target: "brain_ops::embed_credential",
@@ -388,10 +400,23 @@ pub fn embedder_for<'a>(
             ),
         }
     }
-    Cow::Borrowed(&ctx.executor.embedder)
+    operator_embedder_for(ctx, namespace)
 }
 
-/// Resolve the write dispatcher outside the shard reactor and retain its identity.
+/// The operator's embedder, scoped to `namespace` in the cue cache. Serves the
+/// embeds that run on the operator's key whatever the tenant registered:
+/// PATH and REASON cues and the extractor's neighbour lookup.
+#[must_use]
+pub fn operator_embedder_for(
+    ctx: &OpsContext,
+    namespace: &str,
+) -> std::sync::Arc<dyn brain_embed::Dispatcher> {
+    ctx.cue_cache
+        .scoped(namespace, std::sync::Arc::clone(&ctx.executor.embedder))
+}
+
+/// Resolve the write dispatcher outside the shard reactor and retain its
+/// identity, scoped to `namespace` in the cue cache.
 /// Only an absent credential may use the configured operator fallback.
 pub async fn embedder_for_reactor_safe(
     ctx: &OpsContext,
@@ -418,8 +443,10 @@ pub async fn embedder_for_reactor_safe(
         None
     };
     match (resolved, ctx.no_embed_credential_policy) {
-        (Some(dispatcher), _) => Ok(dispatcher),
-        (None, NoEmbedCredentialPolicy::FallbackToOperator) => Ok(ctx.executor.embedder.clone()),
+        (Some(dispatcher), _) => Ok(ctx.cue_cache.scoped(namespace, dispatcher)),
+        (None, NoEmbedCredentialPolicy::FallbackToOperator) => {
+            Ok(operator_embedder_for(ctx, namespace))
+        }
         (None, NoEmbedCredentialPolicy::RefuseWrite) => Err(missing_embed_credential(namespace)),
     }
 }
@@ -442,7 +469,14 @@ fn missing_embed_credential(namespace: &str) -> OpError {
 /// and derivation would disagree about which tenant a write belongs to.
 #[must_use]
 pub fn caller_namespace_name(ctx: &OpsContext) -> String {
-    let id = ctx.executor.caller_namespace;
+    namespace_name_for(ctx, ctx.executor.caller_namespace)
+}
+
+/// The name of the namespace `id` names on this shard, as the credential
+/// store and the cue cache key it, with the same system-namespace fallback as
+/// [`caller_namespace_name`].
+#[must_use]
+pub fn namespace_name_for(ctx: &OpsContext, id: brain_core::NamespaceId) -> String {
     // The name→id registry is shard-level: a tenant's own database holds no
     // registry row, so reading one from there always falls back to the system
     // namespace and silently names every tenant's write as the system's.

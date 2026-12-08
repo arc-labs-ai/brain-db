@@ -29,6 +29,9 @@
 //!   query / retriever, writer, extractor, derivation-admission, LLM
 //!   in-flight, auto- / temporal- / causal-edge, statement-embed,
 //!   trace-pipeline and `process_*` families.
+//! - `brain_embed_cue_cache_{hits,misses,evictions}_total` /
+//!   `brain_embed_cue_cache_entries` (the process's cue cache, one series
+//!   per `billing="operator"|"byo"`, never per namespace).
 //!
 //! ## Deferred metric families
 //!

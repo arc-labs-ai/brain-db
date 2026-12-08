@@ -393,21 +393,21 @@ pub fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
         // Probe the embedding endpoint once at process startup and bind the
-        // arena to the vector space it answered in. The same
-        // CachingDispatcher Arc is cloned into each shard executor, so one
+        // arena to the vector space it answered in. The same dispatcher Arc
+        // and the same cue cache are cloned into each shard executor, so one
         // cache and one bound space serve every shard. A deployment whose
         // endpoint cannot be reached or whose space has moved fails to start
         // — the substrate has no honest fallback that still produces
         // meaningful recall results.
-        // The embedding cache holds one vector per cued text for the whole
-        // process, so its budget is the share undivided rather than a slice
-        // per shard.
-        let embed_cache = machine::embed_cache_for(available);
+        // The cue cache holds one vector per namespace, credential and cued
+        // text for the whole process, so it is sized by the memory budget's
+        // embedding-cache grant undivided rather than a slice per shard.
+        let embed_cache = boot_memory.granted(brain_core::CacheConsumer::EmbeddingCache);
         tracing::info!(
             cache_bytes = embed_cache,
             entries = brain_embed::entries_for_bytes(embed_cache),
             available_bytes = available,
-            "embedding cache sized against this machine"
+            "embedding cue cache sized against this machine"
         );
         let exit = linux_main::run(cfg, embed_cache, log_handle, config_path, boot_started);
         drop(boot_memory);
@@ -600,18 +600,11 @@ mod linux_main {
         }
     }
 
-    /// Build the embedder this deployment configured, behind a
-    /// `CachingDispatcher` bounded to `cache_bytes` so process-wide repeated
-    /// query embeds skip the endpoint.
-    ///
-    /// The cache covers single cue texts only — `embed_batch` is a
-    /// passthrough — so the write path, which embeds through the batch
-    /// window, reaches the endpoint on every memory, and every write is a
-    /// billed call.
+    /// Build the embedder this deployment configured. Every shard reaches it
+    /// through the process's cue cache, scoped to the caller's namespace.
     async fn build_dispatcher(
         cfg: &super::config::EmbedderConfig,
         data_dir: &std::path::Path,
-        cache_bytes: u64,
     ) -> Result<BoundEmbedder, EmbedderInitError> {
         let super::config::EmbedderConfig::Openai(openai) = cfg;
         let endpoint = openai
@@ -622,7 +615,7 @@ mod linux_main {
                 brain_llm::Provider::OpenAi.name(),
                 brain_llm::OpenAiEmbeddings::AUTH,
             ));
-        build_api_dispatcher(openai, endpoint, data_dir, cache_bytes, transport).await
+        build_api_dispatcher(openai, endpoint, data_dir, transport).await
     }
 
     /// The hosted path over a supplied transport.
@@ -641,7 +634,6 @@ mod linux_main {
         openai: &super::config::OpenaiEmbedderConfig,
         endpoint: brain_llm::EmbedEndpoint,
         data_dir: &std::path::Path,
-        cache_bytes: u64,
         transport: Arc<dyn brain_llm::EmbedTransport>,
     ) -> Result<BoundEmbedder, EmbedderInitError> {
         let api_key = openai
@@ -748,7 +740,7 @@ mod linux_main {
         let api =
             brain_llm::ApiDispatcher::with_transport(provider, transport, vector_space.identity());
         Ok(BoundEmbedder {
-            dispatcher: Arc::new(brain_embed::CachingDispatcher::new(api, cache_bytes)),
+            dispatcher: Arc::new(api),
             vector_space,
         })
     }
@@ -772,6 +764,13 @@ mod linux_main {
             tracing::error!(%error, "failed to initialize shard error histories");
             return ExitCode::FAILURE;
         }
+        let cue_cache = match brain_embed::CueCache::new(embed_cache) {
+            Ok(cache) => Arc::new(cache),
+            Err(error) => {
+                tracing::error!(%error, "refusing to start: the embedding cue cache has no key");
+                return ExitCode::FAILURE;
+            }
+        };
         // Every client request is framed, decrypted and dispatched on this
         // runtime, so it is the one tier on the path of all traffic and the
         // first the resolved table spends the cores the shard executors left
@@ -804,7 +803,7 @@ mod linux_main {
         let data_dir = cfg.storage.data_dir.clone();
         let pending = PendingDependencies::start(
             runtime.handle(),
-            async move { build_dispatcher(&embedder_config, &data_dir, embed_cache).await },
+            async move { build_dispatcher(&embedder_config, &data_dir).await },
             move || load_classifier(&tuning),
         );
         let tls = match build_tls(&cfg) {
@@ -913,13 +912,21 @@ mod linux_main {
         // and feed it into the `ConnectionListener`.
         BootMemory::record("storage_ready");
         progress.enter(BootPhase::Shards);
+        let deps = ShardDeps::new(
+            embedder.dispatcher.clone(),
+            summarizer.clone(),
+            Some(embedder.identity().clone()),
+            Some(credentials.clone()),
+            key_sources.clone().map(|sources| {
+                sources as Arc<dyn brain_planner::executor::context::NamespaceKeySources>
+            }),
+            classifier,
+            cue_cache,
+        );
         let (shards, joiners) = match spawn_shards(
             &cfg,
-            &summarizer,
-            &embedder,
-            &credentials,
+            deps,
             key_sources.clone(),
-            classifier,
             live_config.worker_intervals(),
         ) {
             Ok(pair) => pair,
@@ -1314,24 +1321,11 @@ mod linux_main {
 
     fn spawn_shards(
         cfg: &Config,
-        summarizer: &Arc<dyn brain_workers::Summarizer>,
-        embedder: &BoundEmbedder,
-        credentials: &Arc<crate::shard::credential_resolver::ShardCredentials>,
+        deps: ShardDeps,
         key_sources: Option<Arc<crate::shard::keys::KeystoreKeySources>>,
-        classifier: crate::shard::ShardClassifier,
         worker_intervals: LiveWorkerIntervalPublisher,
     ) -> Result<(Vec<ShardHandle>, Vec<ShardJoiner>), ExitCode> {
         let shard_count = cfg.storage.shards();
-        let deps = ShardDeps::new(
-            embedder.dispatcher.clone(),
-            summarizer.clone(),
-            Some(embedder.identity().clone()),
-            Some(credentials.clone()),
-            key_sources.clone().map(|sources| {
-                sources as Arc<dyn brain_planner::executor::context::NamespaceKeySources>
-            }),
-            classifier,
-        );
         let spawn_cfg = ShardSpawnConfig::from_config(cfg, deps)
             .map_err(|error| {
                 tracing::error!(error = %error, "invalid shard spawn configuration");
@@ -1651,7 +1645,6 @@ mod linux_main {
                 entry,
                 endpoint,
                 data_dir,
-                1 << 20,
                 transport as Arc<dyn brain_llm::EmbedTransport>,
             ))
         }

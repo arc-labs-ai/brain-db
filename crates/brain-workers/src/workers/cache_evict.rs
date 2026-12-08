@@ -1,15 +1,14 @@
 //! Embedder cache eviction worker.
 //!
-//! The LRU on `brain_embed::CachingDispatcher` evicts on access
+//! The LRU in `brain_embed::CueCache` evicts on access
 //! automatically (size-bound). This worker is the **age-based** prune
 //! of entries older than 7 days, through the [`CacheEvictionSource`]
 //! seam.
 //!
 //! **The worker prunes nothing.** Every shard injects
 //! [`DisabledCacheEvictionSource`], the only implementor, and it is a
-//! no-op. There is no other one to inject: `CachingDispatcher` exposes
-//! no age-based prune, and the embedder reaches brain-ops only as
-//! `Arc<dyn Dispatcher>`, through which the cache is unreachable. The
+//! no-op. There is no other one to inject: `CueCache` exposes no
+//! age-based prune and its rows carry no insertion time. The
 //! worker is scheduled and enabled, so it wakes on its interval, finds
 //! a disabled source, and records a zero-eviction cycle. Embedder-cache
 //! entries are bounded by size alone, never by age.
@@ -43,12 +42,10 @@ pub enum CacheEvictionError {
 
 pub type PruneFuture<'a> = Pin<Box<dyn Future<Output = Result<usize, CacheEvictionError>> + 'a>>;
 
-/// Pluggable seam. Production deployments inject an impl backed by
-/// `brain_embed::CachingDispatcher::prune_older_than`. v1
-/// default is `DisabledCacheEvictionSource`.
-/// `!Send + !Sync` to match the other per-shard source
-/// traits. CacheEvictionSource stays Disabled* by default until
-/// a real `CachingDispatcher` is wired per shard.
+/// Pluggable seam for an age-based prune of the cue cache. Every shard
+/// injects `DisabledCacheEvictionSource`: `brain_embed::CueCache` has no
+/// age-based prune for a source to call.
+/// `!Send + !Sync` to match the other per-shard source traits.
 pub trait CacheEvictionSource: 'static {
     fn prune_older_than(&self, max_age: Duration) -> PruneFuture<'_>;
 }

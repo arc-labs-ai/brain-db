@@ -26,15 +26,16 @@ this crate, so `reqwest` and `tokio` stay out of this one.
 
 | Module | Role |
 |---|---|
-| `dispatcher` | Caller-facing surface: the `Dispatcher` trait, `CachingDispatcher` (byte-bounded LRU), `BGE_QUERY_PREFIX`. |
+| `dispatcher` | Caller-facing surface: the `Dispatcher` trait, `CueCache` (one byte-bounded LRU keyed per namespace, credential, model, role and text under a per-process secret), `BGE_QUERY_PREFIX`. |
 | `vector` | `VECTOR_DIM` and the L2 normalisation every stored vector passes through. |
-| `fingerprint` | `compute_api_fingerprint` over the measured vector-space identity and width of a model served over an API, `compute_fingerprint` over the weights/tokenizer/config bytes of a model read from disk, and `cache_key`. |
+| `fingerprint` | `compute_api_fingerprint` over the measured vector-space identity and width of a model served over an API, `compute_fingerprint` over the weights/tokenizer/config bytes of a model read from disk, and `EmbedRole`. |
 | `passes` | How many batches one shard may have inside its model at once, told to this crate at startup by whoever builds the shards. |
 | `error` | `EmbedError` taxonomy. |
 
 ## Where it fits
 
-Pure value types plus `lru` for the cue cache and `blake3` for fingerprints —
+Pure value types plus `lru` for the cue cache, `blake3` for fingerprints and
+cue keys, and `aws-lc-rs` for the cue cache's per-process key —
 no inference framework and no HTTP stack. It is a leaf dependency of the
 read/write path: `brain-planner`, `brain-ops` and `brain-workers` all hold a
 `Dispatcher` to turn cue and memory text into vectors, and `brain-llm`

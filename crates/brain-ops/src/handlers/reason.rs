@@ -66,8 +66,13 @@ pub async fn handle_reason(
         ObservationInput::ByText(text) => vec![text.as_str()],
         ObservationInput::ByMemoryId(_) => Vec::new(),
     };
-    let prepared =
-        prepare_query_cues(&ctx.executor.embedder, &texts, plan.budget_wall_time_ms).await?;
+    // REASON cues embed on the operator's key, cached under the caller's
+    // namespace.
+    let embedder = crate::handlers::embed_credential::operator_embedder_for(
+        ctx,
+        &crate::handlers::embed_credential::caller_namespace_name(ctx),
+    );
+    let prepared = prepare_query_cues(&embedder, &texts, plan.budget_wall_time_ms).await?;
     let stream = match prepared {
         CuePreparation::BudgetExhausted => InferenceStream {
             steps: Vec::new(),

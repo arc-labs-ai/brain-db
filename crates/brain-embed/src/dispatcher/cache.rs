@@ -1,36 +1,26 @@
-//! LRU cache for text → vector.
+//! The cue cache: one process-wide, byte-bounded LRU of single-text vectors,
+//! scoped per namespace and per credential.
 //!
-//! Behaviour:
+//! - A row's key is a BLAKE3 hash keyed by a secret drawn when the cache is
+//!   built and never exposed, over the namespace, the credential identity the
+//!   vector was billed to, the model fingerprint, the retrieval role and the
+//!   text. A row is only ever served to a caller in the same namespace, on
+//!   the same credential, against the same model, for the same side of
+//!   retrieval and the same text. Neither the text nor the namespace name is
+//!   stored, and a key computed in one process means nothing in another.
+//! - Every namespace shares the one LRU; capacity is a byte budget divided by
+//!   [`ENTRY_BYTES`]. A budget below one entry disables the cache, and
+//!   [`CueCache::scoped`] then hands back the provider untouched.
+//! - A provider error leaves no row: the next call reaches the provider again.
+//! - [`CueCache::purge_namespace`] drops every row of one namespace, operator
+//!   and tenant alike; credential registration and revocation call it.
+//! - Hits, misses, evictions and resident entries are counted by
+//!   [`CueBilling`]: whether the vector was billed to the operator or to a
+//!   tenant's own key. No count carries a namespace.
 //!
-//! - Key = [`cache_key`]`(role, text)` — the retrieval role is part of the
-//!   key, so a passage and a query for one surface text are two rows.
-//! - Value = `(vector, fingerprint)`.
-//! - Fingerprint mismatch on lookup → miss; stale entries are *not*
-//!   auto-removed, they age out via LRU.
-//! - LRU eviction via the `lru` crate.
-//! - Capacity is a byte budget. A budget below one entry disables the
-//!   cache entirely, pure passthrough.
-//! - Hit / miss / eviction counters as `AtomicU64` so observers don't
-//!   contend the cache mutex.
-//!
-//! Wraps any [`Dispatcher`]. Implements `Dispatcher` itself, so
-//! it composes cleanly: a `CachingDispatcher` over the configured
-//! endpoint's dispatcher is what a shard holds; ops see only the trait.
-//!
-//! The query side is cached under the caller's own text, not under
-//! whatever the provider sends to its model. A provider that marks a query
-//! by a request field rather than by a prefix returns a different vector
-//! for the same bytes, and the role in the key is what keeps that vector
-//! out of passage lookups.
-//!
-//! `embed_batch` is a pure passthrough: the cache keys on single "cue"
-//! texts (via `ENCODE` / `RECALL` / etc.), so a batched call neither
-//! reads nor fills it.
-//!
-//! Size-bound LRU eviction is the only eviction there is. Nothing prunes
-//! an entry by age: the `EmbedderCacheEvict` worker runs against a
-//! pluggable source that is always the disabled one in production, and
-//! no `prune_older_than` exists on this type for it to call.
+//! Batches are a passthrough. The cache answers single cue texts — RECALL,
+//! QUERY, PLAN, REASON cues, entity names, worker single embeds — and a
+//! batched call neither reads nor fills it.
 
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,17 +29,129 @@ use std::sync::Arc;
 use lru::LruCache;
 use parking_lot::Mutex;
 use tracing::Instrument as _;
+use zeroize::Zeroizing;
 
 use crate::dispatcher::surface::{EmbedBatchFuture, EmbedFuture};
 use crate::dispatcher::Dispatcher;
-use crate::fingerprint::{cache_key, EmbedRole};
+use crate::fingerprint::EmbedRole;
 use crate::vector::VECTOR_DIM;
 
-/// One LRU entry.
-#[derive(Clone, Copy, Debug)]
-struct CachedEmbedding {
+/// Whose credential paid for a cached vector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CueBilling {
+    /// Embedded on the operator's own key.
+    Operator,
+    /// Embedded on a key the tenant registered for itself.
+    Byo,
+}
+
+impl CueBilling {
+    /// Every billing kind, in exposition order.
+    pub const ALL: [Self; 2] = [Self::Operator, Self::Byo];
+
+    /// The label value metrics carry for this billing kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Operator => "operator",
+            Self::Byo => "byo",
+        }
+    }
+
+    /// A provider naming a credential identity embeds on a tenant's key; one
+    /// naming none embeds on the operator's.
+    const fn of(credential: Option<[u8; 16]>) -> Self {
+        match credential {
+            Some(_) => Self::Byo,
+            None => Self::Operator,
+        }
+    }
+
+    const fn slot(self) -> usize {
+        match self {
+            Self::Operator => 0,
+            Self::Byo => 1,
+        }
+    }
+}
+
+/// A cue cache that could not be built.
+#[derive(Debug, thiserror::Error)]
+pub enum CueCacheError {
+    /// The system random source refused to supply the cache's key. A cache
+    /// with a guessable key would let keys be precomputed, so none is built.
+    #[error("the system random source could not supply the cue cache's key")]
+    Entropy,
+}
+
+/// A row's 32-byte key.
+type CueKey = [u8; 32];
+
+/// A namespace as the cache knows it: a keyed digest of the name.
+type NamespaceTag = [u8; 32];
+
+/// The secret every key and namespace tag is computed under.
+struct CueKeyer {
+    secret: Zeroizing<[u8; 32]>,
+}
+
+impl CueKeyer {
+    /// A keyer over 32 fresh bytes from the system random source.
+    fn generate() -> Result<Self, CueCacheError> {
+        let mut secret = Zeroizing::new([0u8; 32]);
+        aws_lc_rs::rand::fill(secret.as_mut()).map_err(|_| CueCacheError::Entropy)?;
+        Ok(Self { secret })
+    }
+
+    /// The tag every row of `namespace` carries.
+    fn namespace_tag(&self, namespace: &str) -> NamespaceTag {
+        let mut hasher = blake3::Hasher::new_keyed(&self.secret);
+        hasher.update(b"namespace");
+        hasher.update(&(namespace.len() as u64).to_le_bytes());
+        hasher.update(namespace.as_bytes());
+        *hasher.finalize().as_bytes()
+    }
+
+    /// The key of the vector for `text` on `role`, embedded in `namespace` on
+    /// `credential` by the model `fingerprint` names. Every field is fixed
+    /// width, tagged or length-prefixed, so no two distinct tuples share an
+    /// input.
+    fn key(
+        &self,
+        namespace: &NamespaceTag,
+        credential: Option<[u8; 16]>,
+        fingerprint: [u8; 16],
+        role: EmbedRole,
+        text: &str,
+    ) -> CueKey {
+        let mut hasher = blake3::Hasher::new_keyed(&self.secret);
+        hasher.update(b"cue");
+        hasher.update(namespace);
+        match credential {
+            None => hasher.update(&[0]),
+            Some(identity) => hasher.update(&[1]).update(&identity),
+        };
+        hasher.update(&fingerprint);
+        hasher.update(&[role.key_tag()]);
+        hasher.update(&(text.len() as u64).to_le_bytes());
+        hasher.update(text.as_bytes());
+        *hasher.finalize().as_bytes()
+    }
+}
+
+/// Renders nothing of the secret.
+impl std::fmt::Debug for CueKeyer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CueKeyer(<redacted>)")
+    }
+}
+
+/// One cached vector.
+#[derive(Clone, Copy)]
+struct CueRow {
     vector: [f32; VECTOR_DIM],
-    fingerprint: [u8; 16],
+    namespace: NamespaceTag,
+    billing: CueBilling,
 }
 
 /// Bytes the LRU spends on one entry beyond the key and the value.
@@ -59,14 +161,12 @@ struct CachedEmbedding {
 /// with one control byte per slot.
 const ENTRY_OVERHEAD_BYTES: usize = 4 * std::mem::size_of::<*const ()>() + 1;
 
-/// Bytes one cached embedding costs this process.
-///
-/// A caller sizing the cache in bytes gets this many bytes per entry it will
-/// hold: the 16-byte key, the vector and the fingerprint of the model that
-/// produced it, and the LRU's own per-entry bookkeeping. Published so a caller
-/// that needs an exact number of entries can ask for exactly that many bytes.
+/// Bytes one cached vector costs this process: the 32-byte key, the vector,
+/// its namespace tag and billing kind, and the LRU's per-entry bookkeeping.
+/// Published so a caller that needs an exact number of entries can ask for
+/// exactly that many bytes.
 pub const ENTRY_BYTES: usize =
-    std::mem::size_of::<[u8; 16]>() + std::mem::size_of::<CachedEmbedding>() + ENTRY_OVERHEAD_BYTES;
+    std::mem::size_of::<CueKey>() + std::mem::size_of::<CueRow>() + ENTRY_OVERHEAD_BYTES;
 
 /// Entries a byte budget buys.
 ///
@@ -86,93 +186,217 @@ pub const fn entries_for_bytes(capacity_bytes: u64) -> usize {
     }
 }
 
-/// Snapshot of cache counters. Cheap to construct; read without
-/// holding the cache mutex (counters are atomics).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct CacheStats {
+/// One billing kind's counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CueCounts {
+    /// Lookups answered from a row.
     pub hits: u64,
+    /// Lookups that reached the provider, failed calls included.
     pub misses: u64,
+    /// Rows the byte budget displaced.
     pub evictions: u64,
-    pub size: u64,
+    /// Rows resident now.
+    pub entries: u64,
 }
 
-impl CacheStats {
-    /// `hits / (hits + misses)` — `None` when the cache has done no
-    /// work (disabled cache or just-created instance).
+/// A snapshot of the cache's counts by billing kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CueStats {
+    by_billing: [CueCounts; 2],
+}
+
+impl CueStats {
+    /// The counts for one billing kind.
     #[must_use]
-    pub fn hit_rate(&self) -> Option<f64> {
-        let total = self.hits + self.misses;
-        if total == 0 {
-            None
-        } else {
-            #[allow(clippy::cast_precision_loss)]
-            Some(self.hits as f64 / total as f64)
-        }
+    pub const fn of(&self, billing: CueBilling) -> CueCounts {
+        self.by_billing[billing.slot()]
+    }
+
+    /// Rows resident now, every billing kind together.
+    #[must_use]
+    pub const fn entries(&self) -> u64 {
+        self.by_billing[0].entries + self.by_billing[1].entries
     }
 }
 
-/// LRU-cached wrapper around any [`Dispatcher`]. Generic so the inner
-/// dispatcher's methods inline into the miss path.
-pub struct CachingDispatcher<D: Dispatcher> {
-    inner: D,
-    /// `None` when the budget does not cover one entry — cache disabled,
-    /// pure passthrough.
-    #[allow(clippy::type_complexity)]
-    state: Option<Arc<Mutex<LruCache<[u8; 16], CachedEmbedding>>>>,
+#[derive(Default)]
+struct BillingCounters {
     hits: AtomicU64,
     misses: AtomicU64,
     evictions: AtomicU64,
+    entries: AtomicU64,
 }
 
-impl<D: Dispatcher> CachingDispatcher<D> {
-    /// Wrap `inner` with an LRU bounded to `capacity_bytes`.
+/// The live cache behind an enabled [`CueCache`].
+struct CueStore {
+    keyer: CueKeyer,
+    rows: Mutex<LruCache<CueKey, CueRow>>,
+    capacity: usize,
+    counters: [BillingCounters; 2],
+}
+
+impl CueStore {
+    fn counters(&self, billing: CueBilling) -> &BillingCounters {
+        &self.counters[billing.slot()]
+    }
+
+    /// The row's vector, promoted to most recently used, or `None`. Counts the
+    /// hit or the miss under `billing`.
+    fn lookup(&self, key: &CueKey, billing: CueBilling) -> Option<[f32; VECTOR_DIM]> {
+        let found = {
+            let _span = tracing::info_span!("brain.embedder.cache_lookup").entered();
+            self.rows.lock().get(key).map(|row| row.vector)
+        };
+        let counter = match found {
+            Some(_) => &self.counters(billing).hits,
+            None => &self.counters(billing).misses,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        found
+    }
+
+    /// Store `row` under `key`, counting the row it displaced, if any.
+    fn insert(&self, key: CueKey, row: CueRow) {
+        let mut rows = self.rows.lock();
+        let displaced = rows.push(key, row);
+        self.counters(row.billing)
+            .entries
+            .fetch_add(1, Ordering::Relaxed);
+        if let Some((displaced_key, displaced_row)) = displaced {
+            let counters = self.counters(displaced_row.billing);
+            counters.entries.fetch_sub(1, Ordering::Relaxed);
+            // Two callers that missed on one key at once both insert it; the
+            // second replaces the first, which is not a capacity eviction.
+            if displaced_key != key {
+                counters.evictions.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// The process's cue cache. Every shard holds the same one.
+pub struct CueCache {
+    /// `None` when the budget covers no entry: every scoped provider is the
+    /// provider itself.
+    store: Option<Arc<CueStore>>,
+}
+
+/// Renders the capacity and the resident count, never a key or the secret.
+impl std::fmt::Debug for CueCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CueCache")
+            .field("capacity_entries", &self.capacity_entries())
+            .field("entries", &self.stats().entries())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CueCache {
+    /// A cache holding as many entries as `capacity_bytes` buys, keyed under
+    /// a fresh secret. A budget below one entry builds a disabled cache and
+    /// draws no secret.
     ///
-    /// The budget is resident bytes, not rows: it is divided by
-    /// [`ENTRY_BYTES`] and the cache holds that many entries. A budget under
-    /// one entry disables the cache entirely.
+    /// # Errors
+    /// [`CueCacheError::Entropy`] when the system random source refuses.
+    pub fn new(capacity_bytes: u64) -> Result<Self, CueCacheError> {
+        let Some(capacity) = NonZeroUsize::new(entries_for_bytes(capacity_bytes)) else {
+            return Ok(Self::disabled());
+        };
+        Ok(Self {
+            store: Some(Arc::new(CueStore {
+                keyer: CueKeyer::generate()?,
+                rows: Mutex::new(LruCache::new(capacity)),
+                capacity: capacity.get(),
+                counters: Default::default(),
+            })),
+        })
+    }
+
+    /// A cache that holds nothing: every scoped provider is the provider
+    /// itself and every count stays zero.
     #[must_use]
-    pub fn new(inner: D, capacity_bytes: u64) -> Self {
-        let state = NonZeroUsize::new(entries_for_bytes(capacity_bytes))
-            .map(|cap| Arc::new(Mutex::new(LruCache::new(cap))));
-        Self {
+    pub const fn disabled() -> Self {
+        Self { store: None }
+    }
+
+    /// Entries the byte budget bought; zero for a disabled cache.
+    #[must_use]
+    pub fn capacity_entries(&self) -> usize {
+        self.store.as_ref().map_or(0, |store| store.capacity)
+    }
+
+    /// The counts by billing kind. Reads atomics only; never takes the lock.
+    #[must_use]
+    pub fn stats(&self) -> CueStats {
+        let Some(store) = &self.store else {
+            return CueStats::default();
+        };
+        let mut stats = CueStats::default();
+        for billing in CueBilling::ALL {
+            let counters = store.counters(billing);
+            stats.by_billing[billing.slot()] = CueCounts {
+                hits: counters.hits.load(Ordering::Relaxed),
+                misses: counters.misses.load(Ordering::Relaxed),
+                evictions: counters.evictions.load(Ordering::Relaxed),
+                entries: counters.entries.load(Ordering::Relaxed),
+            };
+        }
+        stats
+    }
+
+    /// Drop every row of `namespace`, whichever credential paid for it, and
+    /// answer how many were dropped. Other namespaces' rows stay. A scan of
+    /// the whole cache under its lock: credential registration and
+    /// revocation call it, never a read or a write.
+    pub fn purge_namespace(&self, namespace: &str) -> usize {
+        let Some(store) = &self.store else {
+            return 0;
+        };
+        let tag = store.keyer.namespace_tag(namespace);
+        let mut rows = store.rows.lock();
+        let doomed: Vec<CueKey> = rows
+            .iter()
+            .filter(|(_, row)| row.namespace == tag)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in &doomed {
+            if let Some(row) = rows.pop(key) {
+                store
+                    .counters(row.billing)
+                    .entries
+                    .fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        doomed.len()
+    }
+
+    /// `inner`, answering single embeds for `namespace` from this cache.
+    ///
+    /// A row is keyed on `namespace`, on `inner`'s credential identity and
+    /// model fingerprint as they stand at each call, on the role and on the
+    /// text. A disabled cache returns `inner` itself.
+    #[must_use]
+    pub fn scoped(&self, namespace: &str, inner: Arc<dyn Dispatcher>) -> Arc<dyn Dispatcher> {
+        let Some(store) = &self.store else {
+            return inner;
+        };
+        Arc::new(ScopedCues {
+            namespace: store.keyer.namespace_tag(namespace),
+            store: Arc::clone(store),
             inner,
-            state,
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-            evictions: AtomicU64::new(0),
-        }
+        })
     }
+}
 
-    /// Read the current counters. Atomic load; does not contend the
-    /// cache mutex (size is computed under the lock).
-    #[must_use]
-    pub fn stats(&self) -> CacheStats {
-        let size = self.state.as_ref().map_or(0, |s| s.lock().len() as u64);
-        CacheStats {
-            hits: self.hits.load(Ordering::Relaxed),
-            misses: self.misses.load(Ordering::Relaxed),
-            evictions: self.evictions.load(Ordering::Relaxed),
-            size,
-        }
-    }
+/// A provider whose single embeds for one namespace go through the cue cache.
+struct ScopedCues {
+    store: Arc<CueStore>,
+    namespace: NamespaceTag,
+    inner: Arc<dyn Dispatcher>,
+}
 
-    /// Drop every entry. Useful after a model migration or for tests.
-    /// Has no effect when the cache is disabled.
-    pub fn clear(&self) {
-        if let Some(state) = &self.state {
-            state.lock().clear();
-        }
-    }
-
-    /// Borrow the wrapped inner dispatcher. Escape hatch for callers
-    /// that need to bypass the cache (e.g. forced re-embed during
-    /// migration).
-    #[must_use]
-    pub fn inner(&self) -> &D {
-        &self.inner
-    }
-
-    /// Send `text` to the inner dispatcher on the side `role` names.
+impl ScopedCues {
+    /// Send `text` to the provider on the side `role` names.
     fn dispatch<'a>(&'a self, role: EmbedRole, text: &'a str) -> EmbedFuture<'a> {
         match role {
             EmbedRole::Passage => self.inner.embed(text),
@@ -180,63 +404,34 @@ impl<D: Dispatcher> CachingDispatcher<D> {
         }
     }
 
-    /// Answer `text` on the side `role` names, from the cache when the
-    /// stored vector came from the model now in force.
+    /// Answer `text` on the side `role` names from this namespace's row on
+    /// the provider's current credential and model, or from the provider. The
+    /// lock is never held across the provider call.
     fn cached<'a>(&'a self, role: EmbedRole, text: &'a str) -> EmbedFuture<'a> {
         let span = tracing::info_span!("brain.embed");
         Box::pin(
             async move {
-                // Disabled cache: pure passthrough.
-                let Some(state) = &self.state else {
-                    return self.dispatch(role, text).await;
-                };
-
-                let key = cache_key(role, text);
-                let current_fp = self.inner.fingerprint();
-
-                // Hit path. `peek` doesn't bump LRU — we promote only on
-                // confirmed hits below.
-                {
-                    let _cache_span = tracing::info_span!("brain.embedder.cache_lookup").entered();
-                    let mut guard = state.lock();
-                    if let Some(entry) = guard.peek(&key) {
-                        if entry.fingerprint == current_fp {
-                            let vector = entry.vector;
-                            // Bump to MRU on a real hit.
-                            guard.get(&key);
-                            drop(guard);
-                            self.hits.fetch_add(1, Ordering::Relaxed);
-                            return Ok(vector);
-                        }
-                        // Fingerprint mismatch: fall through as miss. Don't
-                        // delete — stale entries age out via LRU.
-                    }
+                let credential = self.inner.credential_identity();
+                let billing = CueBilling::of(credential);
+                let key = self.store.keyer.key(
+                    &self.namespace,
+                    credential,
+                    self.inner.fingerprint(),
+                    role,
+                    text,
+                );
+                if let Some(vector) = self.store.lookup(&key, billing) {
+                    return Ok(vector);
                 }
-
-                // Miss path. The cache mutex is never held across the call
-                // into the inner dispatcher, which may reach a model over
-                // the network.
-                self.misses.fetch_add(1, Ordering::Relaxed);
                 let vector = self.dispatch(role, text).await?;
-                let entry = CachedEmbedding {
-                    vector,
-                    fingerprint: current_fp,
-                };
-                {
-                    let mut guard = state.lock();
-                    // `push` returns `Some((evicted_key, evicted_value))`
-                    // when a capacity-driven eviction happens. (`put` would
-                    // only return the old value on same-key overwrite — not
-                    // what we want to count here.)
-                    if let Some((evicted_key, _)) = guard.push(key, entry) {
-                        // Skip the "same-key overwrite" case: `push` returns
-                        // the old entry then too, but we don't want to count
-                        // it as an eviction.
-                        if evicted_key != key {
-                            self.evictions.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                }
+                self.store.insert(
+                    key,
+                    CueRow {
+                        vector,
+                        namespace: self.namespace,
+                        billing,
+                    },
+                );
                 Ok(vector)
             }
             .instrument(span),
@@ -244,19 +439,18 @@ impl<D: Dispatcher> CachingDispatcher<D> {
     }
 }
 
-impl<D: Dispatcher> Dispatcher for CachingDispatcher<D> {
+impl Dispatcher for ScopedCues {
     fn embed<'a>(&'a self, text: &'a str) -> EmbedFuture<'a> {
         self.cached(EmbedRole::Passage, text)
     }
 
-    /// Pure passthrough; cache covers cues (single texts).
+    /// Passthrough: batches neither read nor fill the cache.
     fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
         self.inner.embed_batch(texts)
     }
 
-    /// Pure passthrough on the same terms as [`Self::embed_batch`], and
-    /// answered by the inner dispatcher's own query path — so whatever marks
-    /// a query for that provider is applied exactly once.
+    /// Passthrough, answered by the provider's own query path, so whatever
+    /// marks a query for that provider is applied exactly once.
     fn embed_query_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
         self.inner.embed_query_batch(texts)
     }
@@ -269,14 +463,11 @@ impl<D: Dispatcher> Dispatcher for CachingDispatcher<D> {
         self.inner.query_is_symmetric()
     }
 
-    /// Cached under the caller's text on the query side, and answered by
-    /// the inner dispatcher's own query path on a miss — so whatever marks
-    /// a query for that provider is applied exactly once.
+    /// Cached under the caller's text on the query side and answered by the
+    /// provider's own query path on a miss. A provider whose two sides are one
+    /// vector shares the passage row, so a text already embedded as a passage
+    /// answers a later query for it.
     fn embed_query<'a>(&'a self, text: &'a str) -> EmbedFuture<'a> {
-        // A provider whose two sides are one vector shares ONE row for both,
-        // so a text already embedded as a passage answers a later query for
-        // it without reaching the provider again. A provider that marks its
-        // query side keeps the sides in separate rows.
         let role = if self.inner.query_is_symmetric() {
             EmbedRole::Passage
         } else {
@@ -285,19 +476,19 @@ impl<D: Dispatcher> Dispatcher for CachingDispatcher<D> {
         self.cached(role, text)
     }
 
-    /// The wrapped provider's bound, not this decorator's. The cache runs no
-    /// model of its own, and a shard holds the cache rather than the provider
-    /// behind it; answering with anything but the inner number would admit
-    /// passes against a bound the thing actually running them never stated.
+    /// The provider's bound: the cache runs no model of its own.
     fn max_concurrent_passes(&self) -> usize {
         self.inner.max_concurrent_passes()
     }
 
-    /// The wrapped provider's answer. A hit is served from memory and
-    /// occupies nobody; a miss runs the provider's pass, so what a caller
-    /// must protect its reactor from is whatever that provider does.
+    /// The provider's answer: a hit occupies nobody, a miss runs the
+    /// provider's pass.
     fn occupies_calling_thread(&self) -> bool {
         self.inner.occupies_calling_thread()
+    }
+
+    fn credential_identity(&self) -> Option<[u8; 16]> {
+        self.inner.credential_identity()
     }
 
     fn fingerprint(&self) -> [u8; 16] {
@@ -310,36 +501,42 @@ mod tests {
     use super::*;
     use crate::error::EmbedError;
     use futures_lite::future::block_on;
-    use std::sync::atomic::AtomicU64;
 
-    /// Mock dispatcher that counts calls and returns a deterministic
-    /// vector per (text, fingerprint). Lets us assert exactly how
-    /// many times the cache called through.
+    const NS: &str = "acme";
+    const OTHER_NS: &str = "globex";
+
+    /// Counts its calls and answers a vector that encodes the text and its
+    /// own fingerprint, on whichever credential it names.
     struct CountingMock {
         fp: [u8; 16],
+        credential: Option<[u8; 16]>,
         calls: AtomicU64,
     }
 
     impl CountingMock {
-        fn new(fp: [u8; 16]) -> Self {
-            Self {
+        fn operator(fp: [u8; 16]) -> Arc<Self> {
+            Arc::new(Self {
                 fp,
+                credential: None,
                 calls: AtomicU64::new(0),
-            }
+            })
+        }
+        fn tenant(fp: [u8; 16], credential: [u8; 16]) -> Arc<Self> {
+            Arc::new(Self {
+                fp,
+                credential: Some(credential),
+                calls: AtomicU64::new(0),
+            })
         }
         fn calls(&self) -> u64 {
             self.calls.load(Ordering::Relaxed)
         }
         fn vector_for(&self, text: &str) -> [f32; VECTOR_DIM] {
             let mut v = [0.0f32; VECTOR_DIM];
-            // Encode the first 4 bytes of the text + first byte of
-            // fp into the vector so different inputs are
-            // distinguishable.
-            let bytes = text.as_bytes();
             for (i, slot) in v.iter_mut().take(8).enumerate() {
-                *slot = *bytes.get(i).unwrap_or(&0) as f32;
+                *slot = f32::from(*text.as_bytes().get(i).unwrap_or(&0));
             }
-            v[VECTOR_DIM - 1] = self.fp[0] as f32;
+            v[VECTOR_DIM - 1] = f32::from(self.fp[0]);
             v
         }
     }
@@ -360,6 +557,9 @@ mod tests {
         fn query_prefix(&self) -> &str {
             ""
         }
+        fn credential_identity(&self) -> Option<[u8; 16]> {
+            self.credential
+        }
         fn fingerprint(&self) -> [u8; 16] {
             self.fp
         }
@@ -369,14 +569,30 @@ mod tests {
         [b; 16]
     }
 
-    /// A shard holds the cache, not the provider behind it, and asks the
-    /// thing it holds how many passes it may run. A decorator answering for
-    /// itself would admit a network provider's requests against the local
-    /// blocking pool's width, or hold a local model to a network bound.
+    /// A byte budget that holds exactly `entries` entries.
+    fn room_for(entries: u64) -> u64 {
+        entries * ENTRY_BYTES as u64
+    }
+
+    fn cache(entries: u64) -> CueCache {
+        CueCache::new(room_for(entries)).expect("the system random source answers")
+    }
+
+    fn scoped<D: Dispatcher + 'static>(
+        cache: &CueCache,
+        namespace: &str,
+        inner: &Arc<D>,
+    ) -> Arc<dyn Dispatcher> {
+        cache.scoped(namespace, Arc::clone(inner) as Arc<dyn Dispatcher>)
+    }
+
+    /// A shard holds the scoped provider, not the provider behind it, and
+    /// asks it how many passes it may run and whether a pass occupies the
+    /// calling thread; both are the provider's answers.
     #[test]
-    fn the_cache_reports_the_wrapped_providers_pass_bound() {
-        struct Wide;
-        impl Dispatcher for Wide {
+    fn the_scoped_provider_reports_the_wrapped_providers_bounds() {
+        struct Hosted;
+        impl Dispatcher for Hosted {
             fn embed<'a>(&'a self, _text: &'a str) -> EmbedFuture<'a> {
                 Box::pin(async { Ok([0.0; VECTOR_DIM]) })
             }
@@ -389,94 +605,242 @@ mod tests {
             fn max_concurrent_passes(&self) -> usize {
                 64
             }
-            fn fingerprint(&self) -> [u8; 16] {
-                [0; 16]
-            }
-        }
-        let cached = CachingDispatcher::new(Wide, 1 << 20);
-        assert_eq!(cached.max_concurrent_passes(), 64);
-        assert_eq!(
-            cached.max_concurrent_passes(),
-            cached.inner().max_concurrent_passes(),
-        );
-    }
-
-    /// Whether a pass occupies the calling thread is the wrapped provider's
-    /// answer too. A cache in front of a network provider that answered for
-    /// itself would send every miss to a blocking lane it never needed; one
-    /// in front of a local model would stall the shard's reactor for the
-    /// length of every miss.
-    #[test]
-    fn the_cache_reports_the_wrapped_providers_thread_occupancy() {
-        struct Hosted;
-        impl Dispatcher for Hosted {
-            fn embed<'a>(&'a self, _text: &'a str) -> EmbedFuture<'a> {
-                Box::pin(async { Ok([0.0; VECTOR_DIM]) })
-            }
-            fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
-                Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
-            }
-            fn query_prefix(&self) -> &str {
-                ""
-            }
             fn occupies_calling_thread(&self) -> bool {
                 false
             }
+            fn credential_identity(&self) -> Option<[u8; 16]> {
+                Some([3; 16])
+            }
             fn fingerprint(&self) -> [u8; 16] {
-                [0; 16]
+                [9; 16]
             }
         }
-        let hosted = CachingDispatcher::new(Hosted, 1 << 20);
+        let cache = cache(4);
+        let hosted = scoped(&cache, NS, &Arc::new(Hosted));
+        assert_eq!(hosted.max_concurrent_passes(), 64);
         assert!(!hosted.occupies_calling_thread());
-        let local = CachingDispatcher::new(CountingMock::new(fp(1)), 1 << 20);
+        assert_eq!(hosted.credential_identity(), Some([3; 16]));
+        assert_eq!(hosted.fingerprint(), [9; 16]);
+        let local = scoped(&cache, NS, &CountingMock::operator(fp(1)));
         assert!(
             local.occupies_calling_thread(),
             "a provider that occupies the thread must not be hidden by the cache",
         );
     }
 
-    /// A byte budget that holds exactly `entries` entries.
-    fn room_for(entries: u64) -> u64 {
-        entries * ENTRY_BYTES as u64
+    #[test]
+    fn miss_then_hit_counts_one_inner_call() {
+        let cache = cache(10);
+        let mock = CountingMock::operator(fp(0x11));
+        let d = scoped(&cache, NS, &mock);
+        let v1 = block_on(d.embed("hello")).unwrap();
+        let v2 = block_on(d.embed("hello")).unwrap();
+        assert_eq!(v1, v2);
+        assert_eq!(mock.calls(), 1, "second call must hit cache");
+        let counts = cache.stats().of(CueBilling::Operator);
+        assert_eq!(
+            counts,
+            CueCounts {
+                hits: 1,
+                misses: 1,
+                evictions: 0,
+                entries: 1
+            }
+        );
+    }
+
+    /// The defect this cache replaces: one text cued from two namespaces is
+    /// two rows, each filled by its own call. A shared row would let one
+    /// tenant observe, by latency, which texts another tenant embedded.
+    #[test]
+    fn two_namespaces_never_share_a_row() {
+        let cache = cache(10);
+        let mock = CountingMock::operator(fp(0x12));
+        let acme = scoped(&cache, NS, &mock);
+        let globex = scoped(&cache, OTHER_NS, &mock);
+
+        block_on(acme.embed_query("who owns billing")).unwrap();
+        block_on(globex.embed_query("who owns billing")).unwrap();
+        let counts = cache.stats().of(CueBilling::Operator);
+        assert_eq!(counts.misses, 2, "the second namespace must miss");
+        assert_eq!(counts.hits, 0, "no cross-namespace hit");
+        assert_eq!(mock.calls(), 2);
+        assert_eq!(counts.entries, 2, "one row per namespace");
+
+        // Each namespace now hits its own row only.
+        block_on(acme.embed_query("who owns billing")).unwrap();
+        block_on(globex.embed_query("who owns billing")).unwrap();
+        assert_eq!(cache.stats().of(CueBilling::Operator).hits, 2);
+        assert_eq!(mock.calls(), 2);
+    }
+
+    /// A namespace that replaced its credential, or moved from the operator's
+    /// key to its own, never reads a row the previous credential paid for.
+    #[test]
+    fn a_new_credential_identity_misses() {
+        let cache = cache(10);
+        let first = CountingMock::tenant(fp(0x13), [1; 16]);
+        let rotated = CountingMock::tenant(fp(0x13), [2; 16]);
+        let operator = CountingMock::operator(fp(0x13));
+
+        block_on(scoped(&cache, NS, &first).embed_query("cue")).unwrap();
+        block_on(scoped(&cache, NS, &rotated).embed_query("cue")).unwrap();
+        block_on(scoped(&cache, NS, &operator).embed_query("cue")).unwrap();
+
+        assert_eq!(first.calls(), 1);
+        assert_eq!(rotated.calls(), 1, "a rotated credential must miss");
+        assert_eq!(operator.calls(), 1, "the operator must not read a BYO row");
+        let stats = cache.stats();
+        assert_eq!(stats.of(CueBilling::Byo).misses, 2);
+        assert_eq!(stats.of(CueBilling::Byo).hits, 0);
+        assert_eq!(stats.of(CueBilling::Operator).misses, 1);
+        assert_eq!(stats.of(CueBilling::Operator).hits, 0);
+    }
+
+    /// A BYO-key vector is cached like an operator one: the tenant's provider
+    /// is reached once for a repeated cue.
+    #[test]
+    fn a_byo_vector_is_served_from_the_cache_on_the_second_call() {
+        let cache = cache(10);
+        let tenant = CountingMock::tenant(fp(0x14), [7; 16]);
+        let d = scoped(&cache, NS, &tenant);
+        let first = block_on(d.embed_query("cue")).unwrap();
+        let second = block_on(d.embed_query("cue")).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(tenant.calls(), 1, "the tenant's provider is called once");
+        assert_eq!(
+            cache.stats().of(CueBilling::Byo),
+            CueCounts {
+                hits: 1,
+                misses: 1,
+                evictions: 0,
+                entries: 1
+            }
+        );
+        assert_eq!(cache.stats().of(CueBilling::Operator), CueCounts::default());
     }
 
     #[test]
-    fn miss_then_hit_counts_one_inner_call() {
-        let mock = CountingMock::new(fp(0x11));
-        let cache = CachingDispatcher::new(mock, room_for(10));
-
-        let v1 = block_on(cache.embed("hello")).unwrap();
-        let v2 = block_on(cache.embed("hello")).unwrap();
-        assert_eq!(v1, v2);
-        assert_eq!(cache.inner().calls(), 1, "second call must hit cache");
-
+    fn byo_and_operator_rows_count_apart() {
+        let cache = cache(2);
+        let operator = CountingMock::operator(fp(0x15));
+        let tenant = CountingMock::tenant(fp(0x15), [5; 16]);
+        block_on(scoped(&cache, NS, &operator).embed("a")).unwrap();
+        block_on(scoped(&cache, OTHER_NS, &tenant).embed("b")).unwrap();
+        // A third row evicts the least recently used: the operator's.
+        block_on(scoped(&cache, OTHER_NS, &tenant).embed("c")).unwrap();
         let stats = cache.stats();
-        assert_eq!(stats.hits, 1);
-        assert_eq!(stats.misses, 1);
-        assert_eq!(stats.evictions, 0);
-        assert_eq!(stats.size, 1);
-        assert!((stats.hit_rate().unwrap() - 0.5).abs() < 1e-9);
+        assert_eq!(stats.of(CueBilling::Operator).entries, 0);
+        assert_eq!(stats.of(CueBilling::Operator).evictions, 1);
+        assert_eq!(stats.of(CueBilling::Byo).entries, 2);
+        assert_eq!(stats.of(CueBilling::Byo).evictions, 0);
+        assert_eq!(stats.entries(), 2);
+    }
+
+    /// Purging a namespace drops its operator and tenant rows and leaves every
+    /// other namespace's.
+    #[test]
+    fn purge_removes_only_that_namespaces_rows() {
+        let cache = cache(10);
+        let operator = CountingMock::operator(fp(0x16));
+        let tenant = CountingMock::tenant(fp(0x16), [6; 16]);
+        block_on(scoped(&cache, NS, &operator).embed_query("a")).unwrap();
+        block_on(scoped(&cache, NS, &tenant).embed_query("b")).unwrap();
+        block_on(scoped(&cache, OTHER_NS, &operator).embed_query("a")).unwrap();
+        assert_eq!(cache.stats().entries(), 3);
+
+        assert_eq!(cache.purge_namespace(NS), 2);
+        let stats = cache.stats();
+        assert_eq!(stats.of(CueBilling::Byo).entries, 0);
+        assert_eq!(stats.of(CueBilling::Operator).entries, 1);
+        assert_eq!(
+            stats.of(CueBilling::Operator).evictions,
+            0,
+            "a purge is not an eviction"
+        );
+
+        // The purged namespace reaches its provider again; the other still hits.
+        block_on(scoped(&cache, NS, &operator).embed_query("a")).unwrap();
+        block_on(scoped(&cache, OTHER_NS, &operator).embed_query("a")).unwrap();
+        assert_eq!(operator.calls(), 3);
+        assert_eq!(cache.purge_namespace("nobody"), 0);
+    }
+
+    /// A key is a function of the process's own secret: the same tuple keys
+    /// differently under another secret, so a key observed or precomputed
+    /// elsewhere selects nothing here.
+    #[test]
+    fn keys_differ_across_process_secrets() {
+        let one = CueKeyer::generate().unwrap();
+        let two = CueKeyer::generate().unwrap();
+        let tag_one = one.namespace_tag(NS);
+        let tag_two = two.namespace_tag(NS);
+        assert_ne!(tag_one, tag_two);
+        assert_ne!(
+            one.key(&tag_one, None, fp(1), EmbedRole::Query, "cue"),
+            two.key(&tag_one, None, fp(1), EmbedRole::Query, "cue"),
+        );
+        // Under one secret the key is stable.
+        assert_eq!(
+            one.key(&tag_one, None, fp(1), EmbedRole::Query, "cue"),
+            one.key(&one.namespace_tag(NS), None, fp(1), EmbedRole::Query, "cue"),
+        );
+    }
+
+    /// Every field moves the key: namespace, credential, fingerprint, role and
+    /// text. A field that did not would let two scopes share a row.
+    #[test]
+    fn every_field_moves_the_key() {
+        let keyer = CueKeyer::generate().unwrap();
+        let ns = keyer.namespace_tag(NS);
+        let base = keyer.key(&ns, None, fp(1), EmbedRole::Query, "cue");
+        let variants = [
+            keyer.key(
+                &keyer.namespace_tag(OTHER_NS),
+                None,
+                fp(1),
+                EmbedRole::Query,
+                "cue",
+            ),
+            keyer.key(&ns, Some([0; 16]), fp(1), EmbedRole::Query, "cue"),
+            keyer.key(&ns, None, fp(2), EmbedRole::Query, "cue"),
+            keyer.key(&ns, None, fp(1), EmbedRole::Passage, "cue"),
+            keyer.key(&ns, None, fp(1), EmbedRole::Query, "cuE"),
+            keyer.key(&ns, None, fp(1), EmbedRole::Query, ""),
+        ];
+        for variant in variants {
+            assert_ne!(base, variant);
+        }
+        // Length prefixing keeps a namespace/text split unambiguous.
+        assert_ne!(keyer.namespace_tag("ab"), keyer.namespace_tag("a"));
+    }
+
+    #[test]
+    fn the_secret_never_renders() {
+        let keyer = CueKeyer::generate().unwrap();
+        let rendered = format!("{keyer:?}");
+        assert_eq!(rendered, "CueKeyer(<redacted>)");
+        assert!(!rendered.contains(&format!("{:?}", &keyer.secret[..4])));
+        let cache = cache(3);
+        let rendered = format!("{cache:?}");
+        assert!(rendered.contains("capacity_entries: 3"), "{rendered}");
+        assert!(!rendered.contains("secret"), "{rendered}");
     }
 
     /// An empty query prefix is not a claim of symmetry: a provider that has
-    /// not declared its two sides identical keeps them in separate rows and
-    /// is reached once for each.
+    /// not declared its two sides identical keeps them in separate rows.
     #[test]
     fn an_empty_prefix_alone_does_not_share_the_row() {
-        let cache = CachingDispatcher::new(CountingMock::new(fp(0x41)), room_for(10));
-        block_on(cache.embed("cue")).unwrap();
-        block_on(cache.embed_query("cue")).unwrap();
-        assert_eq!(
-            cache.inner().calls(),
-            2,
-            "an undeclared provider's two sides must be fetched apart",
-        );
-        assert_eq!(cache.stats().size, 2, "and must occupy two rows");
+        let cache = cache(10);
+        let mock = CountingMock::operator(fp(0x41));
+        let d = scoped(&cache, NS, &mock);
+        block_on(d.embed("cue")).unwrap();
+        block_on(d.embed_query("cue")).unwrap();
+        assert_eq!(mock.calls(), 2);
+        assert_eq!(cache.stats().entries(), 2);
     }
 
-    /// A provider whose two sides are one vector shares a single row, so a
-    /// text embedded as a passage answers a later query for it without
-    /// reaching the provider again.
+    /// A provider whose two sides are one vector shares a single row.
     #[test]
     fn a_symmetric_provider_answers_a_query_from_the_passage_row() {
         struct Symmetric {
@@ -502,143 +866,83 @@ mod tests {
                 [7; 16]
             }
         }
-
-        let cache = CachingDispatcher::new(
-            Symmetric {
-                calls: AtomicU64::new(0),
-            },
-            room_for(10),
-        );
-        let passage = block_on(cache.embed("cue")).unwrap();
-        let query = block_on(cache.embed_query("cue")).unwrap();
+        let cache = cache(10);
+        let inner = Arc::new(Symmetric {
+            calls: AtomicU64::new(0),
+        });
+        let d = scoped(&cache, NS, &inner);
+        let passage = block_on(d.embed("cue")).unwrap();
+        let query = block_on(d.embed_query("cue")).unwrap();
         assert_eq!(passage, query);
-        assert_eq!(
-            cache.inner().calls.load(Ordering::Relaxed),
-            1,
-            "a symmetric provider must be reached once for both sides",
-        );
-        assert_eq!(cache.stats().size, 1, "and both sides share one row");
+        assert_eq!(inner.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.stats().entries(), 1);
     }
 
     #[test]
-    fn distinct_texts_all_miss() {
-        let mock = CountingMock::new(fp(0x22));
-        let cache = CachingDispatcher::new(mock, room_for(10));
-        for t in ["a", "b", "c", "d"] {
-            block_on(cache.embed(t)).unwrap();
+    fn a_budget_bounds_what_the_cache_holds() {
+        // Five entries' worth of budget, six distinct texts: the cache never
+        // holds more than the budget covers.
+        let cache = cache(5);
+        let mock = CountingMock::operator(fp(0x88));
+        let d = scoped(&cache, NS, &mock);
+        for t in ["a", "b", "c", "d", "e", "f"] {
+            block_on(d.embed(t)).unwrap();
         }
-        assert_eq!(cache.inner().calls(), 4);
-        assert_eq!(cache.stats().misses, 4);
-        assert_eq!(cache.stats().hits, 0);
-        assert_eq!(cache.stats().size, 4);
-    }
-
-    #[test]
-    fn capacity_enforced_via_lru_eviction() {
-        let mock = CountingMock::new(fp(0x33));
-        let cache = CachingDispatcher::new(mock, room_for(2));
-
-        block_on(cache.embed("a")).unwrap(); // [a]
-        block_on(cache.embed("b")).unwrap(); // [b, a]
-        block_on(cache.embed("c")).unwrap(); // [c, b]  — `a` evicted
-        block_on(cache.embed("a")).unwrap(); // miss again, [a, c] — `b` evicted
-
-        let stats = cache.stats();
-        assert_eq!(stats.size, 2, "cache must respect capacity");
-        // 4 distinct keys all missed; the re-fetch of "a" also missed
-        // because it had been evicted.
-        assert_eq!(stats.misses, 4);
-        assert_eq!(stats.hits, 0);
-        assert!(stats.evictions >= 2, "evictions = {}", stats.evictions);
+        let counts = cache.stats().of(CueBilling::Operator);
+        assert_eq!(counts.entries, 5);
+        assert_eq!(counts.evictions, 1);
+        // The evicted, least recently used row misses again.
+        block_on(d.embed("a")).unwrap();
+        assert_eq!(mock.calls(), 7);
+        assert_eq!(cache.stats().of(CueBilling::Operator).entries, 5);
     }
 
     #[test]
     fn a_budget_under_one_entry_disables_entirely() {
-        let mock = CountingMock::new(fp(0x44));
-        let cache = CachingDispatcher::new(mock, ENTRY_BYTES as u64 - 1);
-
-        block_on(cache.embed("x")).unwrap();
-        block_on(cache.embed("x")).unwrap();
-        block_on(cache.embed("x")).unwrap();
-
-        // Every call must go to the inner dispatcher.
-        assert_eq!(cache.inner().calls(), 3);
-        let stats = cache.stats();
-        assert_eq!(stats.hits, 0);
-        assert_eq!(stats.misses, 0);
-        assert_eq!(stats.evictions, 0);
-        assert_eq!(stats.size, 0);
-        assert!(stats.hit_rate().is_none());
-    }
-
-    #[test]
-    fn fingerprint_change_makes_lookup_miss() {
-        // A stored vector carries the fingerprint of the model that
-        // produced it. A cache sitting in front of a different model must
-        // treat that row as absent rather than answer with another model's
-        // vector, which the index would then accept as its own.
-        let cache = CachingDispatcher::new(CountingMock::new(fp(0x55)), room_for(4));
-        let v_a = block_on(cache.embed("ping")).unwrap();
-        assert_eq!(cache.stats().hits, 0);
-        assert_eq!(cache.stats().misses, 1);
-
-        let cache_b = CachingDispatcher::new(CountingMock::new(fp(0x56)), room_for(4));
-        if let Some(state) = &cache_b.state {
-            state.lock().put(
-                cache_key(EmbedRole::Passage, "ping"),
-                CachedEmbedding {
-                    vector: v_a,
-                    fingerprint: fp(0x55), // STALE
-                },
-            );
+        let cache = CueCache::new(ENTRY_BYTES as u64 - 1).unwrap();
+        assert_eq!(cache.capacity_entries(), 0);
+        let mock = CountingMock::operator(fp(0x44));
+        let inner = Arc::clone(&mock) as Arc<dyn Dispatcher>;
+        let d = cache.scoped(NS, Arc::clone(&inner));
+        assert!(Arc::ptr_eq(&d, &inner), "a disabled cache wraps nothing");
+        for _ in 0..3 {
+            block_on(d.embed("x")).unwrap();
         }
-
-        let v_b = block_on(cache_b.embed("ping")).unwrap();
-        // The stale entry must NOT be returned — it has a different fp.
-        assert_ne!(v_a, v_b, "stale fp entry must not satisfy lookup");
-        let stats = cache_b.stats();
-        assert_eq!(stats.hits, 0, "fingerprint mismatch counts as miss");
-        assert_eq!(stats.misses, 1);
-        // The miss path overwrote the stale entry, so size stays 1.
-        assert_eq!(stats.size, 1);
+        assert_eq!(mock.calls(), 3);
+        assert_eq!(cache.stats(), CueStats::default());
+        assert_eq!(cache.purge_namespace(NS), 0);
     }
 
     #[test]
-    fn clear_drops_entries() {
-        let cache = CachingDispatcher::new(CountingMock::new(fp(0x77)), room_for(10));
-        block_on(cache.embed("a")).unwrap();
-        block_on(cache.embed("b")).unwrap();
-        assert_eq!(cache.stats().size, 2);
-        cache.clear();
-        assert_eq!(cache.stats().size, 0);
-        // Counters survive clear — they're observability, not state.
-        let stats = cache.stats();
-        assert_eq!(stats.misses, 2);
+    fn a_new_model_fingerprint_misses() {
+        let cache = cache(4);
+        let old = CountingMock::operator(fp(0x55));
+        let new = CountingMock::operator(fp(0x56));
+        let v_old = block_on(scoped(&cache, NS, &old).embed("ping")).unwrap();
+        let v_new = block_on(scoped(&cache, NS, &new).embed("ping")).unwrap();
+        assert_ne!(
+            v_old, v_new,
+            "another model's vector must not satisfy the lookup"
+        );
+        assert_eq!(new.calls(), 1);
+        assert_eq!(cache.stats().of(CueBilling::Operator).hits, 0);
     }
 
     #[test]
-    fn batch_is_passthrough_and_uncached() {
-        let cache = CachingDispatcher::new(CountingMock::new(fp(0x88)), room_for(10));
-        let out = block_on(cache.embed_batch(&["a", "b", "c"])).unwrap();
+    fn a_batch_is_passthrough_and_uncached() {
+        let cache = cache(10);
+        let mock = CountingMock::operator(fp(0x88));
+        let d = scoped(&cache, NS, &mock);
+        let out = block_on(d.embed_batch(&["a", "b", "c"])).unwrap();
         assert_eq!(out.len(), 3);
-        // Batch is a passthrough; the cache should be untouched.
-        assert_eq!(cache.stats().misses, 0);
-        assert_eq!(cache.stats().hits, 0);
-        assert_eq!(cache.stats().size, 0);
-        // The mock should see 3 batched calls (passthrough).
-        assert_eq!(cache.inner().calls(), 3);
-
-        // A subsequent single embed for "a" must still miss — the
-        // batch did NOT populate the cache.
-        block_on(cache.embed("a")).unwrap();
-        assert_eq!(cache.stats().misses, 1);
-        assert_eq!(cache.stats().hits, 0);
+        assert_eq!(cache.stats(), CueStats::default());
+        assert_eq!(mock.calls(), 3);
+        block_on(d.embed("a")).unwrap();
+        assert_eq!(cache.stats().of(CueBilling::Operator).misses, 1);
     }
 
-    /// A provider with four distinct paths — passage single, passage batch,
-    /// query single, query batch — each answering with its own lane and
-    /// counting its own calls. Which lane a vector carries is which path the
-    /// cache reached.
+    /// A provider with four distinct paths, each answering with its own lane
+    /// and counting its own calls.
     struct FourWayMock {
         passage_calls: AtomicU64,
         passage_batch_calls: AtomicU64,
@@ -652,13 +956,13 @@ mod tests {
     const FOUR_WAY_QUERY_BATCH: f32 = 4.0;
 
     impl FourWayMock {
-        fn new() -> Self {
-            Self {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
                 passage_calls: AtomicU64::new(0),
                 passage_batch_calls: AtomicU64::new(0),
                 query_calls: AtomicU64::new(0),
                 query_batch_calls: AtomicU64::new(0),
-            }
+            })
         }
         /// `(passage, passage_batch, query, query_batch)`.
         fn counts(&self) -> (u64, u64, u64, u64) {
@@ -709,186 +1013,68 @@ mod tests {
         }
     }
 
-    /// A query batch is answered by the wrapped provider's QUERY batch path.
-    /// Routing it to the passage batch instead returns passage vectors for
-    /// cues — vectors in the wrong space, which score plausibly and nothing
-    /// downstream can detect.
+    /// A query batch is answered by the provider's QUERY batch path; the
+    /// passage batch stays on the passage path.
     #[test]
-    fn a_query_batch_reaches_the_inner_query_path() {
-        let cache = CachingDispatcher::new(FourWayMock::new(), room_for(10));
-        let out = block_on(cache.embed_query_batch(&["who owns billing", "ship date"])).unwrap();
-
-        assert_eq!(out.len(), 2, "one vector per cue");
-        for v in &out {
-            assert_eq!(
-                v[0], FOUR_WAY_QUERY_BATCH,
-                "a query batch must not be answered from the passage batch path",
-            );
-        }
-        assert_eq!(
-            cache.inner().counts(),
-            (0, 0, 0, 1),
-            "exactly one call, on the query batch path",
-        );
+    fn each_batch_reaches_its_own_provider_path() {
+        let cache = cache(10);
+        let mock = FourWayMock::new();
+        let d = scoped(&cache, NS, &mock);
+        let queries = block_on(d.embed_query_batch(&["who owns billing", "ship date"])).unwrap();
+        assert!(queries.iter().all(|v| v[0] == FOUR_WAY_QUERY_BATCH));
+        let passages = block_on(d.embed_batch(&["priya works at stripe"])).unwrap();
+        assert_eq!(passages[0][0], FOUR_WAY_PASSAGE_BATCH);
+        assert_eq!(mock.counts(), (0, 1, 0, 1));
     }
 
-    /// The passage batch stays on the passage path, so the two batch sides
-    /// are not one path with two names.
-    #[test]
-    fn a_passage_batch_reaches_the_inner_passage_path() {
-        let cache = CachingDispatcher::new(FourWayMock::new(), room_for(10));
-        let out = block_on(cache.embed_batch(&["priya works at stripe"])).unwrap();
-
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0][0], FOUR_WAY_PASSAGE_BATCH);
-        assert_eq!(cache.inner().counts(), (0, 1, 0, 0));
-    }
-
-    /// A query batch is a passthrough: it neither reads the cue cache nor
-    /// fills it, so a later single query for a text the batch covered still
-    /// reaches the provider.
+    /// A query batch neither reads nor fills the cue cache; a single query
+    /// fills a row a repeat is served from.
     #[test]
     fn a_query_batch_leaves_the_cue_cache_empty() {
-        let cache = CachingDispatcher::new(FourWayMock::new(), room_for(10));
-        block_on(cache.embed_query_batch(&["who owns billing", "ship date"])).unwrap();
+        let cache = cache(10);
+        let mock = FourWayMock::new();
+        let d = scoped(&cache, NS, &mock);
+        block_on(d.embed_query_batch(&["who owns billing"])).unwrap();
+        assert_eq!(cache.stats(), CueStats::default());
 
-        let stats = cache.stats();
-        assert_eq!(stats.size, 0, "a batch fills no rows");
-        assert_eq!(stats.hits, 0);
-        assert_eq!(stats.misses, 0, "a batch is not a lookup");
-
-        // The same cue, now as a single query: the provider is reached again.
-        let single = block_on(cache.embed_query("who owns billing")).unwrap();
-        assert_eq!(single[0], FOUR_WAY_QUERY, "answered on the query side");
-        assert_eq!(
-            cache.inner().counts(),
-            (0, 0, 1, 1),
-            "the batch left nothing for the single query to read",
-        );
-        assert_eq!(cache.stats().misses, 1);
-        assert_eq!(cache.stats().size, 1);
-
-        // That single query DID fill a row; a repeat is served from it.
-        let repeat = block_on(cache.embed_query("who owns billing")).unwrap();
+        let single = block_on(d.embed_query("who owns billing")).unwrap();
+        assert_eq!(single[0], FOUR_WAY_QUERY);
+        let repeat = block_on(d.embed_query("who owns billing")).unwrap();
         assert_eq!(repeat[0], FOUR_WAY_QUERY);
-        assert_eq!(cache.stats().hits, 1);
-        assert_eq!(
-            cache.inner().counts(),
-            (0, 0, 1, 1),
-            "the cached cue must not reach the provider twice",
-        );
-
-        // And a cached single query does not satisfy a later batch either.
-        let again = block_on(cache.embed_query_batch(&["who owns billing"])).unwrap();
-        assert_eq!(again[0][0], FOUR_WAY_QUERY_BATCH);
-        assert_eq!(
-            cache.inner().counts(),
-            (0, 0, 1, 2),
-            "a batch never reads the cue cache",
-        );
+        assert_eq!(mock.counts(), (0, 0, 1, 1));
+        assert_eq!(cache.stats().of(CueBilling::Operator).hits, 1);
     }
 
-    /// A provider that marks the query side by a request field rather than
-    /// by text: `embed_query` and `embed` are handed identical bytes and
-    /// answer with different vectors, and it reports no query prefix.
-    struct SidedMock {
-        passage_calls: AtomicU64,
-        query_calls: AtomicU64,
-    }
-
-    impl SidedMock {
-        fn new() -> Self {
-            Self {
-                passage_calls: AtomicU64::new(0),
-                query_calls: AtomicU64::new(0),
-            }
-        }
-        fn counts(&self) -> (u64, u64) {
-            (
-                self.passage_calls.load(Ordering::Relaxed),
-                self.query_calls.load(Ordering::Relaxed),
-            )
-        }
-    }
-
-    const PASSAGE_LANE: f32 = 1.0;
-    const QUERY_LANE: f32 = 2.0;
-
-    impl Dispatcher for SidedMock {
-        fn embed<'a>(&'a self, _text: &'a str) -> EmbedFuture<'a> {
-            Box::pin(async move {
-                self.passage_calls.fetch_add(1, Ordering::Relaxed);
-                let mut v = [0.0_f32; VECTOR_DIM];
-                v[0] = PASSAGE_LANE;
-                Ok(v)
-            })
-        }
-        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
-            Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
-        }
-        fn query_prefix(&self) -> &str {
-            ""
-        }
-        fn embed_query<'a>(&'a self, _text: &'a str) -> EmbedFuture<'a> {
-            Box::pin(async move {
-                self.query_calls.fetch_add(1, Ordering::Relaxed);
-                let mut v = [0.0_f32; VECTOR_DIM];
-                v[0] = QUERY_LANE;
-                Ok(v)
-            })
-        }
-        fn fingerprint(&self) -> [u8; 16] {
-            [0x99; 16]
-        }
-    }
-
-    /// One surface text is two cache rows, and each row is filled from its
-    /// own side of the provider. A provider whose query prefix is empty
-    /// still gets the separation: a cache that keyed on the text alone
-    /// would answer a passage lookup with a query vector, which the index
-    /// would store as if it were a passage and nothing downstream could
-    /// detect.
+    /// One surface text is two rows, each filled from its own side, even for
+    /// a provider with no query prefix.
     #[test]
     fn query_and_passage_are_separate_rows_without_a_prefix() {
-        let cache = CachingDispatcher::new(SidedMock::new(), room_for(10));
-        assert_eq!(
-            cache.query_prefix(),
-            "",
-            "this provider marks queries without touching the text",
-        );
-
-        let passage = block_on(cache.embed("priya works at stripe")).unwrap();
-        let query = block_on(cache.embed_query("priya works at stripe")).unwrap();
-        assert_eq!(passage[0], PASSAGE_LANE);
-        assert_eq!(query[0], QUERY_LANE, "the query row holds a query vector");
-
-        let stats = cache.stats();
-        assert_eq!(stats.misses, 2, "neither side satisfied the other");
-        assert_eq!(stats.hits, 0);
-        assert_eq!(stats.size, 2, "one text, two rows");
-        assert_eq!(cache.inner().counts(), (1, 1));
-
-        // Both rows are live and each answers only its own side.
-        let passage_again = block_on(cache.embed("priya works at stripe")).unwrap();
-        let query_again = block_on(cache.embed_query("priya works at stripe")).unwrap();
-        assert_eq!(passage_again[0], PASSAGE_LANE);
-        assert_eq!(query_again[0], QUERY_LANE);
-        assert_eq!(cache.stats().hits, 2);
-        assert_eq!(
-            cache.inner().counts(),
-            (1, 1),
-            "both sides were answered from cache",
-        );
+        let cache = cache(10);
+        let mock = FourWayMock::new();
+        let d = scoped(&cache, NS, &mock);
+        let passage = block_on(d.embed("priya works at stripe")).unwrap();
+        let query = block_on(d.embed_query("priya works at stripe")).unwrap();
+        assert_eq!(passage[0], FOUR_WAY_PASSAGE);
+        assert_eq!(query[0], FOUR_WAY_QUERY);
+        let passage_again = block_on(d.embed("priya works at stripe")).unwrap();
+        let query_again = block_on(d.embed_query("priya works at stripe")).unwrap();
+        assert_eq!(passage_again[0], FOUR_WAY_PASSAGE);
+        assert_eq!(query_again[0], FOUR_WAY_QUERY);
+        assert_eq!(mock.counts(), (1, 0, 1, 0));
+        assert_eq!(cache.stats().of(CueBilling::Operator).hits, 2);
     }
 
-    /// An error from the inner dispatcher is not cached: the next call
-    /// tries the model again rather than being refused from a row.
+    /// An error from the provider is not cached: the next call tries the
+    /// provider again rather than being refused from a row.
     #[test]
     fn a_failed_embed_leaves_no_row() {
-        struct Failing;
+        struct Failing {
+            calls: AtomicU64,
+        }
         impl Dispatcher for Failing {
             fn embed<'a>(&'a self, _text: &'a str) -> EmbedFuture<'a> {
-                Box::pin(async {
+                Box::pin(async move {
+                    self.calls.fetch_add(1, Ordering::Relaxed);
                     Err(EmbedError::ProviderTransport {
                         provider: "failing",
                         detail: "nope".to_owned(),
@@ -906,44 +1092,34 @@ mod tests {
             fn query_prefix(&self) -> &str {
                 ""
             }
+            fn credential_identity(&self) -> Option<[u8; 16]> {
+                Some([4; 16])
+            }
             fn fingerprint(&self) -> [u8; 16] {
                 [0; 16]
             }
         }
-        let cache = CachingDispatcher::new(Failing, room_for(10));
-        assert!(block_on(cache.embed("x")).is_err());
-        assert_eq!(cache.stats().size, 0);
-        assert!(block_on(cache.embed("x")).is_err());
-        assert_eq!(cache.stats().misses, 2);
-        assert_eq!(cache.stats().hits, 0);
+        let cache = cache(10);
+        let inner = Arc::new(Failing {
+            calls: AtomicU64::new(0),
+        });
+        let d = scoped(&cache, NS, &inner);
+        assert!(block_on(d.embed_query("x")).is_err());
+        assert!(block_on(d.embed_query("x")).is_err());
+        assert_eq!(inner.calls.load(Ordering::Relaxed), 2);
+        let counts = cache.stats().of(CueBilling::Byo);
+        assert_eq!(counts.entries, 0);
+        assert_eq!(counts.misses, 2);
+        assert_eq!(counts.hits, 0);
     }
 
     #[test]
     fn a_byte_budget_buys_whole_entries() {
-        // The budget is resident bytes, and what the cache holds is that
-        // budget divided by what one entry costs.
         assert_eq!(entries_for_bytes(room_for(1)), 1);
         assert_eq!(entries_for_bytes(room_for(1_000)), 1_000);
-        // A budget that does not cover one entry buys none.
         assert_eq!(entries_for_bytes(ENTRY_BYTES as u64 - 1), 0);
         assert_eq!(entries_for_bytes(0), 0);
-        // A partial entry is not held.
         assert_eq!(entries_for_bytes(room_for(3) + ENTRY_BYTES as u64 / 2), 3);
-    }
-
-    #[test]
-    fn an_entry_costs_the_vector_the_fingerprint_the_key_and_the_links() {
-        // 1024 f32s and a 16-byte fingerprint is what a row stores; the key and
-        // the LRU's own bookkeeping are what holding it costs on top.
-        assert_eq!(
-            ENTRY_BYTES,
-            VECTOR_DIM * 4 + 16 + 16 + ENTRY_OVERHEAD_BYTES,
-            "an entry is the vector, the fingerprint, the key and the links"
-        );
-    }
-
-    #[test]
-    fn an_implausible_budget_does_not_wrap_the_entry_count() {
         assert_eq!(
             entries_for_bytes(u64::MAX),
             (u64::MAX / ENTRY_BYTES as u64) as usize
@@ -951,14 +1127,18 @@ mod tests {
     }
 
     #[test]
-    fn a_budget_bounds_what_the_cache_holds() {
-        // Five entries' worth of budget, six distinct texts: the cache never
-        // holds more than the budget covers.
-        let cache = CachingDispatcher::new(CountingMock::new(fp(0x88)), room_for(5));
-        for t in ["a", "b", "c", "d", "e", "f"] {
-            block_on(cache.embed(t)).unwrap();
-        }
-        assert_eq!(cache.stats().size, 5);
-        assert_eq!(cache.stats().evictions, 1);
+    fn an_entry_costs_the_key_the_vector_the_tags_and_the_links() {
+        // 1024 f32s, a 32-byte namespace tag and a billing byte (padded to
+        // the vector's alignment) is what a row stores; the 32-byte key and
+        // the LRU's own bookkeeping are what holding it costs on top.
+        assert_eq!(
+            std::mem::size_of::<CueRow>(),
+            VECTOR_DIM * 4 + 32 + 4,
+            "a row is the vector, the namespace tag and the billing kind"
+        );
+        assert_eq!(
+            ENTRY_BYTES,
+            32 + VECTOR_DIM * 4 + 32 + 4 + ENTRY_OVERHEAD_BYTES
+        );
     }
 }

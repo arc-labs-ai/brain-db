@@ -5457,8 +5457,7 @@ fn run_apply_body(
             &ctx.ops,
             mem_ns,
             source_scope.space_id_bytes,
-        )
-        .into_owned(),
+        ),
         embed_threshold: d.embed_threshold,
     });
     // Pass 1 — entity mentions, in source order. Resolving early gives
