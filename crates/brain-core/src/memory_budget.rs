@@ -35,9 +35,10 @@ pub enum CacheConsumer {
     ApiKeysPageCache,
     /// The erasure receipt chain's page cache, open for one append at a time.
     ErasureReceiptsPageCache,
-    /// Retrieval aid stores' page caches, one per opened space.
+    /// Retrieval aid stores' page caches: one namespace's store per shard.
     AidsPageCaches,
-    /// Tenant LLM credential stores' page caches, one per opened namespace.
+    /// Tenant LLM credential stores' page caches: one namespace's store per
+    /// shard.
     LlmCredentialsPageCaches,
     /// Every shard's resident spaces: each one's record page cache, segment
     /// offset indexes, per-store state and warm vector indexes.

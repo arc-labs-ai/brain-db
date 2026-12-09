@@ -64,8 +64,7 @@ pub const MIN_LOCKED_MEMORY_BYTES: u64 = 512 * 1024;
 /// marginal value of a larger cache is small where the metadata cache's is
 /// large. Each half is divided by the shard count, because every shard opens
 /// one of each: nine shards in a 512 MiB container get ~8.5 MiB of metadata
-/// cache each, which is what redb's unconfigured 1 GiB per shard was really
-/// asking the kernel for.
+/// cache each.
 ///
 /// The stores that open with a fixed cache — [`brain_metadata::ApiKeyDb`],
 /// [`brain_metadata::erasure_receipt::ReceiptLog`], and the per-namespace
@@ -347,9 +346,8 @@ impl BootMemory {
             .sum()
     }
 
-    /// The one boot line: the ceiling, each consumer's reservation, what is
-    /// left, and the cache each per-namespace store opens with, which the
-    /// budget does not reserve.
+    /// The one boot line: the ceiling, each consumer's reservation and what
+    /// is left.
     pub fn log_summary(&self) {
         use brain_core::CacheConsumer as C;
         let budget = &self.budget;
@@ -366,8 +364,8 @@ impl BootMemory {
             api_keys_page_cache_bytes = budget.reserved_by(C::ApiKeysPageCache),
             erasure_receipts_page_cache_bytes = budget.reserved_by(C::ErasureReceiptsPageCache),
             resident_spaces_bytes = budget.reserved_by(C::ResidentSpaces),
-            aids_page_cache_bytes_per_store = AIDS_STORE_CACHE_BYTES,
-            llm_credentials_page_cache_bytes_per_store = LLM_CREDENTIALS_STORE_CACHE_BYTES,
+            aids_page_caches_bytes = budget.reserved_by(C::AidsPageCaches),
+            llm_credentials_page_caches_bytes = budget.reserved_by(C::LlmCredentialsPageCaches),
             "memory budget reserved"
         );
     }
@@ -385,11 +383,12 @@ pub const LLM_CREDENTIALS_STORE_CACHE_BYTES: u64 =
 ///
 /// The consumers are the derivation budget, every shard's metadata and LLM
 /// response page caches, every lexical writer heap, the embedding cache, the
-/// API key store, the erasure receipt chain (open for one append at a time)
-/// and every shard's resident spaces at the most its registry keeps. The
-/// per-namespace aid and credential stores are not reserved: how
-/// many are open follows the namespaces the shards serve, which nothing bounds
-/// yet, so the boot summary reports each store's cache size instead.
+/// API key store, the erasure receipt chain (open for one append at a time),
+/// every shard's resident spaces at the most its registry keeps, and one
+/// namespace's aid store and credential store per shard. Those last two are a
+/// floor: a machine that cannot hold one namespace per shard cannot serve one,
+/// so it is refused at boot. Namespaces opened beyond the first per shard are
+/// not reserved.
 ///
 /// # Errors
 /// The first [`brain_core::CacheRefusal`]: a sensed ceiling that cannot hold
@@ -430,6 +429,14 @@ pub fn reserve_boot_memory(
         (
             C::ResidentSpaces,
             resident_space_bytes_per_shard(bounds).saturating_mul(shards),
+        ),
+        (
+            C::AidsPageCaches,
+            AIDS_STORE_CACHE_BYTES.saturating_mul(shards),
+        ),
+        (
+            C::LlmCredentialsPageCaches,
+            LLM_CREDENTIALS_STORE_CACHE_BYTES.saturating_mul(shards),
         ),
     ];
     let budget = brain_core::MemoryBudget::from_sensed(available_bytes);
@@ -1467,11 +1474,6 @@ mod tests {
         const { assert!(SHARD_BLOCKING_THREADS >= 2) }
     }
 
-    /// Every consumer this boot sizes, reserved against one budget, fits
-    /// inside the machine — floors included — and leaves room for at least one
-    /// namespace's aid and credential stores per shard. The sum is checked
-    /// against the consumers counted one by one, so a consumer the boot
-    /// reservation forgets fails here rather than under memory pressure.
     /// The cue cache is sized by what the boot reserved for it, so the cache
     /// and the ledger cannot disagree about its bytes.
     #[test]
@@ -1485,16 +1487,21 @@ mod tests {
             boot.granted(C::EmbeddingCache),
             boot.budget.reserved_by(C::EmbeddingCache)
         );
-        assert_eq!(boot.granted(C::AidsPageCaches), 0, "never reserved at boot");
+        assert_eq!(boot.granted(C::AidsPageCaches), AIDS_STORE_CACHE_BYTES * 2);
+        assert_eq!(
+            boot.granted(C::LlmCredentialsPageCaches),
+            LLM_CREDENTIALS_STORE_CACHE_BYTES * 2
+        );
     }
 
-    /// Every consumer's share and floor fits the machine with room for one
-    /// namespace's aid and credential stores per shard. Sixteen shards' floors
-    /// (writer heaps and resident spaces) fill all but a few MiB of one GiB,
-    /// so that shape is checked on two.
+    /// Every consumer this boot sizes, reserved against one budget, fits
+    /// inside the machine, floors and one namespace's aid and credential
+    /// stores per shard included. The sum is checked against the consumers
+    /// counted one by one, so a consumer the boot reservation forgets fails
+    /// here rather than under memory pressure. One GiB holds up to nine
+    /// shards; sixteen shards need two, and one GiB at sixteen is refused.
     #[test]
     fn the_shares_together_fit_inside_the_machine() {
-        use brain_core::CacheConsumer as C;
         let writers_per_shard = u64::try_from(brain_core::bounds::TEXT_WRITERS_PER_SHARD)
             .expect("a plausible writer count");
         for (gib, shards) in [(GIB, 1_u64), (GIB, 2), (GIB, 4), (GIB, 9), (2 * GIB, 16)] {
@@ -1509,33 +1516,35 @@ mod tests {
                 + embed_cache_for(Some(gib))
                 + brain_metadata::ApiKeyDb::CACHE_BYTES as u64
                 + brain_metadata::erasure_receipt::ReceiptLog::CACHE_BYTES as u64
-                + resident_space_bytes_per_shard(&bounds) * shards;
+                + resident_space_bytes_per_shard(&bounds) * shards
+                + AIDS_STORE_CACHE_BYTES * shards
+                + LLM_CREDENTIALS_STORE_CACHE_BYTES * shards;
             assert_eq!(
                 boot.reserved_bytes(),
                 promised,
                 "{shards} shards: the boot reservation counts every consumer"
             );
             assert!(
-                promised < gib,
+                promised <= gib,
                 "{shards} shards promise {promised} of a {gib}-byte machine"
             );
-            let namespace_stores: Vec<_> = (0..shards)
-                .flat_map(|_| {
-                    [
-                        boot.budget
-                            .reserve(C::AidsPageCaches, AIDS_STORE_CACHE_BYTES),
-                        boot.budget.reserve(
-                            C::LlmCredentialsPageCaches,
-                            LLM_CREDENTIALS_STORE_CACHE_BYTES,
-                        ),
-                    ]
-                })
-                .collect::<Result<_, _>>()
-                .unwrap_or_else(|refusal| panic!("{shards} shards: {refusal}"));
-            assert!(boot.budget.reserved_bytes() < gib);
-            drop(namespace_stores);
-            assert_eq!(boot.budget.reserved_bytes(), promised);
         }
+    }
+
+    /// One GiB cannot hold sixteen shards' floors and one namespace's stores
+    /// per shard, so that boot is refused naming the per-namespace store that
+    /// did not fit rather than booting with no room to open a namespace.
+    #[test]
+    fn one_gib_at_sixteen_shards_is_refused() {
+        let bounds = resolved(Some(GIB), 16);
+        let refusal = reserve_boot_memory(Some(GIB), &bounds)
+            .expect_err("sixteen shards' floors and namespace stores exceed one GiB");
+        assert_eq!(
+            refusal.consumer(),
+            brain_core::CacheConsumer::AidsPageCaches
+        );
+        assert_eq!(refusal.requested(), AIDS_STORE_CACHE_BYTES * 16);
+        assert!(refusal.available() < refusal.requested());
     }
 
     /// Every shard's resident spaces are reserved at the most its registry
