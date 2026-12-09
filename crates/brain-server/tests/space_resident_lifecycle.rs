@@ -1850,6 +1850,325 @@ impl brain_embed::Dispatcher for RecallObservationEmbedder {
     }
 }
 
+mod byo_recall {
+    use super::*;
+    use base64::Engine;
+    use brain_llm::embedding::transport::EmbedHttpFuture;
+    use brain_llm::embedding::{
+        EmbedHttpRequest, EmbedHttpResponse, EmbedTransport, VectorSpaceReference,
+        IDENTITY_PROBE_INPUTS,
+    };
+    use brain_metadata::llm_credential::{LlmCredentialAccess, ShardNamespaceDirectory};
+    use brain_metadata::tables::llm_credential::ProviderKind;
+    use brain_ops::embed_credential::{
+        EmbedKeyProbe, EmbedProbeResult, EmbedProvider, EmbedProviderRegistry, ProbeFuture,
+    };
+    use brain_ops::handlers::embed_credential::handle_embed_credential_put;
+    use brain_ops::handlers::recall::ResidentRecall;
+    use brain_ops::{OpsContext, RequestCaller};
+    use brain_protocol::ops::embed_credential::EmbedCredentialPutRequest;
+    use brain_protocol::ops::llm_credential::VerifyOutcome;
+    use brain_protocol::RecallRequest;
+    use brain_server::shard::tenant_embedder::{EmbedTransportPool, StoreTenantEmbedderResolver};
+
+    const NAMESPACE: &str = "fixture";
+    const PROVIDER: &str = "fixture-embeddings";
+    const FIRST_KEY: &str = "fixture-first-key";
+    const ROTATED_KEY: &str = "fixture-rotated-key";
+
+    #[derive(Debug)]
+    struct Provider(String);
+
+    impl EmbedProviderRegistry for Provider {
+        fn provider(&self, name: &str) -> Option<EmbedProvider> {
+            (name == PROVIDER).then(|| EmbedProvider {
+                name: name.into(),
+                base_url: "https://embeddings.example/v1".into(),
+                model: "text-embedding-3-small".into(),
+                dimensions: brain_embed::VECTOR_DIM,
+            })
+        }
+
+        fn provider_names(&self) -> Vec<String> {
+            vec![PROVIDER.into()]
+        }
+
+        fn bound_vector_space(&self) -> String {
+            self.0.clone()
+        }
+    }
+
+    impl EmbedKeyProbe for Provider {
+        fn probe<'a>(&'a self, _: &'a EmbedProvider, _: &'a str) -> ProbeFuture<'a> {
+            Box::pin(async {
+                EmbedProbeResult {
+                    outcome: VerifyOutcome::Ok,
+                    vector_space: Some(self.bound_vector_space()),
+                }
+            })
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct CountingProvider(AtomicUsize);
+
+    impl CountingProvider {
+        fn calls(&self) -> usize {
+            self.0.load(Ordering::Relaxed)
+        }
+
+        fn record_call(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    impl brain_embed::Dispatcher for CountingProvider {
+        fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+            self.record_call();
+            Box::pin(async { Ok(recall_unit_vector()) })
+        }
+
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            self.record_call();
+            Box::pin(async { Ok(vec![recall_unit_vector(); texts.len()]) })
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+
+        fn fingerprint(&self) -> [u8; 16] {
+            [20; 16]
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct TenantTransport {
+        first: CountingProvider,
+        rotated: CountingProvider,
+    }
+
+    impl EmbedTransport for TenantTransport {
+        fn post<'a>(&'a self, request: EmbedHttpRequest) -> EmbedHttpFuture<'a> {
+            let provider = match request.api_key.as_str() {
+                FIRST_KEY => &self.first,
+                ROTATED_KEY => &self.rotated,
+                _ => panic!("unexpected fixture credential"),
+            };
+            provider.record_call();
+            Box::pin(async {
+                let bytes: Vec<u8> = recall_unit_vector()
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect();
+                let embedding = base64::engine::general_purpose::STANDARD.encode(bytes);
+                Ok(EmbedHttpResponse {
+                    status: 200,
+                    retry_after_ms: 0,
+                    body: serde_json::to_vec(&serde_json::json!({
+                        "data": [{"index": 0, "embedding": embedding}],
+                    }))
+                    .unwrap(),
+                })
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct TenantPool(Arc<TenantTransport>);
+
+    impl EmbedTransportPool for TenantPool {
+        fn transport_for(
+            &self,
+            _: &str,
+            _: ProviderKind,
+            _: &str,
+        ) -> Option<Arc<dyn EmbedTransport>> {
+            Some(self.0.clone())
+        }
+    }
+
+    struct ByoRecall {
+        ctx: OpsContext,
+        caller: RequestCaller,
+        resident: ResidentSpaceRecords,
+        identity: SpaceIdentity,
+        tenant: Arc<TenantTransport>,
+        operator: Arc<CountingProvider>,
+        _ops_root: TempDir,
+        _space: Fixture,
+    }
+
+    impl ByoRecall {
+        fn new() -> Self {
+            let space = Fixture::new();
+            let published = space.publish(2);
+            let identity = published.paths.identity();
+            put_generation_content(
+                &space,
+                &published,
+                &recall_keys(None).unwrap(),
+                recall_id(1),
+                None,
+                Some("orchard apple"),
+                Some(recall_unit_vector()),
+            );
+            let resident = space.open(&published);
+            let ops_root = TempDir::new().unwrap();
+            let operator = Arc::new(CountingProvider::default());
+            let tenant = Arc::new(TenantTransport::default());
+            let ops = keyed_ops_context_for_tests(operator.clone(), ops_root.path());
+            ops.ctx.executor.stores.admit_namespace(NAMESPACE).unwrap();
+            let credentials = Arc::new(LlmCredentialAccess::new(
+                Arc::new(brain_crypto::load_or_create(ops_root.path()).unwrap()),
+                Arc::new(ShardNamespaceDirectory::new(
+                    ops.shard.clone(),
+                    ops.ctx.executor.stores.catalog().clone(),
+                )),
+            ));
+            let rows: Vec<Vec<f32>> = (0..IDENTITY_PROBE_INPUTS.len())
+                .map(|index| {
+                    let mut row = vec![0.0; brain_embed::VECTOR_DIM];
+                    row[index] = 1.0;
+                    row
+                })
+                .collect();
+            let bound = VectorSpaceReference::measure(&rows).unwrap().identity();
+            let provider = Arc::new(Provider(bound.to_string()));
+            let resolver = StoreTenantEmbedderResolver::new(
+                credentials.clone(),
+                Arc::new(TenantPool(tenant.clone())),
+                bound,
+                [20; 16],
+                NonZeroUsize::MIN,
+            );
+            let cue_cache =
+                brain_embed::CueCache::new(16 * brain_embed::ENTRY_BYTES as u64, NonZeroUsize::MIN)
+                    .unwrap();
+            let ctx = ops
+                .ctx
+                .with_llm_credentials(Some(credentials))
+                .with_embed_provider_registry(Some(provider.clone()))
+                .with_embed_key_probe(Some(provider))
+                .with_tenant_embedder_resolver(Some(Arc::new(resolver)))
+                .with_cue_cache(Arc::new(cue_cache));
+            let caller = RequestCaller::from_scope(
+                identity.space(),
+                [0; 16],
+                [1; 16],
+                NAMESPACE.into(),
+                u32::MAX,
+            )
+            .with_confidential_transport();
+            Self {
+                ctx,
+                caller,
+                resident,
+                identity,
+                tenant,
+                operator,
+                _ops_root: ops_root,
+                _space: space,
+            }
+        }
+
+        async fn register(&self, key: &str, request_id: u8, replaced: bool) {
+            let response = handle_embed_credential_put(
+                EmbedCredentialPutRequest {
+                    provider: PROVIDER.into(),
+                    api_key: key.into(),
+                    request_id: [request_id; 16],
+                    act_as: None,
+                },
+                &self.caller,
+                &self.ctx,
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.replaced, replaced);
+        }
+
+        async fn recall(&self) {
+            let request = RecallRequest {
+                cue_text: "orchard".into(),
+                subject_name: String::new(),
+                max_results: 2,
+                confidence_threshold: 0.0,
+                session_filter: None,
+                age_bound_unix_nanos: None,
+                as_of_record_time_unix_nanos: None,
+                kind_filter: None,
+                salience_floor: 0.0,
+                include_edges: false,
+                include_graph: false,
+                include_text: true,
+                request_id: None,
+                txn_id: None,
+                trace: false,
+                act_as: None,
+                scope: Default::default(),
+                want: None,
+                resolved_cell: None,
+                claims_cursor: Vec::new(),
+            };
+            let prepared = ResidentRecall::prepare(request, &self.caller, &self.ctx)
+                .await
+                .unwrap();
+            let operation = self.resident.try_read(self.identity).unwrap();
+            let response = prepared
+                .execute(
+                    &operation,
+                    QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
+                    None,
+                    recall_keys,
+                )
+                .unwrap();
+            assert_eq!(response.memories.len(), 1);
+            assert_eq!(response.memories[0].memory_id, recall_id(1).raw());
+            assert!(response.memories[0].similarity_score > 0.99);
+        }
+
+        fn assert_calls(&self, first: usize, rotated: usize) {
+            assert_eq!(self.tenant.first.calls(), first, "original tenant provider");
+            assert_eq!(
+                self.tenant.rotated.calls(),
+                rotated,
+                "rotated tenant provider"
+            );
+            assert_eq!(self.operator.calls(), 0, "operator provider");
+        }
+    }
+
+    #[test]
+    fn byo_query_embedding_is_cached() {
+        run_in_glommio(|| async {
+            let fixture = ByoRecall::new();
+            fixture.register(FIRST_KEY, 1, false).await;
+            fixture.assert_calls(0, 0);
+            fixture.recall().await;
+            fixture.assert_calls(1, 0);
+            fixture.recall().await;
+            fixture.assert_calls(1, 0);
+        });
+    }
+
+    #[test]
+    fn byo_rotation_misses_embed_cache() {
+        run_in_glommio(|| async {
+            let fixture = ByoRecall::new();
+            fixture.register(FIRST_KEY, 1, false).await;
+            fixture.recall().await;
+            fixture.assert_calls(1, 0);
+            fixture.register(ROTATED_KEY, 2, true).await;
+            fixture.assert_calls(1, 0);
+            fixture.recall().await;
+            fixture.assert_calls(1, 1);
+            fixture.recall().await;
+            fixture.assert_calls(1, 1);
+        });
+    }
+}
+
 #[test]
 fn exact_recall_analysis_preserves_results() {
     use brain_ops::handlers::recall::ResidentRecall;
