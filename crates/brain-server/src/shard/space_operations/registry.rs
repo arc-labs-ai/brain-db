@@ -36,7 +36,7 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use brain_core::{NamespaceId, RequestId, SpaceId};
@@ -47,6 +47,7 @@ use brain_planner::executor::{
 };
 use brain_storage::SpaceIdentity;
 use parking_lot::Mutex;
+use tracing::Instrument;
 
 use super::custody::{CustodyCache, NamespaceCustody};
 use super::errors::{owner_faulted, space_retiring, unavailable};
@@ -64,7 +65,7 @@ pub use slot::{
     OpenTicket, OpenTurn, OpenWait, PublishedRead, ReadySlot, SlotFault, SlotKind, SlotRead,
     SlotRetirement, SpaceSlot,
 };
-pub use write_lane::{JobClass, LaneAdmission, LaneWork, WriteLane};
+pub use write_lane::{Backpressure, JobClass, LaneAdmission, LaneWork, WriteLane};
 
 /// How long closing waits for the writes still running on lanes.
 const CLOSE_WAIT: Duration = Duration::from_secs(30);
@@ -231,10 +232,34 @@ impl RetiredGeneration {
     }
 }
 
+/// Observes published generations. Hooks perform bounded in-memory work.
+pub trait GenerationHooks: Send + Sync {
+    fn admitted(&self, identity: SpaceIdentity);
+    fn withdrawn(&self, identity: SpaceIdentity);
+}
+
+/// A resident-only continuation could not enter its generation's lane.
+#[derive(Debug, thiserror::Error)]
+pub enum ContinuationRefusal {
+    #[error("the space generation is no longer resident")]
+    Stale,
+    #[error("the resident write lane refused the continuation")]
+    Backpressure(Backpressure),
+}
+
+/// Identifies one publication of a physical space generation.
+pub struct ResidentIdentity<J: LaneWork> {
+    space: SpaceIdentity,
+    slot: Weak<Slot<J>>,
+}
+
 /// One shard's resident spaces, keyed by (namespace, space).
 pub struct SpaceRegistry<J: LaneWork> {
     slots: Mutex<HashMap<SlotKey, Arc<Slot<J>>>>,
     residency: Mutex<Residency<SlotKey, EvictedRecords>>,
+    /// Serializes publication with shutdown's extraction of the slot map.
+    publication: Mutex<()>,
+    generation_hooks: Arc<dyn GenerationHooks>,
     custody: CustodyCache,
     source: SlotSource,
     bounds: RegistryBounds,
@@ -257,6 +282,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
         source: SlotSource,
         custody: CustodyCache,
         bounds: RegistryBounds,
+        generation_hooks: Arc<dyn GenerationHooks>,
     ) -> Result<Self, OpError> {
         let read_capacity = bounds
             .read_capacity()
@@ -266,6 +292,8 @@ impl<J: LaneWork> SpaceRegistry<J> {
         Ok(Self {
             slots: Mutex::new(HashMap::new()),
             residency: Mutex::new(residency),
+            publication: Mutex::new(()),
+            generation_hooks,
             custody,
             source,
             bounds,
@@ -328,14 +356,79 @@ impl<J: LaneWork> SpaceRegistry<J> {
     {
         let (slot, _published) = self.resolve(key, deadline).await?;
         let waits_until = deadline.min(Instant::now() + self.bounds.lane_max_wait());
-        match slot.lane().try_submit(work, class, waits_until)? {
-            LaneAdmission::StartDriver => {
-                let registry = Arc::clone(self);
-                glommio::spawn_local(async move { registry.drive_lane(slot, run).await }).detach();
-            }
-            LaneAdmission::DriverRunning => {}
-        }
+        let admission = slot.lane().try_submit(work, class, waits_until)?;
+        self.start_driver(admission, slot, run);
         Ok(())
+    }
+
+    /// Capture a ready slot's publication without opening the space.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub fn resident_identity(slot: &Arc<Slot<J>>) -> Option<ResidentIdentity<J>> {
+        slot.with_ready(|ready| ResidentIdentity {
+            space: ready.records().identity(),
+            slot: Arc::downgrade(slot),
+        })
+    }
+
+    /// Enqueue a background continuation on the exact resident generation.
+    /// The slot must still be ready when its lane accepts the job.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub fn continue_resident<F, Fut>(
+        self: &Arc<Self>,
+        key: SlotKey,
+        identity: &ResidentIdentity<J>,
+        job: J,
+        run: F,
+    ) -> Result<(), ContinuationRefusal>
+    where
+        F: FnMut(Arc<Slot<J>>, J) -> Fut + 'static,
+        Fut: Future<Output = ()> + 'static,
+    {
+        let (slot, admission) = {
+            let slots = self.slots.lock();
+            if self.closing.load(Ordering::SeqCst) {
+                return Err(ContinuationRefusal::Stale);
+            }
+            let slot = slots.get(&key).ok_or(ContinuationRefusal::Stale)?;
+            if !std::ptr::eq(Arc::as_ptr(slot), identity.slot.as_ptr()) {
+                return Err(ContinuationRefusal::Stale);
+            }
+            let admission = slot
+                .with_ready(|ready| {
+                    (ready.records().identity() == identity.space).then(|| {
+                        slot.lane().try_submit(
+                            job,
+                            JobClass::Background,
+                            Instant::now() + self.bounds.lane_max_wait(),
+                        )
+                    })
+                })
+                .flatten()
+                .ok_or(ContinuationRefusal::Stale)?
+                .map_err(ContinuationRefusal::Backpressure)?;
+            (Arc::clone(slot), admission)
+        };
+        self.start_driver(admission, slot, run);
+        Ok(())
+    }
+
+    fn start_driver<F, Fut>(self: &Arc<Self>, admission: LaneAdmission, slot: Arc<Slot<J>>, run: F)
+    where
+        F: FnMut(Arc<Slot<J>>, J) -> Fut + 'static,
+        Fut: Future<Output = ()> + 'static,
+    {
+        if admission == LaneAdmission::StartDriver {
+            let registry = Arc::clone(self);
+            glommio::spawn_local(
+                async move { registry.drive_lane(slot, run).await }.in_current_span(),
+            )
+            .detach();
+        }
+    }
+
+    fn withdraw(&self, published: Arc<PublishedRead>) {
+        published.withdraw();
+        self.generation_hooks.withdrawn(published.identity());
     }
 
     /// Run the jobs on `slot`'s lane with `run` until the lane is empty, then
@@ -361,8 +454,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
         let Some((ready, published)) = slot.fault(fault) else {
             return;
         };
-        published.withdraw();
-        drop(published);
+        self.withdraw(published);
         self.log_fault(key, fault);
         let mut residency = self.residency.lock();
         residency.leave_ring(&key);
@@ -442,8 +534,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// or its generation was already taken.
     pub fn drain_retired(&self, slot: &Slot<J>) -> Option<RetiringGeneration> {
         let (retirement, ready, published) = slot.drain_retiring()?;
-        published.withdraw();
-        drop(published);
+        self.withdraw(published);
         let (records, custody) = ready.into_parts();
         Some(RetiringGeneration {
             retirement,
@@ -533,20 +624,28 @@ impl<J: LaneWork> SpaceRegistry<J> {
             }
         }
         let registry = Arc::clone(self);
+        let span = tracing::Span::current();
         glommio::executor()
-            .spawn_blocking(move || registry.close_blocking())
+            .spawn_blocking(move || span.in_scope(|| registry.close_blocking()))
             .await;
     }
 
     fn close_blocking(&self) {
+        self.closing.store(true, Ordering::SeqCst);
         self.report().log(ReportPhase::Shutdown);
-        let slots: Vec<(SlotKey, Arc<Slot<J>>)> = self.slots.lock().drain().collect();
+        let slots: Vec<(SlotKey, Arc<Slot<J>>)> = {
+            let _publication = self.publication.lock();
+            self.slots.lock().drain().collect()
+        };
         for (key, slot) in slots {
-            let Some((ready, published)) = slot.begin_close() else {
+            let contents = slot.begin_close().or_else(|| {
+                slot.drain_retiring()
+                    .map(|(_, ready, published)| (ready, published))
+            });
+            let Some((ready, published)) = contents else {
                 continue;
             };
-            published.withdraw();
-            drop(published);
+            self.withdraw(published);
             let mut residency = self.residency.lock();
             residency.leave_ring(&key);
             if let Err((records, error)) =
@@ -650,10 +749,10 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// step. Deciding under the map lock means a slot removed from the map is
     /// never opened again.
     fn turn(&self, key: SlotKey) -> Result<SlotTurn<J>, OpError> {
+        let mut slots = self.slots.lock();
         if self.closing.load(Ordering::SeqCst) {
             return Err(unavailable("the shard's space registry is closed"));
         }
-        let mut slots = self.slots.lock();
         if let Some(slot) = slots.get(&key) {
             let turn = match slot.published() {
                 Some(published) => OpenTurn::Published(published),
@@ -745,19 +844,26 @@ impl<J: LaneWork> SpaceRegistry<J> {
     }
 
     /// Withdraw the ready slot of `key` so its next request reopens it, when
-    /// its lane is idle. Crash-test fixtures only. Returns whether it was
+    /// its lane is idle. Returns whether it was
     /// withdrawn.
-    #[cfg(feature = "wal-crash-test-hooks")]
+    #[cfg(any(test, feature = "wal-crash-test-hooks"))]
     fn withdraw_for_reopen(&self, key: SlotKey, slot: &Arc<Slot<J>>) -> bool {
-        if !slot.lane().is_idle() {
-            return false;
-        }
-        let Some((ready, published)) = slot.begin_close() else {
-            return false;
+        let (ready, published) = {
+            let mut slots = self.slots.lock();
+            if !slots
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, slot))
+                || !slot.lane().is_idle()
+            {
+                return false;
+            }
+            let Some(contents) = slot.begin_close() else {
+                return false;
+            };
+            slots.remove(&key);
+            contents
         };
-        self.forget(key, slot);
-        published.withdraw();
-        drop(published);
+        self.withdraw(published);
         {
             let mut residency = self.residency.lock();
             residency.leave_ring(&key);
@@ -883,8 +989,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
             let Some((ready, published)) = victim.begin_close() else {
                 continue;
             };
-            published.withdraw();
-            drop(published);
+            self.withdraw(published);
             let records = EvictedRecords::Held(ready.into_records());
             if let Err((records, error)) = self.residency.lock().begin_drain(records) {
                 tracing::warn!(
@@ -1015,6 +1120,28 @@ impl<J: LaneWork> Opener<J> {
         match opened {
             Ok(opened) => {
                 let (ready, published) = opened.into_parts();
+                let publication = self.registry.publication.lock();
+                if self.registry.closing.load(Ordering::SeqCst) {
+                    let mut residency = self.registry.residency.lock();
+                    residency.leave_ring(&self.key);
+                    if let Err((records, error)) =
+                        residency.begin_drain(EvictedRecords::Held(ready.into_records()))
+                    {
+                        tracing::warn!(
+                            error = %error,
+                            space_id = %records.identity().space().0,
+                            "space store ledger refused an unpublished generation"
+                        );
+                    }
+                    drop(residency);
+                    drop(published);
+                    drop(publication);
+                    self.registry.poll_draining();
+                    return Attempt::Failed(unavailable("the shard's space registry is closed"));
+                }
+                self.registry
+                    .generation_hooks
+                    .admitted(published.identity());
                 let published = published.signalled(Arc::clone(&self.registry.signal));
                 let slot = Arc::clone(&self.slot);
                 Attempt::Published(slot, ticket.publish(ready, published))

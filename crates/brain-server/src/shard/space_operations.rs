@@ -53,6 +53,7 @@ mod registry;
 mod retire;
 mod schema;
 mod session;
+mod stats_rebuild;
 #[cfg(test)]
 mod tests;
 mod transaction;
@@ -168,7 +169,8 @@ impl SpaceOperations {
             Some(proof) => source.with_reconciled_wal(proof),
             None => source,
         };
-        let registry = SpaceRegistry::new(source, CustodyCache::new(custody), bounds)?;
+        let hooks = Arc::new(stats_rebuild::StatsRebuildSlots::new(bounds.max_resident()));
+        let registry = SpaceRegistry::new(source, CustodyCache::new(custody), bounds, hooks)?;
         Ok(Self {
             stores,
             registry: Arc::new(registry),
