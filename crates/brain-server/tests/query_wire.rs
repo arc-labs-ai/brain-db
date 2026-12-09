@@ -744,8 +744,25 @@ async fn space_refusal_missing_space_families() {
     prepare_namespace(data.path());
     let server = start_with_real_keystore(data.path()).await;
     let nil = SpaceId::NIL.0.into_bytes();
-    let token = server.mint("test", nil, bits::FULL);
+    let token =
+        server.mint_with_may_act("test", nil, bits::FULL | bits::ACT_AS, vec!["test".into()]);
     let mut client = connect(&server, &token).await;
+    let (opcode, body) = round_trip(
+        &mut client,
+        1,
+        RequestBody::SpaceList(SpaceListRequest {
+            limit: 1,
+            act_as: Some(ActAs {
+                namespace: "test".into(),
+                space: "refusal-fixture".into(),
+                subject: String::new(),
+                grant: bits::RECALL,
+            }),
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::SpaceListResp.as_u16(), "{body:?}");
+
     let stores = data.path().join("0").join(brain_storage::NS_DIR);
     let snapshot = || match stores
         .try_exists()
