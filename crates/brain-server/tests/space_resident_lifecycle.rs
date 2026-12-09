@@ -6886,3 +6886,362 @@ fn exact_recall_releases_segment_descriptors_when_the_resident_closes() {
     drop(resident);
     assert_eq!(descriptors_under(&vectors), 0);
 }
+
+#[cfg(feature = "wal-crash-test-hooks")]
+use brain_server::config;
+#[cfg(feature = "wal-crash-test-hooks")]
+mod support_derived;
+#[cfg(feature = "wal-crash-test-hooks")]
+mod support_harness;
+
+/// A shard that dies on either side of an ENCODE's records commit recovers
+/// per-space stats equal to a recount of the recovered rows, with the memory
+/// applied once. Lost stats read `Unindexed` until the stats owner publishes
+/// them, and are never published inexact.
+#[cfg(feature = "wal-crash-test-hooks")]
+mod stats_crash {
+    use super::*;
+    use crate::support_derived::{active_records, open_copy, Client, Space, POLL_INTERVAL};
+    use crate::support_harness::{
+        start_with_real_keystore_drain_disabled,
+        start_with_real_keystore_with_dispatcher_paused_after_sync, stub_dispatcher, Server,
+    };
+    use brain_metadata::space_stats::{
+        purge_space_stats, RedbSpaceStats, StatsAnswer, StatsDimension, StatsProvider,
+    };
+    use brain_metadata::{read_space_encode_receipt, RowScope};
+    use brain_ops::{DispatchOutcome, RequestCaller};
+    use brain_protocol::envelope::{request::RequestBody, response::ResponseBody};
+    use brain_protocol::{EncodeRequest, EncodeResponse, WaitMode};
+    use brain_server::shard::ShardSpawnConfig;
+    use brain_storage::wal::{WalReader, WalRecordKind};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    const NAMESPACE: &str = "tenant_stats_crash";
+    const SPACE: Space = Space::new(NAMESPACE, "stats");
+    const REQUEST: [u8; 16] = [0x73; 16];
+    const CHILD_DATA: &str = "BRAIN_STATS_CRASH_DATA";
+    const CHILD_WINDOW: &str = "BRAIN_STATS_CRASH_WINDOW";
+    const SYNC_MARKER: &str = "stats-crash-synced";
+    const CRASH_EXIT: i32 = 73;
+    const DEADLINE: Duration = Duration::from_secs(30);
+    const KIND: StatsDimension = StatsDimension::Kind(MemoryKind::Episodic as u8);
+
+    /// Where the shard dies relative to the ENCODE's records commit.
+    #[derive(Clone, Copy, Debug)]
+    enum Window {
+        /// The WAL record is synced; the records store has not committed it.
+        Synced,
+        /// The records store committed the write; no response was delivered.
+        Committed,
+    }
+
+    impl Window {
+        fn name(self) -> &'static str {
+            match self {
+                Self::Synced => "synced",
+                Self::Committed => "committed",
+            }
+        }
+    }
+
+    /// The stats the restarted shard finds in the crash image.
+    #[derive(Clone, Copy, Debug)]
+    enum Image {
+        /// Exactly as the crash left them.
+        AsCrashed,
+        /// Purged, so the stats owner must rebuild them.
+        StatsLost,
+    }
+
+    /// The process that dies in a crash window, killed if the test ends first.
+    struct Child(std::process::Child);
+
+    impl Drop for Child {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    async fn encode(server: &Server) -> EncodeResponse {
+        let caller = RequestCaller::from_scope(
+            SpaceId::from(SPACE.id()),
+            [0; 16],
+            [1; 16],
+            NAMESPACE.into(),
+            brain_metadata::api_keys::bits::ENCODE,
+        );
+        let request = RequestBody::Encode(EncodeRequest {
+            text: "one durable memory across the stats crash".into(),
+            session_id: 0,
+            request_id: REQUEST,
+            txn_id: None,
+            occurred_at_unix_nanos: Some(1),
+            act_as: None,
+            wait: WaitMode::Ack,
+            allow_duplicates: false,
+        });
+        match server.handles[0]
+            .dispatch_op(request, caller, tracing::Span::current())
+            .await
+            .expect("dispatch scoped ENCODE")
+        {
+            DispatchOutcome::Single(ResponseBody::Encode(response)) => response,
+            _ => panic!("expected the scoped ENCODE response"),
+        }
+    }
+
+    /// Run only as the child of [`crash`]: exits with [`CRASH_EXIT`] inside
+    /// the window `CHILD_WINDOW` names, without stopping the server.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn crash_child() {
+        let Some(data) = std::env::var_os(CHILD_DATA) else {
+            return;
+        };
+        let data = PathBuf::from(data);
+        match std::env::var(CHILD_WINDOW).expect("crash window").as_str() {
+            "synced" => {
+                let marker = data.join(SYNC_MARKER);
+                let server = start_with_real_keystore_with_dispatcher_paused_after_sync(
+                    &data,
+                    &marker,
+                    stub_dispatcher(),
+                    ShardSpawnConfig::with_fixture_extractor_drain_disabled,
+                )
+                .await;
+                tokio::select! {
+                    _ = encode(&server) => panic!("ENCODE answered at the WAL sync barrier"),
+                    () = async {
+                        while !marker.is_file() {
+                            tokio::time::sleep(POLL_INTERVAL).await;
+                        }
+                    } => std::process::exit(CRASH_EXIT),
+                }
+            }
+            "committed" => {
+                let server = start_with_real_keystore_drain_disabled(&data).await;
+                let response = encode(&server).await;
+                assert!(response.lsn > 0);
+                std::process::exit(CRASH_EXIT);
+            }
+            window => panic!("unknown crash window {window}"),
+        }
+    }
+
+    async fn crash(data: &Path, window: Window) {
+        let mut child = Child(
+            Command::new(std::env::current_exe().expect("test executable"))
+                .args(["--exact", "stats_crash::crash_child", "--nocapture"])
+                .env(CHILD_DATA, data)
+                .env(CHILD_WINDOW, window.name())
+                .stdin(Stdio::null())
+                .spawn()
+                .expect("spawn crash child"),
+        );
+        let status = tokio::time::timeout(DEADLINE, async {
+            loop {
+                if let Some(status) = child.0.try_wait().expect("poll crash child") {
+                    break status;
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{window:?}: child never reached its crash window"));
+        assert_eq!(status.code(), Some(CRASH_EXIT), "{window:?}: {status}");
+    }
+
+    /// The one ENCODE record the shard's WAL holds for [`REQUEST`].
+    fn encode_record(data: &Path, identity: SpaceIdentity) -> (Lsn, MemoryId) {
+        let shard = data.join("0");
+        let uuid = fs::read(shard.join("shard.uuid"))
+            .expect("read shard identity")
+            .try_into()
+            .expect("shard identity width");
+        let mut writes = WalReader::open(shard.join("wal"), uuid)
+            .expect("open shard WAL")
+            .map(|record| record.expect("decode WAL"))
+            .filter(|record| record.kind == WalRecordKind::SpaceEncode)
+            .map(|record| {
+                let payload = SpaceEncodePayload::decode(&record.payload).expect("decode ENCODE");
+                assert_eq!(payload.native_request_id(), RequestId::from(REQUEST));
+                let body = payload
+                    .body_for(identity, payload.local_namespace())
+                    .expect("WAL belongs to the exact generation");
+                (record.lsn, body.memory_id)
+            });
+        let write = writes.next().expect("the target ENCODE synced");
+        assert!(writes.next().is_none(), "ENCODE appended more than once");
+        write
+    }
+
+    /// Every memory row of the space, each checked live and episodic.
+    fn recount(read: &redb::ReadTransaction, scope: RowScope) -> Vec<MemoryId> {
+        match read.open_table(MEMORIES_TABLE) {
+            Ok(table) => table
+                .iter()
+                .expect("scan memory rows")
+                .map(|entry| {
+                    let (id, row) = entry.expect("read memory row");
+                    let row = row.value();
+                    assert_eq!(row.namespace_id, scope.namespace_id);
+                    assert_eq!(row.space_id_bytes, scope.space_id_bytes);
+                    assert!(row.is_active());
+                    assert_eq!(row.kind, MemoryKind::Episodic as u8);
+                    MemoryId::from_raw(u128::from_be_bytes(id.value()))
+                })
+                .collect(),
+            Err(redb::TableError::TableDoesNotExist(_)) => Vec::new(),
+            Err(error) => panic!("open memory table: {error}"),
+        }
+    }
+
+    /// The rows the stats index, `None` while the stats are `Unindexed`.
+    /// Exact stats must equal a recount: cardinality, members and live count.
+    fn indexed_rows(read: &redb::ReadTransaction, scope: RowScope) -> Option<Vec<MemoryId>> {
+        let stats = RedbSpaceStats::new(read, scope);
+        let cardinality = stats.cardinality(KIND).expect("read stats cardinality");
+        let members = stats.members(KIND).expect("read stats members");
+        match (cardinality, members) {
+            (StatsAnswer::Unindexed, StatsAnswer::Unindexed) => None,
+            (StatsAnswer::Exact(count), StatsAnswer::Exact(members)) => {
+                let rows = recount(read, scope);
+                assert_eq!(count, rows.len() as u64, "cardinality equals the recount");
+                assert!(
+                    members.iter().eq(rows.iter().map(|id| id.slot())),
+                    "members equal the recounted slots"
+                );
+                assert_eq!(
+                    stats.counts().expect("read space counts").live,
+                    rows.len() as u64,
+                    "live count equals the recount"
+                );
+                Some(rows)
+            }
+            answers => panic!("inconsistent stats availability: {answers:?}"),
+        }
+    }
+
+    /// The space's row scope, `None` before its registry row commits.
+    fn space_scope(read: &redb::ReadTransaction) -> Option<RowScope> {
+        let spaces = match read.open_table(SPACES_TABLE) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return None,
+            Err(error) => panic!("open space registry: {error}"),
+        };
+        let mut scopes = spaces
+            .iter()
+            .expect("scan space registry")
+            .map(|entry| entry.expect("read space row").0.value())
+            .filter(|key| key[4..] == SPACE.id())
+            .map(|key| {
+                let namespace = u32::from_be_bytes(key[..4].try_into().expect("namespace width"));
+                RowScope::from_bytes(namespace, SPACE.id())
+            });
+        let scope = scopes.next();
+        assert!(scopes.next().is_none(), "one registry row for the space");
+        scope
+    }
+
+    /// Waits until byte copies of `records` read exact stats, then asserts
+    /// they index exactly `expected`. `Unindexed` stats are refused unless
+    /// `rebuilding`.
+    async fn wait_exact(records: &Path, expected: &[MemoryId], rebuilding: bool, what: &str) {
+        tokio::time::timeout(DEADLINE, async {
+            loop {
+                let scratch = TempDir::new().expect("isolated store snapshot");
+                if let Some(db) = open_copy(records, scratch.path()) {
+                    let read = db.read_txn().expect("read store snapshot");
+                    if let Some(scope) = space_scope(&read) {
+                        match indexed_rows(&read, scope) {
+                            Some(rows) => {
+                                assert_eq!(rows, expected, "{what}");
+                                return;
+                            }
+                            None => assert!(rebuilding, "{what}: stats became unindexed"),
+                        }
+                    }
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}: stats never became exact"));
+    }
+
+    async fn recover(window: Window, image: Image) {
+        let what = format!("{window:?}/{image:?}");
+        let data = TempDir::new().expect("isolated deployment");
+        let server = start_with_real_keystore_drain_disabled(data.path()).await;
+        let mut client = Client::connect(&server, &[NAMESPACE]).await;
+        client.create_space(SPACE, "stats-subject").await;
+        drop(client);
+        let scratch = TempDir::new().expect("isolated control store");
+        let (identity, records) = active_records(data.path(), SPACE, Some(scratch.path()));
+        wait_exact(&records, &[], true, &format!("{what}: empty space")).await;
+        server.stop().await;
+
+        crash(data.path(), window).await;
+        let (lsn, memory) = encode_record(data.path(), identity);
+        {
+            let db = MetadataDb::open(&records).expect("open crash image");
+            let read = db.read_txn().expect("read crash image");
+            let scope = space_scope(&read).expect("the crash image holds the space");
+            assert_eq!(scope.namespace(), memory.namespace());
+            let receipt =
+                read_space_encode_receipt(&read, identity, memory.namespace(), REQUEST.into())
+                    .expect("read crash receipt");
+            let committed = match window {
+                Window::Synced => {
+                    assert!(receipt.is_none(), "no receipt before the records commit");
+                    Vec::new()
+                }
+                Window::Committed => {
+                    assert_eq!(receipt.expect("committed receipt").lsn(), lsn);
+                    vec![memory]
+                }
+            };
+            assert_eq!(
+                indexed_rows(&read, scope),
+                Some(committed),
+                "{what}: the crash image's stats commit with its rows"
+            );
+            drop(read);
+            if let Image::StatsLost = image {
+                let write = db.write_txn().expect("open stats purge");
+                purge_space_stats(&write, scope).expect("purge space stats");
+                write.commit().expect("commit stats purge");
+                let read = db.read_txn().expect("read purged image");
+                assert_eq!(indexed_rows(&read, scope), None);
+            }
+        }
+
+        let server = start_with_real_keystore_drain_disabled(data.path()).await;
+        let retry = tokio::time::timeout(DEADLINE, encode(&server))
+            .await
+            .expect("retry completes after restart");
+        assert_eq!(retry.memory_id, memory.raw(), "{what}");
+        assert_eq!(retry.lsn, lsn.raw(), "{what}");
+        let rebuilding = matches!(image, Image::StatsLost);
+        wait_exact(
+            &records,
+            &[memory],
+            rebuilding,
+            &format!("{what}: applied once"),
+        )
+        .await;
+        server.stop().await;
+        assert_eq!(encode_record(data.path(), identity), (lsn, memory));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stats_recover_identically_after_crash() {
+        for window in [Window::Synced, Window::Committed] {
+            for image in [Image::AsCrashed, Image::StatsLost] {
+                recover(window, image).await;
+            }
+        }
+    }
+}
