@@ -13,9 +13,10 @@ use std::time::Duration;
 
 use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
 use brain_metadata::space_stats::{
-    record_transition, RedbSpaceStats, StatsBudget, StatsDimension, StatsImage, StatsProvider,
+    reconcile_space_stats, record_transition, RedbSpaceStats, StatsBudget, StatsDimension,
+    StatsImage, StatsProvider, StatsReconcile,
 };
-use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
 use brain_metadata::{MetadataDb, RowScope};
 use criterion::{black_box, criterion_group, BenchmarkId, Criterion};
@@ -55,17 +56,19 @@ fn seeded(memories: u64) -> (TempDir, MetadataDb) {
         for slot in 0..memories {
             let row = row(slot);
             rows.insert(&row.memory_id_bytes, &row).expect("row");
+            memory_scope_index_put(&wtxn, NAMESPACE, SPACE, row.memory_id_bytes)
+                .expect("membership");
         }
     }
-    for slot in 0..memories {
-        record_transition(
+    assert_eq!(
+        reconcile_space_stats(
             &wtxn,
             &StatsBudget::PER_SPACE,
-            None,
-            Some(StatsImage::of(&row(slot))),
+            RowScope::from_bytes(NAMESPACE, SPACE),
         )
-        .expect("stats");
-    }
+        .expect("build stats"),
+        StatsReconcile::Rebuilt
+    );
     let mut space = SpaceMetadata::new(0, "bench".into(), None);
     space.memory_count = memories;
     space.session_count = SESSIONS as u32;

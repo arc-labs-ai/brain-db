@@ -2308,7 +2308,7 @@ mod tests {
 
     #[test]
     fn purge_drops_space_stats() {
-        use crate::space_stats::{record_transition, StatsBudget, StatsImage, SPACE_STATS_TABLE};
+        use crate::space_stats::{reconcile_space_stats, StatsBudget, SPACE_STATS_TABLE};
 
         let (_dir, db) = open_db();
         let ns = 10;
@@ -2332,13 +2332,17 @@ mod tests {
                 0,
                 T0,
             );
-            record_transition(
+            wtxn.open_table(MEMORIES_TABLE)
+                .unwrap()
+                .insert(&row.memory_id_bytes, &row)
+                .unwrap();
+            memory_scope_index_put(&wtxn, ns, space, row.memory_id_bytes).unwrap();
+            reconcile_space_stats(
                 &wtxn,
                 &StatsBudget::PER_SPACE,
-                None,
-                Some(StatsImage::of(&row)),
+                crate::RowScope::from_bytes(ns, space),
             )
-            .expect("stats");
+            .expect("build stats");
         }
         wtxn.commit().expect("commit seed");
 

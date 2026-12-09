@@ -2734,14 +2734,75 @@ mod tests {
     const STATS_OWNER: u8 = 9;
 
     fn stats_db(dir: &tempfile::TempDir) -> MetadataDb {
-        MetadataDb::open(db_path(dir))
+        let db = MetadataDb::open(db_path(dir))
             .unwrap()
             .with_entity_keys(std::sync::Arc::new(
                 crate::tables::entity_mention::fixture_entity_keys(),
             ))
             .with_space_keys(std::sync::Arc::new(
                 crate::registry::keys::InMemorySpaceKeys::new(),
-            ))
+            ));
+        seed_empty_stats(&db);
+        db
+    }
+
+    fn seed_empty_stats(db: &MetadataDb) {
+        use crate::space_stats::{
+            reconcile_space_stats, record_transition, StatsBudget, StatsImage,
+        };
+        use crate::tables::memory::{
+            memory_scope_index_put, memory_scope_index_remove, MemoryMetadata,
+        };
+
+        let scope = stats_scope();
+        // Build the index with one row, then remove it so the first test write sees a ready, empty index.
+        let row = MemoryMetadata::new_active(
+            MemoryId::pack(scope.namespace_id, 0, 1),
+            brain_core::NamespaceId::from(scope.namespace_id),
+            SpaceId::from(scope.space_id_bytes),
+            SessionId(0),
+            0,
+            1,
+            None,
+            brain_core::TrustTier::Observed,
+            MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            0,
+            0,
+        );
+        let txn = db.write_txn().unwrap();
+        txn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(&row.memory_id_bytes, &row)
+            .unwrap();
+        memory_scope_index_put(
+            &txn,
+            scope.namespace_id,
+            scope.space_id_bytes,
+            row.memory_id_bytes,
+        )
+        .unwrap();
+        reconcile_space_stats(&txn, &StatsBudget::PER_SPACE, scope).unwrap();
+        record_transition(
+            &txn,
+            &StatsBudget::PER_SPACE,
+            Some(StatsImage::of(&row)),
+            None,
+        )
+        .unwrap();
+        memory_scope_index_remove(
+            &txn,
+            scope.namespace_id,
+            scope.space_id_bytes,
+            row.memory_id_bytes,
+        )
+        .unwrap();
+        txn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .remove(&row.memory_id_bytes)
+            .unwrap();
+        txn.commit().unwrap();
     }
 
     fn stats_scope() -> crate::RowScope {

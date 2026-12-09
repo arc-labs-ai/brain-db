@@ -1584,9 +1584,70 @@ mod space_encode_commit {
         .unwrap()
     }
 
+    fn stats_enabled_fixture() -> Fixture {
+        let fixture = Fixture::new();
+        use crate::space_stats::{
+            reconcile_space_stats, record_transition, StatsBudget, StatsImage,
+        };
+        use crate::tables::memory::{
+            memory_scope_index_put, memory_scope_index_remove, MemoryMetadata,
+        };
+
+        let scope = RowScope::new(NAMESPACE, fixture.pin.identity().space());
+        // Build the index with one row, then remove it so the first test write sees a ready, empty index.
+        let row = MemoryMetadata::new_active(
+            MemoryId::pack(scope.namespace_id, 0, 1),
+            brain_core::NamespaceId::from(scope.namespace_id),
+            SpaceId::from(scope.space_id_bytes),
+            SessionId(0),
+            0,
+            1,
+            None,
+            brain_core::TrustTier::Observed,
+            MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            0,
+            0,
+        );
+        let txn = fixture.db.write_txn().unwrap();
+        txn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(&row.memory_id_bytes, &row)
+            .unwrap();
+        memory_scope_index_put(
+            &txn,
+            scope.namespace_id,
+            scope.space_id_bytes,
+            row.memory_id_bytes,
+        )
+        .unwrap();
+        reconcile_space_stats(&txn, &StatsBudget::PER_SPACE, scope).unwrap();
+        record_transition(
+            &txn,
+            &StatsBudget::PER_SPACE,
+            Some(StatsImage::of(&row)),
+            None,
+        )
+        .unwrap();
+        memory_scope_index_remove(
+            &txn,
+            scope.namespace_id,
+            scope.space_id_bytes,
+            row.memory_id_bytes,
+        )
+        .unwrap();
+        txn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .remove(&row.memory_id_bytes)
+            .unwrap();
+        txn.commit().unwrap();
+        fixture
+    }
+
     /// Two encoded memories in one committed transaction.
     fn stats_fixture() -> (Fixture, MemoryId, MemoryId, SpaceTransactionPayload) {
-        let fixture = Fixture::new();
+        let fixture = stats_enabled_fixture();
         let first = fixture.body_at(0, 81, "first stats row");
         let second = fixture.body_at(1, 82, "second stats row");
         let identity = fixture.pin.identity();
@@ -1620,7 +1681,7 @@ mod space_encode_commit {
         assert_eq!(stats_members(&fixture, StatsDimension::Tombstoned), 0);
         assert_eq!(stats_row_image(&fixture, second).slot(), 1);
 
-        let single = Fixture::new();
+        let single = stats_enabled_fixture();
         single.commit(single.body()).unwrap();
         let image = stats_row_image(&single, single.body().memory_id);
         for dimension in image.entries().iter() {
