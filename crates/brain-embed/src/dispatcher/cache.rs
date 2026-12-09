@@ -38,6 +38,7 @@ use zeroize::Zeroizing;
 
 use crate::dispatcher::surface::{EmbedBatchFuture, EmbedFuture};
 use crate::dispatcher::Dispatcher;
+use crate::error::EmbedError;
 use crate::fingerprint::EmbedRole;
 use crate::vector::VECTOR_DIM;
 
@@ -431,7 +432,8 @@ impl CueCache {
         purged
     }
 
-    /// `inner`, answering single embeds for `namespace` from this cache.
+    /// `inner`, answering single embeds and query batches for `namespace`
+    /// from this cache.
     ///
     /// A row is keyed on `namespace`, on `inner`'s credential identity and
     /// model fingerprint as they stand at each call, on the role and on the
@@ -449,7 +451,8 @@ impl CueCache {
     }
 }
 
-/// A provider whose single embeds for one namespace go through the cue cache.
+/// A provider whose single embeds and query batches for one namespace go
+/// through the cue cache.
 struct ScopedCues {
     store: Arc<CueStore>,
     namespace: NamespaceTag,
@@ -457,6 +460,16 @@ struct ScopedCues {
 }
 
 impl ScopedCues {
+    /// The rows a query is cached under: the passage rows for a provider whose
+    /// two sides are one vector, the query rows otherwise.
+    fn query_role(&self) -> EmbedRole {
+        if self.inner.query_is_symmetric() {
+            EmbedRole::Passage
+        } else {
+            EmbedRole::Query
+        }
+    }
+
     /// Send `text` to the provider on the side `role` names.
     fn dispatch<'a>(&'a self, role: EmbedRole, text: &'a str) -> EmbedFuture<'a> {
         match role {
@@ -510,10 +523,60 @@ impl Dispatcher for ScopedCues {
         self.inner.embed_batch(texts)
     }
 
-    /// Passthrough, answered by the provider's own query path, so whatever
-    /// marks a query for that provider is applied exactly once.
+    /// Each text is answered from its query row when present, exactly as a
+    /// single query would be; the texts with no row go to the provider's own
+    /// query batch path in one pass, in their input order, and fill their rows.
+    /// A batch whose every text has a row reaches no provider. A provider that
+    /// answers a different number of vectors than it was sent fails the batch
+    /// and fills nothing.
     fn embed_query_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
-        self.inner.embed_query_batch(texts)
+        let role = self.query_role();
+        Box::pin(
+            async move {
+                let credential = self.inner.credential_identity();
+                let billing = CueBilling::of(credential);
+                let fingerprint = self.inner.fingerprint();
+                let keys: Vec<CueKey> = texts
+                    .iter()
+                    .map(|text| {
+                        self.store
+                            .keyer
+                            .key(&self.namespace, credential, fingerprint, role, text)
+                    })
+                    .collect();
+                let mut vectors: Vec<Option<[f32; VECTOR_DIM]>> = keys
+                    .iter()
+                    .map(|key| self.store.lookup(key, billing))
+                    .collect();
+                let missing: Vec<usize> = (0..texts.len())
+                    .filter(|&index| vectors[index].is_none())
+                    .collect();
+                if !missing.is_empty() {
+                    let misses: Vec<&str> = missing.iter().map(|&index| texts[index]).collect();
+                    let fresh = self.inner.embed_query_batch(&misses).await?;
+                    if fresh.len() != misses.len() {
+                        return Err(EmbedError::ProviderRowCountMismatch {
+                            provider: "cue cache",
+                            expected: misses.len(),
+                            got: fresh.len(),
+                        });
+                    }
+                    for (index, vector) in missing.into_iter().zip(fresh) {
+                        self.store.insert(
+                            keys[index],
+                            CueRow {
+                                vector,
+                                namespace: self.namespace,
+                                billing,
+                            },
+                        );
+                        vectors[index] = Some(vector);
+                    }
+                }
+                Ok(vectors.into_iter().flatten().collect())
+            }
+            .instrument(tracing::info_span!("brain.embed")),
+        )
     }
 
     fn query_prefix(&self) -> &str {
@@ -529,12 +592,7 @@ impl Dispatcher for ScopedCues {
     /// vector shares the passage row, so a text already embedded as a passage
     /// answers a later query for it.
     fn embed_query<'a>(&'a self, text: &'a str) -> EmbedFuture<'a> {
-        let role = if self.inner.query_is_symmetric() {
-            EmbedRole::Passage
-        } else {
-            EmbedRole::Query
-        };
-        self.cached(role, text)
+        self.cached(self.query_role(), text)
     }
 
     /// The provider's bound: the cache runs no model of its own.
@@ -1089,22 +1147,71 @@ mod tests {
         assert_eq!(mock.counts(), (0, 1, 0, 1));
     }
 
-    /// A query batch neither reads nor fills the cue cache; a single query
-    /// fills a row a repeat is served from.
+    /// A query batch reads and fills the rows single queries use: only the
+    /// texts with no row reach the provider, in one batch pass, the answer
+    /// keeps the input order, and a repeat is served whole from the cache.
     #[test]
-    fn a_query_batch_leaves_the_cue_cache_empty() {
+    fn a_query_batch_reads_and_fills_the_query_rows() {
         let cache = cache(10);
         let mock = FourWayMock::new();
         let d = scoped(&cache, NS, &mock);
-        block_on(d.embed_query_batch(&["who owns billing"])).unwrap();
-        assert_eq!(cache.stats(), CueStats::default());
-
         let single = block_on(d.embed_query("who owns billing")).unwrap();
         assert_eq!(single[0], FOUR_WAY_QUERY);
-        let repeat = block_on(d.embed_query("who owns billing")).unwrap();
-        assert_eq!(repeat[0], FOUR_WAY_QUERY);
+
+        let batch = block_on(d.embed_query_batch(&["who owns billing", "ship date"])).unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0][0], FOUR_WAY_QUERY, "served from the single's row");
+        assert_eq!(batch[1][0], FOUR_WAY_QUERY_BATCH, "filled by the batch");
+
+        let repeat = block_on(d.embed_query_batch(&["ship date", "who owns billing"])).unwrap();
+        assert_eq!(repeat[0][0], FOUR_WAY_QUERY_BATCH);
+        assert_eq!(repeat[1][0], FOUR_WAY_QUERY);
+        let again = block_on(d.embed_query("ship date")).unwrap();
+        assert_eq!(
+            again[0], FOUR_WAY_QUERY_BATCH,
+            "a single reads the batch's row"
+        );
+
         assert_eq!(mock.counts(), (0, 0, 1, 1));
-        assert_eq!(cache.stats().of(CueBilling::Operator).hits, 1);
+        let stats = cache.stats().of(CueBilling::Operator);
+        assert_eq!((stats.hits, stats.misses, stats.entries), (4, 2, 2));
+    }
+
+    /// Answers one vector fewer than it was sent.
+    struct ShortBatch;
+
+    impl Dispatcher for ShortBatch {
+        fn embed<'a>(&'a self, _text: &'a str) -> EmbedFuture<'a> {
+            Box::pin(async { Ok([0.0; VECTOR_DIM]) })
+        }
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+            Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len().saturating_sub(1)]) })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+        fn fingerprint(&self) -> [u8; 16] {
+            [0x5B; 16]
+        }
+    }
+
+    #[test]
+    fn a_short_query_batch_fails_and_fills_nothing() {
+        let cache = cache(10);
+        let d = cache.scoped(NS, Arc::new(ShortBatch));
+        let err = block_on(d.embed_query_batch(&["a", "b"])).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EmbedError::ProviderRowCountMismatch {
+                    expected: 2,
+                    got: 1,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(cache.stats().of(CueBilling::Operator).entries, 0);
     }
 
     /// One surface text is two rows, each filled from its own side, even for

@@ -40,6 +40,7 @@ mod native_feedback;
 mod native_route;
 mod native_space_read;
 mod native_write;
+pub mod query_cues;
 pub mod resolution;
 pub mod state;
 #[doc(hidden)]

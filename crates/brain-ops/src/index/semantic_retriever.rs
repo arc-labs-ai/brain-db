@@ -1625,6 +1625,10 @@ impl SemanticRetriever for BrainSemanticRetriever {
         BrainSemanticRetriever::warm_space_graphs(self, budget)
     }
 
+    fn index_model_fingerprint(&self) -> Option<[u8; 16]> {
+        self.active_model_fp
+    }
+
     fn vector_for(
         &self,
         id: brain_core::MemoryId,

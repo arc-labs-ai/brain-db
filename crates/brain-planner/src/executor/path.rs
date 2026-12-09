@@ -917,10 +917,10 @@ fn build_endpoint_centroid(
     // ByMemoryId / ByVector fallthrough: read each endpoint's stored
     // vector. Skip silently on any failure — the BFS still
     // runs, just without the goal-direction sort.
-    let vectors = match collect_endpoint_text_vectors(endpoints, ctx) {
+    let vectors = match collect_endpoint_vectors(endpoints, ctx) {
         Ok(v) => v,
         Err(e) => {
-            tracing::debug!(error = %e, "PLAN goal-centroid: text/embed lookup failed; skipping");
+            tracing::debug!(error = %e, "PLAN goal-centroid: stored vector lookup failed; skipping");
             return None;
         }
     };
@@ -939,10 +939,11 @@ fn build_endpoint_centroid(
 
 /// Read each endpoint memory's stored vector from the semantic
 /// retriever. Returns whatever we could resolve; endpoints with no
-/// stored vector, or whose vector will not open, are skipped quietly.
+/// stored vector, or whose vector will not open (a destroyed subject
+/// key reads this way), are skipped quietly.
 /// An error here means no retriever is configured — the caller treats
 /// that as "no centroid" rather than failing the whole PLAN.
-fn collect_endpoint_text_vectors(
+fn collect_endpoint_vectors(
     endpoints: &HashSet<MemoryId>,
     ctx: &ExecutorContext,
 ) -> Result<Vec<[f32; VECTOR_DIM]>, ExecError> {
@@ -1394,20 +1395,67 @@ mod scope_tests {
         );
     }
 
-    #[test]
-    fn executor_refuses_cue_with_foreign_model() {
+    /// A retriever whose index is bound to the model it names, or to none.
+    struct BoundIndex(Option<[u8; 16]>);
+
+    impl brain_index::SemanticRetriever for BoundIndex {
+        fn retrieve(
+            &self,
+            _: &SemanticQuery,
+            _: SemanticScope,
+            _: &SemanticRetrieverConfig,
+            _: Option<&dyn brain_index::SpaceVectorSource>,
+        ) -> Result<Vec<brain_index::RankedItem>, brain_index::SemanticError> {
+            Ok(Vec::new())
+        }
+
+        fn index_model_fingerprint(&self) -> Option<[u8; 16]> {
+            self.0
+        }
+    }
+
+    fn ctx_with_cue(index_model: Option<[u8; 16]>, cue_model: [u8; 16]) -> ExecutorContext {
         let f = fixture(&[], &[]);
         let mut cues = QueryCues::new();
         cues.insert(
-            "foreign model".into(),
-            QueryCue::new([0xAB; 16], vec![0.0; VECTOR_DIM]).unwrap(),
+            "cue".into(),
+            QueryCue::new(cue_model, vec![0.25; VECTOR_DIM]).unwrap(),
         )
         .unwrap();
-        let ctx = f.ctx.with_query_cues(cues);
-        let error = ctx.query_cue("foreign model").unwrap_err();
+        f.ctx
+            .with_semantic_retriever(Arc::new(BoundIndex(index_model)))
+            .with_query_cues(cues)
+    }
+
+    #[test]
+    fn executor_refuses_cue_from_a_model_the_space_index_does_not_hold() {
+        let ctx = ctx_with_cue(Some([0x11; 16]), [0xAB; 16]);
+        let error = ctx.query_cue("cue").unwrap_err();
         assert!(
-            matches!(error, ExecError::QueryCueModelMismatch { cue, space, .. } if cue == [0xAB; 16] && space == [0; 16])
+            matches!(error, ExecError::QueryCueModelMismatch { cue, space, .. } if cue == [0xAB; 16] && space == [0x11; 16]),
+            "{error:?}"
         );
+    }
+
+    /// The executor's own embedder is not the reference: a cue from that same
+    /// model is refused when the space's index holds another one.
+    #[test]
+    fn executor_checks_the_cue_against_the_space_index_not_its_own_embedder() {
+        let own_model = Embedder.fingerprint();
+        let ctx = ctx_with_cue(Some([0x11; 16]), own_model);
+        assert!(matches!(
+            ctx.query_cue("cue"),
+            Err(ExecError::QueryCueModelMismatch { space, .. }) if space == [0x11; 16]
+        ));
+
+        let ctx = ctx_with_cue(Some([0xAB; 16]), [0xAB; 16]);
+        assert_eq!(ctx.query_cue("cue").unwrap(), [0.25; VECTOR_DIM]);
+    }
+
+    #[test]
+    fn an_index_bound_to_no_model_accepts_a_cue_from_any_model() {
+        let ctx = ctx_with_cue(None, [0xAB; 16]);
+        assert_eq!(ctx.query_cue("cue").unwrap(), [0.25; VECTOR_DIM]);
     }
 
     #[test]

@@ -51,8 +51,8 @@ pub enum ExecError {
     QueryCueMissing { text: String },
 
     /// The prepared cue was produced by a different embedding model than
-    /// the one the space's vectors came from, so its similarity to them
-    /// is meaningless. Fingerprints are 16 bytes, rendered as lowercase
+    /// the one the space's semantic index is bound to, so its similarity
+    /// to the indexed vectors is meaningless. Fingerprints are 16 bytes, rendered as lowercase
     /// hex; the message names only the text length.
     #[error(
         "query cue for the {} byte request text was embedded by model {} but the space holds model {}",

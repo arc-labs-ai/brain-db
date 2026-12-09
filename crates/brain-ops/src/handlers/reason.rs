@@ -36,10 +36,10 @@ use brain_protocol::envelope::response::{
 
 use crate::context::OpsContext;
 use crate::error::OpError;
-use crate::state::txn_lens::build_executor_with_lens;
+use crate::query_cues::{prepare_query_cues, CuePreparation};
+use crate::state::txn_lens::{build_executor_with_lens, validate_lens};
 
 use super::limits::{check_byte_len, check_entry_count, REASONING_TEXT_MAX_BYTES};
-use super::plan::{prepare_query_cues, CuePreparation};
 use super::query::MAX_SESSION_FILTER;
 
 pub async fn handle_reason(
@@ -72,7 +72,8 @@ pub async fn handle_reason(
         ctx,
         &crate::handlers::embed_credential::caller_namespace_name(ctx),
     );
-    let prepared = prepare_query_cues(&embedder, &texts, plan.budget_wall_time_ms).await?;
+    validate_lens(ctx, req.txn_id)?;
+    let prepared = prepare_query_cues(&embedder, &texts, &mut plan.budget_wall_time_ms).await?;
     let stream = match prepared {
         CuePreparation::BudgetExhausted => InferenceStream {
             steps: Vec::new(),
@@ -83,11 +84,7 @@ pub async fn handle_reason(
                 trace: None,
             },
         },
-        CuePreparation::Ready {
-            cues,
-            remaining_wall_ms,
-        } => {
-            plan.budget_wall_time_ms = remaining_wall_ms;
+        CuePreparation::Ready(cues) => {
             let exec_ctx = build_executor_with_lens(ctx, req.txn_id)?.with_query_cues(cues);
             execute_reason_stream(plan, &exec_ctx, trace_requested).await?
         }

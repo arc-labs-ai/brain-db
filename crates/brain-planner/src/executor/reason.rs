@@ -1185,7 +1185,9 @@ fn build_base_centroid(
 /// Returns `1.0` (no damp) when no centroid is provided, when no
 /// retriever is provisioned, when the memory has no stored vector, or
 /// when the vector cannot be read — keeping the existing scoring intact
-/// whenever VSA can't add signal.
+/// whenever VSA can't add signal. A memory whose subject key was destroyed
+/// has a stored vector that does not open, so it is scored neutral and is
+/// neither damped nor boosted by a direction no key can reach.
 ///
 /// The cosine is remapped from `[-1, 1]` to `[0, 1]` so an opposing
 /// vector zeros the contribution rather than flipping its sign.

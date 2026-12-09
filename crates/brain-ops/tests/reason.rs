@@ -836,3 +836,102 @@ fn reason_text_cue_timeout_is_budget_exhausted() {
         assert_eq!(inferences[0].confidence, 0.0);
     })
 }
+
+/// A provider that rejects every call.
+struct RejectingDispatcher;
+
+impl Dispatcher for RejectingDispatcher {
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async { Err(brain_embed::EmbedError::ProviderAuth { provider: "test" }) })
+    }
+    fn embed_batch<'a>(&'a self, _: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async { Err(brain_embed::EmbedError::ProviderAuth { provider: "test" }) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
+    }
+    fn occupies_calling_thread(&self) -> bool {
+        false
+    }
+    fn fingerprint(&self) -> [u8; 16] {
+        [0; 16]
+    }
+}
+
+#[test]
+fn reason_text_cue_embed_error_maps_as_before() {
+    run_in_glommio(|| async {
+        let fix = build_fixture_with_dispatcher(2, &[], Arc::new(RejectingDispatcher)).await;
+        let req = reason_req(
+            ObservationInput::ByText("the release is blocked".into()),
+            2,
+            5,
+        );
+        let err = dispatch(
+            RequestBody::Reason(req),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OpError::ExecError(brain_planner::ExecError::EmbedFailed(
+                    brain_embed::EmbedError::ProviderAuth { provider: "test" }
+                ))
+            ),
+            "expected the executor's embed failure, got {err:?}"
+        );
+        assert_eq!(err.error_code(), ErrorCode::InternalError);
+    })
+}
+
+#[test]
+fn text_reason_with_unknown_txn_is_refused_before_its_cue_embeds() {
+    run_in_glommio(|| async {
+        let fix = build_fixture_with_dispatcher(2, &[], Arc::new(NeverDispatcher)).await;
+        let mut req = reason_req(
+            ObservationInput::ByText("the release is blocked".into()),
+            2,
+            5,
+        );
+        req.budget_wall_time_ms = 50;
+        req.txn_id = Some([0x7A; 16]);
+        let started = std::time::Instant::now();
+        let err = dispatch(
+            RequestBody::Reason(req),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, OpError::TxnNotFound), "{err:?}");
+        assert_eq!(err.error_code(), ErrorCode::TxnNotFound);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(50),
+            "the refusal waited on the embed"
+        );
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fix =
+            build_fixture_with_dispatcher(2, &[], Arc::new(CountingDispatcher(calls.clone())))
+                .await;
+        let before = calls.load(Ordering::SeqCst);
+        let mut req = reason_req(
+            ObservationInput::ByText("the release is blocked".into()),
+            2,
+            5,
+        );
+        req.txn_id = Some([0x7A; 16]);
+        let err = dispatch(
+            RequestBody::Reason(req),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, OpError::TxnNotFound), "{err:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), before, "no cue was embedded");
+    })
+}

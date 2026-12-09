@@ -684,6 +684,20 @@ fn a_cue_from_the_indexed_model_is_served() {
         .expect("the indexed model's own cue is served");
 }
 
+/// The model a prepared PLAN or REASON cue is checked against is the index's
+/// binding, not the retriever's own embedder.
+#[test]
+fn the_index_model_is_the_binding_not_the_embedder() {
+    let (_dir, stores, _metadata) = fresh_metadata();
+    let bound: &dyn SemanticRetriever =
+        &build_retriever_with_models(stores, [0xAB; 16], [0xCD; 16]);
+    assert_eq!(bound.index_model_fingerprint(), Some([0xCD; 16]));
+
+    let (_dir, stores, _metadata) = fresh_metadata();
+    let unbound: &dyn SemanticRetriever = &build_retriever(stores);
+    assert_eq!(unbound.index_model_fingerprint(), None);
+}
+
 // ---------------------------------------------------------------------------
 // Scope dispatch / validation.
 // ---------------------------------------------------------------------------
@@ -1701,6 +1715,67 @@ fn a_destroyed_frame_key_drops_only_its_rows_and_counts_the_refusal() {
     assert!(result.unwrap().is_empty());
     assert_eq!(events[0]["rows_refused"], "2");
     assert_eq!(events[0]["resolved"], "2");
+}
+
+/// PLAN and REASON read stored vectors by id. Once a subject's key is destroyed,
+/// that subject's memory answers a refusal, never its old vector and never an
+/// absence, while another subject's memory still answers its vector.
+#[test]
+fn an_erased_subjects_vector_is_refused_by_id() {
+    use brain_core::SubjectId;
+    use brain_metadata::tables::entity_mention::MintingFixtureKeys;
+    use brain_planner::executor::context::{NamespaceKeyError, NamespaceKeySources, NamespaceKeys};
+    use redb::ReadableTable;
+
+    struct Keys(Arc<MintingFixtureKeys>);
+
+    impl NamespaceKeySources for Keys {
+        fn key_sources(
+            &self,
+            _: &brain_storage::NamespacePaths,
+        ) -> Result<NamespaceKeys, NamespaceKeyError> {
+            Ok(NamespaceKeys {
+                entity: self.0.clone(),
+                space: Arc::new(brain_metadata::registry::keys::InMemorySpaceKeys::new()),
+            })
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let shard = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+    let keys = Arc::new(MintingFixtureKeys::new());
+    let stores = NamespaceStores::new(Arc::new(shard), dir.path().to_path_buf())
+        .with_key_sources(Arc::new(Keys(keys.clone())));
+    let metadata = store_for(&stores, ns());
+    let space = SpaceId::new();
+    let erased = SubjectId::from_bytes([41; 16]);
+    let retained = SubjectId::from_bytes([42; 16]);
+    let mut rows = Vec::new();
+    let wtxn = metadata.write_txn().unwrap();
+    for (slot, subject) in [(1, erased), (2, retained)] {
+        let id = plant_in_txn(&metadata, &wtxn, slot, 1, space, 7, slot, None, false);
+        let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        let mut row = table.get(id.to_be_bytes()).unwrap().unwrap().value();
+        row.subject_bytes = Some(subject.to_bytes());
+        table.insert(id.to_be_bytes(), row).unwrap();
+        rows.push((id, graded(slot as usize)));
+    }
+    wtxn.commit().unwrap();
+    frame_memory_rows(&stores, &metadata, space, &rows);
+    let retriever = build_retriever(stores);
+    for (id, vector) in &rows {
+        assert_eq!(retriever.vector_for(*id).unwrap(), Some(*vector));
+    }
+
+    assert!(keys.destroy_subject(erased));
+    assert!(
+        matches!(
+            retriever.vector_for(rows[0].0),
+            Err(SemanticError::PayloadUnreadable)
+        ),
+        "an erased subject's vector must not open"
+    );
+    assert_eq!(retriever.vector_for(rows[1].0).unwrap(), Some(rows[1].1));
 }
 
 /// Capture the exact lane's stage events without changing the global subscriber.

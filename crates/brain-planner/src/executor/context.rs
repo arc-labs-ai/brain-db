@@ -879,7 +879,8 @@ impl ExecutorContext {
 
     /// The prepared vector for this exact query text. Refuses with `QueryCueMissing`
     /// when no cue was prepared for the text, and with `QueryCueModelMismatch` when the
-    /// cue's model is not the space's embedding model; never embeds.
+    /// space's semantic index is bound to a model other than the one that embedded the
+    /// cue. An index bound to no model accepts a cue from any model. Never embeds.
     pub fn query_cue(&self, text: &str) -> Result<[f32; VECTOR_DIM], super::error::ExecError> {
         let cue = self
             .query_cues
@@ -888,8 +889,11 @@ impl ExecutorContext {
             .ok_or_else(|| super::error::ExecError::QueryCueMissing {
                 text: text.to_owned(),
             })?;
-        let space = self.embedder.fingerprint();
-        if *cue.fingerprint() != space {
+        let space_model = self
+            .semantic
+            .as_deref()
+            .and_then(|semantic| semantic.index_model_fingerprint());
+        if let Some(space) = space_model.filter(|space| cue.fingerprint() != space) {
             return Err(super::error::ExecError::QueryCueModelMismatch {
                 text: text.to_owned(),
                 cue: *cue.fingerprint(),

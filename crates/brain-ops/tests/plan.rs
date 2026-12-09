@@ -25,7 +25,7 @@ use brain_index::{IndexParams, SharedHnsw, SpaceVectorSource};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::MetadataDb;
 use brain_ops::handlers::limits::REASONING_TEXT_MAX_BYTES;
-use brain_ops::handlers::plan::{prepare_query_cues, CuePreparation};
+use brain_ops::query_cues::{prepare_query_cues, CuePreparation};
 use brain_ops::test_support::run_in_glommio;
 use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext};
 use brain_planner::{ExecError, SharedMetadataDb};
@@ -954,18 +954,15 @@ fn text_cue_embed_time_is_charged_to_the_wall_budget() {
         let calls = Arc::new(AtomicUsize::new(0));
         let embedder: Arc<dyn Dispatcher> = Arc::new(SlowDispatcher(calls.clone()));
 
+        let mut wall_ms = 1_000;
         let prepared = prepare_query_cues(
             &embedder,
             &["release", "customer handoff", "release"],
-            1_000,
+            &mut wall_ms,
         )
         .await
         .unwrap();
-        let CuePreparation::Ready {
-            cues,
-            remaining_wall_ms,
-        } = prepared
-        else {
+        let CuePreparation::Ready(cues) = prepared else {
             panic!("an 80 ms embed fits a 1000 ms budget");
         };
         assert_eq!(calls.load(Ordering::SeqCst), 1, "one batch pass");
@@ -973,23 +970,241 @@ fn text_cue_embed_time_is_charged_to_the_wall_budget() {
         assert!(cues.get("release").is_some());
         assert!(cues.get("customer handoff").is_some());
         assert!(
-            remaining_wall_ms <= 1_000 - EMBED_MS as u32,
-            "embed time not charged: {remaining_wall_ms} ms left"
+            wall_ms <= 1_000 - EMBED_MS as u32,
+            "embed time not charged: {wall_ms} ms left"
         );
 
-        let prepared = prepare_query_cues(&embedder, &[], 1_000).await.unwrap();
-        let CuePreparation::Ready {
-            cues,
-            remaining_wall_ms,
-        } = prepared
-        else {
+        let mut wall_ms = 1_000;
+        let prepared = prepare_query_cues(&embedder, &[], &mut wall_ms)
+            .await
+            .unwrap();
+        let CuePreparation::Ready(cues) = prepared else {
             panic!("no text needs no embed");
         };
         assert!(cues.is_empty());
-        assert_eq!(
-            remaining_wall_ms, 1_000,
-            "nothing embedded, nothing charged"
-        );
+        assert_eq!(wall_ms, 1_000, "nothing embedded, nothing charged");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    })
+}
+
+#[test]
+fn a_timed_out_cue_embed_leaves_no_wall_budget() {
+    run_in_glommio(|| async {
+        let embedder: Arc<dyn Dispatcher> = Arc::new(NeverDispatcher);
+        let mut wall_ms = 30;
+        let prepared = prepare_query_cues(&embedder, &["release"], &mut wall_ms)
+            .await
+            .unwrap();
+        assert!(matches!(prepared, CuePreparation::BudgetExhausted));
+        assert_eq!(wall_ms, 0);
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 10. The handler hands the executor only the budget the embed left.
+// ---------------------------------------------------------------------------
+
+/// The wall budget of the handler-level charge test, the CPU embed that spends
+/// most of it, and the per-neighbour stored-vector read that makes the first
+/// forward expansion outlast what is left.
+const CHARGED_WALL_MS: u32 = 600;
+const CHARGED_EMBED: Duration = Duration::from_millis(400);
+const NEIGHBOUR_READ: Duration = Duration::from_millis(150);
+
+/// A CPU-style embedder: every pass sleeps `CHARGED_EMBED` on the blocking
+/// lane. "start" embeds on lane 0 and every other text on lane 1.
+struct ChargedEmbedder;
+
+fn lane(text: &str) -> [f32; VECTOR_DIM] {
+    let mut v = [0.0; VECTOR_DIM];
+    v[usize::from(text != "start")] = 1.0;
+    v
+}
+
+impl Dispatcher for ChargedEmbedder {
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move {
+            std::thread::sleep(CHARGED_EMBED);
+            Ok(lane(text))
+        })
+    }
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            std::thread::sleep(CHARGED_EMBED);
+            Ok(texts.iter().map(|text| lane(text)).collect())
+        })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
+    }
+    fn fingerprint(&self) -> [u8; 16] {
+        [0xCE; 16]
+    }
+}
+
+/// Resolves the lane-0 cue to `start` and any other cue to `goal`, and reads
+/// each stored vector in `NEIGHBOUR_READ`.
+struct SlowVectors {
+    start: MemoryId,
+    goal: MemoryId,
+}
+
+impl brain_index::SemanticRetriever for SlowVectors {
+    fn retrieve(
+        &self,
+        query: &brain_index::SemanticQuery,
+        _: brain_index::SemanticScope,
+        _: &brain_index::SemanticRetrieverConfig,
+        _: Option<&dyn SpaceVectorSource>,
+    ) -> Result<Vec<brain_index::RankedItem>, brain_index::SemanticError> {
+        let brain_index::SemanticQuery::Vector(vector) = query else {
+            panic!("PLAN searches by its prepared vector");
+        };
+        let id = if vector[0] > 0.5 {
+            self.start
+        } else {
+            self.goal
+        };
+        Ok(vec![brain_index::RankedItem {
+            id: brain_index::RankedItemId::Memory(id),
+            rank: 1,
+            score: 1.0,
+            snippet: None,
+        }])
+    }
+
+    fn vector_for(
+        &self,
+        _: MemoryId,
+    ) -> Result<Option<[f32; VECTOR_DIM]>, brain_index::SemanticError> {
+        std::thread::sleep(NEIGHBOUR_READ);
+        Ok(Some(lane("goal")))
+    }
+}
+
+/// start → a, start → b, a → goal. The forward side expands `start` first and
+/// reads two stored vectors to order `a` and `b`; only then can the backward
+/// side meet it at `a`.
+async fn charged_fixture() -> Fixture {
+    let mut fix = build_fixture_with_dispatcher(
+        4,
+        &[
+            (0, EdgeKind::Caused, 1),
+            (0, EdgeKind::Caused, 2),
+            (1, EdgeKind::Caused, 3),
+        ],
+        Arc::new(ChargedEmbedder),
+    )
+    .await;
+    fix.ctx.executor = fix
+        .ctx
+        .executor
+        .clone()
+        .with_semantic_retriever(Arc::new(SlowVectors {
+            start: fix.ids[0],
+            goal: fix.ids[3],
+        }));
+    fix
+}
+
+fn charged_plan_request() -> PlanRequest {
+    let mut req = plan_request(MemoryId::from_raw(1), MemoryId::from_raw(2), 4);
+    req.start = PlanState::ByText("start".into());
+    req.goal = PlanState::ByText("goal".into());
+    req.budget.max_wall_time_ms = CHARGED_WALL_MS;
+    req
+}
+
+/// With the whole budget the search outlasts its first forward expansion and
+/// reaches the goal; after a 400 ms embed of a 600 ms budget, the 300 ms that
+/// expansion takes exceeds the 200 ms left, and the plan stops on its wall
+/// budget. A handler that gave the executor the full budget again would answer
+/// `GoalReached` here, in about 1.5× the caller's budget.
+#[test]
+fn text_plan_executes_on_the_budget_its_embed_left() {
+    run_in_glommio(|| async {
+        let fix = charged_fixture().await;
+        let mut by_id = plan_request(fix.ids[0], fix.ids[3], 4);
+        by_id.budget.max_wall_time_ms = CHARGED_WALL_MS;
+        let unembedded = collect_plan_outcome(
+            dispatch(
+                RequestBody::Plan(by_id),
+                brain_ops::RequestCaller::for_tests(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            unembedded.plan_status,
+            Some(WirePlanStatus::GoalReached),
+            "the full budget covers the search"
+        );
+
+        let started = Instant::now();
+        let frames = unwrap_plan_stream(
+            dispatch(
+                RequestBody::Plan(charged_plan_request()),
+                brain_ops::RequestCaller::for_tests(),
+                &fix.ctx,
+            )
+            .await
+            .unwrap(),
+        );
+        let elapsed = started.elapsed();
+        let terminal = frames.last().expect("terminal frame");
+        assert_eq!(
+            terminal.plan_status,
+            Some(WirePlanStatus::BudgetExhausted),
+            "the executor ran on the full budget after a {CHARGED_EMBED:?} embed: {elapsed:?}"
+        );
+        assert!(
+            frames.iter().all(|frame| frame.is_final),
+            "no path is emitted"
+        );
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 11. A transaction id is checked before any cue is embedded.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn text_plan_with_unknown_txn_is_refused_before_its_cues_embed() {
+    run_in_glommio(|| async {
+        let fix = build_fixture_with_dispatcher(2, &[], Arc::new(NeverDispatcher)).await;
+        let mut req = text_plan_request(50);
+        req.txn_id = Some([0x7A; 16]);
+        let started = Instant::now();
+        let err = dispatch(
+            RequestBody::Plan(req),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, OpError::TxnNotFound), "{err:?}");
+        assert_eq!(err.error_code(), ErrorCode::TxnNotFound);
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "the refusal waited on the embed"
+        );
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fix =
+            build_fixture_with_dispatcher(2, &[], Arc::new(CountingDispatcher(calls.clone())))
+                .await;
+        let before = calls.load(Ordering::SeqCst);
+        let mut req = text_plan_request(1_000);
+        req.txn_id = Some([0x7A; 16]);
+        let err = dispatch(
+            RequestBody::Plan(req),
+            brain_ops::RequestCaller::for_tests(),
+            &fix.ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, OpError::TxnNotFound), "{err:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), before, "no cue was embedded");
     })
 }
