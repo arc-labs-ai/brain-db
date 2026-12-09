@@ -21,17 +21,22 @@ use std::{
 };
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
-use brain_metadata::MetadataDb;
-use brain_ops::test_support::run_in_glommio;
-use brain_ops::{dispatch, DispatchOutcome, OpsContext};
-use brain_planner::SharedMetadataDb;
+use brain_index::SemanticError;
+use brain_ops::{
+    handlers::{plan::handle_plan, reason::handle_reason},
+    test_support::run_in_glommio,
+};
 use brain_protocol::envelope::request::{
-    ObservationInput, PlanBudget, PlanRequest, PlanState, ReasonRequest, RequestBody,
+    ObservationInput, PlanBudget, PlanRequest, PlanState, ReasonRequest,
 };
 use brain_protocol::envelope::response::{
-    PlanStatus as WirePlanStatus, ReasonStatus as WireReasonStatus, ResponseBody,
+    PlanResponseFrame, PlanStatus as WirePlanStatus, ReasonResponseFrame,
+    ReasonStatus as WireReasonStatus,
 };
+
+#[path = "support/plan_reason_space.rs"]
+mod plan_reason_space;
+use plan_reason_space::{PlanReasonSpace, CUE, VECTOR};
 
 /// When the std thread opens a gate nobody else opened.
 const FALLBACK: Duration = Duration::from_millis(300);
@@ -244,26 +249,9 @@ async fn count_ticks_while(parked: impl Fn() -> bool, stop: Rc<Cell<bool>>) -> u
 // Requests and outcomes.
 // ---------------------------------------------------------------------------
 
-/// An ops context over an empty store whose shard embedder is `embedder`.
-fn ops_context(embedder: Arc<dyn Dispatcher>) -> (OpsContext, tempfile::TempDir) {
-    let tempdir = tempfile::tempdir().unwrap();
-    let metadata: SharedMetadataDb =
-        Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let executor = brain_ops::test_support::keyed_executor_for_tests(
-        embedder,
-        shared,
-        hnsw_writer,
-        metadata,
-        tempdir.path(),
-    );
-    let ctx = brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor);
-    (ctx, tempdir)
-}
-
-fn text_plan(wall_ms: u32) -> RequestBody {
-    RequestBody::Plan(PlanRequest {
-        start: PlanState::ByText("release".into()),
+fn text_plan(wall_ms: u32) -> PlanRequest {
+    PlanRequest {
+        start: PlanState::ByText(CUE.into()),
         goal: PlanState::ByText("customer handoff".into()),
         budget: PlanBudget {
             max_steps: 4,
@@ -276,11 +264,11 @@ fn text_plan(wall_ms: u32) -> RequestBody {
         txn_id: None,
         trace: false,
         act_as: None,
-    })
+    }
 }
 
-fn text_reason(wall_ms: u32) -> RequestBody {
-    RequestBody::Reason(ReasonRequest {
+fn text_reason(wall_ms: u32) -> ReasonRequest {
+    ReasonRequest {
         observation: ObservationInput::ByText("the release is blocked".into()),
         depth: 2,
         confidence_threshold: 0.0,
@@ -291,33 +279,81 @@ fn text_reason(wall_ms: u32) -> RequestBody {
         txn_id: None,
         trace: false,
         act_as: None,
-    })
+    }
 }
 
-async fn run(body: RequestBody, ctx: &OpsContext) -> DispatchOutcome {
-    dispatch(body, brain_ops::RequestCaller::for_tests(), ctx)
-        .await
-        .unwrap()
-}
-
-fn plan_status(outcome: DispatchOutcome) -> Option<WirePlanStatus> {
-    let DispatchOutcome::Stream(frames) = outcome else {
-        panic!("expected a PLAN stream, got {outcome:?}");
-    };
+fn plan_status(frames: Vec<PlanResponseFrame>) -> Option<WirePlanStatus> {
     match frames.last() {
-        Some(ResponseBody::Plan(terminal)) if terminal.is_final => terminal.plan_status,
+        Some(terminal) if terminal.is_final => terminal.plan_status,
         other => panic!("expected the PLAN terminal frame, got {other:?}"),
     }
 }
 
-fn reason_status(outcome: DispatchOutcome) -> Option<WireReasonStatus> {
-    let DispatchOutcome::Stream(frames) = outcome else {
-        panic!("expected a REASON stream, got {outcome:?}");
-    };
+fn reason_status(frames: Vec<ReasonResponseFrame>) -> Option<WireReasonStatus> {
     match frames.last() {
-        Some(ResponseBody::Reason(terminal)) if terminal.is_final => terminal.reason_status,
+        Some(terminal) if terminal.is_final => terminal.reason_status,
         other => panic!("expected the REASON terminal frame, got {other:?}"),
     }
+}
+
+#[test]
+fn fixture_generation_binding_distinguishes_absent_and_unreadable_frames() {
+    run_in_glommio(|| async {
+        let fixture = PlanReasonSpace::new(Arc::new(SleepingDispatcher(Arc::default())));
+        let retriever = fixture.context().executor.semantic_retriever().unwrap();
+        assert_eq!(
+            retriever.vector_for(fixture.anchor()).unwrap(),
+            Some(VECTOR)
+        );
+        assert_eq!(
+            retriever.vector_for(fixture.evidence()).unwrap(),
+            Some(VECTOR)
+        );
+        fixture.erase_evidence_key();
+        assert_eq!(retriever.vector_for(fixture.missing_frame()).unwrap(), None);
+        assert!(matches!(
+            retriever.vector_for(fixture.evidence()),
+            Err(SemanticError::PayloadUnreadable)
+        ));
+        assert_eq!(
+            retriever.vector_for(fixture.anchor()).unwrap(),
+            Some(VECTOR)
+        );
+    });
+}
+
+#[test]
+fn fixture_generation_binding_isolates_sibling_space() {
+    run_in_glommio(|| async {
+        let fixture = PlanReasonSpace::new(Arc::new(SleepingDispatcher(Arc::default())));
+        let ctx = fixture.context();
+        let retriever = ctx.executor.semantic_retriever().unwrap();
+        assert_eq!(retriever.vector_for(fixture.sibling()).unwrap(), None);
+        let control = fixture.control();
+        let tenant = ctx.executor.tenant_store().unwrap();
+        let txn = tenant.read_txn().unwrap();
+        assert_eq!(
+            brain_metadata::memory_frames::read_memory_frame(&tenant, &txn, control).unwrap(),
+            Some(VECTOR)
+        );
+        assert_eq!(retriever.vector_for(control).unwrap(), None);
+        let plan = handle_plan(text_plan(ROOMY_WALL_MS), ctx).await.unwrap();
+        assert_eq!(plan_status(plan), Some(WirePlanStatus::NoPathFound));
+        let plan_searches = fixture.searches();
+        assert!(plan_searches > 0);
+        let reason = handle_reason(text_reason(ROOMY_WALL_MS), ctx)
+            .await
+            .unwrap();
+        assert!(reason
+            .iter()
+            .flat_map(|frame| &frame.inferences)
+            .all(|inference| {
+                inference.supporting_memories.is_empty()
+                    && inference.contradicting_memories.is_empty()
+            }));
+        assert_eq!(reason_status(reason), Some(WireReasonStatus::Complete));
+        assert!(fixture.searches() > plan_searches);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -328,12 +364,14 @@ fn reason_status(outcome: DispatchOutcome) -> Option<WireReasonStatus> {
 fn text_plan_parked_embed_lets_a_sibling_task_run() {
     run_in_glommio(|| async {
         let gate = Arc::new(Gate::default());
-        let (ctx, _dir) = ops_context(Arc::new(GatedDispatcher(Arc::clone(&gate))));
+        let fixture = PlanReasonSpace::new(Arc::new(GatedDispatcher(Arc::clone(&gate))));
         gate.open_after_fallback();
 
         let sibling = glommio::spawn_local(open_gate_once_parked(Arc::clone(&gate)));
         let started = Instant::now();
-        let outcome = run(text_plan(ROOMY_WALL_MS), &ctx).await;
+        let outcome = handle_plan(text_plan(ROOMY_WALL_MS), fixture.context())
+            .await
+            .unwrap();
         let elapsed = started.elapsed();
         let progressed_while_parked = sibling.await;
 
@@ -358,12 +396,14 @@ fn text_plan_parked_embed_lets_a_sibling_task_run() {
 fn text_reason_parked_embed_lets_a_sibling_task_run() {
     run_in_glommio(|| async {
         let gate = Arc::new(Gate::default());
-        let (ctx, _dir) = ops_context(Arc::new(GatedDispatcher(Arc::clone(&gate))));
+        let fixture = PlanReasonSpace::new(Arc::new(GatedDispatcher(Arc::clone(&gate))));
         gate.open_after_fallback();
 
         let sibling = glommio::spawn_local(open_gate_once_parked(Arc::clone(&gate)));
         let started = Instant::now();
-        let outcome = run(text_reason(ROOMY_WALL_MS), &ctx).await;
+        let outcome = handle_reason(text_reason(ROOMY_WALL_MS), fixture.context())
+            .await
+            .unwrap();
         let elapsed = started.elapsed();
         let progressed_while_parked = sibling.await;
 
@@ -392,7 +432,7 @@ fn text_reason_parked_embed_lets_a_sibling_task_run() {
 fn text_plan_deadline_fires_while_embed_is_parked() {
     run_in_glommio(|| async {
         let gate = Arc::new(Gate::default());
-        let (ctx, _dir) = ops_context(Arc::new(GatedDispatcher(Arc::clone(&gate))));
+        let fixture = PlanReasonSpace::new(Arc::new(GatedDispatcher(Arc::clone(&gate))));
         gate.open_after_fallback();
 
         let stop = Rc::new(Cell::new(false));
@@ -402,7 +442,7 @@ fn text_plan_deadline_fires_while_embed_is_parked() {
             Rc::clone(&stop),
         ));
         let started = Instant::now();
-        let outcome = run(text_plan(50), &ctx).await;
+        let outcome = handle_plan(text_plan(50), fixture.context()).await.unwrap();
         let elapsed = started.elapsed();
         stop.set(true);
         let ticks_while_parked = ticker.await;
@@ -429,7 +469,7 @@ fn text_plan_deadline_fires_while_embed_is_parked() {
 fn text_plan_cpu_embed_runs_off_the_reactor() {
     run_in_glommio(|| async {
         let in_pass = Arc::new(AtomicBool::new(false));
-        let (ctx, _dir) = ops_context(Arc::new(SleepingDispatcher(Arc::clone(&in_pass))));
+        let fixture = PlanReasonSpace::new(Arc::new(SleepingDispatcher(Arc::clone(&in_pass))));
 
         let stop = Rc::new(Cell::new(false));
         let watched = Arc::clone(&in_pass);
@@ -437,7 +477,9 @@ fn text_plan_cpu_embed_runs_off_the_reactor() {
             move || watched.load(Ordering::SeqCst),
             Rc::clone(&stop),
         ));
-        let outcome = run(text_plan(ROOMY_WALL_MS), &ctx).await;
+        let outcome = handle_plan(text_plan(ROOMY_WALL_MS), fixture.context())
+            .await
+            .unwrap();
         stop.set(true);
         let ticks_during_pass = ticker.await;
 
