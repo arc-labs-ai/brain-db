@@ -31,10 +31,18 @@
 //! - **Write-transaction timeout** — writer-task concern; `MetadataDb`
 //!   doesn't auto-abort.
 
+use std::fs::OpenOptions;
+use std::num::NonZeroUsize;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use redb::{Database, ReadTransaction, ReadableDatabase, TransactionError, WriteTransaction};
+use brain_core::CacheGrant;
+use redb::backends::FileBackend;
+use redb::{
+    BackendError, Database, ReadTransaction, ReadableDatabase, StorageBackend, TransactionError,
+    WriteTransaction,
+};
 
 use crate::checkpoint_progress::{CheckpointProgress, CheckpointState};
 use crate::entity::ops::EntityOpError;
@@ -155,6 +163,68 @@ impl std::fmt::Debug for MetadataDb {
     }
 }
 
+/// Owns the cache charge for the lifetime of the backend shared by the
+/// database and its transactions. The file drops before the grant.
+#[derive(Debug)]
+struct BudgetedFile {
+    file: FileBackend,
+    _grant: CacheGrant,
+}
+
+impl StorageBackend for BudgetedFile {
+    fn len(&self) -> Result<u64, BackendError> {
+        self.file.len()
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
+        self.file.read(offset, out)
+    }
+
+    fn set_len(&self, len: u64) -> Result<(), BackendError> {
+        self.file.set_len(len)
+    }
+
+    fn sync_data(&self) -> Result<(), BackendError> {
+        self.file.sync_data()
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
+        self.file.write(offset, data)
+    }
+
+    fn close(&self) -> Result<(), BackendError> {
+        self.file.close()
+    }
+
+    fn try_lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<bool, BackendError> {
+        self.file.try_lock_range(start, end)
+    }
+
+    fn try_lock_shared_range(
+        &self,
+        start: Bound<u64>,
+        end: Bound<u64>,
+    ) -> Result<bool, BackendError> {
+        self.file.try_lock_shared_range(start, end)
+    }
+
+    fn lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<(), BackendError> {
+        self.file.lock_range(start, end)
+    }
+
+    fn lock_shared_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<(), BackendError> {
+        self.file.lock_shared_range(start, end)
+    }
+
+    fn unlock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<(), BackendError> {
+        self.file.unlock_range(start, end)
+    }
+
+    fn query_lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<bool, BackendError> {
+        self.file.query_lock_range(start, end)
+    }
+}
+
 /// Errors returned by [`MetadataDb::open`].
 ///
 /// After open, read/write transaction errors propagate as their native
@@ -163,6 +233,9 @@ impl std::fmt::Debug for MetadataDb {
 /// site.
 #[derive(thiserror::Error, Debug)]
 pub enum MetadataDbError {
+    #[error("metadata cache size {requested} bytes exceeds its grant of {granted} bytes")]
+    CacheGrantTooSmall { requested: usize, granted: u64 },
+
     #[error("redb database error: {0}")]
     Database(#[from] redb::DatabaseError),
 
@@ -205,14 +278,46 @@ impl MetadataDb {
     /// Refuses to open files written by a newer binary.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, MetadataDbError> {
         let path = path.as_ref().to_path_buf();
-        // Opened through the builder so the page cache is the size this
-        // process decided on rather than redb's machine-blind 1 GiB default.
-        // Every shard opens one of these, so the default is not a gibibyte of
-        // cache intent but a gibibyte per shard, and nothing would evict until
-        // the kernel did.
         let db = Database::builder()
             .set_cache_size(crate::page_cache::metadata_bytes())
             .create(&path)?;
+        Self::finish_open(db, path)
+    }
+
+    /// Open or create a metadata file with an admitted page cache.
+    ///
+    /// The cache must fit within the grant. The database and its outstanding
+    /// transactions retain the charge until the backend is dropped.
+    pub fn open_budgeted(
+        path: impl AsRef<Path>,
+        cache_bytes: NonZeroUsize,
+        grant: CacheGrant,
+    ) -> Result<Self, MetadataDbError> {
+        if cache_bytes.get() as u64 > grant.bytes() {
+            return Err(MetadataDbError::CacheGrantTooSmall {
+                requested: cache_bytes.get(),
+                granted: grant.bytes(),
+            });
+        }
+
+        let path = path.as_ref().to_path_buf();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(redb::DatabaseError::from)?;
+        let db = Database::builder()
+            .set_cache_size(cache_bytes.get())
+            .create_with_backend(BudgetedFile {
+                file: FileBackend::new(file),
+                _grant: grant,
+            })?;
+        Self::finish_open(db, path)
+    }
+
+    fn finish_open(db: Database, path: PathBuf) -> Result<Self, MetadataDbError> {
         let schema_version = open_or_init_schema(&db)?;
 
         // Seed the durable point so a reopen never reports below one a
@@ -437,6 +542,70 @@ mod tests {
 
     fn db_path(dir: &tempfile::TempDir) -> PathBuf {
         dir.path().join("metadata.redb")
+    }
+
+    const CACHE_BYTES: NonZeroUsize = NonZeroUsize::new(1024 * 1024).unwrap();
+
+    #[test]
+    fn budgeted_open_retains_charge_through_transaction() {
+        use brain_core::{CacheConsumer, MemoryBudget};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir);
+        let bytes = CACHE_BYTES.get() as u64;
+        let budget = MemoryBudget::from_sensed(Some(bytes));
+        let consumer = CacheConsumer::NamespaceMetadataPageCaches;
+        let grant = budget.reserve(consumer, bytes).unwrap();
+        let db = MetadataDb::open_budgeted(&path, CACHE_BYTES, grant).unwrap();
+        assert_eq!(budget.reserved_bytes(), bytes);
+
+        let read = db.read_txn().unwrap();
+        let write = db.write_txn().unwrap();
+        drop(db);
+        assert_eq!(budget.reserved_bytes(), bytes);
+        assert!(matches!(
+            MetadataDb::open(&path),
+            Err(MetadataDbError::Database(
+                redb::DatabaseError::DatabaseAlreadyOpen
+            ))
+        ));
+        write.commit().unwrap();
+        assert_eq!(budget.reserved_bytes(), bytes);
+        drop(read);
+        assert_eq!(budget.reserved_bytes(), 0);
+        MetadataDb::open(&path).unwrap();
+    }
+
+    #[test]
+    fn budgeted_open_failure_returns_grant() {
+        use brain_core::{CacheConsumer, MemoryBudget};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing").join("metadata.redb");
+        let bytes = CACHE_BYTES.get() as u64;
+        let budget = MemoryBudget::from_sensed(Some(2 * bytes));
+        let consumer = CacheConsumer::NamespaceMetadataPageCaches;
+        let _existing = budget.reserve(consumer, bytes).unwrap();
+
+        let grant = budget.reserve(consumer, bytes).unwrap();
+        assert_eq!(budget.reserved_bytes(), 2 * bytes);
+        let err = MetadataDb::open_budgeted(&path, CACHE_BYTES, grant).unwrap_err();
+        assert!(matches!(
+            err,
+            MetadataDbError::Database(redb::DatabaseError::Storage(
+                redb::StorageError::Io(error)
+            )) if error.kind() == std::io::ErrorKind::NotFound
+        ));
+        assert_eq!(budget.reserved_bytes(), bytes);
+
+        let grant = budget.reserve(consumer, bytes - 1).unwrap();
+        let path = db_path(&dir);
+        assert!(matches!(
+            MetadataDb::open_budgeted(&path, CACHE_BYTES, grant),
+            Err(MetadataDbError::CacheGrantTooSmall { .. })
+        ));
+        assert_eq!(budget.reserved_bytes(), bytes);
+        assert!(!path.exists());
     }
 
     #[test]
