@@ -485,8 +485,84 @@ fn query_context_refuses_foreign_generation() {
     ));
 }
 
+/// Commit one explicit `References` link from `source` to `target` as a
+/// background writer would, at the generation's next LSN, and return that LSN.
+fn commit_reference_link(
+    published: &Published,
+    operation: &ResidentSpaceUse,
+    source: MemoryId,
+    target: MemoryId,
+) -> u64 {
+    let identity = published.paths.identity();
+    let link = SpaceTransactionOperation::link(
+        LinkPayload {
+            source: NodeRef::Memory(source),
+            target: NodeRef::Memory(target),
+            edge_kind: EdgeKindRef::Builtin(EdgeKind::References),
+            weight: 0.5,
+            origin: EdgeOrigin::Explicit,
+            space_id: identity.space(),
+            namespace_id: NamespaceId::from(LOCAL_NAMESPACE),
+        },
+        RequestId::from([81; 16]),
+        [82; 32],
+        1,
+    )
+    .unwrap();
+    commit_at_next_lsn(published, operation, link)
+}
+
+/// Commit a soft forget of `memory` as a background writer would, at the
+/// generation's next LSN, and return that LSN.
+fn commit_soft_forget(
+    published: &Published,
+    operation: &ResidentSpaceUse,
+    memory: MemoryId,
+) -> u64 {
+    use brain_storage::wal::payload::{ForgetMode, ForgetPayload, ForgetReason};
+
+    let identity = published.paths.identity();
+    let forget = SpaceTransactionOperation::forget(
+        ForgetPayload {
+            memory_id: memory,
+            request_id: RequestId::from([0x84; 16]),
+            space_id: identity.space(),
+            namespace_id: NamespaceId::from(LOCAL_NAMESPACE),
+            mode: ForgetMode::Soft,
+            reason: ForgetReason::ClientRequest,
+        },
+        [0x85; 32],
+        1,
+    )
+    .unwrap();
+    commit_at_next_lsn(published, operation, forget)
+}
+
+fn commit_at_next_lsn(
+    published: &Published,
+    operation: &ResidentSpaceUse,
+    write: SpaceTransactionOperation,
+) -> u64 {
+    let transaction = SpaceTransactionPayload::new_group(
+        published.paths.identity(),
+        brain_core::TxnId(Uuid::from_bytes([83; 16])),
+        1,
+        vec![write],
+    )
+    .unwrap();
+    let write_lsn = operation
+        .with_phase_snapshot(std::convert::identity, |snapshot| snapshot.frontier())
+        .unwrap()
+        .next_lsn()
+        .max(1);
+    operation
+        .commit_transaction(published.active, Lsn(write_lsn), &transaction, None)
+        .unwrap();
+    write_lsn
+}
+
 #[test]
-fn query_context_second_snapshot_detects_frontier_change() {
+fn query_context_phases_read_the_snapshot_the_first_phase_pinned() {
     let fixture = Fixture::new();
     let published = fixture.publish_fresh(2);
     let identity = published.paths.identity();
@@ -520,43 +596,32 @@ fn query_context_second_snapshot_detects_frontier_change() {
 
     let kind = EdgeKind::References;
     assert!(!operation.memory_edge_exists(source, kind, target).unwrap());
-    let link = SpaceTransactionOperation::link(
-        LinkPayload {
-            source: NodeRef::Memory(source),
-            target: NodeRef::Memory(target),
-            edge_kind: EdgeKindRef::Builtin(kind),
-            weight: 0.5,
-            origin: EdgeOrigin::Explicit,
-            space_id: identity.space(),
-            namespace_id: NamespaceId::from(LOCAL_NAMESPACE),
-        },
-        RequestId::from([81; 16]),
-        [82; 32],
-        1,
-    )
-    .unwrap();
-    let transaction = SpaceTransactionPayload::new_group(
-        identity,
-        brain_core::TxnId(Uuid::from_bytes([83; 16])),
-        1,
-        vec![link],
-    )
-    .unwrap();
-    let write_lsn = before.next_lsn().max(1);
-    operation
-        .commit_transaction(published.active, Lsn(write_lsn), &transaction, None)
-        .unwrap();
+    let write_lsn = commit_reference_link(&published, operation, source, target);
+    assert_eq!(write_lsn, before.next_lsn().max(1));
     assert!(operation.memory_edge_exists(source, kind, target).unwrap());
 
-    let result = context.with_snapshot::<()>(|_| panic!("stale snapshot ran the read callback"));
-    match result {
-        Err(QueryExecutionError::StaleSnapshot { expected, observed }) => {
-            assert_eq!(expected, before);
-            assert_eq!(observed.next_lsn(), write_lsn + 1);
-            assert_eq!(observed.memory_rows(), before.memory_rows());
-        }
-        other => panic!("expected stale snapshot refusal, got {other:?}"),
-    }
+    // A commit between phases is invisible to the query's later phases.
+    let pinned = context
+        .with_snapshot(|snapshot| Ok((snapshot.frontier()?, snapshot.stats()?.edges())))
+        .unwrap();
+    assert_eq!(pinned, (before, Some(0)));
+
+    // The next query pins the committed state.
+    let next = ExecutionContext::new(
+        QueryScope::from_authorized(identity),
+        operation,
+        QueryDeadline::new(
+            Instant::now() + Duration::from_secs(60),
+            Arc::new(AtomicBool::new(false)),
+        ),
+        QueryBudget::new(OperatorBudget::default()),
+    )
+    .unwrap();
+    let after = next
+        .with_snapshot(|snapshot| Ok(snapshot.frontier()?))
+        .unwrap();
+    assert_eq!(after.next_lsn(), write_lsn + 1);
+    assert_eq!(after.memory_rows(), before.memory_rows());
 }
 
 #[test]
@@ -1508,6 +1573,85 @@ fn exact_recall_claims_interrupts_without_partial() {
         result,
         Err(QueryExecutionError::Interrupted(QueryInterrupted::Deadline))
     ));
+}
+
+#[test]
+fn exact_recall_claim_phase_ignores_a_forget_committed_after_the_ranked_phase() {
+    let fixture = Fixture::new();
+    let published = fixture.publish_fresh(2);
+    let identity = published.paths.identity();
+    let keys = recall_keys(None).unwrap();
+    seed_claim_memories(&fixture, &published, &[1]);
+    seed_claims(
+        &fixture,
+        &published,
+        CLAIM_SUBJECT,
+        CLAIM_PREDICATE,
+        &[vec![recall_id(1)]],
+    );
+    put_generation_content(
+        &fixture,
+        &published,
+        &keys,
+        recall_id(9),
+        None,
+        Some("orchard"),
+        None,
+    );
+    let resident = fixture.open(&published);
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
+    let expected = claim_texts(
+        &read_claims(
+            operation,
+            &claim_plan(identity, CLAIM_SUBJECT, CLAIM_PREDICATE, true),
+            QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
+        )
+        .unwrap(),
+    );
+    assert!(!expected.is_empty());
+
+    // A background writer forgets the claim's only evidence while the ranked
+    // lane reads; the claim lane that follows still answers from the query's
+    // one snapshot.
+    let committed = Cell::new(None);
+    let plan = claim_plan(identity, CLAIM_SUBJECT, CLAIM_PREDICATE, true);
+    let query = RecallFixtureQuery::lexical("orchard");
+    let output = operation
+        .execute_exact_recall(
+            &plan,
+            QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
+            query.inputs(),
+            |_| {
+                if committed.get().is_none() {
+                    committed.set(Some(commit_soft_forget(
+                        &published,
+                        operation,
+                        recall_id(1),
+                    )));
+                }
+                true
+            },
+            recall_keys,
+            true,
+        )
+        .unwrap();
+    let write_lsn = committed.get().expect("the ranked lane admitted a row");
+    assert_eq!(claim_texts(&output), expected);
+    let (hits, _) = output.into_parts();
+    assert_eq!(hits.len(), 1);
+    // The next query reads the committed forget: the cell is empty.
+    let next = read_claims(
+        operation,
+        &claim_plan(identity, CLAIM_SUBJECT, CLAIM_PREDICATE, true),
+        QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
+    )
+    .unwrap();
+    assert!(claim_texts(&next).is_empty());
+    let after = operation
+        .with_phase_snapshot(std::convert::identity, |snapshot| snapshot.frontier())
+        .unwrap();
+    assert_eq!(after.next_lsn(), write_lsn + 1);
 }
 
 #[test]

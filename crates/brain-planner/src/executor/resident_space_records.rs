@@ -543,6 +543,20 @@ pub struct RecordsPhaseSnapshot<'a> {
     txn: &'a redb::ReadTransaction,
 }
 
+/// One read transaction of an admitted generation, held for a whole query so
+/// that every phase reads the same committed state. A commit that lands while
+/// the query runs is invisible to every phase of it.
+pub struct PinnedRecordsSnapshot {
+    txn: redb::ReadTransaction,
+}
+
+impl PinnedRecordsSnapshot {
+    #[must_use]
+    pub fn phase(&self) -> RecordsPhaseSnapshot<'_> {
+        RecordsPhaseSnapshot { txn: &self.txn }
+    }
+}
+
 impl RecordsPhaseSnapshot<'_> {
     pub fn frontier(&self) -> Result<RecordsFrontier, ResidentSpaceRecordsError> {
         let next_lsn = self
@@ -737,6 +751,12 @@ impl ResidentSpaceUse {
         read: impl FnOnce(&RecordsPhaseSnapshot<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
         RecordsPhaseSnapshot::read(&self.records.db, map_error, read)
+    }
+
+    /// Open the read transaction a query holds across all of its phases.
+    pub fn pin_snapshot(&self) -> Result<PinnedRecordsSnapshot, ResidentSpaceRecordsError> {
+        let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
+        Ok(PinnedRecordsSnapshot { txn })
     }
 
     /// Hold one read transaction of this generation's rows, scoped to the

@@ -5,7 +5,8 @@ use std::time::Instant;
 
 use crate::query::{QueryBudget, QueryScope};
 
-use super::{RecordsFrontier, RecordsPhaseSnapshot, ResidentSpaceRecordsError, ResidentSpaceUse};
+use super::resident_space_records::PinnedRecordsSnapshot;
+use super::{RecordsPhaseSnapshot, ResidentSpaceRecordsError, ResidentSpaceUse};
 
 #[derive(Clone, Debug)]
 pub struct QueryDeadline {
@@ -50,11 +51,6 @@ pub enum QueryExecutionError {
     InvalidRecallPlan,
     #[error(transparent)]
     Budget(#[from] crate::query::QueryBudgetError),
-    #[error("records frontier changed between query phases")]
-    StaleSnapshot {
-        expected: RecordsFrontier,
-        observed: RecordsFrontier,
-    },
     #[error(transparent)]
     Interrupted(#[from] QueryInterrupted),
     #[error(transparent)]
@@ -62,12 +58,13 @@ pub enum QueryExecutionError {
 }
 
 /// Read context for sequential blocking phases on one admitted generation.
+/// Every phase reads the one snapshot the first phase pinned.
 pub struct ExecutionContext<'g> {
     scope: QueryScope,
     resident: &'g ResidentSpaceUse,
     deadline: QueryDeadline,
     budget: QueryBudget,
-    frontier: OnceCell<RecordsFrontier>,
+    snapshot: OnceCell<PinnedRecordsSnapshot>,
 }
 
 impl<'g> ExecutionContext<'g> {
@@ -85,7 +82,7 @@ impl<'g> ExecutionContext<'g> {
             resident,
             deadline,
             budget,
-            frontier: OnceCell::new(),
+            snapshot: OnceCell::new(),
         })
     }
 
@@ -103,25 +100,27 @@ impl<'g> ExecutionContext<'g> {
         self.deadline.check()
     }
 
-    /// Run a synchronous read phase against the query's pinned records frontier.
+    /// Run a synchronous read phase against the query's pinned snapshot. The
+    /// first phase opens it; later phases read the same committed state.
     /// The caller checks for interruption between batches within the phase.
     pub fn with_snapshot<T>(
         &self,
         read: impl FnOnce(&RecordsPhaseSnapshot<'_>) -> Result<T, QueryExecutionError>,
     ) -> Result<T, QueryExecutionError> {
         self.check()?;
-        self.resident
-            .with_phase_snapshot(QueryExecutionError::from, |snapshot| {
-                let observed = snapshot.frontier()?;
-                self.check()?;
-                let expected = *self.frontier.get_or_init(|| observed);
-                if observed != expected {
-                    return Err(QueryExecutionError::StaleSnapshot { expected, observed });
-                }
-                let result = read(snapshot)?;
-                self.check()?;
-                Ok(result)
-            })
+        let snapshot = self.pinned()?;
+        self.check()?;
+        let result = read(&snapshot.phase())?;
+        self.check()?;
+        Ok(result)
+    }
+
+    fn pinned(&self) -> Result<&PinnedRecordsSnapshot, QueryExecutionError> {
+        if let Some(snapshot) = self.snapshot.get() {
+            return Ok(snapshot);
+        }
+        let snapshot = self.resident.pin_snapshot()?;
+        Ok(self.snapshot.get_or_init(|| snapshot))
     }
 }
 
