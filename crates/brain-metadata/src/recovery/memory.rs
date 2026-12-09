@@ -2003,6 +2003,7 @@ impl PublishedSpaceRecords {
                             lsn.raw(),
                             member.created_at_unix_nanos(),
                             payload,
+                            true,
                         )?;
                         refile_session_memory(&txn, payload.memory_id).map_err(transient)?;
                         if restored {
@@ -2185,7 +2186,7 @@ impl MemoryReplay for MetadataDb {
         p: &RestorePayload,
     ) -> Result<(), MetadataSinkError> {
         let wtxn = self.db().begin_write().map_err(transient)?;
-        Self::apply_restore_in_txn(&wtxn, lsn, timestamp_ns, p)?;
+        Self::apply_restore_in_txn(&wtxn, lsn, timestamp_ns, p, false)?;
         self.bump_next_lsn_in_txn(&wtxn, lsn)?;
         wtxn.commit().map_err(transient)?;
         Ok(())
@@ -3043,12 +3044,14 @@ impl MetadataDb {
     }
 
     /// Re-activate a soft-forgotten memory owned by the record's scope.
+    /// Queue the restored memory in the same transaction on link-deriving targets.
     /// Returns `true` only when the row went from soft-forgotten to active.
     fn apply_restore_in_txn(
         wtxn: &redb::WriteTransaction,
         lsn: u64,
         timestamp_ns: u64,
         p: &RestorePayload,
+        derives_links: bool,
     ) -> Result<bool, MetadataSinkError> {
         let mut restored = false;
         {
@@ -3194,6 +3197,9 @@ impl MetadataDb {
                 t.insert(&<[u8; 16]>::from(p.request_id), &entry)
                     .map_err(transient)?;
             }
+        }
+        if restored && derives_links {
+            crate::link_queue_enqueue(wtxn, p.memory_id, timestamp_ns).map_err(transient)?;
         }
         Ok(restored)
     }
@@ -3495,6 +3501,7 @@ mod tests {
                 space_id: session_space(),
                 namespace_id: SESSION_NS,
             },
+            true,
         )
         .unwrap();
         refile_session_memory(&write, memory_id).unwrap();
@@ -4129,6 +4136,80 @@ mod tests {
             MetadataSinkError::Corruption(reason)
                 if reason == "pending repair requires the ordered final fingerprint index"
         ));
+    }
+
+    #[test]
+    fn restore_enqueues_the_memory_for_linking() {
+        let (_dir, db) = session_db();
+        let txn = db.write_txn().unwrap();
+        crate::space_link::materialize_space_link_tables(&txn).unwrap();
+        txn.commit().unwrap();
+        let space_id = session_space();
+        let restored = seed_session_memory(&db, space_id, 1, 5);
+        let active = seed_session_memory(&db, space_id, 2, 5);
+        let hard = seed_session_memory(&db, space_id, 3, 5);
+        let shard = seed_session_memory(&db, space_id, 4, 5);
+        let foreign = seed_session_memory(&db, space_id, 5, 5);
+        for (memory_id, mode) in [
+            (restored, ForgetMode::Soft),
+            (hard, ForgetMode::Hard),
+            (shard, ForgetMode::Soft),
+            (foreign, ForgetMode::Soft),
+        ] {
+            let slot = memory_id.slot();
+            db.apply_forget(
+                slot,
+                100 + slot,
+                &ForgetPayload {
+                    memory_id,
+                    request_id: RequestId::from([slot as u8; 16]),
+                    space_id,
+                    namespace_id: SESSION_NS,
+                    mode,
+                    reason: ForgetReason::ClientRequest,
+                },
+            )
+            .unwrap();
+        }
+        let payload = |memory_id, namespace_id: NamespaceId, request| RestorePayload {
+            memory_id,
+            request_id: RequestId::from([request; 16]),
+            space_id,
+            namespace_id,
+        };
+        let apply = |lsn, at, payload: &RestorePayload| {
+            let txn = db.write_txn().unwrap();
+            let changed = MetadataDb::apply_restore_in_txn(&txn, lsn, at, payload, true).unwrap();
+            txn.commit().unwrap();
+            changed
+        };
+        let assert_queue = || {
+            let txn = db.read_txn().unwrap();
+            assert_eq!(crate::link_queue(&txn, 8).unwrap(), [restored]);
+            let table = txn
+                .open_table(redb::TableDefinition::<[u8; 16], u64>::new(
+                    "__space_link_queue",
+                ))
+                .unwrap();
+            assert_eq!(
+                table.get(restored.to_be_bytes()).unwrap().unwrap().value(),
+                200
+            );
+        };
+
+        let record = payload(restored, SESSION_NS, 10);
+        assert!(apply(10, 200, &record));
+        assert_queue();
+        assert!(!apply(10, 200, &record));
+        assert!(!apply(11, 201, &payload(restored, SESSION_NS, 11)));
+        assert!(!apply(12, 202, &payload(active, SESSION_NS, 12)));
+        assert!(!apply(13, 203, &payload(hard, SESSION_NS, 13)));
+        assert!(!apply(14, 204, &payload(foreign, NamespaceId(2), 14)));
+        db.apply_restore_memory(15, 205, &payload(shard, SESSION_NS, 15))
+            .unwrap();
+        assert!(session_row(&db, shard).is_active());
+        assert!(!session_row(&db, foreign).is_active());
+        assert_queue();
     }
 
     #[test]

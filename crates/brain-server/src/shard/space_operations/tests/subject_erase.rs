@@ -6,12 +6,17 @@
 use brain_core::VECTOR_DIM;
 use brain_metadata::legal_hold::{legal_hold_set, HoldScope};
 use brain_metadata::tables::entity_mention::{SubjectDataKeys, SubjectKeyState};
-use brain_metadata::{work_pending_list, RowScope, SpaceWork};
+use brain_metadata::{
+    work_pending_list, AutoEdgePolicy, LinkStageOutcome, RowScope, SpaceLinkPolicy, SpaceWork,
+};
+use brain_ops::AdminRestoreOutcome;
 use brain_planner::executor::{with_vector_snapshot, SpaceVectorsError, WarmState};
 use brain_protocol::{ForgetMode, ForgetRequest, RequestBody, ResponseBody};
 use brain_storage::wal::payload::{SpaceSubjectErasePayload, MAX_SPACE_SUBJECT_ERASE_LIMIT};
 use brain_workers::workers::space_entity_index::EntityVector;
 use brain_workers::workers::SpaceDerivationPortError;
+use brain_workers::SpaceLinkProposal;
+use tracing::Instrument;
 
 use super::super::erasure::{SpaceSubjectEraseOutcome, SpaceSubjectErasure};
 use super::derivation::{encode, extracted_graph, target};
@@ -373,6 +378,116 @@ fn warm_memory_index_drops_forgotten_and_erased_rows() {
         let erasure = erase(&fixture, &owner, &drain, first, BOB, 6).await;
         assert_eq!(erasure.memories(), 1);
         assert_eq!(vectors.memory_state(), WarmState::Warm { rows: 0 });
+        owner.close().await;
+    });
+}
+
+#[test]
+fn warm_memory_index_readmits_a_restored_row() {
+    async fn link_pass(
+        owner: &Arc<SpaceOperations>,
+        drain: &flume::Receiver<WalAppendMessage>,
+        target: SpaceDerivationTarget,
+        expected: &[MemoryId],
+        lsn: u64,
+    ) {
+        let limit = NonZeroUsize::new(16).unwrap();
+        let sources = owner.clone().link_sources(target, limit).await.unwrap();
+        assert_eq!(sources, expected);
+        let policy = SpaceLinkPolicy::new(Some(AutoEdgePolicy::new(3, 0.5).unwrap()), None);
+        let SpaceLinkProposal::Planned(batch) = owner
+            .clone()
+            .propose_links(target, sources, policy)
+            .await
+            .unwrap()
+        else {
+            panic!("the small memory index should be warm in one pass");
+        };
+        for source in batch.sources() {
+            assert_eq!(source.auto(), LinkStageOutcome::Linked);
+        }
+        let commit = {
+            let owner = owner.clone();
+            glommio::spawn_local(
+                async move { when_free(|| owner.clone().commit_links(target, batch.clone())).await }
+                    .in_current_span(),
+            )
+        };
+        deliver(drain.recv_async().await.unwrap(), owner, Lsn(lsn));
+        let applied = commit.await.unwrap();
+        assert_eq!(
+            applied
+                .settlements()
+                .iter()
+                .map(|source| source.source())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(owner
+            .clone()
+            .link_sources(target, limit)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let first = fixture.first;
+        let target = target(&fixture, first);
+        let (one, two) = (fixture.memory(1), fixture.memory(2));
+        encode_as(&fixture, &owner, &drain, first, Some(ALICE), 1, 1).await;
+        encode_as(&fixture, &owner, &drain, first, Some(ALICE), 2, 2).await;
+        let key = SlotKey::new(fixture.namespace, first.space()).unwrap();
+        let published = owner.published(key, None).await.unwrap();
+        let vectors = Arc::clone(published.vectors());
+        drop(published);
+
+        link_pass(&owner, &drain, target, &[one, two], 3).await;
+        assert_eq!(vectors.memory_state(), WarmState::Warm { rows: 2 });
+
+        let caller = RequestCaller::from_scope(
+            first.space(),
+            [7; 16],
+            [8; 16],
+            NAMESPACE.into(),
+            brain_metadata::api_keys::bits::FULL,
+        )
+        .delegated(Some(ALICE));
+        let request = RequestBody::Forget(ForgetRequest {
+            memory_id: one.raw(),
+            mode: ForgetMode::Soft,
+            request_id: [4; 16],
+            txn_id: None,
+            act_as: None,
+        });
+        let operation = brain_ops::NativeSingleOperation::prepare(&caller, request).unwrap();
+        let forget = glommio::spawn_local(
+            owner
+                .clone()
+                .single_operation(caller, operation)
+                .in_current_span(),
+        );
+        deliver(drain.recv_async().await.unwrap(), &owner, Lsn(4));
+        let ResponseBody::Forget(response) = forget.await.unwrap() else {
+            panic!("a FORGET answers with its receipt");
+        };
+        assert!(!response.was_already_forgotten);
+        assert_eq!(vectors.memory_state(), WarmState::Warm { rows: 1 });
+
+        let restore = glommio::spawn_local(
+            owner
+                .clone()
+                .restore_memory(NAMESPACE.into(), first.space(), one)
+                .in_current_span(),
+        );
+        deliver(drain.recv_async().await.unwrap(), &owner, Lsn(5));
+        assert_eq!(restore.await.unwrap(), AdminRestoreOutcome::Restored);
+        assert_eq!(vectors.memory_state(), WarmState::Warm { rows: 1 });
+
+        link_pass(&owner, &drain, target, &[one], 6).await;
+        assert_eq!(vectors.memory_state(), WarmState::Warm { rows: 2 });
         owner.close().await;
     });
 }
