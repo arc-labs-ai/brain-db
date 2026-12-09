@@ -33,6 +33,10 @@ use brain_protocol::envelope::response::{
 
 use tracing::Instrument;
 
+mod published_space {
+    include!("support/published_space.rs");
+}
+
 mod plan_reason_space {
     use super::FixtureCredential;
 
@@ -387,6 +391,58 @@ fn reason_status(frames: Vec<ReasonResponseFrame>) -> Option<WireReasonStatus> {
         Some(terminal) if terminal.is_final => terminal.reason_status,
         other => panic!("expected the REASON terminal frame, got {other:?}"),
     }
+}
+
+#[test]
+fn published_space_seeds_stay_in_their_space() {
+    use brain_core::{EdgeKind, MemoryKind, SessionId};
+
+    let fixture = PlanReasonSpace::new(Arc::new(SleepingDispatcher(Arc::default())));
+    let published = fixture.space();
+    let reasoning = published.space("reasoning");
+    let sibling = published.space("sibling");
+    let memory = published.seed_memory(reasoning, CUE, MemoryKind::Episodic, SessionId(2), &VECTOR);
+    published.seed_link(reasoning, fixture.anchor(), memory, EdgeKind::Caused);
+
+    let caller = published.caller(reasoning, 0);
+    assert_eq!(caller.space_id, reasoning);
+    let home = published.context_for(reasoning);
+    assert_eq!(home.executor.caller_namespace, published.namespace());
+    assert_eq!(home.executor.caller_space, reasoning);
+    assert!(published
+        .read(reasoning)
+        .memory_get(memory)
+        .unwrap()
+        .is_some());
+    assert!(published
+        .read(reasoning)
+        .memory_edge_exists(fixture.anchor(), EdgeKind::Caused, memory)
+        .unwrap());
+    assert_eq!(
+        home.executor
+            .semantic_retriever()
+            .unwrap()
+            .vector_for(memory)
+            .unwrap(),
+        Some(VECTOR)
+    );
+
+    let other = published.context_for(sibling);
+    assert_eq!(other.executor.caller_space, sibling);
+    assert!(published
+        .read(sibling)
+        .memory_get(memory)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        other
+            .executor
+            .semantic_retriever()
+            .unwrap()
+            .vector_for(memory)
+            .unwrap(),
+        None
+    );
 }
 
 #[test]
