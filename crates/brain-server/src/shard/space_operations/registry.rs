@@ -291,6 +291,8 @@ pub struct SpaceRegistry<J: LaneWork> {
     signal: Arc<ResidencySignal>,
     /// Set once the shard closes the registry: nothing new is admitted.
     closing: AtomicBool,
+    #[cfg(test)]
+    next_read_refusal: Mutex<Option<slot::SlotReadError>>,
 }
 
 impl<J: LaneWork> SpaceRegistry<J> {
@@ -320,6 +322,8 @@ impl<J: LaneWork> SpaceRegistry<J> {
             open_ewma_us: AtomicU64::new(0),
             signal: Arc::default(),
             closing: AtomicBool::new(false),
+            #[cfg(test)]
+            next_read_refusal: Mutex::default(),
         })
     }
 
@@ -361,6 +365,51 @@ impl<J: LaneWork> SpaceRegistry<J> {
         Ok(published)
     }
 
+    /// Admit and count a query or worker reader. The published generation also
+    /// supplies the vector indexes for reads that need them.
+    pub async fn acquire_read(
+        self: &Arc<Self>,
+        key: SlotKey,
+        deadline: Instant,
+        query_deadline: Option<&brain_planner::executor::QueryDeadline>,
+    ) -> Result<(Arc<PublishedRead>, SlotRead), OpError> {
+        let (_slot, published, acquisition) = self.resolve(key, deadline, None).await?;
+        if let Some(deadline) = query_deadline {
+            deadline.check().map_err(OpError::RecallInterrupted)?;
+        }
+        let read = self.admit_read(&published, Some(acquisition))?;
+        Ok((published, read))
+    }
+
+    fn admit_read(
+        &self,
+        published: &PublishedRead,
+        counted: Option<ReadAcquisition>,
+    ) -> Result<SlotRead, OpError> {
+        #[cfg(test)]
+        let permit = self
+            .next_read_refusal
+            .lock()
+            .take()
+            .map_or_else(|| published.read(), Err);
+        #[cfg(not(test))]
+        let permit = published.read();
+        let read = permit?;
+        if let Some(acquisition) = counted {
+            self.metrics.read_acquired(acquisition);
+        }
+        Ok(read)
+    }
+
+    #[cfg(test)]
+    pub fn refuse_next_read_as_draining(&self) {
+        assert!(self
+            .next_read_refusal
+            .lock()
+            .replace(slot::SlotReadError::Draining)
+            .is_none());
+    }
+
     /// Admit a reader of the transaction's generation and count it for queries.
     pub async fn transaction_reader(
         self: &Arc<Self>,
@@ -381,13 +430,11 @@ impl<J: LaneWork> SpaceRegistry<J> {
                     {
                         return Err(OpError::TxnNotFound);
                     }
-                    let read = published.read()?;
-                    match purpose {
-                        TransactionReaderPurpose::Query => {
-                            registry.metrics.read_acquired(acquisition)
-                        }
-                        TransactionReaderPurpose::Authority => {}
-                    }
+                    let counted = match purpose {
+                        TransactionReaderPurpose::Query => Some(acquisition),
+                        TransactionReaderPurpose::Authority => None,
+                    };
+                    let read = registry.admit_read(&published, counted)?;
                     Ok(read.records().clone())
                 })
             })

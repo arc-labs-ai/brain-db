@@ -103,27 +103,35 @@ impl SpaceOperations {
         limit: NonZeroUsize,
     ) -> Result<ConsolidationGraph, SpaceDerivationPortError> {
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
-        let published = match self.published_for_read(key, None).await {
-            Ok(published) => published,
+        let (published, read) = match self
+            .registry
+            .acquire_read(key, self.wait_until(None), None)
+            .await
+        {
+            Ok(admitted) => admitted,
             Err(error) => return Err(self.port_refusal(target, error).await),
         };
         let identity = published.identity();
         let limit = limit.get().min(MAX_CONSOLIDATION_LOAD);
+        let span = tracing::Span::current();
         glommio::executor()
             .spawn_blocking(move || {
-                let read = published.read().map_err(|error| port_error(error.into()))?;
-                read.records()
-                    .with_scoped_snapshot(port_unavailable, |txn, scope| {
-                        let loaded = consolidation_queue(txn, limit)
-                            .map_err(port_unavailable)?
-                            .into_iter()
-                            .map(|(memory, _)| memory)
-                            .collect();
-                        let reader =
-                            ConsolidationReader::open(txn, scope).map_err(port_unavailable)?;
-                        ConsolidationGraph::read(identity, loaded, |memory| reader.facts(memory))
+                span.in_scope(|| {
+                    read.records()
+                        .with_scoped_snapshot(port_unavailable, |txn, scope| {
+                            let loaded = consolidation_queue(txn, limit)
+                                .map_err(port_unavailable)?
+                                .into_iter()
+                                .map(|(memory, _)| memory)
+                                .collect();
+                            let reader =
+                                ConsolidationReader::open(txn, scope).map_err(port_unavailable)?;
+                            ConsolidationGraph::read(identity, loaded, |memory| {
+                                reader.facts(memory)
+                            })
                             .map_err(port_unavailable)
-                    })
+                        })
+                })
             })
             .await
     }
@@ -200,25 +208,31 @@ impl SpaceOperations {
         policy: SpaceLinkPolicy,
     ) -> Result<SpaceLinkProposal, SpaceDerivationPortError> {
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
-        let published = match self.published_for_read(key, None).await {
-            Ok(published) => published,
+        let (published, read) = match self
+            .registry
+            .acquire_read(key, self.wait_until(None), None)
+            .await
+        {
+            Ok(admitted) => admitted,
             Err(error) => return Err(self.port_refusal(target, error).await),
         };
         let derived_at = now_unix_nanos().map_err(port_error)?;
         let batch = link_batch_id(published.identity(), derived_at, &sources);
+        let span = tracing::Span::current();
         let plan = glommio::executor()
             .spawn_blocking(move || {
-                let read = published.read().map_err(|error| port_error(error.into()))?;
-                propose_space_links(
-                    read.records(),
-                    read.keys(),
-                    published.vectors(),
-                    &policy,
-                    &sources,
-                    batch,
-                    derived_at,
-                )
-                .map_err(port_unavailable)
+                span.in_scope(|| {
+                    propose_space_links(
+                        read.records(),
+                        read.keys(),
+                        published.vectors(),
+                        &policy,
+                        &sources,
+                        batch,
+                        derived_at,
+                    )
+                    .map_err(port_unavailable)
+                })
             })
             .await?;
         Ok(match plan {
@@ -366,39 +380,44 @@ impl SpaceOperations {
         query: Box<[f32; VECTOR_DIM]>,
     ) -> Result<EntityResolveResponse, OpError> {
         let key = self.slot_key(&caller).await?;
-        let published = self.published_for_read(key, None).await?;
+        let (published, read) = self
+            .registry
+            .acquire_read(key, self.wait_until(None), None)
+            .await?;
+        let span = tracing::Span::current();
         glommio::executor()
             .spawn_blocking(move || {
-                let read = published.read()?;
-                let vectors = published.vectors();
-                with_vector_snapshot(read.records(), read.keys(), |snapshot| {
-                    let hits = match vectors.entity_hits(
-                        snapshot,
-                        model_fp,
-                        &query,
-                        ENTITY_RESOLVE_VECTOR_HITS,
-                    )? {
-                        EntityHits::Hits(hits) => hits,
-                        EntityHits::Warming => {
-                            tracing::debug!(
-                                index = "warming",
-                                "entity vector index cannot answer; resolved NotFound"
-                            );
-                            Vec::new()
-                        }
-                        EntityHits::OverCapacity => {
-                            tracing::debug!(
-                                index = "over_capacity",
-                                "entity vector index cannot answer; resolved NotFound"
-                            );
-                            Vec::new()
-                        }
-                    };
-                    resolve
-                        .resolve_in(snapshot.txn(), snapshot.scope(), read.keys(), &hits)
-                        .map_err(VectorReadError::Op)
+                span.in_scope(|| {
+                    let vectors = published.vectors();
+                    with_vector_snapshot(read.records(), read.keys(), |snapshot| {
+                        let hits = match vectors.entity_hits(
+                            snapshot,
+                            model_fp,
+                            &query,
+                            ENTITY_RESOLVE_VECTOR_HITS,
+                        )? {
+                            EntityHits::Hits(hits) => hits,
+                            EntityHits::Warming => {
+                                tracing::debug!(
+                                    index = "warming",
+                                    "entity vector index cannot answer; resolved NotFound"
+                                );
+                                Vec::new()
+                            }
+                            EntityHits::OverCapacity => {
+                                tracing::debug!(
+                                    index = "over_capacity",
+                                    "entity vector index cannot answer; resolved NotFound"
+                                );
+                                Vec::new()
+                            }
+                        };
+                        resolve
+                            .resolve_in(snapshot.txn(), snapshot.scope(), read.keys(), &hits)
+                            .map_err(VectorReadError::Op)
+                    })
+                    .map_err(VectorReadError::into_op_error)
                 })
-                .map_err(VectorReadError::into_op_error)
             })
             .await
     }
@@ -410,11 +429,14 @@ impl SpaceOperations {
         target: SpaceDerivationTarget,
     ) -> Result<super::registry::SlotRead, SpaceDerivationPortError> {
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
-        let published = match self.published_for_read(key, None).await {
-            Ok(published) => published,
-            Err(error) => return Err(self.port_refusal(target, error).await),
-        };
-        published.read().map_err(|error| port_error(error.into()))
+        match self
+            .registry
+            .acquire_read(key, self.wait_until(None), None)
+            .await
+        {
+            Ok((_, read)) => Ok(read),
+            Err(error) => Err(self.port_refusal(target, error).await),
+        }
     }
 
     /// Clear the target's `kind` hint on its write lane when that work's

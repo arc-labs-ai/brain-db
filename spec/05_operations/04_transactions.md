@@ -101,13 +101,19 @@ report that the transaction held anything.
 
 ## 5. Operation semantics within a transaction
 
-When an operation carries a `txn` parameter:
+The native API accepts these transaction members:
 
-- ENCODE, LINK, UNLINK, FORGET: applied to the transaction; not durable until COMMIT.
-- RECALL, PLAN, REASON: read against a snapshot that includes the transaction's pending writes.
-- Other operations: as documented per-operation.
+- **ENCODE (text), LINK, UNLINK, and FORGET** are buffered in the transaction
+  and applied atomically at `TXN_COMMIT`.
+- **RECALL** reads against a snapshot that includes the transaction's pending writes.
 
-Within the transaction, the operations see their own pending writes:
+Every other operation is refused as a transaction member. With a valid
+transaction scope, **PLAN** and **REASON** carrying `txn` return
+`InvalidRequest` with the message “this transaction operation has no
+exact-generation WAL representation”. `ENCODE_VECTOR_DIRECT` cannot join a
+transaction. `TXN_BEGIN`, `TXN_COMMIT`, and `TXN_ABORT` control its lifecycle.
+
+For example, RECALL can see a pending ENCODE:
 
 ```
 txn = brain.txn_begin()
@@ -135,7 +141,8 @@ That is what makes recovery trivial rather than two-phase:
 
 Other clients don't see in-flight transaction writes. They see the database as-of the last committed state.
 
-This is **read committed** isolation. Within a transaction, the client sees its own writes (read-your-writes semantics).
+This is **read committed** isolation. A RECALL carrying the transaction ID can
+also see the transaction's own pending writes.
 
 Brain doesn't provide stricter isolation (e.g., serializable). For most agent workloads, read-committed is sufficient.
 
@@ -233,7 +240,8 @@ pass that one `txn_id` down.
 
 ## 14. The "transaction can't span shards" limitation
 
-A transaction is always single-shard (the agent's primary). Operations carrying a `txn` parameter are routed to that shard, even if their data would naturally live elsewhere.
+A transaction is always single-shard (the agent's primary). Its member
+operations are routed to that shard, even if their data would naturally live elsewhere.
 
 For workflows that touch multiple shards atomically, Brain doesn't help. Agents that need this:
 
@@ -316,9 +324,8 @@ After TXN_COMMIT succeeds:
 - SUBSCRIBE clients receive the commit's events, keyed by its write's LSN.
 - The derived state is as asynchronous as any write's: a committed memory's entities, auto-edges and HyPE questions settle after the commit, announced by `StageCompleted`.
 
-Inside the transaction there is no such caveat at all: the txn overlay scores the
-pending buffer directly against the cue, so a read carrying the `txn_id` sees its
-own uncommitted writes exactly.
+RECALL carrying the `txn_id` scores the transaction's pending buffer directly
+against the cue, so pending writes are visible to that RECALL before commit.
 
 ## 20. The "best practice" for transactions
 

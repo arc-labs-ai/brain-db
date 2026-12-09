@@ -1012,6 +1012,63 @@ fn txn_owner_request_validation() {
 }
 
 #[test]
+fn read_refused_at_permit_counts_nothing() {
+    use brain_protocol::MemoryInspectRequest;
+
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, _) = fixture.owner();
+        let caller = fixture.first_party_caller(fixture.first);
+        let key = SlotKey::new(fixture.namespace, caller.space_id).unwrap();
+        let published = owner.published(key, None).await.unwrap();
+
+        for draining in [true, false] {
+            let mut held_reads = Vec::new();
+            if draining {
+                // The published handle pins the records, so inject the typed
+                // permit refusal at the boundary where the registry handles it.
+                owner.registry.refuse_next_read_as_draining();
+            } else {
+                for _ in 0..published.records().read_capacity().get() {
+                    held_reads.push(published.read().unwrap());
+                }
+            }
+            let before = owner.registry_sample();
+            let error = owner
+                .clone()
+                .inspect(
+                    caller.clone(),
+                    MemoryInspectRequest {
+                        memory_id: fixture.memory(1).raw(),
+                        act_as: None,
+                    },
+                )
+                .await
+                .unwrap_err();
+            match (draining, error) {
+                (true, OpError::NamespaceStorageUnavailable { detail }) => {
+                    assert_eq!(detail, "space generation is draining");
+                }
+                (false, OpError::Internal(detail)) => {
+                    assert_eq!(
+                        detail,
+                        "space generation refused a read: space generation read capacity is exhausted"
+                    );
+                }
+                (_, error) => panic!("unexpected read permit refusal: {error:?}"),
+            }
+            assert_eq!(
+                format!("{:?}", owner.registry_sample()),
+                format!("{before:?}"),
+                "read permit refusal changed the registry sample (draining={draining})",
+            );
+        }
+        drop(published);
+        owner.close().await;
+    });
+}
+
+#[test]
 fn txn_reader_foreign_generation_counts_no_read() {
     use brain_ops::{handlers::txn::TxnAuthority, TxnStore};
 
