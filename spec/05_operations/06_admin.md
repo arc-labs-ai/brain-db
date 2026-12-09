@@ -301,7 +301,7 @@ JSON object with the sizing values resolved at startup. Missing operator
 authorization returns HTTP 401 with a Bearer challenge and an authorization
 problem body.
 
-The store limits are JSON numbers. These fields describe fixed limits for the
+The limits below are JSON numbers. These fields describe fixed limits for the
 life of the process.
 
 | Field | Limit |
@@ -317,6 +317,8 @@ life of the process.
 | `api_keys_cache_bytes_per_store` | Bytes per process API key database |
 | `erasure_receipts_cache_bytes_per_store` | Bytes per erasure receipt database during an append |
 | `open_namespace_stores_per_shard` | Resident namespace slots per shard, each covering metadata, aids and credentials |
+| `stats_rebuild_scans_per_shard` | Dedicated stats rebuild scan slots per shard, at least 1 |
+| `stats_rebuild_scan_cache_bytes_per_store` | Bytes of scratch page cache per active stats rebuild scan |
 
 ## 14. Cache flush — not an operation
 
