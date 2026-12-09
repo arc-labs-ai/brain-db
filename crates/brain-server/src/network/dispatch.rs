@@ -977,9 +977,8 @@ pub async fn run_op_dispatch(
         brain.act_as = tracing::field::Empty,
         brain.principal_space_id = tracing::field::Empty,
         brain.principal_key_hash = tracing::field::Empty,
-        brain.effective_namespace = tracing::field::Empty,
     );
-    if let Some(a) = &op.act_as {
+    if caller.delegated {
         request_span.record("brain.act_as", true);
         request_span.record(
             "brain.principal_space_id",
@@ -988,10 +987,6 @@ pub async fn run_op_dispatch(
         request_span.record(
             "brain.principal_key_hash",
             tracing::field::display(hex32(&op.scope.key_hash)),
-        );
-        request_span.record(
-            "brain.effective_namespace",
-            tracing::field::display(&a.namespace),
         );
     }
     // Surface the OTel trace/span id on the request span so the JSON log

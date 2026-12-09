@@ -616,8 +616,9 @@ pub fn build_per_request_ctx(
             "namespace resolved to the reserved system namespace; user data requires a real namespace".into(),
         ));
     }
-    owned.executor = owned.executor.with_caller_namespace(ns);
-    Ok(Some(owned))
+    Ok(Some(
+        owned.with_named_caller_namespace(ns, &caller.namespace),
+    ))
 }
 
 fn enforce_permission(caller: &RequestCaller, req: &RequestBody) -> Result<(), OpError> {

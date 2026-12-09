@@ -388,33 +388,57 @@ pub fn embedder_for(
     namespace: &str,
     space: [u8; 16],
 ) -> std::sync::Arc<dyn brain_embed::Dispatcher> {
-    read_embedder(ctx, namespace, Some(namespace), space)
+    read_embedder(ctx, namespace, space)
 }
 
-/// The read embedder for the caller's namespace and space, as
-/// [`embedder_for`] selects it. A caller whose namespace id the registry
-/// cannot name resolves the system namespace's credential and is served
-/// uncached, so its cues never share another namespace's rows.
+/// Select the read embedder for the authenticated caller's namespace and space.
 #[must_use]
 pub fn caller_embedder_for(ctx: &OpsContext) -> std::sync::Arc<dyn brain_embed::Dispatcher> {
-    let name = namespace_name_for(ctx, ctx.executor.caller_namespace);
-    read_embedder(
-        ctx,
-        credential_namespace(name.as_deref()),
-        name.as_deref(),
-        ctx.executor.caller_space.into(),
-    )
+    let id = ctx.executor.caller_namespace;
+    match ctx.caller_namespace_name(id) {
+        Some(name) => embedder_for(ctx, name, ctx.executor.caller_space.into()),
+        None => std::sync::Arc::new(UnnamedReadNamespace),
+    }
 }
 
-/// The read embedder for credentials stored under `namespace`, cached under
-/// `cue_scope` when there is one.
+struct UnnamedReadNamespace;
+
+impl brain_embed::Dispatcher for UnnamedReadNamespace {
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async { Err(unnamed_read_namespace()) })
+    }
+
+    fn embed_batch<'a>(&'a self, _: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async { Err(unnamed_read_namespace()) })
+    }
+
+    fn query_prefix(&self) -> &str {
+        ""
+    }
+
+    fn occupies_calling_thread(&self) -> bool {
+        false
+    }
+
+    fn fingerprint(&self) -> [u8; 16] {
+        [0; 16]
+    }
+}
+
+fn unnamed_read_namespace() -> brain_embed::EmbedError {
+    brain_embed::EmbedError::ProviderTransport {
+        provider: "tenant credential resolver",
+        detail: "embedding namespace name unavailable".into(),
+    }
+}
+
+/// The read embedder for credentials and cues under `namespace`.
 fn read_embedder(
     ctx: &OpsContext,
     namespace: &str,
-    cue_scope: Option<&str>,
     space: [u8; 16],
 ) -> std::sync::Arc<dyn brain_embed::Dispatcher> {
-    let epoch = cue_scope.and_then(|namespace| ctx.cue_cache.epoch(namespace));
+    let epoch = ctx.cue_cache.epoch(namespace);
     if let Some(resolver) = ctx.tenant_embedder_resolver.as_deref() {
         match resolver.embedder_for(namespace, space) {
             Ok(Some(dispatcher)) => return ctx.cue_cache.scoped_at(space, &dispatcher, epoch),
@@ -431,19 +455,17 @@ fn read_embedder(
         .scoped_at(space, &ctx.executor.embedder, epoch)
 }
 
-/// The operator's embedder, scoped in the cue cache to the namespace `id`
-/// names on this shard and to the caller's space. Serves the embeds that run on the operator's key
-/// whatever the tenant registered: PATH and REASON cues and the extractor's
-/// neighbour lookup. An id the registry cannot name is served uncached.
+/// The operator's embedder for PATH, REASON and extractor neighbour lookup.
+/// Cues use the caller's space and the bound name for `id`, when available.
 #[must_use]
 pub fn operator_embedder_in(
     ctx: &OpsContext,
     id: brain_core::NamespaceId,
 ) -> std::sync::Arc<dyn brain_embed::Dispatcher> {
-    let name = namespace_name_for(ctx, id);
+    let name = ctx.caller_namespace_name(id);
     scoped(
         ctx,
-        name.as_deref(),
+        name,
         ctx.executor.caller_space.into(),
         &ctx.executor.embedder,
     )
@@ -476,38 +498,24 @@ pub async fn embedder_for_reactor_safe(
     namespace: &str,
     space: [u8; 16],
 ) -> Result<std::sync::Arc<dyn brain_embed::Dispatcher>, OpError> {
-    write_embedder(ctx, namespace, Some(namespace), space).await
+    write_embedder(ctx, namespace, space).await
 }
 
-/// The write embedder for the caller's namespace and space, as
-/// [`embedder_for_reactor_safe`] selects it. A caller whose namespace id the
-/// registry cannot name resolves the system namespace's credential and is
-/// served uncached.
-///
-/// # Errors
-/// As [`embedder_for_reactor_safe`].
+/// Resolve the caller's namespace and select its write embedder.
 pub async fn caller_embedder_for_reactor_safe(
     ctx: &OpsContext,
 ) -> Result<std::sync::Arc<dyn brain_embed::Dispatcher>, OpError> {
-    let name = namespace_name_for(ctx, ctx.executor.caller_namespace);
-    write_embedder(
-        ctx,
-        credential_namespace(name.as_deref()),
-        name.as_deref(),
-        ctx.executor.caller_space.into(),
-    )
-    .await
+    let name = namespace_name_for(ctx).await?;
+    embedder_for_reactor_safe(ctx, &name, ctx.executor.caller_space.into()).await
 }
 
-/// The write embedder for credentials stored under `namespace`, cached under
-/// `cue_scope` when there is one.
+/// The write embedder for credentials and cues under `namespace`.
 async fn write_embedder(
     ctx: &OpsContext,
     namespace: &str,
-    cue_scope: Option<&str>,
     space: [u8; 16],
 ) -> Result<std::sync::Arc<dyn brain_embed::Dispatcher>, OpError> {
-    let epoch = cue_scope.and_then(|namespace| ctx.cue_cache.epoch(namespace));
+    let epoch = ctx.cue_cache.epoch(namespace);
     let resolved = if let Some(resolver) = ctx.tenant_embedder_resolver.clone() {
         let scope_namespace = namespace.to_owned();
         let span = tracing::Span::current();
@@ -552,45 +560,29 @@ fn missing_embed_credential(namespace: &str) -> OpError {
     }
 }
 
-/// The namespace credentials are resolved under for a registry name: an id
-/// the registry could not name resolves the system namespace's, matching how
-/// the extractor worker names namespaces, so the write path and derivation
-/// agree about which tenant a write belongs to.
-fn credential_namespace(name: Option<&str>) -> &str {
-    name.unwrap_or(brain_extractors::SYSTEM_NAMESPACE)
-}
-
-/// The name of the namespace `id` names on this shard, or `None` when the
-/// registry cannot be read or holds no row for `id`.
-fn namespace_name_for(ctx: &OpsContext, id: brain_core::NamespaceId) -> Option<String> {
-    // The name→id registry is shard-level: a tenant's own database holds no
-    // registry row, so it is read from the shard's shared store.
-    let named = match ctx.executor.stores.shared().read_txn() {
-        Ok(rtxn) => brain_metadata::namespace::namespace_name(&rtxn, id).map_err(|e| e.to_string()),
-        Err(error) => Err(error.to_string()),
-    };
-    match named {
-        Ok(Some(name)) => Some(name),
-        Ok(None) => {
-            tracing::warn!(
-                target: "brain_ops::embed_credential",
-                namespace_id = id.raw(),
-                "the namespace registry holds no name for this id; embedding uncached \
-                 under the system namespace's credential"
-            );
-            None
-        }
-        Err(error) => {
-            tracing::warn!(
-                target: "brain_ops::embed_credential",
-                namespace_id = id.raw(),
-                %error,
-                "the namespace registry could not be read; embedding uncached under the \
-                 system namespace's credential"
-            );
-            None
-        }
+/// Resolve an internal caller's namespace on the blocking credential path.
+async fn namespace_name_for(ctx: &OpsContext) -> Result<std::borrow::Cow<'_, str>, OpError> {
+    let id = ctx.executor.caller_namespace;
+    if let Some(name) = ctx.caller_namespace_name(id) {
+        return Ok(std::borrow::Cow::Borrowed(name));
     }
+
+    let store = ctx.executor.stores.shared().clone();
+    let span = tracing::Span::current();
+    glommio::executor()
+        .spawn_blocking(move || {
+            span.in_scope(|| {
+                let unavailable = || OpError::NamespaceStorageUnavailable {
+                    detail: "embedding namespace name unavailable".into(),
+                };
+                let read = store.read_txn().map_err(|_| unavailable())?;
+                brain_metadata::namespace::namespace_name(&read, id)
+                    .map_err(|_| unavailable())?
+                    .ok_or_else(unavailable)
+            })
+        })
+        .await
+        .map(std::borrow::Cow::Owned)
 }
 
 /// Whether a resolved credential came from the namespace base rather than the
