@@ -74,6 +74,7 @@ use brain_planner::retrieval::router::{
     QueryRequest as PlannerQueryRequest, Retriever, RetrieverSelection,
 };
 use brain_planner::PlannerConfig;
+use brain_planner::{Precision, RecallEstimates, StatsDimension, StatsProvider};
 use brain_protocol::envelope::request::{MemoryKindWire, RecallRequest, RecallScopeWire};
 use brain_protocol::envelope::response::{
     AnswerShapeWire, ClaimStateWire, ClaimView, EmptyReasonWire, MemoryResult, RankedItemKindWire,
@@ -549,6 +550,20 @@ pub fn resident_recall_stats<K: brain_metadata::SubjectDataKeys>(
         .map_err(|cause| OpError::space_records(cause, OpError::RecallRecords))
 }
 
+struct ResidentRecallStats<'a>(&'a SpaceStats);
+
+impl StatsProvider for ResidentRecallStats<'_> {
+    fn precision(&self, dimension: StatsDimension) -> Precision {
+        match dimension {
+            StatsDimension::Rows => self.0.rows().map_or(Precision::Unknown, Precision::Exact),
+            StatsDimension::LexicalPostings => self
+                .0
+                .lexical_postings()
+                .map_or(Precision::Unknown, Precision::Estimated),
+        }
+    }
+}
+
 /// What planning one exact recall reads: the planner's cost budget, the space's
 /// statistics and the exact-recall envelope.
 fn recall_plan_context(config: &PlannerConfig, stats: SpaceStats) -> SpacePlanContext<'_> {
@@ -663,10 +678,13 @@ impl ResidentRecall {
             &recall_plan_context(&config, stats),
             deadline.expires_at(),
         )?;
+        let estimates = RecallEstimates::read(&ResidentRecallStats(&stats));
         tracing::debug!(
             estimated_cost_ms = planned.estimated_cost_ms(),
-            rows = stats.rows(),
-            lexical_postings = stats.lexical_postings(),
+            rows = estimates.rows().value(),
+            rows_precision = estimates.rows().label(),
+            lexical_postings = estimates.lexical_postings().value(),
+            lexical_postings_precision = estimates.lexical_postings().label(),
             "recall planned"
         );
         Ok((limit, planned))
