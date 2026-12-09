@@ -43,7 +43,7 @@ use crate::worker::Worker;
 pub const SPACE_LINK_TARGETS_PER_CYCLE: usize = 2;
 
 /// Warming answers and commit retries a pass accepts across all its spaces.
-/// A space that spends the remaining steps keeps its queue for the next pass.
+/// Once a space spends the remaining steps, later spaces wait for the next pass.
 pub const SPACE_LINK_WARM_STEPS_PER_CYCLE: usize = 8;
 
 /// The owner's answer to a link proposal.
