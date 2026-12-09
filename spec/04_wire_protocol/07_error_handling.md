@@ -95,6 +95,8 @@ The namespace failures above are deliberately **not** separately coded. Each one
 | `BadSessionId` | Session ID isn't valid for this space |
 | `PredicateNotInSchema` (0x004B) | Predicate qname is not declared in the active schema for this namespace. Returned in strict mode only. |
 | `RelationTypeNotInSchema` (0x004C) | Relation type qname is not declared in the active schema for this namespace. Returned in strict mode only. |
+| `SpaceRequired` (0x004D) | A memory request is missing its space. Slug: `space_required`. |
+| `ExactSpaceUnsupported` (0x004E) | The command is unsupported on an exact space. Slug: `exact_space_unsupported`. |
 
 Field-level validation is **one** code. `InvalidArgument` names the offending input in `ErrorDetails.field`, so an empty or oversize `text`, an out-of-range plan or reason budget, a `model_fingerprint` that does not match the serving embedder, a client-supplied `kind` the server will not accept, and a vector of the wrong dimension or norm all report `InvalidArgument` with the field named rather than a code apiece — a client that branched on a code per field would still have to read the field to recover. Three conditions have no code at all. A field absent from the body never reaches validation: it fails CBOR decode as `MalformedPayload`. The RECALL result cap is **clamped**, not refused, because `0` is its documented "use the server default" sentinel and the cap is a safety bound rather than a meaning the caller chose. And a strategy hint is accepted in every wire-decodable form by design, as is an edge kind: both decode infallibly, so there is no invalid value to report.
 
@@ -214,7 +216,7 @@ The cognitive primitives (the `0x00xx` namespace) are unaffected and work the sa
 
 `OperatorIntervention` is the one server-side category that is never retryable. `ShardStorageFaulted` covers a write-ahead log an operator restart recovers; `UnrecoverableInternal` covers an engine invariant or stored-state fault that a restart does not touch. `Internal` covers a bug that may not recur and `Unavailable` covers a condition expected to pass on its own; both are retryable, and a client that treats a permanent fault as either retries forever. A fault no amount of waiting clears is coded here so the client stops.
 
-`0x00A0`–`0x00A1` opens the block this category owns. The substrate tables above assign one `0x00N0` block per category, running `0x0001`–`0x000B`, `0x0020`–`0x0025`, `0x0030`–`0x0033`, `0x0040`–`0x004C`, `0x0050`–`0x0054`, `0x0060`–`0x0066`, `0x0070`–`0x0077`, `0x0080`–`0x0085` and `0x0090`–`0x0095` before the typed-graph namespace begins at `0x0120`.
+`0x00A0`–`0x00A1` opens the block this category owns. The substrate tables above assign one `0x00N0` block per category, running `0x0001`–`0x000B`, `0x0020`–`0x0025`, `0x0030`–`0x0033`, `0x0040`–`0x004E`, `0x0050`–`0x0054`, `0x0060`–`0x0066`, `0x0070`–`0x0077`, `0x0080`–`0x0085` and `0x0090`–`0x0095` before the typed-graph namespace begins at `0x0120`.
 
 ### 4. ErrorDetails
 

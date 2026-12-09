@@ -69,6 +69,39 @@ fn relation_type_not_in_schema_round_trips() {
 }
 
 #[test]
+fn space_validation_codes() {
+    for (number, wire, code) in [
+        (
+            0x004D,
+            ErrorCodeWire::SpaceRequired,
+            ErrorCode::SpaceRequired,
+        ),
+        (
+            0x004E,
+            ErrorCodeWire::ExactSpaceUnsupported,
+            ErrorCode::ExactSpaceUnsupported,
+        ),
+    ] {
+        let category = code.category();
+        assert_eq!(category, ErrorCategory::Validation);
+        let encoded = ErrorResponse {
+            code: ErrorCodeWire::from(code) as u16,
+            category: ErrorCategoryWire::from(category) as u8,
+            message: format!("{code:?}"),
+            details: None,
+            retry_after_ms: None,
+        };
+        let decoded = round_trip_error(encoded);
+        assert_eq!(decoded.code, number);
+        assert_eq!(decoded.category, ErrorCategoryWire::Validation as u8);
+        let decoded_wire = ErrorCodeWire::try_from(decoded.code).unwrap();
+        assert_eq!(decoded_wire, wire);
+        assert_eq!(ErrorCode::from(decoded_wire), code);
+    }
+    assert_eq!(ErrorCodeWire::try_from(0x004F), Err(0x004F));
+}
+
+#[test]
 fn cardinality_violation_round_trips() {
     let original = ErrorResponse {
         code: ErrorCodeWire::CardinalityViolation as u16,
