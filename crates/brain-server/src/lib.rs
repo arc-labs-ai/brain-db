@@ -412,12 +412,6 @@ pub fn run() -> ExitCode {
         // text for the whole process, so it is sized by the memory budget's
         // embedding-cache grant undivided rather than a slice per shard.
         let embed_cache = boot_memory.granted(brain_core::CacheConsumer::EmbeddingCache);
-        tracing::info!(
-            cache_bytes = embed_cache,
-            entries = brain_embed::entries_for_bytes(embed_cache),
-            available_bytes = available,
-            "embedding cue cache sized against this machine"
-        );
         let exit = linux_main::run(cfg, embed_cache, log_handle, config_path, boot_started);
         drop(boot_memory);
         exit
@@ -782,6 +776,12 @@ mod linux_main {
                 return ExitCode::FAILURE;
             }
         };
+        tracing::info!(
+            cache_bytes = embed_cache,
+            entries = cue_cache.capacity_entries(),
+            stripes = cue_cache.stripe_count(),
+            "embedding cue cache sized against this machine"
+        );
         // Every client request is framed, decrypted and dispatched on this
         // runtime, so it is the one tier on the path of all traffic and the
         // first the resolved table spends the cores the shard executors left

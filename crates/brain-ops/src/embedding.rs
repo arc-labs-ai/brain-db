@@ -1042,6 +1042,54 @@ mod tests {
         });
     }
 
+    /// Each request resolves its embedder anew, as ENCODE does. Through a
+    /// live cue cache every resolution for one namespace and provider is one
+    /// scoped provider, so their texts still share one window and one pass
+    /// bound.
+    #[test]
+    fn per_request_scoped_providers_share_one_window() {
+        const REQUESTS: usize = 8;
+        let (batcher, release) = PausedBatcher::new(1, 100.0);
+        let inner: Arc<dyn Dispatcher> = batcher.clone();
+        let cache = brain_embed::CueCache::new(
+            64 * brain_embed::ENTRY_BYTES as u64,
+            std::num::NonZeroUsize::MIN,
+        )
+        .expect("the system random source answers");
+        let texts: Vec<String> = (0..REQUESTS)
+            .map(|serial| format!("passage {serial}"))
+            .collect();
+
+        block_on(async {
+            let first_embedder = cache.scoped("acme", &inner);
+            let mut first = Box::pin(embed_batched_reactor_safe(&first_embedder, "passage 99"));
+            assert!(futures_lite::future::poll_once(&mut first).await.is_none());
+            let embedders: Vec<Arc<dyn Dispatcher>> =
+                texts.iter().map(|_| cache.scoped("acme", &inner)).collect();
+            let mut requests: Vec<_> = texts
+                .iter()
+                .zip(&embedders)
+                .map(|(text, embedder)| Box::pin(embed_batched_reactor_safe(embedder, text)))
+                .collect();
+            for request in &mut requests {
+                assert!(futures_lite::future::poll_once(request).await.is_none());
+            }
+
+            release.send(()).expect("the first pass is waiting");
+            assert_eq!(ready_vector(&mut first).await[0], 99.0);
+            for (serial, request) in requests.iter_mut().enumerate() {
+                let vector = ready_vector(request).await;
+                assert_eq!((vector[0], vector[1]), (serial as f32, 100.0));
+            }
+            assert_eq!(
+                batcher.batches(),
+                vec![vec!["passage 99".to_owned()], texts.clone()],
+            );
+            EMBED_QUEUE.with(|queue| assert!(queue.borrow().is_empty()));
+            EMBED_BATCHES_IN_FLIGHT.with(|counts| assert!(counts.borrow().is_empty()));
+        });
+    }
+
     #[test]
     fn a_dispatcher_with_no_passes_refuses_before_queueing() {
         let (batcher, _release) = PausedBatcher::new(0, 100.0);

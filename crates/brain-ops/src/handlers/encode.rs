@@ -188,12 +188,7 @@ pub async fn handle_encode(
     );
     let session_id = SessionId::from(req.session_id);
     let kind = DEFAULT_KIND;
-    let embedder = crate::handlers::embed_credential::embedder_for_reactor_safe(
-        ctx,
-        &crate::handlers::embed_credential::caller_namespace_name(ctx),
-        ctx.executor.caller_space.into(),
-    )
-    .await?;
+    let embedder = crate::handlers::embed_credential::caller_embedder_for_reactor_safe(ctx).await?;
     let embedding_model_fp = embedder.fingerprint();
     let request_hash = encode_request_hash(
         &req,
@@ -1389,12 +1384,7 @@ async fn handle_encode_in_txn(
     // 2. Validate the txn is Active.
     ctx.validate_transaction_active(txn_id)?;
 
-    let embedder = crate::handlers::embed_credential::embedder_for_reactor_safe(
-        ctx,
-        &crate::handlers::embed_credential::caller_namespace_name(ctx),
-        ctx.executor.caller_space.into(),
-    )
-    .await?;
+    let embedder = crate::handlers::embed_credential::caller_embedder_for_reactor_safe(ctx).await?;
     let embedding_model_fp = embedder.fingerprint();
 
     // Standalone and buffered retries bind the same effective operation.

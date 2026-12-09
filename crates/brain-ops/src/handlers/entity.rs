@@ -1514,11 +1514,7 @@ async fn index_entity_embedding(ctx: &OpsContext, entity_id: EntityId, canonical
     let Some(index) = ctx.entity_vector_index.as_ref() else {
         return;
     };
-    let embedder = crate::handlers::embed_credential::embedder_for(
-        ctx,
-        &crate::handlers::embed_credential::caller_namespace_name(ctx),
-        ctx.executor.caller_space.into(),
-    );
+    let embedder = crate::handlers::embed_credential::caller_embedder_for(ctx);
     match crate::embedding::embed_reactor_safe(&embedder, canonical_name).await {
         Ok(vector) => index.insert(entity_id, &vector),
         Err(e) => tracing::warn!(
@@ -1539,11 +1535,7 @@ async fn resolve_via_embedding(
     req: &EntityResolveRequest,
     index: &Arc<dyn EntityVectorIndex>,
 ) -> Result<Option<EntityResolveResponse>, OpError> {
-    let embedder = crate::handlers::embed_credential::embedder_for(
-        ctx,
-        &crate::handlers::embed_credential::caller_namespace_name(ctx),
-        ctx.executor.caller_space.into(),
-    );
+    let embedder = crate::handlers::embed_credential::caller_embedder_for(ctx);
     let vector = crate::embedding::embed_reactor_safe(&embedder, &resolution_embed_text(req))
         .await
         .map_err(|e| OpError::Internal(format!("resolver embed: {e}")))?;

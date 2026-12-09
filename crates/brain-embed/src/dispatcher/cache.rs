@@ -17,6 +17,12 @@
 //!   rounded up to a power of two ([`stripes_for_shards`]), so shards cueing
 //!   at once mostly take different locks.
 //! - A provider error leaves no row: the next call reaches the provider again.
+//! - [`CueCache::scoped`] answers one scoped provider per namespace and
+//!   provider allocation, the same `Arc` on every call, so callers that batch
+//!   or bound concurrency by the provider's allocation see one provider. The
+//!   scoped providers are bounded ([`SCOPED_PROVIDERS_PER_STRIPE`] per
+//!   stripe), the least recently handed out dropped first, and a purge drops
+//!   its namespace's.
 //! - [`CueCache::purge_namespace`] drops every row of one namespace, operator
 //!   and tenant alike; credential registration and revocation call it.
 //! - Hits, misses, evictions and resident entries are counted by
@@ -27,6 +33,7 @@
 //! QUERY, PLAN, REASON cues, entity names, worker single embeds — and a
 //! batched call neither reads nor fills it.
 
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -167,12 +174,24 @@ struct CueRow {
 /// with one control byte per slot.
 const ENTRY_OVERHEAD_BYTES: usize = 4 * std::mem::size_of::<*const ()>() + 1;
 
+/// A row as its stripe's namespace index holds it.
+type IndexKey = (NamespaceTag, CueKey);
+
+/// Bytes the namespace index spends on one entry at most.
+///
+/// The index is a B-tree of eleven-slot nodes, each at least five slots full
+/// below the root, so one entry costs at most eleven fifths of a slot in its
+/// leaf, and the inner nodes above add less than another fifth.
+const ENTRY_INDEX_BYTES: usize = std::mem::size_of::<IndexKey>() * 12 / 5;
+
 /// Bytes one cached vector costs this process: the 32-byte key, the vector,
-/// its namespace tag and billing kind, and the LRU's per-entry bookkeeping.
-/// Published so a caller that needs an exact number of entries can ask for
-/// exactly that many bytes.
-pub const ENTRY_BYTES: usize =
-    std::mem::size_of::<CueKey>() + std::mem::size_of::<CueRow>() + ENTRY_OVERHEAD_BYTES;
+/// its namespace tag and billing kind, the LRU's per-entry bookkeeping and
+/// its namespace index slot. Published so a caller that needs an exact
+/// number of entries can ask for exactly that many bytes.
+pub const ENTRY_BYTES: usize = std::mem::size_of::<CueKey>()
+    + std::mem::size_of::<CueRow>()
+    + ENTRY_OVERHEAD_BYTES
+    + ENTRY_INDEX_BYTES;
 
 /// Entries a byte budget buys.
 ///
@@ -242,7 +261,9 @@ impl CueStats {
     /// Rows resident now, every billing kind together.
     #[must_use]
     pub const fn entries(&self) -> u64 {
-        self.by_billing[0].entries + self.by_billing[1].entries
+        self.by_billing[0]
+            .entries
+            .saturating_add(self.by_billing[1].entries)
     }
 }
 
@@ -254,11 +275,60 @@ struct BillingCounters {
     entries: AtomicU64,
 }
 
+/// One stripe: its rows in LRU order, and every row's key under its
+/// namespace, so a purge visits only the purged namespace's rows.
+struct Stripe {
+    rows: LruCache<CueKey, CueRow>,
+    /// Exactly the resident rows, as `(namespace, key)`.
+    by_namespace: BTreeSet<IndexKey>,
+}
+
+impl Stripe {
+    fn new(capacity: NonZeroUsize) -> Self {
+        Self {
+            rows: LruCache::new(capacity),
+            by_namespace: BTreeSet::new(),
+        }
+    }
+
+    /// Hold `row` under `key` as the most recently used, answering the row
+    /// it displaced: the one held under `key`, or the least recently used.
+    fn push(&mut self, key: CueKey, row: CueRow) -> Option<(CueKey, CueRow)> {
+        let displaced = self.rows.push(key, row);
+        if let Some((displaced_key, displaced_row)) = &displaced {
+            self.by_namespace
+                .remove(&(displaced_row.namespace, *displaced_key));
+        }
+        self.by_namespace.insert((row.namespace, key));
+        displaced
+    }
+
+    /// Drop every row of `namespace`, answering how many were dropped by
+    /// billing kind. Visits the namespace's rows only.
+    fn purge(&mut self, namespace: &NamespaceTag) -> [u64; 2] {
+        let first = (*namespace, [0u8; 32]);
+        let last = (*namespace, [u8::MAX; 32]);
+        let doomed: Vec<CueKey> = self
+            .by_namespace
+            .range(first..=last)
+            .map(|(_, key)| *key)
+            .collect();
+        let mut dropped = [0u64; 2];
+        for key in &doomed {
+            self.by_namespace.remove(&(*namespace, *key));
+            if let Some(row) = self.rows.pop(key) {
+                dropped[row.billing.slot()] += 1;
+            }
+        }
+        dropped
+    }
+}
+
 /// The live cache behind an enabled [`CueCache`].
 struct CueStore {
     keyer: CueKeyer,
     /// Never empty: a budget that buys no stripe builds no store.
-    stripes: Box<[Mutex<LruCache<CueKey, CueRow>>]>,
+    stripes: Box<[Mutex<Stripe>]>,
     /// The entries the stripes hold between them at most.
     capacity: usize,
     counters: [BillingCounters; 2],
@@ -269,7 +339,7 @@ impl CueStore {
         &self.counters[billing.slot()]
     }
 
-    fn stripe(&self, key: &CueKey) -> &Mutex<LruCache<CueKey, CueRow>> {
+    fn stripe(&self, key: &CueKey) -> &Mutex<Stripe> {
         &self.stripes[stripe_of(key, self.stripes.len())]
     }
 
@@ -278,7 +348,7 @@ impl CueStore {
     fn lookup(&self, key: &CueKey, billing: CueBilling) -> Option<[f32; VECTOR_DIM]> {
         let found = {
             let _span = tracing::info_span!("brain.embedder.cache_lookup").entered();
-            self.stripe(key).lock().get(key).map(|row| row.vector)
+            self.stripe(key).lock().rows.get(key).map(|row| row.vector)
         };
         let counter = match found {
             Some(_) => &self.counters(billing).hits,
@@ -289,12 +359,14 @@ impl CueStore {
     }
 
     /// Store `row` under `key`, counting the row it displaced, if any.
+    ///
+    /// A row's resident count moves under its stripe's lock, as a purge's
+    /// does, so a row is counted in before it can be counted out and the
+    /// count never falls below zero. The displaced row is counted out before
+    /// the new one is counted in, so the count never exceeds the capacity.
     fn insert(&self, key: CueKey, row: CueRow) {
-        let displaced = self.stripe(&key).lock().push(key, row);
-        self.counters(row.billing)
-            .entries
-            .fetch_add(1, Ordering::Relaxed);
-        if let Some((displaced_key, displaced_row)) = displaced {
+        let mut rows = self.stripe(&key).lock();
+        if let Some((displaced_key, displaced_row)) = rows.push(key, row) {
             let counters = self.counters(displaced_row.billing);
             counters.entries.fetch_sub(1, Ordering::Relaxed);
             // Two callers that missed on one key at once both insert it; the
@@ -303,14 +375,108 @@ impl CueStore {
                 counters.evictions.fetch_add(1, Ordering::Relaxed);
             }
         }
+        self.counters(row.billing)
+            .entries
+            .fetch_add(1, Ordering::Relaxed);
+        drop(rows);
     }
+}
+
+/// Scoped providers one view stripe holds at most.
+///
+/// A shard's tenant resolver holds at most
+/// `DEFAULT_TENANT_DISPATCHERS` (256) providers and there is one stripe per
+/// shard, so the scoped providers kept match the providers the resolvers keep.
+pub const SCOPED_PROVIDERS_PER_STRIPE: NonZeroUsize = match NonZeroUsize::new(256) {
+    Some(capacity) => capacity,
+    None => unreachable!(),
+};
+
+/// A scoped provider's name: the namespace tag and the address of the
+/// provider it wraps. The entry holding the scoped provider holds the
+/// provider too, so no other provider can occupy that address while the
+/// entry exists.
+type ViewKey = (NamespaceTag, usize);
+
+/// One stripe of scoped providers, the least recently handed out first to go.
+type ViewStripe = Mutex<LruCache<ViewKey, Arc<ScopedCues>>>;
+
+/// The scoped providers handed out, one per namespace and provider
+/// allocation. A namespace's providers all live in one stripe.
+struct ScopedViews {
+    /// Never empty: one per cue stripe.
+    stripes: Box<[ViewStripe]>,
+}
+
+impl ScopedViews {
+    fn new(count: usize) -> Self {
+        Self {
+            stripes: (0..count)
+                .map(|_| Mutex::new(LruCache::new(SCOPED_PROVIDERS_PER_STRIPE)))
+                .collect(),
+        }
+    }
+
+    fn stripe(&self, namespace: &NamespaceTag) -> &ViewStripe {
+        &self.stripes[stripe_of(namespace, self.stripes.len())]
+    }
+
+    /// The scoped provider for `inner` in `namespace`, built and kept on
+    /// first use.
+    fn get_or_build(
+        &self,
+        store: &Arc<CueStore>,
+        namespace: NamespaceTag,
+        inner: &Arc<dyn Dispatcher>,
+    ) -> Arc<ScopedCues> {
+        let key = (namespace, Arc::as_ptr(inner).cast::<()>().addr());
+        let mut views = self.stripe(&namespace).lock();
+        if let Some(view) = views.get(&key) {
+            return Arc::clone(view);
+        }
+        let view = Arc::new(ScopedCues {
+            store: Arc::clone(store),
+            namespace,
+            inner: Arc::clone(inner),
+        });
+        let displaced = views.push(key, Arc::clone(&view));
+        // A displaced provider may be the last holder of a tenant's client;
+        // it is released after the lock.
+        drop(views);
+        drop(displaced);
+        view
+    }
+
+    /// Drop every scoped provider of `namespace`.
+    fn purge(&self, namespace: &NamespaceTag) {
+        let doomed: Vec<Arc<ScopedCues>> = {
+            let mut views = self.stripe(namespace).lock();
+            let keys: Vec<ViewKey> = views
+                .iter()
+                .filter(|((tag, _), _)| tag == namespace)
+                .map(|(key, _)| *key)
+                .collect();
+            keys.iter().filter_map(|key| views.pop(key)).collect()
+        };
+        drop(doomed);
+    }
+
+    fn len(&self) -> usize {
+        self.stripes.iter().map(|stripe| stripe.lock().len()).sum()
+    }
+}
+
+/// The live cache and its scoped providers.
+struct Enabled {
+    store: Arc<CueStore>,
+    views: ScopedViews,
 }
 
 /// The process's cue cache. Every shard holds the same one.
 pub struct CueCache {
     /// `None` when the budget covers no entry: every scoped provider is the
     /// provider itself.
-    store: Option<Arc<CueStore>>,
+    enabled: Option<Enabled>,
 }
 
 /// Renders the capacity, the stripes and the resident count, never a key or
@@ -343,14 +509,17 @@ impl CueCache {
             return Ok(Self::disabled());
         };
         Ok(Self {
-            store: Some(Arc::new(CueStore {
-                keyer: CueKeyer::generate()?,
-                stripes: (0..count)
-                    .map(|_| Mutex::new(LruCache::new(per_stripe)))
-                    .collect(),
-                capacity: per_stripe.get() * count,
-                counters: Default::default(),
-            })),
+            enabled: Some(Enabled {
+                store: Arc::new(CueStore {
+                    keyer: CueKeyer::generate()?,
+                    stripes: (0..count)
+                        .map(|_| Mutex::new(Stripe::new(per_stripe)))
+                        .collect(),
+                    capacity: per_stripe.get() * count,
+                    counters: Default::default(),
+                }),
+                views: ScopedViews::new(count),
+            }),
         })
     }
 
@@ -367,26 +536,30 @@ impl CueCache {
     /// itself and every count stays zero.
     #[must_use]
     pub const fn disabled() -> Self {
-        Self { store: None }
+        Self { enabled: None }
+    }
+
+    fn store(&self) -> Option<&Arc<CueStore>> {
+        self.enabled.as_ref().map(|enabled| &enabled.store)
     }
 
     /// Entries the byte budget bought, every stripe together; zero for a
     /// disabled cache.
     #[must_use]
     pub fn capacity_entries(&self) -> usize {
-        self.store.as_ref().map_or(0, |store| store.capacity)
+        self.store().map_or(0, |store| store.capacity)
     }
 
     /// The stripes the cache is split into; zero when disabled.
     #[must_use]
     pub fn stripe_count(&self) -> usize {
-        self.store.as_ref().map_or(0, |store| store.stripes.len())
+        self.store().map_or(0, |store| store.stripes.len())
     }
 
     /// The counts by billing kind. Reads atomics only; never takes a lock.
     #[must_use]
     pub fn stats(&self) -> CueStats {
-        let Some(store) = &self.store else {
+        let Some(store) = self.store() else {
             return CueStats::default();
         };
         let mut stats = CueStats::default();
@@ -402,34 +575,41 @@ impl CueCache {
         stats
     }
 
-    /// Drop every row of `namespace`, whichever credential paid for it, and
-    /// answer how many were dropped. Other namespaces' rows stay. A scan of
-    /// the whole cache, one stripe lock at a time: credential registration
-    /// and revocation call it, never a read or a write.
+    /// Scoped providers held now, every stripe together; zero when disabled.
+    #[must_use]
+    pub fn scoped_providers(&self) -> usize {
+        self.enabled
+            .as_ref()
+            .map_or(0, |enabled| enabled.views.len())
+    }
+
+    /// Drop every row and every scoped provider of `namespace`, whichever
+    /// credential paid for it, and answer how many rows were dropped. Other
+    /// namespaces' rows stay. Takes each stripe's lock in turn and visits only
+    /// the namespace's own rows: credential registration and revocation call
+    /// it, never a read or a write.
     pub fn purge_namespace(&self, namespace: &str) -> usize {
-        let Some(store) = &self.store else {
+        let Some(Enabled { store, views }) = &self.enabled else {
             return 0;
         };
         let tag = store.keyer.namespace_tag(namespace);
+        views.purge(&tag);
         let mut purged = 0;
         for stripe in &*store.stripes {
             let mut rows = stripe.lock();
-            let doomed: Vec<CueKey> = rows
-                .iter()
-                .filter(|(_, row)| row.namespace == tag)
-                .map(|(key, _)| *key)
-                .collect();
-            for key in &doomed {
-                if let Some(row) = rows.pop(key) {
-                    store
-                        .counters(row.billing)
-                        .entries
-                        .fetch_sub(1, Ordering::Relaxed);
-                    purged += 1;
-                }
+            let dropped = rows.purge(&tag);
+            // Counted out under the stripe's lock, as the rows were counted in.
+            for billing in CueBilling::ALL {
+                let count = dropped[billing.slot()];
+                store
+                    .counters(billing)
+                    .entries
+                    .fetch_sub(count, Ordering::Relaxed);
+                purged += count;
             }
+            drop(rows);
         }
-        purged
+        usize::try_from(purged).unwrap_or(usize::MAX)
     }
 
     /// `inner`, answering single embeds and query batches for `namespace`
@@ -437,17 +617,16 @@ impl CueCache {
     ///
     /// A row is keyed on `namespace`, on `inner`'s credential identity and
     /// model fingerprint as they stand at each call, on the role and on the
-    /// text. A disabled cache returns `inner` itself.
+    /// text. Every call for one namespace and one `inner` allocation answers
+    /// the same `Arc` while it is held, so batching and concurrency bounds
+    /// keyed on the provider's allocation treat those calls as one provider;
+    /// a hit allocates nothing. A disabled cache returns `inner` itself.
     #[must_use]
-    pub fn scoped(&self, namespace: &str, inner: Arc<dyn Dispatcher>) -> Arc<dyn Dispatcher> {
-        let Some(store) = &self.store else {
-            return inner;
+    pub fn scoped(&self, namespace: &str, inner: &Arc<dyn Dispatcher>) -> Arc<dyn Dispatcher> {
+        let Some(Enabled { store, views }) = &self.enabled else {
+            return Arc::clone(inner);
         };
-        Arc::new(ScopedCues {
-            namespace: store.keyer.namespace_tag(namespace),
-            store: Arc::clone(store),
-            inner,
-        })
+        views.get_or_build(store, store.keyer.namespace_tag(namespace), inner)
     }
 }
 
@@ -703,7 +882,7 @@ mod tests {
         namespace: &str,
         inner: &Arc<D>,
     ) -> Arc<dyn Dispatcher> {
-        cache.scoped(namespace, Arc::clone(inner) as Arc<dyn Dispatcher>)
+        cache.scoped(namespace, &(Arc::clone(inner) as Arc<dyn Dispatcher>))
     }
 
     /// A shard holds the scoped provider, not the provider behind it, and
@@ -1023,7 +1202,7 @@ mod tests {
         assert_eq!(cache.capacity_entries(), 0);
         let mock = CountingMock::operator(fp(0x44));
         let inner = Arc::clone(&mock) as Arc<dyn Dispatcher>;
-        let d = cache.scoped(NS, Arc::clone(&inner));
+        let d = cache.scoped(NS, &inner);
         assert!(Arc::ptr_eq(&d, &inner), "a disabled cache wraps nothing");
         for _ in 0..3 {
             block_on(d.embed("x")).unwrap();
@@ -1198,7 +1377,7 @@ mod tests {
     #[test]
     fn a_short_query_batch_fails_and_fills_nothing() {
         let cache = cache(10);
-        let d = cache.scoped(NS, Arc::new(ShortBatch));
+        let d = cache.scoped(NS, &(Arc::new(ShortBatch) as Arc<dyn Dispatcher>));
         let err = block_on(d.embed_query_batch(&["a", "b"])).unwrap_err();
         assert!(
             matches!(
@@ -1298,8 +1477,9 @@ mod tests {
     #[test]
     fn an_entry_costs_the_key_the_vector_the_tags_and_the_links() {
         // 1024 f32s, a 32-byte namespace tag and a billing byte (padded to
-        // the vector's alignment) is what a row stores; the 32-byte key and
-        // the LRU's own bookkeeping are what holding it costs on top.
+        // the vector's alignment) is what a row stores; the 32-byte key, the
+        // LRU's own bookkeeping and the namespace index slot are what holding
+        // it costs on top.
         assert_eq!(
             std::mem::size_of::<CueRow>(),
             VECTOR_DIM * 4 + 32 + 4,
@@ -1307,7 +1487,7 @@ mod tests {
         );
         assert_eq!(
             ENTRY_BYTES,
-            32 + VECTOR_DIM * 4 + 32 + 4 + ENTRY_OVERHEAD_BYTES
+            32 + VECTOR_DIM * 4 + 32 + 4 + ENTRY_OVERHEAD_BYTES + 64 * 12 / 5
         );
     }
 
@@ -1379,6 +1559,153 @@ mod tests {
         assert_eq!(stripes_for_shards(127).get(), 128);
         let cache = CueCache::for_shards(room_for(1_000), 9).unwrap();
         assert_eq!(cache.stripe_count(), 16);
+    }
+
+    /// Every call for one namespace and one provider answers the same
+    /// scoped provider, so a caller that batches or bounds concurrency by the
+    /// provider's allocation sees one provider; another namespace or another
+    /// provider is another scoped provider.
+    #[test]
+    fn one_namespace_and_provider_share_one_scoped_provider() {
+        let cache = CueCache::new(room_for(64), NonZeroUsize::new(4).unwrap()).unwrap();
+        let operator = CountingMock::operator(fp(0x61)) as Arc<dyn Dispatcher>;
+        let tenant = CountingMock::tenant(fp(0x61), [8; 16]) as Arc<dyn Dispatcher>;
+
+        let first = cache.scoped(NS, &operator);
+        let second = cache.scoped(NS, &Arc::clone(&operator));
+        assert!(Arc::ptr_eq(&first, &second), "one namespace, one provider");
+        assert!(!Arc::ptr_eq(&first, &cache.scoped(OTHER_NS, &operator)));
+        assert!(!Arc::ptr_eq(&first, &cache.scoped(NS, &tenant)));
+        assert!(!Arc::ptr_eq(&first, &operator), "the provider is wrapped");
+        assert_eq!(cache.scoped_providers(), 3);
+    }
+
+    /// A purge drops the namespace's scoped providers with its rows; the next
+    /// call builds a fresh one, and other namespaces keep theirs.
+    #[test]
+    fn a_purge_drops_the_namespaces_scoped_providers() {
+        let cache = cache(16);
+        let operator = CountingMock::operator(fp(0x62)) as Arc<dyn Dispatcher>;
+        let before = cache.scoped(NS, &operator);
+        let other = cache.scoped(OTHER_NS, &operator);
+        cache.purge_namespace(NS);
+        assert_eq!(cache.scoped_providers(), 1);
+        assert!(!Arc::ptr_eq(&before, &cache.scoped(NS, &operator)));
+        assert!(Arc::ptr_eq(&other, &cache.scoped(OTHER_NS, &operator)));
+    }
+
+    /// The scoped providers kept are bounded per stripe, the least recently
+    /// handed out dropped first, and a dropped one releases its provider.
+    #[test]
+    fn the_scoped_providers_kept_are_bounded() {
+        let cache = cache(16);
+        let bound = SCOPED_PROVIDERS_PER_STRIPE.get();
+        let mut providers = Vec::new();
+        for i in 0..=bound {
+            let inner = CountingMock::operator(fp(0x63)) as Arc<dyn Dispatcher>;
+            drop(cache.scoped(&format!("ns-{i}"), &inner));
+            providers.push(inner);
+        }
+        assert_eq!(cache.scoped_providers(), bound);
+        assert_eq!(
+            Arc::strong_count(&providers[0]),
+            1,
+            "the least recently handed out scoped provider released its provider",
+        );
+        assert_eq!(Arc::strong_count(&providers[bound]), 2);
+    }
+
+    /// Inserts and purges racing on one namespace never show a resident
+    /// count above the rows the budget holds: neither one wrapped below zero
+    /// nor one counting a new row before its displaced one is counted out.
+    #[test]
+    fn the_resident_count_never_wraps_under_racing_purges() {
+        use std::sync::atomic::AtomicBool;
+        const CAPACITY: u64 = 64;
+        let cache = Arc::new(cache(CAPACITY));
+        let mock = CountingMock::operator(fp(0x64));
+        let done = Arc::new(AtomicBool::new(false));
+        let writers: Vec<_> = (0..4)
+            .map(|writer| {
+                let cache = Arc::clone(&cache);
+                let view = scoped(&cache, NS, &mock);
+                std::thread::spawn(move || {
+                    for i in 0..20_000 {
+                        block_on(view.embed(&format!("{writer} {}", i % 128))).unwrap();
+                    }
+                })
+            })
+            .collect();
+        let purger = {
+            let cache = Arc::clone(&cache);
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    cache.purge_namespace(NS);
+                }
+            })
+        };
+        let mut worst = 0;
+        while writers.iter().any(|writer| !writer.is_finished()) {
+            let stats = cache.stats();
+            for billing in CueBilling::ALL {
+                worst = worst.max(stats.of(billing).entries);
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        purger.join().unwrap();
+        assert!(worst <= CAPACITY, "resident count read {worst}");
+        cache.purge_namespace(NS);
+        assert_eq!(cache.stats().entries(), 0);
+    }
+
+    /// Each stripe's namespace index holds exactly its resident rows through
+    /// evictions, replacements and purges, so a purge that visits only the
+    /// index finds every row of its namespace.
+    #[test]
+    fn the_namespace_index_tracks_the_resident_rows() {
+        let cache = CueCache::new(room_for(24), NonZeroUsize::new(4).unwrap()).unwrap();
+        let mock = CountingMock::operator(fp(0x65));
+        let tenant = CountingMock::tenant(fp(0x65), [9; 16]);
+        let namespaces = ["acme", "globex", "initech"];
+        for round in 0..3 {
+            for (n, namespace) in namespaces.iter().enumerate() {
+                let operator = scoped(&cache, namespace, &mock);
+                let byo = scoped(&cache, namespace, &tenant);
+                for i in 0..10 {
+                    block_on(operator.embed(&format!("cue {round} {n} {i}"))).unwrap();
+                    block_on(byo.embed_query(&format!("cue {i}"))).unwrap();
+                }
+            }
+            cache.purge_namespace(namespaces[round]);
+            let store = cache.store().unwrap();
+            for stripe in &*store.stripes {
+                let stripe = stripe.lock();
+                let mut resident: Vec<IndexKey> = stripe
+                    .rows
+                    .iter()
+                    .map(|(key, row)| (row.namespace, *key))
+                    .collect();
+                resident.sort_unstable();
+                let indexed: Vec<IndexKey> = stripe.by_namespace.iter().copied().collect();
+                assert_eq!(indexed, resident, "round {round}");
+            }
+            let purged = store.keyer.namespace_tag(namespaces[round]);
+            assert!(store.stripes.iter().all(|stripe| stripe
+                .lock()
+                .rows
+                .iter()
+                .all(|(_, row)| row.namespace != purged)));
+            let held: u64 = store
+                .stripes
+                .iter()
+                .map(|stripe| stripe.lock().rows.len() as u64)
+                .sum();
+            assert_eq!(cache.stats().entries(), held);
+        }
     }
 
     /// A purge reaches every stripe: a namespace's rows are gone wherever

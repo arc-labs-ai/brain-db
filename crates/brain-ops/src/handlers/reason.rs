@@ -68,10 +68,8 @@ pub async fn handle_reason(
     };
     // REASON cues embed on the operator's key, cached under the caller's
     // namespace.
-    let embedder = crate::handlers::embed_credential::operator_embedder_for(
-        ctx,
-        &crate::handlers::embed_credential::caller_namespace_name(ctx),
-    );
+    let embedder =
+        crate::handlers::embed_credential::operator_embedder_in(ctx, ctx.executor.caller_namespace);
     validate_lens(ctx, req.txn_id)?;
     let prepared = prepare_query_cues(&embedder, &texts, &mut plan.budget_wall_time_ms).await?;
     let stream = match prepared {

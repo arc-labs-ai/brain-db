@@ -1196,11 +1196,7 @@ async fn gather_recall(req: &RecallRequest, ctx: &OpsContext) -> Result<RecallGa
     // operator's key whatever the no-credential policy says about writes: a
     // read refused for a missing credential would deny a tenant the memories
     // it already stored.
-    let embedder = crate::handlers::embed_credential::embedder_for(
-        ctx,
-        &crate::handlers::embed_credential::caller_namespace_name(ctx),
-        ctx.executor.caller_space.into(),
-    );
+    let embedder = crate::handlers::embed_credential::caller_embedder_for(ctx);
     // The embed stage is timed only for a traced recall; an untraced one takes
     // no clock reading.
     let cue_started = req.trace.then(Instant::now);
@@ -2930,11 +2926,7 @@ async fn overlay_txn_buffer(
         return Ok(merged);
     }
 
-    let embedder = crate::handlers::embed_credential::embedder_for(
-        ctx,
-        &crate::handlers::embed_credential::caller_namespace_name(ctx),
-        ctx.executor.caller_space.into(),
-    );
+    let embedder = crate::handlers::embed_credential::caller_embedder_for(ctx);
     let cue_vec = crate::embedding::embed_query_reactor_safe(&embedder, &req.cue_text)
         .await
         .map_err(|e| OpError::ExecError(brain_planner::ExecError::EmbedFailed(e)))?;

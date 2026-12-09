@@ -36,7 +36,9 @@ use brain_ops::embed_credential::{
     EmbedBilling, EmbedKeyProbe, EmbedProbeResult, EmbedProvider, EmbedProviderRegistry,
     NoEmbedCredentialPolicy, ProbeFuture, TenantEmbedderResolver,
 };
-use brain_ops::handlers::embed_credential::{embed_billing_for_write, embedder_for};
+use brain_ops::handlers::embed_credential::{
+    caller_embedder_for, embed_billing_for_write, embedder_for, embedder_for_reactor_safe,
+};
 use brain_ops::{dispatch, OpError, OpsContext, RequestCaller};
 use brain_planner::SharedMetadataDb;
 use brain_protocol::envelope::request::RequestBody;
@@ -1229,8 +1231,7 @@ fn per_read_resolution_costs_a_namespace_read_and_a_point_read() {
                 })));
 
         let resolve = |ctx: &OpsContext| {
-            let name = brain_ops::handlers::embed_credential::caller_namespace_name(ctx);
-            let e = embedder_for(ctx, &name, ctx.executor.caller_space.into());
+            let e = caller_embedder_for(ctx);
             e.fingerprint()
         };
 
@@ -1452,5 +1453,99 @@ fn a_refused_registration_purges_nothing() {
             1,
             "a refused registration changed no credential, so no cue is purged"
         );
+    });
+}
+
+#[test]
+fn one_namespaces_selections_share_one_scoped_provider() {
+    // ENCODE resolves its embedder per request and batches on the answer's
+    // allocation: every selection for one namespace and one provider must be
+    // that one allocation, or each request opens a window of its own.
+    brain_ops::test_support::run_in_glommio(|| async {
+        let mut fix = build_cached(VerifyOutcome::Ok, Some(HOUSE_SPACE), 16);
+        fix.ctx = fix
+            .ctx
+            .with_tenant_embedder_resolver(Some(Arc::new(OneTenantEmbedder {
+                embedder: Arc::new(ByoDispatcher {
+                    identity: [7; 16],
+                    calls: Arc::new(AtomicUsize::new(0)),
+                }),
+                namespace: NS.to_string(),
+            })));
+
+        let read = embedder_for(&fix.ctx, NS, SPACE_BASE);
+        assert!(Arc::ptr_eq(&read, &embedder_for(&fix.ctx, NS, SPACE_BASE)));
+        let write = embedder_for_reactor_safe(&fix.ctx, NS, SPACE_BASE)
+            .await
+            .expect("the tenant's embedder");
+        let again = embedder_for_reactor_safe(&fix.ctx, NS, SPACE_BASE)
+            .await
+            .expect("the tenant's embedder");
+        assert!(
+            Arc::ptr_eq(&write, &again),
+            "one write provider per namespace"
+        );
+        assert!(
+            Arc::ptr_eq(&read, &write),
+            "read and write share the tenant's"
+        );
+
+        let operator = embedder_for(&fix.ctx, "globex", SPACE_BASE);
+        assert!(Arc::ptr_eq(
+            &operator,
+            &embedder_for_reactor_safe(&fix.ctx, "globex", SPACE_BASE)
+                .await
+                .expect("the operator's embedder"),
+        ));
+        assert!(!Arc::ptr_eq(&operator, &read), "another provider");
+        assert!(
+            !Arc::ptr_eq(&operator, &embedder_for(&fix.ctx, "initech", SPACE_BASE)),
+            "another namespace on the same provider"
+        );
+    });
+}
+
+#[test]
+fn a_caller_the_registry_cannot_name_is_served_uncached() {
+    // An unnamed caller embeds under the system namespace's credential; its
+    // cues must not share the system namespace's rows.
+    brain_ops::test_support::run_in_glommio(|| async {
+        let mut fix = build_cached(VerifyOutcome::Ok, Some(HOUSE_SPACE), 16);
+        fix.ctx.executor = fix
+            .ctx
+            .executor
+            .with_caller_namespace(brain_core::NamespaceId::from(4_000_000));
+
+        let embedder = caller_embedder_for(&fix.ctx);
+        assert!(
+            Arc::ptr_eq(&embedder, &fix.ctx.executor.embedder),
+            "an unnamed caller gets the operator's embedder unscoped"
+        );
+        embedder.embed_query("who owns billing").await.unwrap();
+        caller_embedder_for(&fix.ctx)
+            .embed_query("who owns billing")
+            .await
+            .unwrap();
+        assert_eq!(fix.operator_embeds.load(Ordering::Relaxed), 2);
+        assert_eq!(fix.ctx.cue_cache.stats(), brain_embed::CueStats::default());
+
+        // A named caller on the same fixture is cached.
+        let ns_id = {
+            let rtxn = fix.metadata.read_txn().unwrap();
+            brain_metadata::namespace::namespace_lookup_by_name(&rtxn, NS)
+                .unwrap()
+                .expect("interned namespace")
+        };
+        fix.ctx.executor = fix.ctx.executor.with_caller_namespace(ns_id);
+        caller_embedder_for(&fix.ctx)
+            .embed_query("who owns billing")
+            .await
+            .unwrap();
+        caller_embedder_for(&fix.ctx)
+            .embed_query("who owns billing")
+            .await
+            .unwrap();
+        assert_eq!(fix.operator_embeds.load(Ordering::Relaxed), 3);
+        assert_eq!(fix.ctx.cue_cache.stats().entries(), 1);
     });
 }

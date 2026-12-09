@@ -171,11 +171,7 @@ pub async fn handle_query_trace(
             // none embeds on the operator's key. A plan with no semantic lane
             // resolves nothing, so a trace that will not embed takes no
             // credential read.
-            let embedder = crate::handlers::embed_credential::embedder_for(
-                ctx,
-                &crate::handlers::embed_credential::caller_namespace_name(ctx),
-                ctx.executor.caller_space.into(),
-            );
+            let embedder = crate::handlers::embed_credential::caller_embedder_for(ctx);
             Some(SemanticQuery::Vector(Box::new(
                 crate::embedding::embed_query_reactor_safe(&embedder, text)
                     .await

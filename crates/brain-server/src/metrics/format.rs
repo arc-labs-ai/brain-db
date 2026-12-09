@@ -1715,10 +1715,6 @@ fn emit_query_metrics(out: &mut String, shards: &[ShardHandle]) {
     }
 }
 
-/// Rows the read paths served in degraded form, labeled by
-/// `reason`. Process-global rather than per-shard: the projections that
-/// record it hold no shard handle, so there is no `shard` label to carry.
-/// Same read-a-global shape as [`emit_derivation_admission`].
 /// The process's embedding cue cache, by who each vector was billed to. Every
 /// shard holds the same cache, so it is read once, from the first shard. No
 /// series carries a namespace.
@@ -1790,6 +1786,10 @@ fn write_cue_cache_metrics(out: &mut String, stats: &brain_embed::CueStats) {
     }
 }
 
+/// Rows the read paths served in degraded form, labeled by
+/// `reason`. Process-global rather than per-shard: the projections that
+/// record it hold no shard handle, so there is no `shard` label to carry.
+/// Same read-a-global shape as [`emit_derivation_admission`].
 fn emit_read_degrade_metrics(out: &mut String) {
     let snap = brain_ops::metrics::read_degrade::global().snapshot();
     emit_header(
@@ -2267,7 +2267,8 @@ mod tests {
             std::num::NonZeroUsize::MIN,
         )
         .unwrap();
-        let tenant = cache.scoped("acme", std::sync::Arc::new(Byo));
+        let byo: std::sync::Arc<dyn brain_embed::Dispatcher> = std::sync::Arc::new(Byo);
+        let tenant = cache.scoped("acme", &byo);
         futures_lite::future::block_on(tenant.embed_query("cue")).unwrap();
         futures_lite::future::block_on(tenant.embed_query("cue")).unwrap();
 

@@ -106,10 +106,6 @@ struct HeldDispatcher {
     dispatcher: Arc<dyn Dispatcher>,
 }
 
-/// Names a held dispatcher by namespace and the space the credential row lives
-/// at ([`SPACE_BASE`] for the namespace-wide row).
-type DispatcherKey = (String, [u8; 16]);
-
 /// Built tenant dispatchers a shard's resolver keeps. Each entry is one
 /// credential's client; a miss costs one sealed key open and a client build,
 /// never a provider call.
@@ -119,15 +115,20 @@ pub const DEFAULT_TENANT_DISPATCHERS: NonZeroUsize = match NonZeroUsize::new(256
 };
 
 /// Held dispatchers bounded to a capacity, the least recently resolved
-/// dropped first. Lookup, insertion and removal are `O(log n)` in the
-/// capacity.
+/// dropped first. Each is named by its namespace and the space its credential
+/// row lives at ([`SPACE_BASE`] for the namespace-wide row). Lookup,
+/// insertion and removal are `O(log n)` in the capacity, and a lookup or
+/// removal by a borrowed namespace allocates nothing.
 struct DispatcherLru {
     capacity: NonZeroUsize,
-    /// Each held dispatcher with the tick it was last resolved at.
-    entries: HashMap<DispatcherKey, (HeldDispatcher, u64)>,
-    /// Every entry's key under its last-resolved tick; the first is the
+    /// Each namespace's held dispatchers by scope, with the tick each was
+    /// last resolved at.
+    entries: HashMap<String, HashMap<[u8; 16], (HeldDispatcher, u64)>>,
+    /// Every entry's name under its last-resolved tick; the first is the
     /// least recently resolved.
-    recency: BTreeMap<u64, DispatcherKey>,
+    recency: BTreeMap<u64, (String, [u8; 16])>,
+    /// Held dispatchers, every namespace together.
+    len: usize,
     clock: u64,
 }
 
@@ -137,58 +138,89 @@ impl DispatcherLru {
             capacity,
             entries: HashMap::new(),
             recency: BTreeMap::new(),
+            len: 0,
             clock: 0,
         }
     }
 
-    fn len(&self) -> usize {
-        self.entries.len()
+    const fn len(&self) -> usize {
+        self.len
     }
 
-    /// The dispatcher held under `key`, now the most recently resolved.
-    fn get(&mut self, key: &DispatcherKey) -> Option<&HeldDispatcher> {
-        let (held, used) = self.entries.get_mut(key)?;
-        let owned = self
+    /// The dispatcher held for `namespace` at `scope`, now the most recently
+    /// resolved.
+    fn get(&mut self, namespace: &str, scope: [u8; 16]) -> Option<&HeldDispatcher> {
+        let (held, used) = self.entries.get_mut(namespace)?.get_mut(&scope)?;
+        let name = self
             .recency
             .remove(used)
             .expect("invariant: every entry holds its recency slot");
         self.clock += 1;
         *used = self.clock;
-        self.recency.insert(self.clock, owned);
+        self.recency.insert(self.clock, name);
         Some(held)
     }
 
-    /// Drop the dispatcher held under `key`, answering it.
-    fn remove(&mut self, key: &DispatcherKey) -> Option<HeldDispatcher> {
-        let (held, used) = self.entries.remove(key)?;
+    /// Drop the dispatcher held for `namespace` at `scope`, answering it.
+    fn remove(&mut self, namespace: &str, scope: [u8; 16]) -> Option<HeldDispatcher> {
+        let scopes = self.entries.get_mut(namespace)?;
+        let (held, used) = scopes.remove(&scope)?;
+        if scopes.is_empty() {
+            self.entries.remove(namespace);
+        }
         self.recency.remove(&used);
+        self.len -= 1;
         Some(held)
     }
 
-    /// Hold `held` under `key` as the most recently resolved, replacing what
-    /// that key held; answers the dispatchers this displaced, the replaced one
-    /// or the least recently resolved one dropped to make room.
-    fn insert(&mut self, key: DispatcherKey, held: HeldDispatcher) -> Option<HeldDispatcher> {
-        if let Some(replaced) = self.remove(&key) {
-            self.push(key, held);
+    /// Hold `held` for `namespace` at `scope` as the most recently resolved,
+    /// replacing what that name held; answers the dispatcher this displaced,
+    /// the replaced one or the least recently resolved one dropped to make
+    /// room.
+    fn insert(
+        &mut self,
+        namespace: &str,
+        scope: [u8; 16],
+        held: HeldDispatcher,
+    ) -> Option<HeldDispatcher> {
+        if let Some(replaced) = self.remove(namespace, scope) {
+            self.push(namespace, scope, held);
             return Some(replaced);
         }
-        let evicted = if self.entries.len() >= self.capacity.get() {
+        let evicted = if self.len >= self.capacity.get() {
             self.recency
                 .pop_first()
-                .and_then(|(_, oldest)| self.entries.remove(&oldest))
-                .map(|(dropped, _)| dropped)
+                .and_then(|(_, (oldest, oldest_scope))| {
+                    let scopes = self.entries.get_mut(oldest.as_str())?;
+                    let dropped = scopes.remove(&oldest_scope);
+                    if scopes.is_empty() {
+                        self.entries.remove(oldest.as_str());
+                    }
+                    dropped
+                })
+                .map(|(dropped, _)| {
+                    self.len -= 1;
+                    dropped
+                })
         } else {
             None
         };
-        self.push(key, held);
+        self.push(namespace, scope, held);
         evicted
     }
 
-    fn push(&mut self, key: DispatcherKey, held: HeldDispatcher) {
+    fn push(&mut self, namespace: &str, scope: [u8; 16], held: HeldDispatcher) {
         self.clock += 1;
-        self.recency.insert(self.clock, key.clone());
-        self.entries.insert(key, (held, self.clock));
+        self.recency
+            .insert(self.clock, (namespace.to_owned(), scope));
+        let entry = (held, self.clock);
+        if let Some(scopes) = self.entries.get_mut(namespace) {
+            scopes.insert(scope, entry);
+        } else {
+            self.entries
+                .insert(namespace.to_owned(), HashMap::from([(scope, entry)]));
+        }
+        self.len += 1;
     }
 }
 
@@ -393,17 +425,16 @@ impl TenantEmbedderResolver for StoreTenantEmbedderResolver {
             .map_err(TenantEmbedderResolutionError::CredentialLookup)?;
         {
             let mut held = self.dispatchers.lock();
-            let at = |scope: [u8; 16]| (namespace.to_owned(), scope);
             match &resolved {
                 None => {
-                    held.remove(&at(space));
-                    held.remove(&at(SPACE_BASE));
+                    held.remove(namespace, space);
+                    held.remove(namespace, SPACE_BASE);
                 }
                 Some(status) => {
                     if status.space != space {
-                        held.remove(&at(space));
+                        held.remove(namespace, space);
                     }
-                    if let Some(found) = held.get(&at(status.space)) {
+                    if let Some(found) = held.get(namespace, status.space) {
                         if found.status == *status {
                             return Ok(Some(found.dispatcher.clone()));
                         }
@@ -416,7 +447,8 @@ impl TenantEmbedderResolver for StoreTenantEmbedderResolver {
         };
         let dispatcher = self.build(namespace, space, &status)?;
         let displaced = self.dispatchers.lock().insert(
-            (namespace.to_owned(), status.space),
+            namespace,
+            status.space,
             HeldDispatcher {
                 status,
                 dispatcher: dispatcher.clone(),
@@ -1145,7 +1177,7 @@ mod tests {
             .embedder_for(namespace, space)
             .expect("tenant resolution")
             .expect("the tenant embedder");
-        let scoped = cache.scoped(namespace, dispatcher);
+        let scoped = cache.scoped(namespace, &dispatcher);
         let vector = futures_lite::future::block_on(scoped.embed_query("who owns billing"))
             .expect("the scripted endpoint answers");
         assert_eq!(vector[0], 1.0);
@@ -1455,7 +1487,7 @@ mod tests {
         let operator_embedder = Arc::new(OperatorEmbedder {
             calls: std::sync::atomic::AtomicU64::new(0),
         });
-        let operator = cue_cache.scoped(NS, operator_embedder.clone() as Arc<dyn Dispatcher>);
+        let operator = cue_cache.scoped(NS, &(operator_embedder.clone() as Arc<dyn Dispatcher>));
         let resolver = resolver_over(access, &transport, 4);
 
         futures_lite::future::block_on(operator.embed_query("who owns billing"))
