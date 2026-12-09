@@ -2604,6 +2604,28 @@ fn corpus() -> Vec<Case> {
         cases.push(resp_case(name, ResponseBody::Error(err.clone()), &err));
     }
 
+    for (name, code, message) in [
+        (
+            "resp_error_space_required",
+            ErrorCode::SpaceRequired,
+            "request requires a space",
+        ),
+        (
+            "resp_error_exact_space_unsupported",
+            ErrorCode::ExactSpaceUnsupported,
+            "command not supported on an exact space",
+        ),
+    ] {
+        let err = ErrorResponse {
+            code: ErrorCodeWire::from(code) as u16,
+            category: ErrorCategoryWire::from(code.category()) as u8,
+            message: message.into(),
+            details: None,
+            retry_after_ms: None,
+        };
+        cases.push(resp_case(name, ResponseBody::Error(err.clone()), &err));
+    }
+
     // Dedicated ActAsDenied case: a per-request-identity denial, distinct
     // from the generic PermissionDenied authorization error above.
     let act_as_denied = ErrorResponse {
