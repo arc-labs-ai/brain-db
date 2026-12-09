@@ -36,9 +36,9 @@
 //!
 //! The embedders this module selects answer single embeds from the process's
 //! cue cache, keyed on the namespace, space and credential the embedder bills
-//! to. Registering or revoking a credential purges every cached cue of the
-//! namespace, so no vector embedded under the previous credential is served
-//! after the change.
+//! to. Registering or revoking a credential invalidates the cache generation
+//! before purging the namespace's cues. After the purge, earlier views cannot
+//! read or refill cue rows.
 
 use brain_metadata::llm_credential::{CredentialStatus, CredentialWrite, LlmCredentialError};
 use brain_metadata::tables::llm_credential::{CredentialPurpose, ProviderKind};
@@ -414,9 +414,10 @@ fn read_embedder(
     cue_scope: Option<&str>,
     space: [u8; 16],
 ) -> std::sync::Arc<dyn brain_embed::Dispatcher> {
+    let epoch = cue_scope.and_then(|namespace| ctx.cue_cache.epoch(namespace));
     if let Some(resolver) = ctx.tenant_embedder_resolver.as_deref() {
         match resolver.embedder_for(namespace, space) {
-            Ok(Some(dispatcher)) => return scoped(ctx, cue_scope, space, &dispatcher),
+            Ok(Some(dispatcher)) => return ctx.cue_cache.scoped_at(space, &dispatcher, epoch),
             Ok(None) => {}
             Err(error) => tracing::warn!(
                 target: "brain_ops::embed_credential",
@@ -426,7 +427,8 @@ fn read_embedder(
             ),
         }
     }
-    scoped(ctx, cue_scope, space, &ctx.executor.embedder)
+    ctx.cue_cache
+        .scoped_at(space, &ctx.executor.embedder, epoch)
 }
 
 /// The operator's embedder, scoped in the cue cache to the namespace `id`
@@ -505,10 +507,14 @@ async fn write_embedder(
     cue_scope: Option<&str>,
     space: [u8; 16],
 ) -> Result<std::sync::Arc<dyn brain_embed::Dispatcher>, OpError> {
+    let epoch = cue_scope.and_then(|namespace| ctx.cue_cache.epoch(namespace));
     let resolved = if let Some(resolver) = ctx.tenant_embedder_resolver.clone() {
         let scope_namespace = namespace.to_owned();
+        let span = tracing::Span::current();
         glommio::executor()
-            .spawn_blocking(move || resolver.embedder_for(&scope_namespace, space))
+            .spawn_blocking(move || {
+                span.in_scope(|| resolver.embedder_for(&scope_namespace, space))
+            })
             .await
             .map_err(|error| {
                 tracing::warn!(
@@ -525,9 +531,11 @@ async fn write_embedder(
         None
     };
     match (resolved, ctx.no_embed_credential_policy) {
-        (Some(dispatcher), _) => Ok(scoped(ctx, cue_scope, space, &dispatcher)),
+        (Some(dispatcher), _) => Ok(ctx.cue_cache.scoped_at(space, &dispatcher, epoch)),
         (None, NoEmbedCredentialPolicy::FallbackToOperator) => {
-            Ok(scoped(ctx, cue_scope, space, &ctx.executor.embedder))
+            Ok(ctx
+                .cue_cache
+                .scoped_at(space, &ctx.executor.embedder, epoch))
         }
         (None, NoEmbedCredentialPolicy::RefuseWrite) => Err(missing_embed_credential(namespace)),
     }

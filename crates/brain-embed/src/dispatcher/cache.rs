@@ -38,8 +38,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 
 use lru::LruCache;
 use parking_lot::Mutex;
@@ -441,10 +441,20 @@ impl CueStore {
 
     /// The row's vector, promoted to most recently used in its stripe, or
     /// `None`. Counts the hit or the miss under `billing`.
-    fn lookup(&self, key: &CueKey, billing: CueBilling) -> Option<[f32; VECTOR_DIM]> {
+    fn lookup(
+        &self,
+        key: &CueKey,
+        billing: CueBilling,
+        epoch: &CueEpoch,
+    ) -> Option<[f32; VECTOR_DIM]> {
         let found = {
             let _span = tracing::info_span!("brain.embedder.cache_lookup").entered();
-            self.stripe(key).lock().rows.get(key).map(|row| row.vector)
+            let mut stripe = self.stripe(key).lock();
+            if epoch.is_live() {
+                stripe.rows.get(key).map(|row| row.vector)
+            } else {
+                None
+            }
         };
         let counter = match found {
             Some(_) => &self.counters(billing).hits,
@@ -461,11 +471,15 @@ impl CueStore {
         namespace: NamespaceTag,
         billing: CueBilling,
         vector: [f32; VECTOR_DIM],
+        epoch: &CueEpoch,
     ) {
         let Some(mut admission) = self.residency.acquire(namespace) else {
             return;
         };
         let mut stripe = self.stripe(&key).lock();
+        if !epoch.is_live() {
+            return;
+        }
         if let Some(row) = stripe.rows.get_mut(&key) {
             row.vector = vector;
             return;
@@ -520,72 +534,111 @@ pub const SCOPED_PROVIDERS_PER_STRIPE: NonZeroUsize = match NonZeroUsize::new(25
 type ViewKey = (NamespaceTag, [u8; 16], usize);
 
 /// One stripe of scoped providers, the least recently handed out first to go.
-type ViewStripe = Mutex<LruCache<ViewKey, Arc<ScopedCues>>>;
+struct ViewStripe {
+    views: LruCache<ViewKey, Arc<ScopedCues>>,
+    epochs: LruCache<NamespaceTag, Arc<AtomicBool>>,
+}
+
+/// The namespace cache generation captured before credential resolution.
+pub struct CueEpoch {
+    namespace: NamespaceTag,
+    live: Weak<AtomicBool>,
+}
+
+impl CueEpoch {
+    fn is_live(&self) -> bool {
+        self.live
+            .upgrade()
+            .is_some_and(|live| live.load(Ordering::Acquire))
+    }
+}
 
 /// The scoped providers handed out, one per namespace, space and provider
 /// allocation. A namespace's providers all live in one stripe.
 struct ScopedViews {
     /// Never empty: one per cue stripe.
-    stripes: Box<[ViewStripe]>,
+    stripes: Box<[Mutex<ViewStripe>]>,
 }
 
 impl ScopedViews {
     fn new(count: usize) -> Self {
         Self {
             stripes: (0..count)
-                .map(|_| Mutex::new(LruCache::new(SCOPED_PROVIDERS_PER_STRIPE)))
+                .map(|_| {
+                    Mutex::new(ViewStripe {
+                        views: LruCache::new(SCOPED_PROVIDERS_PER_STRIPE),
+                        epochs: LruCache::new(SCOPED_PROVIDERS_PER_STRIPE),
+                    })
+                })
                 .collect(),
         }
     }
 
-    fn stripe(&self, namespace: &NamespaceTag) -> &ViewStripe {
+    fn stripe(&self, namespace: &NamespaceTag) -> &Mutex<ViewStripe> {
         &self.stripes[stripe_of(namespace, self.stripes.len())]
     }
 
-    /// The scoped provider for `inner` in `(namespace, space)`, built and kept on
-    /// first use.
+    fn epoch(&self, namespace: NamespaceTag) -> CueEpoch {
+        let mut stripe = self.stripe(&namespace).lock();
+        if let Some(live) = stripe.epochs.get(&namespace) {
+            return CueEpoch {
+                namespace,
+                live: Arc::downgrade(live),
+            };
+        }
+        let live = Arc::new(AtomicBool::new(true));
+        let epoch = CueEpoch {
+            namespace,
+            live: Arc::downgrade(&live),
+        };
+        if let Some((_, displaced)) = stripe.epochs.push(namespace, live) {
+            displaced.store(false, Ordering::Release);
+        }
+        epoch
+    }
+
     fn get_or_build(
         &self,
         store: &Arc<CueStore>,
-        namespace: NamespaceTag,
         space: [u8; 16],
         inner: &Arc<dyn Dispatcher>,
-    ) -> Arc<ScopedCues> {
-        let key = (namespace, space, Arc::as_ptr(inner).cast::<()>().addr());
-        let mut views = self.stripe(&namespace).lock();
-        if let Some(view) = views.get(&key) {
-            return Arc::clone(view);
+        epoch: CueEpoch,
+    ) -> Arc<dyn Dispatcher> {
+        let key = (
+            epoch.namespace,
+            space,
+            Arc::as_ptr(inner).cast::<()>().addr(),
+        );
+        let mut stripe = self.stripe(&epoch.namespace).lock();
+        if !stripe
+            .epochs
+            .peek(&epoch.namespace)
+            .is_some_and(|live| std::ptr::eq(epoch.live.as_ptr(), Arc::as_ptr(live)))
+        {
+            return Arc::clone(inner);
+        }
+        if let Some(view) = stripe.views.get(&key) {
+            if view.epoch.live.ptr_eq(&epoch.live) {
+                return Arc::clone(view) as Arc<dyn Dispatcher>;
+            }
         }
         let view = Arc::new(ScopedCues {
             store: Arc::clone(store),
-            namespace,
             space,
             inner: Arc::clone(inner),
+            epoch,
         });
-        let displaced = views.push(key, Arc::clone(&view));
-        // A displaced provider may be the last holder of a tenant's client;
-        // it is released after the lock.
-        drop(views);
+        let displaced = stripe.views.push(key, Arc::clone(&view));
+        drop(stripe);
         drop(displaced);
         view
     }
 
-    /// Drop every scoped provider of `namespace`.
-    fn purge(&self, namespace: &NamespaceTag) {
-        let doomed: Vec<Arc<ScopedCues>> = {
-            let mut views = self.stripe(namespace).lock();
-            let keys: Vec<ViewKey> = views
-                .iter()
-                .filter(|((tag, _, _), _)| tag == namespace)
-                .map(|(key, _)| *key)
-                .collect();
-            keys.iter().filter_map(|key| views.pop(key)).collect()
-        };
-        drop(doomed);
-    }
-
     fn len(&self) -> usize {
-        self.stripes.iter().map(|stripe| stripe.lock().len()).sum()
+        self.stripes
+            .iter()
+            .map(|stripe| stripe.lock().views.len())
+            .sum()
     }
 }
 
@@ -707,7 +760,7 @@ impl CueCache {
             .map_or(0, |enabled| enabled.views.len())
     }
 
-    /// Drop every row and every scoped provider of `namespace`, whichever
+    /// Revoke the namespace epoch, then drop every row and scoped provider, whichever
     /// credential paid for it, and answer how many rows were dropped. Other
     /// namespaces' rows stay. Takes each stripe's lock in turn and visits only
     /// the namespace's own rows: credential registration and revocation call
@@ -717,7 +770,20 @@ impl CueCache {
             return 0;
         };
         let tag = store.keyer.namespace_tag(namespace);
-        views.purge(&tag);
+        let mut view_stripe = views.stripe(&tag).lock();
+        if let Some(live) = view_stripe.epochs.pop(&tag) {
+            live.store(false, Ordering::Release);
+        }
+        let keys: Vec<_> = view_stripe
+            .views
+            .iter()
+            .filter(|((namespace, _, _), _)| *namespace == tag)
+            .map(|(key, _)| *key)
+            .collect();
+        let dropped_views: Vec<_> = keys
+            .iter()
+            .filter_map(|key| view_stripe.views.pop(key))
+            .collect();
         let mut purged = 0;
         for stripe in &*store.stripes {
             let mut rows = stripe.lock();
@@ -733,6 +799,8 @@ impl CueCache {
             }
             drop(rows);
         }
+        drop(view_stripe);
+        drop(dropped_views);
         store.residency.prune(&tag);
         usize::try_from(purged).unwrap_or(usize::MAX)
     }
@@ -753,10 +821,30 @@ impl CueCache {
         space: [u8; 16],
         inner: &Arc<dyn Dispatcher>,
     ) -> Arc<dyn Dispatcher> {
-        let Some(Enabled { store, views }) = &self.enabled else {
-            return Arc::clone(inner);
-        };
-        views.get_or_build(store, store.keyer.namespace_tag(namespace), space, inner)
+        self.scoped_at(space, inner, self.epoch(namespace))
+    }
+
+    /// Capture the cache generation before choosing a namespace credential.
+    #[must_use]
+    pub fn epoch(&self, namespace: &str) -> Option<CueEpoch> {
+        let Enabled { store, views } = self.enabled.as_ref()?;
+        Some(views.epoch(store.keyer.namespace_tag(namespace)))
+    }
+
+    /// Scope a resolved provider only while its captured generation is live.
+    #[must_use]
+    pub fn scoped_at(
+        &self,
+        space: [u8; 16],
+        inner: &Arc<dyn Dispatcher>,
+        epoch: Option<CueEpoch>,
+    ) -> Arc<dyn Dispatcher> {
+        match (&self.enabled, epoch) {
+            (Some(Enabled { store, views }), Some(epoch)) => {
+                views.get_or_build(store, space, inner, epoch)
+            }
+            _ => Arc::clone(inner),
+        }
     }
 }
 
@@ -764,7 +852,7 @@ impl CueCache {
 /// through the cue cache.
 struct ScopedCues {
     store: Arc<CueStore>,
-    namespace: NamespaceTag,
+    epoch: CueEpoch,
     space: [u8; 16],
     inner: Arc<dyn Dispatcher>,
 }
@@ -798,18 +886,19 @@ impl ScopedCues {
                 let credential = self.inner.credential_identity();
                 let billing = CueBilling::of(credential);
                 let key = self.store.keyer.key(
-                    &self.namespace,
+                    &self.epoch.namespace,
                     self.space,
                     credential,
                     self.inner.fingerprint(),
                     role,
                     text,
                 );
-                if let Some(vector) = self.store.lookup(&key, billing) {
+                if let Some(vector) = self.store.lookup(&key, billing, &self.epoch) {
                     return Ok(vector);
                 }
                 let vector = self.dispatch(role, text).await?;
-                self.store.insert(key, self.namespace, billing, vector);
+                self.store
+                    .insert(key, self.epoch.namespace, billing, vector, &self.epoch);
                 Ok(vector)
             }
             .instrument(span),
@@ -844,7 +933,7 @@ impl Dispatcher for ScopedCues {
                     .iter()
                     .map(|text| {
                         self.store.keyer.key(
-                            &self.namespace,
+                            &self.epoch.namespace,
                             self.space,
                             credential,
                             fingerprint,
@@ -855,7 +944,7 @@ impl Dispatcher for ScopedCues {
                     .collect();
                 let mut vectors: Vec<Option<[f32; VECTOR_DIM]>> = keys
                     .iter()
-                    .map(|key| self.store.lookup(key, billing))
+                    .map(|key| self.store.lookup(key, billing, &self.epoch))
                     .collect();
                 let missing: Vec<usize> = (0..texts.len())
                     .filter(|&index| vectors[index].is_none())
@@ -871,8 +960,13 @@ impl Dispatcher for ScopedCues {
                         });
                     }
                     for (index, vector) in missing.into_iter().zip(fresh) {
-                        self.store
-                            .insert(keys[index], self.namespace, billing, vector);
+                        self.store.insert(
+                            keys[index],
+                            self.epoch.namespace,
+                            billing,
+                            vector,
+                            &self.epoch,
+                        );
                         vectors[index] = Some(vector);
                     }
                 }
@@ -1215,6 +1309,77 @@ mod tests {
         assert_eq!(stats.of(CueBilling::Byo).entries, 1);
         assert_eq!(stats.of(CueBilling::Byo).evictions, 0);
         assert_eq!(stats.entries(), 2);
+    }
+
+    #[test]
+    fn revoked_view_cannot_reinsert() {
+        struct ParkedProvider {
+            ready: AtomicBool,
+        }
+
+        impl Dispatcher for ParkedProvider {
+            fn embed<'a>(&'a self, _text: &'a str) -> EmbedFuture<'a> {
+                Box::pin(std::future::poll_fn(|_| {
+                    if self.ready.load(Ordering::Relaxed) {
+                        std::task::Poll::Ready(Ok([1.0; VECTOR_DIM]))
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                }))
+            }
+
+            fn embed_batch<'a>(&'a self, _texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+                unreachable!("this fixture dispatches a single cue")
+            }
+
+            fn query_prefix(&self) -> &str {
+                ""
+            }
+
+            fn credential_identity(&self) -> Option<[u8; 16]> {
+                Some(fp(0x62))
+            }
+
+            fn fingerprint(&self) -> [u8; 16] {
+                fp(0x61)
+            }
+        }
+
+        let cache = cache(10);
+        let provider = Arc::new(ParkedProvider {
+            ready: AtomicBool::new(true),
+        });
+        let inner = Arc::clone(&provider) as Arc<dyn Dispatcher>;
+        let old = cache.scoped(NS, SPACE, &inner);
+        assert_eq!(
+            block_on(old.embed("resident cue")).unwrap(),
+            [1.0; VECTOR_DIM]
+        );
+
+        provider.ready.store(false, Ordering::Relaxed);
+        let mut parked = old.embed("parked cue");
+        assert!(block_on(futures_lite::future::poll_once(&mut parked)).is_none());
+
+        let pending_resolution = cache.epoch(NS);
+        assert_eq!(cache.purge_namespace(NS), 1);
+        let late_view = cache.scoped_at(SPACE, &inner, pending_resolution);
+        assert!(Arc::ptr_eq(&late_view, &inner));
+        assert_eq!(cache.scoped_providers(), 0);
+
+        provider.ready.store(true, Ordering::Relaxed);
+        assert_eq!(block_on(parked).unwrap(), [1.0; VECTOR_DIM]);
+        assert_eq!(cache.stats().entries(), 0, "revoked view reinserted a row");
+
+        let fresh_provider = CountingMock::tenant(fp(0x61), fp(0x62));
+        let fresh = scoped(&cache, NS, &fresh_provider);
+        assert_eq!(
+            block_on(fresh.embed("parked cue")).unwrap(),
+            fresh_provider.vector_for("parked cue")
+        );
+        assert_eq!(fresh_provider.calls(), 1);
+        provider.ready.store(false, Ordering::Relaxed);
+        let mut old_query = old.embed("parked cue");
+        assert!(block_on(futures_lite::future::poll_once(&mut old_query)).is_none());
     }
 
     /// Purging a namespace drops its operator and tenant rows and leaves every

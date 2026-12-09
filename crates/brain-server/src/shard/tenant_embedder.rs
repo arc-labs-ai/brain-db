@@ -419,12 +419,12 @@ impl TenantEmbedderResolver for StoreTenantEmbedderResolver {
         namespace: &str,
         space: [u8; 16],
     ) -> Result<Option<Arc<dyn Dispatcher>>, TenantEmbedderResolutionError> {
-        let resolved = self
-            .credentials
-            .resolve(namespace, space, CredentialPurpose::Embedding)
-            .map_err(TenantEmbedderResolutionError::CredentialLookup)?;
-        {
+        let resolved = {
             let mut held = self.dispatchers.lock();
+            let resolved = self
+                .credentials
+                .resolve(namespace, space, CredentialPurpose::Embedding)
+                .map_err(TenantEmbedderResolutionError::CredentialLookup)?;
             match &resolved {
                 None => {
                     held.remove(namespace, space);
@@ -439,14 +439,29 @@ impl TenantEmbedderResolver for StoreTenantEmbedderResolver {
                             return Ok(Some(found.dispatcher.clone()));
                         }
                     }
+                    held.remove(namespace, status.space);
                 }
             }
-        }
+            resolved
+        };
         let Some(status) = resolved else {
             return Ok(None);
         };
         let dispatcher = self.build(namespace, space, &status)?;
-        let displaced = self.dispatchers.lock().insert(
+        let mut held = self.dispatchers.lock();
+        let current = self
+            .credentials
+            .resolve(namespace, space, CredentialPurpose::Embedding)
+            .map_err(TenantEmbedderResolutionError::CredentialLookup)?;
+        if current.as_ref() != Some(&status) {
+            return Err(TenantEmbedderResolutionError::CredentialChanged);
+        }
+        if let Some(found) = held.get(namespace, status.space) {
+            if found.status == status {
+                return Ok(Some(Arc::clone(&found.dispatcher)));
+            }
+        }
+        let displaced = held.insert(
             namespace,
             status.space,
             HeldDispatcher {
@@ -456,6 +471,7 @@ impl TenantEmbedderResolver for StoreTenantEmbedderResolver {
         );
         // The map's reference is released after the lock; a request still
         // holding the displaced dispatcher keeps it alive.
+        drop(held);
         drop(displaced);
         Ok(Some(dispatcher))
     }
