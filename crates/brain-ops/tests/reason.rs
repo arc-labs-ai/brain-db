@@ -1,5 +1,11 @@
-//! Integration tests for `handle_reason`. Edges are inserted via
-//! wire LINK.
+//! REASON handler output tests for a published space.
+
+#[path = "support/plan_reason_space.rs"]
+#[allow(dead_code)]
+mod plan_reason_space;
+#[path = "support/published_space.rs"]
+#[allow(dead_code)]
+mod published_space;
 
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -7,26 +13,24 @@ use std::sync::{
 };
 
 use brain_core::{
-    EdgeKind, Entity, EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId,
-    MemoryKind, NamespaceId, SessionId, SpaceId, Statement, StatementKind, StatementObject,
-    StatementValue, SubjectRef,
+    EdgeKind, EdgeKindRef, Entity, EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId,
+    MemoryId, MemoryKind, NodeRef, SessionId, Statement, StatementKind, StatementObject,
+    StatementValue, SubjectRef, TrustTier,
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
+use brain_metadata::tables::edge::{
+    client_edge_data, link, zero_disambiguator, EDGES_REVERSE_TABLE, EDGES_TABLE,
+};
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::MetadataDb;
-use brain_metadata::RowScope;
-use brain_ops::handlers::limits::REASONING_TEXT_MAX_BYTES;
+use brain_ops::handlers::{limits::REASONING_TEXT_MAX_BYTES, reason::handle_reason};
 use brain_ops::test_support::run_in_glommio;
-use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext};
-use brain_planner::SharedMetadataDb;
-use brain_protocol::envelope::request::{
-    EdgeKindWire, LinkRequest, ObservationInput, ReasonRequest, RequestBody,
-};
+use brain_ops::{ErrorCode, OpError, OpsContext, RequestCaller};
+use brain_protocol::envelope::request::{ObservationInput, ReasonRequest};
 use brain_protocol::envelope::response::{
-    InferenceKind, ReasonResponseFrame, ReasonStatus as WireReasonStatus, ResponseBody,
+    InferenceKind, ReasonResponseFrame, ReasonStatus as WireReasonStatus,
 };
-use uuid::Uuid;
+
+use plan_reason_space::{PlanReasonSpace, VECTOR};
 
 // ---------------------------------------------------------------------------
 // Dispatcher.
@@ -73,114 +77,89 @@ impl Dispatcher for CountingDispatcher {
 // ---------------------------------------------------------------------------
 
 struct Fixture {
-    ctx: OpsContext,
+    space: PlanReasonSpace,
+    caller: RequestCaller,
     ids: Vec<MemoryId>,
-    _tempdir: tempfile::TempDir,
 }
 
-fn make_id(i: u64) -> MemoryId {
-    let mut b = [0u8; 16];
-    b[0..8].copy_from_slice(&i.to_be_bytes());
-    MemoryId::from_be_bytes(b)
+impl Fixture {
+    fn context(&self) -> &OpsContext {
+        self.space.space().context_for(self.caller.space_id)
+    }
 }
 
-async fn build_fixture(n_memories: usize, edges: &[(usize, EdgeKind, usize)]) -> Fixture {
-    build_fixture_with_dispatcher(n_memories, edges, Arc::new(NopDispatcher)).await
+fn build_fixture(n_memories: usize, edges: &[(usize, EdgeKind, usize)]) -> Fixture {
+    build_fixture_with_dispatcher(n_memories, edges, Arc::new(NopDispatcher))
 }
 
-async fn build_fixture_with_dispatcher(
+fn build_fixture_with_dispatcher(
     n_memories: usize,
     edges: &[(usize, EdgeKind, usize)],
     dispatcher: Arc<dyn Dispatcher>,
 ) -> Fixture {
-    let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata = MetadataDb::open(&db_path).unwrap();
+    let space = PlanReasonSpace::new(dispatcher);
+    let published = space.space();
+    let space_id = published.space("reasoning");
+    let caller = published.caller(space_id, u32::MAX);
+    let ctx = published.context_for(caller.space_id);
+    let session = SessionId(42);
 
-    let space = SpaceId(Uuid::nil());
+    // REASON's semantic vectors come from the published generation. The
+    // pre-M2 handler still reads evidence rows, text and edges from tenant metadata.
+    let tenant = ctx.executor.tenant_store().unwrap();
+    let txn = tenant.write_txn().unwrap();
     let mut ids = Vec::with_capacity(n_memories);
-
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let metadata: SharedMetadataDb = Arc::new(metadata);
-    let executor = brain_ops::test_support::keyed_executor_for_tests(
-        dispatcher,
-        shared,
-        hnsw_writer,
-        metadata.clone(),
-        tempdir.path(),
-    );
-    let ctx = brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor);
-    // Seed the memory rows the caller actually owns, into the store its
-    // writes land in. A row stamped with another namespace is walled out of
-    // its own caller's reads (`memory_in_caller_scope`), and a row in the
-    // shard store is in a file the read path never opens.
-    let (caller_ns, tenant) = brain_ops::test_support::default_tenant(&ctx);
-    let wtxn = tenant.write_txn().unwrap();
+    for i in 0..n_memories {
+        let text = format!("reason fixture memory {i}");
+        let id = published.seed_memory(space_id, &text, MemoryKind::Episodic, session, &VECTOR);
+        ids.push(id);
+        let meta = MemoryMetadata::new_active(
+            id,
+            published.namespace(),
+            space_id,
+            session,
+            id.slot(),
+            1,
+            None,
+            TrustTier::Observed,
+            MemoryKind::Episodic,
+            ctx.executor.embedder.fingerprint(),
+            0.5,
+            text.len() as u32,
+            1_000_000 + i as u64,
+        );
+        txn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(id.to_be_bytes(), meta)
+            .unwrap();
+        brain_metadata::tables::memory_payload::put_text_self_scoped(
+            &txn,
+            tenant.subject_keys(),
+            id,
+            text.as_bytes(),
+        )
+        .unwrap();
+    }
     {
-        for i in 0..n_memories {
-            let id = make_id((i as u64) + 1);
-            ids.push(id);
-            let meta = MemoryMetadata::new_active(
-                id,
-                caller_ns,
-                space,
-                SessionId(42),
-                (i + 1) as u64,
-                1,
-                None,
-                brain_core::TrustTier::Observed,
-                MemoryKind::Episodic,
-                [0x11; 16],
-                0.5,
-                16,
-                1_000_000 + i as u64,
-            );
-            {
-                let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
-                table.insert(id.to_be_bytes(), meta).unwrap();
-            }
-            // Sealed against the row just written: these fixture memories
-            // name no subject, so the text goes under the space-level
-            // payload key (§3c) rather than in the clear.
-            let text = format!("reason fixture memory {i}");
-            brain_metadata::tables::memory_payload::put_text_self_scoped(
-                &wtxn,
-                tenant.subject_keys(),
-                id,
-                text.as_bytes(),
+        let mut forward = txn.open_table(EDGES_TABLE).unwrap();
+        let mut reverse = txn.open_table(EDGES_REVERSE_TABLE).unwrap();
+        for &(src, kind, tgt) in edges {
+            published.seed_link(space_id, ids[src], ids[tgt], kind);
+            link(
+                &mut forward,
+                &mut reverse,
+                NodeRef::Memory(ids[src]),
+                EdgeKindRef::Builtin(kind),
+                NodeRef::Memory(ids[tgt]),
+                zero_disambiguator(),
+                &client_edge_data(1.0, 0, 1),
             )
             .unwrap();
         }
     }
-    wtxn.commit().unwrap();
+    txn.commit().unwrap();
 
-    for (i, (src, kind, tgt)) in edges.iter().enumerate() {
-        let mut request_id = [0u8; 16];
-        request_id[..2].copy_from_slice(&(i as u16).to_be_bytes());
-        request_id[2] = 0xEE;
-        let req = LinkRequest {
-            source: ids[*src].raw(),
-            target: ids[*tgt].raw(),
-            kind: EdgeKindWire::from(*kind),
-            weight: 1.0,
-            request_id,
-            txn_id: None,
-            act_as: None,
-        };
-        let _ = dispatch(
-            RequestBody::Link(req),
-            brain_ops::RequestCaller::for_tests(),
-            &ctx,
-        )
-        .await
-        .unwrap();
-    }
-
-    Fixture {
-        ctx,
-        ids,
-        _tempdir: tempdir,
-    }
+    Fixture { space, caller, ids }
 }
 
 fn reason_req(observation: ObservationInput, depth: u32, max_inferences: u32) -> ReasonRequest {
@@ -211,8 +190,7 @@ fn reason_req_traced(
 /// concatenated inference steps from every mid-stream frame and the
 /// terminal frame's `reason_status` + `is_final`. Mirrors the v1
 /// single-frame shape so existing assertions read unchanged.
-fn collect_reason_outcome(outcome: DispatchOutcome) -> ReasonResponseFrame {
-    let frames = unwrap_reason_stream(outcome);
+fn collect_reason_frames(frames: Vec<ReasonResponseFrame>) -> ReasonResponseFrame {
     let mut inferences = Vec::new();
     let mut terminal = None;
     for f in frames {
@@ -231,21 +209,6 @@ fn collect_reason_outcome(outcome: DispatchOutcome) -> ReasonResponseFrame {
     }
 }
 
-fn unwrap_reason_stream(outcome: DispatchOutcome) -> Vec<ReasonResponseFrame> {
-    match outcome {
-        DispatchOutcome::Stream(bodies) => bodies
-            .into_iter()
-            .map(|b| match b {
-                ResponseBody::Reason(r) => r,
-                other => panic!("expected ResponseBody::Reason in stream, got {other:?}"),
-            })
-            .collect(),
-        DispatchOutcome::Single(other) => {
-            panic!("expected DispatchOutcome::Stream of Reason frames, got Single({other:?})")
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 1. Full pipeline: supports + contradicts → one InferenceStep.
 // ---------------------------------------------------------------------------
@@ -260,18 +223,9 @@ fn reason_full_pipeline_emits_one_inference() {
                 (0, EdgeKind::Supports, 2),
                 (0, EdgeKind::Contradicts, 3),
             ],
-        )
-        .await;
-        let req = reason_req(ObservationInput::ByMemoryId(fix.ids[0].into()), 2, 10);
-        let frame = collect_reason_outcome(
-            dispatch(
-                RequestBody::Reason(req),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
         );
+        let req = reason_req(ObservationInput::ByMemoryId(fix.ids[0].into()), 2, 10);
+        let frame = collect_reason_frames(handle_reason(req, fix.context()).await.unwrap());
 
         assert!(frame.is_final);
         assert_eq!(frame.reason_status, Some(WireReasonStatus::Complete));
@@ -295,17 +249,9 @@ fn reason_full_pipeline_emits_one_inference() {
 #[test]
 fn reason_isolated_base_returns_only_self() {
     run_in_glommio(|| async {
-        let fix = build_fixture(1, &[]).await;
+        let fix = build_fixture(1, &[]);
         let req = reason_req(ObservationInput::ByMemoryId(fix.ids[0].into()), 2, 10);
-        let frame = collect_reason_outcome(
-            dispatch(
-                RequestBody::Reason(req),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
+        let frame = collect_reason_frames(handle_reason(req, fix.context()).await.unwrap());
         let inf = &frame.inferences[0];
         assert_eq!(inf.supporting_memories.len(), 1);
         assert!(inf.contradicting_memories.is_empty());
@@ -322,15 +268,9 @@ fn reason_isolated_base_returns_only_self() {
 #[test]
 fn reason_invalid_depth_returns_plan_error() {
     run_in_glommio(|| async {
-        let fix = build_fixture(1, &[]).await;
+        let fix = build_fixture(1, &[]);
         let req = reason_req(ObservationInput::ByMemoryId(fix.ids[0].into()), 0, 5);
-        let err = dispatch(
-            RequestBody::Reason(req),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap_err();
+        let err = handle_reason(req, fix.context()).await.unwrap_err();
         assert!(
             matches!(err, OpError::PlanError(_)),
             "depth=0 must be a planner validation failure, got {err:?}"
@@ -346,17 +286,9 @@ fn reason_invalid_depth_returns_plan_error() {
 #[test]
 fn reason_kind_categorisation_uses_evidence_accumulation() {
     run_in_glommio(|| async {
-        let fix = build_fixture(2, &[(0, EdgeKind::Supports, 1)]).await;
+        let fix = build_fixture(2, &[(0, EdgeKind::Supports, 1)]);
         let req = reason_req(ObservationInput::ByMemoryId(fix.ids[0].into()), 2, 10);
-        let frame = collect_reason_outcome(
-            dispatch(
-                RequestBody::Reason(req),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
+        let frame = collect_reason_frames(handle_reason(req, fix.context()).await.unwrap());
         assert_eq!(
             frame.inferences[0].inference_kind,
             InferenceKind::EvidenceAccumulation
@@ -371,17 +303,9 @@ fn reason_kind_categorisation_uses_evidence_accumulation() {
 #[test]
 fn reason_by_text_preserves_claim() {
     run_in_glommio(|| async {
-        let fix = build_fixture(1, &[]).await;
+        let fix = build_fixture(1, &[]);
         let req = reason_req(ObservationInput::ByText("is the sky blue?".into()), 2, 5);
-        let frame = collect_reason_outcome(
-            dispatch(
-                RequestBody::Reason(req),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
+        let frame = collect_reason_frames(handle_reason(req, fix.context()).await.unwrap());
         let inf = &frame.inferences[0];
         assert_eq!(inf.claim, "is the sky blue?");
         // Empty index + NopDispatcher → no base, no evidence.
@@ -398,25 +322,13 @@ fn reason_by_text_preserves_claim() {
 #[test]
 fn reason_by_text_enforces_observation_byte_cap() {
     run_in_glommio(|| async {
-        let fix = build_fixture(0, &[]).await;
+        let fix = build_fixture(0, &[]);
         let at_cap = "é".repeat(REASONING_TEXT_MAX_BYTES / "é".len());
         let req = reason_req(ObservationInput::ByText(at_cap.clone()), 2, 5);
-        dispatch(
-            RequestBody::Reason(req),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap();
+        handle_reason(req, fix.context()).await.unwrap();
 
         let req = reason_req(ObservationInput::ByText(at_cap + "a"), 0, 5);
-        let err = dispatch(
-            RequestBody::Reason(req),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap_err();
+        let err = handle_reason(req, fix.context()).await.unwrap_err();
         assert_eq!(err.error_code(), ErrorCode::InvalidRequest);
         assert!(
             matches!(&err, OpError::InvalidField { field, .. } if field == "observation"),
@@ -430,28 +342,15 @@ fn reason_session_filter_limit_accepts_1024_and_rejects_1025_before_planning() {
     run_in_glommio(|| async {
         let calls = Arc::new(AtomicUsize::new(0));
         let fix =
-            build_fixture_with_dispatcher(1, &[], Arc::new(CountingDispatcher(calls.clone())))
-                .await;
+            build_fixture_with_dispatcher(1, &[], Arc::new(CountingDispatcher(calls.clone())));
         let mut at_limit = reason_req(ObservationInput::ByMemoryId(fix.ids[0].into()), 2, 5);
         at_limit.session_filter = Some((0..1024).collect());
-        assert!(dispatch(
-            RequestBody::Reason(at_limit),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .is_ok());
+        assert!(handle_reason(at_limit, fix.context()).await.is_ok());
         let calls_before_oversized = calls.load(Ordering::SeqCst);
 
         let mut oversized = reason_req(ObservationInput::ByText("claim".into()), 2, 5);
         oversized.session_filter = Some((0..1025).collect());
-        let err = dispatch(
-            RequestBody::Reason(oversized),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap_err();
+        let err = handle_reason(oversized, fix.context()).await.unwrap_err();
         assert_eq!(err.error_code(), ErrorCode::InvalidRequest);
         assert!(matches!(&err, OpError::InvalidField { field, .. } if field == "session_filter"));
         assert_eq!(
@@ -476,18 +375,9 @@ fn reason_trace_false_omits_trace_payload() {
                 (0, EdgeKind::Supports, 2),
                 (0, EdgeKind::Contradicts, 3),
             ],
-        )
-        .await;
-        let req = reason_req(ObservationInput::ByMemoryId(fix.ids[0].into()), 2, 10);
-        let frame = collect_reason_outcome(
-            dispatch(
-                RequestBody::Reason(req),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
         );
+        let req = reason_req(ObservationInput::ByMemoryId(fix.ids[0].into()), 2, 10);
+        let frame = collect_reason_frames(handle_reason(req, fix.context()).await.unwrap());
         assert!(frame.trace.is_none());
     })
 }
@@ -507,18 +397,9 @@ fn reason_trace_true_populates_walk_and_scoring() {
                 (0, EdgeKind::Supports, 2),
                 (0, EdgeKind::Contradicts, 3),
             ],
-        )
-        .await;
-        let req = reason_req_traced(ObservationInput::ByMemoryId(fix.ids[0].into()), 2, 10, true);
-        let frame = collect_reason_outcome(
-            dispatch(
-                RequestBody::Reason(req),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
         );
+        let req = reason_req_traced(ObservationInput::ByMemoryId(fix.ids[0].into()), 2, 10, true);
+        let frame = collect_reason_frames(handle_reason(req, fix.context()).await.unwrap());
 
         let trace = frame
             .trace
@@ -584,7 +465,12 @@ fn reason_trace_true_populates_walk_and_scoring() {
 // the aggregate enough to flip the step's tagged kind.
 // ---------------------------------------------------------------------------
 
-fn seed_entity(wtxn: &redb::WriteTransaction, scope: RowScope, name: &str) -> EntityId {
+fn seed_entity(
+    wtxn: &redb::WriteTransaction,
+    scope: brain_metadata::RowScope,
+    name: &str,
+    memory_id: MemoryId,
+) -> EntityId {
     let id = EntityId::new();
     let normalized = brain_metadata::entity::ops::normalize_name(name);
     let e = Entity::new_active(
@@ -601,7 +487,7 @@ fn seed_entity(wtxn: &redb::WriteTransaction, scope: RowScope, name: &str) -> En
         &e,
         Some(brain_metadata::tables::entity_mention::FIXTURE_SUBJECT),
         brain_core::SessionId::DEFAULT,
-        brain_core::MemoryId::from_raw(1),
+        memory_id,
         1,
     )
     .expect("seed entity");
@@ -614,19 +500,18 @@ fn reason_analogical_fit_populates_trace_and_can_tag_inference_kind() {
         let fix = build_fixture(
             3,
             &[(0, EdgeKind::Supports, 1), (0, EdgeKind::Contradicts, 2)],
-        )
-        .await;
+        );
 
-        let scope = RowScope::new(NamespaceId::SYSTEM, SpaceId(Uuid::nil()));
+        let scope = fix.context().executor.caller_scope();
         let wtxn = fix
-            .ctx
+            .context()
             .executor
             .tenant_store()
             .unwrap()
             .write_txn()
             .expect("write txn");
-        let alice = seed_entity(&wtxn, scope, "Alice");
-        let bob = seed_entity(&wtxn, scope, "Bob");
+        let alice = seed_entity(&wtxn, scope, "Alice", fix.ids[0]);
+        let bob = seed_entity(&wtxn, scope, "Bob", fix.ids[1]);
         let predicate_id = brain_metadata::schema::predicate::predicate_intern(
             &wtxn,
             brain_metadata::DeclScope::base("test"),
@@ -708,15 +593,7 @@ fn reason_analogical_fit_populates_trace_and_can_tag_inference_kind() {
         // default regardless of the nudge applied to ids[1].
 
         let req = reason_req_traced(ObservationInput::ByMemoryId(fix.ids[0].into()), 2, 10, true);
-        let frame = collect_reason_outcome(
-            dispatch(
-                RequestBody::Reason(req),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
+        let frame = collect_reason_frames(handle_reason(req, fix.context()).await.unwrap());
 
         let trace = frame
             .trace
@@ -793,7 +670,7 @@ impl Dispatcher for NeverDispatcher {
 #[test]
 fn reason_text_cue_timeout_is_budget_exhausted() {
     run_in_glommio(|| async {
-        let fix = build_fixture_with_dispatcher(2, &[], Arc::new(NeverDispatcher)).await;
+        let fix = build_fixture_with_dispatcher(2, &[], Arc::new(NeverDispatcher));
         let mut req = reason_req_traced(
             ObservationInput::ByText("the release is blocked".into()),
             2,
@@ -802,15 +679,7 @@ fn reason_text_cue_timeout_is_budget_exhausted() {
         );
         req.budget_wall_time_ms = 50;
         let started = std::time::Instant::now();
-        let frames = unwrap_reason_stream(
-            dispatch(
-                RequestBody::Reason(req),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
+        let frames = handle_reason(req, fix.context()).await.unwrap();
         let elapsed = started.elapsed();
         assert!(
             elapsed >= std::time::Duration::from_millis(50)
@@ -861,19 +730,13 @@ impl Dispatcher for RejectingDispatcher {
 #[test]
 fn reason_text_cue_embed_error_maps_as_before() {
     run_in_glommio(|| async {
-        let fix = build_fixture_with_dispatcher(2, &[], Arc::new(RejectingDispatcher)).await;
+        let fix = build_fixture_with_dispatcher(2, &[], Arc::new(RejectingDispatcher));
         let req = reason_req(
             ObservationInput::ByText("the release is blocked".into()),
             2,
             5,
         );
-        let err = dispatch(
-            RequestBody::Reason(req),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap_err();
+        let err = handle_reason(req, fix.context()).await.unwrap_err();
         assert!(
             matches!(
                 err,
@@ -890,7 +753,7 @@ fn reason_text_cue_embed_error_maps_as_before() {
 #[test]
 fn text_reason_with_unknown_txn_is_refused_before_its_cue_embeds() {
     run_in_glommio(|| async {
-        let fix = build_fixture_with_dispatcher(2, &[], Arc::new(NeverDispatcher)).await;
+        let fix = build_fixture_with_dispatcher(2, &[], Arc::new(NeverDispatcher));
         let mut req = reason_req(
             ObservationInput::ByText("the release is blocked".into()),
             2,
@@ -899,13 +762,7 @@ fn text_reason_with_unknown_txn_is_refused_before_its_cue_embeds() {
         req.budget_wall_time_ms = 50;
         req.txn_id = Some([0x7A; 16]);
         let started = std::time::Instant::now();
-        let err = dispatch(
-            RequestBody::Reason(req),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap_err();
+        let err = handle_reason(req, fix.context()).await.unwrap_err();
         assert!(matches!(err, OpError::TxnNotFound), "{err:?}");
         assert_eq!(err.error_code(), ErrorCode::TxnNotFound);
         assert!(
@@ -915,8 +772,7 @@ fn text_reason_with_unknown_txn_is_refused_before_its_cue_embeds() {
 
         let calls = Arc::new(AtomicUsize::new(0));
         let fix =
-            build_fixture_with_dispatcher(2, &[], Arc::new(CountingDispatcher(calls.clone())))
-                .await;
+            build_fixture_with_dispatcher(2, &[], Arc::new(CountingDispatcher(calls.clone())));
         let before = calls.load(Ordering::SeqCst);
         let mut req = reason_req(
             ObservationInput::ByText("the release is blocked".into()),
@@ -924,13 +780,7 @@ fn text_reason_with_unknown_txn_is_refused_before_its_cue_embeds() {
             5,
         );
         req.txn_id = Some([0x7A; 16]);
-        let err = dispatch(
-            RequestBody::Reason(req),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap_err();
+        let err = handle_reason(req, fix.context()).await.unwrap_err();
         assert!(matches!(err, OpError::TxnNotFound), "{err:?}");
         assert_eq!(calls.load(Ordering::SeqCst), before, "no cue was embedded");
     })
