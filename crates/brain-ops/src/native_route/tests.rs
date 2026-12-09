@@ -147,21 +147,20 @@ fn exact_space_refusals() -> Vec<(RequestBody, &'static str, ExactSpaceRefusalRe
             Reason::NoGenerationRecord,
         ),
         (
-            RequestBody::SpaceDelete(SpaceDeleteRequest {
+            RequestBody::EncodeVectorDirect(EncodeVectorDirectRequest {
+                text: String::new(),
+                vector: Vec::new(),
+                model_fingerprint: [0; 16],
+                session_id: 0,
+                kind: MemoryKindWire::Episodic,
+                salience_hint: 0.0,
+                edges: Vec::new(),
                 request_id: [9; 16],
+                txn_id: None,
+                deduplicate: false,
                 act_as: None,
             }),
-            "SPACE_DELETE",
-            Reason::NamespaceStore,
-        ),
-        (
-            RequestBody::SessionDelete(SessionDeleteRequest {
-                session_id: 9,
-                hard: false,
-                request_id: [10; 16],
-                act_as: None,
-            }),
-            "SESSION_DELETE",
+            "ENCODE_VECTOR_DIRECT",
             Reason::NamespaceStore,
         ),
     ]
@@ -221,43 +220,92 @@ fn transaction_members_and_single_operations_keep_their_route() {
     }
 }
 
+fn session_delete() -> RequestBody {
+    RequestBody::SessionDelete(SessionDeleteRequest {
+        session_id: 9,
+        hard: false,
+        request_id: [10; 16],
+        act_as: None,
+    })
+}
+
+fn capabilities() -> RequestBody {
+    RequestBody::GetCapabilities(GetCapabilitiesRequest::default())
+}
+
 #[test]
-fn graph_and_statement_edits_are_refused_for_every_caller() {
-    let edits = [
-        (
-            resolve(true),
-            "ENTITY_RESOLVE",
-            ExactSpaceRefusalReason::GraphEdit,
-        ),
-        (
-            RequestBody::EntityTombstone(EntityTombstoneRequest {
-                entity_id: [1; 16],
-                reason: "gone".into(),
-                request_id: [11; 16],
-                act_as: None,
-            }),
-            "ENTITY_TOMBSTONE",
-            ExactSpaceRefusalReason::GraphEdit,
-        ),
-        (
-            RequestBody::StatementTombstone(StatementTombstoneRequest {
-                statement_id: [1; 16],
-                reason: 0,
-                reason_message: String::new(),
-                request_id: [12; 16],
-                act_as: None,
-            }),
-            "STATEMENT_TOMBSTONE",
-            ExactSpaceRefusalReason::StatementEdit,
-        ),
+fn an_entity_resolve_that_would_mint_is_refused_for_every_caller() {
+    for space in [EXACT, SpaceId::NIL] {
+        let NativeRoute::Refused(refusal) = NativeRoute::of(&resolve(true), space) else {
+            panic!("ENTITY_RESOLVE with allow_create is refused");
+        };
+        assert_eq!(
+            (refusal.operation(), refusal.reason()),
+            ("ENTITY_RESOLVE", ExactSpaceRefusalReason::GraphEdit)
+        );
+    }
+}
+
+/// Corrections, feedback, space deletion and schema reads commit to or read
+/// from the caller's generation; the owner refuses a caller with no space.
+#[test]
+fn generation_edits_feedback_and_deletion_go_to_the_owner_for_every_caller() {
+    let owned = [
+        RequestBody::EntityTombstone(EntityTombstoneRequest {
+            entity_id: [1; 16],
+            reason: "gone".into(),
+            request_id: [11; 16],
+            act_as: None,
+        }),
+        RequestBody::StatementTombstone(StatementTombstoneRequest {
+            statement_id: [1; 16],
+            reason: 0,
+            reason_message: String::new(),
+            request_id: [12; 16],
+            act_as: None,
+        }),
+        RequestBody::SpaceDelete(SpaceDeleteRequest {
+            request_id: [9; 16],
+            act_as: None,
+        }),
+        RequestBody::SchemaList(SchemaListRequest {
+            namespace: String::new(),
+            limit: 0,
+            cursor: Vec::new(),
+            act_as: None,
+        }),
     ];
-    for (body, operation, reason) in edits {
+    for body in owned {
         for space in [EXACT, SpaceId::NIL] {
-            let NativeRoute::Refused(refusal) = NativeRoute::of(&body, space) else {
-                panic!("{operation} is refused");
-            };
-            assert_eq!((refusal.operation(), refusal.reason()), (operation, reason));
+            assert_eq!(
+                NativeRoute::of(&body, space),
+                NativeRoute::Owner,
+                "{body:?}"
+            );
         }
+    }
+}
+
+/// Session deletion, capabilities and sessions answer from the exact space's
+/// owner, and from the namespace store for a caller with no space.
+#[test]
+fn space_scoped_verbs_follow_the_callers_space() {
+    for body in [
+        session_delete(),
+        capabilities(),
+        session_list(),
+        materialize(),
+    ] {
+        assert_eq!(
+            NativeRoute::of(&body, EXACT),
+            NativeRoute::Owner,
+            "{body:?}"
+        );
+        assert_eq!(
+            NativeRoute::of(&body, SpaceId::NIL),
+            NativeRoute::Namespace,
+            "{body:?}"
+        );
     }
 }
 
@@ -270,13 +318,6 @@ fn namespace_wide_state_is_served_for_every_caller() {
                     limit: 10,
                     act_as: None
                 }),
-                space
-            ),
-            NativeRoute::Namespace
-        );
-        assert_eq!(
-            NativeRoute::of(
-                &RequestBody::GetCapabilities(GetCapabilitiesRequest::default()),
                 space
             ),
             NativeRoute::Namespace

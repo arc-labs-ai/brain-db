@@ -12,7 +12,11 @@ pub mod admin;
 pub mod bootstrap;
 pub mod config;
 #[cfg(target_os = "linux")]
+mod consolidation_prompt;
+#[cfg(target_os = "linux")]
 pub mod embed_binding;
+#[cfg(target_os = "linux")]
+mod erasure_access;
 #[cfg(target_os = "linux")]
 pub mod llm;
 pub mod machine;
@@ -24,18 +28,6 @@ pub mod network;
 pub mod residency;
 #[cfg(target_os = "linux")]
 pub mod shard;
-#[cfg(target_os = "linux")]
-mod space_create;
-#[cfg(target_os = "linux")]
-pub use space_create::{SpaceCreateError, SpaceCreateOwner, SpaceCreateResources};
-#[cfg(target_os = "linux")]
-mod space_create_queue;
-#[cfg(target_os = "linux")]
-pub use space_create_queue::{
-    space_create_queue, RefusedSpaceCreateJob, SpaceCreateInputError, SpaceCreateJob,
-    SpaceCreateObservation, SpaceCreateReceiver, SpaceCreateResultError, SpaceCreateSubmitError,
-    SpaceCreateSubmitter,
-};
 pub mod storage_layout;
 
 // Crate-root aliases. Each module lives in a thematic sub-module
@@ -46,10 +38,7 @@ pub mod storage_layout;
 #[cfg(target_os = "linux")]
 use bootstrap::{logging, shutdown, tls};
 #[cfg(target_os = "linux")]
-use network::{auth, connection, dispatch, routing, subscribe};
-#[cfg(target_os = "linux")]
-#[allow(unused_imports)] // re-export kept for symmetry; binary doesn't reach it directly
-use shard::adapters as shard_adapters;
+use network::{auth, connection, routing, subscribe};
 
 use std::env;
 use std::path::PathBuf;
@@ -270,6 +259,7 @@ pub fn run() -> ExitCode {
     // is installed, so every figure this boot resolves describes one machine
     // rather than two moments of a live sensor.
     let available = machine::available_memory_bytes();
+    let fd_soft_limit = machine::fd_soft_limit();
     // Every sizing value this process runs with, resolved from one reading of
     // the machine and the operator's `[shard]` overrides. The table carries
     // the page caches, lexical writer heaps, derivation budget and every
@@ -280,7 +270,7 @@ pub fn run() -> ExitCode {
     // The whole table is logged and served at `GET /v1/bounds`, because a
     // sizing value nobody reports is one nobody can tell is wrong.
     let bounds = brain_core::bounds::resolve(
-        &machine::probe(available, cfg.storage.shards()),
+        &machine::probe(available, fd_soft_limit, cfg.storage.shards()),
         &brain_core::bounds::Overrides {
             wal_batch_bytes: cfg
                 .shard
@@ -289,6 +279,21 @@ pub fn run() -> ExitCode {
             llm_fanout: cfg.workers.extractor.batch_size,
         },
     );
+    // Every shard keeps two spaces resident with a segment handle each, so a
+    // descriptor limit that cannot hold that refuses the boot here, before any
+    // shard opens a file, rather than as space faults under load.
+    if let Err(shortfall) = brain_core::bounds::check_descriptors(&bounds) {
+        tracing::error!(
+            fd_soft_limit = shortfall.fd_soft_limit,
+            fd_soft_limit_sensed = bounds.fd_soft_limit.is_some(),
+            fd_reserve = shortfall.fd_reserve,
+            segment_handle_fd_share = shortfall.segment_handle_fd_share,
+            shards = shortfall.shards,
+            needed = shortfall.needed,
+            "refusing to start: {shortfall}"
+        );
+        return ExitCode::FAILURE;
+    }
     if brain_core::bounds::install(bounds) {
         tracing::info!(
             cores = bounds.cores,
@@ -312,6 +317,10 @@ pub fn run() -> ExitCode {
             metadata_page_cache_bytes = bounds.metadata_page_cache_bytes,
             llm_page_cache_bytes = bounds.llm_page_cache_bytes,
             text_writer_heap_bytes = bounds.text_writer_heap_bytes,
+            fd_soft_limit = bounds.fd_soft_limit,
+            fd_reserve = bounds.fd_reserve,
+            segment_handle_fd_share = bounds.segment_handle_fd_share,
+            max_connections = bounds.max_connections,
             conn_worker_threads = bounds.conn_worker_threads,
             provider_worker_threads = bounds.provider_worker_threads,
             bridge_worker_threads = bounds.bridge_worker_threads,
@@ -764,7 +773,9 @@ mod linux_main {
             tracing::error!(%error, "failed to initialize shard error histories");
             return ExitCode::FAILURE;
         }
-        let cue_cache = match brain_embed::CueCache::new(embed_cache) {
+        // One cue cache for the whole process, striped so the shards cueing
+        // at once mostly take different locks.
+        let cue_cache = match brain_embed::CueCache::for_shards(embed_cache, cfg.storage.shards()) {
             Ok(cache) => Arc::new(cache),
             Err(error) => {
                 tracing::error!(%error, "refusing to start: the embedding cue cache has no key");
@@ -914,6 +925,7 @@ mod linux_main {
         progress.enter(BootPhase::Shards);
         let deps = ShardDeps::new(
             embedder.dispatcher.clone(),
+            cue_cache,
             summarizer.clone(),
             Some(embedder.identity().clone()),
             Some(credentials.clone()),
@@ -921,7 +933,6 @@ mod linux_main {
                 sources as Arc<dyn brain_planner::executor::context::NamespaceKeySources>
             }),
             classifier,
-            cue_cache,
         );
         let (shards, joiners) = match spawn_shards(
             &cfg,
@@ -983,7 +994,7 @@ mod linux_main {
         // what the server can honour whatever mix of streams a client opens,
         // so that is what is advertised — a client is never refused a stream
         // the handshake promised it.
-        let limits = ConnectionLimits::default();
+        let limits = ConnectionLimits::for_bounds(brain_core::bounds::active());
         let mut caps = ServerCapabilities::v1_default(
             format!("brain-server/{}", env!("CARGO_PKG_VERSION")),
             vec![AuthMethod::Token],

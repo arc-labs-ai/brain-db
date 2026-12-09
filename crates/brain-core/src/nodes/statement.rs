@@ -461,8 +461,10 @@ pub struct Statement {
     /// Whether this claim affirms its object or denies it. Stored, never
     /// inferred from the text.
     pub polarity: Polarity,
-    /// Provenance. A higher tier wins a resolution outright; a writer may lower
-    /// its own, never raise it.
+    /// Provenance. A higher tier wins outright in a single-valued cell and
+    /// between two claims naming one object; claims naming different objects
+    /// of a multi-valued cell coexist whatever their tiers. A writer may lower
+    /// its own tier, never raise it.
     pub tier: TrustTier,
     /// The channel that wrote this claim. A claim from a subject's own
     /// delegated channel is never defeated silently by a tier comparison.

@@ -20,7 +20,7 @@
 // attribute noise.
 #![allow(clippy::enum_variant_names)]
 
-use crate::codec::cbor::{from_cbor_bytes, to_cbor_bytes};
+use crate::cbor::{from_cbor_bytes, to_cbor_bytes};
 use crate::codec::opcode::Opcode;
 use crate::connection::handshake::{AuthPayload, HelloPayload};
 use crate::error::ProtocolError;
@@ -86,6 +86,7 @@ pub enum RequestBody {
     Unlink(UnlinkRequest),
     MemoryList(MemoryListRequest),
     MemoryInspect(MemoryInspectRequest),
+    MemoryFeedback(MemoryFeedbackRequest),
     GraphFetch(GraphFetchRequest),
     Subscribe(SubscribeRequest),
     Unsubscribe(UnsubscribeRequest),
@@ -194,6 +195,7 @@ impl RequestBody {
             Self::Unlink(_) => Opcode::UnlinkReq,
             Self::MemoryList(_) => Opcode::MemoryListReq,
             Self::MemoryInspect(_) => Opcode::MemoryInspectReq,
+            Self::MemoryFeedback(_) => Opcode::MemoryFeedbackReq,
             Self::GraphFetch(_) => Opcode::GraphFetchReq,
             Self::Subscribe(_) => Opcode::SubscribeReq,
             Self::Unsubscribe(_) => Opcode::UnsubscribeReq,
@@ -273,7 +275,7 @@ impl RequestBody {
             Self::Encode(r) => to_cbor_bytes(r),
             Self::EncodeVectorDirect(r) => {
                 let mut p = to_cbor_bytes(r);
-                p.extend_from_slice(&crate::codec::cbor::f32_slice_to_le_bytes(&r.vector));
+                p.extend_from_slice(&crate::cbor::f32_slice_to_le_bytes(&r.vector));
                 p
             }
             Self::Recall(r) => to_cbor_bytes(r),
@@ -284,6 +286,7 @@ impl RequestBody {
             Self::Unlink(r) => to_cbor_bytes(r),
             Self::MemoryList(r) => to_cbor_bytes(r),
             Self::MemoryInspect(r) => to_cbor_bytes(r),
+            Self::MemoryFeedback(r) => to_cbor_bytes(r),
             Self::GraphFetch(r) => to_cbor_bytes(r),
             Self::Subscribe(r) => to_cbor_bytes(r),
             Self::Unsubscribe(r) => to_cbor_bytes(r),
@@ -361,10 +364,10 @@ impl RequestBody {
             Opcode::Auth => Self::Auth(from_cbor_bytes(bytes)?),
             Opcode::EncodeReq => Self::Encode(from_cbor_bytes(bytes)?),
             Opcode::EncodeVectorDirectReq => {
-                let (mut req, consumed) = crate::codec::cbor::from_cbor_prefix::<
+                let (mut req, consumed) = crate::cbor::from_cbor_prefix::<
                     crate::ops::memory::EncodeVectorDirectRequest,
                 >(bytes)?;
-                req.vector = crate::codec::cbor::le_bytes_to_f32_vec(&bytes[consumed..])?;
+                req.vector = crate::cbor::le_bytes_to_f32_vec(&bytes[consumed..])?;
                 Self::EncodeVectorDirect(req)
             }
             Opcode::RecallReq => Self::Recall(from_cbor_bytes(bytes)?),
@@ -375,6 +378,7 @@ impl RequestBody {
             Opcode::UnlinkReq => Self::Unlink(from_cbor_bytes(bytes)?),
             Opcode::MemoryListReq => Self::MemoryList(from_cbor_bytes(bytes)?),
             Opcode::MemoryInspectReq => Self::MemoryInspect(from_cbor_bytes(bytes)?),
+            Opcode::MemoryFeedbackReq => Self::MemoryFeedback(from_cbor_bytes(bytes)?),
             Opcode::GraphFetchReq => Self::GraphFetch(from_cbor_bytes(bytes)?),
             Opcode::SubscribeReq => Self::Subscribe(from_cbor_bytes(bytes)?),
             Opcode::UnsubscribeReq => Self::Unsubscribe(from_cbor_bytes(bytes)?),
@@ -512,6 +516,7 @@ pub fn act_as_of(body: &RequestBody) -> Option<&ActAs> {
         RequestBody::Unlink(r) => r.act_as.as_ref(),
         RequestBody::MemoryList(r) => r.act_as.as_ref(),
         RequestBody::MemoryInspect(r) => r.act_as.as_ref(),
+        RequestBody::MemoryFeedback(r) => r.act_as(),
         RequestBody::GraphFetch(r) => r.act_as.as_ref(),
         RequestBody::EntityCreate(r) => r.act_as.as_ref(),
         RequestBody::EntityGet(r) => r.act_as.as_ref(),
@@ -1067,31 +1072,31 @@ mod tests {
             namespace: &'a str,
             space: &'a str,
         }
-        let bare = crate::codec::cbor::to_cbor_bytes(&BareActAs {
+        let bare = crate::cbor::to_cbor_bytes(&BareActAs {
             namespace: "acme",
             space: "acme:u1",
         });
-        let decoded: ActAs = crate::codec::cbor::from_cbor_bytes(&bare).unwrap();
+        let decoded: ActAs = crate::cbor::from_cbor_bytes(&bare).unwrap();
         assert_eq!(decoded.grant, 0);
         assert_eq!(decoded.subject, "");
-        assert_eq!(crate::codec::cbor::to_cbor_bytes(&decoded), bare);
+        assert_eq!(crate::cbor::to_cbor_bytes(&decoded), bare);
 
         let granted = ActAs {
             grant: 1 << 5,
             ..decoded.clone()
         };
-        let bytes = crate::codec::cbor::to_cbor_bytes(&granted);
+        let bytes = crate::cbor::to_cbor_bytes(&granted);
         assert_ne!(bytes, bare, "a non-zero grant must reach the wire");
-        let back: ActAs = crate::codec::cbor::from_cbor_bytes(&bytes).unwrap();
+        let back: ActAs = crate::cbor::from_cbor_bytes(&bytes).unwrap();
         assert_eq!(back.grant, 1 << 5);
 
         let for_user = ActAs {
             subject: "user-42".into(),
             ..decoded
         };
-        let bytes = crate::codec::cbor::to_cbor_bytes(&for_user);
+        let bytes = crate::cbor::to_cbor_bytes(&for_user);
         assert_ne!(bytes, bare, "a named subject must reach the wire");
-        let back: ActAs = crate::codec::cbor::from_cbor_bytes(&bytes).unwrap();
+        let back: ActAs = crate::cbor::from_cbor_bytes(&bytes).unwrap();
         assert_eq!(back.subject, "user-42");
     }
 

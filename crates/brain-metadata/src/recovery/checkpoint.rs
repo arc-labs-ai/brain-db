@@ -14,11 +14,10 @@
 //! `note_checkpoint_begin`, which holds the start time until the matching
 //! `END` stamps it into the row.
 
-use std::sync::atomic::Ordering;
-
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::payload::CheckpointEndPayload;
 
+use crate::checkpoint_progress::CheckpointState;
 use crate::db::MetadataDb;
 use crate::storage_version::CURRENT_SCHEMA_VERSION;
 use crate::tables::checkpoint::{CheckpointMeta, CHECKPOINTS_TABLE};
@@ -30,9 +29,8 @@ impl MetadataDb {
     /// [`Self::record_checkpoint_end`] can stamp its row with the real
     /// start time.
     pub fn note_checkpoint_begin(&self, checkpoint_id: u64, started_at_unix_nanos: u64) {
-        self.pending_checkpoints
-            .lock()
-            .insert(checkpoint_id, started_at_unix_nanos);
+        self.checkpoints()
+            .note_begin(checkpoint_id, started_at_unix_nanos);
     }
 
     /// Record a completed checkpoint: write its row, then advance the durable
@@ -54,13 +52,9 @@ impl MetadataDb {
     ) -> Result<(), MetadataSinkError> {
         // A checkpoint whose BEGIN this process never saw is stamped with a
         // zero start time; the row is read for its durable point.
-        let started_at = self
-            .pending_checkpoints
-            .lock()
-            .remove(&p.checkpoint_id)
-            .unwrap_or(0);
+        let started_at = self.checkpoints().take_started_at(p.checkpoint_id);
 
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             let meta = CheckpointMeta::new(
                 p.checkpoint_id,
@@ -80,7 +74,7 @@ impl MetadataDb {
 
         // The reported point only ever rises, so a checkpoint recorded out of
         // order cannot lower the LSN retention is allowed to retire through.
-        self.durable_lsn.fetch_max(p.durable_lsn, Ordering::AcqRel);
+        self.checkpoints().advance(p.durable_lsn);
         Ok(())
     }
 }

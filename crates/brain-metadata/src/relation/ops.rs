@@ -1256,7 +1256,7 @@ fn attribute(
 ///
 /// This is the single writer of a new relation's row and every one of its
 /// indexes, used by both the live write path and WAL replay.
-pub(crate) fn insert_new_relation(
+fn insert_new_relation(
     wtxn: &WriteTransaction,
     scope: RowScope,
     attribution: &RelationAttribution<'_>,

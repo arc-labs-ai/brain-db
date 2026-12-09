@@ -3,8 +3,8 @@
 //! Drives `RELATION_CREATE / _GET / _LIST_FROM / _LIST_TO / _TRAVERSE`
 //! through the full data-plane stack into the caller's created space. A
 //! space's relation cites memories active in that space as its evidence and
-//! carries no properties; RELATION_SUPERSEDE and RELATION_TOMBSTONE are
-//! refused there and change nothing.
+//! carries no properties; RELATION_SUPERSEDE and RELATION_TOMBSTONE commit
+//! there as edits of the space.
 //!
 //! Linux-only via `target_os = "linux"`.
 
@@ -16,6 +16,7 @@ use brain_protocol::connection::handshake::{
 };
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::{ErrorCodeWire, ResponseBody};
+use brain_protocol::shared::enums::ErrorCategoryWire;
 use brain_protocol::EvidenceRefWire;
 use brain_protocol::Frame;
 use brain_protocol::{
@@ -349,14 +350,14 @@ fn assert_field_error(op: u16, body: ResponseBody, needle: &str, field: &str) {
     }
 }
 
-/// A graph edit an exact space does not record.
-fn assert_refused_on_space(op: u16, body: ResponseBody, operation: &str) {
-    assert_error(
-        op,
-        body,
-        ErrorCodeWire::InvalidArgument,
-        &format!("{operation} is not supported on an exact space"),
-    );
+/// The answer to a RELATION_TOMBSTONE.
+fn assert_tombstoned(op: u16, body: ResponseBody) {
+    match body {
+        ResponseBody::RelationTombstone(r) if op == Opcode::RelationTombstoneResp.as_u16() => {
+            assert_ne!(r.tombstoned_at_unix_nanos, 0);
+        }
+        other => panic!("expected RelationTombstoneResp, got {op:#06x} {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -663,6 +664,9 @@ async fn create_many_to_one_auto_supersedes() {
     server.stop().await;
 }
 
+/// A missing relation is an untagged not-found, carried by the generic
+/// `MemoryNotFound` in the NotFound category (spec/04_wire_protocol/08_typed_graph_frames.md
+/// RELATION_GET errors).
 #[tokio::test(flavor = "current_thread")]
 async fn get_missing_returns_error() {
     let Space {
@@ -684,7 +688,8 @@ async fn get_missing_returns_error() {
     assert_eq!(op, Opcode::Error.as_u16());
     match body {
         ResponseBody::Error(e) => {
-            assert_eq!(e.code, ErrorCodeWire::InvalidArgument as u16, "{e:?}");
+            assert_eq!(e.code, ErrorCodeWire::MemoryNotFound as u16, "{e:?}");
+            assert_eq!(e.category, ErrorCategoryWire::NotFound as u8, "{e:?}");
             assert!(e.message.to_lowercase().contains("relation"), "{e:?}");
         }
         other => panic!("{other:?}"),
@@ -692,10 +697,10 @@ async fn get_missing_returns_error() {
     server.stop().await;
 }
 
-/// RELATION_SUPERSEDE is refused on a space, whatever its replacement, and
-/// the relation stays current at version 1.
+/// RELATION_SUPERSEDE with an inverted interval is refused and writes
+/// nothing; a valid one replaces the relation at version 2.
 #[tokio::test(flavor = "current_thread")]
-async fn supersede_is_refused_and_the_relation_stays_current() {
+async fn supersede_replaces_the_relation_and_extends_its_chain() {
     let Space {
         server,
         mut client,
@@ -711,39 +716,49 @@ async fn supersede_is_refused_and_the_relation_stays_current() {
     )
     .await;
     let before = get_relation(&mut client, 7, old_id).await;
+    assert_eq!(before.version, 1);
 
+    let supersede = |new_relation| {
+        RequestBody::RelationSupersede(RelationSupersedeRequest {
+            old_relation_id: old_id,
+            new_relation,
+            request_id: rid(),
+            act_as: None,
+        })
+    };
     let mut inverted = create_request("brain:related_to", a, b, memory);
     inverted.valid_from_unix_nanos = 200;
     inverted.valid_to_unix_nanos = 100;
-    for (stream_id, new_relation) in [
-        (9, inverted),
-        (13, create_request("brain:related_to", a, b, memory)),
-    ] {
-        let (op, body) = round_trip(
-            &mut client,
-            stream_id,
-            RequestBody::RelationSupersede(RelationSupersedeRequest {
-                old_relation_id: old_id,
-                new_relation,
-                request_id: rid(),
-                act_as: None,
-            }),
-        )
-        .await;
-        assert_refused_on_space(op, body, "RELATION_SUPERSEDE");
-        assert_eq!(
-            get_relation(&mut client, stream_id + 2, old_id).await,
-            before
-        );
-    }
-    assert_eq!(before.version, 1);
-    assert_eq!(before.superseded_by, [0; 16]);
+    let (op, body) = round_trip(&mut client, 9, supersede(inverted)).await;
+    assert_error(op, body, ErrorCodeWire::InvalidArgument, "validity");
+    assert_eq!(get_relation(&mut client, 11, old_id).await, before);
+
+    let (op, body) = round_trip(
+        &mut client,
+        13,
+        supersede(create_request("brain:related_to", a, b, memory)),
+    )
+    .await;
+    let new_id = match body {
+        ResponseBody::RelationSupersede(r) if op == Opcode::RelationSupersedeResp.as_u16() => {
+            assert_eq!(r.version, 2);
+            r.new_relation_id
+        }
+        other => panic!("expected RelationSupersedeResp, got {other:?}"),
+    };
+    assert_eq!(
+        get_relation(&mut client, 15, old_id).await.superseded_by,
+        new_id
+    );
 
     let (_, body) = round_trip(&mut client, 17, list_from(a, true)).await;
     match body {
         ResponseBody::RelationListFrom(r) => {
-            assert_eq!(r.items.len(), 1, "no successor was written: {r:?}");
-            assert_eq!(r.items[0].relation_id, old_id);
+            let mut ids: Vec<_> = r.items.iter().map(|item| item.relation_id).collect();
+            ids.sort();
+            let mut expected = vec![old_id, new_id];
+            expected.sort();
+            assert_eq!(ids, expected, "{r:?}");
         }
         other => panic!("{other:?}"),
     }
@@ -751,10 +766,10 @@ async fn supersede_is_refused_and_the_relation_stays_current() {
     server.stop().await;
 }
 
-/// RELATION_TOMBSTONE is refused on a space; the relation stays current and
-/// listed.
+/// RELATION_TOMBSTONE retires the relation: it reads as tombstoned and no
+/// longer lists as current.
 #[tokio::test(flavor = "current_thread")]
-async fn tombstone_is_refused_and_the_relation_stays_current() {
+async fn tombstone_retires_the_relation() {
     let Space {
         server,
         mut client,
@@ -769,23 +784,14 @@ async fn tombstone_is_refused_and_the_relation_stays_current() {
         create_request("brain:related_to", a, b, memory),
     )
     .await;
-    let before = get_relation(&mut client, 7, rel_id).await;
 
     let (op, body) = round_trip(&mut client, 9, tombstone(rel_id)).await;
-    assert_refused_on_space(op, body, "RELATION_TOMBSTONE");
+    assert_tombstoned(op, body);
+    assert!(get_relation(&mut client, 11, rel_id).await.tombstoned);
 
-    let after = get_relation(&mut client, 11, rel_id).await;
-    assert!(!after.tombstoned);
-    assert_eq!(after, before);
-
-    // list_from with default (current_only) still includes it.
     let (_, body) = round_trip(&mut client, 13, list_from(a, false)).await;
     match body {
-        ResponseBody::RelationListFrom(r) => {
-            assert_eq!(r.items.len(), 1, "{r:?}");
-            assert_eq!(r.items[0].relation_id, rel_id);
-            assert!(!r.items[0].tombstoned);
-        }
+        ResponseBody::RelationListFrom(r) => assert!(r.items.is_empty(), "{r:?}"),
         other => panic!("{other:?}"),
     }
 
@@ -875,8 +881,8 @@ async fn traverse_one_hop() {
     server.stop().await;
 }
 
-/// A two-hop chain is walked to depth 2; tombstoning its root edge is
-/// refused on a space, so the chain stays walkable.
+/// A two-hop chain is walked to depth 2; once its root edge is tombstoned
+/// nothing is walked from its start.
 #[tokio::test(flavor = "current_thread")]
 async fn traverse_two_hop() {
     let Space {
@@ -929,7 +935,7 @@ async fn traverse_two_hop() {
     assert_two_paths(op, body);
 
     let (op, body) = round_trip(&mut client, 13, tombstone(ab)).await;
-    assert_refused_on_space(op, body, "RELATION_TOMBSTONE");
+    assert_tombstoned(op, body);
 
     let (op, body) = round_trip(
         &mut client,
@@ -937,7 +943,11 @@ async fn traverse_two_hop() {
         traverse(a, vec!["brain:reports_to".into()], 2),
     )
     .await;
-    assert_two_paths(op, body);
+    assert_eq!(op, Opcode::RelationTraverseResp.as_u16());
+    match body {
+        ResponseBody::RelationTraverse(r) => assert_eq!(r.total_paths, 0, "{r:?}"),
+        other => panic!("{other:?}"),
+    }
 
     server.stop().await;
 }

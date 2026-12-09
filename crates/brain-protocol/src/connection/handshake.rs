@@ -12,7 +12,7 @@
 //! against the methods it advertised in WELCOME, owned by the connection-layer
 //! AUTH handler.
 
-use crate::codec::cbor::{from_cbor_bytes, to_cbor_bytes};
+use crate::cbor::{from_cbor_bytes, to_cbor_bytes};
 use crate::codec::header::{SUPPORTED_VERSIONS, VERSION};
 use crate::envelope::request::WireUuid;
 use crate::error::ProtocolError;

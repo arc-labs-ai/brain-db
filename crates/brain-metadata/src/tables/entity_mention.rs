@@ -16,13 +16,14 @@
 //! - A mention that names a subject is sealed under that subject's data
 //!   key, and that subject's erasure both destroys the key and removes
 //!   the row.
-//! - A mention in a namespace's reserved KNOWLEDGE SPACE
-//!   ([`crate::tables::scope::knowledge_space`]) names **no** subject. The
-//!   name it carries is the tenant's, not one end user's, so it is sealed
-//!   under the **space-level payload key** and no subject erasure reaches
-//!   it.
+//! - A tenant mention names **no** subject. The name it carries is the
+//!   tenant's, not one end user's, so it is sealed under the **space-level
+//!   payload key** and no subject erasure reaches it. Every mention in a
+//!   namespace's reserved KNOWLEDGE SPACE
+//!   ([`crate::tables::scope::knowledge_space`]) is one, and so is a
+//!   mention written with no end user in any other space.
 //!
-//! A knowledge-space mention's subject column holds
+//! A tenant mention's subject column holds
 //! [`SubjectId::KNOWLEDGE_BASE`], and [`EntityMentionRow::subject`]
 //! reports that as `None`. No subject an application can name derives to
 //! those bytes, so the all-zero band of
@@ -77,6 +78,7 @@ use redb::{ReadableTable, TableDefinition, WriteTransaction};
 use zeroize::Zeroizing;
 
 use crate::impl_redb_rkyv_value;
+use crate::row_aad::{push_hex, RowBinding, SPACE_KEYED};
 use crate::tables::scope::RowScope;
 
 // ---------------------------------------------------------------------------
@@ -182,14 +184,14 @@ pub enum MentionKeyError {
     KnowledgeBaseSubject,
 
     /// The row belongs to a namespace's reserved knowledge space and the
-    /// write named a contributing end user, or it belongs to an ordinary
-    /// space and the write named none.
+    /// write named a contributing end user.
     ///
-    /// Refused rather than reconciled in either direction. A subject on a
-    /// knowledge-space row would seal a tenant-level name under one end
-    /// user's key, so that user's erasure would destroy the whole
-    /// tenant's data; no subject on an ordinary-space row would seal an
-    /// end user's own content under a key no erasure reaches.
+    /// Refused rather than re-keyed: a subject on a knowledge-space row
+    /// would seal a tenant-level name under one end user's key, so that
+    /// user's erasure would destroy the whole tenant's data. A row in any
+    /// other space takes either kind of write: one naming an end user seals
+    /// under that user's data key, and one naming none is the tenant's own
+    /// and seals under the space-level payload key.
     #[error("the row's space and the write's subject disagree")]
     SubjectScopeMismatch,
 
@@ -488,9 +490,10 @@ pub enum MentionSeal {
     /// Sealed under the row's subject data key. Reached by that subject's
     /// erasure, which destroys the key and removes the row.
     Subject(SealedSecret),
-    /// Sealed under the **space-level payload key**, because the row sits
-    /// in the namespace's reserved knowledge space and names no
-    /// contributing end user.
+    /// Sealed under the **space-level payload key**, because the row names
+    /// no contributing end user: the write was the tenant's own, which is
+    /// every write in the namespace's reserved knowledge space and a write
+    /// with no end user in any other space.
     ///
     /// Cover, not erasure: a space purge destroys the space key this one
     /// is wrapped under, and no subject erasure reaches it.
@@ -1047,24 +1050,13 @@ impl RowAad {
     pub fn namespace(&self) -> &str {
         &self.namespace
     }
+}
 
-    /// The row binding: the payload is authenticated against the
-    /// scope-qualified row id and the row class, so it opens on no other
-    /// row, subject, space, instant or class.
-    pub(crate) fn binding(&self) -> Binding<'_> {
+impl RowBinding for RowAad {
+    fn binding(&self) -> Binding<'_> {
         Binding::row(&self.namespace, &self.row, self.purpose)
     }
 }
-
-/// What the associated data's subject component renders as for a row that
-/// names no subject.
-///
-/// Not 32 hex digits, and a subject always renders as exactly that, so no
-/// subject id can produce this string. That is what stops a space-sealed
-/// payload from being presentable as some subject's own, and a
-/// reassignment that moved only the column leaves a payload that opens
-/// under neither key.
-pub(crate) const SPACE_KEYED: &str = "space";
 
 /// Associated data for stable mention spelling or per-memory citation payloads.
 pub struct MentionAad(RowAad);
@@ -1148,13 +1140,6 @@ impl MentionAad {
     #[must_use]
     pub fn as_row_aad(&self) -> &RowAad {
         &self.0
-    }
-}
-
-pub(crate) fn push_hex(out: &mut String, bytes: &[u8]) {
-    use std::fmt::Write;
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
     }
 }
 
@@ -1707,7 +1692,7 @@ pub struct EntityMentionRow {
     /// The subject whose memory supplied this spelling, and the one key
     /// that opens `sealed`.
     ///
-    /// [`SubjectId::KNOWLEDGE_BASE`] on a knowledge-space mention, which
+    /// [`SubjectId::KNOWLEDGE_BASE`] on a tenant mention, which
     /// names no contributing end user and is sealed under the space-level
     /// payload key instead. Read it through [`Self::subject`], which
     /// reports those bytes as `None`.
@@ -2204,7 +2189,7 @@ pub fn mentions_of_entity_bounds(scope: RowScope, entity_id: EntityId) -> (Menti
 /// one scope.
 ///
 /// Takes a real subject, so the band it covers never includes a
-/// knowledge-space mention: those sit under
+/// tenant mention: those sit under
 /// [`SubjectId::KNOWLEDGE_BASE`], the all-zero id no application string
 /// derives and no write may name. That is the whole of the guarantee —
 /// the erasure sweep enumerates through these bounds, and a tenant-level

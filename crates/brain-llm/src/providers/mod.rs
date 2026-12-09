@@ -12,7 +12,6 @@ pub mod anthropic;
 pub mod negotiation;
 pub mod openai;
 pub mod pool;
-pub(crate) mod runtime;
 
 pub use anthropic::AnthropicClient;
 pub use openai::OpenAIClient;

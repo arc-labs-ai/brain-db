@@ -2,7 +2,7 @@
 //! generations.
 //!
 //! Each count is the queue length a generation reported after the last commit
-//! the owner made to it, so an update reads one table's metadata and a read
+//! its lane made to it, so an update reads one table's metadata and a read
 //! reads one number. Boot rebuilds the counts from the spaces each namespace
 //! control store marks as pending, which are the only spaces with queued
 //! memories.
@@ -12,12 +12,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use brain_core::NamespaceId;
-use brain_metadata::derivation_pending_list;
+use brain_metadata::{work_pending_list, SpaceWork};
 use brain_ops::OpError;
 use brain_planner::executor::ResidentSpaceUse;
 use brain_workers::workers::SpaceDerivationTarget;
 use parking_lot::Mutex;
 
+use super::registry::SlotKey;
 use super::{unavailable, SpaceOperations};
 
 /// The most spaces whose queue length the shard tracks. A space beyond it is
@@ -115,7 +116,7 @@ impl SpaceDerivationBacklog {
 }
 
 impl SpaceOperations {
-    /// Count this owner's queued derivations in `backlog`, which the shard's
+    /// Count this shard's queued derivations in `backlog`, which its
     /// operator surfaces read.
     #[must_use]
     pub fn with_derivation_backlog(mut self, backlog: SpaceDerivationBacklog) -> Self {
@@ -130,12 +131,51 @@ impl SpaceOperations {
     }
 
     /// Count every pending space's queued memories once, at boot, before the
-    /// owner serves. Work is one queue-length read per space a namespace
-    /// control store marks as pending. A space that no longer exists counts
-    /// nothing; one that cannot be read leaves the backlog incomplete.
-    pub fn rebuild_derivation_backlog(&self) {
-        let mut owner = self.owner.lock();
+    /// shard serves. Work is one queue-length read per space a namespace
+    /// control store marks as pending, each through the space's slot. A
+    /// space that no longer exists counts nothing; one that cannot be read
+    /// leaves the backlog incomplete.
+    pub async fn rebuild_derivation_backlog(self: &Arc<Self>) {
+        let operations = Arc::clone(self);
+        let marked = glommio::executor()
+            .spawn_blocking(move || operations.marked_derivation_spaces())
+            .await;
+        for key in marked {
+            let target = SpaceDerivationTarget::new(key.namespace(), key.space());
+            let measured = match self.published(key, None).await {
+                Ok(published) => {
+                    let read = published.read();
+                    drop(published);
+                    glommio::executor()
+                        .spawn_blocking(move || {
+                            read?.records().derivation_queue_len().map_err(unavailable)
+                        })
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            match measured {
+                Ok(queued) => self.derivation_backlog.record(target, queued),
+                Err(OpError::NotFound { .. }) => self.derivation_backlog.clear(target),
+                Err(error) => {
+                    tracing::warn!(namespace = key.namespace().raw(), space = %key.space().0, %error, "space derivation backlog could not be measured");
+                    self.derivation_backlog.unmeasured(target);
+                }
+            }
+        }
+        tracing::debug!(
+            depth = self.derivation_backlog.depth(),
+            complete = self.derivation_backlog.complete(),
+            "space derivation backlog rebuilt"
+        );
+    }
+
+    /// Every space a namespace control store marks as awaiting derivation.
+    /// A namespace whose marks cannot be listed leaves the backlog
+    /// incomplete. Blocking pool only.
+    fn marked_derivation_spaces(&self) -> Vec<SlotKey> {
         let catalog = self.stores.catalog();
+        let mut marked = Vec::new();
         for namespace in catalog.snapshot().keys().copied() {
             if namespace.is_system() {
                 continue;
@@ -146,48 +186,29 @@ impl SpaceOperations {
             if !paths.metadata_db().is_file() {
                 continue;
             }
-            let marked = self
+            let listed = self
                 .stores
                 .get(namespace)
                 .map_err(unavailable)
                 .and_then(|control| {
                     let txn = control.read_txn().map_err(unavailable)?;
-                    derivation_pending_list(&txn, usize::MAX).map_err(unavailable)
+                    work_pending_list(&txn, Some(SpaceWork::Derivation), None, usize::MAX)
+                        .map_err(unavailable)
+                })
+                .and_then(|rows| {
+                    rows.into_iter()
+                        .map(|(space, _)| SlotKey::new(namespace, space))
+                        .collect::<Result<Vec<_>, _>>()
                 });
-            let marked = match marked {
-                Ok(marked) => marked,
+            match listed {
+                Ok(keys) => marked.extend(keys),
                 Err(error) => {
                     tracing::warn!(namespace = namespace.raw(), %error, "pending derivation spaces could not be listed");
                     self.derivation_backlog.unlisted_namespace();
-                    continue;
-                }
-            };
-            for (space, _) in marked {
-                let target = SpaceDerivationTarget::new(namespace, space);
-                let measured = self
-                    .ready_for(&mut owner, namespace, space)
-                    .and_then(|ready| {
-                        let operation = ready
-                            .resident
-                            .try_acquire(ready.resident.identity())
-                            .map_err(unavailable)?;
-                        operation.derivation_queue_len().map_err(unavailable)
-                    });
-                match measured {
-                    Ok(queued) => self.derivation_backlog.record(target, queued),
-                    Err(OpError::NotFound { .. }) => self.derivation_backlog.clear(target),
-                    Err(error) => {
-                        tracing::warn!(namespace = namespace.raw(), space = %space.0, %error, "space derivation backlog could not be measured");
-                        self.derivation_backlog.unmeasured(target);
-                    }
                 }
             }
         }
-        tracing::debug!(
-            depth = self.derivation_backlog.depth(),
-            complete = self.derivation_backlog.complete(),
-            "space derivation backlog rebuilt"
-        );
+        marked
     }
 }
 

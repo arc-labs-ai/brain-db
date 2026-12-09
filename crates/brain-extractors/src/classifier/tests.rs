@@ -401,34 +401,6 @@ fn empty_label_snapshot_yields_skipped() {
 }
 
 #[test]
-fn project_emits_brain_qname_verbatim_from_span_label() {
-    let ext = ClassifierExtractor::new(
-        ExtractorId::from(1),
-        "brain:gliner".into(),
-        entity_target(),
-        1,
-        0.5,
-        Arc::new(LabelCaptureModel::new(Vec::new())),
-        default_labels(),
-    );
-    let span = ClassifiedSpan {
-        label: "brain:Organization".into(),
-        text: "Acme".into(),
-        char_start: 0,
-        char_end: 4,
-        confidence: 0.9,
-    };
-    let item = ext.project(span).expect("entity span projects");
-    match item {
-        ExtractedItem::EntityMention(em) => {
-            assert_eq!(em.entity_type_qname, "brain:Organization");
-            assert_eq!(em.text, "Acme");
-        }
-        other => panic!("expected EntityMention, got {other:?}"),
-    }
-}
-
-#[test]
 fn run_filters_below_confidence_threshold() {
     // Spans carry the *simple* label GLiNER would emit — the extractor
     // remaps them back to the full qname before projection.

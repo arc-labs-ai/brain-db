@@ -1289,8 +1289,11 @@ impl Dispatcher for ByoDispatcher {
 /// The fixture with a live cue cache of `entries` rows installed.
 fn build_cached(outcome: VerifyOutcome, measured: Option<&str>, entries: u64) -> Fixture {
     let mut fix = build(outcome, measured);
-    let cache = brain_embed::CueCache::new(entries * brain_embed::ENTRY_BYTES as u64)
-        .expect("the system random source answers");
+    let cache = brain_embed::CueCache::new(
+        entries * brain_embed::ENTRY_BYTES as u64,
+        std::num::NonZeroUsize::MIN,
+    )
+    .expect("the system random source answers");
     fix.ctx = fix.ctx.with_cue_cache(Arc::new(cache));
     fix
 }

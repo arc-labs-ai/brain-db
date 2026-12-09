@@ -10,6 +10,7 @@
 
 use crate::impl_redb_rkyv_value;
 use crate::tables::contradiction::ContradictionAudit;
+use crate::tables::statement::EvidenceEntryRow;
 use brain_core::{EntityId, MergeId};
 use redb::TableDefinition;
 
@@ -102,9 +103,24 @@ pub struct CurrencyReroute {
     pub record_invalidated_at_before: Option<u64>,
 }
 
+/// Evidence a merge folded into a claim when it folded a later-recorded claim
+/// naming the same object into it. Unmerge removes exactly these entries.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+pub struct EvidenceFold {
+    /// The claim that kept the cell's value and gained the evidence.
+    pub into_bytes: [u8; 16],
+    /// The entries the fold added, each one absent from that claim before.
+    pub added: Vec<EvidenceEntryRow>,
+    /// The claim's confidence before the fold.
+    pub confidence_before: f32,
+    /// The claim's confidence the fold left. Unmerge restores
+    /// `confidence_before` only while the claim still holds this value.
+    pub confidence_after: f32,
+}
+
 /// One survivor cell `(survivor, predicate)` whose claims a merge
-/// re-resolved, because the merge brought claims from both entities into a
-/// single-valued cell.
+/// re-resolved, because the merge brought claims from both entities into
+/// one cell.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
 pub struct CellResettle {
     pub predicate_id: u32,
@@ -116,6 +132,9 @@ pub struct CellResettle {
     /// The cell's contest row before the re-resolution wrote it, `None` when
     /// the cell had none. Meaningful only when `contest_written == 1`.
     pub contest_before: Option<ContradictionAudit>,
+    /// The evidence each fold added to the claim it folded into, in the order
+    /// the folds ran.
+    pub folds: Vec<EvidenceFold>,
 }
 
 /// One relation re-routed off the merged entity during a merge. Stores

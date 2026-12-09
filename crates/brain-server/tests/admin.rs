@@ -618,6 +618,71 @@ async fn metrics_emits_hnsw_counts() {
     server.stop().await;
 }
 
+/// Every space registry family reaches a real scrape, once per shard, with
+/// every state, cause and outcome and no per-space label.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metrics_emits_space_registry_series() {
+    let server = start_admin_with_shards(1).await;
+    let (code, body) = http_get(server.admin_addr, "/metrics").await;
+    assert_eq!(code, 200);
+    let mut expected: Vec<String> = Vec::new();
+    for state in [
+        "cold",
+        "opening",
+        "ready",
+        "faulted",
+        "repair_faulted",
+        "closing",
+        "retiring",
+    ] {
+        expected.push(format!(
+            "brain_space_slots{{shard=\"0\",state=\"{state}\"}} 0"
+        ));
+    }
+    for cause in ["queue_full", "queue_deadline", "residency_full", "busy"] {
+        expected.push(format!(
+            "brain_space_write_backpressure_total{{shard=\"0\",cause=\"{cause}\"}} 0"
+        ));
+    }
+    for outcome in ["retired", "aborted", "faulted"] {
+        expected.push(format!(
+            "brain_space_retirements_total{{shard=\"0\",outcome=\"{outcome}\"}} 0"
+        ));
+    }
+    for family in [
+        "brain_space_resident_reserved_bytes",
+        "brain_space_write_queue_depth_max",
+        "brain_space_cold_opens_total",
+        "brain_space_evictions_total",
+        "brain_space_slot_faults_total",
+    ] {
+        expected.push(format!("{family}{{shard=\"0\"}} 0"));
+    }
+    for family in [
+        "brain_space_write_wait_seconds",
+        "brain_space_write_service_seconds",
+        "brain_space_write_append_seconds",
+        "brain_space_retire_seconds",
+    ] {
+        expected.push(format!("# TYPE {family} histogram"));
+        expected.push(format!("{family}_bucket{{shard=\"0\",le=\"+Inf\"}} 0"));
+        expected.push(format!("{family}_count{{shard=\"0\"}} 0"));
+    }
+    for line in &expected {
+        assert!(
+            body.contains(line.as_str()),
+            "missing {line}; body:\n{body}"
+        );
+    }
+    for line in body.lines().filter(|line| line.starts_with("brain_space_")) {
+        assert!(
+            !line.contains("space_id") && !line.contains("namespace"),
+            "a space registry series names a space: {line}"
+        );
+    }
+    server.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn metrics_emits_retriever_and_query_series() {
     // The retriever_* / query_* families are always wired (recall runs

@@ -173,7 +173,7 @@ pub fn apply_upsert_memory(
     // with the memory row: the record and analyzed terms enter the durable
     // artifact bundle (MEMORY_INSPECT). The writer publishes the vector
     // pointer after its frame is durable. The async workers
-    // (extractor → graph, HyPE → questions) merge the rest in later.
+    // (extractor → graph, edge workers → edges) merge the rest in later.
     {
         let kind_byte = match kind {
             MemoryKind::Episodic => 0,

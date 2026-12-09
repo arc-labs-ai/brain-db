@@ -18,7 +18,7 @@ use parking_lot::RwLock;
 /// stop the rest of the batch: a statement the embed queue has not reached yet
 /// and a statement that was already retired are both ordinary members of a
 /// batch.
-pub(crate) fn retire_question_points(
+pub fn retire_question_points(
     bridge: &RwLock<StatementQuestionHnswIndex>,
     retired: &[StatementId],
 ) -> usize {
@@ -43,10 +43,7 @@ pub(crate) fn retire_question_points(
 /// A write that superseded nothing contributes nothing, and a row that no longer
 /// exists is skipped: a statement that cannot be read owns no probe slots this
 /// caller can account for.
-pub(crate) fn replaced_statement_ids(
-    metadata: &MetadataDb,
-    created: &[StatementId],
-) -> Vec<StatementId> {
+pub fn replaced_statement_ids(metadata: &MetadataDb, created: &[StatementId]) -> Vec<StatementId> {
     if created.is_empty() {
         return Vec::new();
     }

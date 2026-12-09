@@ -44,7 +44,7 @@ use crate::llm::ollama::OllamaRequest;
 /// built-in cadence is 300 s, so a single concurrent in-flight LLM
 /// call is plenty.
 #[derive(Clone)]
-pub(crate) struct SummarizerBridge {
+pub struct SummarizerBridge {
     inner: Arc<Inner>,
 }
 
@@ -56,18 +56,18 @@ struct Inner {
     _runtime: tokio::runtime::Runtime,
 }
 
-pub(crate) enum BridgePayload {
+pub enum BridgePayload {
     #[cfg(feature = "summarizer-ollama")]
     Ollama(OllamaRequest),
 }
 
-pub(crate) struct BridgeRequest {
+pub struct BridgeRequest {
     pub payload: BridgePayload,
     pub reply: flume::Sender<Result<String, SummarizerError>>,
 }
 
 impl SummarizerBridge {
-    pub(crate) fn new(timeout: Duration) -> io::Result<Self> {
+    pub fn new(timeout: Duration) -> io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .thread_name("brain-llm")
@@ -85,7 +85,7 @@ impl SummarizerBridge {
 
     /// Post a request through the bridge. Returns the response body
     /// (the parsed completion text) or a `SummarizerError`.
-    pub(crate) async fn request(&self, payload: BridgePayload) -> Result<String, SummarizerError> {
+    pub async fn request(&self, payload: BridgePayload) -> Result<String, SummarizerError> {
         let (reply_tx, reply_rx) = flume::bounded(1);
         self.inner
             .tx

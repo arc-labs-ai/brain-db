@@ -23,6 +23,9 @@ use crate::{
     RecordsEvidence, SpacePlacement, SpacePlacements, SpaceRecordsError,
 };
 
+/// One row per staged records file: the first-create result, keyed by the
+/// request id the control reservation holds. Registration refuses a second
+/// row, so the table never holds more than the file's own space.
 const RECEIPTS: TableDefinition<&[u8; 16], &[u8]> = TableDefinition::new("__space_create_receipts");
 const RECEIPT_VERSION: u8 = 1;
 const RECEIPT_LENGTH: usize = 106;
@@ -292,6 +295,13 @@ impl SpaceCreateReceipt {
         bytes[66..98].copy_from_slice(&self.digest);
         bytes[98..].copy_from_slice(&self.created_at_unix_nanos.to_le_bytes());
         bytes
+    }
+
+    /// Creates the receipt table, so a read transaction finds it in records
+    /// that hold no registration yet.
+    pub fn materialize_table(txn: &WriteTransaction) -> Result<(), redb::TableError> {
+        txn.open_table(RECEIPTS)?;
+        Ok(())
     }
 
     pub fn require_exact(&self, bytes: &[u8]) -> Result<(), SpaceRegistrationError> {
@@ -622,13 +632,7 @@ pub fn read_active_registration_transaction(
 ) -> Result<(SpaceCreateReceipt, SpaceMetadata), SpaceRegistrationError> {
     let receipt = SpaceCreateReceipt::from_intent(intent);
     validate_space_records_transaction(txn, owner)?;
-    let receipts = match txn.open_table(RECEIPTS) {
-        Ok(table) => table,
-        Err(redb::TableError::TableDoesNotExist(_)) => {
-            return Err(SpaceRegistrationError::MissingResult);
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let receipts = txn.open_table(RECEIPTS)?;
     let stored = receipts
         .get(&intent.request_id())?
         .ok_or(SpaceRegistrationError::MissingResult)?;
@@ -791,11 +795,12 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        match txn.open_table(RECEIPTS) {
-            Ok(table) => assert!(table.get(&[4; 16]).unwrap().is_none()),
-            Err(redb::TableError::TableDoesNotExist(_)) => (),
-            Err(error) => panic!("unexpected receipt read: {error}"),
-        }
+        assert!(txn
+            .open_table(RECEIPTS)
+            .unwrap()
+            .get(&[4; 16])
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -1276,5 +1281,14 @@ mod tests {
             before[2]
         );
         assert!(!fixture.paths.root().exists());
+    }
+
+    #[test]
+    fn space_registration_receipt_table_is_empty_on_a_fresh_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        let txn = db.read_txn().unwrap();
+        let receipts = txn.open_table(RECEIPTS).unwrap();
+        assert!(receipts.get(&[4; 16]).unwrap().is_none());
     }
 }

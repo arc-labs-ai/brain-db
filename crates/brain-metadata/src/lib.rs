@@ -19,10 +19,12 @@ pub mod api_keys;
 pub mod attribution;
 pub mod audit;
 pub mod cascade;
+mod checkpoint_progress;
 pub mod compaction;
 pub mod db;
 pub mod entity;
 pub mod erasure_receipt;
+mod evidence_reclaim;
 pub mod extraction;
 pub mod extractor;
 pub mod frame_crypto;
@@ -33,25 +35,35 @@ pub mod llm_cache;
 pub mod llm_credential;
 pub mod llm_spend;
 pub mod memory_frames;
+mod memory_kind_byte;
 pub mod namespace;
 pub mod page_cache;
+mod reclaim_counts;
 pub mod recovery;
 pub mod registry;
 pub mod relation;
+mod row_aad;
 pub mod schema;
+mod schema_extractor_kind;
 pub mod space;
 mod space_claim;
 mod space_derivation;
-mod space_derivation_hint;
 pub mod space_edit;
 mod space_encode_receipt;
+mod space_entity_vectors;
 mod space_forget_cascade;
+mod space_link;
 mod space_placement;
 mod space_repair_journal;
+mod space_retirement;
 pub mod space_schema;
+mod space_session_index;
 pub mod space_stats;
+#[cfg(target_os = "linux")]
+mod space_subject_erasure;
 mod space_txn_receipt;
 pub mod space_usage;
+mod space_work_hint;
 pub mod statement;
 pub mod storage_version;
 pub mod system_schema;
@@ -94,9 +106,9 @@ pub use db::{
     ActiveSpaceProvision, ActiveSpaceRequest, SpaceProvisionOutcome, SpacePublicationContinuation,
     SpacePublicationError,
 };
-pub use db::{MetadataDb, MetadataDbError};
 #[cfg(target_os = "linux")]
-pub use db::{PublishedSpaceRecords, SpaceRecordsError};
+pub use db::{LexicalAnalyzer, LexicalIndexing, PublishedSpaceRecords, SpaceRecordsError};
+pub use db::{MetadataDb, MetadataDbError};
 pub use entity::erasure::{
     subject_erase_phase1, subject_erase_phase1_live_store, LiveStoreReport, Phase1Error,
     Phase1Report,
@@ -127,8 +139,8 @@ pub use entity::review::{
     MergeReviewError,
 };
 pub use entity::trigram::{
-    candidates_for_query, extract_trigrams, index_entity_trigrams, jaccard,
-    lookup_candidates_by_trigram, remove_entity_trigrams, trigrams_of_entity, TrigramOpError,
+    candidates_for_query, extract_trigrams, index_entity_trigrams, jaccard, remove_entity_trigrams,
+    trigrams_of_entity, TrigramOpError,
 };
 pub use entity::types::{
     entity_type_exists_rtxn, entity_type_intern, entity_type_label_qnames, entity_type_list_scoped,
@@ -148,7 +160,7 @@ pub use frames::{reclaim_memory_frames, FrameRefusal, ReclaimError, ReclaimRepor
 pub use generation_keys::{
     GenerationCredentialKey, GenerationCredentialRoute, GenerationKeyDestruction,
     GenerationKeyError, GenerationKeyScope, GenerationKeySnapshot, GenerationKeyState,
-    GenerationPayloadKey, GenerationReadKeys, GenerationRootKeys,
+    GenerationPayloadKey, GenerationReadKeys, GenerationRootKeys, GenerationSubjectDestruction,
 };
 pub use llm_cache::scoped::{
     drop_row as llm_cache_drop_row, drop_space as llm_cache_drop_space,
@@ -177,6 +189,11 @@ pub use tables::entity::{EntityMetadata, RenderedName};
 pub use tables::entity_mention::{
     EntityKeys, EntityMentionRow, InMemoryEntityKeys, MentionKeyError, MentionPayload, NameTag,
     NameTagKey, RowAad, SubjectDataKeys, SubjectId, SubjectKeyState, NAME_TAG_LEN,
+};
+pub use tables::lexical_postings::{
+    ensure_lexical_key, insert_terms, lexical_key, remove_memory as remove_lexical_postings,
+    verify_stamp as verify_lexical_stamp, LexicalAnalyzerStamp, LexicalPostingsError,
+    LexicalTermKey, PostingIter, PostingsReader, TermDigest,
 };
 pub use tables::memory_payload::{
     ArtifactReader, MemoryKeying, MemoryPayload, MemoryPayloadClass, MemoryPayloadError, TextReader,
@@ -235,34 +252,70 @@ pub use space_derivation::{
     preview_space_derivation_requeue, read_space_derivation_receipt, DerivationOrigin,
     DerivationRequeue, DerivationRequeueError, DerivationRequeueOutcome, DerivationSettlement,
     DerivedCounts, DerivedEntity, DerivedGraph, DerivedNode, DerivedObject, DerivedRelation,
-    DerivedStatement, QualifiedName, SpaceDerivation, SpaceDerivationApplied,
+    DerivedRetraction, DerivedStatement, QualifiedName, SpaceDerivation, SpaceDerivationApplied,
     SpaceDerivationBatchCheck, SpaceDerivationCorruption, SpaceDerivationError,
     SpaceDerivationInvalid, SpaceDerivationOutcome, SpaceDerivationReceipt, SpaceStatementDocument,
     MAX_DERIVATIONS_PER_RECORD, MAX_DERIVED_ENTITIES, MAX_DERIVED_RELATIONS,
-    MAX_DERIVED_STATEMENTS, MAX_DERIVED_TEXT_BYTES,
+    MAX_DERIVED_RETRACTIONS, MAX_DERIVED_STATEMENTS, MAX_DERIVED_TEXT_BYTES,
 };
-pub use space_derivation_hint::{
-    derivation_pending_clear, derivation_pending_list, derivation_pending_mark,
-    SpaceDerivationHintError,
-};
+pub use space_derivation::{extraction_entity_verdicts, retraction_matches};
 pub use space_encode_receipt::{
     insert_space_encode_receipt, read_space_encode_receipt, ContentHitRequest, SpaceEncodeReceipt,
     SpaceEncodeReceiptError, SpaceEncodeReceiptInsert,
+};
+pub use space_entity_vectors::{
+    apply_space_entity_vectors_in_txn, check_space_entity_vectors, commit_space_entity_vectors,
+    drop_erased_subject_entity_vectors, entity_embed_enqueue, entity_embed_queue,
+    entity_embed_queue_len, entity_vector_rows, materialize_space_entity_vector_tables,
+    read_space_entity_vectors_receipt, EmbedCandidate, EmbedRequest, EntityVectorEntry,
+    EntityVectorPage, EntityVectorRow, EntityVectorSettlement, SealedSpaceEntityVectors,
+    SpaceEntityVectors, SpaceEntityVectorsApplied, SpaceEntityVectorsCorruption,
+    SpaceEntityVectorsError, SpaceEntityVectorsInvalid, SpaceEntityVectorsOutcome,
+    SpaceEntityVectorsReceipt, ENTITY_VECTOR_FRAME_CLASS, MAX_ENTITY_VECTORS_PER_RECORD,
 };
 pub use space_forget_cascade::{
     apply_space_forget_cascade, revert_space_forget, SpaceForgetCascade, SpaceForgetCascadeError,
     SpaceForgetRevert, SpaceForgetTransition, SpaceMemoryState,
 };
+pub use space_link::{
+    apply_space_link_in_txn, check_consolidation_sources, check_space_link,
+    commit_space_consolidation, commit_space_link, consolidation_applied_through,
+    consolidation_queue, consolidation_queue_remove, link_queue, link_queue_enqueue,
+    read_space_link_receipt, AutoEdgePolicy, ConsolidationCommitted, ConsolidationSources,
+    ConsolidationStep, FollowedLink, LinkFailure, LinkStageOutcome, MemoryWrite, SimilarLink,
+    SourceLinks, SourceSettlement, SpaceConsolidation, SpaceConsolidationError,
+    SpaceConsolidationInvalid, SpaceConsolidationOutcome, SpaceLinkApplied, SpaceLinkBatch,
+    SpaceLinkCorruption, SpaceLinkError, SpaceLinkInvalid, SpaceLinkOutcome, SpaceLinkPolicy,
+    SpaceLinkReceipt, TemporalEdgePolicy, CONSOLIDATION_SIMILARITY_MIN, MAX_CONSOLIDATION_SETTLED,
+    MAX_CONSOLIDATION_SOURCES, MAX_FOLLOWED_BY_OUT, MAX_LINK_SOURCES, MAX_SIMILAR_PER_SOURCE,
+    MAX_SIMILAR_TO_DEGREE, MIN_CONSOLIDATION_SOURCES,
+};
 pub use space_placement::{
-    CreatePlacement, PlacementCorruption, PlacementError, PlacementState, RecordsEvidence,
-    ReservePlacement, SpacePlacement, SpacePlacementPage, SpacePlacements,
+    CreatePlacement, PlacementCorruption, PlacementError, PlacementRemoval, PlacementState,
+    RecordsEvidence, ReservePlacement, SpacePlacement, SpacePlacementPage, SpacePlacements,
 };
 pub use space_repair_journal::{
-    SpaceRepairIntent, SpaceRepairJournal, SpaceRepairJournalError, SpaceRepairTarget,
+    purge_space_repair_intent, SpaceRepairIntent, SpaceRepairJournal, SpaceRepairJournalError,
+    SpaceRepairTarget,
+};
+pub use space_retirement::{
+    abort_space_retirement, begin_space_retirement, finish_space_retirement, placement_retiring,
+    SpaceRetirementError,
+};
+pub use space_session_index::{select_session_forget, session_memories_first_n};
+#[cfg(target_os = "linux")]
+pub use space_subject_erasure::{
+    space_subject_sweep, GenerationSubjectErased, SpaceSubjectErasureError, SubjectSweep,
+    SubjectSweepLimit, SubjectSweepStep, MAX_SUBJECT_SWEEP_MEMORIES,
 };
 pub use space_txn_receipt::{
     insert_space_txn_receipt, read_space_txn_receipt, SpaceTxnReceipt, SpaceTxnReceiptError,
     SpaceTxnReceiptInsert, MAX_SPACE_TXN_RECEIPTS,
+};
+pub use space_work_hint::{
+    derivation_backlog_add, derivation_backlog_set, work_pending_clear, work_pending_forget_space,
+    work_pending_get, work_pending_list, work_pending_mark, SpaceWork, SpaceWorkHint,
+    SpaceWorkHintError,
 };
 pub use statement::{
     allocate_evidence_overflow, evidence_overflow_load, evidence_overflow_put,

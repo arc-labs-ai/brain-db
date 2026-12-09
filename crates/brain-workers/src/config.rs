@@ -131,6 +131,14 @@ pub enum WorkerKind {
     /// over a ceiling. **Off by default** — inert without a residency source,
     /// and a namespace with no provisioned budget refuses every pass.
     Residency,
+    /// Settles derived similarity and temporal edges for the memories queued
+    /// in exact spaces, through the space owner, and reports both stages for
+    /// every settled memory. Runs whenever the shard holds space generations;
+    /// a disabled edge stage still settles and reports `Empty`.
+    SpaceLink,
+    /// Consolidates the near-duplicate memories queued in exact spaces into
+    /// `Consolidated` memories, through the space owner.
+    SpaceConsolidation,
 }
 
 impl WorkerKind {
@@ -170,6 +178,8 @@ impl WorkerKind {
             Self::AmbiguityResolver => "ambiguity_resolver",
             Self::SpaceGraphWarm => "space_graph_warm",
             Self::Residency => "residency",
+            Self::SpaceLink => "space_link",
+            Self::SpaceConsolidation => "space_consolidation",
         }
     }
 }
@@ -290,6 +300,14 @@ impl WorkerConfig {
             // the inert one, and a live source would evict against budgets
             // nobody has provisioned yet.
             WorkerKind::Residency => (false, Duration::from_secs(60), 16, 30_000),
+            // Same cadence as the namespace edge workers: a 100ms tick keeps
+            // encode-to-edge latency tight, 256 sources cap one cycle's
+            // commits, and 5s caps its runtime.
+            WorkerKind::SpaceLink => (true, Duration::from_millis(100), 256, 5_000),
+            // Each consolidation is a summariser and an embedding call, so the
+            // cadence is slow: a pass every 60s loads at most 64 queued
+            // memories and its 30s runtime caps the provider calls.
+            WorkerKind::SpaceConsolidation => (true, Duration::from_secs(60), 64, 30_000),
         };
         Self {
             enabled,
@@ -320,5 +338,25 @@ mod tests {
         assert_eq!(received.interval, Duration::from_secs(17));
         assert_eq!(received.batch_size, 3);
         assert_eq!(received.max_runtime, Duration::from_millis(250));
+    }
+
+    #[test]
+    fn space_link_runs_by_default_on_the_edge_cadence() {
+        let config = WorkerConfig::defaults_for(WorkerKind::SpaceLink);
+        assert!(config.enabled);
+        assert_eq!(config.interval, Duration::from_millis(100));
+        assert_eq!(config.batch_size, 256);
+        assert_eq!(config.max_runtime, Duration::from_secs(5));
+        assert_eq!(WorkerKind::SpaceLink.name(), "space_link");
+    }
+
+    #[test]
+    fn space_consolidation_runs_by_default_on_a_slow_cadence() {
+        let config = WorkerConfig::defaults_for(WorkerKind::SpaceConsolidation);
+        assert!(config.enabled);
+        assert_eq!(config.interval, Duration::from_secs(60));
+        assert_eq!(config.batch_size, 64);
+        assert_eq!(config.max_runtime, Duration::from_secs(30));
+        assert_eq!(WorkerKind::SpaceConsolidation.name(), "space_consolidation");
     }
 }

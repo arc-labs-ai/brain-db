@@ -9,7 +9,7 @@
 //! Each operation runs the primitive the namespace path already runs:
 //! supersede, tombstone, retract, void, resolve-conflict and retier for
 //! claims; merge, unmerge, rename, spelling additions and tombstone for
-//! entities. A request id names one edit: the same id with the same digest is
+//! entities; supersede and tombstone for relations. A request id names one edit: the same id with the same digest is
 //! an exact repeat, and with a different digest it is refused.
 //!
 //! An edit carries every input its operation reads that the generation does
@@ -17,7 +17,9 @@
 //! void restores — so a replay re-executes it to the same rows.
 
 mod answer;
+mod entity;
 mod receipt;
+mod relation;
 
 #[cfg(test)]
 mod tests;
@@ -27,15 +29,19 @@ use std::collections::HashSet;
 use brain_core::truth::{Currency, Polarity, TrustTier, WriterChannel};
 use brain_core::{
     EntityId, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, NamespaceId, PredicateId,
-    RequestId, SessionId, Statement, StatementId, StatementKind, StatementObject, SubjectId,
-    SubjectRef, TombstoneReason, INLINE_EVIDENCE_CAP,
+    RelationId, RequestId, SessionId, Statement, StatementId, StatementKind, StatementObject,
+    SubjectId, SubjectRef, TombstoneReason, INLINE_EVIDENCE_CAP,
 };
 use brain_storage::wal::payload::ClaimWriter;
 use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
 use redb::{ReadableTable, WriteTransaction};
 
+use crate::entity::duplicates::MergeProposalError;
+use crate::entity::merge::EntityMergeOpError;
+use crate::entity::ops::EntityOpError;
 use crate::recovery::currency::{retier_statement, void_statement, RetierOutcome, VoidOutcome};
+use crate::relation::ops::RelationOpError;
 use crate::statement::{
     contest_claims, contest_resolve, currency_from_byte, statement_retract,
     statement_schema_version, statement_supersede, statement_tombstone, StatementOpError,
@@ -45,7 +51,13 @@ use crate::tables::scope::RowScope;
 use crate::tables::statement::{statement_from_metadata, StatementMetadata, STATEMENTS_TABLE};
 
 pub use answer::SpaceEditAnswer;
-pub use receipt::{read_space_edit_receipt, SpaceEditReceipt};
+pub use entity::{
+    EntityMergeTerms, EntitySpelling, EntitySpellings, ENTITY_ATTRIBUTES_MAX_BYTES,
+    ENTITY_SPELLINGS_MAX, ENTITY_SPELLING_MAX_BYTES, MERGE_GRACE_MAX_SECONDS,
+    MERGE_REASON_MAX_BYTES,
+};
+pub use receipt::{materialize_space_edit_receipts, read_space_edit_receipt, SpaceEditReceipt};
+pub use relation::{RelationReplacement, RelationReplacementFields};
 
 /// The most claims one void may restore.
 pub const VOID_DISPLACED_MAX: usize = 64;
@@ -79,6 +91,28 @@ pub enum SpaceEditInvalid {
     TombstoneReason(TombstoneReason),
     #[error("a void restores 0..={VOID_DISPLACED_MAX} distinct claims other than its target")]
     Displaced,
+    #[error("edit names a nil entity id")]
+    NilEntity,
+    #[error("edit names a nil relation id")]
+    NilRelation,
+    #[error("an entity spelling must be non-blank and at most {ENTITY_SPELLING_MAX_BYTES} bytes")]
+    Spelling,
+    #[error("an entity update adds 1..={ENTITY_SPELLINGS_MAX} distinct spellings")]
+    SpellingCount,
+    #[error("entity attributes exceed {ENTITY_ATTRIBUTES_MAX_BYTES} bytes")]
+    Attributes,
+    #[error("an entity cannot be merged into itself")]
+    MergeSelf,
+    #[error("merge confidence must be finite and at least the merge threshold")]
+    MergeConfidence,
+    #[error("merge reason exceeds {MERGE_REASON_MAX_BYTES} bytes")]
+    MergeReason,
+    #[error("merge grace period exceeds {MERGE_GRACE_MAX_SECONDS} seconds")]
+    MergeGrace,
+    #[error("a relation supersede must mint a relation id other than the one it replaces")]
+    RelationSupersedeSelf,
+    #[error("relation evidence must contain 0..={INLINE_EVIDENCE_CAP} distinct memories")]
+    RelationEvidence,
 }
 
 /// An edit the generation's current rows refuse.
@@ -117,6 +151,14 @@ pub enum SpaceEditError {
     Corruption(#[from] SpaceEditCorruption),
     #[error("statement operation: {0}")]
     Statement(#[from] StatementOpError),
+    #[error("entity operation: {0}")]
+    Entity(#[from] EntityOpError),
+    #[error("entity merge: {0}")]
+    EntityMerge(#[from] EntityMergeOpError),
+    #[error("merge proposals: {0}")]
+    MergeProposal(#[from] MergeProposalError),
+    #[error("relation operation: {0}")]
+    Relation(#[from] RelationOpError),
     #[error("redb table: {0}")]
     Table(#[from] redb::TableError),
     #[error("redb storage: {0}")]
@@ -134,6 +176,13 @@ pub enum SpaceEditKind {
     Void,
     ResolveConflict,
     Retier,
+    EntityUpdate,
+    EntityRename,
+    EntityMerge,
+    EntityUnmerge,
+    EntityTombstone,
+    RelationSupersede,
+    RelationTombstone,
 }
 
 impl SpaceEditKind {
@@ -146,6 +195,13 @@ impl SpaceEditKind {
             Self::Void => 4,
             Self::ResolveConflict => 5,
             Self::Retier => 6,
+            Self::EntityUpdate => 7,
+            Self::EntityRename => 8,
+            Self::EntityMerge => 9,
+            Self::EntityUnmerge => 10,
+            Self::EntityTombstone => 11,
+            Self::RelationSupersede => 12,
+            Self::RelationTombstone => 13,
         }
     }
 
@@ -158,6 +214,13 @@ impl SpaceEditKind {
             4 => Self::Void,
             5 => Self::ResolveConflict,
             6 => Self::Retier,
+            7 => Self::EntityUpdate,
+            8 => Self::EntityRename,
+            9 => Self::EntityMerge,
+            10 => Self::EntityUnmerge,
+            11 => Self::EntityTombstone,
+            12 => Self::RelationSupersede,
+            13 => Self::RelationTombstone,
             _ => return None,
         })
     }
@@ -229,7 +292,7 @@ impl Replacement {
     }
 }
 
-/// The claim operations a space edit performs.
+/// The claim, entity and relation operations a space edit performs.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SpaceEditOp {
     /// Replace `old` with a new claim in the same cell, extending its chain.
@@ -260,6 +323,38 @@ pub enum SpaceEditOp {
         id: StatementId,
         new_tier: TrustTier,
     },
+    /// Record spellings of an entity as the edit subject's mentions; a
+    /// spelling other than the identity resolves as an alias.
+    EntityUpdate {
+        id: EntityId,
+        session: SessionId,
+        spellings: EntitySpellings,
+    },
+    /// Move an entity's identity to a new spelling; the old one stays an
+    /// alias of the same entity.
+    EntityRename {
+        id: EntityId,
+        session: SessionId,
+        spelling: EntitySpelling,
+    },
+    /// Redirect `merged` to `survivor`, rerouting its claims and relations.
+    EntityMerge {
+        survivor: EntityId,
+        merged: EntityId,
+        terms: EntityMergeTerms,
+    },
+    /// Reverse the merge of `merged` within its grace period.
+    EntityUnmerge { merged: EntityId },
+    /// Retire an entity from resolution, keeping its row on record.
+    EntityTombstone { id: EntityId },
+    /// Replace `old` with a relation of the same type and endpoints,
+    /// extending its chain.
+    RelationSupersede {
+        old: RelationId,
+        new: RelationReplacement,
+    },
+    /// Retire a relation, keeping it on record.
+    RelationTombstone { id: RelationId },
 }
 
 impl SpaceEditOp {
@@ -272,6 +367,13 @@ impl SpaceEditOp {
             Self::Void { .. } => SpaceEditKind::Void,
             Self::ResolveConflict { .. } => SpaceEditKind::ResolveConflict,
             Self::Retier { .. } => SpaceEditKind::Retier,
+            Self::EntityUpdate { .. } => SpaceEditKind::EntityUpdate,
+            Self::EntityRename { .. } => SpaceEditKind::EntityRename,
+            Self::EntityMerge { .. } => SpaceEditKind::EntityMerge,
+            Self::EntityUnmerge { .. } => SpaceEditKind::EntityUnmerge,
+            Self::EntityTombstone { .. } => SpaceEditKind::EntityTombstone,
+            Self::RelationSupersede { .. } => SpaceEditKind::RelationSupersede,
+            Self::RelationTombstone { .. } => SpaceEditKind::RelationTombstone,
         }
     }
 
@@ -330,6 +432,45 @@ impl SpaceEditOp {
                     return Err(SpaceEditInvalid::NilStatement);
                 }
             }
+            Self::EntityUpdate { id, .. }
+            | Self::EntityRename { id, .. }
+            | Self::EntityUnmerge { merged: id }
+            | Self::EntityTombstone { id } => {
+                if id.to_bytes() == [0; 16] {
+                    return Err(SpaceEditInvalid::NilEntity);
+                }
+            }
+            Self::EntityMerge {
+                survivor, merged, ..
+            } => {
+                if survivor.to_bytes() == [0; 16] || merged.to_bytes() == [0; 16] {
+                    return Err(SpaceEditInvalid::NilEntity);
+                }
+                if survivor == merged {
+                    return Err(SpaceEditInvalid::MergeSelf);
+                }
+            }
+            Self::RelationSupersede { old, new } => {
+                if old.to_bytes() == [0; 16] {
+                    return Err(SpaceEditInvalid::NilRelation);
+                }
+                if *old == new.fields().relation_id {
+                    return Err(SpaceEditInvalid::RelationSupersedeSelf);
+                }
+                if let Some(foreign) = new
+                    .fields()
+                    .evidence
+                    .iter()
+                    .find(|memory| memory.namespace() != namespace)
+                {
+                    return Err(SpaceEditInvalid::ForeignEvidence(*foreign));
+                }
+            }
+            Self::RelationTombstone { id } => {
+                if id.to_bytes() == [0; 16] {
+                    return Err(SpaceEditInvalid::NilRelation);
+                }
+            }
         }
         Ok(())
     }
@@ -361,7 +502,8 @@ pub struct SpaceEdit {
 impl SpaceEdit {
     /// Refuses a system namespace, a zero digest, nil ids, a tombstone reason
     /// only the server stamps, a supersede citing another namespace's memory,
-    /// and a void restoring more than [`VOID_DISPLACED_MAX`] claims.
+    /// a void restoring more than [`VOID_DISPLACED_MAX`] claims, a self-merge
+    /// and a relation supersede that reuses the old relation's id.
     pub fn new(origin: SpaceEditOrigin, op: SpaceEditOp) -> Result<Self, SpaceEditInvalid> {
         if origin.namespace.is_system() {
             return Err(SpaceEditInvalid::SystemNamespace);
@@ -397,8 +539,12 @@ pub enum SpaceEditOutcome {
     /// The edit changed the space at this commit.
     Applied(SpaceEditAnswer),
     /// The receipt already held this request with the same digest; nothing
-    /// changed and the stored answer is returned.
-    ExactRepeat(SpaceEditAnswer),
+    /// changed, and the stored answer is returned with the instant the first
+    /// commit was stamped with.
+    ExactRepeat {
+        answer: SpaceEditAnswer,
+        at_unix_nanos: u64,
+    },
 }
 
 impl SpaceEditOutcome {
@@ -406,7 +552,18 @@ impl SpaceEditOutcome {
     #[must_use]
     pub fn answer(&self) -> &SpaceEditAnswer {
         match self {
-            Self::Applied(answer) | Self::ExactRepeat(answer) => answer,
+            Self::Applied(answer) | Self::ExactRepeat { answer, .. } => answer,
+        }
+    }
+
+    /// The instant the answer is stamped with: `edit`'s own when it applied
+    /// now, the first commit's when it is an exact repeat, so a repeat answers
+    /// exactly what the first commit answered.
+    #[must_use]
+    pub fn at_unix_nanos(&self, edit: &SpaceEdit) -> u64 {
+        match self {
+            Self::Applied(_) => edit.origin.at_unix_nanos,
+            Self::ExactRepeat { at_unix_nanos, .. } => *at_unix_nanos,
         }
     }
 }
@@ -419,8 +576,8 @@ pub fn check_space_edit(
     edit: &SpaceEdit,
     keys: &dyn EntityKeys,
 ) -> Result<SpaceEditAnswer, SpaceEditError> {
-    if let Some(answer) = receipt::repeat_answer(txn, edit)? {
-        return Ok(answer);
+    if let Some(receipt) = receipt::repeat_of(txn, edit)? {
+        return Ok(receipt.answer());
     }
     apply_op(txn, edit, keys)
 }
@@ -437,8 +594,11 @@ pub fn commit_space_edit(
     if lsn.raw() == 0 {
         return Err(SpaceEditError::MissingLsn);
     }
-    let outcome = match receipt::repeat_answer(&txn, edit)? {
-        Some(answer) => SpaceEditOutcome::ExactRepeat(answer),
+    let outcome = match receipt::repeat_of(&txn, edit)? {
+        Some(receipt) => SpaceEditOutcome::ExactRepeat {
+            answer: receipt.answer(),
+            at_unix_nanos: receipt.at_unix_nanos(),
+        },
         None => {
             let answer = apply_op(&txn, edit, keys)?;
             receipt::write(&txn, edit, lsn, &answer)?;
@@ -454,14 +614,21 @@ pub fn commit_space_edit(
     Ok(outcome)
 }
 
-/// Entity keys open sealed spellings; no claim operation reads them.
+/// Entity keys seal and open entity spellings; no claim or relation
+/// operation reads them.
 fn apply_op(
     txn: &WriteTransaction,
     edit: &SpaceEdit,
-    _keys: &dyn EntityKeys,
+    keys: &dyn EntityKeys,
 ) -> Result<SpaceEditAnswer, SpaceEditError> {
     let scope = edit.scope();
     let at = edit.origin.at_unix_nanos;
+    let entities = entity::EntityEditContext {
+        keys,
+        scope,
+        subject: edit.origin.subject,
+        at_unix_nanos: at,
+    };
     match &edit.op {
         SpaceEditOp::Supersede { old, new } => supersede(txn, edit, scope, *old, new),
         SpaceEditOp::Tombstone { id, reason } => {
@@ -529,6 +696,27 @@ fn apply_op(
                 }
             })
         }
+        SpaceEditOp::EntityUpdate {
+            id,
+            session,
+            spellings,
+        } => entity::update(txn, &entities, *id, *session, spellings),
+        SpaceEditOp::EntityRename {
+            id,
+            session,
+            spelling,
+        } => entity::rename(txn, &entities, *id, *session, spelling),
+        SpaceEditOp::EntityMerge {
+            survivor,
+            merged,
+            terms,
+        } => entity::merge(txn, &entities, *survivor, *merged, terms),
+        SpaceEditOp::EntityUnmerge { merged } => entity::unmerge(txn, &entities, *merged),
+        SpaceEditOp::EntityTombstone { id } => entity::tombstone(txn, &entities, *id),
+        SpaceEditOp::RelationSupersede { old, new } => {
+            relation::supersede(txn, scope, edit.origin.subject, at, *old, new)
+        }
+        SpaceEditOp::RelationTombstone { id } => relation::tombstone(txn, scope, at, *id),
     }
 }
 

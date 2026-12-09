@@ -6,7 +6,8 @@
 //! - `QueryTrace`    (0x0162 / 0x01E2) — plan + execute; return rendered
 //!   plan-with-execution text.
 //!
-//! EXPLAIN accepts an authorized generation. TRACE uses the shard retrievers.
+//! EXPLAIN plans against the admitted generation's statistics, read in one
+//! snapshot without executing. TRACE uses the shard retrievers.
 
 use brain_core::StatementKind;
 use brain_core::{EntityId, PredicateId};
@@ -70,11 +71,15 @@ enum PredicateResolution {
     EmptyResultSet,
 }
 
-/// Lower the exact passage plan for the authorized generation.
-pub fn handle_query_explain(
+/// Lower the exact passage plan for the admitted generation against the
+/// statistics RECALL plans with, the cue's term document frequency included. The
+/// plan carries row estimates and its cost, and a plan RECALL would refuse is
+/// refused with the same error. `keys(None)` opens the space key.
+pub fn handle_query_explain<K: brain_metadata::SubjectDataKeys>(
     req: QueryExplainRequest,
-    identity: brain_storage::SpaceIdentity,
+    resident: &brain_planner::executor::ResidentSpaceRead,
     deadline: std::time::Instant,
+    keys: impl FnOnce(Option<brain_core::SubjectId>) -> Result<K, brain_metadata::GenerationKeyError>,
 ) -> Result<QueryExplainResponse, OpError> {
     let query = req.query;
     if let RetrieverSelectionWire::Explicit(lanes) = &query.retrievers {
@@ -123,7 +128,8 @@ pub fn handle_query_explain(
         resolved_cell: None,
         claims_cursor: Vec::new(),
     };
-    crate::handlers::recall::explain_resident_recall(recall, identity, deadline)
+    let stats = crate::handlers::recall::resident_recall_stats(resident, &recall.cue_text, keys)?;
+    crate::handlers::recall::explain_resident_recall(recall, resident.identity(), stats, deadline)
 }
 
 /// TRACE — plan + execute, return rendered plan-with-execution text.

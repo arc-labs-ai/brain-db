@@ -588,7 +588,7 @@ mod tests {
             request_id: RequestId::from([39; 16]),
             request_digest: [22; 32],
             operation_time_unix_nanos: 4_248,
-            outcome: ReceiptOutcome::insert(Lsn(lsn), SpaceEncodeEffects::extraction(true))
+            outcome: ReceiptOutcome::insert(Lsn(lsn), SpaceEncodeEffects::derivations(true))
                 .unwrap(),
             memory_id: MemoryId::pack(17, slot, 1),
             session_id: SessionId::from(91),
@@ -731,7 +731,9 @@ mod tests {
         ));
         let payload = SpaceEncodePayload::new(expected.identity(), expected.request_id(), body)
             .unwrap()
-            .with_effects(SpaceEncodeEffects::extraction(expected.has_active_schema()));
+            .with_effects(SpaceEncodeEffects::derivations(
+                expected.has_active_schema(),
+            ));
         let decoded = SpaceEncodePayload::decode(&payload.encode_to_bytes()).unwrap();
         let restored =
             SpaceEncodeReceipt::from_payload(expected.namespace(), expected.lsn(), &decoded)
@@ -739,7 +741,11 @@ mod tests {
         assert_eq!(restored, expected);
         assert_eq!(
             restored.queued_stages().collect::<Vec<_>>(),
-            [SpaceEncodeStage::Extractor]
+            [
+                SpaceEncodeStage::AutoEdge,
+                SpaceEncodeStage::TemporalEdge,
+                SpaceEncodeStage::Extractor
+            ]
         );
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("records.redb");
@@ -764,9 +770,11 @@ mod tests {
             (KIND, 255),
             (EFFECTS.start, 2),
             (EFFECTS.start + 1, 0),
+            (EFFECTS.start + 1, 4),
+            (EFFECTS.start + 1, 3),
             (EFFECTS.start + 1, 12),
             (EFFECTS.start + 1, 8),
-            (EFFECTS.start + 1, 13),
+            (EFFECTS.start + 1, 15),
             (EFFECTS.start + 1, 16),
         ] {
             let mut bytes = original.encode();
@@ -822,7 +830,7 @@ mod tests {
                 ..original
             },
             SpaceEncodeReceipt {
-                outcome: ReceiptOutcome::insert(Lsn(125), SpaceEncodeEffects::extraction(true))
+                outcome: ReceiptOutcome::insert(Lsn(125), SpaceEncodeEffects::derivations(true))
                     .unwrap(),
                 ..original
             },
@@ -849,7 +857,7 @@ mod tests {
             SpaceEncodeReceipt {
                 outcome: ReceiptOutcome::insert(
                     original.lsn(),
-                    SpaceEncodeEffects::extraction(false),
+                    SpaceEncodeEffects::derivations(false),
                 )
                 .unwrap(),
                 ..original
@@ -1015,7 +1023,7 @@ mod tests {
             SpaceEncodeReceipt {
                 namespace,
                 request_digest: digest,
-                outcome: ReceiptOutcome::insert(lsn, SpaceEncodeEffects::extraction(true))?,
+                outcome: ReceiptOutcome::insert(lsn, SpaceEncodeEffects::derivations(true))?,
                 memory_id,
                 ..original
             }

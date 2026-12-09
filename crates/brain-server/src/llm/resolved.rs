@@ -19,10 +19,10 @@ use std::time::Duration;
 use brain_llm::{CredentialOutcome, LlmCredentialResolver, LlmMessage, LlmRequest, LlmRole};
 use brain_workers::{Summarizer, SummarizerError};
 
-use crate::llm::prompt::build_consolidation_prompt;
+use crate::consolidation_prompt::build_consolidation_prompt;
 
 /// Summarizes through whichever credential the namespace registered.
-pub(crate) struct ResolvedSummarizer {
+pub struct ResolvedSummarizer {
     resolver: Arc<dyn LlmCredentialResolver>,
     temperature: f32,
     max_tokens: u32,
@@ -30,7 +30,7 @@ pub(crate) struct ResolvedSummarizer {
 }
 
 impl ResolvedSummarizer {
-    pub(crate) fn new(
+    pub fn new(
         resolver: Arc<dyn LlmCredentialResolver>,
         temperature: f32,
         max_summary_chars: u32,

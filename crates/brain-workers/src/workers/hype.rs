@@ -53,21 +53,21 @@ const HYPE_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const HYPE_MIN_CALL_BUDGET: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
-pub(super) struct HypeCallBudget<'a> {
+pub struct HypeCallBudget<'a> {
     deadline: CycleDeadline,
     metrics: &'a ExtractorMetrics,
     ctx: Option<&'a WorkerContext>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HypeInterruption {
+pub enum HypeInterruption {
     Shutdown,
     Deferred,
     TimedOut,
 }
 
 impl<'a> HypeCallBudget<'a> {
-    pub(super) fn new(
+    pub fn new(
         deadline: CycleDeadline,
         metrics: &'a ExtractorMetrics,
         ctx: Option<&'a WorkerContext>,
@@ -166,8 +166,8 @@ pub struct HypeGenerator {
     embedder: Arc<dyn Dispatcher>,
     index: Arc<RwLock<HypeHnswIndex>>,
     /// The namespace-store resolver. Every row HyPE writes — the question
-    /// vectors, the neighborhood hash, the write-artifact bundle, the
-    /// lexical reindex and the spend ledger — is a tenant row in the owning
+    /// vectors, the neighborhood hash, the lexical reindex and the spend
+    /// ledger — is a tenant row in the owning
     /// namespace's own database under `ns/<id>/`, never in the shard-level
     /// store. A generator handed a single `Arc<MetadataDb>` was handed the
     /// shard store by its wiring, so its vectors landed where no read and no
@@ -285,7 +285,7 @@ impl HypeGenerator {
     /// are embedded into the same HyPE pool the read path probes, so a
     /// multi-hop query resolves to a single cheap ANN lookup with no read-side
     /// LLM call.
-    pub(super) async fn generate_for(
+    pub async fn generate_for(
         &self,
         namespace: &str,
         memory_id: MemoryId,
@@ -409,21 +409,6 @@ impl HypeGenerator {
             }
         }
 
-        // Capture the generated question TEXT into this memory's durable
-        // write-artifact bundle (MEMORY_INSPECT). The vectors are the
-        // retrieval artifact; the question strings are otherwise discarded
-        // here, so the bundle is the only place they survive for inspection.
-        // Best-effort — a failure never fails HyPE generation itself.
-        if let Err(e) =
-            brain_ops::memory_artifact::merge_hype_questions(&store, memory_id, questions.clone())
-        {
-            tracing::warn!(
-                target: "brain_workers::hype",
-                memory_id = ?memory_id,
-                error = %e,
-                "artifact hype-question merge failed (vectors persisted; bundle questions deferred)",
-            );
-        }
         let mut failure = None;
         match brain_ops::index::text_indexer::reindex_with_questions(
             &store,
@@ -486,7 +471,7 @@ impl HypeGenerator {
     /// old rows (delete-then-put) and the live index points are swapped via
     /// [`HypeHnswIndex::refresh_memory`]. A matching hash is a cheap no-op (one
     /// redb point read, no LLM). Best-effort, like [`Self::generate_for`].
-    pub(super) async fn refresh_for(
+    pub async fn refresh_for(
         &self,
         namespace: &str,
         memory_id: MemoryId,
@@ -646,16 +631,6 @@ impl HypeGenerator {
             }
         };
 
-        if let Err(error) =
-            brain_ops::memory_artifact::merge_hype_questions(&store, memory_id, questions.clone())
-        {
-            tracing::warn!(
-                target: "brain_workers::hype",
-                memory_id = ?memory_id,
-                error = %error,
-                "HyPE refresh artifact merge failed",
-            );
-        }
         let mut failure = None;
         match brain_ops::index::text_indexer::reindex_with_questions(
             &store,

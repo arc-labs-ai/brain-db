@@ -65,24 +65,34 @@
 #![allow(clippy::await_holding_refcell_ref)]
 
 use redb::ReadableTable;
-pub mod adapters;
+mod adapters;
 mod cpu_profile;
 pub mod credential_resolver;
 mod derived_sweep;
 pub mod keys;
 pub mod llm_bridge;
 pub mod llm_setup;
-pub mod rebuild;
+mod rebuild;
 pub mod restore;
+mod snapshot_bundle;
 pub mod snapshot_manifest;
+mod space_adapters;
+mod space_consolidation_adapter;
 mod space_operations;
 mod space_recovery;
+mod space_retire;
 pub mod tantivy_recovery;
 pub mod tenant_embedder;
+#[cfg(test)]
+pub mod test_support;
 pub mod worker_status;
 
 pub use cpu_profile::{ActiveCpuProfile, CpuProfile, CpuProfileError, PendingCpuProfile};
-pub use space_operations::{SpaceRequeueOutcome, SpaceRequeueReport};
+pub use rebuild::RebuildTarget;
+pub use space_operations::{
+    KeyDestruction, RegistrySample, SpaceRequeueOutcome, SpaceRequeueReport,
+    SpaceSubjectEraseOutcome, SpaceSubjectErasure,
+};
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -128,8 +138,8 @@ use brain_workers::{
     CounterReconcileWorker, DecayWorker, DisabledCacheEvictionSource, DisabledSummarizer,
     EdgeScrubWorker, ExtractorKnobs, ExtractorWorker, GlommioClassifierOffload,
     HnswMaintenanceWorker, IdempotencyCleanupWorker, LiveWorkerIntervalPublisher, LlmCacheSweeper,
-    MetricsSnapshot, SlotReclamationWorker, SnapshotWorker, SpaceGraphWarmWorker, Summarizer,
-    WalRetentionWorker, Worker, WorkerConfig, WorkerKind, WorkerScheduler,
+    MetricsSnapshot, SlotReclamationWorker, SnapshotWorker, SpaceGraphWarmWorker, SpaceLinkWorker,
+    Summarizer, WalRetentionWorker, Worker, WorkerConfig, WorkerKind, WorkerScheduler,
 };
 
 use self::adapters::{
@@ -145,7 +155,7 @@ use tracing::{debug, error, info, warn, Instrument as _};
 // Request type.
 // ---------------------------------------------------------------------------
 
-pub(crate) enum ShardRequest {
+enum ShardRequest {
     /// Trivial round-trip. The shard replies with `()`.
     Ping { reply_tx: Sender<()> },
     /// Read a live memory's stored vector within its namespace and space.
@@ -264,6 +274,9 @@ pub(crate) enum ShardRequest {
     StorageStats {
         reply_tx: Sender<StorageStatsSnapshot>,
     },
+    /// Sample the space registry's slots, counters and lane timings. Used by
+    /// the admin `/metrics` path to emit the `brain_space_*` families.
+    SpaceRegistrySample { reply_tx: Sender<RegistrySample> },
     /// Measure the durable extraction (derivation) backlog from the
     /// shard's namespace stores. Used by metrics and the debug snapshot.
     /// A sample includes whether it covers the whole namespace catalog.
@@ -333,6 +346,15 @@ pub(crate) enum ShardRequest {
         space: brain_core::SpaceId,
         memory_id: brain_core::MemoryId,
         reply_tx: Sender<Result<brain_ops::AdminRestoreOutcome, String>>,
+    },
+    /// Erase one subject from one space's generation through the space's
+    /// lane (admin `POST /v1/erasure`, once per active placement).
+    EraseSpaceSubject {
+        namespace: brain_core::NamespaceId,
+        space: brain_core::SpaceId,
+        subject: brain_core::SubjectId,
+        request_id: brain_core::RequestId,
+        reply_tx: oneshot::Sender<Result<SpaceSubjectEraseOutcome, OpError>>,
     },
     /// Query the historical audit tables (`GET /v1/audit`). Runs on the
     /// shard executor, which owns the `metadata.redb` handle. Reads one
@@ -632,6 +654,9 @@ pub struct ShardSpawnConfig {
     /// [`FixtureKeySources`](brain_planner::executor::context::FixtureKeySources).
     key_sources: Option<Arc<dyn brain_planner::executor::context::NamespaceKeySources>>,
     generation_custody: Option<Arc<keys::KeystoreKeySources>>,
+    /// How exact-space memories are linked: the similarity and temporal
+    /// stages of `[workers.auto_edge]` and `[workers.temporal_edge]`.
+    space_link_policy: brain_metadata::SpaceLinkPolicy,
     #[cfg(feature = "wal-crash-test-hooks")]
     wal_sync_marker: Option<PathBuf>,
 }
@@ -988,12 +1013,12 @@ impl Default for IndexSpawnConfig {
 /// Process-wide dependencies shared by all shards.
 pub struct ShardDeps {
     dispatcher: Arc<dyn Dispatcher>,
+    cue_cache: Arc<brain_embed::CueCache>,
     summarizer: Arc<dyn Summarizer>,
     embedding_identity: Option<brain_llm::embedding::VectorSpaceIdentity>,
     credentials: Option<Arc<credential_resolver::ShardCredentials>>,
     key_sources: Option<Arc<dyn brain_planner::executor::context::NamespaceKeySources>>,
     classifier: ShardClassifier,
-    cue_cache: Arc<brain_embed::CueCache>,
 }
 
 impl ShardDeps {
@@ -1001,31 +1026,34 @@ impl ShardDeps {
     #[must_use]
     pub fn new(
         dispatcher: Arc<dyn Dispatcher>,
+        cue_cache: Arc<brain_embed::CueCache>,
         summarizer: Arc<dyn Summarizer>,
         embedding_identity: Option<brain_llm::embedding::VectorSpaceIdentity>,
         credentials: Option<Arc<credential_resolver::ShardCredentials>>,
         key_sources: Option<Arc<dyn brain_planner::executor::context::NamespaceKeySources>>,
         classifier: ShardClassifier,
-        cue_cache: Arc<brain_embed::CueCache>,
     ) -> Self {
         Self {
             dispatcher,
+            cue_cache,
             summarizer,
             embedding_identity,
             credentials,
             key_sources,
             classifier,
-            cue_cache,
         }
     }
 }
 
-/// Refusal to construct a shard configuration with insufficient pending capacity.
+/// Refusal to construct a shard configuration.
 #[derive(Debug, thiserror::Error)]
 pub enum ShardSpawnConfigError {
     /// The pending buffer cannot hold a maximum-size transaction.
     #[error("hnsw.pending_capacity is {capacity} and must be >= {limit}")]
     PendingCapacityBelowTxnLimit { capacity: usize, limit: usize },
+    /// The edge sections do not form a space link policy.
+    #[error(transparent)]
+    SpaceLinkPolicy(#[from] crate::config::ConfigError),
 }
 
 /// Bounds the number of queued requests in a shard's request channel.
@@ -1035,7 +1063,9 @@ impl ShardSpawnConfig {
     /// Construct with arena under `data_dir`, every other knob
     /// defaulted. The caller supplies the embedding `dispatcher` because a
     /// real one is an endpoint, a credential and a measured vector space
-    /// that cannot reasonably default; tests pass in their own stub.
+    /// that cannot reasonably default; tests pass in their own stub. The cue
+    /// store is disabled, so tenant cues reach the tenant's endpoint every
+    /// time.
     #[must_use]
     pub fn new(data_dir: impl Into<PathBuf>, dispatcher: Arc<dyn Dispatcher>) -> Self {
         Self {
@@ -1076,6 +1106,9 @@ impl ShardSpawnConfig {
             // needs writes to land attaches a source explicitly.
             key_sources: None,
             generation_custody: None,
+            space_link_policy: crate::config::WorkersConfig::default()
+                .space_link_policy()
+                .expect("the default edge sections form a space link policy"),
             #[cfg(feature = "wal-crash-test-hooks")]
             wal_sync_marker: None,
         }
@@ -1237,6 +1270,7 @@ impl ShardSpawnConfig {
             embedding_identity: deps.embedding_identity,
             key_sources: deps.key_sources,
             generation_custody: None,
+            space_link_policy: cfg.workers.space_link_policy()?,
             #[cfg(feature = "wal-crash-test-hooks")]
             wal_sync_marker: None,
         })
@@ -1385,6 +1419,10 @@ pub enum ShardError {
     #[error("memory HNSW startup recovery failed: {0}")]
     MemoryIndexRecovery(#[source] brain_workers::RebuildError),
 
+    /// The shard's space registry could not be sized from its bounds.
+    #[error("space registry startup failed: {0}")]
+    SpaceRegistry(String),
+
     #[error("failed to open arena: {0}")]
     ArenaOpen(#[from] ArenaOpenError),
 
@@ -1525,17 +1563,9 @@ pub enum ShardOpError {
 #[derive(Clone)]
 pub struct ShardHandle {
     /// Shared resolver for the namespace registry and tenant row stores.
-    pub(crate) namespace_stores: Option<brain_planner::executor::context::NamespaceStores>,
+    namespace_stores: Option<brain_planner::executor::context::NamespaceStores>,
     /// Memories queued for derivation in this shard's space generations.
     derivation_backlog: space_operations::SpaceDerivationBacklog,
-    /// Erasure reaches the live writer without extending its shard lifetime.
-    erasure_writer: Arc<std::sync::OnceLock<std::sync::Weak<RealWriterHandle>>>,
-    /// Erasure drops a resident space graph without extending the retriever's lifetime.
-    erasure_retriever: Arc<
-        std::sync::OnceLock<
-            std::sync::Weak<brain_ops::index::semantic_retriever::BrainSemanticRetriever>,
-        >,
-    >,
     hype_cleanup: Arc<brain_ops::handlers::HypeCleanup>,
     shard_id: ShardId,
     tx: Sender<ShardRequest>,
@@ -1601,6 +1631,12 @@ pub struct ShardHandle {
     cue_cache: Arc<brain_embed::CueCache>,
 }
 
+impl crate::erasure_access::ShardNamespaceStores for ShardHandle {
+    fn namespace_stores(&self) -> Option<&brain_planner::executor::context::NamespaceStores> {
+        self.namespace_stores.as_ref()
+    }
+}
+
 impl ShardHandle {
     /// Test-only constructor: builds a `ShardHandle` around a caller-owned
     /// request channel so tests can observe the `ShardRequest`s the
@@ -1608,13 +1644,11 @@ impl ShardHandle {
     /// without spawning a real Glommio executor. The caller drains `tx`'s
     /// receiver to count / reply to requests.
     #[cfg(test)]
-    pub(crate) fn new_for_test(shard_id: ShardId, tx: Sender<ShardRequest>) -> Self {
+    fn new_for_test(shard_id: ShardId, tx: Sender<ShardRequest>) -> Self {
         let (_events_tx, events_rx) = flume::bounded::<EventEnvelope>(1);
         Self {
             namespace_stores: None,
             derivation_backlog: space_operations::SpaceDerivationBacklog::default(),
-            erasure_writer: Arc::new(std::sync::OnceLock::new()),
-            erasure_retriever: Arc::new(std::sync::OnceLock::new()),
             hype_cleanup: Arc::default(),
             shard_id,
             tx,
@@ -1644,56 +1678,6 @@ impl ShardHandle {
     #[must_use]
     pub fn hype_cleanup(&self) -> &brain_ops::handlers::HypeCleanup {
         &self.hype_cleanup
-    }
-
-    /// Hide phase 1's memories and orphaned entities before receipting, and
-    /// drop the space's cached graph if resident. Only spaces over the scan cap
-    /// (live rows plus unreclaimed tombstones) acquire graphs; typically this
-    /// cache removal is a no-op. Shared HNSW and snapshot vectors remain until
-    /// a rebuild. Unavailable handles are logged and counted, never returned
-    /// as erasure failures after key destruction.
-    pub(crate) fn evict_erased_subject_indexes(
-        &self,
-        namespace_id: u32,
-        space: [u8; 16],
-        report: &brain_metadata::LiveStoreReport,
-    ) -> brain_ops::writer::ErasureIndexEviction {
-        let mut eviction = if let Some(writer) =
-            self.erasure_writer.get().and_then(std::sync::Weak::upgrade)
-        {
-            writer
-                .evict_erased_subject_indexes(&report.affected_memory_ids, &report.entity.orphaned)
-        } else {
-            let eviction = brain_ops::writer::ErasureIndexEviction {
-                unavailable_nodes: report.affected_memory_ids.len() * 2
-                    + report.entity.orphaned.len(),
-                ..Default::default()
-            };
-            warn!(
-                shard_id = self.shard_id,
-                ?eviction,
-                "erasure index writer unavailable after key destruction",
-            );
-            eviction
-        };
-        if let Some(retriever) = self
-            .erasure_retriever
-            .get()
-            .and_then(std::sync::Weak::upgrade)
-        {
-            eviction.space_graphs_dropped =
-                usize::from(retriever.drop_space_graph(namespace_id, space));
-        } else {
-            eviction.unavailable_space_graphs += 1;
-            warn!(
-                shard_id = self.shard_id,
-                namespace_id,
-                ?space,
-                ?eviction,
-                "erasure space graph retriever unavailable after key destruction",
-            );
-        }
-        eviction
     }
 
     /// Whether this shard's executor loop is still draining requests.
@@ -2042,6 +2026,21 @@ impl ShardHandle {
             .map_err(|_| ShardError::ShardDisconnected)
     }
 
+    /// Sample this shard's space registry for the admin `/metrics`
+    /// exposition: slots by state, counters and lane timings, with no
+    /// per-space label.
+    pub async fn space_registry_sample(&self) -> Result<RegistrySample, ShardError> {
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        self.tx
+            .send_async(ShardRequest::SpaceRegistrySample { reply_tx })
+            .await
+            .map_err(|_| ShardError::ShardDisconnected)?;
+        reply_rx
+            .recv_async()
+            .await
+            .map_err(|_| ShardError::ShardDisconnected)
+    }
+
     /// Measure this shard's derivation backlog — the durable extraction
     /// queue, not the extractor's wakeup channel. Sampled on the call
     /// that asks for it, inside the shard executor where the metadata
@@ -2129,6 +2128,35 @@ impl ShardHandle {
             .await
             .map_err(|_| ShardError::ShardDisconnected)?
             .map_err(ShardError::Snapshot)
+    }
+
+    /// Erase `subject` from the generation of `(namespace, space)` on this
+    /// shard, behind every write the space's lane already holds. A space this
+    /// shard does not hold answers [`SpaceSubjectEraseOutcome::NotFound`]; a
+    /// legal hold covering the subject in the space is refused with
+    /// `Conflict` and nothing changed.
+    pub async fn erase_space_subject(
+        &self,
+        namespace: brain_core::NamespaceId,
+        space: brain_core::SpaceId,
+        subject: brain_core::SubjectId,
+        request_id: brain_core::RequestId,
+    ) -> Result<SpaceSubjectEraseOutcome, DispatchError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send_async(ShardRequest::EraseSpaceSubject {
+                namespace,
+                space,
+                subject,
+                request_id,
+                reply_tx,
+            })
+            .await
+            .map_err(|_| DispatchError::ShardDisconnected)?;
+        reply_rx
+            .await
+            .map_err(|_| DispatchError::ShardDisconnected)?
+            .map_err(DispatchError::Op)
     }
 
     /// Restore a soft-forgotten memory of `(namespace, space)` on this shard.
@@ -3662,10 +3690,13 @@ impl ShardRecoverySinks {
     fn with_space_custody(
         mut self,
         custody: Option<Arc<keys::KeystoreKeySources>>,
-        pending: Option<brain_metadata::SpaceRepairIntent>,
-    ) -> Self {
-        self.space = custody.map(|custody| space_recovery::SpaceRecovery::new(custody, pending));
-        self
+        pending: Vec<brain_metadata::SpaceRepairIntent>,
+        resident: std::num::NonZeroUsize,
+    ) -> Result<Self, brain_metadata::SpaceRepairJournalError> {
+        self.space = custody
+            .map(|custody| space_recovery::SpaceRecovery::new(custody, pending, resident))
+            .transpose()?;
+        Ok(self)
     }
 
     /// Whether this shard owns `namespace`.
@@ -3757,6 +3788,126 @@ impl RecoverySinks for ShardRecoverySinks {
                 )
             })?
             .apply_derivation(&self.stores, lsn, record)
+    }
+
+    fn apply_space_edit(
+        &self,
+        lsn: brain_storage::wal::record::Lsn,
+        record: &brain_storage::wal::payload::SpaceEditPayload,
+    ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        self.space
+            .as_ref()
+            .ok_or_else(|| {
+                brain_storage::recovery::MetadataSinkError::ScopeMismatch(
+                    "generation custody is unavailable during startup".into(),
+                )
+            })?
+            .apply_edit(&self.stores, lsn, record)
+    }
+
+    fn apply_space_usage(
+        &self,
+        lsn: brain_storage::wal::record::Lsn,
+        record: &brain_storage::wal::payload::SpaceUsagePayload,
+    ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        self.space
+            .as_ref()
+            .ok_or_else(|| {
+                brain_storage::recovery::MetadataSinkError::ScopeMismatch(
+                    "generation custody is unavailable during startup".into(),
+                )
+            })?
+            .apply_usage(&self.stores, lsn, record)
+    }
+
+    fn apply_space_consolidation(
+        &self,
+        lsn: brain_storage::wal::record::Lsn,
+        record: &brain_storage::wal::payload::SpaceConsolidationPayload,
+    ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        self.space
+            .as_ref()
+            .ok_or_else(|| {
+                brain_storage::recovery::MetadataSinkError::ScopeMismatch(
+                    "generation custody is unavailable during startup".into(),
+                )
+            })?
+            .apply_consolidation(&self.stores, lsn, record)
+    }
+
+    fn apply_space_schema(
+        &self,
+        lsn: brain_storage::wal::record::Lsn,
+        record: &brain_storage::wal::payload::SpaceSchemaPayload,
+    ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        self.space
+            .as_ref()
+            .ok_or_else(|| {
+                brain_storage::recovery::MetadataSinkError::ScopeMismatch(
+                    "generation custody is unavailable during startup".into(),
+                )
+            })?
+            .apply_schema(&self.stores, lsn, record)
+    }
+
+    fn apply_space_link(
+        &self,
+        lsn: brain_storage::wal::record::Lsn,
+        record: &brain_storage::wal::payload::SpaceLinkPayload,
+    ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        self.space
+            .as_ref()
+            .ok_or_else(|| {
+                brain_storage::recovery::MetadataSinkError::ScopeMismatch(
+                    "generation custody is unavailable during startup".into(),
+                )
+            })?
+            .apply_link(&self.stores, lsn, record)
+    }
+
+    fn apply_space_entity_vectors(
+        &self,
+        lsn: brain_storage::wal::record::Lsn,
+        record: &brain_storage::wal::payload::SpaceEntityVectorsPayload,
+    ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        self.space
+            .as_ref()
+            .ok_or_else(|| {
+                brain_storage::recovery::MetadataSinkError::ScopeMismatch(
+                    "generation custody is unavailable during startup".into(),
+                )
+            })?
+            .apply_entity_vectors(&self.stores, lsn, record)
+    }
+
+    fn apply_space_retire(
+        &self,
+        lsn: brain_storage::wal::record::Lsn,
+        record: &brain_storage::wal::payload::SpaceRetirePayload,
+    ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        self.space
+            .as_ref()
+            .ok_or_else(|| {
+                brain_storage::recovery::MetadataSinkError::ScopeMismatch(
+                    "generation custody is unavailable during startup".into(),
+                )
+            })?
+            .apply_retire(&self.stores, lsn, record)
+    }
+
+    fn apply_space_subject_erase(
+        &self,
+        lsn: brain_storage::wal::record::Lsn,
+        record: &brain_storage::wal::payload::SpaceSubjectErasePayload,
+    ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        self.space
+            .as_ref()
+            .ok_or_else(|| {
+                brain_storage::recovery::MetadataSinkError::ScopeMismatch(
+                    "generation custody is unavailable during startup".into(),
+                )
+            })?
+            .apply_subject_erase(&self.stores, lsn, record)
     }
 
     fn namespace_sink(
@@ -4089,6 +4240,14 @@ impl WalReplyDisposition {
                     | WalRecordKind::SpaceTransaction
                     | WalRecordKind::SpaceClaim
                     | WalRecordKind::SpaceDerivation
+                    | WalRecordKind::SpaceEdit
+                    | WalRecordKind::SpaceUsage
+                    | WalRecordKind::SpaceSchema
+                    | WalRecordKind::SpaceLink
+                    | WalRecordKind::SpaceEntityVectors
+                    | WalRecordKind::SpaceRetire
+                    | WalRecordKind::SpaceSubjectErase
+                    | WalRecordKind::SpaceConsolidation
             ) {
                 disposition = Self::MustReplay;
             }
@@ -4270,6 +4429,14 @@ pub fn spawn_shard(
         shard_uuid,
         &stores,
         cfg.generation_custody.clone(),
+        std::num::NonZeroUsize::new(
+            brain_core::bounds::space_registry_bounds(
+                brain_core::bounds::active(),
+                requests_in_flight_for(&cfg),
+            )
+            .max_resident(),
+        )
+        .unwrap_or(std::num::NonZeroUsize::MIN),
     )?;
     let segments_present = report.is_some();
     let next_lsn_after_recovery = report.as_ref().map_or(1, |report| report.next_lsn);
@@ -4342,6 +4509,10 @@ pub fn spawn_shard(
     // configuration key fed, so no deployment could ask for a pinned shard.
     let placement = Placement::Unbound;
     let (permit_tx, permit_rx) = dispatch_permit_channel(requests_in_flight_for(&cfg));
+    let space_registry_bounds = space_operations::RegistryBounds::for_shard(
+        brain_core::bounds::active(),
+        requests_in_flight_for(&cfg),
+    );
     let dispatch_permits = permit_rx.clone();
     let wal_config = cfg.wal_config;
     let summarizer = cfg.summarizer;
@@ -4497,10 +4668,6 @@ pub fn spawn_shard(
     let writer_metrics_for_handle: Arc<brain_ops::WriterMetrics> =
         Arc::new(brain_ops::WriterMetrics::new());
     let writer_metrics_for_closure = writer_metrics_for_handle.clone();
-    let erasure_writer = Arc::new(std::sync::OnceLock::new());
-    let erasure_writer_for_closure = erasure_writer.clone();
-    let erasure_retriever = Arc::new(std::sync::OnceLock::new());
-    let erasure_retriever_for_closure = erasure_retriever.clone();
     // Clone the process-wide dispatcher and cue cache into the executor
     // closure. Both are built once at startup and shared across every shard,
     // so one cue cache and one bound vector space serve them all no matter
@@ -4529,6 +4696,7 @@ pub fn spawn_shard(
     let shard_root_for_closure = dir.clone();
     let stores_for_closure = stores.clone();
     let generation_custody = cfg.generation_custody.clone();
+    let space_link_policy = cfg.space_link_policy;
     let derivation_backlog = space_operations::SpaceDerivationBacklog::default();
     let derivation_backlog_for_closure = derivation_backlog.clone();
     // The executor reports WAL open errors and signals success when the shard is ready.
@@ -4616,8 +4784,6 @@ pub fn spawn_shard(
                 None => semantic_retriever_concrete,
             };
             let semantic_retriever_concrete = Arc::new(semantic_retriever_concrete);
-            let erasure_retriever_weak = Arc::downgrade(&semantic_retriever_concrete);
-            let _ = erasure_retriever_for_closure.set(erasure_retriever_weak);
             let semantic_retriever_for_ops: Arc<dyn brain_index::SemanticRetriever> =
                 semantic_retriever_concrete;
             // Per-shard graph retriever. Reads the entity / relation /
@@ -4754,9 +4920,9 @@ pub fn spawn_shard(
             if llm_deps.resolver.is_none() {
                 tracing::warn!(
                     target: "brain_server::shard",
-                    "no LLM credential store wired; extraction, HyPE and entity \
-                     disambiguation are off. Writes still land and the non-model \
-                     derivation stages still run",
+                    "no LLM credential store wired; extraction, HyPE, entity \
+                     disambiguation and space consolidation are off. Writes still \
+                     land and the non-model derivation stages still run",
                 );
             }
             let llm_cache_for_ops = llm_deps.cache.clone();
@@ -4948,28 +5114,32 @@ pub fn spawn_shard(
             // here. Not rebuilt: a second resolver over the same shard root
             // would re-open files this one already holds, which redb refuses.
             let stores = stores_for_closure;
-            let space_operations = space_operations::SpaceOperations::new(
+            let holds_generation_custody = generation_custody.is_some();
+            let space_operations = space_operations::SpaceOperations::with_bounds(
                 stores.clone(),
                 generation_custody,
                 wal_sink.clone(),
                 redb_committed_watermark.clone(),
+                space_registry_bounds,
+                Some(reconciled_wal),
             );
+            let space_operations = match space_operations {
+                Ok(space_operations) => space_operations,
+                Err(error) => {
+                    let _ = shard_ready_tx.send(Err(ShardError::SpaceRegistry(error.to_string())));
+                    return;
+                }
+            };
             #[cfg(feature = "wal-crash-test-hooks")]
             let space_operations =
                 space_operations.with_wal_sync_marker(cfg.wal_sync_marker.clone());
             let space_operations = Arc::new(
                 space_operations
-                    .with_reconciled_wal(reconciled_wal)
                     .with_lexical_updates(lexical_updates.clone())
+                    .with_events(event_bus.clone())
                     .with_derivation_backlog(derivation_backlog_for_closure),
             );
-            let backlog_owner = Arc::clone(&space_operations);
-            let backlog_span = tracing::Span::current();
-            glommio::executor()
-                .spawn_blocking(move || {
-                    backlog_span.in_scope(|| backlog_owner.rebuild_derivation_backlog())
-                })
-                .await;
+            space_operations.rebuild_derivation_backlog().await;
 
             let mut real_writer = RealWriterHandle::new_with_hype_cleanup(
                 stores.clone(),
@@ -5030,10 +5200,7 @@ pub fn spawn_shard(
             // not an optional feature.
             real_writer.set_schema_flag_sweep_sender(schema_flag_sweep_sender);
             real_writer.set_schema_flag_sweep_metrics(schema_migration_metrics.clone());
-            real_writer
-                .set_erasure_indexes(hype_hnsw_for_shard.clone(), entity_hnsw_for_shard.clone());
             let real_writer = Arc::new(real_writer);
-            let _ = erasure_writer_for_closure.set(Arc::downgrade(&real_writer));
             let writer: Arc<dyn WriterHandle> = real_writer.clone();
             // Wrap the arena in `Rc<RefCell<…>>` now (rather than after WAL
             // open below) so the by-slot vector source can be built and
@@ -5086,6 +5253,7 @@ pub fn spawn_shard(
                         Arc::new(self::credential_resolver::PooledEmbedTransports::new()),
                         bound_identity,
                         dispatcher.fingerprint(),
+                        self::tenant_embedder::DEFAULT_TENANT_DISPATCHERS,
                     ))
                         as Arc<dyn brain_ops::embed_credential::TenantEmbedderResolver>
                 });
@@ -5684,6 +5852,40 @@ pub fn spawn_shard(
                     .expect("register AmbiguityResolverWorker");
             }
 
+            // Exact-space memories are linked whenever this shard holds
+            // generation custody: every queued memory settles its similarity
+            // and temporal stages, a disabled stage as `Empty`.
+            if holds_generation_custody {
+                let worker = SpaceLinkWorker::new(Rc::new(space_adapters::SpaceLinkAdapter::new(
+                    Arc::clone(&space_operations),
+                    space_link_policy,
+                )));
+                scheduler
+                    .register(Rc::new(worker), ops.clone())
+                    .expect("register SpaceLinkWorker");
+            }
+
+            // Exact-space near-duplicates are consolidated whenever this shard
+            // holds generation custody and resolves LLM credentials: each
+            // summary is billed to the namespace's own key.
+            if let (true, Some(resolver)) = (
+                holds_generation_custody,
+                ops.llm_credential_resolver.clone(),
+            ) {
+                let worker =
+                    brain_workers::workers::space_consolidation::SpaceConsolidationWorker::new(
+                        Rc::new(space_consolidation_adapter::SpaceConsolidationAdapter::new(
+                            Arc::clone(&space_operations),
+                            ops.clone(),
+                            space_consolidation_adapter::ClusterSummarizer::new(resolver),
+                            Arc::clone(&real_writer),
+                        )),
+                    );
+                scheduler
+                    .register(Rc::new(worker), ops.clone())
+                    .expect("register SpaceConsolidationWorker");
+            }
+
             // Register the ExtractorWorker when its channel was
             // created above (i.e. when the extraction pipeline is enabled —
             // ≥1 tier on). The worker drains the writer's post-encode channel
@@ -5718,9 +5920,13 @@ pub fn spawn_shard(
                     })
                     .with_question_bridge(statement_question_hnsw_for_shard.clone());
                 // Exact-space memories drain through the shard's space owner.
-                extractor_worker = extractor_worker.with_space_derivation(Rc::new(
-                    space_operations::SpaceDerivationAdapter::new(Arc::clone(&space_operations)),
-                ));
+                extractor_worker = extractor_worker
+                    .with_space_derivation(Rc::new(space_operations::SpaceDerivationAdapter::new(
+                        Arc::clone(&space_operations),
+                    )))
+                    .with_space_entity_index(Rc::new(
+                        space_adapters::SpaceEntityIndexAdapter::new(Arc::clone(&space_operations)),
+                    ));
                 // Give the worker the deps to rebuild the registry live when a
                 // SCHEMA_UPLOAD declares a new extractor — no restart needed.
                 extractor_worker =
@@ -5890,8 +6096,6 @@ pub fn spawn_shard(
     let handle = ShardHandle {
         namespace_stores: Some(stores),
         derivation_backlog,
-        erasure_writer,
-        erasure_retriever,
         hype_cleanup,
         shard_id,
         tx,
@@ -6177,6 +6381,15 @@ async fn shard_main_loop(
                     debug!("StorageStats reply dropped (caller gone)");
                 }
             }
+            ShardRequest::SpaceRegistrySample { reply_tx } => {
+                if reply_tx.is_disconnected() {
+                    continue;
+                }
+                let sample = shard.space_operations.registry_sample();
+                if reply_tx.send_async(sample).await.is_err() {
+                    debug!("SpaceRegistrySample reply dropped (caller gone)");
+                }
+            }
             ShardRequest::ExtractionBacklog { reply_tx } => {
                 if reply_tx.is_disconnected() {
                     continue;
@@ -6269,6 +6482,23 @@ async fn shard_main_loop(
                 if reply_tx.send_async(out).await.is_err() {
                     debug!("RestoreMemory reply dropped (caller gone)");
                 }
+            }
+            ShardRequest::EraseSpaceSubject {
+                namespace,
+                space,
+                subject,
+                request_id,
+                reply_tx,
+            } => {
+                let space_operations = shard.space_operations.clone();
+                admit_and_spawn(permit_rx.clone(), permit_tx.clone(), move || {
+                    dispatch_reply(reply_tx, false, "EraseSpaceSubject", async move {
+                        space_operations
+                            .erase_space_subject(namespace, space, subject, request_id)
+                            .await
+                    })
+                })
+                .await;
             }
             ShardRequest::BackfillSubmit { request, reply_tx } => {
                 // Reach the per-shard worker handle: the
@@ -6476,16 +6706,75 @@ async fn shard_main_loop(
                                         .await
                                         .map(brain_ops::DispatchOutcome::single)
                                 }
-                                // A read of the caller's memories, claims, graph or sessions
-                                // is answered by the caller's exact generation.
+                                // A schema change at scope=space creates the
+                                // space's next schema version in its exact
+                                // generation or not at all.
+                                schema if space_operations::serves_space_schema(&caller, &schema) => space_operations
+                                    .write_schema(caller, schema)
+                                    .await
+                                    .map(brain_ops::DispatchOutcome::single),
+                                // Feedback is counted in the caller's exact
+                                // generation or not at all.
+                                RequestBody::MemoryFeedback(feedback) => space_operations
+                                    .record_feedback(caller, feedback)
+                                    .await
+                                    .map(|response| brain_ops::DispatchOutcome::single(
+                                        brain_protocol::envelope::response::ResponseBody::MemoryFeedback(response),
+                                    )),
+                                // A claim, entity or relation correction commits
+                                // as one edit of the caller's exact generation or
+                                // not at all.
+                                edit
+                                    if brain_ops::NativeMemoryWrite::of(&edit)
+                                        == brain_ops::NativeMemoryWrite::Edit =>
+                                {
+                                    space_operations
+                                        .edit(caller, edit)
+                                        .await
+                                        .map(brain_ops::DispatchOutcome::single)
+                                }
+                                // A read of the caller's memories, claims, graph,
+                                // sessions or schema is answered by the caller's
+                                // exact generation; a type-hinted ENTITY_RESOLVE
+                                // the lexical tiers cannot place continues with
+                                // its embedding tier.
                                 read if brain_ops::NativeSpaceRead::serves(&read) => {
                                     match brain_ops::NativeSpaceRead::prepare(&caller, read) {
-                                        Ok(read) => space_operations
-                                            .read_space(caller, read)
-                                            .await
-                                            .map(brain_ops::DispatchOutcome::single),
+                                        Ok(read) => space_adapters::read_space(
+                                            space_operations,
+                                            &ops,
+                                            caller,
+                                            read,
+                                        )
+                                        .await
+                                        .map(brain_ops::DispatchOutcome::single),
                                         Err(error) => Err(error),
                                     }
+                                }
+                                // A space is deleted by retiring its exact
+                                // generation; a caller without an exact space is
+                                // refused.
+                                RequestBody::SpaceDelete(request) => space_operations
+                                    .delete_space(caller, request)
+                                    .await
+                                    .map(|response| brain_ops::DispatchOutcome::single(
+                                        brain_protocol::envelope::response::ResponseBody::SpaceDelete(response),
+                                    )),
+                                RequestBody::SessionDelete(request) => space_operations
+                                    .delete_session(caller, request)
+                                    .await
+                                    .map(|response| brain_ops::DispatchOutcome::single(
+                                        brain_protocol::envelope::response::ResponseBody::SessionDelete(response),
+                                    )),
+                                // A space caller's schema namespaces are its
+                                // space's own schema's.
+                                RequestBody::GetCapabilities(_) => {
+                                    let schema_namespaces = space_operations.schema_namespaces(caller).await;
+                                    Ok(brain_ops::DispatchOutcome::single(
+                                        brain_protocol::envelope::response::ResponseBody::GetCapabilities(
+                                            brain_ops::handlers::capabilities::capabilities(&ops, schema_namespaces),
+                                        ),
+                                    ))
                                 }
                                 RequestBody::Encode(request) => space_operations
                                     .encode(caller, request, &ops, writer)
@@ -6835,7 +7124,8 @@ fn snapshot_entity_type_qnames(
 fn find_latest_snapshot_dir(
     root: &Path,
 ) -> std::io::Result<Option<(PathBuf, snapshot_manifest::SnapshotManifest)>> {
-    use snapshot_manifest::{parse_snapshot_id, SnapshotManifest, MANIFEST_FILE};
+    use snapshot_bundle::parse_snapshot_id;
+    use snapshot_manifest::{SnapshotManifest, MANIFEST_FILE};
     use std::io::ErrorKind;
 
     let entries = match std::fs::read_dir(root) {
@@ -6881,7 +7171,7 @@ fn clean_interrupted_snapshots(root: &Path) {
         let name = entry.file_name();
         let id = name
             .to_str()
-            .and_then(snapshot_manifest::parse_staging_snapshot_id);
+            .and_then(snapshot_bundle::parse_staging_snapshot_id);
         if let Some(id) = id {
             let path = entry.path();
             match std::fs::remove_dir_all(&path) {
@@ -7095,6 +7385,7 @@ const _: fn() = || {
 
 #[cfg(test)]
 mod tests {
+    use super::snapshot_bundle::NewSnapshotManifest as _;
     use super::*;
     use brain_metadata::tables::namespace::NAMESPACE_BY_NAME_TABLE;
     use redb::ReadableTable;
@@ -7119,6 +7410,14 @@ mod tests {
             WalRecordKind::SpaceTransaction,
             WalRecordKind::SpaceClaim,
             WalRecordKind::SpaceDerivation,
+            WalRecordKind::SpaceEdit,
+            WalRecordKind::SpaceUsage,
+            WalRecordKind::SpaceSchema,
+            WalRecordKind::SpaceLink,
+            WalRecordKind::SpaceEntityVectors,
+            WalRecordKind::SpaceRetire,
+            WalRecordKind::SpaceSubjectErase,
+            WalRecordKind::SpaceConsolidation,
         ] {
             let watermark = RedbCommittedWatermark::sealed_through(10);
             let (reply, receiver) = flume::bounded(1);
@@ -7299,7 +7598,10 @@ mod tests {
         )
         .await
         .expect("a held status read must not park data dispatch");
-        assert!(matches!(data, Err(DispatchError::Op(OpError::TxnNotFound))));
+        assert!(
+            matches!(data, Err(DispatchError::Op(OpError::Unauthorized(_)))),
+            "an unscoped TXN_COMMIT is refused before its transaction is looked up: {data:?}"
+        );
         gate.release();
         let metrics = snapshot.await.unwrap().unwrap();
         assert_eq!(
@@ -7801,7 +8103,7 @@ mod tests {
             .save_snapshot(&complete, "hnsw", 0, [0; 16])
             .unwrap());
 
-        let partial = snapshot_manifest::staging_dir(&root.path().join(format!("{:020}", 2)));
+        let partial = snapshot_bundle::staging_dir(&root.path().join(format!("{:020}", 2)));
         std::fs::create_dir(&partial).unwrap();
         std::fs::write(partial.join("hnsw.brain"), b"partial").unwrap();
         let no_manifest = root.path().join(format!("{:020}", 3));
@@ -7826,94 +8128,6 @@ mod tests {
         assert_eq!(dir, Some(complete));
         assert_eq!(snapshot.unwrap().len(), 1);
         assert!(!partial.exists());
-    }
-
-    #[test]
-    fn erasure_drops_the_space_graph_and_the_next_query_recreates_it() {
-        use brain_core::{NamespaceId, SpaceId};
-        use brain_index::{
-            SemanticFilters, SemanticFiltersConfigSlot, SemanticQuery, SemanticRetriever,
-            SemanticRetrieverConfig, SemanticScope, SpaceVectorSource,
-        };
-        use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
-        use brain_ops::index::semantic_retriever::{BrainSemanticRetriever, SPACE_BRUTEFORCE_MAX};
-        use brain_planner::executor::context::{FixtureKeySources, NamespaceStores};
-
-        struct NoVectors;
-        impl SpaceVectorSource for NoVectors {
-            fn vector_at(&self, _slot: u64, _version: u32) -> Option<[f32; VECTOR_DIM]> {
-                None
-            }
-        }
-
-        let dir = TempDir::new().unwrap();
-        let shared = Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).unwrap());
-        let stores = NamespaceStores::new(shared, dir.path().to_path_buf())
-            .with_key_sources(Arc::new(FixtureKeySources));
-        let namespace = NamespaceId::SYSTEM;
-        let space = SpaceId::new();
-        let store = stores.get(namespace).unwrap();
-        let set_count = |count| {
-            let wtxn = store.write_txn().unwrap();
-            let mut meta = SpaceMetadata::new(0, String::new(), None);
-            meta.memory_count = count;
-            wtxn.open_table(SPACES_TABLE)
-                .unwrap()
-                .insert(&space_key(namespace.raw(), space.into()), &meta)
-                .unwrap();
-            wtxn.commit().unwrap();
-        };
-        set_count(SPACE_BRUTEFORCE_MAX + 1);
-        let (memory, _writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let retriever = Arc::new(BrainSemanticRetriever::new(
-            stub_dispatcher(),
-            memory,
-            None,
-            stores,
-        ));
-        let (tx, _rx) = flume::unbounded();
-        let handle = ShardHandle::new_for_test(0, tx);
-        assert!(handle
-            .erasure_retriever
-            .set(Arc::downgrade(&retriever))
-            .is_ok());
-        let retriever_for_ops: Arc<dyn SemanticRetriever> = retriever.clone();
-        let config = SemanticRetrieverConfig {
-            filters: SemanticFiltersConfigSlot(SemanticFilters {
-                namespace_id: namespace.raw(),
-                space_ids: vec![space],
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let query = || {
-            let mut vector = [0.0; VECTOR_DIM];
-            vector[0] = 1.0;
-            retriever_for_ops
-                .retrieve(
-                    &SemanticQuery::Vector(Box::new(vector)),
-                    SemanticScope::Memory,
-                    &config,
-                    Some(&NoVectors),
-                )
-                .unwrap();
-        };
-        let report = brain_metadata::LiveStoreReport::default();
-        query();
-        // Cache removal proceeds even if the index writer is unavailable.
-        let eviction = handle.evict_erased_subject_indexes(namespace.raw(), space.into(), &report);
-        assert_eq!(eviction.space_graphs_dropped, 1);
-        assert_eq!(eviction.unavailable_space_graphs, 0);
-        assert!(!retriever.drop_space_graph(namespace.raw(), space.into()));
-        query();
-        let eviction = handle.evict_erased_subject_indexes(namespace.raw(), space.into(), &report);
-        assert_eq!(eviction.space_graphs_dropped, 1);
-
-        set_count(1);
-        query();
-        let eviction = handle.evict_erased_subject_indexes(namespace.raw(), space.into(), &report);
-        assert_eq!(eviction.space_graphs_dropped, 0);
-        assert_eq!(eviction.unavailable_space_graphs, 0);
     }
 
     /// File-local stub: substrate tests don't exercise embedding quality
@@ -7947,12 +8161,12 @@ mod tests {
     fn stub_shard_deps() -> ShardDeps {
         ShardDeps::new(
             stub_dispatcher(),
+            Arc::new(brain_embed::CueCache::disabled()),
             Arc::new(DisabledSummarizer),
             None,
             None,
             None,
             ShardClassifier::default(),
-            Arc::new(brain_embed::CueCache::disabled()),
         )
     }
 
@@ -8044,98 +8258,33 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn exact_space_refuses_statement_and_graph_edits_it_cannot_record() {
+    async fn exact_space_refuses_a_creating_entity_resolve() {
         let (dir, keys, caller) = space_operations::published_encode_fixture();
         let cfg = stub_spawn_config(dir.path()).with_generation_custody(Some(keys));
         let (handle, joiner) = spawn_shard(0, cfg).expect("spawn shard");
-        let id = [3; 16];
-        let request_id = [4; 16];
-        let edits = [
-            (
-                "STATEMENT_RETRACT",
-                RequestBody::StatementRetract(brain_protocol::StatementRetractRequest {
-                    statement_id: id,
-                    reason: 0,
-                    reason_message: String::new(),
-                    request_id,
-                    act_as: None,
-                }),
-            ),
-            (
-                "STATEMENT_VOID",
-                RequestBody::StatementVoid(brain_protocol::StatementVoidRequest {
-                    statement_id: id,
-                    reason_message: String::new(),
-                    request_id,
-                    act_as: None,
-                }),
-            ),
-            (
-                "STATEMENT_RESOLVE_CONFLICT",
-                RequestBody::StatementResolveConflict(
-                    brain_protocol::StatementResolveConflictRequest {
-                        survivor_statement_id: id,
-                        reason_message: String::new(),
-                        request_id,
-                        act_as: None,
-                    },
-                ),
-            ),
-            (
-                "STATEMENT_RETIER",
-                RequestBody::StatementRetier(brain_protocol::StatementRetierRequest {
-                    statement_id: id,
-                    new_tier: 0,
-                    reason_message: String::new(),
-                    request_id,
-                    act_as: None,
-                }),
-            ),
-            (
-                "ENTITY_TOMBSTONE",
-                RequestBody::EntityTombstone(brain_protocol::EntityTombstoneRequest {
-                    entity_id: id,
-                    reason: String::new(),
-                    request_id,
-                    act_as: None,
-                }),
-            ),
-            (
-                "ENTITY_RESOLVE",
+        let created = handle
+            .dispatch_op(
                 RequestBody::EntityResolve(brain_protocol::EntityResolveRequest {
                     candidate_name: "Acme".into(),
                     resolution_context: String::new(),
                     entity_type_hint: 0,
                     allow_create: true,
-                    request_id,
+                    request_id: [4; 16],
                     act_as: None,
                 }),
+                caller.clone(),
+                tracing::Span::none(),
+            )
+            .await;
+        assert!(
+            matches!(
+                &created,
+                Err(DispatchError::Op(OpError::ExactSpaceUnsupported(refusal)))
+                    if refusal.operation() == "ENTITY_RESOLVE"
+                        && refusal.to_string().starts_with("ENTITY_RESOLVE")
             ),
-            (
-                "RELATION_TOMBSTONE",
-                RequestBody::RelationTombstone(brain_protocol::RelationTombstoneRequest {
-                    relation_id: id,
-                    reason: 0,
-                    reason_message: String::new(),
-                    request_id,
-                    act_as: None,
-                }),
-            ),
-        ];
-        for (name, request) in edits {
-            let refused = handle
-                .dispatch_op(request, caller.clone(), tracing::Span::none())
-                .await;
-            assert!(
-                matches!(
-                    &refused,
-                    Err(DispatchError::Op(OpError::ExactSpaceUnsupported(refusal)))
-                        if refusal.operation() == name
-                            && refusal.to_string().starts_with(name)
-                ),
-                "{name}: {refused:?}"
-            );
-        }
+            "{created:?}"
+        );
         // A resolve that creates nothing is a read of the generation.
         let resolved = handle
             .dispatch_op(
@@ -8144,7 +8293,7 @@ mod tests {
                     resolution_context: String::new(),
                     entity_type_hint: 0,
                     allow_create: false,
-                    request_id,
+                    request_id: [4; 16],
                     act_as: None,
                 }),
                 caller.clone(),
@@ -8160,6 +8309,58 @@ mod tests {
             ),
             "{resolved:?}"
         );
+        drop(handle);
+        tokio::task::spawn_blocking(move || joiner.join())
+            .await
+            .expect("blocking join")
+            .expect("shard joins cleanly");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn space_delete_retires_the_exact_space_and_refuses_a_caller_without_one() {
+        use brain_protocol::envelope::response::ResponseBody;
+
+        let (dir, keys, writer) = space_operations::published_encode_fixture();
+        let caller = brain_ops::RequestCaller::from_scope(
+            writer.space_id,
+            [7; 16],
+            [8; 16],
+            writer.namespace.clone(),
+            brain_metadata::api_keys::bits::FULL,
+        );
+        let cfg = stub_spawn_config(dir.path()).with_generation_custody(Some(keys));
+        let (handle, joiner) = spawn_shard(0, cfg).expect("spawn shard");
+        let delete = |request: u8| {
+            RequestBody::SpaceDelete(brain_protocol::SpaceDeleteRequest {
+                request_id: [request; 16],
+                act_as: None,
+            })
+        };
+
+        let unscoped = handle
+            .dispatch_op(
+                delete(1),
+                brain_ops::RequestCaller::for_tests(),
+                tracing::Span::none(),
+            )
+            .await;
+        assert!(
+            matches!(&unscoped, Err(DispatchError::Op(OpError::Unauthorized(_)))),
+            "{unscoped:?}"
+        );
+        for (request, existed) in [(2, true), (3, false)] {
+            let deleted = handle
+                .dispatch_op(delete(request), caller.clone(), tracing::Span::none())
+                .await;
+            assert!(
+                matches!(
+                    &deleted,
+                    Ok(brain_ops::DispatchOutcome::Single(ResponseBody::SpaceDelete(response)))
+                        if response.existed == existed
+                ),
+                "delete {request}: {deleted:?}"
+            );
+        }
         drop(handle);
         tokio::task::spawn_blocking(move || joiner.join())
             .await
@@ -9890,7 +10091,11 @@ mod tests {
         intern_ns(&metadata, "other");
         let stores = NamespaceStores::new(metadata, shard_dir);
         let unopened = stores.unopened();
-        assert_eq!(unopened.len(), 3);
+        assert_eq!(
+            unopened.len(),
+            2,
+            "the two tenants, and no store for the system namespace"
+        );
         let metadata_paths: Vec<_> = unopened
             .into_iter()
             .map(|namespace| stores.namespace_paths(namespace).unwrap().metadata_db())

@@ -134,16 +134,20 @@ pub struct EntityGetRequest {
 ```rust
 pub struct EntityGetResponse {
     pub entity: EntityView,
-    pub resolved_from: Vec<WireUuid>,  // ids that now redirect here, i.e. entities merged into this one
+    pub resolved_from: Vec<WireUuid>,         // redirect hops walked to reach `entity`, in order, excluding it
+    pub duplicate_candidates: Vec<WireUuid>,  // ≤ 8 live entities a merge proposal pairs with `entity`
 }
 ```
 
 `EntityView` is defined in §"EntityView" below (read-side projection of `brain_core::Entity`).
 
+- **Redirect.** A merged entity's id answers with the surviving entity, multi-hop chains collapsed. For `A → B → C`, `ENTITY_GET(A)` returns `entity = C` and `resolved_from = [A, B]`; a direct hit on a live entity returns `resolved_from = []`.
+- **`duplicate_candidates`.** Merge proposals recorded by extraction pair an entity with others in the same `(namespace, space)` that may name the same thing. The list holds the surviving entity's pairs on either side (the candidates proposed for it, then the entities proposed as duplicates of it), distinct, never `entity` itself, at most `MAX_DUPLICATE_CANDIDATES = 8`. An entity that is merged, tombstoned or in another space is left out. A non-empty list invites `ENTITY_MERGE`; a merge or tombstone of either side removes the pair. The read is bounded: at most 8 proposal rows per side and one identity row per id, whatever the size of the space. Each id encodes like `resolved_from`, as a CBOR array of 16 ints.
+
 #### Error responses
 
-- `ENTITY_NOT_FOUND` (`0x30`) — no row with that id.
-- Note: tombstoned entities are returned with `flags & TOMBSTONED != 0`. Merged entities are returned with `merged_into != [0; 16]`; redirection to the survivor is the **client's** responsibility. (`ENTITY_GET` is faithful: it reports the row as stored and never auto-redirects.)
+- `ENTITY_NOT_FOUND` (`0x30`) — no row with that id, or a row in another `(namespace, space)`; the two are indistinguishable.
+- Note: a tombstoned entity is returned with `flags & TOMBSTONED != 0`.
 
 #### No idempotency
 

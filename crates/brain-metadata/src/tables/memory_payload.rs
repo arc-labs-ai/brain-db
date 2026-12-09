@@ -77,11 +77,10 @@ use brain_crypto::SealedSecret;
 use redb::ReadableTable;
 use zeroize::Zeroizing;
 
-use super::entity_mention::{
-    push_hex, MentionKeyError, RowAad, SubjectDataKeys, SubjectId, SPACE_KEYED,
-};
+use super::entity_mention::{MentionKeyError, RowAad, SubjectDataKeys, SubjectId};
 use super::memory::MemoryMetadata;
 use super::scope::RowScope;
+use crate::row_aad::{push_hex, SPACE_KEYED};
 
 /// Which of the three per-memory payload classes a ciphertext is.
 ///

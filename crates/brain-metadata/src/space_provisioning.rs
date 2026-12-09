@@ -196,6 +196,7 @@ impl<'a, R: WriteOnceReplica> SpacePublicationContinuation<'a, R> {
                 PlacementState::Active(_) => {
                     Self::active(existing, ActiveSpaceRequest::ReplayedRequest)
                 }
+                PlacementState::Retiring { .. } => Ok(SpaceProvisionOutcome::Pending(existing)),
             },
             ReservePlacement::Pending(existing) => Ok(SpaceProvisionOutcome::Pending(existing)),
             ReservePlacement::ExistingActive(existing) => {
@@ -248,7 +249,10 @@ impl<'a, R: WriteOnceReplica> SpacePublicationContinuation<'a, R> {
         expected: CreatePlacement,
     ) -> Result<SpaceCreateReceipt, SpacePublicationError> {
         let current = self.current(expected)?;
-        if matches!(current.state(), PlacementState::Active(_)) {
+        if matches!(
+            current.state(),
+            PlacementState::Active(_) | PlacementState::Retiring { .. }
+        ) {
             return Err(SpacePublicationError::NotPending);
         }
         let paths = SpaceGenerationPaths::new(
@@ -262,7 +266,9 @@ impl<'a, R: WriteOnceReplica> SpacePublicationContinuation<'a, R> {
                 return Err(SpacePublicationError::InitializationNotAttested)
             }
             PlacementState::Initializing(evidence) | PlacementState::Prepared(evidence) => evidence,
-            PlacementState::Active(_) => unreachable!("pending checked before filesystem work"),
+            PlacementState::Active(_) | PlacementState::Retiring { .. } => {
+                unreachable!("pending checked before filesystem work")
+            }
         };
         let binding = GenerationBindingId::from_bytes(evidence.key_binding())?;
         let expected_file = GenerationFileIdentity::new(evidence.device(), evidence.inode())?;

@@ -22,7 +22,8 @@ use brain_core::{Cardinality, RequestId, StatementKind};
 use brain_metadata::entity::types::entity_type_lookup_rtxn;
 use brain_metadata::extractor::ops::extractor_lookup_by_qname;
 use brain_metadata::relation::types::relation_type_lookup_by_qname;
-use brain_metadata::DeclScope;
+use brain_metadata::space_schema::{read_space_schema, SpaceSchemaDecls};
+use brain_metadata::{DeclScope, RowScope, SchemaVersionRow, VALIDATOR_VERSION};
 // One encoding of an object declaration, shared with the apply path, so
 // the pre-flight can't classify a re-upload differently than apply does.
 use brain_metadata::schema::apply::{declared_object_entity_type, object_type_constraint_byte};
@@ -37,8 +38,8 @@ use brain_protocol::envelope::response::EventType;
 use brain_protocol::schema::render::render_schema_verified;
 use brain_protocol::schema::{parse_schema, validate_located_with, validate_namespace, ParseError};
 use brain_protocol::schema::{
-    CardinalityAst, ExtractorKindAst, SchemaItem, StatementKindAst, SubjectTypeDecl,
-    ValidatedSchema,
+    CardinalityAst, EntityTypeDef, ExtractorKindAst, ObjectTypeDecl, PredicateDef, RelationTypeDef,
+    Schema, SchemaItem, StatementKindAst, SubjectTypeDecl, ValidatedSchema,
 };
 use brain_protocol::{
     GraphEventPayload, SchemaGetRequest, SchemaGetResponse, SchemaListItemWire, SchemaListRequest,
@@ -283,51 +284,108 @@ pub async fn handle_schema_get(
     req: SchemaGetRequest,
     ctx: &OpsContext,
 ) -> Result<SchemaGetResponse, OpError> {
-    // Tenant binding. A caller may read only their own namespace or the
-    // always-public `brain` system namespace. For any other namespace,
-    // return the same `NotFound` a caller would see for a genuinely
-    // absent schema, so the response can't distinguish "foreign namespace
-    // exists" from "foreign namespace doesn't exist".
     let caller_name = schema_scope::caller_namespace_name(ctx)?;
-    // Omitting the namespace means "my own". It cannot widen access: it
-    // resolves to the key's own binding, which is strictly narrower than
-    // naming one. Rejecting it instead made the common case — a client that
-    // simply does not pass the field — fail as a cross-tenant attempt.
-    let req = SchemaGetRequest {
-        namespace: if req.namespace.is_empty() {
-            caller_name.clone()
-        } else {
-            req.namespace
-        },
-        ..req
-    };
-    if !caller_may_read_namespace(&caller_name, &req.namespace) {
-        return Err(OpError::NotFound {
-            what: "schema",
-            detail: format!("no active schema for namespace {:?}", req.namespace),
-        });
-    }
+    let namespace = readable_namespace(&caller_name, req.namespace)?;
     let rtxn = ctx
         .executor
         .tenant_store()?
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
+    stored_schema_get(
+        &rtxn,
+        DeclScope::space(&namespace, ctx.executor.caller_space.into()),
+        req.version,
+    )
+}
 
-    let caller_space: [u8; 16] = ctx.executor.caller_space.into();
-    let scope = DeclScope::space(&req.namespace, caller_space);
-    if req.version == 0 {
-        let effective = effective_schema(&rtxn, scope)
+/// SCHEMA_GET from one read transaction of the caller's exact generation,
+/// which owns `scope`.
+///
+/// The caller's own namespace answers with the space's active schema: version
+/// 0 or the active version renders its declarations qualified under that
+/// namespace, and any other version is NotFound, because a space keeps only
+/// its active schema. A space that declared no schema is NotFound. The `brain`
+/// system namespace answers from the system schema seeded into the
+/// generation. Any other namespace is NotFound.
+///
+/// # Errors
+/// NotFound as above, and Internal for a store fault or a declaration the
+/// schema language cannot express.
+pub fn schema_get_in(
+    txn: &redb::ReadTransaction,
+    scope: RowScope,
+    caller_namespace: &str,
+    req: SchemaGetRequest,
+) -> Result<SchemaGetResponse, OpError> {
+    let namespace = readable_namespace(caller_namespace, req.namespace)?;
+    if namespace == SYSTEM_SCHEMA_NAMESPACE {
+        return stored_schema_get(
+            txn,
+            DeclScope::space(&namespace, scope.space_id_bytes),
+            req.version,
+        );
+    }
+    let active = read_space_schema(txn, scope)
+        .map_err(|e| OpError::Internal(format!("space schema read: {e}")))?
+        .ok_or_else(|| no_active_schema(&namespace))?;
+    if req.version != 0 && req.version != active.version() {
+        return Err(OpError::NotFound {
+            what: "schema",
+            detail: format!("namespace={namespace:?} version={}", req.version),
+        });
+    }
+    let schema_document = render_space_schema(&namespace, active.decls())?;
+    Ok(SchemaGetResponse {
+        namespace,
+        schema_version: active.version(),
+        schema_document,
+        uploaded_at_unix_nanos: 0,
+        validator_version: VALIDATOR_VERSION,
+    })
+}
+
+/// The namespace a schema read names, an empty one meaning the caller's own.
+/// Only their own namespace and the always-public `brain` system namespace
+/// are readable; any other is NotFound.
+fn readable_namespace(caller_name: &str, requested: String) -> Result<String, OpError> {
+    let namespace = if requested.is_empty() {
+        caller_name.to_owned()
+    } else {
+        requested
+    };
+    if caller_may_read_namespace(caller_name, &namespace) {
+        Ok(namespace)
+    } else {
+        Err(no_active_schema(&namespace))
+    }
+}
+
+/// The refusal for a namespace with no readable schema. A foreign namespace
+/// gets the same answer, so it cannot be probed for existence.
+fn no_active_schema(namespace: &str) -> OpError {
+    OpError::NotFound {
+        what: "schema",
+        detail: format!("no active schema for namespace {namespace:?}"),
+    }
+}
+
+/// SCHEMA_GET over the schema version tables at `scope`.
+fn stored_schema_get(
+    rtxn: &redb::ReadTransaction,
+    scope: DeclScope<'_>,
+    version: u32,
+) -> Result<SchemaGetResponse, OpError> {
+    let namespace = scope.namespace();
+    if version == 0 {
+        let effective = effective_schema(rtxn, scope)
             .map_err(map_effective_schema_error)?
-            .ok_or_else(|| OpError::NotFound {
-                what: "schema",
-                detail: format!("no active schema for namespace {:?}", req.namespace),
-            })?;
+            .ok_or_else(|| no_active_schema(namespace))?;
         let row = effective.reported_row();
         let schema_document = render_schema_verified(effective.schema())
             .or_else(|| row.source_text.clone())
             .unwrap_or_default();
         return Ok(SchemaGetResponse {
-            namespace: req.namespace,
+            namespace: namespace.to_owned(),
             schema_version: row.version,
             schema_document,
             uploaded_at_unix_nanos: row.uploaded_at_unix_nanos,
@@ -335,19 +393,15 @@ pub async fn handle_schema_get(
         });
     }
 
-    let read_space = declaring_scope(&rtxn, scope)
+    let read_space = declaring_scope(rtxn, scope)
         .map_err(schema_scope::map_schema_store_error)?
-        .unwrap_or(caller_space);
-    let row = schema_get(
-        &rtxn,
-        DeclScope::space(&req.namespace, read_space),
-        req.version,
-    )
-    .map_err(schema_scope::map_schema_store_error)?
-    .ok_or_else(|| OpError::NotFound {
-        what: "schema",
-        detail: format!("namespace={:?} version={}", req.namespace, req.version),
-    })?;
+        .unwrap_or(scope.space_id());
+    let row = schema_get(rtxn, DeclScope::space(namespace, read_space), version)
+        .map_err(schema_scope::map_schema_store_error)?
+        .ok_or_else(|| OpError::NotFound {
+            what: "schema",
+            detail: format!("namespace={namespace:?} version={version}"),
+        })?;
 
     // `source_text` is the single document uploaded for this version. Since
     // UPLOAD became additive, that document is only a fragment of what the
@@ -380,6 +434,90 @@ fn map_effective_schema_error(err: EffectiveSchemaError) -> OpError {
     }
 }
 
+/// The space's declarations qualified under `namespace`, as one schema
+/// document. A predicate states its kind (`Any` when unconstrained), `object:
+/// Any`, its statefulness and volatility; a relation type names each endpoint
+/// by its local name, `Any` when unconstrained, at `many_to_many`.
+///
+/// # Errors
+/// Internal when the document does not parse back to the same declarations.
+fn render_space_schema(namespace: &str, decls: &SpaceSchemaDecls) -> Result<String, OpError> {
+    let local = |qualified: &str| -> Option<String> {
+        qualified
+            .split_once(':')
+            .filter(|(owner, _)| *owner == namespace)
+            .map(|(_, name)| name.to_owned())
+    };
+    let endpoint = |name: Option<&str>| {
+        name.and_then(|name| name.split_once(':'))
+            .map_or_else(|| "Any".to_owned(), |(_, local)| local.to_owned())
+    };
+    let entity_types = decls.entity_types().filter_map(|name| {
+        local(name.as_str()).map(|name| {
+            SchemaItem::EntityType(EntityTypeDef {
+                name,
+                attributes: Vec::new(),
+            })
+        })
+    });
+    let predicates = decls.predicates().filter_map(|decl| {
+        local(decl.name().as_str()).map(|name| {
+            SchemaItem::Predicate(PredicateDef {
+                name,
+                kind: decl
+                    .kind()
+                    .map_or(StatementKindAst::Any, statement_kind_ast),
+                subject: None,
+                object: ObjectTypeDecl::Any,
+                stateful: Some(decl.is_stateful()),
+                volatile: decl.volatile(),
+                description: None,
+                retention: None,
+            })
+        })
+    });
+    let relation_types = decls.relation_types().filter_map(|decl| {
+        local(decl.name().as_str()).map(|name| {
+            SchemaItem::RelationType(RelationTypeDef {
+                name,
+                from_type: endpoint(decl.from()),
+                to_type: endpoint(decl.to()),
+                cardinality: CardinalityAst::ManyToMany,
+                symmetric: false,
+                hierarchy: None,
+                properties: Vec::new(),
+                description: None,
+            })
+        })
+    });
+    let schema = Schema {
+        namespace: namespace.to_owned(),
+        items: entity_types
+            .chain(predicates)
+            .chain(relation_types)
+            .collect(),
+        source: None,
+    };
+    render_schema_verified(&schema).ok_or_else(|| {
+        OpError::Internal(format!(
+            "the space schema of namespace {namespace:?} is not expressible as a schema document"
+        ))
+    })
+}
+
+fn statement_kind_ast(kind: StatementKind) -> StatementKindAst {
+    match kind {
+        StatementKind::Fact => StatementKindAst::Fact,
+        StatementKind::Preference => StatementKindAst::Preference,
+        StatementKind::Event => StatementKindAst::Event,
+        StatementKind::Attribute => StatementKindAst::Attribute,
+        StatementKind::Relation => StatementKindAst::Relation,
+        StatementKind::Directive => StatementKindAst::Directive,
+        // A space schema admits built-in kinds only.
+        StatementKind::Custom(_) => StatementKindAst::Any,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // SCHEMA_LIST
 // ---------------------------------------------------------------------------
@@ -390,97 +528,195 @@ pub async fn handle_schema_list(
     req: SchemaListRequest,
     ctx: &OpsContext,
 ) -> Result<SchemaListResponseFrame, OpError> {
-    // Tenant binding. A caller may list only their own namespace or the
-    // always-public `brain` system namespace. For any other namespace,
-    // return the empty-list shape a caller would see for a namespace with
-    // no declared schema, so the response can't be used as an existence
-    // oracle for a foreign tenant's declarations.
     let caller_name = schema_scope::caller_namespace_name(ctx)?;
-    // As in `handle_schema_get`: an omitted namespace is "my own", not a
-    // cross-tenant claim.
-    let req = SchemaListRequest {
-        namespace: if req.namespace.is_empty() {
-            caller_name.clone()
-        } else {
-            req.namespace
-        },
-        ..req
+    let listing = SchemaListing::of(&caller_name, ctx.executor.caller_space.into(), req)?;
+    let Some(namespace) = listing.readable(&caller_name) else {
+        return Ok(listing.empty());
     };
-    let scope = DeclScope::space(&req.namespace, ctx.executor.caller_space.into());
-    let resume_after = decode_schema_cursor(scope, &req.cursor)?;
-    if !caller_may_read_namespace(&caller_name, &req.namespace) {
-        return Ok(SchemaListResponseFrame {
-            namespace: req.namespace,
-            items: Vec::new(),
-            total: 0,
-            next_cursor: Vec::new(),
-            is_final: true,
-        });
-    }
-    let (space_rows, base_rows) = {
+    let rows = {
         let rtxn = ctx
             .executor
             .tenant_store()?
             .read_txn()
             .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-        let space_rows = if scope.space_id() == SPACE_BASE {
-            Vec::new()
-        } else {
-            schema_list(&rtxn, scope).map_err(schema_scope::map_schema_store_error)?
-        };
-        let base_rows = schema_list(&rtxn, DeclScope::base(&req.namespace))
-            .map_err(schema_scope::map_schema_store_error)?;
-        (space_rows, base_rows)
+        stored_schema_rows(&rtxn, DeclScope::space(namespace, listing.space))?
     };
-    let total = (space_rows.len() + base_rows.len()) as u32;
-    let (space_start, base_start) = match resume_after {
-        Some((SchemaCursorSegment::Base, version)) => (
-            space_rows.len(),
-            base_rows.partition_point(|row| row.version >= version),
-        ),
-        Some((SchemaCursorSegment::Overlay, version)) => {
-            (space_rows.partition_point(|row| row.version >= version), 0)
-        }
-        None => (0, 0),
+    Ok(listing.page(rows))
+}
+
+/// SCHEMA_LIST from one read transaction of the caller's exact generation,
+/// which owns `scope`.
+///
+/// The caller's own namespace lists the space's active version alone, since a
+/// space keeps no earlier versions; a space that declared no schema lists
+/// nothing. The `brain` system namespace lists the system schema seeded into
+/// the generation. Any other namespace lists nothing.
+///
+/// # Errors
+/// InvalidField for a cursor of another scope, and Internal for a store fault.
+pub fn schema_list_in(
+    txn: &redb::ReadTransaction,
+    scope: RowScope,
+    caller_namespace: &str,
+    req: SchemaListRequest,
+) -> Result<SchemaListResponseFrame, OpError> {
+    let listing = SchemaListing::of(caller_namespace, scope.space_id_bytes, req)?;
+    let Some(namespace) = listing.readable(caller_namespace) else {
+        return Ok(listing.empty());
     };
-    let space_remaining = &space_rows[space_start..];
-    let base_remaining = &base_rows[base_start..];
-    let remaining_len = space_remaining.len() + base_remaining.len();
-    let page_len = if req.limit == 0 {
-        remaining_len
-    } else {
-        remaining_len.min(req.limit as usize)
-    };
-    let is_final = page_len == remaining_len;
-    let next_cursor = if is_final {
-        Vec::new()
-    } else if page_len <= space_remaining.len() {
-        encode_schema_cursor(
-            scope,
-            SchemaCursorSegment::Overlay,
-            space_remaining[page_len - 1].version,
-        )
-    } else {
-        let row = &base_remaining[page_len - space_remaining.len() - 1];
-        encode_schema_cursor(scope, SchemaCursorSegment::Base, row.version)
-    };
-    let items = space_remaining
-        .iter()
-        .chain(base_remaining)
-        .take(page_len)
-        .map(|row| SchemaListItemWire {
-            schema_version: row.version,
-            uploaded_at_unix_nanos: row.uploaded_at_unix_nanos,
-            validator_version: row.validator_version,
-            has_source_text: row.source_text.is_some(),
+    if namespace == SYSTEM_SCHEMA_NAMESPACE {
+        let rows = stored_schema_rows(txn, DeclScope::space(namespace, listing.space))?;
+        return Ok(listing.page(rows));
+    }
+    let active = read_space_schema(txn, scope)
+        .map_err(|e| OpError::Internal(format!("space schema read: {e}")))?;
+    let space_rows = active
+        .map(|active| SchemaListItemWire {
+            schema_version: active.version(),
+            uploaded_at_unix_nanos: 0,
+            validator_version: VALIDATOR_VERSION,
+            has_source_text: false,
         })
+        .into_iter()
         .collect();
-    Ok(SchemaListResponseFrame {
-        namespace: req.namespace,
-        items,
-        total,
-        next_cursor,
-        is_final,
+    Ok(listing.page(SchemaRows {
+        space: space_rows,
+        base: Vec::new(),
+    }))
+}
+
+/// A SCHEMA_LIST request resolved against its caller: the namespace it names
+/// (an empty one meaning the caller's own), the space whose overlay it lists,
+/// and where a cursor resumes it.
+struct SchemaListing {
+    req: SchemaListRequest,
+    space: [u8; 16],
+    resume_after: Option<(SchemaCursorSegment, u32)>,
+}
+
+/// One scope's listed versions, newest first: the space overlay's, then the
+/// namespace base's.
+struct SchemaRows {
+    space: Vec<SchemaListItemWire>,
+    base: Vec<SchemaListItemWire>,
+}
+
+impl SchemaListing {
+    fn of(caller_name: &str, space: [u8; 16], req: SchemaListRequest) -> Result<Self, OpError> {
+        let req = SchemaListRequest {
+            namespace: if req.namespace.is_empty() {
+                caller_name.to_owned()
+            } else {
+                req.namespace
+            },
+            ..req
+        };
+        let resume_after =
+            decode_schema_cursor(DeclScope::space(&req.namespace, space), &req.cursor)?;
+        Ok(Self {
+            req,
+            space,
+            resume_after,
+        })
+    }
+
+    /// The listed namespace when the caller may read it.
+    fn readable(&self, caller_name: &str) -> Option<&str> {
+        caller_may_read_namespace(caller_name, &self.req.namespace)
+            .then_some(self.req.namespace.as_str())
+    }
+
+    /// The answer for a namespace the caller may not read: the shape of a
+    /// namespace with no declared schema, so a foreign tenant's declarations
+    /// cannot be probed for existence.
+    fn empty(self) -> SchemaListResponseFrame {
+        SchemaListResponseFrame {
+            namespace: self.req.namespace,
+            items: Vec::new(),
+            total: 0,
+            next_cursor: Vec::new(),
+            is_final: true,
+        }
+    }
+
+    fn page(self, rows: SchemaRows) -> SchemaListResponseFrame {
+        let scope = DeclScope::space(&self.req.namespace, self.space);
+        let (space_rows, base_rows) = (rows.space, rows.base);
+        let total = (space_rows.len() + base_rows.len()) as u32;
+        let (space_start, base_start) = match self.resume_after {
+            Some((SchemaCursorSegment::Base, version)) => (
+                space_rows.len(),
+                base_rows.partition_point(|row| row.schema_version >= version),
+            ),
+            Some((SchemaCursorSegment::Overlay, version)) => (
+                space_rows.partition_point(|row| row.schema_version >= version),
+                0,
+            ),
+            None => (0, 0),
+        };
+        let space_remaining = &space_rows[space_start..];
+        let base_remaining = &base_rows[base_start..];
+        let remaining_len = space_remaining.len() + base_remaining.len();
+        let page_len = if self.req.limit == 0 {
+            remaining_len
+        } else {
+            remaining_len.min(self.req.limit as usize)
+        };
+        let is_final = page_len == remaining_len;
+        let next_cursor = if is_final {
+            Vec::new()
+        } else if page_len <= space_remaining.len() {
+            encode_schema_cursor(
+                scope,
+                SchemaCursorSegment::Overlay,
+                space_remaining[page_len - 1].schema_version,
+            )
+        } else {
+            let row = &base_remaining[page_len - space_remaining.len() - 1];
+            encode_schema_cursor(scope, SchemaCursorSegment::Base, row.schema_version)
+        };
+        let items = space_remaining
+            .iter()
+            .chain(base_remaining)
+            .take(page_len)
+            .cloned()
+            .collect();
+        SchemaListResponseFrame {
+            namespace: self.req.namespace,
+            items,
+            total,
+            next_cursor,
+            is_final,
+        }
+    }
+}
+
+/// The versions stored in the schema version tables for `scope`'s overlay,
+/// none for a base scope, and for its namespace base.
+fn stored_schema_rows(
+    rtxn: &redb::ReadTransaction,
+    scope: DeclScope<'_>,
+) -> Result<SchemaRows, OpError> {
+    let listed = |rows: Vec<SchemaVersionRow>| {
+        rows.into_iter()
+            .map(|row| SchemaListItemWire {
+                schema_version: row.version,
+                uploaded_at_unix_nanos: row.uploaded_at_unix_nanos,
+                validator_version: row.validator_version,
+                has_source_text: row.source_text.is_some(),
+            })
+            .collect()
+    };
+    let space = if scope.space_id() == SPACE_BASE {
+        Vec::new()
+    } else {
+        schema_list(rtxn, scope).map_err(schema_scope::map_schema_store_error)?
+    };
+    let base = schema_list(rtxn, DeclScope::base(scope.namespace()))
+        .map_err(schema_scope::map_schema_store_error)?;
+    Ok(SchemaRows {
+        space: listed(space),
+        base: listed(base),
     })
 }
 
@@ -1402,6 +1638,42 @@ mod tests {
             .await
             .expect("own-namespace list");
             assert!(listed.total >= 1, "own namespace lists its schema versions");
+        }
+
+        /// A caller's own space with no declared schema reads as a not-found
+        /// naming the schema, not as an invalid request; once a schema is
+        /// declared the same read returns it.
+        #[tokio::test]
+        async fn own_space_get_without_schema_is_not_found_then_returns_the_schema() {
+            let (_dir, ctx, _md) = build_ctx_for("acme");
+            let get = || SchemaGetRequest {
+                namespace: String::new(),
+                version: 0,
+                act_as: None,
+            };
+
+            let err = handle_schema_get(get(), &ctx)
+                .await
+                .expect_err("a space with no schema has nothing to read");
+            assert!(
+                matches!(err, OpError::NotFound { what: "schema", .. }),
+                "expected a schema NotFound, got {err:?}"
+            );
+            assert_eq!(err.error_code(), crate::error::ErrorCode::NotFound);
+
+            let uploaded = handle_schema_upload(upload_req(ACME_V1), &ctx)
+                .await
+                .expect("upload");
+            let got = handle_schema_get(get(), &ctx)
+                .await
+                .expect("the declared schema reads back");
+            assert_eq!(got.namespace, "acme");
+            assert_eq!(got.schema_version, uploaded.schema_version);
+            assert!(
+                got.schema_document.contains("prefers"),
+                "{}",
+                got.schema_document
+            );
         }
 
         fn schema_page_request(cursor: Vec<u8>) -> SchemaListRequest {

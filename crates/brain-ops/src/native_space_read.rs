@@ -8,8 +8,14 @@
 //! every RELATION_GET, _LIST_FROM, _LIST_TO and _TRAVERSE, SESSION_LIST and
 //! MATERIALIZE_PROCEDURAL, in that generation's own `(namespace, space)`.
 //!
-//! A space's ENTITY_RESOLVE answers from the exact, alias and trigram tiers;
-//! a candidate none of them match is NotFound.
+//! SCHEMA_GET and SCHEMA_LIST answer from the same generation: the caller's
+//! own namespace with the space's active schema, the `brain` namespace with
+//! the system schema seeded into it.
+//!
+//! A space's ENTITY_RESOLVE answers from the exact, alias and trigram tiers.
+//! When none of them match a candidate under a type hint, the read's
+//! [`EntityVectorResolve`] decides from the space's own entity vectors;
+//! without one the answer is NotFound.
 
 use brain_metadata::tables::entity_mention::EntityKeys;
 use brain_metadata::{RowScope, TextReader};
@@ -18,14 +24,15 @@ use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
     EntityGetRequest, EntityListRequest, EntityResolveRequest, EntityTypeListRequest,
     GraphFetchRequest, MaterializeProceduralRequest, MemoryListRequest, RelationGetRequest,
-    RelationListFromRequest, RelationListToRequest, RelationTraverseRequest, SessionListRequest,
-    StatementGetRequest, StatementHistoryRequest, StatementListRequest,
+    RelationListFromRequest, RelationListToRequest, RelationTraverseRequest, SchemaGetRequest,
+    SchemaListRequest, SessionListRequest, StatementGetRequest, StatementHistoryRequest,
+    StatementListRequest,
 };
 
 use crate::dispatch::{authorize_native_request, RequestCaller};
 use crate::error::OpError;
 use crate::handlers::entity::{
-    entity_get_in, entity_list_in, entity_resolve_in, entity_type_list_in,
+    entity_get_in, entity_list_in, entity_resolve_in, entity_type_list_in, EntityVectorResolve,
 };
 use crate::handlers::graph_fetch::graph_fetch_in;
 use crate::handlers::memory_list::memory_list_in;
@@ -33,11 +40,12 @@ use crate::handlers::procedural::materialize_procedural_in;
 use crate::handlers::relation::{
     relation_get_in, relation_list_from_in, relation_list_to_in, relation_traverse_in,
 };
+use crate::handlers::schema::{schema_get_in, schema_list_in};
 use crate::handlers::session::session_list_in;
 use crate::handlers::statement::{statement_get_in, statement_history_in, statement_list_in};
 
-/// An authorized read of the caller's memories, claims, typed graph or
-/// sessions.
+/// An authorized read of the caller's memories, claims, typed graph,
+/// sessions or schema.
 #[derive(Clone, Debug)]
 pub struct NativeSpaceRead(SpaceRead);
 
@@ -60,6 +68,9 @@ enum SpaceRead {
     RelationTraverse(RelationTraverseRequest),
     SessionList(SessionListRequest),
     MaterializeProcedural(MaterializeProceduralRequest),
+    /// The caller's namespace name decides which namespaces are readable.
+    SchemaGet(SchemaGetRequest, String),
+    SchemaList(SchemaListRequest, String),
 }
 
 impl NativeSpaceRead {
@@ -81,7 +92,9 @@ impl NativeSpaceRead {
             | RequestBody::RelationListTo(_)
             | RequestBody::RelationTraverse(_)
             | RequestBody::SessionList(_)
-            | RequestBody::MaterializeProcedural(_) => true,
+            | RequestBody::MaterializeProcedural(_)
+            | RequestBody::SchemaGet(_)
+            | RequestBody::SchemaList(_) => true,
             RequestBody::EntityResolve(request) => !request.allow_create,
             RequestBody::Hello(_)
             | RequestBody::Auth(_)
@@ -94,6 +107,7 @@ impl NativeSpaceRead {
             | RequestBody::Link(_)
             | RequestBody::Unlink(_)
             | RequestBody::MemoryInspect(_)
+            | RequestBody::MemoryFeedback(_)
             | RequestBody::Subscribe(_)
             | RequestBody::Unsubscribe(_)
             | RequestBody::GetCapabilities(_)
@@ -125,8 +139,6 @@ impl NativeSpaceRead {
             | RequestBody::RelationSupersede(_)
             | RequestBody::RelationTombstone(_)
             | RequestBody::SchemaUpload(_)
-            | RequestBody::SchemaGet(_)
-            | RequestBody::SchemaList(_)
             | RequestBody::SchemaValidate(_)
             | RequestBody::SchemaReplace(_)
             | RequestBody::SchemaDrop(_)
@@ -178,16 +190,34 @@ impl NativeSpaceRead {
             RequestBody::MaterializeProcedural(request) => {
                 SpaceRead::MaterializeProcedural(request)
             }
+            RequestBody::SchemaGet(request) => {
+                SpaceRead::SchemaGet(request, caller.namespace.clone())
+            }
+            RequestBody::SchemaList(request) => {
+                SpaceRead::SchemaList(request, caller.namespace.clone())
+            }
             _ => {
                 return Err(OpError::InvalidRequest(
                     "a space read is a MEMORY_LIST, a STATEMENT_GET, _HISTORY or _LIST, an \
                      ENTITY_GET, _LIST or ENTITY_TYPE_LIST, an ENTITY_RESOLVE without \
                      allow_create, a GRAPH_FETCH, a RELATION_GET, _LIST_FROM, _LIST_TO or \
-                     _TRAVERSE, a SESSION_LIST, or a MATERIALIZE_PROCEDURAL"
+                     _TRAVERSE, a SESSION_LIST, a MATERIALIZE_PROCEDURAL, or a SCHEMA_GET or \
+                     _LIST"
                         .into(),
                 ))
             }
         }))
+    }
+
+    /// The embedding tier this read continues with when its answer is a
+    /// NotFound: present only for an ENTITY_RESOLVE under a type hint. Taken
+    /// before [`Self::read`], which consumes the read.
+    #[must_use]
+    pub fn vector_resolve(&self) -> Option<EntityVectorResolve> {
+        match &self.0 {
+            SpaceRead::EntityResolve(request) => EntityVectorResolve::of(request.clone()),
+            _ => None,
+        }
     }
 
     /// Answer from one read transaction of the generation that owns `scope`.
@@ -196,9 +226,10 @@ impl NativeSpaceRead {
     ///
     /// # Errors
     /// The read's refusal: NotFound for an absent or foreign statement,
-    /// entity or relation, InvalidRequest for a bad limit, cursor, filter,
-    /// predicate, candidate name or procedural request, and Internal for a listed memory whose
-    /// text does not open or an unreadable session registry.
+    /// entity, relation or schema, InvalidRequest for a bad limit, cursor,
+    /// filter, predicate, candidate name or procedural request, and Internal
+    /// for a listed memory whose text does not open or an unreadable session
+    /// registry.
     pub fn read(
         self,
         txn: &redb::ReadTransaction,
@@ -258,6 +289,12 @@ impl NativeSpaceRead {
             }
             SpaceRead::MaterializeProcedural(request) => {
                 ResponseBody::MaterializeProcedural(materialize_procedural_in(txn, scope, request)?)
+            }
+            SpaceRead::SchemaGet(request, namespace) => {
+                ResponseBody::SchemaGet(schema_get_in(txn, scope, &namespace, request)?)
+            }
+            SpaceRead::SchemaList(request, namespace) => {
+                ResponseBody::SchemaList(schema_list_in(txn, scope, &namespace, request)?)
             }
         })
     }

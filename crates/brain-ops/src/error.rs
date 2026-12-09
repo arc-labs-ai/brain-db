@@ -18,7 +18,7 @@ use thiserror::Error;
 use brain_core::{MemoryId, NamespaceId};
 use brain_planner::executor::writer::WriteRefusal;
 use brain_planner::executor::{QueryExecutionError, QueryInterrupted, ResidentSpaceRecordsError};
-use brain_planner::query::ExactRecallLoweringError;
+use brain_planner::query::{ExactRecallLoweringError, UnsupportedShape};
 use brain_planner::{ExecError, PlanError, WriterError};
 use brain_storage::SpaceIdentity;
 
@@ -383,8 +383,11 @@ pub enum ErrorCode {
     InternalError,
 }
 
+/// A space that was never created is refused as an invalid argument: the caller
+/// fixes it with SPACE_CREATE, and no not-found code names a space.
 fn not_found_code(what: &str) -> ErrorCode {
     match what {
+        "space" => ErrorCode::InvalidRequest,
         "memory" => ErrorCode::MemoryNotFound,
         "entity" | "subject entity" => ErrorCode::EntityNotFound,
         "statement" => ErrorCode::StatementNotFound,
@@ -652,6 +655,8 @@ mod tests {
             ("statement", ErrorCode::StatementNotFound),
             ("subscription", ErrorCode::SubscriptionNotFound),
             ("relation", ErrorCode::NotFound),
+            ("schema", ErrorCode::NotFound),
+            ("space", ErrorCode::InvalidRequest),
         ] {
             let handler = OpError::NotFound {
                 what,
@@ -696,6 +701,43 @@ mod tests {
     }
 
     #[test]
+    fn over_budget_recall_lowering_is_a_plan_refusal() {
+        let over = || PlanError::QueryTooExpensive {
+            estimated_ms: 1400.0,
+            budget_ms: 1000.0,
+        };
+        let refused = OpError::from(ExactRecallLoweringError::Cost(over()));
+        assert!(matches!(&refused, OpError::PlanError(plan) if *plan == over()));
+        assert_eq!(refused.error_code(), ErrorCode::InvalidRequest);
+        let message = refused.to_string();
+        assert!(message.contains("1400.0"), "{message}");
+        assert!(message.contains("1000.0"), "{message}");
+
+        let fault = OpError::from(ExactRecallLoweringError::MissingCue);
+        assert!(matches!(
+            &fault,
+            OpError::RecallLowering(ExactRecallLoweringError::MissingCue)
+        ));
+        assert_eq!(fault.error_code(), ErrorCode::InternalError);
+
+        let oversized = OpError::from(ExactRecallLoweringError::InvalidShape {
+            operator: "AnnTopK",
+            cause: UnsupportedShape::ScanRowsExceeded {
+                rows: 4097,
+                cap: 4096,
+            },
+        });
+        assert!(matches!(
+            &oversized,
+            OpError::RecallQuota(ResidentSpaceRecordsError::SearchBudget {
+                resource: "row",
+                limit: 4096,
+            })
+        ));
+        assert_eq!(oversized.error_code(), ErrorCode::QuotaExceeded);
+    }
+
+    #[test]
     fn pending_index_full_reaches_wire_as_overloaded() {
         let saturation = || WriterError::PendingIndexFull {
             requested: 2,
@@ -712,11 +754,9 @@ mod tests {
     /// sends with a retry hint; any other records refusal keeps its own code.
     #[test]
     fn space_admission_refusal_is_backpressure() {
-        use brain_planner::executor::{SpaceAccessError, SpaceUsePermitError};
+        use brain_planner::executor::SpaceAccessError;
 
         for busy in [
-            ResidentSpaceRecordsError::Admission(SpaceUsePermitError::AtCapacity),
-            ResidentSpaceRecordsError::Admission(SpaceUsePermitError::Draining),
             ResidentSpaceRecordsError::Access(SpaceAccessError::ReadersAtCapacity),
             ResidentSpaceRecordsError::Access(SpaceAccessError::WriterHeld),
             ResidentSpaceRecordsError::Access(SpaceAccessError::Draining),
@@ -736,7 +776,7 @@ mod tests {
             assert_eq!(error.to_string(), "overloaded: space owner is busy");
         }
         let fault = OpError::space_records(
-            ResidentSpaceRecordsError::Admission(SpaceUsePermitError::WrongGeneration),
+            ResidentSpaceRecordsError::Access(SpaceAccessError::WrongGeneration),
             OpError::RecallRecords,
         );
         assert!(matches!(fault, OpError::RecallRecords(_)), "{fault:?}");
@@ -1041,6 +1081,11 @@ impl From<brain_metadata::statement::StatementOpError> for OpError {
             E::EntityOp(brain_metadata::entity::ops::EntityOpError::MentionIndexCorrupt) => {
                 OpError::PermanentFault("entity mention citation index is corrupt".into())
             }
+            E::EntityOp(
+                e @ (brain_metadata::entity::ops::EntityOpError::NotFound(_)
+                | brain_metadata::entity::ops::EntityOpError::Tombstoned(_)
+                | brain_metadata::entity::ops::EntityOpError::Merged { .. }),
+            ) => OpError::from(e),
             E::EntityOp(e) => {
                 OpError::Internal(format!("entity op forwarded from statement_ops: {e}"))
             }
@@ -1054,6 +1099,7 @@ pub fn mention_cap_reason(max: usize) -> String {
 
 impl From<brain_metadata::entity::ops::EntityOpError> for OpError {
     fn from(err: brain_metadata::entity::ops::EntityOpError) -> Self {
+        use brain_metadata::entity::duplicates::MergeProposalError;
         use brain_metadata::entity::ops::EntityOpError as E;
         match err {
             E::NotFound(id) | E::Tombstoned(id) => OpError::NotFound {
@@ -1095,6 +1141,15 @@ impl From<brain_metadata::entity::ops::EntityOpError> for OpError {
             E::Storage(e) => storage_op_error(&e, format!("redb storage: {e}")),
             E::Table(e) => storage_op_error(&e, format!("redb table: {e}")),
             E::TrigramOp(e) => OpError::Internal(format!("trigram op: {e}")),
+            E::MergeProposal(MergeProposalError::Storage(e)) => {
+                storage_op_error(&e, format!("merge proposal storage: {e}"))
+            }
+            E::MergeProposal(MergeProposalError::Table(e)) => {
+                storage_op_error(&e, format!("merge proposal table: {e}"))
+            }
+            E::MergeProposal(e @ MergeProposalError::UnknownRule(_)) => {
+                OpError::PermanentFault(format!("merge proposal: {e}"))
+            }
             E::MergeRedirectCycle(id) => {
                 OpError::PermanentFault(format!("entity {id:?} merge-redirect chain is a cycle"))
             }
@@ -1185,6 +1240,26 @@ mod permanent_fault_tests {
             redb::TableError::TableDoesNotExist("x".into()),
         );
         assert!(matches!(OpError::from(error), OpError::PermanentFault(_)));
+    }
+}
+
+/// A plan over the cost budget is the caller's to narrow, so it reaches the wire as
+/// an invalid request naming the estimate and the budget. A vector scan over a space
+/// larger than one exact scan reads is the same row-budget refusal execution gives.
+/// Every other lowering failure is an internal fault.
+impl From<ExactRecallLoweringError> for OpError {
+    fn from(error: ExactRecallLoweringError) -> Self {
+        match error {
+            ExactRecallLoweringError::Cost(plan) => OpError::PlanError(plan),
+            ExactRecallLoweringError::InvalidShape {
+                cause: UnsupportedShape::ScanRowsExceeded { cap, .. },
+                ..
+            } => OpError::RecallQuota(ResidentSpaceRecordsError::SearchBudget {
+                resource: "row",
+                limit: cap,
+            }),
+            other => OpError::RecallLowering(other),
+        }
     }
 }
 

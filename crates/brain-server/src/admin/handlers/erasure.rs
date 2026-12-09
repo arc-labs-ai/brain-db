@@ -6,18 +6,18 @@
 //! listener's operator secret is the `ADMIN` gate §8 requires of a hold. The
 //! listener is loopback in the shipped config.
 //!
-//! The order is the guarantee: hold, then phase 1, then the receipt. The hold
-//! is consulted across every space the namespace holds the subject in before
-//! anything is appended, because the key half of phase 1 is namespace-scoped.
-//!
-//! A hold refuses the whole request and nothing is applied. A hold that arrives
-//! mid-run is too late; the affected live store is swept and the hold is
-//! reported as too late. The receipt carries the full not-reached column.
+//! The order is the guarantee: hold, then each space's erasure, then the
+//! receipt. The hold is consulted across every active space of the namespace
+//! before anything is erased, so a hold refuses the whole request and nothing
+//! is applied. Each space's erasure runs in that space's generation and its
+//! lane consults the hold again: a hold that arrives mid-run preserves the
+//! space it covers, which is reported and left out of the receipt. The
+//! receipt carries the full not-reached column.
 //! `phase2_deadline_hours` is required and never defaulted. `set_by` is
 //! attribution supplied by the operator, not authentication.
 //!
-//! The row store and keystore live on the shard executor, so this handler
-//! reaches them through [`SubjectEraser`]. A deployment without one answers
+//! The generations and their key custody live on the shard executor, so this
+//! handler reaches them through [`SubjectEraser`]. A deployment without one answers
 //! `503 Service Unavailable` rather than reporting success.
 
 use std::fmt::Write as _;
@@ -31,7 +31,7 @@ use brain_metadata::erasure_receipt::{
     EndpointRetention, ErasureCounts, ReceiptDraft, ReceiptKind, SignedReceipt,
 };
 use brain_metadata::legal_hold::{HoldScope, LegalHold};
-use brain_metadata::{LiveStoreReport, Phase1Report, SubjectId};
+use brain_metadata::SubjectId;
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use hyper::body::{Body, Incoming};
@@ -40,16 +40,17 @@ use tracing::warn;
 
 use crate::admin::util::{error_response, json_response};
 use crate::admin::AdminState;
+use crate::shard::SpaceSubjectEraseOutcome;
 
 /// What the erasure and legal-hold operations need from the shard that owns
 /// the row store and the keystore.
 pub trait SubjectEraser: Send + Sync {
-    /// Every space the namespace registry names as holding this subject. An
-    /// empty answer means the namespace holds no row for it.
+    /// Every active space of the namespace that may hold this subject. An
+    /// empty answer means the namespace has no active space.
     ///
     /// # Errors
     /// [`EraseError::UnknownNamespace`] for a namespace this engine does not
-    /// hold; [`EraseError::Failed`] when the registry cannot be read.
+    /// hold; [`EraseError::Failed`] when the placements cannot be read.
     fn spaces_holding(
         &self,
         namespace: &str,
@@ -70,45 +71,22 @@ pub trait SubjectEraser: Send + Sync {
         subject: SubjectId,
     ) -> Result<Vec<LegalHold>, EraseError>;
 
-    /// §9a phase 1 in one space: record the destruction, confirm its
-    /// write-once replica, destroy the keys, then sweep the live store.
+    /// Erase the subject from one space's generation: destroy its payload
+    /// key and every wrapping beneath it with signed records, then remove its
+    /// memories and their attributions. A repeat destroys nothing more.
     ///
-    /// The key half is namespace-scoped, so the first call that succeeds
-    /// destroys the subject's key for every space in the namespace.
-    /// The store driver attempts live memory, HyPE and orphaned-entity
-    /// tombstones before the future resolves. Eviction failures are logged
-    /// and counted without failing phase 1; vectors remain until index rebuild.
+    /// [`SpaceSubjectEraseOutcome::NotFound`] when the space is no longer
+    /// held, as after a delete that raced the erasure.
     ///
     /// # Errors
-    /// [`EraseError::Held`] when this space's own gate refused on a hold and
-    /// nothing was recorded, destroyed or swept; [`EraseError::Failed`]
-    /// otherwise.
-    fn phase1<'a>(
+    /// [`EraseError::Held`] when a hold covers the subject in the space and
+    /// nothing was changed; [`EraseError::Failed`] otherwise.
+    fn erase_in_space<'a>(
         &'a self,
         namespace: &'a str,
         space: [u8; 16],
         subject: SubjectId,
-        at_unix_ms: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<Phase1Report, EraseError>> + Send + 'a>>;
-
-    /// The live-store half alone, against a destruction that has already
-    /// happened. The resume path, and the path a space whose hold arrived
-    /// after the record is swept through.
-    ///
-    /// It consults no hold: a recorded destruction is the licence, and a hold
-    /// that arrives after it has nothing left to preserve.
-    /// The future waits for the live-store sweep and attempts index eviction
-    /// before returning.
-    ///
-    /// # Errors
-    /// [`EraseError::Failed`] when no destruction licenses the sweep, or the
-    /// store refused it.
-    fn phase1_live_store<'a>(
-        &'a self,
-        namespace: &'a str,
-        space: [u8; 16],
-        subject: SubjectId,
-    ) -> Pin<Box<dyn Future<Output = Result<LiveStoreReport, EraseError>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<SpaceSubjectEraseOutcome, EraseError>> + Send + 'a>>;
 
     /// Append the receipt to this namespace's chain and return it signed.
     ///
@@ -127,6 +105,7 @@ pub trait SubjectEraser: Send + Sync {
     /// keeps its original setter and instant.
     ///
     /// # Errors
+    /// [`EraseError::SpaceRetiring`] when the space is being deleted, or
     /// [`EraseError::Failed`] when the hold cannot be written.
     fn hold_set(
         &self,
@@ -166,7 +145,12 @@ pub trait SubjectEraser: Send + Sync {
 pub enum EraseError {
     Held(LegalHold),
     UnknownNamespace,
-    Failed { stage: &'static str, detail: String },
+    /// The space is being deleted, so no hold can be placed on it.
+    SpaceRetiring,
+    Failed {
+        stage: &'static str,
+        detail: String,
+    },
 }
 
 impl std::fmt::Display for EraseError {
@@ -174,6 +158,7 @@ impl std::fmt::Display for EraseError {
         match self {
             Self::Held(hold) => write!(f, "{hold}"),
             Self::UnknownNamespace => f.write_str("unknown namespace"),
+            Self::SpaceRetiring => f.write_str("space is being deleted"),
             Self::Failed { stage, detail } => write!(f, "{stage}: {detail}"),
         }
     }
@@ -290,14 +275,21 @@ struct EraseReply {
     aids_dropped: u64,
     not_reached_count: u32,
     receipt: String,
+    /// Holds placed after the erasure began. The spaces they cover were not
+    /// erased and are absent from `spaces` and the receipt.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    holds_arrived_too_late: Vec<HoldView>,
+    holds_arrived_mid_run: Vec<HoldView>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     errors: Vec<String>,
 }
 #[derive(Debug, Serialize)]
 struct HoldsReply {
     holds: Vec<HoldView>,
+}
+#[derive(Debug, Serialize)]
+struct HoldConflictReply {
+    error: &'static str,
+    detail: &'static str,
 }
 #[derive(Debug, Serialize)]
 struct HoldSetReply {
@@ -325,15 +317,16 @@ impl HoldView {
     }
 }
 
-/// `POST /v1/erasure` — the operator's erasure request: hold, then phase 1,
-/// then the receipt, in that order.
+/// `POST /v1/erasure` — the operator's erasure request: hold, then each
+/// active space's erasure, then the receipt, in that order.
 ///
-/// The hold is consulted across **every** space the namespace holds the
-/// subject in before anything is appended. A hold refuses the whole request
-/// and nothing is applied; the response names every hold, its scope and who
-/// set it. A hold found after the first space's destruction is **too late**:
-/// that space is swept through the live-store half anyway and the hold is
-/// reported in `holds_arrived_too_late` with the response at `207`.
+/// The hold is consulted across **every** active space of the namespace
+/// before anything is erased. A hold refuses the whole request and nothing is
+/// applied; the response names every hold, its scope and who set it. A hold
+/// that arrives after the first space was erased preserves the space it
+/// covers: that space is left out of `spaces` and the receipt, and the hold is
+/// reported in `holds_arrived_mid_run` with the response at `207`. A space
+/// deleted during the run is left out with nothing to erase.
 ///
 /// The reply carries the receipt's rendered text, not only the counts,
 /// because the receipt is where the not-reached column travels and a response
@@ -379,12 +372,12 @@ pub async fn erase(
     if spaces.is_empty() {
         return Ok(error_response(
             StatusCode::NOT_FOUND,
-            "no row for this subject in this namespace\n",
+            "this namespace has no active space\n",
         ));
     }
     let mut all_holds = Vec::new();
-    // This runs over every space before the first phase 1 because the key half
-    // is namespace-scoped and destroys the key for the whole namespace.
+    // Every space is consulted before the first erasure, so a hold anywhere
+    // refuses the request with nothing applied.
     for space in &spaces {
         match eraser.holds_covering(&parsed.namespace, *space, subject) {
             Ok(mut holds) => all_holds.append(&mut holds),
@@ -407,53 +400,37 @@ pub async fn erase(
     let mut covered = Vec::new();
     let mut late = Vec::new();
     let mut errors = Vec::new();
-    let mut any_destroyed = false;
     for space in spaces {
-        match eraser.phase1(&parsed.namespace, space, subject, now).await {
-            Ok(report) => {
-                destroyed_key_ids.extend(
-                    report
-                        .destruction
-                        .key_ids()
-                        .into_iter()
-                        .map(|id| *id.as_bytes()),
-                );
-                destruction_seqs.push(report.destruction.data_key.record.record.seq);
-                destruction_seqs.extend(
-                    report
-                        .destruction
-                        .row_keys
-                        .iter()
-                        .map(|r| r.record.record.seq),
-                );
-                counts.keys_destroyed += report.destruction.keys_destroyed() as u64;
-                fold(&mut counts, &report.live_store);
+        match eraser
+            .erase_in_space(&parsed.namespace, space, subject)
+            .await
+        {
+            Ok(SpaceSubjectEraseOutcome::Erased(erasure)) => {
+                let data_key = erasure.data_key();
+                destroyed_key_ids.push(data_key.key_id());
+                destruction_seqs.push(data_key.seq());
+                add_counts(&mut counts, &erasure.counts());
                 covered.push(space);
-                any_destroyed = true;
             }
-            Err(EraseError::Held(hold)) if !any_destroyed => return refused(vec![hold]),
+            Ok(SpaceSubjectEraseOutcome::NotFound) => {}
+            Err(EraseError::Held(hold)) if covered.is_empty() => return refused(vec![hold]),
             Err(EraseError::Held(hold)) => {
-                // The key is already gone namespace-wide; refusing would leave residue with nothing left for the hold to preserve.
-                warn!(space = %hex32(&space), "legal hold arrived too late for erasure");
+                warn!(space = %hex32(&space), "legal hold arrived mid-run; space preserved");
                 late.push(HoldView::of(&hold));
-                match eraser
-                    .phase1_live_store(&parsed.namespace, space, subject)
-                    .await
-                {
-                    Ok(report) => fold(&mut counts, &report),
-                    Err(e) => errors.push(format!("space {} live-store sweep: {e}", hex32(&space))),
-                }
             }
             Err(e) => errors.push(format!("space {}: {e}", hex32(&space))),
         }
     }
-    if !any_destroyed {
+    if covered.is_empty() {
+        if errors.is_empty() {
+            return Ok(error_response(
+                StatusCode::NOT_FOUND,
+                "every space of this namespace was deleted during the erasure\n",
+            ));
+        }
         return Ok(error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            &format!(
-                "erasure destroyed no key in any space; errors: {}\n",
-                errors.join("; ")
-            ),
+            &format!("erasure reached no space; errors: {}\n", errors.join("; ")),
         ));
     }
     let endpoints_stated = parsed.endpoints.is_some();
@@ -508,10 +485,10 @@ pub async fn erase(
         aids_dropped: counts.aids_dropped,
         not_reached_count: signed.receipt.not_reached_count,
         receipt: signed.receipt.render(),
-        holds_arrived_too_late: late,
+        holds_arrived_mid_run: late,
         errors,
     };
-    let status = if reply.holds_arrived_too_late.is_empty() && reply.errors.is_empty() {
+    let status = if reply.holds_arrived_mid_run.is_empty() && reply.errors.is_empty() {
         StatusCode::OK
     } else {
         StatusCode::MULTI_STATUS
@@ -573,7 +550,8 @@ pub async fn holds_list(
 /// admin secret authorises and names nobody.
 ///
 /// Empty fields, a setter over 256 bytes, or a reason over 4096 bytes
-/// return 400. An unknown namespace returns 404.
+/// return 400. An unknown namespace returns 404. A space that is being
+/// deleted returns 409 `space_retiring` with nothing written.
 ///
 /// An existing hold is left as it stands and answers `200` rather than
 /// `201`: the attribution that matters is the first setter's.
@@ -698,6 +676,15 @@ fn map_hold_error(error: EraseError) -> Response<ResponseBody> {
         EraseError::UnknownNamespace => {
             error_response(StatusCode::NOT_FOUND, "unknown namespace\n")
         }
+        EraseError::SpaceRetiring => json_response(
+            StatusCode::CONFLICT,
+            serde_json::to_string(&HoldConflictReply {
+                error: "space_retiring",
+                detail: "the space is being deleted: no hold can be placed on it, and nothing \
+                         was written",
+            })
+            .unwrap_or_else(|_| "{}".into()),
+        ),
         error => error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("{error}\n")),
     }
 }
@@ -710,17 +697,19 @@ fn refused(holds: Vec<LegalHold>) -> brain_http::Result<Response<ResponseBody>> 
     ))
 }
 
-fn fold(counts: &mut ErasureCounts, live: &LiveStoreReport) {
-    counts.mentions_removed += live.entity.mentions_removed as u64;
-    counts.relation_rows_removed += live.entity.relations_removed as u64;
-    counts.entity_rows_orphaned += live.entity.orphaned.len() as u64;
-    counts.relation_rows_unattributed += live.rows_unattributed as u64;
-    counts.memory_rows_unnamed += live.memories_unnamed as u64;
-    counts.statement_rows_unnamed += live.statements_unnamed as u64;
-    counts.properties_dropped += live.properties_dropped as u64;
-    counts.citations_dropped += live.citations_dropped as u64;
-    counts.dedup_entries_dropped += live.dedup_entries_dropped as u64;
-    counts.aids_dropped += live.aids_dropped as u64;
+/// Add one space's erasure counts to the request's total.
+fn add_counts(total: &mut ErasureCounts, space: &ErasureCounts) {
+    total.keys_destroyed += space.keys_destroyed;
+    total.mentions_removed += space.mentions_removed;
+    total.entity_rows_orphaned += space.entity_rows_orphaned;
+    total.relation_rows_removed += space.relation_rows_removed;
+    total.relation_rows_unattributed += space.relation_rows_unattributed;
+    total.memory_rows_unnamed += space.memory_rows_unnamed;
+    total.statement_rows_unnamed += space.statement_rows_unnamed;
+    total.properties_dropped += space.properties_dropped;
+    total.citations_dropped += space.citations_dropped;
+    total.dedup_entries_dropped += space.dedup_entries_dropped;
+    total.aids_dropped += space.aids_dropped;
 }
 
 async fn read_bounded_body<B>(body: B) -> brain_http::Result<Bytes>
@@ -893,6 +882,21 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_hold_on_a_retiring_space_answers_409_space_retiring() {
+        let response = map_hold_error(EraseError::SpaceRetiring);
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = read_to_bytes(response.into_body(), MAX_BODY_BYTES)
+            .await
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["error"], "space_retiring");
+        assert_eq!(
+            reply["detail"],
+            "the space is being deleted: no hold can be placed on it, and nothing was written"
+        );
+    }
+
     #[test]
     fn a_hold_view_names_the_scope_the_setter_and_the_instant() {
         let h = LegalHold {
@@ -958,40 +962,45 @@ mod tests {
             aids_dropped: 0,
             not_reached_count: brain_metadata::erasure_receipt::NOT_REACHED.len() as u32,
             receipt: "receipt".into(),
-            holds_arrived_too_late: vec![],
+            holds_arrived_mid_run: vec![],
             errors: vec![],
         };
         let json = serde_json::to_string(&r).unwrap();
         assert!(json.contains("receipt") && json.contains("not_reached_count"));
     }
     #[test]
-    fn a_folded_report_sums_the_memory_rows_it_unnamed() {
-        let mut c = ErasureCounts::default();
-        let a = LiveStoreReport {
-            memories_unnamed: 2,
-            ..LiveStoreReport::default()
+    fn added_counts_sum_every_column_across_spaces() {
+        let space = ErasureCounts {
+            keys_destroyed: 1,
+            mentions_removed: 2,
+            entity_rows_orphaned: 3,
+            relation_rows_removed: 4,
+            relation_rows_unattributed: 5,
+            memory_rows_unnamed: 6,
+            statement_rows_unnamed: 7,
+            properties_dropped: 8,
+            citations_dropped: 9,
+            dedup_entries_dropped: 10,
+            aids_dropped: 11,
         };
-        let b = LiveStoreReport {
-            memories_unnamed: 3,
-            ..LiveStoreReport::default()
-        };
-        fold(&mut c, &a);
-        fold(&mut c, &b);
-        assert_eq!(c.memory_rows_unnamed, 5);
-    }
-    #[test]
-    fn a_folded_report_sums_the_statement_rows_it_unnamed() {
-        let mut c = ErasureCounts::default();
-        let a = LiveStoreReport {
-            statements_unnamed: 4,
-            ..LiveStoreReport::default()
-        };
-        let b = LiveStoreReport {
-            statements_unnamed: 1,
-            ..LiveStoreReport::default()
-        };
-        fold(&mut c, &a);
-        fold(&mut c, &b);
-        assert_eq!(c.statement_rows_unnamed, 5);
+        let mut total = ErasureCounts::default();
+        add_counts(&mut total, &space);
+        add_counts(&mut total, &space);
+        assert_eq!(
+            total,
+            ErasureCounts {
+                keys_destroyed: 2,
+                mentions_removed: 4,
+                entity_rows_orphaned: 6,
+                relation_rows_removed: 8,
+                relation_rows_unattributed: 10,
+                memory_rows_unnamed: 12,
+                statement_rows_unnamed: 14,
+                properties_dropped: 16,
+                citations_dropped: 18,
+                dedup_entries_dropped: 20,
+                aids_dropped: 22,
+            }
+        );
     }
 }

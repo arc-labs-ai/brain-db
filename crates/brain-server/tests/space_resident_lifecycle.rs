@@ -1,6 +1,4 @@
 #![cfg(target_os = "linux")]
-// These fixtures retain concrete create errors to assert exact refusal variants.
-#![allow(clippy::result_large_err)]
 
 use std::cell::Cell;
 use std::fs;
@@ -36,12 +34,11 @@ use brain_ops::test_support::{keyed_ops_context_for_tests, run_in_glommio};
 use brain_ops::txn::TxnAuthority;
 use brain_ops::{OpError, TxnId, TxnStore};
 use brain_planner::executor::{
-    ExactRecallInputs, ExactRecallOutput, ExecutionContext, FailedSpaceOpenCleanup, QueryDeadline,
-    QueryExecutionError, QueryInterrupted, ResidentMemoryLifecycle, ResidentSpaceAdmission,
-    ResidentSpaceClose, ResidentSpaceDirectory, ResidentSpaceDirectoryError, ResidentSpaceRecords,
-    ResidentSpaceRecordsError, ResidentSpaceUse, SpaceStoreAdmission, SpaceStoreAdmissionClass,
-    SpaceStoreBudget, SpaceStoreBudgetError, SpaceStoreCapacity, SpaceStoreCharge,
-    SpaceStoreOpenAttempt, SpaceStoreResource, SpaceUsePermitError,
+    ExactRecallInputs, ExactRecallOutput, ExecutionContext, ProcessLexicalAnalyzer, QueryDeadline,
+    QueryExecutionError, QueryInterrupted, ResidentMemoryLifecycle, ResidentSpaceRecords,
+    ResidentSpaceRecordsError, ResidentSpaceUse, SpaceAccessError, SpaceStoreAdmission,
+    SpaceStoreAdmissionClass, SpaceStoreBudget, SpaceStoreBudgetError, SpaceStoreCapacity,
+    SpaceStoreCharge,
 };
 use brain_planner::query::{
     AccessStrategy, AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Estimate, ExactRecallPlan, Filter,
@@ -50,11 +47,6 @@ use brain_planner::query::{
 };
 use brain_planner::retrieval::router::Retriever;
 use brain_protocol::envelope::request::{ForgetMode, ForgetRequest};
-use brain_protocol::{SpaceCreateRequest, SpaceCreateResponse};
-use brain_server::{
-    space_create_queue, SpaceCreateError, SpaceCreateInputError, SpaceCreateJob, SpaceCreateOwner,
-    SpaceCreateResources, SpaceCreateResultError, SpaceCreateSubmitError,
-};
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::{
     payload::{
@@ -67,7 +59,7 @@ use brain_storage::{
     publish_space_generation, GenerationIoError, NamespaceCatalog, NewSpaceStage,
     SpaceGenerationPaths, SpaceIdentity,
 };
-use redb::{ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{ReadableTable, TableDefinition};
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -296,7 +288,6 @@ impl Fixture {
             NamespaceId::from(LOCAL_NAMESPACE),
             &self.catalog,
             cache(),
-            2,
         )
         .unwrap()
     }
@@ -430,82 +421,6 @@ fn cache() -> NonZeroUsize {
     NonZeroUsize::new(CACHE).unwrap()
 }
 
-fn create_resources(resident_cache: usize) -> SpaceCreateResources {
-    SpaceCreateResources::new(
-        cache(),
-        NonZeroUsize::new(resident_cache).unwrap(),
-        NonZeroUsize::new(2).unwrap(),
-        NonZeroU64::new(4).unwrap(),
-        NonZeroU64::new(4).unwrap(),
-    )
-    .unwrap()
-}
-
-fn native_create(
-    fixture: &mut Fixture,
-    custody: &mut GenerationKeystore<Arc<MemoryReplica>>,
-    directory: &mut ResidentSpaceDirectory,
-    number: u8,
-    id: [u8; 16],
-    metadata: Option<Vec<u8>>,
-    time: u64,
-) -> Result<SpaceCreateResponse, SpaceCreateError> {
-    SpaceCreateOwner::new(
-        &mut fixture.control,
-        &fixture.catalog,
-        NamespaceId::from(LOCAL_NAMESPACE),
-        custody,
-        &fixture.ring,
-        directory,
-        create_resources(CACHE),
-    )
-    .unwrap()
-    .create(
-        SpaceId::from([number; 16]),
-        format!("native-{number}"),
-        SpaceCreateRequest {
-            metadata,
-            request_id: id,
-            act_as: None,
-        },
-        time,
-    )
-}
-
-fn active_paths(fixture: &Fixture, number: u8) -> SpaceGenerationPaths {
-    let namespace = fixture
-        .catalog
-        .lookup(NamespaceId::from(LOCAL_NAMESPACE))
-        .unwrap();
-    let placement = SpacePlacements::new(
-        fixture.control.db(),
-        namespace.uuid(),
-        NonZeroU64::new(4).unwrap(),
-    )
-    .unwrap()
-    .lookup(SpaceId::from([number; 16]))
-    .unwrap()
-    .unwrap();
-    assert!(matches!(
-        placement.state(),
-        brain_metadata::PlacementState::Active(_)
-    ));
-    SpaceGenerationPaths::new(
-        fixture.root.path(),
-        &namespace,
-        placement.intent().identity(),
-    )
-    .unwrap()
-}
-
-fn close_directory(directory: &mut ResidentSpaceDirectory, identity: SpaceIdentity) {
-    directory.begin_close(identity).unwrap();
-    assert!(matches!(
-        directory.poll_close(identity).unwrap(),
-        ResidentSpaceClose::Closed(_)
-    ));
-}
-
 fn resident_memory_row(published: &Published, id: MemoryId, marker: u8) -> MemoryMetadata {
     MemoryMetadata::new_active(
         id,
@@ -553,12 +468,13 @@ fn query_context_refuses_foreign_generation() {
     )
     .unwrap();
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
 
     assert!(matches!(
         ExecutionContext::new(
             QueryScope::from_authorized(foreign),
-            &operation,
+            operation,
             QueryDeadline::new(
                 Instant::now() + Duration::from_secs(60),
                 Arc::new(AtomicBool::new(false)),
@@ -585,10 +501,11 @@ fn query_context_second_snapshot_detects_frontier_change() {
         ],
     );
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     let context = ExecutionContext::new(
         QueryScope::from_authorized(identity),
-        &operation,
+        operation,
         QueryDeadline::new(
             Instant::now() + Duration::from_secs(60),
             Arc::new(AtomicBool::new(false)),
@@ -652,11 +569,13 @@ fn resident_memory_allocation_checks_occupancy_in_the_exact_sibling() {
     populate_resident_memories(&fixture, &published, &[(occupied, row.clone())]);
 
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(published.paths.identity()).unwrap();
+    let operation_write = resident.try_write(published.paths.identity()).unwrap();
+    let operation = operation_write.resident();
     let sibling_resident = fixture.open(&sibling);
-    let sibling_operation = sibling_resident
-        .try_acquire(sibling.paths.identity())
+    let sibling_operation_write = sibling_resident
+        .try_write(sibling.paths.identity())
         .unwrap();
+    let sibling_operation = sibling_operation_write.resident();
     assert!(matches!(
         operation.memory_id_for_slot(MAX_SLOT_INDEX),
         Err(ResidentSpaceRecordsError::SlotVersion(SlotVersionError::SlotOccupied {
@@ -707,7 +626,8 @@ fn resident_memory_allocation_checks_width_and_retired_and_invalid_versions() {
     }
 
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(published.paths.identity()).unwrap();
+    let operation_write = resident.try_write(published.paths.identity()).unwrap();
+    let operation = operation_write.resident();
     let first = operation.memory_id_for_slot(0).unwrap();
     let next = operation.memory_id_for_slot(retired).unwrap();
     assert_eq!(first, MemoryId::pack(LOCAL_NAMESPACE, 0, 1));
@@ -828,7 +748,8 @@ fn resident_encode_commits_exact_row_and_reopens_original_receipt() {
         resident_encode_payload(sibling_identity, memory, &sibling_keys, "sibling", [21; 32]);
 
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     assert_eq!(
         operation.encode_receipt(RESIDENT_ENCODE_REQUEST).unwrap(),
         None
@@ -856,7 +777,8 @@ fn resident_encode_commits_exact_row_and_reopens_original_receipt() {
     assert_eq!(vector, Some(RESIDENT_ENCODE_VECTOR));
 
     let sibling_resident = fixture.open(&sibling);
-    let sibling_operation = sibling_resident.try_acquire(sibling_identity).unwrap();
+    let sibling_operation_write = sibling_resident.try_write(sibling_identity).unwrap();
+    let sibling_operation = sibling_operation_write.resident();
     assert_eq!(
         sibling_operation
             .encode_receipt(RESIDENT_ENCODE_REQUEST)
@@ -873,10 +795,11 @@ fn resident_encode_commits_exact_row_and_reopens_original_receipt() {
         Some(receipt)
     );
 
-    drop(operation);
+    drop(operation_write);
     assert!(resident.begin_close().try_close().is_ok());
     let reopened = fixture.open(&published);
-    let operation = reopened.try_acquire(identity).unwrap();
+    let operation_write = reopened.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     assert_eq!(
         operation.encode_receipt(RESIDENT_ENCODE_REQUEST).unwrap(),
         Some(receipt)
@@ -936,7 +859,8 @@ fn resident_encode_refuses_foreign_generation_namespace_and_placement() {
     let payload = resident_encode_payload(identity, memory, &keys, "exact generation", [22; 32]);
 
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     for (active, rejected) in [
         (published.active, &older_payload),
         (published.active, &wrong_namespace),
@@ -985,6 +909,7 @@ fn put_generation_content(
         let keying = MemoryKeying::of_row(scope, &row).unwrap();
         put_text_keyed(&txn, Some(keys), &keying, id, text.as_bytes()).unwrap();
     }
+    file_fixture_postings(&txn, published, keys, id, text.unwrap_or(""));
     if let Some(vector) = vector {
         append_memory_frame_at(
             &txn,
@@ -1000,6 +925,11 @@ fn put_generation_content(
     drop(db);
     drop(pin);
 }
+
+/// The weight a fixture recall ranks every row by: salience 0.5 read without
+/// a read time (undecayed), no reported use and no withdrawn evidence, so
+/// each fused score is scaled by `0.5 + 0.5·0.5`.
+const FIXTURE_RECALL_WEIGHT: f64 = 0.75;
 
 type RecallVector = [f32; brain_core::VECTOR_DIM];
 type RecallContribution = (Retriever, u32, f32);
@@ -1270,6 +1200,16 @@ fn seed_claim_memories(fixture: &Fixture, published: &Published, slots: &[u64]) 
         })
         .collect();
     populate_resident_memories(fixture, published, &rows);
+    let db = fixture.pin(published).open_clean(cache()).unwrap();
+    let txn = db.write_txn().unwrap();
+    file_fixture_postings(
+        &txn,
+        published,
+        &recall_keys(None).unwrap(),
+        recall_id(0),
+        "",
+    );
+    txn.commit().unwrap();
 }
 
 fn forget_claim_memory(fixture: &Fixture, published: &Published, slot: u64) {
@@ -1368,10 +1308,11 @@ fn exact_recall_claims_isolated_by_generation() {
     for published in [&first, &second, &third] {
         let identity = published.paths.identity();
         let resident = fixture.open(published);
-        let operation = resident.try_acquire(identity).unwrap();
+        let operation_write = resident.try_write(identity).unwrap();
+        let operation = operation_write.resident();
         let plan = claim_plan(identity, CLAIM_SUBJECT, CLAIM_PREDICATE, true);
         let output = read_claims(
-            &operation,
+            operation,
             &plan,
             QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
         )
@@ -1417,9 +1358,10 @@ fn exact_recall_claims_drop_forgotten_evidence() {
     let plan = claim_plan(identity, CLAIM_SUBJECT, CLAIM_PREDICATE, false);
     let read = |fixture: &Fixture| {
         let resident = fixture.open(&published);
-        let operation = resident.try_acquire(identity).unwrap();
+        let operation_write = resident.try_write(identity).unwrap();
+        let operation = operation_write.resident();
         let output = read_claims(
-            &operation,
+            operation,
             &plan,
             QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
         )
@@ -1470,10 +1412,11 @@ fn exact_recall_claims_cell_over_cap() {
         &evidence,
     );
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     let plan = claim_plan(identity, CLAIM_SUBJECT, CLAIM_PREDICATE, false);
     let result = read_claims(
-        &operation,
+        operation,
         &plan,
         QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
     );
@@ -1512,7 +1455,8 @@ fn exact_recall_claims_interrupts_without_partial() {
         None,
     );
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     let interrupted = |result: Result<ExactRecallOutput, QueryExecutionError>,
                        cause: QueryInterrupted| {
         match result {
@@ -1529,7 +1473,7 @@ fn exact_recall_claims_interrupts_without_partial() {
         let cancelled = Arc::new(AtomicBool::new(true));
         let plan = claim_plan(identity, CLAIM_SUBJECT, CLAIM_PREDICATE, ranked);
         let result = read_claims(
-            &operation,
+            operation,
             &plan,
             QueryDeadline::new(recall_fixture_deadline(), cancelled),
         );
@@ -1556,7 +1500,7 @@ fn exact_recall_claims_interrupts_without_partial() {
     // An expired deadline interrupts before any claim is read.
     let plan = claim_plan(identity, CLAIM_SUBJECT, CLAIM_PREDICATE, false);
     let result = read_claims(
-        &operation,
+        operation,
         &plan,
         QueryDeadline::new(Instant::now(), Arc::default()),
     );
@@ -1633,7 +1577,8 @@ fn exact_recall_returns_expected_hits_from_pinned_generation() {
         );
 
         let resident = fixture.open(&published);
-        let operation = resident.try_acquire(identity).unwrap();
+        let operation_write = resident.try_write(identity).unwrap();
+        let operation = operation_write.resident();
         let accepts = |row: &MemoryMetadata| row.memory_id() != filtered;
         let keys = |owner| {
             assert_eq!(owner, None, "excluded rows must not acquire keys");
@@ -1692,7 +1637,7 @@ fn exact_recall_returns_expected_hits_from_pinned_generation() {
                 keys(owner)
             };
             let (hits, metrics) = query
-                .execute(&operation, &plan, accepts, keys)
+                .execute(operation, &plan, accepts, keys)
                 .unwrap()
                 .into_parts();
             assert_eq!(hits.len(), expected.len());
@@ -1708,7 +1653,7 @@ fn exact_recall_returns_expected_hits_from_pinned_generation() {
                     .iter()
                     .map(|&(_, rank, _)| 1.0 / (30.0 + f64::from(rank)))
                     .sum();
-                assert_eq!(rank.fused_score, expected_score);
+                assert_eq!(rank.fused_score, expected_score * FIXTURE_RECALL_WEIGHT);
                 assert_eq!(recall_contributions(&rank), expected_contributions);
                 match edges {
                     Some(page) if id == common => {
@@ -1808,9 +1753,32 @@ fn seed_recall_document_rows<'a>(
                 let keying = MemoryKeying::of_row(scope, &row).unwrap();
                 put_text_keyed(&txn, Some(&keys), &keying, id, text.as_bytes()).unwrap();
             }
+            let keys = postings_fixture_keys(subject).unwrap();
+            file_fixture_postings(&txn, published, &keys, id, text);
         }
     }
     txn.commit().unwrap();
+}
+
+/// Files `text` under `id` as a committed write would: the generation's term
+/// key and stamp are minted on the first call, sealed under the space ring of
+/// `keys`, which RECALL must then be given for the space.
+fn file_fixture_postings(
+    txn: &redb::WriteTransaction,
+    published: &Published,
+    keys: &dyn SubjectDataKeys,
+    id: MemoryId,
+    text: &str,
+) {
+    brain_metadata::LexicalIndexing::new(&ProcessLexicalAnalyzer, keys)
+        .file(
+            txn,
+            LOCAL_NAMESPACE,
+            published.paths.identity().space(),
+            id,
+            text,
+        )
+        .unwrap();
 }
 
 fn postings_fixture_keys(
@@ -1892,11 +1860,12 @@ fn exact_recall_analysis_preserves_results() {
     let published = fixture.publish(2);
     let identity = published.paths.identity();
     let keys = recall_keys(None).unwrap();
-    for (slot, text) in [
+    let rows = [
         (1, "orchard apple"),
         (2, "orchard pear"),
         (3, "orchard plum"),
-    ] {
+    ];
+    for (slot, text) in rows {
         put_generation_content(
             &fixture,
             &published,
@@ -1907,8 +1876,32 @@ fn exact_recall_analysis_preserves_results() {
             Some(recall_unit_vector()),
         );
     }
+    let written = rows.len() as u64;
+    // Recall plans against the generation's statistics: every written row carries a
+    // vector, so the vector scan reads exactly `written` rows, and the lexical lane
+    // is estimated at the summed document frequency of the cue's distinct words over
+    // the written rows. A cue with no words is estimated at zero.
+    let lexical_estimate = |cue: &str| {
+        let words: std::collections::HashSet<_> = cue
+            .split_whitespace()
+            .filter(|word| word.chars().all(char::is_alphanumeric))
+            .collect();
+        let frequency: usize = words
+            .iter()
+            .map(|word| {
+                rows.iter()
+                    .filter(|(_, text)| text.split_whitespace().any(|term| term == *word))
+                    .count()
+            })
+            .sum();
+        format!("estimated({frequency})")
+    };
+    let semantic_estimate = format!("exact({written})");
+    // Limit and hydrate estimate at most a page of the space's rows.
+    let page = 2;
+    let page_estimate = format!("estimated({})", written.min(page));
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation = resident.try_read(identity).unwrap();
     let root = TempDir::new().unwrap();
     let ctx = keyed_ops_context_for_tests(Arc::new(RecallObservationEmbedder), root.path()).ctx;
     let caller = brain_ops::RequestCaller::from_scope(
@@ -1919,18 +1912,24 @@ fn exact_recall_analysis_preserves_results() {
         u32::MAX,
     );
 
+    // RECALL reads salience at the request time. The rows were created at the
+    // epoch with salience 0.5, so they have decayed to the salience floor: a
+    // request floor at it admits them, and 0.25 drops them although their
+    // initial salience clears it.
+    let decayed = brain_metadata::space_usage::SALIENCE_FLOOR;
     for (cue, floor, expected_memories) in [
-        ("orchard", 0.25, 2),
+        ("orchard", decayed, 2),
+        ("orchard", 0.25, 0),
         ("orchard", 1.0, 0),
-        ("!!!", 0.25, 2),
-        ("orchard fallback", 0.25, 2),
-        ("", 0.25, 0),
+        ("!!!", decayed, 2),
+        ("orchard fallback", decayed, 2),
+        ("", decayed, 0),
     ] {
         let execute = |trace| {
             let request = RecallRequest {
                 cue_text: cue.into(),
                 subject_name: String::new(),
-                max_results: 2,
+                max_results: page as u32,
                 confidence_threshold: 0.0,
                 session_filter: Some(vec![u64::from(SessionId::DEFAULT)]),
                 age_bound_unix_nanos: None,
@@ -1996,9 +1995,9 @@ fn exact_recall_analysis_preserves_results() {
             assert!(observations.is_empty());
             continue;
         }
-        let assert_measurement = |name: &str, rows, candidates, bytes| {
+        let assert_measurement = |name: &str, expected: &str, rows, candidates, bytes| {
             let (estimate, values) = observations[name].split_once(':').unwrap();
-            assert_eq!(estimate, "unknown");
+            assert_eq!(estimate, expected, "{name}");
             let values: Vec<u64> = values
                 .split(',')
                 .map(|value| value.parse().unwrap())
@@ -2006,31 +2005,43 @@ fn exact_recall_analysis_preserves_results() {
             assert_eq!(values.len(), 5);
             assert_eq!(
                 (values[0], values[1], values[3], values[4]),
-                (rows, candidates, bytes, 0)
+                (rows, candidates, bytes, 0),
+                "{name}"
             );
         };
-        let accepted = if floor == 1.0 { 0 } else { 3 };
+        // The salience floor is not a row filter: ranking weighs each fused hit
+        // and drops those whose salience at the read time is below it.
+        let accepted = written;
+        let weighed = if floor > decayed { 0 } else { accepted };
         let lexical = if cue == "!!!" { 0 } else { accepted };
+        let lexical_estimate = lexical_estimate(cue);
         if cue == "!!!" {
-            assert_measurement("lexical-access", 0, 0, 0);
+            assert_measurement("lexical-access", &lexical_estimate, 0, 0, 0);
             assert_eq!(observations["lexical-filter"], "unknown:skipped");
         } else {
-            assert_measurement("lexical-access", 3, lexical, 0);
-            assert_measurement("lexical-filter", accepted, 3, 0);
+            assert_measurement("lexical-access", &lexical_estimate, written, lexical, 0);
+            assert_measurement("lexical-filter", "unknown", accepted, written, 0);
         }
         if single_lane {
             assert!(!observations.contains_key("semantic-access"));
             assert!(!observations.contains_key("semantic-filter"));
             assert!(!observations.contains_key("fuse"));
-            assert_measurement("single-lane-rrf", accepted, lexical, 0);
+            assert_measurement("single-lane-rrf", "unknown", weighed, lexical, 0);
         } else {
-            assert_measurement("semantic-access", 3, accepted, 0);
-            assert_measurement("semantic-filter", accepted, 3, 0);
-            assert_measurement("fuse", accepted, accepted + lexical, 0);
+            assert_measurement("semantic-access", &semantic_estimate, written, accepted, 0);
+            assert_measurement("semantic-filter", "unknown", accepted, written, 0);
+            assert_measurement("fuse", "unknown", weighed, accepted + lexical, 0);
         }
-        assert_measurement("limit", expected_memories as u64, accepted, 0);
+        assert_measurement(
+            "limit",
+            &page_estimate,
+            expected_memories as u64,
+            weighed,
+            0,
+        );
         assert_measurement(
             "hydrate",
+            &page_estimate,
             expected_memories as u64,
             expected_memories as u64,
             25 * u64::from(expected_memories != 0),
@@ -2071,14 +2082,15 @@ fn exact_recall_graph_expands_from_top_hit() {
         [NodeRef::Memory(forbidden)],
     );
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     let query = RecallFixtureQuery {
         include_graph: true,
         limit: 8,
         ..RecallFixtureQuery::lexical("orchard")
     };
     let (hits, metrics) = query
-        .execute(&operation, &query.plan(identity), |_| true, recall_keys)
+        .execute(operation, &query.plan(identity), |_| true, recall_keys)
         .unwrap()
         .into_parts();
     let ids: Vec<_> = hits.into_iter().map(|hit| hit.into_parts().2.id).collect();
@@ -2141,10 +2153,11 @@ fn exact_recall_without_include_graph_is_unchanged() {
             seed_recall_edges(&fixture, &published, ids[0], [NodeRef::Memory(ids[1])]);
         }
         let resident = fixture.open(&published);
-        let operation = resident.try_acquire(identity).unwrap();
+        let operation_write = resident.try_write(identity).unwrap();
+        let operation = operation_write.resident();
         let query = RecallFixtureQuery::lexical("orchard");
         let (hits, metrics) = query
-            .execute(&operation, &query.plan(identity), |_| true, recall_keys)
+            .execute(operation, &query.plan(identity), |_| true, recall_keys)
             .unwrap()
             .into_parts();
         let metrics = metrics.unwrap();
@@ -2204,12 +2217,13 @@ fn exact_recall_graph_budget_refuses() {
         destinations.into_iter().map(NodeRef::Memory),
     );
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     let query = RecallFixtureQuery {
         include_graph: true,
         ..RecallFixtureQuery::lexical("orchard")
     };
-    assert_recall_refusal(&operation, identity, query, recall_keys, |error| {
+    assert_recall_refusal(operation, identity, query, recall_keys, |error| {
         assert!(
             matches!(error, ResidentSpaceRecordsError::SearchBudget { resource: "graph fanout", limit } if limit == GRAPH_FANOUT as u64)
         );
@@ -2244,7 +2258,8 @@ fn exact_recall_graph_interrupts_without_partial_results() {
     );
     seed_recall_edges(&fixture, &published, seed, [NodeRef::Memory(peer)]);
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     let query = RecallFixtureQuery {
         include_graph: true,
         ..RecallFixtureQuery::lexical("orchard")
@@ -2282,24 +2297,25 @@ fn overlay_recall_matches_post_commit_ranking() {
         (2, "orchard grove"),
         (3, "orchard"),
     ];
-    seed_recall_document_rows(&fixture, &published, committed, |_| None);
     let vector = recall_unit_vector();
-    for slot in 1..=3 {
+    for (slot, text) in committed {
         put_generation_content(
             &fixture,
             &published,
             &keys,
             recall_id(slot),
             None,
-            None,
+            Some(text),
             Some(vector),
         );
     }
+    let model = resident_memory_row(&published, recall_id(1), 20).embedding_model_fp;
     let mut query = RecallFixtureQuery::lexical("orchard grove");
-    query.vector = Some(([3; 16], &vector));
+    query.vector = Some((model, &vector));
     query.limit = 8;
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
 
     let pending = [(30, "orchard grove buffered"), (31, "orchard")];
     let mut inputs = query.inputs();
@@ -2307,7 +2323,6 @@ fn overlay_recall_matches_post_commit_ranking() {
         let id = recall_id(slot);
         let mut row = resident_memory_row(&published, id, 20);
         row.text_size = text.len() as u32;
-        row.embedding_model_fp = [3; 16];
         inputs
             .overlay_encode(row, text.to_owned(), vector, Vec::new())
             .unwrap();
@@ -2316,7 +2331,7 @@ fn overlay_recall_matches_post_commit_ranking() {
     let mut overlay_query = query;
     overlay_query.overlay = true;
     let (overlay_hits, _) = overlay_query
-        .execute_with_inputs(&operation, &overlay_query.plan(identity), inputs)
+        .execute_with_inputs(operation, &overlay_query.plan(identity), inputs)
         .unwrap()
         .into_parts();
     let overlay_ids: Vec<_> = overlay_hits
@@ -2334,7 +2349,7 @@ fn overlay_recall_matches_post_commit_ranking() {
         .collect();
     assert!(!overlay_ids.contains(&RankedItemId::Memory(recall_id(3))));
 
-    drop(operation);
+    drop(operation_write);
     drop(resident);
     for (slot, text) in pending {
         put_generation_content(
@@ -2364,10 +2379,11 @@ fn overlay_recall_matches_post_commit_ranking() {
     drop(db);
     let committed_query = query;
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     let committed_ids: Vec<_> = committed_query
         .execute(
-            &operation,
+            operation,
             &committed_query.plan(identity),
             |_| true,
             recall_keys,
@@ -2404,7 +2420,8 @@ fn overlay_recall_interrupts_without_partial_results() {
             .unwrap();
     }
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     let cancelled = Arc::new(AtomicBool::new(false));
     let seen = Arc::new(AtomicUsize::new(0));
     let cancel = Arc::clone(&cancelled);
@@ -2453,9 +2470,10 @@ fn overlay_recall_sees_buffered_encode_link_unlink_forget() {
         .unwrap();
     inputs.overlay_tombstone(tombstoned).unwrap();
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     let hits = query
-        .execute_with_inputs(&operation, &query.plan(identity), inputs)
+        .execute_with_inputs(operation, &query.plan(identity), inputs)
         .unwrap()
         .into_parts()
         .0;
@@ -2501,9 +2519,10 @@ fn overlay_recall_graph_follows_pending_link() {
         .overlay_link(seed, EdgeKind::References, reached, 0.7)
         .unwrap();
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     let (hits, metrics) = query
-        .execute_with_inputs(&operation, &query.plan(identity), inputs)
+        .execute_with_inputs(operation, &query.plan(identity), inputs)
         .unwrap()
         .into_parts();
     let ids: Vec<_> = hits.into_iter().map(|hit| hit.into_parts().2.id).collect();
@@ -2553,7 +2572,7 @@ fn overlay_recall_graph_follows_pending_link() {
         .overlay_unlink(seed, EdgeKind::References, reached)
         .unwrap();
     let hits = query
-        .execute_with_inputs(&operation, &query.plan(identity), unlinked)
+        .execute_with_inputs(operation, &query.plan(identity), unlinked)
         .unwrap()
         .into_parts()
         .0;
@@ -2573,7 +2592,7 @@ fn overlay_recall_graph_follows_pending_link() {
         )
         .unwrap();
     let hits = query
-        .execute_with_inputs(&operation, &query.plan(identity), inline)
+        .execute_with_inputs(operation, &query.plan(identity), inline)
         .unwrap()
         .into_parts()
         .0;
@@ -2632,9 +2651,10 @@ fn overlay_recall_graph_drops_unlinked_and_tombstoned() {
         .overlay_link(seed, EdgeKind::References, live, 0.5)
         .unwrap();
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     let hits = query
-        .execute_with_inputs(&operation, &query.plan(identity), inputs)
+        .execute_with_inputs(operation, &query.plan(identity), inputs)
         .unwrap()
         .into_parts()
         .0;
@@ -2661,7 +2681,7 @@ fn overlay_recall_graph_drops_unlinked_and_tombstoned() {
         .overlay_link(seed, EdgeKind::References, recall_id(99), 0.5)
         .unwrap();
     assert!(matches!(
-        query.execute_with_inputs(&operation, &query.plan(identity), foreign_inputs),
+        query.execute_with_inputs(operation, &query.plan(identity), foreign_inputs),
         Err(QueryExecutionError::Records(
             ResidentSpaceRecordsError::MemoryOwnerMismatch
         ))
@@ -2709,14 +2729,15 @@ fn overlay_recall_graph_budget_refuses() {
             .unwrap();
     }
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
-    let result = query.execute_with_inputs(&operation, &query.plan(identity), inputs);
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
+    let result = query.execute_with_inputs(operation, &query.plan(identity), inputs);
     assert_records_refusal(result, |error| {
         assert!(
             matches!(error, ResidentSpaceRecordsError::SearchBudget { resource: "graph fanout", limit } if limit == GRAPH_FANOUT as u64)
         );
     });
-    drop(operation);
+    drop(operation_write);
     drop(resident);
 
     seed_recall_edges(
@@ -2744,9 +2765,9 @@ fn overlay_recall_graph_budget_refuses() {
             .unwrap();
     }
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
-    let result =
-        edge_query.execute_with_inputs(&operation, &edge_query.plan(identity), edge_inputs);
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
+    let result = edge_query.execute_with_inputs(operation, &edge_query.plan(identity), edge_inputs);
     assert_records_refusal(result, |error| {
         assert!(matches!(
             error,
@@ -2789,8 +2810,9 @@ fn overlay_recall_refuses_committed_id() {
         )
         .unwrap();
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
-    let result = query.execute_with_inputs(&operation, &query.plan(identity), inputs);
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
+    let result = query.execute_with_inputs(operation, &query.plan(identity), inputs);
     assert!(matches!(
         result,
         Err(QueryExecutionError::InvalidRecallPlan)
@@ -2842,9 +2864,10 @@ fn overlay_recall_pending_link_duplicate_counts_once() {
         .overlay_link(seed, EdgeKind::References, recall_id(2), 0.5)
         .unwrap();
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     let metrics = query
-        .execute_with_inputs(&operation, &query.plan(identity), inputs)
+        .execute_with_inputs(operation, &query.plan(identity), inputs)
         .unwrap()
         .into_parts()
         .1
@@ -2886,8 +2909,9 @@ fn overlay_recall_graph_edge_entry_limit_refuses() {
             .unwrap();
     }
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
-    let result = query.execute_with_inputs(&operation, &query.plan(identity), inputs);
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
+    let result = query.execute_with_inputs(operation, &query.plan(identity), inputs);
     assert_records_refusal(result, |error| {
         assert!(matches!(
             error,
@@ -2918,18 +2942,19 @@ fn exact_recall_graph_refuses_foreign_peer() {
     );
     seed_recall_edges(&fixture, &published, anchor, [NodeRef::Memory(peer)]);
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     let query = RecallFixtureQuery {
         include_graph: true,
         ..RecallFixtureQuery::lexical("orchard")
     };
-    assert_recall_refusal(&operation, identity, query, recall_keys, |error| {
+    assert_recall_refusal(operation, identity, query, recall_keys, |error| {
         assert!(matches!(
             error,
             ResidentSpaceRecordsError::MemoryOwnerMismatch
         ))
     });
-    drop(operation);
+    drop(operation_write);
 
     let fixture = Fixture::new();
     let published = fixture.publish(4);
@@ -2959,9 +2984,10 @@ fn exact_recall_graph_refuses_foreign_peer() {
     populate_resident_memories(&fixture, &published, &[(inactive, row)]);
     seed_recall_edges(&fixture, &published, anchor, [NodeRef::Memory(inactive)]);
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     let (hits, _) = query
-        .execute(&operation, &query.plan(identity), |_| true, recall_keys)
+        .execute(operation, &query.plan(identity), |_| true, recall_keys)
         .unwrap()
         .into_parts();
     assert!(hits
@@ -3006,7 +3032,8 @@ fn assert_exact_recall_trace_detail(unrelated_rows: u64) {
     seed_recall_documents(&fixture, &published, 83..=82 + unrelated_rows, "meadow");
 
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     let query = RecallFixtureQuery {
         vector: Some(([20; 16], &vector)),
         limit: 4,
@@ -3083,14 +3110,16 @@ fn exact_recall_refuses_missing_key_and_foreign_edge_peer() {
     seed_recall_documents(&fixture, &sibling, 2..=2, "sibling peer");
     seed_recall_edges(&fixture, &published, anchor, [NodeRef::Memory(peer)]);
     let bystander = fixture.open(&sibling);
-    let sibling_use = bystander.try_acquire(sibling.paths.identity()).unwrap();
+    let sibling_use_write = bystander.try_write(sibling.paths.identity()).unwrap();
+    let sibling_use = sibling_use_write.resident();
     assert_eq!(
         sibling_use.memory_get(peer).unwrap().unwrap().space_id(),
         sibling.paths.identity().space()
     );
 
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     let query = RecallFixtureQuery {
         include_edges: true,
         ..RecallFixtureQuery::lexical("orchard")
@@ -3104,7 +3133,7 @@ fn exact_recall_refuses_missing_key_and_foreign_edge_peer() {
         keys.destroy_space();
         Ok(keys)
     };
-    assert_recall_refusal(&operation, identity, semantic, missing_keys, |error| {
+    assert_recall_refusal(operation, identity, semantic, missing_keys, |error| {
         assert!(
             matches!(
                 error,
@@ -3119,15 +3148,16 @@ fn exact_recall_refuses_missing_key_and_foreign_edge_peer() {
             "{error:?}"
         );
     };
-    assert_recall_refusal(&operation, identity, query, recall_keys, owner_mismatch);
-    drop(operation);
+    assert_recall_refusal(operation, identity, query, recall_keys, owner_mismatch);
+    drop(operation_write);
     assert!(resident.begin_close().try_close().is_ok());
 
     let foreign_row = sibling_use.memory_get(peer).unwrap().unwrap();
     populate_resident_memories(&fixture, &published, &[(peer, foreign_row)]);
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
-    assert_recall_refusal(&operation, identity, semantic, recall_keys, owner_mismatch);
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
+    assert_recall_refusal(operation, identity, semantic, recall_keys, owner_mismatch);
 }
 
 #[test]
@@ -3148,11 +3178,12 @@ fn exact_recall_refuses_budget_overflows() {
             .collect();
         populate_resident_memories(&fixture, &published, &rows_to_seed);
         let resident = fixture.open(&published);
-        let operation = resident.try_acquire(identity).unwrap();
+        let operation_write = resident.try_write(identity).unwrap();
+        let operation = operation_write.resident();
         let no_keys = |_| panic!("row budget or model exclusion must precede key lookup");
         if rows == 4096 {
             let (hits, metrics) = semantic
-                .execute(&operation, &semantic.plan(identity), |_| true, no_keys)
+                .execute(operation, &semantic.plan(identity), |_| true, no_keys)
                 .unwrap()
                 .into_parts();
             assert!(hits.is_empty());
@@ -3184,7 +3215,7 @@ fn exact_recall_refuses_budget_overflows() {
         &recall_keys(None).unwrap(),
         anchor,
         None,
-        None,
+        Some("orchard"),
         Some(vector),
     );
     let mut oversized = resident_memory_row(&published, anchor, 20);
@@ -3192,13 +3223,17 @@ fn exact_recall_refuses_budget_overflows() {
     populate_resident_memories(&fixture, &published, &[(anchor, oversized)]);
     {
         let resident = fixture.open(&published);
-        let operation = resident.try_acquire(identity).unwrap();
+        let operation_write = resident.try_write(identity).unwrap();
+        let operation = operation_write.resident();
         assert_recall_refusal(
-            &operation,
+            operation,
             identity,
             RecallFixtureQuery::lexical("orchard"),
-            |_| panic!("document size must be checked before the key lookup"),
-            |error| assert_recall_budget(error, "text byte", u64::from(TEXT_CAP)),
+            |owner| {
+                assert_eq!(owner, None, "document size must precede payload keys");
+                recall_keys(owner)
+            },
+            |error| assert_recall_budget(error, "response text byte", u64::from(TEXT_CAP)),
         );
         let plan = semantic.plan(identity);
         for trace in [false, true] {
@@ -3232,12 +3267,13 @@ fn exact_recall_refuses_budget_overflows() {
         (2..=4098).map(|slot| NodeRef::Memory(recall_id(slot))),
     );
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     let edges = RecallFixtureQuery {
         include_edges: true,
         ..RecallFixtureQuery::lexical("orchard")
     };
-    assert_recall_refusal(&operation, identity, edges, recall_keys, |error| {
+    assert_recall_refusal(operation, identity, edges, recall_keys, |error| {
         assert_recall_budget(error, "response edge", 4096);
     });
 
@@ -3245,10 +3281,11 @@ fn exact_recall_refuses_budget_overflows() {
     let identity = published.paths.identity();
     seed_recall_documents(&fixture, &published, 1..=65_537, "orchard");
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     let calls = Cell::new(0);
     assert_recall_refusal(
-        &operation,
+        operation,
         identity,
         RecallFixtureQuery::lexical("orchard"),
         |owner| {
@@ -3286,8 +3323,9 @@ fn exact_recall_edge_index_work_is_bounded() {
             [missing_peer].into_iter().chain(entity_peers(count - 1)),
         );
         let resident = fixture.open(&published);
-        let operation = resident.try_acquire(identity).unwrap();
-        assert_recall_refusal(&operation, identity, query, recall_keys, |error| {
+        let operation_write = resident.try_write(identity).unwrap();
+        let operation = operation_write.resident();
+        assert_recall_refusal(operation, identity, query, recall_keys, |error| {
             assert_recall_budget(error, "edge index entry", EDGE_ENTRY_LIMIT);
         });
     }
@@ -3298,14 +3336,15 @@ fn exact_recall_edge_index_work_is_bounded() {
     seed_recall_edges(&fixture, &published, anchor, entity_peers(8192));
     seed_recall_edges(&fixture, &published, recall_id(2), entity_peers(8193));
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     let one_hit = RecallFixtureQuery { limit: 1, ..query };
     let (hits, _) = one_hit
-        .execute(&operation, &one_hit.plan(identity), |_| true, recall_keys)
+        .execute(operation, &one_hit.plan(identity), |_| true, recall_keys)
         .unwrap()
         .into_parts();
     assert_eq!(hits.len(), 1);
-    assert_recall_refusal(&operation, identity, query, recall_keys, |error| {
+    assert_recall_refusal(operation, identity, query, recall_keys, |error| {
         assert_recall_budget(error, "edge index entry", EDGE_ENTRY_LIMIT);
     });
 }
@@ -3317,22 +3356,6 @@ fn assert_recall_budget(error: ResidentSpaceRecordsError, resource: &str, limit:
     } if actual == resource && actual_limit == limit),
         "{error:?}"
     );
-}
-
-fn assert_postings_unpublished(published: &Published) {
-    let index =
-        redb::Database::open(published.paths.derived().join("recall-postings.redb")).unwrap();
-    let read = index.begin_read().unwrap();
-    let coverage = TableDefinition::<(), [u8; 32]>::new("coverage");
-    assert!(matches!(
-        read.open_table(coverage),
-        Err(redb::TableError::TableDoesNotExist(_))
-    ));
-    let postings = redb::MultimapTableDefinition::<[u8; 32], [u8; 16]>::new("memory_terms");
-    assert!(matches!(
-        read.open_multimap_table(postings),
-        Err(redb::TableError::TableDoesNotExist(_))
-    ));
 }
 
 fn postings_fixture_terms(count: usize) -> String {
@@ -3377,106 +3400,265 @@ fn assert_postings_read(
     assert_eq!(lexical.rows_visited(), rows);
 }
 
-#[test]
-fn exact_recall_postings_rebuild_is_bounded() {
-    const MIB: usize = 1024 * 1024;
-    let fixture = Fixture::new();
-    let insert_text = postings_fixture_terms(4096);
-    let mut byte_text = String::from("orchard0");
-    byte_text.extend(std::iter::repeat_n(' ', 4 * MIB - byte_text.len()));
-    let query = RecallFixtureQuery::lexical("orchard0");
+type PostingsDump = (Vec<([u8; 32], [u8; 16])>, Vec<([u8; 16], [u8; 32])>);
 
-    for (number, rows, text, resource, ceiling, expected_keys) in [
-        (2, 131_073, "", "postings source row", 131_072, 0),
-        (4, 262_144, "", "postings source row", 131_072, 0),
-        (
-            6,
-            17,
-            byte_text.as_str(),
-            "postings rebuild text byte",
-            64 * MIB as u64,
-            16,
-        ),
-        (
-            8,
-            18,
-            byte_text.as_str(),
-            "postings rebuild text byte",
-            64 * MIB as u64,
-            16,
-        ),
-        (
-            10,
-            257,
-            insert_text.as_str(),
-            "postings rebuild insert",
-            1_048_576,
-            257,
-        ),
-        (
-            12,
-            513,
-            insert_text.as_str(),
-            "postings rebuild insert",
-            1_048_576,
-            257,
-        ),
-    ] {
-        let published = fixture.publish(number);
-        let seeded_rows = if resource == "postings rebuild insert" {
-            256
-        } else {
-            rows
-        };
-        seed_recall_document_rows(
-            &fixture,
-            &published,
-            (1..=seeded_rows)
-                .map(|slot| (slot, text))
-                .chain((seeded_rows + 1..=rows).map(|slot| (slot, "orchard0"))),
-            postings_fixture_subject,
-        );
-        let identity = published.paths.identity();
-        let resident = fixture.open(&published);
-        let operation = resident.try_acquire(identity).unwrap();
-        let calls = Cell::new(0);
-        let result = query.execute_with_deadline(
-            &operation,
-            &query.plan(identity),
-            postings_work_deadline(),
+/// Every (digest, memory) pair of the postings table and every (memory,
+/// digest) pair of the forward table, read from a closed generation.
+fn postings_dump(fixture: &Fixture, published: &Published) -> PostingsDump {
+    use brain_metadata::tables::lexical_postings::{LEXICAL_FORWARD_TABLE, LEXICAL_POSTINGS_TABLE};
+    use redb::ReadableMultimapTable;
+
+    let db = fixture.pin(published).open_clean(cache()).unwrap();
+    let txn = db.read_txn().unwrap();
+    let mut postings = Vec::new();
+    for entry in txn
+        .open_multimap_table(LEXICAL_POSTINGS_TABLE)
+        .unwrap()
+        .iter()
+        .unwrap()
+    {
+        let (digest, ids) = entry.unwrap();
+        for id in ids {
+            postings.push((digest.value(), id.unwrap().value()));
+        }
+    }
+    let mut forward = Vec::new();
+    for entry in txn
+        .open_multimap_table(LEXICAL_FORWARD_TABLE)
+        .unwrap()
+        .iter()
+        .unwrap()
+    {
+        let (id, digests) = entry.unwrap();
+        for digest in digests {
+            forward.push((id.value(), digest.unwrap().value()));
+        }
+    }
+    (postings, forward)
+}
+
+fn recall_ids_and_rows(
+    operation: &ResidentSpaceUse,
+    query: RecallFixtureQuery<'_>,
+) -> (Vec<MemoryId>, u64) {
+    let (hits, metrics) = query
+        .execute(
+            operation,
+            &query.plan(operation.identity()),
             |_| true,
-            |owner| {
-                assert_ne!(expected_keys, 0, "row ceiling must precede key lookup");
-                calls.set(calls.get() + 1);
-                postings_fixture_keys(owner)
-            },
+            recall_keys,
+        )
+        .unwrap()
+        .into_parts();
+    let ids = hits
+        .into_iter()
+        .map(|hit| hit.into_parts().0.memory_id())
+        .collect();
+    (ids, metrics.unwrap().lexical().unwrap().rows_visited())
+}
+
+#[test]
+fn exact_recall_postings_write_then_recall_visits_no_source_rows() {
+    let fixture = Fixture::new();
+    let published = fixture.publish(2);
+    let identity = published.paths.identity();
+    let query = RecallFixtureQuery::lexical("orchard");
+    seed_recall_documents(&fixture, &published, 1..=64, "orchard");
+    seed_recall_documents(&fixture, &published, 65..=200, "ocean");
+
+    let resident = fixture.open(&published);
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
+    let (ids, rows) = recall_ids_and_rows(operation, query);
+    assert_eq!(ids, (1..=4).map(recall_id).collect::<Vec<_>>());
+    assert_eq!(rows, 0);
+    drop(operation_write);
+    assert!(resident.begin_close().try_close().is_ok());
+
+    let keys = recall_keys(None).unwrap();
+    put_generation_content(
+        &fixture,
+        &published,
+        &keys,
+        recall_id(201),
+        None,
+        Some("ocean orchard"),
+        None,
+    );
+    let resident = fixture.open(&published);
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
+    let query = RecallFixtureQuery {
+        limit: 100,
+        ..query
+    };
+    let (ids, rows) = recall_ids_and_rows(operation, query);
+    assert_eq!(ids.len(), 65);
+    assert!(ids.contains(&recall_id(201)));
+    assert_eq!(rows, 0);
+}
+
+#[test]
+fn exact_recall_postings_forget_removes_entries() {
+    use brain_storage::wal::payload::{ForgetMode, ForgetPayload, ForgetReason};
+
+    let fixture = Fixture::new();
+    let query = RecallFixtureQuery::lexical("orchard");
+    for (number, mode) in [(2, ForgetMode::Soft), (4, ForgetMode::Hard)] {
+        let published = fixture.publish_fresh(number);
+        let identity = published.paths.identity();
+        seed_recall_documents(&fixture, &published, 1..=3, "orchard pear");
+        let forgotten = recall_id(2);
+        let resident = fixture.open(&published);
+        let operation_write = resident.try_write(identity).unwrap();
+        let operation = operation_write.resident();
+        assert_eq!(
+            recall_ids_and_rows(operation, query).0,
+            (1..=3).map(recall_id).collect::<Vec<_>>()
         );
-        assert_records_refusal(result, |error| {
-            assert_recall_budget(error, resource, ceiling)
-        });
-        assert_eq!(calls.get(), expected_keys);
-        assert_postings_unpublished(&published);
-        drop(operation);
+        let forget = SpaceTransactionOperation::forget(
+            ForgetPayload {
+                memory_id: forgotten,
+                request_id: RequestId::from([0x71; 16]),
+                space_id: identity.space(),
+                namespace_id: NamespaceId::from(LOCAL_NAMESPACE),
+                mode,
+                reason: ForgetReason::ClientRequest,
+            },
+            [0x72; 32],
+            1,
+        )
+        .unwrap();
+        let transaction = SpaceTransactionPayload::new_group(
+            identity,
+            brain_core::TxnId(Uuid::from_bytes([0x73; 16])),
+            1,
+            vec![forget],
+        )
+        .unwrap();
+        operation
+            .commit_transaction(published.active, Lsn(100), &transaction, None)
+            .unwrap();
+        let (ids, rows) = recall_ids_and_rows(operation, query);
+        assert_eq!(ids, vec![recall_id(1), recall_id(3)]);
+        assert_eq!(rows, 0);
+        drop(operation_write);
         assert!(resident.begin_close().try_close().is_ok());
 
-        let db = fixture.pin(&published).open_clean(cache()).unwrap();
-        let txn = db.write_txn().unwrap();
-        {
-            let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
-            for slot in 2..=rows {
-                memories.remove(recall_id(slot).to_be_bytes()).unwrap();
-            }
+        let (postings, forward) = postings_dump(&fixture, &published);
+        let forgotten_bytes = forgotten.to_be_bytes();
+        assert!(postings.iter().all(|(_, id)| *id != forgotten_bytes));
+        assert!(forward.iter().all(|(id, _)| *id != forgotten_bytes));
+        for survivor in [recall_id(1), recall_id(3)] {
+            assert_eq!(
+                forward
+                    .iter()
+                    .filter(|(id, _)| *id == survivor.to_be_bytes())
+                    .count(),
+                2
+            );
         }
-        txn.commit().unwrap();
-        drop(db);
-        if text.is_empty() {
-            seed_recall_documents(&fixture, &published, 1..=1, "orchard0");
-        }
-        let resident = fixture.open(&published);
-        let operation = resident.try_acquire(identity).unwrap();
-        assert_postings_read(&operation, query, 1, 1, postings_work_deadline());
-        assert_postings_read(&operation, query, 0, 1, postings_work_deadline());
     }
+}
+
+struct OtherLanguageAnalyzer;
+
+impl brain_metadata::LexicalAnalyzer for OtherLanguageAnalyzer {
+    fn stamp(&self) -> brain_metadata::LexicalAnalyzerStamp {
+        brain_metadata::LexicalAnalyzerStamp::new("zz-other", 99)
+    }
+
+    fn terms(&self, text: &str, out: &mut Vec<String>) {
+        out.extend(text.split_whitespace().map(str::to_owned));
+    }
+}
+
+#[test]
+fn exact_recall_postings_stamp_mismatch_is_refused() {
+    let fixture = Fixture::new();
+    let published = fixture.publish(2);
+    let identity = published.paths.identity();
+    let db = fixture.pin(&published).open_clean(cache()).unwrap();
+    let txn = db.write_txn().unwrap();
+    {
+        let id = recall_id(1);
+        let mut row = resident_memory_row(&published, id, 20);
+        row.text_size = 7;
+        txn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(id.to_be_bytes(), &row)
+            .unwrap();
+        let keys = recall_keys(None).unwrap();
+        brain_metadata::LexicalIndexing::new(&OtherLanguageAnalyzer, &keys)
+            .file(&txn, LOCAL_NAMESPACE, identity.space(), id, "orchard")
+            .unwrap();
+    }
+    txn.commit().unwrap();
+    drop(db);
+
+    let resident = fixture.open(&published);
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
+    let query = RecallFixtureQuery::lexical("orchard");
+    assert_recall_refusal(operation, identity, query, recall_keys, |error| {
+        assert!(
+            matches!(
+                error,
+                ResidentSpaceRecordsError::LexicalPostings(
+                    brain_metadata::LexicalPostingsError::StampMismatch {
+                        ref found_language,
+                        found_version: 99,
+                        ..
+                    }
+                ) if found_language == "zz-other"
+            ),
+            "{error:?}"
+        );
+    });
+}
+
+#[test]
+fn exact_recall_postings_survive_reopen_unchanged() {
+    let fixture = Fixture::new();
+    let published = fixture.publish(2);
+    let identity = published.paths.identity();
+    let query = RecallFixtureQuery {
+        limit: 100,
+        ..RecallFixtureQuery::lexical("orchard")
+    };
+    seed_recall_documents(&fixture, &published, 1..=8, "orchard apple");
+    seed_recall_documents(&fixture, &published, 9..=12, "ocean pearl");
+    let before = postings_dump(&fixture, &published);
+    assert!(!before.0.is_empty());
+
+    let expected: Vec<_> = (1..=8).map(recall_id).collect();
+    for _ in 0..2 {
+        let resident = fixture.open(&published);
+        let operation_write = resident.try_write(identity).unwrap();
+        let operation = operation_write.resident();
+        assert_eq!(recall_ids_and_rows(operation, query), (expected.clone(), 0));
+        drop(operation_write);
+        assert!(resident.begin_close().try_close().is_ok());
+        assert_eq!(postings_dump(&fixture, &published), before);
+    }
+
+    let keys = recall_keys(None).unwrap();
+    let added = recall_id(13);
+    put_generation_content(
+        &fixture,
+        &published,
+        &keys,
+        added,
+        None,
+        Some("orchard pear"),
+        None,
+    );
+    let resident = fixture.open(&published);
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
+    let mut expected = expected;
+    expected.push(added);
+    assert_eq!(recall_ids_and_rows(operation, query), (expected, 0));
 }
 
 #[test]
@@ -3492,19 +3674,20 @@ fn exact_recall_postings_lookup_is_bounded() {
         seed_recall_documents(&fixture, &published, 1..=size as u64, &text);
         let identity = published.paths.identity();
         let resident = fixture.open(&published);
-        let operation = resident.try_acquire(identity).unwrap();
-        assert_postings_read(&operation, warm, size as u64, 4, postings_work_deadline());
+        let operation_write = resident.try_write(identity).unwrap();
+        let operation = operation_write.resident();
+        assert_postings_read(operation, warm, 0, 4, postings_work_deadline());
 
         let predicates = Cell::new(0);
         let result = all.execute_with_deadline(
-            &operation,
+            operation,
             &all.plan(identity),
             postings_work_deadline(),
             |_| {
                 predicates.set(predicates.get() + 1);
                 false
             },
-            |_| panic!("covered lookup requires no rebuild or hydration keys"),
+            recall_keys,
         );
         match result {
             Err(QueryExecutionError::Records(error)) => {
@@ -3521,7 +3704,7 @@ fn exact_recall_postings_lookup_is_bounded() {
             complete_terms * size + partial_term_entries
         );
         assert_eq!(predicates.get() + admitted_probes, STEPS);
-        assert_postings_read(&operation, warm, 0, 4, postings_work_deadline());
+        assert_postings_read(operation, warm, 0, 4, postings_work_deadline());
     }
 }
 
@@ -3553,7 +3736,8 @@ fn exact_recall_pruned_lanes_follow_physical_ranking() {
         Some(vector),
     );
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     let query = RecallFixtureQuery {
         vector: Some(([20; 16], &vector)),
         ..RecallFixtureQuery::lexical("orchard")
@@ -3614,14 +3798,14 @@ fn exact_recall_pruned_lanes_follow_physical_ranking() {
         );
 
         let (hits, metrics) = query
-            .execute(&operation, &plan, |_| true, recall_keys)
+            .execute(operation, &plan, |_| true, recall_keys)
             .unwrap()
             .into_parts();
         let [hit]: [_; 1] = hits.try_into().ok().expect("one surviving hit");
         let (row, _, ranking, _) = hit.into_parts();
         assert_eq!(row.memory_id(), expected_id);
         assert_eq!(ranking.id, RankedItemId::Memory(expected_id));
-        assert_eq!(ranking.fused_score, 1.0 / 31.0);
+        assert_eq!(ranking.fused_score, 1.0 / 31.0 * FIXTURE_RECALL_WEIGHT);
         assert_eq!(recall_contributions(&ranking), vec![(survivor, 1, 1.0)]);
         let metrics = metrics.unwrap();
         assert_eq!(metrics.lexical().is_some(), survivor == Retriever::Lexical);
@@ -3631,7 +3815,7 @@ fn exact_recall_pruned_lanes_follow_physical_ranking() {
         );
         assert!(matches!(
             missing_signal.execute(
-                &operation,
+                operation,
                 &plan,
                 |_| panic!("missing signal must precede row predicates"),
                 |_| panic!("missing signal must precede key lookup"),
@@ -3648,7 +3832,8 @@ fn exact_recall_rejects_undersized_unary_ranking_before_keys() {
     let identity = published.paths.identity();
     seed_recall_documents(&fixture, &published, 1..=1, "orchard");
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
 
     let query = RecallFixtureQuery::lexical("orchard");
     let plan = query.plan(identity);
@@ -3700,7 +3885,7 @@ fn exact_recall_rejects_undersized_unary_ranking_before_keys() {
 
     assert!(matches!(
         query.execute(
-            &operation,
+            operation,
             &malformed,
             |_| true,
             |_| panic!("invalid ranking must precede key lookup"),
@@ -3709,7 +3894,7 @@ fn exact_recall_rejects_undersized_unary_ranking_before_keys() {
     ));
 
     let (hits, _) = query
-        .execute(&operation, &plan, |_| true, recall_keys)
+        .execute(operation, &plan, |_| true, recall_keys)
         .unwrap()
         .into_parts();
     let [hit]: [_; 1] = hits.try_into().ok().expect("one lexical hit");
@@ -3730,7 +3915,8 @@ fn exact_recall_interrupts_without_partial_results() {
         postings_fixture_subject,
     );
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     let query = RecallFixtureQuery::lexical("orchard");
     let plan = query.plan(identity);
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -3860,11 +4046,11 @@ fn exact_recall_interrupts_without_partial_results() {
             QueryInterrupted::Cancelled
         ))
     ));
-    assert_postings_unpublished(&published);
-    drop(operation);
+    drop(operation_write);
 
-    let operation = resident.try_acquire(identity).unwrap();
-    assert_postings_read(&operation, query, 129, 4, recall_fixture_deadline());
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
+    assert_postings_read(operation, query, 0, 4, recall_fixture_deadline());
 
     cancelled.store(false, Ordering::Relaxed);
     let predicates = Cell::new(0);
@@ -3879,8 +4065,9 @@ fn exact_recall_interrupts_without_partial_results() {
             }
             true
         },
-        |_| -> Result<InMemoryEntityKeys, GenerationKeyError> {
-            panic!("warm scan cancellation must precede hydration")
+        |owner| {
+            assert_eq!(owner, None, "warm scan cancellation must precede hydration");
+            postings_fixture_keys(owner)
         },
         true,
     );
@@ -3891,7 +4078,7 @@ fn exact_recall_interrupts_without_partial_results() {
             QueryInterrupted::Cancelled
         ))
     ));
-    assert_postings_read(&operation, query, 0, 4, recall_fixture_deadline());
+    assert_postings_read(operation, query, 0, 4, recall_fixture_deadline());
 
     cancelled.store(false, Ordering::Relaxed);
     let deadline_at = Instant::now() + Duration::from_secs(2);
@@ -3907,8 +4094,9 @@ fn exact_recall_interrupts_without_partial_results() {
             }
             true
         },
-        |_| -> Result<InMemoryEntityKeys, GenerationKeyError> {
-            panic!("expired warm scan must stop before hydration")
+        |owner| {
+            assert_eq!(owner, None, "expired warm scan must stop before hydration");
+            postings_fixture_keys(owner)
         },
         true,
     );
@@ -3925,14 +4113,17 @@ fn exact_recall_interrupts_without_partial_results() {
         .explain()
         .contains("SingleLaneRrf rrf_k=1 "));
     let (hits, _) = query
-        .execute(&operation, &custom_rank, |_| true, postings_fixture_keys)
+        .execute(operation, &custom_rank, |_| true, postings_fixture_keys)
         .unwrap()
         .into_parts();
     assert_eq!(hits.len(), 4);
     for (hit, rank) in hits.into_iter().zip(1..=4) {
         let (row, _, ranking, _) = hit.into_parts();
         assert_eq!(row.memory_id(), recall_id(rank));
-        assert_eq!(ranking.fused_score, 1.0 / (1.0 + rank as f64));
+        assert_eq!(
+            ranking.fused_score,
+            1.0 / (1.0 + rank as f64) * FIXTURE_RECALL_WEIGHT
+        );
     }
 
     cancelled.store(false, Ordering::Relaxed);
@@ -3956,12 +4147,12 @@ fn exact_recall_interrupts_without_partial_results() {
             QueryInterrupted::Cancelled
         ))
     ));
-    drop(operation);
+    drop(operation_write);
     assert!(resident.begin_close().try_close().is_ok());
 }
 
 #[test]
-fn exact_recall_warm_postings_work_is_independent_of_unrelated_rows() {
+fn exact_recall_postings_work_is_independent_of_unrelated_rows() {
     let fixture = Fixture::new();
     let query = RecallFixtureQuery::lexical("orchard");
     let mut counts = Vec::new();
@@ -3972,21 +4163,23 @@ fn exact_recall_warm_postings_work_is_independent_of_unrelated_rows() {
         seed_recall_documents(&fixture, &published, 3..=rows, "ocean");
         let plan = query.plan(identity);
         let resident = fixture.open(&published);
-        let operation = resident.try_acquire(identity).unwrap();
+        let operation_write = resident.try_write(identity).unwrap();
+        let operation = operation_write.resident();
         let (_, metrics) = query
-            .execute(&operation, &plan, |_| true, recall_keys)
+            .execute(operation, &plan, |_| true, recall_keys)
             .unwrap()
             .into_parts();
-        assert_eq!(metrics.unwrap().lexical().unwrap().rows_visited(), rows);
-        drop(operation);
+        assert_eq!(metrics.unwrap().lexical().unwrap().rows_visited(), 0);
+        drop(operation_write);
         assert!(resident.begin_close().try_close().is_ok());
 
         let resident = fixture.open(&published);
-        let operation = resident.try_acquire(identity).unwrap();
+        let operation_write = resident.try_write(identity).unwrap();
+        let operation = operation_write.resident();
         let calls = Cell::new(0);
         let (hits, metrics) = query
             .execute(
-                &operation,
+                operation,
                 &plan,
                 |_| true,
                 |owner| {
@@ -4005,15 +4198,19 @@ fn exact_recall_warm_postings_work_is_independent_of_unrelated_rows() {
         let lane = metrics.lexical().unwrap();
         counts.push((lane.posting_entries(), lane.rows_visited(), calls.get()));
     }
-    assert_eq!(counts, vec![(2, 0, 1), (2, 0, 1)]);
+    assert_eq!(counts, vec![(2, 0, 2), (2, 0, 2)]);
 }
 
+/// The row budget is refused before the lexical lane reads its postings
+/// stamp. An over-budget text row matched by its postings is refused before
+/// any payload key opens its text: the space term key is the only key opened.
 #[test]
 fn generation_search_checks_row_and_text_budgets_before_payload_keys() {
     let fixture = Fixture::new();
-    for (number, rows, text_size, resource, ceiling) in [
-        (2, 4097, 0, "row", 4096),
-        (4, 1, 8 * 1024 * 1024 + 1, "text byte", 8 * 1024 * 1024),
+    const TEXT_CAP: u32 = 8 * 1024 * 1024;
+    for (number, rows, text_size, resource, ceiling, term_keys) in [
+        (2, 4097, 0, "row", 4096, 0),
+        (4, 1, TEXT_CAP + 1, "response text byte", TEXT_CAP, 1),
     ] {
         let published = fixture.publish(number);
         let (db, pin) = fixture.pin(&published).open_clean_pinned(cache()).unwrap();
@@ -4027,108 +4224,39 @@ fn generation_search_checks_row_and_text_budgets_before_payload_keys() {
                 table.insert(id.to_be_bytes(), &row).unwrap();
             }
         }
+        if term_keys > 0 {
+            let id = MemoryId::pack(LOCAL_NAMESPACE, 1, 1);
+            let keys = recall_keys(None).unwrap();
+            file_fixture_postings(&txn, &published, &keys, id, "known term");
+        }
         txn.commit().unwrap();
         drop(db);
         drop(pin);
 
         let resident = fixture.open(&published);
         let identity = published.paths.identity();
-        let operation = resident.try_acquire(identity).unwrap();
+        let operation_write = resident.try_write(identity).unwrap();
+        let operation = operation_write.resident();
         let vector = [0.25; brain_core::VECTOR_DIM];
         let query = RecallFixtureQuery {
             vector: (resource == "row").then_some(([0; 16], &vector)),
             limit: 1,
             ..RecallFixtureQuery::lexical("known term")
         };
+        let calls = Cell::new(0);
         assert_recall_refusal(
-            &operation,
+            operation,
             identity,
             query,
-            |_| panic!("over-budget rows must never ask for payload keys"),
-            |error| assert_recall_budget(error, resource, ceiling),
+            |subject| {
+                calls.set(calls.get() + 1);
+                assert!(subject.is_none(), "only the space term key may open");
+                recall_keys(subject)
+            },
+            |error| assert_recall_budget(error, resource, u64::from(ceiling)),
         );
+        assert_eq!(calls.get(), term_keys, "{resource}: payload keys requested");
     }
-}
-
-#[test]
-fn generation_postings_survive_reopen_and_refresh_when_source_changes() {
-    let fixture = Fixture::new();
-    let space = fixture.publish(2);
-    let (db, pin) = fixture.pin(&space).open_clean_pinned(cache()).unwrap();
-    let txn = db.write_txn().unwrap();
-    {
-        let mut table = txn.open_table(MEMORIES_TABLE).unwrap();
-        for slot in 1..=4097 {
-            let id = MemoryId::pack(LOCAL_NAMESPACE, slot, 1);
-            let mut row = resident_memory_row(&space, id, 20);
-            row.text_size = 0;
-            table.insert(id.to_be_bytes(), &row).unwrap();
-        }
-    }
-    txn.commit().unwrap();
-    drop(db);
-    drop(pin);
-
-    let first = MemoryId::pack(LOCAL_NAMESPACE, 4098, 1);
-    let other = MemoryId::pack(LOCAL_NAMESPACE, 4099, 1);
-    let key = || brain_metadata::InMemoryEntityKeys::new([8; 32]);
-    put_generation_content(
-        &fixture,
-        &space,
-        &key(),
-        first,
-        None,
-        Some("orchard apple"),
-        None,
-    );
-    put_generation_content(
-        &fixture,
-        &space,
-        &key(),
-        other,
-        None,
-        Some("ocean pearl"),
-        None,
-    );
-    let search = |expected, requested_keys| {
-        let resident = fixture.open(&space);
-        let identity = space.paths.identity();
-        let op = resident.try_acquire(identity).unwrap();
-        let calls = Cell::new(0);
-        let query = RecallFixtureQuery::lexical("orchard");
-        let (hits, _) = query
-            .execute(
-                &op,
-                &query.plan(identity),
-                |_| true,
-                |_| {
-                    calls.set(calls.get() + 1);
-                    Ok(key())
-                },
-            )
-            .unwrap()
-            .into_parts();
-        let ids: Vec<_> = hits
-            .into_iter()
-            .map(|hit| hit.into_parts().0.memory_id())
-            .collect();
-        assert_eq!(ids, expected);
-        assert_eq!(calls.get(), requested_keys);
-    };
-    search(vec![first], 2);
-    search(vec![first], 1);
-    let added = MemoryId::pack(LOCAL_NAMESPACE, 4100, 1);
-    put_generation_content(
-        &fixture,
-        &space,
-        &key(),
-        added,
-        None,
-        Some("orchard pear"),
-        None,
-    );
-    search(vec![first, added], 2);
-    search(vec![first, added], 1);
 }
 
 #[test]
@@ -4186,8 +4314,10 @@ fn counted_generation_content_returns_independent_text_and_vectors_with_owned_li
     );
     let resident = fixture.open(&first);
     let bystander = fixture.open(&sibling);
-    let operation = resident.try_acquire(first.paths.identity()).unwrap();
-    let sibling_use = bystander.try_acquire(sibling.paths.identity()).unwrap();
+    let operation_write = resident.try_write(first.paths.identity()).unwrap();
+    let operation = operation_write.resident();
+    let sibling_use_write = bystander.try_write(sibling.paths.identity()).unwrap();
+    let sibling_use = sibling_use_write.resident();
     let first_content = operation
         .memory_content_get(space_id, &first_keys)
         .unwrap()
@@ -4246,9 +4376,9 @@ fn counted_generation_content_returns_independent_text_and_vectors_with_owned_li
             .as_deref(),
         Some("first text")
     );
-    drop(operation);
+    drop(operation_write);
     assert!(draining.try_close().is_ok());
-    drop(sibling_use);
+    drop(sibling_use_write);
     assert!(bystander.begin_close().try_close().is_ok());
     assert_eq!(first_content.1.as_deref(), Some("first text"));
     assert_eq!(sibling_content.2.unwrap()[0], 0.75);
@@ -4324,10 +4454,12 @@ fn exact_transaction_reader() {
 
     let first_resident = fixture.open(&first);
     let sibling_resident = fixture.open(&sibling);
-    let first_use = first_resident.try_acquire(first.paths.identity()).unwrap();
-    let sibling_use = sibling_resident
-        .try_acquire(sibling.paths.identity())
+    let first_use_write = first_resident.try_write(first.paths.identity()).unwrap();
+    let first_use = first_use_write.resident();
+    let sibling_use_write = sibling_resident
+        .try_write(sibling.paths.identity())
         .unwrap();
+    let sibling_use = sibling_use_write.resident();
     assert!(first_use.memory_get(source).unwrap().is_some());
     assert!(first_use.memory_get(target).unwrap().is_some());
     assert!(!first_use
@@ -4397,14 +4529,16 @@ fn exact_transaction_reader_lifecycle_is_generation_scoped() {
     drop(db);
     drop(_pin);
 
-    let first_use = fixture
+    let first_use_write = fixture
         .open(&first)
-        .try_acquire(first.paths.identity())
+        .try_write(first.paths.identity())
         .unwrap();
-    let sibling_use = fixture
+    let first_use = first_use_write.resident();
+    let sibling_use_write = fixture
         .open(&sibling)
-        .try_acquire(sibling.paths.identity())
+        .try_write(sibling.paths.identity())
         .unwrap();
+    let sibling_use = sibling_use_write.resident();
     assert_eq!(
         first_use.memory_lifecycle(active).unwrap(),
         ResidentMemoryLifecycle::Active
@@ -4561,7 +4695,7 @@ async fn check_scoped_forget_scan_expiry(incoming: bool, degree: u64) {
     drop(pin);
 
     let resident = fixture.open(&published);
-    let reader = Arc::new(resident.try_acquire(identity).unwrap());
+    let reader = resident.try_read(identity).unwrap();
     let clock = Arc::new(ForgetScanClock {
         start: Instant::now(),
         executor: thread::current().id(),
@@ -4691,7 +4825,8 @@ fn generation_frame_read_refuses_missing_key_frame_text_and_substituted_director
         (pointer.segment, pointer.frame_offset)
     };
     let resident = fixture.open(&first);
-    let operation = resident.try_acquire(first.paths.identity()).unwrap();
+    let operation_write = resident.try_write(first.paths.identity()).unwrap();
+    let operation = operation_write.resident();
     assert!(matches!(
         operation.memory_content_get(id, &no_keys),
         Err(ResidentSpaceRecordsError::Payload(
@@ -4775,7 +4910,7 @@ fn generation_frame_read_refuses_missing_key_frame_text_and_substituted_director
     fs::rename(first.paths.vectors(), &retained_vectors).unwrap();
     std::os::unix::fs::symlink(sibling.paths.vectors(), first.paths.vectors()).unwrap();
     assert!(operation.memory_content_get(id, &keys).is_err());
-    drop(operation);
+    drop(operation_write);
     assert!(resident.begin_close().try_close().is_ok());
 }
 
@@ -4796,7 +4931,8 @@ fn generation_frame_paths_remain_at_the_held_root_after_pathname_substitution() 
         Some([0.25; brain_core::VECTOR_DIM]),
     );
     let resident = fixture.open(&first);
-    let operation = resident.try_acquire(first.paths.identity()).unwrap();
+    let operation_write = resident.try_write(first.paths.identity()).unwrap();
+    let operation = operation_write.resident();
     let retained = fixture.root.path().join("retained-generation");
     fs::rename(first.paths.root(), &retained).unwrap();
     std::os::unix::fs::symlink(sibling.paths.root(), first.paths.root()).unwrap();
@@ -4810,7 +4946,7 @@ fn generation_frame_paths_remain_at_the_held_root_after_pathname_substitution() 
         brain_storage::GenerationFileIdentity::new(1, 1).unwrap()
     )
     .is_err());
-    drop(operation);
+    drop(operation_write);
     assert!(resident.begin_close().try_close().is_ok());
 }
 
@@ -4848,8 +4984,10 @@ fn counted_memory_reads_keep_identical_sibling_ids_separate_and_hydrate_in_input
     }
     let resident = fixture.open(&first);
     let bystander = fixture.open(&sibling);
-    let first_use = resident.try_acquire(first.paths.identity()).unwrap();
-    let sibling_use = bystander.try_acquire(sibling.paths.identity()).unwrap();
+    let first_use_write = resident.try_write(first.paths.identity()).unwrap();
+    let first_use = first_use_write.resident();
+    let sibling_use_write = bystander.try_write(sibling.paths.identity()).unwrap();
+    let sibling_use = sibling_use_write.resident();
     let before = (
         fs::read(first.paths.records()).unwrap(),
         fs::read(sibling.paths.records()).unwrap(),
@@ -4901,8 +5039,8 @@ fn counted_memory_reads_keep_identical_sibling_ids_separate_and_hydrate_in_input
         ),
         before
     );
-    drop(first_use);
-    drop(sibling_use);
+    drop(first_use_write);
+    drop(sibling_use_write);
     assert!(resident.begin_close().try_close().is_ok());
     assert!(bystander.begin_close().try_close().is_ok());
     assert_eq!(first_rows[0].as_ref().unwrap().text_size, 21); // fully owned after engine close
@@ -4946,8 +5084,10 @@ fn counted_memory_key_and_owner_faults_are_typed_and_budget_precedes_bad_rows() 
     populate_resident_memories(&fixture, &sibling, &sibling_rows);
     let resident = fixture.open(&first);
     let bystander = fixture.open(&sibling);
-    let operation = resident.try_acquire(first.paths.identity()).unwrap();
-    let sibling_use = bystander.try_acquire(sibling.paths.identity()).unwrap();
+    let operation_write = resident.try_write(first.paths.identity()).unwrap();
+    let operation = operation_write.resident();
+    let sibling_use_write = bystander.try_write(sibling.paths.identity()).unwrap();
+    let sibling_use = sibling_use_write.resident();
     let before = (
         fs::read(first.paths.records()).unwrap(),
         fs::read(sibling.paths.records()).unwrap(),
@@ -4994,8 +5134,8 @@ fn counted_memory_key_and_owner_faults_are_typed_and_budget_precedes_bad_rows() 
         ),
         before
     );
-    drop(operation);
-    drop(sibling_use);
+    drop(operation_write);
+    drop(sibling_use_write);
     assert!(resident.begin_close().try_close().is_ok());
     assert!(bystander.begin_close().try_close().is_ok());
 }
@@ -5019,8 +5159,10 @@ fn foreign_memory_ids_skip_missing_table_and_failed_reads_keep_the_counted_owner
     drop(db);
     let resident = fixture.open(&first);
     let bystander = fixture.open(&sibling);
-    let operation = resident.try_acquire(first.paths.identity()).unwrap();
-    let sibling_use = bystander.try_acquire(sibling.paths.identity()).unwrap();
+    let operation_write = resident.try_write(first.paths.identity()).unwrap();
+    let operation = operation_write.resident();
+    let sibling_use_write = bystander.try_write(sibling.paths.identity()).unwrap();
+    let sibling_use = sibling_use_write.resident();
     for id in foreign {
         assert_eq!(operation.memory_get(id).unwrap(), None);
     }
@@ -5052,952 +5194,10 @@ fn foreign_memory_ids_skip_missing_table_and_failed_reads_keep_the_counted_owner
         sibling_use.memory_get(local).unwrap(),
         Some(resident_memory_row(&sibling, local, 40))
     );
-    drop(operation);
+    drop(operation_write);
     assert!(draining.try_close().is_ok());
-    drop(sibling_use);
+    drop(sibling_use_write);
     assert!(bystander.begin_close().try_close().is_ok());
-}
-
-fn queued_create(
-    number: u8,
-    metadata: Option<Vec<u8>>,
-    time: u64,
-    deadline: std::time::Instant,
-) -> SpaceCreateJob {
-    SpaceCreateJob::new(
-        "fixture".into(),
-        SpaceId::from([number; 16]),
-        format!("native-{number}"),
-        SpaceCreateRequest {
-            metadata,
-            request_id: [77; 16],
-            act_as: None,
-        },
-        time,
-        deadline,
-    )
-    .unwrap()
-}
-
-fn execute_queued_create(
-    fixture: &mut Fixture,
-    custody: &mut GenerationKeystore<Arc<MemoryReplica>>,
-    directory: &mut ResidentSpaceDirectory,
-    job: SpaceCreateJob,
-) -> Result<SpaceCreateResponse, SpaceCreateError> {
-    let (name, space, label, request, time) = job.into_parts();
-    // The actual namespace lookup belongs here, on the blocking owner. This
-    // isolated fixture has one deterministic authenticated name-to-ID mapping.
-    let namespace = match name.as_str() {
-        "fixture" => NamespaceId::from(LOCAL_NAMESPACE),
-        _ => return Err(SpaceCreateError::UnknownNamespace),
-    };
-    SpaceCreateOwner::new(
-        &mut fixture.control,
-        &fixture.catalog,
-        namespace,
-        custody,
-        &fixture.ring,
-        directory,
-        create_resources(CACHE),
-    )?
-    .create(space, label, request, time)
-}
-
-#[test]
-fn create_queue_validates_current_payload_and_namespace_before_admission() {
-    use brain_metadata::namespace::{InvalidNamespaceName, NAMESPACE_NAME_MAX_LEN};
-    use brain_protocol::ops::memory::ActAs;
-    let deadline = std::time::Instant::now();
-    let request = || SpaceCreateRequest {
-        metadata: None,
-        request_id: [77; 16],
-        act_as: None,
-    };
-    let limit = brain_protocol::MAX_PAYLOAD_BYTES;
-    assert!(SpaceCreateJob::new(
-        "fixture".into(),
-        SpaceId::from([2; 16]),
-        "a".repeat(limit),
-        request(),
-        1,
-        deadline
-    )
-    .is_ok());
-    let mut too_large = request();
-    too_large.metadata = Some(vec![0]);
-    assert!(matches!(
-        SpaceCreateJob::new(
-            "fixture".into(),
-            SpaceId::from([2; 16]),
-            "a".repeat(limit),
-            too_large,
-            1,
-            deadline
-        ),
-        Err(SpaceCreateInputError::InputTooLarge)
-    ));
-    for (name, reason) in [
-        ("".into(), InvalidNamespaceName::Empty),
-        (
-            "x".repeat(NAMESPACE_NAME_MAX_LEN + 1),
-            InvalidNamespaceName::TooLong,
-        ),
-        ("Uppercase".into(), InvalidNamespaceName::Shape),
-    ] {
-        assert!(
-            matches!(SpaceCreateJob::new(name, SpaceId::from([2;16]), "native-2".into(),
-            request(), 1, deadline), Err(SpaceCreateInputError::Namespace(actual)) if actual == reason)
-        );
-    }
-    let mut unresolved = request();
-    unresolved.act_as = Some(ActAs {
-        namespace: "fixture".into(),
-        space: "native-2".into(),
-        subject: String::new(),
-        grant: 0,
-    });
-    assert!(matches!(
-        SpaceCreateJob::new(
-            "fixture".into(),
-            SpaceId::from([2; 16]),
-            "native-2".into(),
-            unresolved,
-            1,
-            deadline
-        ),
-        Err(SpaceCreateInputError::UnresolvedScope)
-    ));
-}
-
-#[test]
-fn create_queue_full_stopping_and_reply_observation_keep_distinct_ownership() {
-    use std::time::{Duration, Instant};
-    let now = Instant::now();
-    let (submit, receiver) = space_create_queue(NonZeroUsize::new(1).unwrap());
-    let mut observed = submit
-        .try_submit(queued_create(2, None, 200, now + Duration::from_secs(1)))
-        .unwrap();
-    assert!(matches!(observed.try_result(), Ok(None)));
-    let refused = submit
-        .try_submit(queued_create(4, Some(vec![4]), 400, now))
-        .err()
-        .unwrap();
-    assert_eq!(refused.reason(), SpaceCreateSubmitError::Full);
-    let (reason, job) = refused.into_parts();
-    assert_eq!(reason, SpaceCreateSubmitError::Full);
-    let (namespace, space, label, request, time) = job.into_parts();
-    assert_eq!(
-        (
-            namespace.as_str(),
-            space,
-            label.as_str(),
-            request.metadata,
-            time
-        ),
-        (
-            "fixture",
-            SpaceId::from([4; 16]),
-            "native-4",
-            Some(vec![4]),
-            400
-        )
-    );
-    submit.close();
-    let mut calls = 0;
-    let operation = receiver.run_with_clock(
-        |job| {
-            calls += 1;
-            let (_, _, label, _, time) = job.into_parts();
-            Ok(SpaceCreateResponse {
-                space: label,
-                created: true,
-                created_at_unix_nanos: time,
-                last_active_unix_nanos: time,
-                memory_count: 0,
-                session_count: 0,
-            })
-        },
-        || now,
-    );
-    drop(operation);
-    assert_eq!(calls, 1);
-    assert_eq!(
-        observed
-            .try_result()
-            .unwrap()
-            .unwrap()
-            .created_at_unix_nanos,
-        200
-    );
-    let (submit, receiver) = space_create_queue(NonZeroUsize::new(1).unwrap());
-    let mut observation = submit.try_submit(queued_create(2, None, 200, now)).unwrap();
-    drop(receiver);
-    assert!(matches!(
-        observation.try_result(),
-        Err(SpaceCreateResultError::WorkerStopped)
-    ));
-    let refused = submit
-        .try_submit(queued_create(4, None, 400, now))
-        .err()
-        .unwrap();
-    assert_eq!(refused.reason(), SpaceCreateSubmitError::Stopping);
-    assert_eq!(refused.into_parts().1.space(), SpaceId::from([4; 16]));
-}
-
-#[test]
-fn create_queue_checks_absolute_deadline_at_actual_start_including_equality() {
-    use std::time::{Duration, Instant};
-    let origin = Instant::now();
-    let actual_start = origin + Duration::from_secs(2);
-    let (submit, receiver) = space_create_queue(NonZeroUsize::new(3).unwrap());
-    let past = submit
-        .try_submit(queued_create(2, None, 200, origin + Duration::from_secs(1)))
-        .unwrap();
-    let equal = submit
-        .try_submit(queued_create(4, None, 400, actual_start))
-        .unwrap();
-    let future = submit
-        .try_submit(queued_create(
-            6,
-            None,
-            600,
-            actual_start + Duration::from_secs(1),
-        ))
-        .unwrap();
-    submit.close();
-    let mut calls = Vec::new();
-    let operation = receiver.run_with_clock(
-        |job| {
-            calls.push(job.space());
-            Err(SpaceCreateError::UnknownNamespace)
-        },
-        || actual_start,
-    );
-    drop(operation);
-    assert_eq!(calls, vec![SpaceId::from([6; 16])]);
-    for observation in [past, equal] {
-        assert!(matches!(
-            futures_lite::future::block_on(observation.result()),
-            Err(SpaceCreateResultError::ExpiredBeforeStart)
-        ));
-    }
-    assert!(matches!(
-        futures_lite::future::block_on(future.result()),
-        Err(SpaceCreateResultError::Create(error))
-            if matches!(*error, SpaceCreateError::UnknownNamespace)
-    ));
-}
-
-#[test]
-fn create_queue_admitted_publication_survives_observer_drop_and_drains_sibling() {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{Duration, Instant};
-    let mut fixture = Fixture::new();
-    let mut custody = GenerationKeystore::create(
-        &fixture.root.path().join("fixture-custody"),
-        Arc::clone(&fixture.replica),
-        fixture.signer.verifier(),
-    )
-    .unwrap();
-    let mut directory = directory(2, 1);
-    let origin = Instant::now();
-    let clock = AtomicU64::new(0);
-    let (submit, receiver) = space_create_queue(NonZeroUsize::new(1).unwrap());
-    let abandoned = submit
-        .try_submit(queued_create(
-            2,
-            Some(vec![2]),
-            200,
-            origin + Duration::from_secs(1),
-        ))
-        .unwrap();
-    std::thread::scope(|scope| {
-        let (entered, admitted) = flume::bounded(0);
-        let (release, gate) = flume::bounded(0);
-        let fixture = &mut fixture;
-        let custody = &mut custody;
-        let directory = &mut directory;
-        let worker_clock = &clock;
-        let worker = scope.spawn(move || {
-            let mut first = true;
-            let operation = receiver.run_with_clock(
-                |job| {
-                    let (name, space, label, request, time) = job.into_parts();
-                    let namespace = match name.as_str() {
-                        "fixture" => NamespaceId::from(LOCAL_NAMESPACE),
-                        _ => return Err(SpaceCreateError::UnknownNamespace),
-                    };
-                    let mut owner = SpaceCreateOwner::new(
-                        &mut fixture.control,
-                        &fixture.catalog,
-                        namespace,
-                        custody,
-                        &fixture.ring,
-                        directory,
-                        create_resources(CACHE),
-                    )?;
-                    if first {
-                        first = false;
-                        // Handshake is inside the admitted real operation, holding
-                        // its actual namespace/custody/directory borrows.
-                        entered.send(()).unwrap();
-                        gate.recv().unwrap();
-                    }
-                    owner.create(space, label, request, time)
-                },
-                || origin + Duration::from_secs(worker_clock.load(Ordering::Acquire)),
-            );
-            drop(operation); // returned to the owning blocking worker after drain
-        });
-        admitted.recv().unwrap();
-        drop(abandoned);
-        clock.store(2, Ordering::Release); // started first job is now past deadline
-        let sibling = submit
-            .try_submit(queued_create(
-                4,
-                Some(vec![4]),
-                400,
-                origin + Duration::from_secs(10),
-            ))
-            .unwrap();
-        let refused = submit
-            .try_submit(queued_create(
-                6,
-                None,
-                600,
-                origin + Duration::from_secs(10),
-            ))
-            .err()
-            .unwrap();
-        assert_eq!(refused.reason(), SpaceCreateSubmitError::Full);
-        submit.close();
-        release.send(()).unwrap();
-        // Join before consuming this still-live observation: it holds no input
-        // sender and neither bounded reply send can block worker shutdown.
-        worker.join().unwrap();
-        let response = futures_lite::future::block_on(sibling.result()).unwrap();
-        assert!(response.created);
-        assert_eq!(response.created_at_unix_nanos, 400);
-    });
-    let first = active_paths(&fixture, 2);
-    let sibling = active_paths(&fixture, 4);
-    let response = native_create(
-        &mut fixture,
-        &mut custody,
-        &mut directory,
-        2,
-        [77; 16],
-        Some(vec![2]),
-        99999,
-    )
-    .unwrap();
-    assert!(response.created);
-    assert_eq!(response.created_at_unix_nanos, 200);
-    assert_eq!(response.space, "native-2");
-    close_directory(&mut directory, first.identity());
-    close_directory(&mut directory, sibling.identity());
-    assert_eq!(directory.reserved(), SpaceStoreCapacity::default());
-}
-
-#[test]
-fn create_queue_preserves_real_conflict_and_expires_before_storage_mutation() {
-    use std::time::{Duration, Instant};
-    let mut fixture = Fixture::new();
-    let mut custody = GenerationKeystore::create(
-        &fixture.root.path().join("fixture-custody"),
-        Arc::clone(&fixture.replica),
-        fixture.signer.verifier(),
-    )
-    .unwrap();
-    let mut directory = directory(1, 1);
-    native_create(
-        &mut fixture,
-        &mut custody,
-        &mut directory,
-        2,
-        [77; 16],
-        Some(vec![2]),
-        200,
-    )
-    .unwrap();
-    let paths = active_paths(&fixture, 2);
-    let before = (
-        fs::read(fixture.control.path()).unwrap(),
-        fs::read(paths.records()).unwrap(),
-        fs::read(fixture.root.path().join("fixture-custody")).unwrap(),
-    );
-    let now = Instant::now();
-    let (submit, receiver) = space_create_queue(NonZeroUsize::new(2).unwrap());
-    let conflict = submit
-        .try_submit(queued_create(
-            2,
-            Some(vec![]),
-            999,
-            now + Duration::from_secs(1),
-        ))
-        .unwrap();
-    let expired = submit
-        .try_submit(queued_create(4, Some(vec![4]), 400, now))
-        .unwrap();
-    submit.close();
-    let operation = receiver.run_with_clock(
-        |job| execute_queued_create(&mut fixture, &mut custody, &mut directory, job),
-        || now,
-    );
-    drop(operation);
-    assert!(matches!(
-        futures_lite::future::block_on(conflict.result()),
-        Err(SpaceCreateResultError::Create(error))
-            if matches!(*error, SpaceCreateError::Publication(
-                brain_metadata::SpacePublicationError::Placement(
-                    brain_metadata::PlacementError::RequestConflict
-                )
-            ))
-    ));
-    assert!(matches!(
-        futures_lite::future::block_on(expired.result()),
-        Err(SpaceCreateResultError::ExpiredBeforeStart)
-    ));
-    assert_eq!(
-        (
-            fs::read(fixture.control.path()).unwrap(),
-            fs::read(paths.records()).unwrap(),
-            fs::read(fixture.root.path().join("fixture-custody")).unwrap()
-        ),
-        before
-    );
-    assert_eq!(
-        directory.reserved(),
-        SpaceStoreCapacity::new(1, 0, CACHE as u64, 4)
-    );
-    close_directory(&mut directory, paths.identity());
-}
-
-#[test]
-fn native_create_owner_preserves_durable_result_and_current_scoped_protocol_fields() {
-    let mut fixture = Fixture::new();
-    let mut custody = GenerationKeystore::create(
-        &fixture.root.path().join("fixture-custody"),
-        Arc::clone(&fixture.replica),
-        fixture.signer.verifier(),
-    )
-    .unwrap();
-    let mut directory = directory(2, 1);
-    let first = native_create(
-        &mut fixture,
-        &mut custody,
-        &mut directory,
-        2,
-        [77; 16],
-        Some(vec![2]),
-        200,
-    )
-    .unwrap();
-    let sibling = native_create(
-        &mut fixture,
-        &mut custody,
-        &mut directory,
-        4,
-        [77; 16],
-        Some(vec![4]),
-        400,
-    )
-    .unwrap();
-    assert_eq!(
-        first,
-        SpaceCreateResponse {
-            space: "native-2".into(),
-            created: true,
-            created_at_unix_nanos: 200,
-            last_active_unix_nanos: 200,
-            memory_count: 0,
-            session_count: 0
-        }
-    );
-    assert!(sibling.created);
-    assert_eq!(sibling.created_at_unix_nanos, 400);
-    let first_paths = active_paths(&fixture, 2);
-    let sibling_paths = active_paths(&fixture, 4);
-    assert_ne!(first_paths.identity(), sibling_paths.identity());
-    let before = (
-        fs::read(fixture.control.path()).unwrap(),
-        fs::read(first_paths.records()).unwrap(),
-        fs::read(sibling_paths.records()).unwrap(),
-        fs::read(fixture.root.path().join("fixture-custody")).unwrap(),
-    );
-    assert_eq!(
-        native_create(
-            &mut fixture,
-            &mut custody,
-            &mut directory,
-            2,
-            [77; 16],
-            Some(vec![2]),
-            999
-        )
-        .unwrap(),
-        first
-    );
-    assert!(matches!(
-        native_create(
-            &mut fixture,
-            &mut custody,
-            &mut directory,
-            2,
-            [77; 16],
-            Some(vec![]),
-            999
-        ),
-        Err(SpaceCreateError::Publication(
-            brain_metadata::SpacePublicationError::Placement(
-                brain_metadata::PlacementError::RequestConflict
-            )
-        ))
-    ));
-    assert_eq!(
-        (
-            fs::read(fixture.control.path()).unwrap(),
-            fs::read(first_paths.records()).unwrap(),
-            fs::read(sibling_paths.records()).unwrap(),
-            fs::read(fixture.root.path().join("fixture-custody")).unwrap()
-        ),
-        before
-    );
-    // Evolve the actual current row after releasing its prior resident writer.
-    close_directory(&mut directory, first_paths.identity());
-    let db = fixture
-        .select(&mut custody, first_paths.identity().space())
-        .unwrap()
-        .pin()
-        .unwrap()
-        .open_clean(cache())
-        .unwrap();
-    let mut row = SpaceMetadata::new(200, "updated-native-2".into(), None);
-    row.memory_count = 41;
-    row.session_count = 7;
-    row.last_active_unix_nanos = 12345;
-    let txn = db.write_txn().unwrap();
-    txn.open_table(SPACES_TABLE)
-        .unwrap()
-        .insert(&space_key(LOCAL_NAMESPACE, [2; 16]), &row)
-        .unwrap();
-    txn.commit().unwrap();
-    drop(db);
-    let repeated = native_create(
-        &mut fixture,
-        &mut custody,
-        &mut directory,
-        2,
-        [77; 16],
-        Some(vec![2]),
-        99999,
-    )
-    .unwrap();
-    assert_eq!(
-        repeated,
-        SpaceCreateResponse {
-            space: "updated-native-2".into(),
-            created: true,
-            created_at_unix_nanos: 200,
-            last_active_unix_nanos: 12345,
-            memory_count: 41,
-            session_count: 7
-        }
-    );
-    let existing = native_create(
-        &mut fixture,
-        &mut custody,
-        &mut directory,
-        2,
-        [78; 16],
-        None,
-        99999,
-    )
-    .unwrap();
-    assert_eq!(
-        existing,
-        SpaceCreateResponse {
-            created: false,
-            ..repeated
-        }
-    );
-    assert_eq!(
-        native_create(
-            &mut fixture,
-            &mut custody,
-            &mut directory,
-            4,
-            [77; 16],
-            Some(vec![4]),
-            99999
-        )
-        .unwrap(),
-        sibling
-    );
-    close_directory(&mut directory, first_paths.identity());
-    close_directory(&mut directory, sibling_paths.identity());
-    assert_eq!(directory.reserved(), SpaceStoreCapacity::default());
-}
-
-#[test]
-fn native_create_owner_bounds_cache_from_actual_open_config_and_keeps_published_receipt_on_refusal()
-{
-    let mut fixture = Fixture::new();
-    let mut custody = GenerationKeystore::create(
-        &fixture.root.path().join("fixture-custody"),
-        Arc::clone(&fixture.replica),
-        fixture.signer.verifier(),
-    )
-    .unwrap();
-    let mut directory = directory(1, 1);
-    let mut owner = SpaceCreateOwner::new(
-        &mut fixture.control,
-        &fixture.catalog,
-        NamespaceId::from(LOCAL_NAMESPACE),
-        &mut custody,
-        &fixture.ring,
-        &mut directory,
-        create_resources(2 * CACHE),
-    )
-    .unwrap();
-    assert!(matches!(
-        owner.create(
-            SpaceId::from([2; 16]),
-            "native-2".into(),
-            SpaceCreateRequest {
-                metadata: Some(vec![2]),
-                request_id: [77; 16],
-                act_as: None
-            },
-            200
-        ),
-        Err(SpaceCreateError::Directory(
-            ResidentSpaceDirectoryError::Budget(SpaceStoreBudgetError::Exhausted(
-                SpaceStoreResource::CacheBytes
-            ))
-        ))
-    ));
-    assert_eq!(directory.reserved(), SpaceStoreCapacity::default());
-    let published = active_paths(&fixture, 2);
-    let generation = published.identity();
-    let original = native_create(
-        &mut fixture,
-        &mut custody,
-        &mut directory,
-        2,
-        [77; 16],
-        Some(vec![2]),
-        999,
-    )
-    .unwrap();
-    assert!(original.created);
-    assert_eq!(original.created_at_unix_nanos, 200);
-    assert_eq!(
-        directory.reserved(),
-        SpaceStoreCapacity::new(1, 0, CACHE as u64, 4)
-    );
-    assert!(matches!(
-        native_create(
-            &mut fixture,
-            &mut custody,
-            &mut directory,
-            4,
-            [77; 16],
-            Some(vec![4]),
-            400
-        ),
-        Err(SpaceCreateError::Directory(
-            ResidentSpaceDirectoryError::Budget(SpaceStoreBudgetError::Exhausted(
-                SpaceStoreResource::Entries
-            ))
-        ))
-    ));
-    let sibling = active_paths(&fixture, 4);
-    assert_eq!(active_paths(&fixture, 2).identity(), generation);
-    assert_eq!(
-        native_create(
-            &mut fixture,
-            &mut custody,
-            &mut directory,
-            2,
-            [77; 16],
-            Some(vec![2]),
-            9999
-        )
-        .unwrap(),
-        original
-    );
-    close_directory(&mut directory, generation);
-    let retried = native_create(
-        &mut fixture,
-        &mut custody,
-        &mut directory,
-        4,
-        [77; 16],
-        Some(vec![4]),
-        9999,
-    )
-    .unwrap();
-    assert!(retried.created);
-    assert_eq!(retried.created_at_unix_nanos, 400);
-    assert_eq!(active_paths(&fixture, 4).identity(), sibling.identity());
-    close_directory(&mut directory, sibling.identity());
-    assert_eq!(directory.reserved(), SpaceStoreCapacity::default());
-}
-
-#[test]
-fn native_create_owner_reports_pending_and_join_pending_without_new_work() {
-    let mut fixture = Fixture::new();
-    let mut custody = GenerationKeystore::create(
-        &fixture.root.path().join("fixture-custody"),
-        Arc::clone(&fixture.replica),
-        fixture.signer.verifier(),
-    )
-    .unwrap();
-    let mut directory = directory(2, 1);
-    let original = native_create(
-        &mut fixture,
-        &mut custody,
-        &mut directory,
-        2,
-        [77; 16],
-        None,
-        200,
-    )
-    .unwrap();
-    let first = active_paths(&fixture, 2);
-    let namespace = fixture
-        .catalog
-        .lookup(NamespaceId::from(LOCAL_NAMESPACE))
-        .unwrap();
-    let pending = SpaceIdentity::new(
-        namespace.uuid(),
-        SpaceId::from([6; 16]),
-        SpaceId::from([7; 16]).0,
-    )
-    .unwrap();
-    let intent = StagedSpaceRegistration::new(
-        namespace.uuid(),
-        pending.space(),
-        [55; 16],
-        600,
-        "pending-6".into(),
-        None,
-    )
-    .unwrap()
-    .reservation(pending)
-    .unwrap();
-    SpacePlacements::new(
-        fixture.control.db(),
-        namespace.uuid(),
-        NonZeroU64::new(4).unwrap(),
-    )
-    .unwrap()
-    .reserve(intent)
-    .unwrap();
-    let before = (
-        fs::read(fixture.control.path()).unwrap(),
-        fs::read(first.records()).unwrap(),
-        fs::read(fixture.root.path().join("fixture-custody")).unwrap(),
-    );
-    assert!(
-        matches!(native_create(&mut fixture, &mut custody, &mut directory, 6, [77;16], None, 999),
-        Err(SpaceCreateError::Pending(identity)) if identity == pending)
-    );
-    let pending_paths =
-        SpaceGenerationPaths::new(fixture.root.path(), &namespace, pending).unwrap();
-    assert!(!pending_paths.root().exists());
-    assert!(!pending_paths.staged_root().exists());
-    assert_eq!(
-        (
-            fs::read(fixture.control.path()).unwrap(),
-            fs::read(first.records()).unwrap(),
-            fs::read(fixture.root.path().join("fixture-custody")).unwrap()
-        ),
-        before
-    );
-    assert_eq!(
-        directory.reserved(),
-        SpaceStoreCapacity::new(1, 0, CACHE as u64, 4)
-    );
-    close_directory(&mut directory, first.identity());
-    let opening = directory_start(&mut directory, first.identity());
-    let before = (
-        fs::read(fixture.control.path()).unwrap(),
-        fs::read(first.records()).unwrap(),
-        fs::read(fixture.root.path().join("fixture-custody")).unwrap(),
-    );
-    assert!(
-        matches!(native_create(&mut fixture, &mut custody, &mut directory, 2, [77;16], None, 999),
-        Err(SpaceCreateError::Opening(identity)) if identity == first.identity())
-    );
-    assert_eq!(
-        directory.reserved(),
-        SpaceStoreCapacity::new(1, 1, CACHE as u64, 4)
-    );
-    assert_eq!(
-        (
-            fs::read(fixture.control.path()).unwrap(),
-            fs::read(first.records()).unwrap(),
-            fs::read(fixture.root.path().join("fixture-custody")).unwrap()
-        ),
-        before
-    );
-    assert!(directory
-        .cleanup_failed_open(&opening, || Ok::<(), ()>(()))
-        .is_ok());
-    assert_eq!(
-        native_create(
-            &mut fixture,
-            &mut custody,
-            &mut directory,
-            2,
-            [77; 16],
-            None,
-            999
-        )
-        .unwrap(),
-        original
-    );
-    close_directory(&mut directory, first.identity());
-}
-
-#[test]
-fn native_create_owner_pin_and_clean_open_failures_release_only_failed_open_credit() {
-    for owner_fault in [false, true] {
-        let mut fixture = Fixture::new();
-        let mut custody = GenerationKeystore::create(
-            &fixture.root.path().join("fixture-custody"),
-            Arc::clone(&fixture.replica),
-            fixture.signer.verifier(),
-        )
-        .unwrap();
-        let mut directory = directory(2, 1);
-        native_create(
-            &mut fixture,
-            &mut custody,
-            &mut directory,
-            2,
-            [77; 16],
-            Some(vec![2]),
-            200,
-        )
-        .unwrap();
-        let sibling_response = native_create(
-            &mut fixture,
-            &mut custody,
-            &mut directory,
-            4,
-            [77; 16],
-            Some(vec![4]),
-            400,
-        )
-        .unwrap();
-        let first = active_paths(&fixture, 2);
-        let sibling = active_paths(&fixture, 4);
-        close_directory(&mut directory, first.identity());
-        let observed = if owner_fault {
-            let db = fixture
-                .select(&mut custody, first.identity().space())
-                .unwrap()
-                .pin()
-                .unwrap()
-                .open_clean(cache())
-                .unwrap();
-            let txn = db.write_txn().unwrap();
-            {
-                let owners: TableDefinition<&str, &[u8]> =
-                    TableDefinition::new("__space_records_owner");
-                let mut table = txn.open_table(owners).unwrap();
-                let mut bytes = table.get("generation").unwrap().unwrap().value().to_vec();
-                bytes[52..68].copy_from_slice(&[99; 16]);
-                table.insert("generation", bytes.as_slice()).unwrap();
-            }
-            txn.commit().unwrap();
-            drop(db);
-            first.records()
-        } else {
-            let retained = fixture.root.path().join("retained-native-records");
-            fs::rename(first.records(), &retained).unwrap();
-            retained
-        };
-        let before = (
-            fs::read(fixture.control.path()).unwrap(),
-            fs::read(&observed).unwrap(),
-            fs::read(sibling.records()).unwrap(),
-            fs::read(fixture.root.path().join("fixture-custody")).unwrap(),
-        );
-        let result = native_create(
-            &mut fixture,
-            &mut custody,
-            &mut directory,
-            2,
-            [77; 16],
-            Some(vec![2]),
-            99999,
-        );
-        if owner_fault {
-            assert!(matches!(
-                result,
-                Err(SpaceCreateError::Records(
-                    ResidentSpaceRecordsError::Records(SpaceRecordsError::OwnerStampMismatch)
-                ))
-            ));
-        } else {
-            assert!(matches!(
-                result,
-                Err(SpaceCreateError::Selection(
-                    ActiveSpaceSelectionError::Records(SpaceRecordsError::Generation(
-                        GenerationIoError::Missing
-                    ))
-                ))
-            ));
-            assert!(!first.records().exists());
-        }
-        assert_eq!(
-            directory.reserved(),
-            SpaceStoreCapacity::new(1, 0, CACHE as u64, 4)
-        );
-        assert_eq!(
-            (
-                fs::read(fixture.control.path()).unwrap(),
-                fs::read(&observed).unwrap(),
-                fs::read(sibling.records()).unwrap(),
-                fs::read(fixture.root.path().join("fixture-custody")).unwrap()
-            ),
-            before
-        );
-        assert_eq!(
-            native_create(
-                &mut fixture,
-                &mut custody,
-                &mut directory,
-                4,
-                [77; 16],
-                Some(vec![4]),
-                99999
-            )
-            .unwrap(),
-            sibling_response
-        );
-        close_directory(&mut directory, sibling.identity());
-        assert_eq!(directory.reserved(), SpaceStoreCapacity::default());
-        // The error returned after all failed cold-open handles closed: the
-        // malformed-owner file can still be acquired as an existing reader.
-        let reader = redb::Database::builder().open_read_only(&observed).unwrap();
-        let txn = reader.begin_read().unwrap();
-        let receipts: TableDefinition<&[u8; 16], &[u8]> =
-            TableDefinition::new("__space_create_receipts");
-        let table = txn.open_table(receipts).unwrap();
-        let receipt = table.get(&[77; 16]).unwrap().unwrap();
-        assert_eq!(receipt.value().len(), 106);
-        assert_eq!(&receipt.value()[50..66], &[77; 16]);
-        assert_eq!(
-            u64::from_le_bytes(receipt.value()[98..106].try_into().unwrap()),
-            200
-        );
-    }
 }
 
 #[test]
@@ -6079,13 +5279,13 @@ fn publication_disposition_requires_full_exact_current_active_receipt_intent() {
 }
 
 #[test]
-fn active_selection_hands_exact_siblings_to_admission_before_consuming_pin() {
+fn active_selection_hands_exact_siblings_to_resident_open_before_consuming_pin() {
     let fixture = Fixture::new();
     let first = fixture.publish(2);
     let second = fixture.publish(4);
     let mut custody = fixture.custody();
     let before = fixture.selection_bytes(&second);
-    let mut directory = directory(2, 1);
+    let mut residents = Vec::new();
     for published in [&first, &second] {
         let selected = fixture
             .select(&mut custody, published.paths.identity().space())
@@ -6093,41 +5293,27 @@ fn active_selection_hands_exact_siblings_to_admission_before_consuming_pin() {
         assert_eq!(selected.identity(), published.paths.identity());
         assert_eq!(selected.namespace(), NamespaceId::from(LOCAL_NAMESPACE));
         assert_eq!(selected.placement(), published.active);
-        let attempt = directory_start(&mut directory, selected.identity());
         let namespace = selected.namespace();
         let pin = selected.pin().unwrap();
         let resident =
-            ResidentSpaceRecords::open(pin, namespace, &fixture.catalog, cache(), 2).unwrap();
-        assert!(directory.complete_open(&attempt, resident).is_ok());
-        let ResidentSpaceAdmission::Use(operation) = directory
-            .acquire(
-                published.paths.identity(),
-                SpaceStoreAdmissionClass::Ordinary,
-                directory_charge(),
-            )
-            .unwrap()
-        else {
-            panic!("selected resident")
-        };
+            ResidentSpaceRecords::open(pin, namespace, &fixture.catalog, cache()).unwrap();
+        assert_eq!(resident.identity(), published.paths.identity());
+        let operation_write = resident.try_write(published.paths.identity()).unwrap();
         assert_eq!(
-            operation.registry_read().unwrap(),
+            operation_write.resident().registry_read().unwrap(),
             Some(published.expected.clone())
         );
-        drop(operation);
+        drop(operation_write);
+        residents.push(resident);
     }
     assert_eq!(fs::read(fixture.control.path()).unwrap(), before.0);
     assert_eq!(
         fs::read(fixture.root.path().join("fixture-custody")).unwrap(),
         before.2
     );
-    for published in [&first, &second] {
-        directory.begin_close(published.paths.identity()).unwrap();
-        assert!(matches!(
-            directory.poll_close(published.paths.identity()).unwrap(),
-            ResidentSpaceClose::Closed(_)
-        ));
+    for resident in residents {
+        assert!(resident.begin_close().try_close().is_ok());
     }
-    assert_eq!(directory.reserved(), SpaceStoreCapacity::default());
 }
 
 #[test]
@@ -6378,401 +5564,6 @@ fn active_selection_does_not_touch_records_until_pin_and_never_recreates_missing
     }
 }
 
-fn directory(entries: u64, opens: u64) -> ResidentSpaceDirectory {
-    let budget = SpaceStoreBudget::new(
-        SpaceStoreCapacity::new(entries, opens, entries * CACHE as u64, entries * 4),
-        SpaceStoreCapacity::default(),
-    )
-    .unwrap();
-    ResidentSpaceDirectory::new(budget)
-        .ok()
-        .expect("empty fixture budget")
-}
-
-fn directory_charge() -> SpaceStoreCharge {
-    SpaceStoreCharge::new(CACHE as u64, 4).unwrap()
-}
-
-fn directory_start(
-    directory: &mut ResidentSpaceDirectory,
-    identity: SpaceIdentity,
-) -> SpaceStoreOpenAttempt {
-    let ResidentSpaceAdmission::Start(attempt) = directory
-        .acquire(
-            identity,
-            SpaceStoreAdmissionClass::Ordinary,
-            directory_charge(),
-        )
-        .unwrap()
-    else {
-        panic!("new owned fixture open")
-    };
-    assert_eq!(attempt.identity(), identity);
-    attempt
-}
-
-#[test]
-fn directory_coalesces_exact_cold_open_and_holds_real_close_charge() {
-    let mut fixture = Fixture::new();
-    let first = fixture.publish(2);
-    let second = fixture.publish(4);
-    let decision = fixture.decision(&first, [77; 16]);
-    let mut directory = directory(2, 1);
-    let first_attempt = directory_start(&mut directory, first.paths.identity());
-    assert!(matches!(
-        directory
-            .acquire(
-                first.paths.identity(),
-                SpaceStoreAdmissionClass::Recovery,
-                directory_charge()
-            )
-            .unwrap(),
-        ResidentSpaceAdmission::JoinPending
-    ));
-    let other_incarnation = SpaceIdentity::new(
-        first.paths.identity().namespace(),
-        first.paths.identity().space(),
-        Uuid::from_bytes([99; 16]),
-    )
-    .unwrap();
-    for identity in [second.paths.identity(), other_incarnation] {
-        assert!(matches!(
-            directory.acquire(
-                identity,
-                SpaceStoreAdmissionClass::Ordinary,
-                directory_charge()
-            ),
-            Err(ResidentSpaceDirectoryError::Budget(
-                SpaceStoreBudgetError::Exhausted(SpaceStoreResource::ColdOpens)
-            ))
-        ));
-    }
-    assert_eq!(
-        directory.reserved(),
-        SpaceStoreCapacity::new(1, 1, CACHE as u64, 4)
-    );
-    assert!(directory
-        .complete_open(&first_attempt, fixture.open(&first))
-        .is_ok());
-    let second_attempt = directory_start(&mut directory, second.paths.identity());
-    assert!(directory
-        .complete_open(&second_attempt, fixture.open(&second))
-        .is_ok());
-    let ResidentSpaceAdmission::Use(first_use) = directory
-        .acquire(
-            first.paths.identity(),
-            SpaceStoreAdmissionClass::Ordinary,
-            directory_charge(),
-        )
-        .unwrap()
-    else {
-        panic!("resident")
-    };
-    let ResidentSpaceAdmission::Use(second_use) = directory
-        .acquire(
-            second.paths.identity(),
-            SpaceStoreAdmissionClass::Ordinary,
-            directory_charge(),
-        )
-        .unwrap()
-    else {
-        panic!("sibling resident")
-    };
-    assert_eq!(
-        first_use.read_active_creation(decision).unwrap(),
-        (true, first.expected.clone())
-    );
-    assert_eq!(
-        second_use.registry_read().unwrap(),
-        Some(second.expected.clone())
-    );
-    directory.begin_close(first.paths.identity()).unwrap();
-    assert!(matches!(
-        directory.poll_close(first.paths.identity()).unwrap(),
-        ResidentSpaceClose::Pending
-    ));
-    assert_eq!(
-        directory.reserved(),
-        SpaceStoreCapacity::new(2, 0, 2 * CACHE as u64, 8)
-    );
-    assert!(matches!(
-        directory.acquire(
-            first.paths.identity(),
-            SpaceStoreAdmissionClass::Recovery,
-            directory_charge()
-        ),
-        Err(ResidentSpaceDirectoryError::Budget(
-            SpaceStoreBudgetError::Closing
-        ))
-    ));
-    assert!(matches!(
-        directory.acquire(
-            other_incarnation,
-            SpaceStoreAdmissionClass::Ordinary,
-            directory_charge()
-        ),
-        Err(ResidentSpaceDirectoryError::Budget(
-            SpaceStoreBudgetError::Exhausted(SpaceStoreResource::Entries)
-        ))
-    ));
-    assert!(fixture.pin(&first).open_clean(cache()).is_err());
-    assert_eq!(
-        first_use.read_active_creation(decision).unwrap().1,
-        first.expected
-    );
-    drop(first_use);
-    let ResidentSpaceClose::Closed(closed) = directory.poll_close(first.paths.identity()).unwrap()
-    else {
-        panic!("operation released")
-    };
-    assert_eq!(closed.identity(), first.paths.identity());
-    assert_eq!(closed.file_identity(), fixture.pin(&first).file_identity());
-    assert_eq!(
-        directory.reserved(),
-        SpaceStoreCapacity::new(1, 0, CACHE as u64, 4)
-    );
-    let reopen = directory_start(&mut directory, first.paths.identity());
-    assert!(directory
-        .complete_open(&reopen, fixture.open(&first))
-        .is_ok());
-    directory.begin_close(first.paths.identity()).unwrap();
-    assert!(matches!(
-        directory.poll_close(first.paths.identity()).unwrap(),
-        ResidentSpaceClose::Closed(_)
-    ));
-    assert_eq!(second_use.registry_read().unwrap(), Some(second.expected));
-    directory.begin_close(second.paths.identity()).unwrap();
-    assert!(matches!(
-        directory.poll_close(second.paths.identity()).unwrap(),
-        ResidentSpaceClose::Pending
-    ));
-    drop(second_use);
-    assert!(matches!(
-        directory.poll_close(second.paths.identity()).unwrap(),
-        ResidentSpaceClose::Closed(_)
-    ));
-    assert_eq!(directory.reserved(), SpaceStoreCapacity::default());
-}
-
-#[test]
-fn directory_foreign_and_stale_completion_return_the_still_open_owner() {
-    let fixture = Fixture::new();
-    let published = fixture.publish(2);
-    let identity = published.paths.identity();
-    let mut first = directory(1, 1);
-    let mut second = directory(1, 1);
-    let foreign = directory_start(&mut first, identity);
-    let local = directory_start(&mut second, identity);
-    let refusal = second
-        .complete_open(&foreign, fixture.open(&published))
-        .unwrap_err();
-    let (error, resident) = refusal.into_parts();
-    assert!(matches!(
-        error,
-        ResidentSpaceDirectoryError::Budget(SpaceStoreBudgetError::StaleAttempt)
-    ));
-    assert_eq!(
-        second.reserved(),
-        SpaceStoreCapacity::new(1, 1, CACHE as u64, 4)
-    );
-    assert!(fixture.pin(&published).open_clean(cache()).is_err());
-    let operation = resident.try_acquire(identity).unwrap();
-    assert_eq!(
-        operation.registry_read().unwrap(),
-        Some(published.expected.clone())
-    );
-    drop(operation);
-    assert!(second.complete_open(&local, resident).is_ok());
-    assert!(first
-        .cleanup_failed_open(&foreign, || Ok::<(), ()>(()))
-        .is_ok());
-    second.begin_close(identity).unwrap();
-    assert!(matches!(
-        second.poll_close(identity).unwrap(),
-        ResidentSpaceClose::Closed(_)
-    ));
-    let newer = directory_start(&mut second, identity);
-    let refusal = second
-        .complete_open(&local, fixture.open(&published))
-        .unwrap_err();
-    let (error, resident) = refusal.into_parts();
-    assert!(matches!(
-        error,
-        ResidentSpaceDirectoryError::Budget(SpaceStoreBudgetError::StaleAttempt)
-    ));
-    assert_eq!(
-        second.reserved(),
-        SpaceStoreCapacity::new(1, 1, CACHE as u64, 4)
-    );
-    assert!(fixture.pin(&published).open_clean(cache()).is_err());
-    assert!(second.complete_open(&newer, resident).is_ok());
-    second.begin_close(identity).unwrap();
-    assert!(matches!(
-        second.poll_close(identity).unwrap(),
-        ResidentSpaceClose::Closed(_)
-    ));
-    assert_eq!(first.reserved(), SpaceStoreCapacity::default());
-    assert_eq!(second.reserved(), SpaceStoreCapacity::default());
-}
-
-#[test]
-fn directory_wrong_generation_returns_sibling_to_its_own_open_attempt() {
-    let fixture = Fixture::new();
-    let first = fixture.publish(2);
-    let second = fixture.publish(4);
-    let mut directory = directory(2, 2);
-    let first_attempt = directory_start(&mut directory, first.paths.identity());
-    let second_attempt = directory_start(&mut directory, second.paths.identity());
-    let refusal = directory
-        .complete_open(&first_attempt, fixture.open(&second))
-        .unwrap_err();
-    let (error, sibling) = refusal.into_parts();
-    assert!(matches!(
-        error,
-        ResidentSpaceDirectoryError::WrongGeneration
-    ));
-    assert_eq!(
-        directory.reserved(),
-        SpaceStoreCapacity::new(2, 2, 2 * CACHE as u64, 8)
-    );
-    let operation = sibling.try_acquire(second.paths.identity()).unwrap();
-    assert_eq!(
-        operation.registry_read().unwrap(),
-        Some(second.expected.clone())
-    );
-    drop(operation);
-    assert!(directory.complete_open(&second_attempt, sibling).is_ok());
-    assert!(directory
-        .complete_open(&first_attempt, fixture.open(&first))
-        .is_ok());
-    for (identity, expected) in [
-        (first.paths.identity(), first.expected),
-        (second.paths.identity(), second.expected),
-    ] {
-        let ResidentSpaceAdmission::Use(operation) = directory
-            .acquire(
-                identity,
-                SpaceStoreAdmissionClass::Ordinary,
-                directory_charge(),
-            )
-            .unwrap()
-        else {
-            panic!("resident")
-        };
-        assert_eq!(operation.registry_read().unwrap(), Some(expected));
-        drop(operation);
-        directory.begin_close(identity).unwrap();
-        assert!(matches!(
-            directory.poll_close(identity).unwrap(),
-            ResidentSpaceClose::Closed(_)
-        ));
-    }
-    assert_eq!(directory.reserved(), SpaceStoreCapacity::default());
-}
-
-#[test]
-fn directory_failed_open_retains_charge_and_cleanup_until_actual_partial_owner_close() {
-    use std::cell::Cell;
-    let fixture = Fixture::new();
-    let published = fixture.publish(2);
-    let sibling = fixture.publish(4);
-    let identity = published.paths.identity();
-    let mut directory = directory(2, 1);
-    let attempt = directory_start(&mut directory, identity);
-    // An open job failed after constructing a partial resource owner. Cleanup
-    // must finish releasing its real operation/engine before credit is returned.
-    let partial = fixture.open(&published);
-    let held = partial.try_acquire(identity).unwrap();
-    let draining = partial.begin_close();
-    let failed = directory
-        .cleanup_failed_open(&attempt, || draining.try_close().map(|_| ()))
-        .unwrap_err();
-    let FailedSpaceOpenCleanup::Cleanup(draining) = failed else {
-        panic!("accepted cleanup still pending")
-    };
-    assert_eq!(
-        directory.reserved(),
-        SpaceStoreCapacity::new(1, 1, CACHE as u64, 4)
-    );
-    assert!(matches!(
-        directory.acquire(
-            sibling.paths.identity(),
-            SpaceStoreAdmissionClass::Ordinary,
-            directory_charge()
-        ),
-        Err(ResidentSpaceDirectoryError::Budget(
-            SpaceStoreBudgetError::Exhausted(SpaceStoreResource::ColdOpens)
-        ))
-    ));
-    assert!(fixture.pin(&published).open_clean(cache()).is_err());
-    assert_eq!(
-        held.registry_read().unwrap(),
-        Some(published.expected.clone())
-    );
-    drop(held);
-    assert!(directory
-        .cleanup_failed_open(&attempt, || draining.try_close().map(|_| ()))
-        .is_ok());
-    assert_eq!(directory.reserved(), SpaceStoreCapacity::default());
-    let newer = directory_start(&mut directory, identity);
-    let partial = fixture.open(&published);
-    let called = Cell::new(false);
-    let called_ref = &called;
-    let cleanup = move || {
-        called_ref.set(true);
-        partial.begin_close().try_close().map(|_| ())
-    };
-    let refused = directory
-        .cleanup_failed_open(&attempt, cleanup)
-        .unwrap_err();
-    let FailedSpaceOpenCleanup::Refused { error, cleanup } = refused else {
-        panic!("stale cleanup")
-    };
-    assert_eq!(error, SpaceStoreBudgetError::StaleAttempt);
-    assert!(!called.get());
-    assert!(fixture.pin(&published).open_clean(cache()).is_err());
-    assert_eq!(
-        directory.reserved(),
-        SpaceStoreCapacity::new(1, 1, CACHE as u64, 4)
-    );
-    assert!(directory.cleanup_failed_open(&newer, cleanup).is_ok());
-    assert!(called.get());
-    assert_eq!(directory.reserved(), SpaceStoreCapacity::default());
-    assert!(fixture.pin(&published).open_clean(cache()).is_ok());
-}
-
-#[test]
-fn directory_refuses_incoming_reserved_budget_without_losing_the_owner_token() {
-    let fixture = Fixture::new();
-    let published = fixture.publish(2);
-    let mut budget = SpaceStoreBudget::new(
-        SpaceStoreCapacity::new(1, 1, CACHE as u64, 4),
-        SpaceStoreCapacity::default(),
-    )
-    .unwrap();
-    let SpaceStoreAdmission::Start(attempt) = budget
-        .admit(
-            published.paths.identity(),
-            SpaceStoreAdmissionClass::Ordinary,
-            directory_charge(),
-        )
-        .unwrap()
-    else {
-        panic!("opening")
-    };
-    let mut returned = match ResidentSpaceDirectory::new(budget) {
-        Err(budget) => budget,
-        Ok(_) => panic!("unowned prior reservation cannot be adopted"),
-    };
-    assert_eq!(
-        returned.reserved(),
-        SpaceStoreCapacity::new(1, 1, CACHE as u64, 4)
-    );
-    assert_eq!(returned.validate_open_attempt(&attempt), Ok(()));
-    returned.finish_failed_open_cleanup(&attempt).unwrap();
-    assert_eq!(returned.reserved(), SpaceStoreCapacity::default());
-}
-
 #[test]
 fn active_original_and_existing_decisions_return_current_owned_sibling_rows() {
     let mut fixture = Fixture::new();
@@ -6785,8 +5576,10 @@ fn active_original_and_existing_decisions_return_current_owned_sibling_rows() {
     let second_existing = fixture.decision(&second, [78; 16]);
     let resident = fixture.open(&first);
     let sibling = fixture.open(&second);
-    let operation = resident.try_acquire(first.paths.identity()).unwrap();
-    let other = sibling.try_acquire(second.paths.identity()).unwrap();
+    let operation_write = resident.try_write(first.paths.identity()).unwrap();
+    let operation = operation_write.resident();
+    let other_write = sibling.try_write(second.paths.identity()).unwrap();
+    let other = other_write.resident();
     let original = operation.read_active_creation(first_original).unwrap();
     assert_eq!(original, (true, first.expected.clone()));
     assert_eq!(original.1.created_at_unix_nanos, 2);
@@ -6823,9 +5616,9 @@ fn active_original_and_existing_decisions_return_current_owned_sibling_rows() {
         Ok(_) => panic!("counted read owns file"),
     };
     assert!(operation.read_active_creation(first_original).unwrap().0);
-    drop(operation);
+    drop(operation_write);
     assert!(pending.try_close().is_ok());
-    drop(other);
+    drop(other_write);
     assert!(sibling.begin_close().try_close().is_ok());
     assert_eq!(original.1.space_string, "updated-2"); // owned after real close
 }
@@ -6843,7 +5636,8 @@ fn active_generation_binding_and_inode_are_checked_before_missing_receipt() {
         // Pin with the original valid evidence, then supply the foreign/stale control snapshot.
         let resident = fixture.open(&first);
         let sibling = fixture.open(&second);
-        let operation = resident.try_acquire(first.paths.identity()).unwrap();
+        let operation_write = resident.try_write(first.paths.identity()).unwrap();
+        let operation = operation_write.resident();
         let result = operation.read_active_creation(wrong);
         match fault {
             0 => assert!(matches!(
@@ -6872,13 +5666,14 @@ fn active_generation_binding_and_inode_are_checked_before_missing_receipt() {
             )),
             _ => unreachable!(),
         }
-        let own = sibling.try_acquire(second.paths.identity()).unwrap();
+        let own_write = sibling.try_write(second.paths.identity()).unwrap();
+        let own = own_write.resident();
         assert_eq!(
             own.read_active_creation(sibling_decision).unwrap(),
             (true, second.expected)
         );
-        drop(operation);
-        drop(own);
+        drop(operation_write);
+        drop(own_write);
         assert!(resident.begin_close().try_close().is_ok());
         assert!(sibling.begin_close().try_close().is_ok());
     }
@@ -6893,7 +5688,8 @@ fn active_missing_malformed_or_mismatched_result_never_returns_foreign_row() {
         fixture.fault_records(&first, fault);
         let decision = fixture.decision(&first, [77; 16]);
         let resident = fixture.open(&first);
-        let operation = resident.try_acquire(first.paths.identity()).unwrap();
+        let operation_write = resident.try_write(first.paths.identity()).unwrap();
+        let operation = operation_write.resident();
         let result = operation.read_active_creation(decision);
         match fault {
             0 | 2 => assert!(matches!(
@@ -6931,14 +5727,15 @@ fn active_missing_malformed_or_mismatched_result_never_returns_foreign_row() {
             _ => unreachable!(),
         }
         let sibling = fixture.open(&second);
-        let own = sibling.try_acquire(second.paths.identity()).unwrap();
+        let own_write = sibling.try_write(second.paths.identity()).unwrap();
+        let own = own_write.resident();
         let sibling_decision = fixture.decision(&second, [77; 16]);
         assert_eq!(
             own.read_active_creation(sibling_decision).unwrap().1,
             second.expected
         );
-        drop(operation);
-        drop(own);
+        drop(operation_write);
+        drop(own_write);
         assert!(resident.begin_close().try_close().is_ok());
         assert!(sibling.begin_close().try_close().is_ok());
     }
@@ -6957,7 +5754,6 @@ fn changed_persisted_owner_is_refused_before_resident_installation() {
             NamespaceId::from(LOCAL_NAMESPACE),
             &fixture.catalog,
             cache(),
-            2
         ),
         Err(ResidentSpaceRecordsError::Records(
             SpaceRecordsError::OwnerStampMismatch
@@ -6972,8 +5768,10 @@ fn two_populated_siblings_read_only_their_exact_owned_registry_rows() {
     let second = fixture.publish(4);
     let resident = fixture.open(&first);
     let sibling = fixture.open(&second);
-    let first_use = resident.try_acquire(first.paths.identity()).unwrap();
-    let second_use = sibling.try_acquire(second.paths.identity()).unwrap();
+    let first_use_write = resident.try_write(first.paths.identity()).unwrap();
+    let first_use = first_use_write.resident();
+    let second_use_write = sibling.try_write(second.paths.identity()).unwrap();
+    let second_use = second_use_write.resident();
     let owned = first_use.registry_read().unwrap().unwrap();
     assert_eq!(owned, first.expected);
     assert_eq!(
@@ -6996,9 +5794,15 @@ fn two_populated_siblings_read_only_their_exact_owned_registry_rows() {
         .unwrap(),
     ] {
         assert!(matches!(
-            resident.try_acquire(foreign),
-            Err(ResidentSpaceRecordsError::Admission(
-                SpaceUsePermitError::WrongGeneration
+            resident.try_read(foreign),
+            Err(ResidentSpaceRecordsError::Access(
+                SpaceAccessError::WrongGeneration
+            ))
+        ));
+        assert!(matches!(
+            resident.try_write(foreign),
+            Err(ResidentSpaceRecordsError::Access(
+                SpaceAccessError::WrongGeneration
             ))
         ));
     }
@@ -7006,8 +5810,8 @@ fn two_populated_siblings_read_only_their_exact_owned_registry_rows() {
         second_use.registry_read().unwrap(),
         Some(second.expected.clone())
     );
-    drop(first_use);
-    drop(second_use);
+    drop(first_use_write);
+    drop(second_use_write);
     assert!(resident.begin_close().try_close().is_ok());
     assert!(sibling.begin_close().try_close().is_ok());
     assert_eq!(owned.space_string, first.expected.space_string); // no engine guard survives
@@ -7032,7 +5836,8 @@ fn held_use_keeps_file_and_budget_pending_then_close_allows_exact_reopen() {
     };
     let resident = fixture.open(&published);
     budget.mark_resident(&open).unwrap();
-    let pinned_use = resident.try_acquire(identity).unwrap();
+    let pinned_use_write = resident.try_write(identity).unwrap();
+    let pinned_use = pinned_use_write.resident();
     let close = budget.begin_close(identity).unwrap();
     let draining = resident.begin_close();
     assert_eq!(draining.identity(), identity);
@@ -7052,7 +5857,7 @@ fn held_use_keeps_file_and_budget_pending_then_close_allows_exact_reopen() {
         pinned_use.registry_read().unwrap(),
         Some(published.expected.clone())
     );
-    drop(pinned_use);
+    drop(pinned_use_write);
     let closed = match pending.try_close() {
         Ok(closed) => closed,
         Err(_) => panic!("all operations released"),
@@ -7065,9 +5870,10 @@ fn held_use_keeps_file_and_budget_pending_then_close_allows_exact_reopen() {
     budget.finish_close(&close).unwrap();
     assert_eq!(budget.reserved(), SpaceStoreCapacity::default());
     let reopened = fixture.open(&published);
-    let operation = reopened.try_acquire(identity).unwrap();
+    let operation_write = reopened.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     assert_eq!(operation.registry_read().unwrap(), Some(published.expected));
-    drop(operation);
+    drop(operation_write);
     assert!(reopened.begin_close().try_close().is_ok());
 }
 
@@ -7084,7 +5890,6 @@ fn foreign_locator_and_key_owner_refuse_without_affecting_sibling() {
                 NamespaceId::from(namespace),
                 &fixture.catalog,
                 cache(),
-                2
             ),
             Err(ResidentSpaceRecordsError::NamespaceLocatorMismatch)
         ));
@@ -7096,18 +5901,6 @@ fn foreign_locator_and_key_owner_refuse_without_affecting_sibling() {
             fixture.snapshot(second.paths.identity(), false)
         ),
         Err(SpaceRecordsError::WrongGeneration)
-    ));
-    assert!(matches!(
-        ResidentSpaceRecords::open(
-            fixture.pin(&first),
-            NamespaceId::from(LOCAL_NAMESPACE),
-            &fixture.catalog,
-            cache(),
-            0
-        ),
-        Err(ResidentSpaceRecordsError::Admission(
-            SpaceUsePermitError::InvalidCapacity
-        ))
     ));
     // Same UUID mapping on another shard root is still a foreign locator.
     let foreign_root = tempfile::tempdir().unwrap();
@@ -7127,13 +5920,13 @@ fn foreign_locator_and_key_owner_refuse_without_affecting_sibling() {
             NamespaceId::from(LOCAL_NAMESPACE),
             &foreign_catalog,
             cache(),
-            2,
         ),
         Err(ResidentSpaceRecordsError::NamespaceLocatorMismatch)
     ));
-    let operation = sibling.try_acquire(second.paths.identity()).unwrap();
+    let operation_write = sibling.try_write(second.paths.identity()).unwrap();
+    let operation = operation_write.resident();
     assert_eq!(operation.registry_read().unwrap(), Some(second.expected));
-    drop(operation);
+    drop(operation_write);
     assert!(sibling.begin_close().try_close().is_ok());
 }
 
@@ -7142,12 +5935,13 @@ fn dropping_close_observer_cannot_release_a_live_operation_file() {
     let fixture = Fixture::new();
     let published = fixture.publish(2);
     let resident = fixture.open(&published);
-    let first = resident.try_acquire(published.paths.identity()).unwrap();
-    let second = resident.try_acquire(published.paths.identity()).unwrap();
+    let first_write = resident.try_write(published.paths.identity()).unwrap();
+    let first = first_write.resident();
+    let second = resident.try_read(published.paths.identity()).unwrap();
     assert!(matches!(
-        resident.try_acquire(published.paths.identity()),
-        Err(ResidentSpaceRecordsError::Admission(
-            SpaceUsePermitError::AtCapacity
+        resident.try_write(published.paths.identity()),
+        Err(ResidentSpaceRecordsError::Access(
+            SpaceAccessError::WriterHeld
         ))
     ));
     drop(second);
@@ -7157,7 +5951,7 @@ fn dropping_close_observer_cannot_release_a_live_operation_file() {
         first.registry_read().unwrap(),
         Some(published.expected.clone())
     );
-    drop(first);
+    drop(first_write);
     let reopened = fixture.open(&published);
     assert!(reopened.begin_close().try_close().is_ok());
 }
@@ -7250,7 +6044,8 @@ fn exact_recall_graph_plan_edge_bound_refuses_with_and_without_metrics() {
     let identity = published.paths.identity();
     graph_fixture_with_peers(&fixture, &published, 3);
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     let query = RecallFixtureQuery {
         include_graph: true,
         limit: 8,
@@ -7284,14 +6079,15 @@ fn exact_recall_graph_fanout_comes_from_the_plan() {
     let identity = published.paths.identity();
     graph_fixture_with_peers(&fixture, &published, 2);
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     let query = RecallFixtureQuery {
         include_graph: true,
         graph_fanout: 1,
         limit: 8,
         ..RecallFixtureQuery::lexical("orchard")
     };
-    assert_recall_refusal(&operation, identity, query, recall_keys, |error| {
+    assert_recall_refusal(operation, identity, query, recall_keys, |error| {
         assert!(matches!(
             error,
             ResidentSpaceRecordsError::SearchBudget {
@@ -7305,7 +6101,7 @@ fn exact_recall_graph_fanout_comes_from_the_plan() {
         ..query
     };
     let metrics = wide
-        .execute(&operation, &wide.plan(identity), |_| true, recall_keys)
+        .execute(operation, &wide.plan(identity), |_| true, recall_keys)
         .unwrap()
         .into_parts()
         .1
@@ -7354,7 +6150,8 @@ fn overlay_recall_lists_pending_symmetric_edge_from_target() {
         ..RecallFixtureQuery::lexical("orchard")
     };
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     for (kind, weight, listed) in [
         (EdgeKind::SimilarTo, 0.6, true),
         (EdgeKind::Contradicts, -0.4, true),
@@ -7374,7 +6171,7 @@ fn overlay_recall_lists_pending_symmetric_edge_from_target() {
             .unwrap();
         inputs.overlay_link(anchor, kind, target, weight).unwrap();
         let hits = query
-            .execute_with_inputs(&operation, &query.plan(identity), inputs)
+            .execute_with_inputs(operation, &query.plan(identity), inputs)
             .unwrap();
         let (edges, total) = hit_edges(hits, target);
         if listed {
@@ -7401,10 +6198,11 @@ fn overlay_recall_pending_link_replaces_committed_edge() {
         ..RecallFixtureQuery::lexical("orchard")
     };
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     let edges_of_anchor = |inputs| {
         let hits = query
-            .execute_with_inputs(&operation, &query.plan(identity), inputs)
+            .execute_with_inputs(operation, &query.plan(identity), inputs)
             .unwrap();
         hit_edges(hits, anchor)
     };
@@ -7472,7 +6270,8 @@ fn overlay_recall_claims_drop_evidence_the_transaction_forgot() {
     );
     let plan = claim_plan(identity, CLAIM_SUBJECT, CLAIM_PREDICATE, false);
     let resident = fixture.open(&published);
-    let operation = resident.try_acquire(identity).unwrap();
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
     let read = |forgotten: &[u64]| {
         let mut inputs = RecallFixtureQuery::lexical("orchard").inputs();
         inputs.attach_txn_overlay();
@@ -7520,4 +6319,251 @@ fn overlay_recall_claims_drop_evidence_the_transaction_forgot() {
     assert_eq!(texts, ["value-0", "value-1"]);
     assert_eq!(cites.len(), 3);
     assert_eq!(dropped, 0);
+}
+
+const FRAME_RECALL_MODEL: u8 = 6;
+
+/// Seed rows sealed under the space payload key, one frame per group, so a
+/// group of several rows lands in a single multi-row frame.
+fn put_recall_vector_frames(
+    fixture: &Fixture,
+    published: &Published,
+    keys: &dyn SubjectDataKeys,
+    groups: &[Vec<(MemoryId, RecallVector)>],
+) {
+    use brain_metadata::{memory_vector_pointer_put, SealedUnder, VectorPointer};
+    use brain_storage::frames::pipeline::FrameAppender;
+    use brain_storage::frames::writer::FrameKey;
+
+    let (db, pin) = fixture.pin(published).open_clean_pinned(cache()).unwrap();
+    let scope = brain_metadata::RowScope::new(
+        NamespaceId::from(LOCAL_NAMESPACE),
+        published.paths.identity().space(),
+    );
+    let crypto = brain_metadata::FrameCrypto::new(scope, keys);
+    let key = FrameKey {
+        space: scope.space(),
+        subject: None,
+    };
+    let mut appender = FrameAppender::open(
+        pin.generation().frame_paths().unwrap(),
+        scope.space(),
+        "memory_embedding",
+    )
+    .unwrap();
+    let txn = db.write_txn().unwrap();
+    let mut placements = Vec::new();
+    for group in groups {
+        for (id, vector) in group {
+            let mut row = resident_memory_row(published, *id, FRAME_RECALL_MODEL);
+            row.text_size = 3;
+            txn.open_table(MEMORIES_TABLE)
+                .unwrap()
+                .insert(id.to_be_bytes(), &row)
+                .unwrap();
+            let keying = MemoryKeying::of_row(scope, &row).unwrap();
+            put_text_keyed(&txn, Some(keys), &keying, *id, b"row").unwrap();
+            placements.extend(appender.push(&crypto, key, id.raw(), *vector).unwrap());
+        }
+        placements.extend(appender.flush(&crypto).unwrap());
+    }
+    for placement in placements {
+        let pointer = VectorPointer::new(
+            placement.segment,
+            placement.frame_offset,
+            placement.row_index,
+            SealedUnder::Space,
+        )
+        .unwrap();
+        memory_vector_pointer_put(&txn, MemoryId::from_raw(placement.row_id), pointer).unwrap();
+    }
+    txn.commit().unwrap();
+    drop(db);
+    drop(pin);
+}
+
+/// Descriptors this process holds on anything under `dir`.
+fn descriptors_under(dir: &std::path::Path) -> usize {
+    let dir = fs::canonicalize(dir).unwrap();
+    fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|entry| fs::read_link(entry.unwrap().path()).ok())
+        .filter(|target| target.starts_with(&dir))
+        .count()
+}
+
+#[test]
+fn exact_recall_opens_each_segment_once_and_decodes_each_frame_once() {
+    const SINGLE_ROWS: u64 = 40;
+    const GROUPED_ROWS: u64 = 4;
+
+    let fixture = Fixture::new();
+    let published = fixture.publish_fresh(2);
+    let identity = published.paths.identity();
+    let keys = InMemoryEntityKeys::new([8; 32]);
+    let query_vector = recall_unit_vector();
+    let vector_for = |slot: u64| {
+        let mut vector = query_vector;
+        vector[1] = slot as f32 / 10.0;
+        vector
+    };
+    let mut groups: Vec<_> = (1..=SINGLE_ROWS)
+        .map(|slot| vec![(recall_id(slot), vector_for(slot))])
+        .collect();
+    groups.push(
+        (SINGLE_ROWS + 1..=SINGLE_ROWS + GROUPED_ROWS)
+            .map(|slot| (recall_id(slot), vector_for(slot)))
+            .collect(),
+    );
+    put_recall_vector_frames(&fixture, &published, &keys, &groups);
+    let frames = groups.len() as u64;
+    let seeded = SINGLE_ROWS + GROUPED_ROWS;
+
+    // The per-row read, which holds no segment handle, returns exactly what was written.
+    {
+        let (db, pin) = fixture.pin(&published).open_clean_pinned(cache()).unwrap();
+        let txn = db.read_txn().unwrap();
+        let table = txn.open_table(MEMORIES_TABLE).unwrap();
+        for slot in 1..=seeded {
+            let row = table
+                .get(recall_id(slot).to_be_bytes())
+                .unwrap()
+                .unwrap()
+                .value();
+            let read = read_generation_memory_frame(
+                pin.generation(),
+                &txn,
+                NamespaceId::from(LOCAL_NAMESPACE),
+                &row,
+                &keys,
+            )
+            .unwrap();
+            assert_eq!(read, Some(vector_for(slot)));
+        }
+    }
+
+    let cosine = |vector: &RecallVector| {
+        let dot: f32 = vector.iter().zip(&query_vector).map(|(a, b)| a * b).sum();
+        let norm: f32 = vector.iter().map(|value| value * value).sum::<f32>().sqrt();
+        dot / norm
+    };
+    let expected_order = |extra: Option<(MemoryId, RecallVector)>| {
+        let mut scored: Vec<_> = (1..=seeded)
+            .map(|slot| (recall_id(slot), cosine(&vector_for(slot))))
+            .chain(extra.map(|(id, vector)| (id, cosine(&vector))))
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        scored
+    };
+
+    let query = RecallFixtureQuery {
+        vector: Some(([FRAME_RECALL_MODEL; 16], &query_vector)),
+        limit: 50,
+        ..RecallFixtureQuery::lexical("")
+    };
+    let plan = query.plan(identity);
+    let resident = fixture.open(&published);
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
+    // Hits arrive in score order; the lane's candidates carry the scores.
+    let recall =
+        |operation: &ResidentSpaceUse, expected: &[(MemoryId, f32)]| -> (u64, u64, u64, u64) {
+            let (hits, metrics) = query
+                .execute(operation, &plan, |_| true, recall_keys)
+                .unwrap()
+                .into_parts();
+            let ids: Vec<_> = hits
+                .into_iter()
+                .map(|hit| hit.into_parts().0.memory_id())
+                .collect();
+            let expected_ids: Vec<_> = expected.iter().map(|(id, _)| *id).collect();
+            assert_eq!(ids, expected_ids);
+            let metrics = metrics.unwrap();
+            let lane = metrics.semantic().unwrap();
+            assert_eq!(lane.candidates().len(), expected.len());
+            for (candidate, (id, score)) in lane.candidates().iter().zip(expected) {
+                assert_eq!(candidate.id, RankedItemId::Memory(*id));
+                assert!((candidate.score - score).abs() < 1e-4);
+            }
+            (
+                lane.segment_opens(),
+                lane.frame_decodes(),
+                lane.cache_hits(),
+                lane.frame_opens(),
+            )
+        };
+
+    let expected = expected_order(None);
+    // Every frame decodes once; the three trailing rows of the grouped frame
+    // are served from it.
+    assert_eq!(
+        recall(operation, &expected),
+        (1, frames, GROUPED_ROWS - 1, seeded)
+    );
+    // The held descriptor serves the next RECALL without reopening.
+    assert_eq!(
+        recall(operation, &expected),
+        (0, frames, GROUPED_ROWS - 1, seeded)
+    );
+
+    // A row appended to the live segment is visible to the next RECALL, which
+    // extends its index over the held descriptor instead of reopening.
+    let appended = MemoryId::pack(LOCAL_NAMESPACE, 0, 1);
+    let payload = resident_encode_payload(identity, appended, &keys, "appended", [20; 32]);
+    operation
+        .commit_encode(published.active, Lsn(11), &payload, &keys)
+        .unwrap();
+    let expected = expected_order(Some((appended, RESIDENT_ENCODE_VECTOR)));
+    assert_eq!(expected.len() as u64, seeded + 1);
+    let (opens, decodes, hits, scored) = recall(operation, &expected);
+    assert_eq!(opens, 0);
+    assert_eq!(
+        (decodes, hits, scored),
+        (frames + 1, GROUPED_ROWS - 1, seeded + 1)
+    );
+}
+
+#[test]
+fn exact_recall_releases_segment_descriptors_when_the_resident_closes() {
+    let fixture = Fixture::new();
+    let published = fixture.publish_fresh(2);
+    let identity = published.paths.identity();
+    let keys = InMemoryEntityKeys::new([8; 32]);
+    let vector = recall_unit_vector();
+    let groups: Vec<_> = (1..=3)
+        .map(|slot| vec![(recall_id(slot), vector)])
+        .collect();
+    put_recall_vector_frames(&fixture, &published, &keys, &groups);
+    let query = RecallFixtureQuery {
+        vector: Some(([FRAME_RECALL_MODEL; 16], &vector)),
+        ..RecallFixtureQuery::lexical("")
+    };
+    let plan = query.plan(identity);
+    let vectors = published.paths.vectors();
+    assert_eq!(descriptors_under(&vectors), 0);
+
+    let resident = fixture.open(&published);
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
+    query
+        .execute(operation, &plan, |_| true, recall_keys)
+        .unwrap();
+    assert!(
+        descriptors_under(&vectors) > 0,
+        "the resident holds its segment"
+    );
+    drop(operation_write);
+    assert!(resident.begin_close().try_close().is_ok());
+    assert_eq!(descriptors_under(&vectors), 0);
+
+    let resident = fixture.open(&published);
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
+    query
+        .execute(operation, &plan, |_| true, recall_keys)
+        .unwrap();
+    assert!(descriptors_under(&vectors) > 0);
+    drop(operation_write);
+    drop(resident);
+    assert_eq!(descriptors_under(&vectors), 0);
 }

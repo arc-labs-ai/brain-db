@@ -6,7 +6,7 @@
 //! txn; commit is the caller's responsibility, which keeps multi-table
 //! atomicity in the substrate's single-writer-per-shard discipline.
 //!
-//! - [`crud`]: create / get + the shared invariant + index helpers.
+//! - [`crud`]: create / get + index helpers.
 //! - [`supersede`]: supersession chain mechanics.
 //! - [`tombstone`]: soft-delete (`tombstone`) and retract.
 //! - [`list`]: listing, the cell read, history-walk, the contested-cell
@@ -14,15 +14,20 @@
 //! - [`evidence`]: inline/overflow evidence packing and reclamation.
 //! - [`resolve`]: the truth ladder over a `(subject, predicate)` cell,
 //!   and the contest index a contested cell is read from.
+//! - `cell`: the write path into a cell — the verdict and the rows it
+//!   writes.
+//! - `row_write`: the row writes every statement mutation shares.
 //! - [`embed_queue`]: statements awaiting an embedding.
 //! - [`embed_text`]: the canonical text the Statement HNSW embeds.
 
+mod cell;
 pub mod crud;
 pub mod embed_queue;
 pub mod embed_text;
 pub mod evidence;
 pub mod list;
 pub mod resolve;
+mod row_write;
 pub mod supersede;
 pub mod tombstone;
 pub mod vector_frames;

@@ -1,28 +1,48 @@
-//! Durable lexical candidates under the pinned generation's derived directory.
+//! Lexical candidates read from the RECALL's own snapshot of the generation's
+//! postings tables.
 
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use brain_index::{tantivy_shard::tokenizer::lexical_terms, RankedItem};
-use redb::{
-    MultimapTableDefinition, ReadableDatabase, ReadableMultimapTable, ReadableTable,
-    ReadableTableMetadata, TableDefinition,
+use brain_index::{
+    tantivy_shard::tokenizer::{active_lexical_language, lexical_terms},
+    RankedItem,
+};
+use brain_metadata::{
+    lexical_key, verify_lexical_stamp, LexicalAnalyzer, LexicalAnalyzerStamp, LexicalPostingsError,
+    LexicalTermKey, PostingsReader,
 };
 
 use super::exact_recall::ranked;
+use brain_core::SpaceId;
+use redb::ReadableTableMetadata;
+
 use super::{
-    GenerationKeyError, MemoryId, MemoryMetadata, ResidentSpaceRecordsError, ResidentSpaceUse,
+    GenerationKeyError, MemoryMetadata, ResidentSpaceRecordsError, ResidentSpaceUse,
     SubjectDataKeys, SubjectId,
 };
-use crate::recall_limits::TEXT_BYTES;
 
-const COVERAGE: TableDefinition<(), [u8; 32]> = TableDefinition::new("coverage");
-const TERMS: MultimapTableDefinition<[u8; 32], [u8; 16]> =
-    MultimapTableDefinition::new("memory_terms");
-const REBUILD_ROWS: u64 = 131_072;
-const REBUILD_BYTES: u64 = 64 * 1024 * 1024;
-const REBUILD_INSERTS: u64 = 1_048_576;
 const LOOKUP_STEPS: u64 = 262_144;
+
+/// Version of the term analysis the postings are built under. A change to
+/// how `lexical_terms` splits or normalises text bumps it, and generations
+/// built under the old value refuse the lexical lane.
+pub const LEXICAL_TOKENIZER_VERSION: u32 = 1;
+
+/// The process's term analyzer, stamped with its language and tokenizer
+/// version.
+#[derive(Clone, Copy, Default)]
+pub struct ProcessLexicalAnalyzer;
+
+impl LexicalAnalyzer for ProcessLexicalAnalyzer {
+    fn stamp(&self) -> LexicalAnalyzerStamp {
+        LexicalAnalyzerStamp::new(active_lexical_language(), LEXICAL_TOKENIZER_VERSION)
+    }
+
+    fn terms(&self, text: &str, out: &mut Vec<String>) {
+        out.extend(lexical_terms(text));
+    }
+}
 
 #[derive(Default)]
 pub struct LexicalCounters {
@@ -123,115 +143,18 @@ impl ResidentSpaceUse {
         if terms.is_empty() {
             return Ok(Vec::new());
         }
-        let file = self
-            .records
-            .pin
-            .generation()
-            .open_recall_postings()
-            .map_err(index_error)?;
-        let index = redb::Database::builder()
-            .set_cache_size(4 * 1024 * 1024)
-            .create_with_backend(redb::backends::FileBackend::new(file))
-            .map_err(index_error)?;
         let rows = memories.len().map_err(ResidentSpaceRecordsError::from)?;
-        let epoch = self.postings_epoch(source, rows)?;
-        let covered = {
-            let txn = index.begin_read().map_err(index_error)?;
-            let result = match txn.open_table(COVERAGE) {
-                Ok(coverage) => coverage
-                    .get(())
-                    .map_err(index_error)?
-                    .is_some_and(|stamp| stamp.value() == epoch),
-                Err(redb::TableError::TableDoesNotExist(_)) => false,
-                Err(error) => return Err(index_error(error).into()),
-            };
-            result
+        let (key, postings) = match open_lexical_lane(
+            source,
+            rows,
+            keys,
+            self.records.namespace.raw(),
+            self.identity().space(),
+            &ProcessLexicalAnalyzer,
+        )? {
+            LexicalLane::Empty => return Ok(Vec::new()),
+            LexicalLane::Ready { key, postings } => (key, postings),
         };
-        if !covered {
-            checkpoint()?;
-            if rows > REBUILD_ROWS {
-                return Err(ResidentSpaceRecordsError::SearchBudget {
-                    resource: "postings source row",
-                    limit: REBUILD_ROWS,
-                }
-                .into());
-            }
-            let mut bytes_left = REBUILD_BYTES;
-            let mut inserts_left = REBUILD_INSERTS;
-            let write = index.begin_write().map_err(index_error)?;
-            write.delete_multimap_table(TERMS).map_err(index_error)?;
-            {
-                let mut postings = write.open_multimap_table(TERMS).map_err(index_error)?;
-                let mut last_key = None;
-                for entry in memories.iter().map_err(ResidentSpaceRecordsError::from)? {
-                    checkpoint()?;
-                    let (id, stored) = entry.map_err(ResidentSpaceRecordsError::from)?;
-                    if let Some(work) = counters.as_deref_mut() {
-                        work.source_rows = work.source_rows.saturating_add(1);
-                    }
-                    let id = MemoryId::from_be_bytes(id.value());
-                    let row = stored.value();
-                    self.check_search_row(id, &row)?;
-                    if !row.is_active() || row.text_size == 0 {
-                        continue;
-                    }
-                    if u64::from(row.text_size) > TEXT_BYTES {
-                        return Err(ResidentSpaceRecordsError::SearchBudget {
-                            resource: "text byte",
-                            limit: TEXT_BYTES,
-                        }
-                        .into());
-                    }
-                    charge(
-                        &mut bytes_left,
-                        u64::from(row.text_size),
-                        REBUILD_BYTES,
-                        "postings rebuild text byte",
-                    )?;
-                    let subject = row.subject();
-                    if last_key
-                        .as_ref()
-                        .is_none_or(|(previous, _)| *previous != subject)
-                    {
-                        last_key = Some((
-                            subject,
-                            keys(subject).map_err(ResidentSpaceRecordsError::from)?,
-                        ));
-                    }
-                    let (_, key) = last_key.as_ref().expect("key acquired above");
-                    checkpoint()?;
-                    let text = self.read_text(source, &row, key)?.unwrap_or_default();
-                    checkpoint()?;
-                    let tokens = lexical_terms(&text);
-                    checkpoint()?;
-                    let mut distinct = HashSet::new();
-                    for term in &tokens {
-                        checkpoint()?;
-                        if distinct.insert(term) {
-                            charge(
-                                &mut inserts_left,
-                                1,
-                                REBUILD_INSERTS,
-                                "postings rebuild insert",
-                            )?;
-                            postings
-                                .insert(term_key(term), id.to_be_bytes())
-                                .map_err(index_error)?;
-                        }
-                    }
-                }
-                write
-                    .open_table(COVERAGE)
-                    .map_err(index_error)?
-                    .insert((), epoch)
-                    .map_err(index_error)?;
-            }
-            checkpoint()?;
-            write.commit().map_err(index_error)?;
-        }
-
-        let txn = index.begin_read().map_err(index_error)?;
-        let postings = txn.open_multimap_table(TERMS).map_err(index_error)?;
         let mut matches = HashMap::new();
         let mut lookup_steps_left = LOOKUP_STEPS;
         for term in terms {
@@ -242,7 +165,10 @@ impl ResidentSpaceUse {
                 LOOKUP_STEPS,
                 "postings lookup step",
             )?;
-            for id in postings.get(term_key(term)).map_err(index_error)? {
+            for id in postings
+                .memories(&key.digest(term))
+                .map_err(ResidentSpaceRecordsError::from)?
+            {
                 checkpoint()?;
                 charge(
                     &mut lookup_steps_left,
@@ -250,7 +176,7 @@ impl ResidentSpaceUse {
                     LOOKUP_STEPS,
                     "postings lookup step",
                 )?;
-                let id = MemoryId::from_be_bytes(id.map_err(index_error)?.value());
+                let id = id.map_err(ResidentSpaceRecordsError::from)?;
                 if let Some(work) = counters.as_deref_mut() {
                     work.posting_entries = work.posting_entries.saturating_add(1);
                 }
@@ -282,29 +208,87 @@ impl ResidentSpaceUse {
         checkpoint()?;
         Ok(ranked_matches)
     }
+}
 
-    fn postings_epoch(
-        &self,
-        source: &redb::ReadTransaction,
-        rows: u64,
-    ) -> Result<[u8; 32], ResidentSpaceRecordsError> {
-        use brain_metadata::tables::next_lsn::NEXT_LSN_TABLE;
+/// What the lexical lane reads in one snapshot.
+enum LexicalLane {
+    /// The generation has no memories and no postings stamp: there is nothing to match.
+    Empty,
+    Ready {
+        key: LexicalTermKey,
+        postings: Box<PostingsReader>,
+    },
+}
 
-        let next_lsn = match source.open_table(NEXT_LSN_TABLE) {
-            Ok(table) => table.get(())?.map_or(0, |lsn| lsn.value()),
-            Err(redb::TableError::TableDoesNotExist(_)) => 0,
-            Err(error) => return Err(error.into()),
-        };
-        let identity = self.identity();
-        let mut epoch = blake3::Hasher::new_derive_key("brain recall lexical coverage");
-        epoch.update(identity.namespace().as_bytes());
-        epoch.update(identity.space().0.as_bytes());
-        epoch.update(identity.generation().as_bytes());
-        epoch.update(&next_lsn.to_le_bytes());
-        epoch.update(&rows.to_le_bytes());
-        epoch.update(brain_index::tantivy_shard::tokenizer::active_lexical_language().as_bytes());
-        Ok(*epoch.finalize().as_bytes())
+/// The generation's term key and postings in `source`. A generation with no
+/// postings stamp and no memory rows is [`LexicalLane::Empty`]. Refuses, with
+/// the lexical lane alone failing, when rows exist without a stamp, the stamp
+/// differs from `analyzer`, or the sealed term key does not open.
+fn open_lexical_lane<K: SubjectDataKeys>(
+    source: &redb::ReadTransaction,
+    memory_rows: u64,
+    keys: &mut impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    namespace_id: u32,
+    space: SpaceId,
+    analyzer: &dyn LexicalAnalyzer,
+) -> Result<LexicalLane, ResidentSpaceRecordsError> {
+    let stamp = analyzer.stamp();
+    match verify_lexical_stamp(source, &stamp) {
+        Ok(()) => {}
+        Err(LexicalPostingsError::StampAbsent) if memory_rows == 0 => {
+            return Ok(LexicalLane::Empty)
+        }
+        Err(error) => return Err(error.into()),
     }
+    let space_keys = keys(None).map_err(ResidentSpaceRecordsError::from)?;
+    let key = lexical_key(source, Some(&space_keys), namespace_id, space, &stamp)?;
+    Ok(LexicalLane::Ready {
+        key,
+        postings: Box::new(PostingsReader::open(source)?),
+    })
+}
+
+/// The sum of the document frequencies of `cue`'s distinct terms in `source`'s
+/// postings, read under the generation's term key: an upper bound on the memories
+/// the lexical lane matches. One key lookup per term; no posting is read. A cue
+/// with no terms sums to zero. `None` when the space key or the term key does not
+/// open, a refusal the lexical lane reports itself when it runs.
+pub fn cue_document_frequency<K: SubjectDataKeys>(
+    source: &redb::ReadTransaction,
+    cue: &str,
+    keys: impl FnOnce(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    namespace_id: u32,
+    space: SpaceId,
+) -> Result<Option<u64>, ResidentSpaceRecordsError> {
+    let analyzer = ProcessLexicalAnalyzer;
+    let mut analyzed = Vec::new();
+    analyzer.terms(cue, &mut analyzed);
+    let terms: HashSet<String> = analyzed.into_iter().collect();
+    if terms.is_empty() {
+        return Ok(Some(0));
+    }
+    let Ok(space_keys) = keys(None) else {
+        return Ok(None);
+    };
+    let key = match lexical_key(
+        source,
+        Some(&space_keys),
+        namespace_id,
+        space,
+        &analyzer.stamp(),
+    ) {
+        Ok(key) => key,
+        Err(LexicalPostingsError::Storage(cause)) => {
+            return Err(LexicalPostingsError::Storage(cause).into())
+        }
+        Err(_) => return Ok(None),
+    };
+    let postings = PostingsReader::open(source)?;
+    let mut sum = 0_u64;
+    for term in &terms {
+        sum = sum.saturating_add(postings.document_frequency(&key.digest(term))?);
+    }
+    Ok(Some(sum))
 }
 
 fn charge(
@@ -319,12 +303,280 @@ fn charge(
     Ok(())
 }
 
-fn term_key(term: &str) -> [u8; 32] {
-    *blake3::hash(term.as_bytes()).as_bytes()
+#[cfg(test)]
+mod lexical_lane_tests {
+    use brain_core::{MemoryId, ShardId};
+    use brain_metadata::{
+        ensure_lexical_key, insert_terms, InMemoryEntityKeys, LexicalAnalyzerStamp,
+        LexicalPostingsError,
+    };
+    use redb::ReadableDatabase;
+    use uuid::Uuid;
+
+    use super::*;
+
+    const NS: u32 = 7;
+
+    fn space() -> SpaceId {
+        SpaceId(Uuid::from_bytes([1; 16]))
+    }
+
+    fn db() -> (tempfile::TempDir, redb::Database) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = redb::Database::create(dir.path().join("records.redb")).expect("open");
+        (dir, db)
+    }
+
+    fn open(
+        db: &redb::Database,
+        rows: u64,
+        seed: u8,
+    ) -> Result<LexicalLane, ResidentSpaceRecordsError> {
+        let read = db.begin_read().expect("read");
+        let mut keys = |_: Option<SubjectId>| Ok(InMemoryEntityKeys::new([seed; 32]));
+        open_lexical_lane(&read, rows, &mut keys, NS, space(), &ProcessLexicalAnalyzer)
+    }
+
+    fn refusal(result: Result<LexicalLane, ResidentSpaceRecordsError>) -> LexicalPostingsError {
+        match result {
+            Err(ResidentSpaceRecordsError::LexicalPostings(error)) => error,
+            Err(other) => panic!("untyped refusal: {other}"),
+            Ok(_) => panic!("lane opened"),
+        }
+    }
+
+    #[test]
+    fn lexical_lane_refuses_without_stamp() {
+        let (_dir, db) = db();
+        assert_eq!(
+            refusal(open(&db, 1, 0x11)),
+            LexicalPostingsError::StampAbsent
+        );
+    }
+
+    #[test]
+    fn lexical_lane_refuses_rows_without_stamp() {
+        let (_dir, db) = db();
+        assert_eq!(
+            refusal(open(&db, 3, 0x11)),
+            LexicalPostingsError::StampAbsent
+        );
+    }
+
+    #[test]
+    fn lexical_lane_empty_generation_returns_no_hits() {
+        let (_dir, db) = db();
+        assert!(matches!(open(&db, 0, 0x11), Ok(LexicalLane::Empty)));
+    }
+
+    #[test]
+    fn lexical_lane_refuses_a_different_analyzer() {
+        let (_dir, db) = db();
+        let keys = InMemoryEntityKeys::new([0x11; 32]);
+        let write = db.begin_write().expect("write");
+        let other = LexicalAnalyzerStamp::new("other", LEXICAL_TOKENIZER_VERSION + 1);
+        ensure_lexical_key(&write, Some(&keys), NS, space(), &other).expect("mint");
+        write.commit().expect("commit");
+        assert!(matches!(
+            refusal(open(&db, 1, 0x11)),
+            LexicalPostingsError::StampMismatch { .. }
+        ));
+    }
+
+    #[test]
+    fn lexical_lane_refuses_when_the_term_key_does_not_open() {
+        let (_dir, db) = db();
+        let writer = InMemoryEntityKeys::new([0x11; 32]);
+        let write = db.begin_write().expect("write");
+        ensure_lexical_key(
+            &write,
+            Some(&writer),
+            NS,
+            space(),
+            &ProcessLexicalAnalyzer.stamp(),
+        )
+        .expect("mint");
+        write.commit().expect("commit");
+        assert_eq!(
+            refusal(open(&db, 1, 0x22)),
+            LexicalPostingsError::KeyUnreadable
+        );
+    }
+
+    #[test]
+    fn lexical_lane_reads_postings_filed_under_the_generation_key() {
+        let (_dir, db) = db();
+        let keys = InMemoryEntityKeys::new([0x11; 32]);
+        let write = db.begin_write().expect("write");
+        let key = ensure_lexical_key(
+            &write,
+            Some(&keys),
+            NS,
+            space(),
+            &ProcessLexicalAnalyzer.stamp(),
+        )
+        .expect("mint");
+        let id = MemoryId::pack(ShardId::from(1u16).into(), 1, 1);
+        insert_terms(&write, id, &[key.digest("cat")]).expect("file");
+        write.commit().expect("commit");
+
+        let Ok(LexicalLane::Ready {
+            key: lane_key,
+            postings,
+        }) = open(&db, 1, 0x11)
+        else {
+            panic!("lane not ready")
+        };
+        let found: Vec<_> = postings
+            .memories(&lane_key.digest("cat"))
+            .expect("lookup")
+            .collect::<Result<_, _>>()
+            .expect("ids");
+        assert_eq!(found, vec![id]);
+    }
 }
 
-fn index_error(error: impl std::fmt::Display) -> ResidentSpaceRecordsError {
-    ResidentSpaceRecordsError::SearchIndex(error.to_string())
+#[cfg(test)]
+mod document_frequency_tests {
+    use std::convert::identity;
+
+    use brain_core::{MemoryId, MemoryKind, NamespaceId, RequestId, SessionId, TrustTier};
+    use brain_metadata::tables::memory::MEMORIES_TABLE;
+    use brain_metadata::tables::next_lsn::NEXT_LSN_TABLE;
+    use brain_metadata::{ensure_lexical_key, insert_terms, InMemoryEntityKeys, MetadataDb};
+    use brain_storage::recovery::MetadataSink;
+    use brain_storage::wal::payload::{ForgetMode, ForgetPayload, ForgetReason, WalPayload};
+
+    use super::super::RecordsPhaseSnapshot;
+    use super::*;
+
+    const NAMESPACE: NamespaceId = NamespaceId(7);
+    const SEED: u8 = 0x11;
+
+    fn space() -> SpaceId {
+        SpaceId::from([8; 16])
+    }
+
+    fn memory(slot: u64) -> MemoryId {
+        MemoryId::pack(NAMESPACE.raw(), slot, 1)
+    }
+
+    /// `rows` memories; every one holds "common", only the first holds "alpha".
+    fn generation(rows: u64) -> (tempfile::TempDir, MetadataDb) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+        let keys = InMemoryEntityKeys::new([SEED; 32]);
+        let digests = |key: &LexicalTermKey, text: &str| {
+            let mut terms = Vec::new();
+            ProcessLexicalAnalyzer.terms(text, &mut terms);
+            terms
+                .iter()
+                .map(|term| key.digest(term))
+                .collect::<Vec<_>>()
+        };
+        let txn = db.write_txn().unwrap();
+        let key = ensure_lexical_key(
+            &txn,
+            Some(&keys),
+            NAMESPACE.raw(),
+            space(),
+            &ProcessLexicalAnalyzer.stamp(),
+        )
+        .unwrap();
+        {
+            let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
+            for slot in 1..=rows {
+                let id = memory(slot);
+                let row = MemoryMetadata::new_active(
+                    id,
+                    NAMESPACE,
+                    space(),
+                    SessionId(1),
+                    slot,
+                    1,
+                    None,
+                    TrustTier::Observed,
+                    MemoryKind::Episodic,
+                    [0; 16],
+                    0.5,
+                    0,
+                    1,
+                );
+                memories.insert(id.to_be_bytes(), &row).unwrap();
+            }
+        }
+        for slot in 1..=rows {
+            let text = if slot == 1 { "alpha common" } else { "common" };
+            insert_terms(&txn, memory(slot), &digests(&key, text)).unwrap();
+        }
+        txn.open_table(NEXT_LSN_TABLE)
+            .unwrap()
+            .insert((), 2)
+            .unwrap();
+        txn.commit().unwrap();
+        (dir, db)
+    }
+
+    fn estimate(db: &MetadataDb, cue: &str, seed: u8) -> Option<u64> {
+        RecordsPhaseSnapshot::read(db, identity, |snapshot| {
+            snapshot.stats_with(|txn| {
+                cue_document_frequency(
+                    txn,
+                    cue,
+                    |_| Ok(InMemoryEntityKeys::new([seed; 32])),
+                    NAMESPACE.raw(),
+                    space(),
+                )
+            })
+        })
+        .unwrap()
+        .lexical_postings()
+    }
+
+    fn without_cue(db: &MetadataDb) -> Option<u64> {
+        RecordsPhaseSnapshot::read(db, identity, |snapshot| snapshot.stats())
+            .unwrap()
+            .lexical_postings()
+    }
+
+    #[test]
+    fn lexical_estimate_is_the_cue_document_frequency() {
+        for rows in [3, 1_000] {
+            let (_dir, db) = generation(rows);
+            assert_eq!(without_cue(&db), Some(rows));
+            assert_eq!(estimate(&db, "alpha", SEED), Some(1));
+            assert_eq!(estimate(&db, "common", SEED), Some(rows));
+            assert_eq!(estimate(&db, "alpha common", SEED), Some(rows));
+            assert_eq!(estimate(&db, "zebra", SEED), Some(0));
+            assert_eq!(estimate(&db, "", SEED), Some(0));
+        }
+    }
+
+    #[test]
+    fn lexical_estimate_drops_after_forget() {
+        let (_dir, db) = generation(3);
+        assert_eq!(estimate(&db, "alpha", SEED), Some(1));
+        let lsn = RecordsPhaseSnapshot::read(&db, identity, |snapshot| snapshot.frontier())
+            .unwrap()
+            .next_lsn();
+        let forget = WalPayload::Forget(ForgetPayload {
+            memory_id: memory(1),
+            request_id: RequestId::from([3; 16]),
+            space_id: space(),
+            namespace_id: NAMESPACE,
+            mode: ForgetMode::Soft,
+            reason: ForgetReason::ClientRequest,
+        });
+        db.apply(lsn, lsn, &forget).unwrap();
+        assert_eq!(estimate(&db, "alpha", SEED), Some(0));
+        assert_eq!(estimate(&db, "common", SEED), Some(2));
+    }
+
+    #[test]
+    fn lexical_estimate_without_the_term_key_charges_every_row() {
+        let (_dir, db) = generation(3);
+        assert_eq!(estimate(&db, "alpha", 0x22), Some(3));
+    }
 }
 
 #[cfg(test)]

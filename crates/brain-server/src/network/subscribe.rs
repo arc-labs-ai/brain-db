@@ -706,10 +706,7 @@ async fn run_subscription_task(
                     &format!("subscribe replay error: {e}"),
                 );
                 let _ = frame_tx
-                    .send_async(crate::connection::OutgoingFrame {
-                        bytes: f.encode(),
-                        close_after: false,
-                    })
+                    .send_async(crate::connection::OutgoingFrame::new(f.encode()))
                     .await;
                 return;
             }
@@ -747,10 +744,7 @@ async fn run_subscription_task(
                                     "subscription event arrived out of WAL order; reconnect with a fresh from_lsn",
                                 );
                                 let _ = frame_tx
-                                    .send_async(crate::connection::OutgoingFrame {
-                                        bytes: f.encode(),
-                                        close_after: false,
-                                    })
+                                    .send_async(crate::connection::OutgoingFrame::new(f.encode()))
                                     .await;
                                 return;
                             }
@@ -782,10 +776,7 @@ async fn run_subscription_task(
                                      reconnect with a fresh from_lsn",
                                 );
                                 let _ = frame_tx
-                                    .send_async(crate::connection::OutgoingFrame {
-                                        bytes: f.encode(),
-                                        close_after: false,
-                                    })
+                                    .send_async(crate::connection::OutgoingFrame::new(f.encode()))
                                     .await;
                                 return;
                             }
@@ -795,10 +786,7 @@ async fn run_subscription_task(
                             highest_delivered = env.lsn;
                         }
                         if frame_tx
-                            .send_async(crate::connection::OutgoingFrame {
-                                bytes: frame.encode(),
-                                close_after: false,
-                            })
+                            .send_async(crate::connection::OutgoingFrame::new(frame.encode()))
                             .await
                             .is_err()
                         {
@@ -816,10 +804,7 @@ async fn run_subscription_task(
                             "subscription lagged; reconnect with a fresh from_lsn",
                         );
                         let _ = frame_tx
-                            .send_async(crate::connection::OutgoingFrame {
-                                bytes: f.encode(),
-                                close_after: false,
-                            })
+                            .send_async(crate::connection::OutgoingFrame::new(f.encode()))
                             .await;
                         return;
                     }
@@ -831,10 +816,7 @@ async fn run_subscription_task(
     // Final EOS frame on this subscription's stream.
     let eos = empty_subscription_event_frame(stream_id);
     let _ = frame_tx
-        .send_async(crate::connection::OutgoingFrame {
-            bytes: eos.encode(),
-            close_after: false,
-        })
+        .send_async(crate::connection::OutgoingFrame::new(eos.encode()))
         .await;
 }
 
@@ -926,10 +908,7 @@ async fn replay_wal_segment(
                     // pool, so this is fine. The async send variant
                     // requires a tokio context.
                     frame_tx
-                        .send(crate::connection::OutgoingFrame {
-                            bytes: frame.encode(),
-                            close_after: false,
-                        })
+                        .send(crate::connection::OutgoingFrame::new(frame.encode()))
                         .map_err(|_| "frame_tx dropped".to_string())?;
                     last = lsn;
                 }

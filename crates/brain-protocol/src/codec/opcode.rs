@@ -62,6 +62,10 @@ pub enum Opcode {
     MemoryListResp = 0x00A7,
     MemoryInspectReq = 0x0028,
     MemoryInspectResp = 0x00A8,
+    /// Recall feedback: the caller's verdicts on recalled memories. Writes,
+    /// so it needs the ENCODE permission bit.
+    MemoryFeedbackReq = 0x0029,
+    MemoryFeedbackResp = 0x00A9,
     EncodeVectorDirectReq = 0x002A,
     EncodeVectorDirectResp = 0x00AA,
 
@@ -294,6 +298,8 @@ impl Opcode {
             0x00A7 => Self::MemoryListResp,
             0x0028 => Self::MemoryInspectReq,
             0x00A8 => Self::MemoryInspectResp,
+            0x0029 => Self::MemoryFeedbackReq,
+            0x00A9 => Self::MemoryFeedbackResp,
             0x002A => Self::EncodeVectorDirectReq,
             0x00AA => Self::EncodeVectorDirectResp,
 
@@ -566,6 +572,8 @@ mod tests {
         (0x00A7, Opcode::MemoryListResp),
         (0x0028, Opcode::MemoryInspectReq),
         (0x00A8, Opcode::MemoryInspectResp),
+        (0x0029, Opcode::MemoryFeedbackReq),
+        (0x00A9, Opcode::MemoryFeedbackResp),
         (0x002A, Opcode::EncodeVectorDirectReq),
         (0x00AA, Opcode::EncodeVectorDirectResp),
         // Subscription

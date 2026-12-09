@@ -525,7 +525,9 @@ pub fn unmerge_entity(
 ///
 /// Every re-keyed cell is then re-resolved
 /// ([`crate::statement::cell_resettle`]), so a single-valued cell that now
-/// holds a claim of each entity keeps one current value or opens a contest.
+/// holds a claim of each entity keeps one current value or opens a contest,
+/// and a multi-valued cell keeps every distinct object current, ordering by
+/// tier only two claims naming one object.
 ///
 /// Refuses with [`MergeBound::Statements`], before writing anything, when
 /// more than [`MERGE_REROUTE_MAX_STATEMENTS`] statements reference `merged`.

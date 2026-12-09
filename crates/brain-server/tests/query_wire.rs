@@ -9,7 +9,6 @@
 #![cfg(target_os = "linux")]
 
 use std::num::NonZeroU64;
-use std::sync::Arc;
 
 use brain_core::SpaceId;
 use brain_metadata::api_keys::bits;
@@ -30,9 +29,12 @@ use tokio::net::TcpStream;
 
 use brain_server::config;
 
+mod support_derived;
 mod support_harness;
 
-use support_harness::{start, start_full_pipeline_in, start_with_real_keystore, Server};
+use support_harness::{
+    start, start_with_real_keystore, start_with_real_keystore_drain_disabled, Server,
+};
 
 const FLAG_EOS: u8 = 1 << 7;
 
@@ -119,6 +121,28 @@ async fn round_trip(
         Frame::new(req.opcode().as_u16(), FLAG_EOS, stream_id, req.encode()),
     )
     .await
+}
+
+/// Send `payload` as `opcode` on the next stream id and read its answer.
+/// Readers never wait on a writer and these tests stay inside the write
+/// lane's bounds, so no answer is Overloaded.
+async fn round_trip_admitted(
+    client: &mut TcpStream,
+    stream_ids: &mut impl Iterator<Item = u32>,
+    opcode: Opcode,
+    payload: Vec<u8>,
+) -> (u16, ResponseBody) {
+    let stream_id = stream_ids.next().expect("stream ids");
+    let frame = Frame::new(opcode.as_u16(), FLAG_EOS, stream_id, payload);
+    let response = round_trip_frame(client, frame).await;
+    if let ResponseBody::Error(error) = &response.1 {
+        assert_ne!(
+            error.code,
+            ErrorCodeWire::Overloaded as u16,
+            "{opcode:?} answered Overloaded: {error:?}"
+        );
+    }
+    response
 }
 
 async fn round_trip_frame(client: &mut TcpStream, request: Frame) -> (u16, ResponseBody) {
@@ -221,32 +245,63 @@ fn expect_error((opcode, body): (u16, ResponseBody), code: ErrorCodeWire) -> Err
     error
 }
 
-struct ForbiddenEmbedder;
-
-impl brain_embed::Dispatcher for ForbiddenEmbedder {
-    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
-        panic!("QUERY_EXPLAIN called the embedding provider");
+/// Every file under `root` with its bytes, by path.
+fn file_contents(
+    root: &std::path::Path,
+) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read generation directory") {
+            let path = entry.expect("generation directory entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let bytes = std::fs::read(&path).expect("read generation file");
+                files.insert(path, bytes);
+            }
+        }
     }
-
-    fn embed_batch<'a>(&'a self, _: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
-        panic!("QUERY_EXPLAIN called the batch embedding provider");
-    }
-
-    fn query_prefix(&self) -> &str {
-        ""
-    }
-
-    fn fingerprint(&self) -> [u8; 16] {
-        [0; 16]
-    }
+    files
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn query_explain_returns_plan_text_without_execution() {
     let data = tempfile::tempdir().expect("test data directory");
-    let (server, client) = start_active_space(data.path()).await;
+    prepare_namespace(data.path());
+    let server = start_with_real_keystore_drain_disabled(data.path()).await;
+    let mut client = connect(&server, &server.token).await;
+    create_space(&mut client).await;
     let space = SpaceId::from(server.default_space);
+    let encode = RequestBody::Encode(EncodeRequest {
+        text: "Orchard apples ripen in autumn".into(),
+        session_id: 73,
+        request_id: sample_request_id(),
+        txn_id: None,
+        occurred_at_unix_nanos: None,
+        act_as: None,
+        wait: WaitMode::Ack,
+        allow_duplicates: false,
+    });
+    let (opcode, body) = round_trip_admitted(
+        &mut client,
+        &mut (3..).step_by(2),
+        encode.opcode(),
+        encode.encode(),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::EncodeResp.as_u16(), "{body:?}");
     drop(client);
+    // No link work is left for the next boot to write into the generation.
+    let scratch = tempfile::tempdir().expect("scratch for store copies");
+    support_derived::wait_hint_cleared(
+        data.path(),
+        "test",
+        server.default_space,
+        brain_metadata::SpaceWork::Links,
+        scratch.path(),
+    )
+    .await;
     server.stop().await;
 
     let shard_root = data.path().join("0");
@@ -271,11 +326,10 @@ async fn query_explain_returns_plan_text_without_execution() {
         ));
         placement.intent().identity()
     };
-    let records = brain_storage::SpaceGenerationPaths::new(&shard_root, &paths, identity)
-        .expect("generation paths")
-        .records();
+    let generation = brain_storage::SpaceGenerationPaths::new(&shard_root, &paths, identity)
+        .expect("generation paths");
 
-    let server = start_full_pipeline_in(data.path(), Arc::new(ForbiddenEmbedder), None).await;
+    let server = start_with_real_keystore_drain_disabled(data.path()).await;
     let token = server.mint("test", space.0.into_bytes(), bits::RECALL);
     let mut client = connect(&server, &token).await;
     let (opcode, body) = round_trip(
@@ -289,16 +343,30 @@ async fn query_explain_returns_plan_text_without_execution() {
     .await;
     assert_eq!(opcode, Opcode::SpaceListResp.as_u16(), "{body:?}");
 
-    let withheld = records.with_extension("withheld");
-    std::fs::rename(&records, &withheld).expect("withhold active generation records");
+    let before = file_contents(generation.root());
+    assert!(before.contains_key(&generation.records()));
     let mut query = text_only_query("private-cue-explain-sentinel");
     query.limit = 0;
     query.session_filter = Some(vec![73]);
-    let (opcode, body) = round_trip(&mut client, 3, explain(query, None)).await;
-    assert_eq!(opcode, Opcode::QueryExplainResp.as_u16(), "{body:?}");
-    let ResponseBody::QueryExplain(response) = body else {
-        panic!("expected plan text, got {body:?}");
-    };
+    let mut stream_ids = (3..).step_by(2);
+    let mut explained = Vec::new();
+    for _ in 0..2 {
+        let request = explain(query.clone(), None);
+        let (opcode, body) = round_trip_admitted(
+            &mut client,
+            &mut stream_ids,
+            request.opcode(),
+            request.encode(),
+        )
+        .await;
+        assert_eq!(opcode, Opcode::QueryExplainResp.as_u16(), "{body:?}");
+        let ResponseBody::QueryExplain(response) = body else {
+            panic!("expected plan text, got {body:?}");
+        };
+        explained.push(response);
+    }
+    assert_eq!(explained[0], explained[1], "EXPLAIN is a pure read");
+    let response = explained.pop().expect("explained plan");
     let plan = response.plan_text;
     for expected in [
         "PhysicalPlan",
@@ -307,23 +375,33 @@ async fn query_explain_returns_plan_text_without_execution() {
             space_id = space.0,
             generation = identity.generation()
         ),
-        "effective_limit=50 cost=unknown",
+        "effective_limit=50 cost=",
         "Hydrate include_edges=false",
         "Limit limit=50",
         "Filter predicate=filtered",
         "Access strategy=GenerationPostings",
-        "estimate=unknown",
         "If embedding is available choice=estimated/deferred",
         "Access strategy=ExactVectorScan",
         "Fuse rrf_k=",
     ] {
         assert!(plan.contains(expected), "missing {expected:?} in {plan}");
     }
-    assert_eq!(response.estimated_cost_ms, 0.0);
+    assert!(!plan.contains("cost=unknown"), "{plan}");
+    assert!(response.estimated_cost_ms > 0.0, "{plan}");
+    let header_cost = format!(
+        "effective_limit=50 cost={:.3}ms",
+        response.estimated_cost_ms
+    );
+    assert!(
+        plan.contains(&header_cost),
+        "missing {header_cost:?} in {plan}"
+    );
     assert!(!plan.contains("private-cue-explain-sentinel"));
     assert!(!plan.contains("EXECUTION:"));
-    assert!(!records.exists(), "EXPLAIN recreated the records");
-    assert!(withheld.is_file());
+    assert!(
+        file_contents(generation.root()) == before,
+        "EXPLAIN changed the generation's files"
+    );
     drop(client);
     server.stop().await;
 }
@@ -393,20 +471,20 @@ async fn query_explain_plans_graph_lane_and_refuses_statement_filters() {
 
 async fn session_filter_round_trip(
     client: &mut TcpStream,
-    stream_id: u32,
+    stream_ids: &mut impl Iterator<Item = u32>,
     request: RequestBody,
     sessions: Option<&[u64]>,
 ) -> (u16, ResponseBody) {
     let opcode = request.opcode();
-    let frame = Frame::new(opcode.as_u16(), FLAG_EOS, stream_id, request.encode());
-    let decoded = RequestBody::decode(opcode, &frame.payload).expect("decode outgoing request");
+    let payload = request.encode();
+    let decoded = RequestBody::decode(opcode, &payload).expect("decode outgoing request");
     let encoded_sessions = match decoded {
         RequestBody::QueryExplain(request) => request.query.session_filter,
         RequestBody::Recall(request) => request.session_filter,
         other => panic!("unexpected request: {other:?}"),
     };
     assert_eq!(encoded_sessions.as_deref(), sessions, "outgoing {opcode:?}");
-    round_trip_frame(client, frame).await
+    round_trip_admitted(client, stream_ids, opcode, payload).await
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -419,19 +497,21 @@ async fn query_explain_and_recall_agree_on_session_filters() {
         (73, "Orchard apples ripen in autumn"),
         (74, "Orchard apples grow on trees"),
     ] {
-        let (opcode, body) = round_trip(
+        let encode = RequestBody::Encode(EncodeRequest {
+            text: text.into(),
+            session_id,
+            request_id: sample_request_id(),
+            txn_id: None,
+            occurred_at_unix_nanos: None,
+            act_as: None,
+            wait: WaitMode::Ack,
+            allow_duplicates: false,
+        });
+        let (opcode, body) = round_trip_admitted(
             &mut client,
-            stream_ids.next().unwrap(),
-            RequestBody::Encode(EncodeRequest {
-                text: text.into(),
-                session_id,
-                request_id: sample_request_id(),
-                txn_id: None,
-                occurred_at_unix_nanos: None,
-                act_as: None,
-                wait: WaitMode::Ack,
-                allow_duplicates: false,
-            }),
+            &mut stream_ids,
+            encode.opcode(),
+            encode.encode(),
         )
         .await;
         assert_eq!(opcode, Opcode::EncodeResp.as_u16(), "{body:?}");
@@ -474,16 +554,11 @@ async fn query_explain_and_recall_agree_on_session_filters() {
             resolved_cell: None,
             claims_cursor: Vec::new(),
         });
-        let explained = session_filter_round_trip(
-            &mut client,
-            stream_ids.next().unwrap(),
-            explain(query, None),
-            sessions,
-        )
-        .await;
-        let recalled =
-            session_filter_round_trip(&mut client, stream_ids.next().unwrap(), recall, sessions)
+        let explained =
+            session_filter_round_trip(&mut client, &mut stream_ids, explain(query, None), sessions)
                 .await;
+        let recalled =
+            session_filter_round_trip(&mut client, &mut stream_ids, recall, sessions).await;
 
         if cue.trim().is_empty() {
             let errors = [explained, recalled].map(|response| {

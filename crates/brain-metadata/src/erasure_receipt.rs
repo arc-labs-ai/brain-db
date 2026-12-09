@@ -104,7 +104,13 @@ pub struct NotReachedClass {
 pub const NOT_REACHED: [NotReachedClass; 33] = [
     NotReachedClass { class: "a memory's text, write-artifact bundle and embedding where the memory names no subject", covered_by: "the space-level payload key: a space purge destroys it, and no subject erasure can name it. Cover, not erasure" },
     NotReachedClass { class: "the aid vector tables", covered_by: "droppability. The rows live outside the row store and outside the snapshot set, and the file is dropped by phase 1, by a space purge, by FORGET, by slot reclaim and by statement retirement" },
-    NotReachedClass { class: "lexical term dictionaries and postings, and graph adjacency", covered_by: "rebuilt away by phase 2, and excluded from the snapshot set, so no backup of an index survives for a restore to resurrect" },
+    NotReachedClass {
+        class: "lexical term postings, and graph adjacency",
+        covered_by: "postings are keyed term digests stored in the records database, so they sit \
+            inside the snapshot set and a pre-erasure snapshot retains them: snapshot retention, \
+            and nothing else. FORGET removes them from the live store. Graph adjacency is rebuilt \
+            away by phase 2 and is excluded from the snapshot set",
+    },
     NotReachedClass {
         class: "the trigram index and entity vectors",
         covered_by: "in the live store, the trigram index is torn down with the last readable \
@@ -338,7 +344,7 @@ impl ErasureReceipt {
     }
 
     /// The domain-separated bytes signed by the engine. Every variable-length field is length-prefixed, so no two different receipts share an encoding.
-    pub(crate) fn signing_preimage(&self) -> Vec<u8> {
+    fn signing_preimage(&self) -> Vec<u8> {
         self.preimage()
     }
 
@@ -868,6 +874,27 @@ mod tests {
         // The LLM cache is no longer a hole: its values and its address are
         // sealed under, and keyed by, the subject's own data key.
         assert!(!text.contains("LLM cache"));
+    }
+    #[test]
+    fn not_reached_register_matches_receipt_stamp() {
+        let (_d, log, signer) = log();
+        let receipt = log
+            .append(draft(ReceiptKind::Phase1), &signer)
+            .unwrap()
+            .receipt;
+        let verifier = ReceiptSigner::verifier(&signer);
+        assert_eq!(log.verify_chain(&verifier).unwrap().0, 1);
+        assert_eq!(receipt.not_reached_count as usize, NOT_REACHED.len());
+        assert_eq!(receipt.not_reached_digest, not_reached_digest());
+        let postings = NOT_REACHED
+            .iter()
+            .find(|entry| entry.class.starts_with("lexical term postings"))
+            .unwrap();
+        assert!(postings.covered_by.contains("keyed term digests"));
+        assert!(postings.covered_by.contains("snapshot set"));
+        assert!(!postings
+            .covered_by
+            .contains("excluded from the snapshot set, so no backup"));
     }
     #[test]
     fn every_not_reached_entry_states_a_cover() {

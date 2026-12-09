@@ -14,7 +14,8 @@
 //! survive. A space with no key source refuses an entity write, which is
 //! the same state a purged space is in.
 
-use brain_core::{EntityId, MemoryId};
+use brain_core::EntityId;
+use brain_metadata::entity::duplicates::MergeProposalError;
 use brain_metadata::entity::merge::EntityMergeOpError;
 use brain_metadata::entity::ops::{
     entity_get_inside_wtxn, entity_mention_record, entity_put, entity_rename, entity_tombstone,
@@ -32,6 +33,7 @@ use redb::{ReadableTable, WriteTransaction};
 
 use super::ApplyError;
 use crate::error::mention_cap_reason;
+use crate::upsert_phase::{mention_from_upsert_phase, NO_CITING_MEMORY};
 use crate::write::{Phase, PhaseAck, TombstoneTarget, Write};
 
 /// Classifies entity mutations: a taken name is `NameTaken`, an unknown type is
@@ -67,7 +69,9 @@ fn entity_op_err(ctx: &'static str, e: EntityOpError) -> ApplyError {
             ApplyError::storage(ctx, &error)
         }
         E::MentionStorage(MentionStorageError::Table(error)) => ApplyError::storage(ctx, &error),
-        E::MentionStorage(_) | E::MentionIndexCorrupt => {
+        E::MergeProposal(MergeProposalError::Storage(error)) => ApplyError::storage(ctx, &error),
+        E::MergeProposal(MergeProposalError::Table(error)) => ApplyError::storage(ctx, &error),
+        E::MentionStorage(_) | E::MentionIndexCorrupt | E::MergeProposal(_) => {
             ApplyError::Invariant(format!("{ctx}: {e}"))
         }
         E::Key(_) | E::MergeRedirectCycle(_) => ApplyError::Metadata(format!("{ctx}: {e}")),
@@ -152,50 +156,6 @@ fn entity_scope_guard(
             detail: format!("{id:?}"),
         }),
     }
-}
-
-/// The memory a directly-asserted mention cites: none.
-///
-/// A wire `ENTITY_CREATE` / `ENTITY_UPDATE` / `ENTITY_RENAME` is a subject
-/// asserting a name, not a memory mentioning one. A `FORGET` enumerates
-/// mentions by memory id, so it never archives these — a name asserted
-/// directly survives forgetting any memory. An **erasure** still reaches
-/// them, because a mention is reached through its subject's data key and
-/// never through the memory it cites.
-pub(crate) const NO_CITING_MEMORY: MemoryId = MemoryId::from_raw(0);
-
-/// Build the mention a [`Phase::UpsertEntity`] records for a new entity, or return `None`
-/// for another phase. Nonempty attribute bytes set the initial value. An empty blob leaves
-/// attributes unchanged. Live apply and `EntityCreate` WAL replay use the same intent.
-pub(crate) fn mention_from_upsert_phase(phase: &Phase) -> Option<(EntityId, MentionWrite)> {
-    let Phase::UpsertEntity {
-        id,
-        ty: _,
-        subject,
-        session,
-        canonical,
-        attributes,
-        created_at_unix_nanos,
-    } = phase
-    else {
-        return None;
-    };
-    let bytes = attributes.as_bytes();
-    let payload = if bytes.is_empty() {
-        MentionPayload::named(canonical.clone())
-    } else {
-        MentionPayload::new(canonical.clone(), AttributeIntent::Set(bytes.to_vec()))
-    };
-    Some((
-        *id,
-        MentionWrite {
-            subject: *subject,
-            session: *session,
-            memory_id: NO_CITING_MEMORY,
-            recorded_at_unix_nanos: *created_at_unix_nanos,
-            payload,
-        },
-    ))
 }
 
 pub fn apply_upsert_entity(

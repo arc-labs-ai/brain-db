@@ -83,10 +83,9 @@ use brain_core::{MemoryId, SpaceId};
 use redb::{ReadableTable, TableDefinition};
 use zeroize::Zeroizing;
 
-use super::entity_mention::{
-    push_hex, MentionKeyError, RowAad, SubjectDataKeys, SubjectId, SPACE_KEYED,
-};
+use super::entity_mention::{MentionKeyError, RowAad, SubjectDataKeys, SubjectId};
 use super::memory_payload::MemoryPayload;
+use crate::row_aad::{push_hex, SPACE_KEYED};
 
 /// The `fingerprints` table. See module docs for key layout.
 pub const FINGERPRINTS_TABLE: TableDefinition<'static, [u8; 64], FingerprintEntry> =

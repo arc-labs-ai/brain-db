@@ -39,11 +39,14 @@ pub enum CacheConsumer {
     AidsPageCaches,
     /// Tenant LLM credential stores' page caches, one per opened namespace.
     LlmCredentialsPageCaches,
+    /// Every shard's resident spaces: each one's record page cache, segment
+    /// offset indexes, per-store state and warm vector indexes.
+    ResidentSpaces,
 }
 
 impl CacheConsumer {
     /// Every consumer, in ledger order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::DerivationInFlight,
         Self::MetadataPageCaches,
         Self::LlmResponsePageCaches,
@@ -53,6 +56,7 @@ impl CacheConsumer {
         Self::ErasureReceiptsPageCache,
         Self::AidsPageCaches,
         Self::LlmCredentialsPageCaches,
+        Self::ResidentSpaces,
     ];
 
     /// The consumer's stable snake-case name, as logs and errors spell it.
@@ -68,6 +72,7 @@ impl CacheConsumer {
             Self::ErasureReceiptsPageCache => "erasure_receipts_page_cache",
             Self::AidsPageCaches => "aids_page_caches",
             Self::LlmCredentialsPageCaches => "llm_credentials_page_caches",
+            Self::ResidentSpaces => "resident_spaces",
         }
     }
 
@@ -82,6 +87,7 @@ impl CacheConsumer {
             Self::ErasureReceiptsPageCache => 6,
             Self::AidsPageCaches => 7,
             Self::LlmCredentialsPageCaches => 8,
+            Self::ResidentSpaces => 9,
         }
     }
 }

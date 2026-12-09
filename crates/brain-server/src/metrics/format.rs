@@ -22,7 +22,7 @@ use super::process::ProcessSnapshot;
 use super::request::{RequestMetrics, OP_LABELS, STATUS_LABELS};
 use crate::config::Config;
 use crate::connection::ConnectionMetrics;
-use crate::shard::ShardHandle;
+use crate::shard::{RegistrySample, ShardHandle};
 
 /// Compile-time build identifiers exposed via `brain_build_info`.
 #[derive(Clone, Copy, Debug)]
@@ -65,6 +65,7 @@ pub async fn format(snap: &Snapshot<'_>) -> String {
     emit_hnsw_counts(&mut s, snap.shards).await;
     emit_storage_gauges(&mut s, snap.shards).await;
     emit_extraction_queue_gauges(&mut s, snap.shards).await;
+    emit_space_registry_metrics(&mut s, snap.shards).await;
     emit_request_metrics(&mut s, snap.request_metrics);
     emit_auto_edge_metrics(&mut s, snap.shards);
     emit_extractor_metrics(&mut s, snap.shards);
@@ -731,6 +732,203 @@ async fn emit_extraction_queue_gauges(out: &mut String, shards: &[ShardHandle]) 
                 warn!(shard_id, error = %e, "extraction_backlog failed");
             }
         }
+    }
+}
+
+/// Per-shard space registry families: slots by state, the residency
+/// ledger's reserved bytes, the deepest write lane, the registry's counters
+/// and its lane and retirement timings. Labels are `shard` plus a bounded
+/// enum (`state`, `cause`, `outcome`); no series names a space.
+///
+/// A shard that does not answer emits no rows rather than zeros.
+async fn emit_space_registry_metrics(out: &mut String, shards: &[ShardHandle]) {
+    let mut samples = Vec::with_capacity(shards.len());
+    for shard in shards {
+        let shard_id = shard.shard_id();
+        match shard.space_registry_sample().await {
+            Ok(sample) => samples.push((shard_id, sample)),
+            Err(e) => warn!(shard_id, error = %e, "space_registry_sample failed"),
+        }
+    }
+    render_space_registry_metrics(out, &samples);
+}
+
+fn render_space_registry_metrics(
+    out: &mut String,
+    samples: &[(brain_core::ShardId, RegistrySample)],
+) {
+    emit_header(
+        out,
+        "brain_space_slots",
+        "Space registry slots by state.",
+        "gauge",
+    );
+    for (shard_id, sample) in samples {
+        for (state, count) in sample.slots() {
+            let _ = writeln!(
+                out,
+                "brain_space_slots{{shard=\"{shard_id}\",state=\"{state}\"}} {count}"
+            );
+        }
+    }
+
+    emit_header(
+        out,
+        "brain_space_resident_reserved_bytes",
+        "Bytes the space residency ledger holds for resident and draining spaces.",
+        "gauge",
+    );
+    for (shard_id, sample) in samples {
+        let _ = writeln!(
+            out,
+            "brain_space_resident_reserved_bytes{{shard=\"{shard_id}\"}} {}",
+            sample.reserved_bytes()
+        );
+    }
+
+    emit_header(
+        out,
+        "brain_space_write_queue_depth_max",
+        "Admitted, unanswered jobs on the shard's deepest space write lane.",
+        "gauge",
+    );
+    for (shard_id, sample) in samples {
+        let _ = writeln!(
+            out,
+            "brain_space_write_queue_depth_max{{shard=\"{shard_id}\"}} {}",
+            sample.max_lane_depth()
+        );
+    }
+
+    emit_header(
+        out,
+        "brain_space_cold_opens_total",
+        "Spaces opened from cold into the registry.",
+        "counter",
+    );
+    for (shard_id, sample) in samples {
+        let _ = writeln!(
+            out,
+            "brain_space_cold_opens_total{{shard=\"{shard_id}\"}} {}",
+            sample.cold_opens()
+        );
+    }
+
+    emit_header(
+        out,
+        "brain_space_evictions_total",
+        "Idle spaces evicted from the registry to make room.",
+        "counter",
+    );
+    for (shard_id, sample) in samples {
+        let _ = writeln!(
+            out,
+            "brain_space_evictions_total{{shard=\"{shard_id}\"}} {}",
+            sample.evictions()
+        );
+    }
+
+    emit_header(
+        out,
+        "brain_space_slot_faults_total",
+        "Space slots faulted until restart replays them.",
+        "counter",
+    );
+    for (shard_id, sample) in samples {
+        let _ = writeln!(
+            out,
+            "brain_space_slot_faults_total{{shard=\"{shard_id}\"}} {}",
+            sample.slot_faults()
+        );
+    }
+
+    emit_header(
+        out,
+        "brain_space_write_backpressure_total",
+        "Space operations refused with backpressure, by cause.",
+        "counter",
+    );
+    for (shard_id, sample) in samples {
+        for (cause, count) in sample.backpressure() {
+            let _ = writeln!(
+                out,
+                "brain_space_write_backpressure_total{{shard=\"{shard_id}\",cause=\"{cause}\"}} {count}"
+            );
+        }
+    }
+
+    emit_header(
+        out,
+        "brain_space_retirements_total",
+        "Space retirements by SPACE_DELETE, by how they ended.",
+        "counter",
+    );
+    for (shard_id, sample) in samples {
+        for (outcome, count) in sample.retirements() {
+            let _ = writeln!(
+                out,
+                "brain_space_retirements_total{{shard=\"{shard_id}\",outcome=\"{outcome}\"}} {count}"
+            );
+        }
+    }
+
+    emit_header(
+        out,
+        "brain_space_write_wait_seconds",
+        "Seconds a space write lane job waited between admission and its start.",
+        "histogram",
+    );
+    for (shard_id, sample) in samples {
+        let inner = format!("shard=\"{shard_id}\"");
+        emit_worker_histogram(
+            out,
+            "brain_space_write_wait_seconds",
+            &inner,
+            sample.write_wait(),
+        );
+    }
+
+    emit_header(
+        out,
+        "brain_space_write_service_seconds",
+        "Seconds a space write lane job ran, from its start to its answer.",
+        "histogram",
+    );
+    for (shard_id, sample) in samples {
+        let inner = format!("shard=\"{shard_id}\"");
+        emit_worker_histogram(
+            out,
+            "brain_space_write_service_seconds",
+            &inner,
+            sample.write_service(),
+        );
+    }
+
+    emit_header(
+        out,
+        "brain_space_write_append_seconds",
+        "Seconds of one space write lane WAL append, fsync included.",
+        "histogram",
+    );
+    for (shard_id, sample) in samples {
+        let inner = format!("shard=\"{shard_id}\"");
+        emit_worker_histogram(
+            out,
+            "brain_space_write_append_seconds",
+            &inner,
+            sample.write_append(),
+        );
+    }
+
+    emit_header(
+        out,
+        "brain_space_retire_seconds",
+        "Seconds from a SPACE_DELETE's durable record to its space leaving the registry.",
+        "histogram",
+    );
+    for (shard_id, sample) in samples {
+        let inner = format!("shard=\"{shard_id}\"");
+        emit_worker_histogram(out, "brain_space_retire_seconds", &inner, sample.retire());
     }
 }
 
@@ -1918,16 +2116,15 @@ fn emit_request_metrics(out: &mut String, m: &RequestMetrics) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shard::ShardRequest;
+    use crate::shard::test_support::{detached_handle, ShardInbox};
     use brain_ops::{SubmitOutcome, WriteStage};
     use std::time::Duration;
 
     /// Build a handle whose writer family already carries one of
     /// everything the ack path records, so the exposition has real
     /// numbers to render rather than an all-zero skeleton.
-    fn shard_with_recorded_write() -> (ShardHandle, flume::Receiver<ShardRequest>) {
-        let (tx, rx) = flume::unbounded::<ShardRequest>();
-        let handle = ShardHandle::new_for_test(0, tx);
+    fn shard_with_recorded_write() -> (ShardHandle, ShardInbox) {
+        let (handle, inbox) = detached_handle(0);
         let m = handle.writer_metrics();
         m.record_idempotency(brain_ops::IdempotencyOutcome::Miss);
         m.record_submit("upsert_memory", SubmitOutcome::Ok, Duration::from_millis(3));
@@ -1943,15 +2140,14 @@ mod tests {
             .record(WriteStage::TantivyIndex, Duration::from_micros(3));
         m.stages()
             .record(WriteStage::RedbApply, Duration::from_micros(3_400));
-        // The receiver rides back out so the request channel stays
+        // The inbox rides back out so the request channel stays
         // connected for as long as the handle under test lives.
-        (handle, rx)
+        (handle, inbox)
     }
 
     #[test]
     fn confidence_sweep_family_renders_every_recorded_value() {
-        let (tx, _rx) = flume::unbounded::<ShardRequest>();
-        let handle = ShardHandle::new_for_test(0, tx);
+        let (handle, _inbox) = detached_handle(0);
         let m = handle.confidence_sweep_metrics();
         m.inc_cycles();
         m.add_rows_swept(9);
@@ -1979,8 +2175,8 @@ mod tests {
 
     #[test]
     fn an_llm_cache_handle_without_the_family_emits_only_headers() {
-        let (tx, _rx) = flume::unbounded::<ShardRequest>();
-        let shards = vec![ShardHandle::new_for_test(0, tx)];
+        let (handle, _inbox) = detached_handle(0);
+        let shards = vec![handle];
         let mut out = String::new();
         emit_llm_cache_sweep_metrics(&mut out, &shards);
 
@@ -2066,7 +2262,11 @@ mod tests {
                 [0; 16]
             }
         }
-        let cache = brain_embed::CueCache::new(4 * brain_embed::ENTRY_BYTES as u64).unwrap();
+        let cache = brain_embed::CueCache::new(
+            4 * brain_embed::ENTRY_BYTES as u64,
+            std::num::NonZeroUsize::MIN,
+        )
+        .unwrap();
         let tenant = cache.scoped("acme", std::sync::Arc::new(Byo));
         futures_lite::future::block_on(tenant.embed_query("cue")).unwrap();
         futures_lite::future::block_on(tenant.embed_query("cue")).unwrap();
@@ -2160,8 +2360,8 @@ mod tests {
 
     #[test]
     fn write_stage_series_are_emitted_before_any_write_lands() {
-        let (tx, _rx) = flume::unbounded::<ShardRequest>();
-        let shards = vec![ShardHandle::new_for_test(0, tx)];
+        let (handle, _inbox) = detached_handle(0);
+        let shards = vec![handle];
         let mut out = String::new();
         emit_write_stage_metrics(&mut out, &shards);
         for stage in brain_ops::WRITE_STAGE_LABELS {

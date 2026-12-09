@@ -235,6 +235,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    use crate::shard::snapshot_bundle::NewSnapshotManifest as _;
     use crate::shard::snapshot_manifest::FileDigest;
 
     fn write_bundle(dir: &Path, uuid: [u8; 16]) -> SnapshotManifest {

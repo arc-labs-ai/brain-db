@@ -99,6 +99,8 @@ use brain_storage::{NamespacePaths, NamespaceUuid};
 use parking_lot::{Mutex, RwLock};
 use zeroize::Zeroizing;
 
+use crate::erasure_access::DestructionSigner;
+
 /// The keystore scope the entity graph's key tree lives under, inside a
 /// namespace's own keystore.
 ///
@@ -298,12 +300,6 @@ impl NamespaceGenerationCustody {
         self.namespace
     }
 
-    /// Borrow the coupled owner without copying key material or opening a
-    /// second writer. The ring is the deployment-acquisition snapshot.
-    pub fn parts_mut(&mut self) -> (&mut GenerationKeystore<Arc<FileReplica>>, &KeyRing) {
-        (&mut self.keystore, &self.ring)
-    }
-
     /// Hand the sole keystore writer and the deployment ring to their shared
     /// owner.
     #[must_use]
@@ -322,6 +318,9 @@ impl NamespaceGenerationCustody {
 /// the same handles rather than a second writer onto the same files.
 #[derive(Clone)]
 struct OpenNamespace {
+    /// The concrete entity key tree behind `entity`, which tests destroy
+    /// subject keys through.
+    #[cfg(test)]
     erasure: Arc<KeystoreEntityKeys<Arc<FileReplica>>>,
     entity: Arc<dyn EntityKeys + Send + Sync>,
     space: Arc<dyn SpaceKeys + Send + Sync>,
@@ -553,33 +552,12 @@ impl KeystoreKeySources {
         })
     }
 
-    /// The same entity key tree used by the row store in `namespace`'s own
-    /// directory.
-    pub(crate) fn erasure_keys(
-        &self,
-        namespace: &NamespacePaths,
-    ) -> Result<Arc<KeystoreEntityKeys<Arc<FileReplica>>>, NamespaceKeyError> {
-        self.key_sources(namespace)?;
-        let address = namespace.uuid();
-        let opened = self.opened.lock();
-        opened
-            .get(&address)
-            .map(|keys| Arc::clone(&keys.erasure))
-            .ok_or_else(|| {
-                NamespaceKeyError::new(&address.to_string(), "namespace key tree is not open")
-            })
-    }
-
     /// The verifier a tenant checks this engine's destruction records and
     /// receipts against. Public by construction: it is the half of the
     /// signing key that is meant to travel.
     #[must_use]
     pub fn verifier(&self) -> LogVerifier {
         self.verifier
-    }
-
-    pub(crate) fn signer(&self) -> Result<LogSigner, LogError> {
-        LogSigner::from_seed(self.seed.as_ref())
     }
 
     /// The write-once replica one keystore's destruction log is replicated to.
@@ -680,10 +658,17 @@ impl KeystoreKeySources {
         }
 
         Ok(OpenNamespace {
+            #[cfg(test)]
             erasure: Arc::clone(&entity),
             entity: Arc::new(MintOnFirstWrite { inner: entity }),
             space,
         })
+    }
+}
+
+impl DestructionSigner for KeystoreKeySources {
+    fn signer(&self) -> Result<LogSigner, LogError> {
+        LogSigner::from_seed(self.seed.as_ref())
     }
 }
 
@@ -1100,24 +1085,40 @@ mod tests {
         .unwrap()
     }
 
+    /// A namespace's keystore writer and deployment ring, held by the test.
+    struct LocalCustody {
+        keystore: GenerationKeystore<Arc<FileReplica>>,
+        ring: Arc<KeyRing>,
+    }
+
+    impl LocalCustody {
+        fn new(custody: NamespaceGenerationCustody) -> Self {
+            let (_, keystore, ring) = custody.into_parts();
+            Self { keystore, ring }
+        }
+
+        fn root_keys(
+            &mut self,
+            identity: brain_storage::SpaceIdentity,
+        ) -> brain_metadata::GenerationRootKeys<'_, Arc<FileReplica>> {
+            brain_metadata::GenerationRootKeys::new(identity, &mut self.keystore, &self.ring)
+                .unwrap()
+        }
+    }
+
     fn generation_custody_mint(
-        owner: &mut NamespaceGenerationCustody,
+        owner: &mut LocalCustody,
         identity: brain_storage::SpaceIdentity,
     ) -> brain_metadata::GenerationKeySnapshot {
-        let (custody, ring) = owner.parts_mut();
-        brain_metadata::GenerationRootKeys::new(identity, custody, ring)
-            .unwrap()
-            .mint_root()
-            .unwrap()
+        owner.root_keys(identity).mint_root().unwrap()
     }
 
     fn generation_custody_live(
-        owner: &mut NamespaceGenerationCustody,
+        owner: &mut LocalCustody,
         expected: &brain_metadata::GenerationKeySnapshot,
     ) {
-        let (custody, ring) = owner.parts_mut();
-        let state = brain_metadata::GenerationRootKeys::new(expected.identity(), custody, ring)
-            .unwrap()
+        let state = owner
+            .root_keys(expected.identity())
             .probe_exact(expected.binding())
             .unwrap();
         let brain_metadata::GenerationKeyState::Live(actual) = state else {
@@ -1171,10 +1172,12 @@ mod tests {
         let first = d.namespace("first-shard", id);
         let sibling = d.namespace("sibling-shard", id);
         assert_ne!(first.uuid(), sibling.uuid());
-        let mut first_owner = sources.initialize_generation_custody(&first).unwrap();
-        let mut sibling_owner = sources.initialize_generation_custody(&sibling).unwrap();
+        let first_owner = sources.initialize_generation_custody(&first).unwrap();
+        let sibling_owner = sources.initialize_generation_custody(&sibling).unwrap();
         assert_eq!(first_owner.namespace(), first.uuid());
         assert_eq!(sibling_owner.namespace(), sibling.uuid());
+        let mut first_owner = LocalCustody::new(first_owner);
+        let mut sibling_owner = LocalCustody::new(sibling_owner);
         assert!(!first.spaces_keystore().exists()); // durable state begins at first root mint
         let first_root =
             generation_custody_mint(&mut first_owner, generation_custody_identity(&first));
@@ -1208,20 +1211,22 @@ mod tests {
                 .unwrap(),
             0
         );
-        let mut first_owner = reopened.open_generation_custody_existing(&first).unwrap();
-        let mut sibling_owner = reopened.open_generation_custody_existing(&sibling).unwrap();
+        let mut first_owner =
+            LocalCustody::new(reopened.open_generation_custody_existing(&first).unwrap());
+        let mut sibling_owner =
+            LocalCustody::new(reopened.open_generation_custody_existing(&sibling).unwrap());
         generation_custody_live(&mut first_owner, &first_root);
         generation_custody_live(&mut sibling_owner, &sibling_root);
-        let (custody, ring) = first_owner.parts_mut();
         assert!(matches!(
-            brain_metadata::GenerationRootKeys::new(sibling_root.identity(), custody, ring)
-                .unwrap()
+            first_owner
+                .root_keys(sibling_root.identity())
                 .lookup_existing()
                 .unwrap(),
             brain_metadata::GenerationKeyState::Absent
         ));
         let scope = brain_metadata::GenerationKeyScope::new(first_root.identity()).unwrap();
-        custody
+        first_owner
+            .keystore
             .destroy_root(&reopened.signer().unwrap(), scope.names(), NOW)
             .unwrap();
         drop(first_owner);
@@ -1257,16 +1262,17 @@ mod tests {
         );
         assert!(!first_replica.starts_with(first.root()));
         let sibling_files = generation_custody_tree(&sibling.keystore_dir());
-        let mut first_owner = reopened.open_generation_custody_existing(&first).unwrap();
-        let (custody, ring) = first_owner.parts_mut();
+        let mut first_owner =
+            LocalCustody::new(reopened.open_generation_custody_existing(&first).unwrap());
         assert!(matches!(
-            brain_metadata::GenerationRootKeys::new(first_root.identity(), custody, ring)
-                .unwrap()
+            first_owner
+                .root_keys(first_root.identity())
                 .probe_exact(first_root.binding())
                 .unwrap(),
             brain_metadata::GenerationKeyState::Destroyed(_)
         ));
-        let mut sibling_owner = reopened.open_generation_custody_existing(&sibling).unwrap();
+        let mut sibling_owner =
+            LocalCustody::new(reopened.open_generation_custody_existing(&sibling).unwrap());
         generation_custody_live(&mut sibling_owner, &sibling_root);
         assert_eq!(
             generation_custody_tree(&sibling.keystore_dir()),
@@ -1302,7 +1308,8 @@ mod tests {
             })
         ));
         assert_eq!(generation_custody_tree(d.dir.path()), before);
-        let mut owner = sources.initialize_generation_custody(&namespace).unwrap();
+        let mut owner =
+            LocalCustody::new(sources.initialize_generation_custody(&namespace).unwrap());
         let root = generation_custody_mint(&mut owner, generation_custody_identity(&namespace));
         drop(owner);
         let retained = d.dir.path().join("retained-owned-custody");
@@ -1325,7 +1332,8 @@ mod tests {
         let d = Deployment::new();
         let sources = d.sources();
         let namespace = d.namespace("shard", NamespaceId::from(1));
-        let mut owner = sources.initialize_generation_custody(&namespace).unwrap();
+        let mut owner =
+            LocalCustody::new(sources.initialize_generation_custody(&namespace).unwrap());
         generation_custody_mint(&mut owner, generation_custody_identity(&namespace));
         drop(owner);
         let before = generation_custody_tree(d.dir.path());
@@ -1366,7 +1374,8 @@ mod tests {
         let d = Deployment::new();
         let sources = d.sources();
         let namespace = d.namespace("shard", NamespaceId::from(1));
-        let mut owner = sources.initialize_generation_custody(&namespace).unwrap();
+        let mut owner =
+            LocalCustody::new(sources.initialize_generation_custody(&namespace).unwrap());
         generation_custody_mint(&mut owner, generation_custody_identity(&namespace));
         drop(owner);
         std::fs::write(namespace.spaces_keystore(), [0_u8]).unwrap();
@@ -1390,7 +1399,8 @@ mod tests {
         let d = Deployment::new();
         let sources = d.sources();
         let namespace = d.namespace("shard", NamespaceId::from(1));
-        let mut owner = sources.initialize_generation_custody(&namespace).unwrap();
+        let mut owner =
+            LocalCustody::new(sources.initialize_generation_custody(&namespace).unwrap());
         let root = generation_custody_mint(&mut owner, generation_custody_identity(&namespace));
         drop(owner);
         let kek_path = d.data_dir().join(brain_crypto::KEK_FILE_NAME);
@@ -1398,9 +1408,11 @@ mod tests {
         std::fs::rename(&kek_path, d.dir.path().join("retained-owned-kek")).unwrap();
         std::fs::rename(&seed_path, d.dir.path().join("retained-owned-seed")).unwrap();
         let before = generation_custody_tree(d.dir.path());
-        let mut reopened = sources
-            .open_generation_custody_existing(&namespace)
-            .unwrap();
+        let mut reopened = LocalCustody::new(
+            sources
+                .open_generation_custody_existing(&namespace)
+                .unwrap(),
+        );
         generation_custody_live(&mut reopened, &root);
         assert!(!kek_path.exists());
         assert!(!seed_path.exists());
@@ -1507,7 +1519,8 @@ mod tests {
             .expect("render")
             .expect("the entity is named");
         assert_eq!(rendered.canonical_name, "Priya Raman");
-        assert_eq!(rendered.mention_count, 1);
+        // The mention cites a memory with no stored row, which a mention count never admits.
+        assert_eq!(rendered.mention_count, 0);
     }
 
     /// A namespace's key material is INSIDE the namespace's own directory, at
@@ -2070,9 +2083,9 @@ mod tests {
             .expect("globex's first seal mints its own subject key");
 
         let signer = sources.signer().expect("signer");
-        sources
-            .erasure_keys(&acme_paths)
-            .expect("acme erasure keys")
+        sources.key_sources(&acme_paths).expect("acme key sources");
+        let acme_erasure = Arc::clone(&sources.opened.lock()[&acme_paths.uuid()].erasure);
+        acme_erasure
             .destroy_subject(&signer, subject(), 1_700_000_000_000)
             .expect("the erasure records its destruction");
 

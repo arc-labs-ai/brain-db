@@ -26,7 +26,7 @@ use crate::router::Router;
 /// with `http.response.status_code` recorded after the handler
 /// returns. Connection-level peer info comes from the parent
 /// `http.connection` span set up in the accept loop.
-pub(crate) async fn handle_request(
+pub async fn handle_request(
     router: Arc<Router<Incoming>>,
     request_timeout: Duration,
     req: http::Request<Incoming>,

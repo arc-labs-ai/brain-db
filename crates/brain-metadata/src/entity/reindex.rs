@@ -47,11 +47,11 @@ use redb::{ReadableTable, WriteTransaction};
 
 use brain_core::{EntityId, EntityTypeId};
 
-use super::lifecycle::mark_orphaned;
 use super::ops::{
-    entity_mention_views_inside_wtxn, entity_mentions_inside_wtxn, normalize_name,
-    read_entity_inside_wtxn, rendered_name_from, EntityOpError, MentionResidency,
+    entity_identity_get_inside_wtxn, entity_mention_views_inside_wtxn, entity_mentions_inside_wtxn,
+    normalize_name, rendered_name_from, EntityOpError, MentionResidency,
 };
+use super::wtxn_rows::mark_orphaned;
 use crate::db::MetadataDb;
 use crate::tables::entity::{
     flags, ByNameTagKey, EntityMetadata, ENTITIES_TABLE, ENTITY_ALIAS_TAGS_TABLE,
@@ -153,7 +153,7 @@ impl<'a> EntityTagReindex<'a> {
         let mut rewritten = 0usize;
 
         for id in ids {
-            let Some(row) = read_entity_inside_wtxn(wtxn, id)? else {
+            let Some(row) = entity_identity_get_inside_wtxn(wtxn, id)? else {
                 continue;
             };
             // A knowledge-base entity and an already-orphaned row carry

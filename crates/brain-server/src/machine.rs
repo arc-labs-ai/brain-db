@@ -221,6 +221,26 @@ pub fn locked_memory_limit_bytes() -> Option<u64> {
     }
 }
 
+/// The soft limit on open file descriptors for this process, or `None` if the
+/// machine would not say.
+///
+/// Read once at boot and passed to [`probe`]: every descriptor budget the
+/// resolver derives is a share of it, and a process whose limit is raised
+/// while it runs keeps the budgets it booted with. Read through `getrlimit` on
+/// every unix target, so a native macOS run is sized against its own limit
+/// rather than the default.
+#[must_use]
+pub fn fd_soft_limit() -> Option<usize> {
+    #[cfg(unix)]
+    {
+        rlimit::open_files_soft_limit()
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 /// Derivation's share of a given ceiling, before the floor.
 ///
 /// The floor on
@@ -345,6 +365,7 @@ impl BootMemory {
             embedding_cache_bytes = budget.reserved_by(C::EmbeddingCache),
             api_keys_page_cache_bytes = budget.reserved_by(C::ApiKeysPageCache),
             erasure_receipts_page_cache_bytes = budget.reserved_by(C::ErasureReceiptsPageCache),
+            resident_spaces_bytes = budget.reserved_by(C::ResidentSpaces),
             aids_page_cache_bytes_per_store = AIDS_STORE_CACHE_BYTES,
             llm_credentials_page_cache_bytes_per_store = LLM_CREDENTIALS_STORE_CACHE_BYTES,
             "memory budget reserved"
@@ -364,8 +385,9 @@ pub const LLM_CREDENTIALS_STORE_CACHE_BYTES: u64 =
 ///
 /// The consumers are the derivation budget, every shard's metadata and LLM
 /// response page caches, every lexical writer heap, the embedding cache, the
-/// API key store and the erasure receipt chain (open for one append at a
-/// time). The per-namespace aid and credential stores are not reserved: how
+/// API key store, the erasure receipt chain (open for one append at a time)
+/// and every shard's resident spaces at the most its registry keeps. The
+/// per-namespace aid and credential stores are not reserved: how
 /// many are open follows the namespaces the shards serve, which nothing bounds
 /// yet, so the boot summary reports each store's cache size instead.
 ///
@@ -405,6 +427,10 @@ pub fn reserve_boot_memory(
             C::ErasureReceiptsPageCache,
             brain_metadata::erasure_receipt::ReceiptLog::CACHE_BYTES as u64,
         ),
+        (
+            C::ResidentSpaces,
+            resident_space_bytes_per_shard(bounds).saturating_mul(shards),
+        ),
     ];
     let budget = brain_core::MemoryBudget::from_sensed(available_bytes);
     let grants = consumers
@@ -414,14 +440,31 @@ pub fn reserve_boot_memory(
     Ok(BootMemory { budget, grants })
 }
 
+/// Bytes one shard's resident spaces hold at most: as many spaces as its
+/// registry keeps, each charged its record page cache, segment offset
+/// indexes, per-store state and warm vector indexes.
+#[must_use]
+pub fn resident_space_bytes_per_shard(bounds: &brain_core::bounds::MachineBounds) -> u64 {
+    let registry = brain_core::bounds::space_registry_bounds(bounds, bounds.requests_per_shard);
+    let per_space = registry
+        .slot_charge_bytes()
+        .saturating_add(registry.slot_store().warm_vector_bytes());
+    per_space.saturating_mul(u64::try_from(registry.max_resident()).unwrap_or(u64::MAX))
+}
+
 /// What the sizing resolver reads about this machine.
 ///
 /// One reading of each fact, taken before anything derived from it is
 /// installed. The memory cascade is the sensor's own — a cgroup v2 limit, then
 /// a cgroup v1 limit, then what the host reports available, whichever binds
-/// first — so no caller senses memory a second time.
+/// first — so no caller senses memory a second time. The descriptor limit is
+/// the [`fd_soft_limit`] reading taken at the same moment.
 #[must_use]
-pub fn probe(available_bytes: Option<u64>, shards: usize) -> brain_core::bounds::Probe {
+pub fn probe(
+    available_bytes: Option<u64>,
+    fd_soft_limit: Option<usize>,
+    shards: usize,
+) -> brain_core::bounds::Probe {
     brain_core::bounds::Probe {
         cores: std::thread::available_parallelism()
             .ok()
@@ -431,8 +474,8 @@ pub fn probe(available_bytes: Option<u64>, shards: usize) -> brain_core::bounds:
         metadata_cache_share_bytes: metadata_cache_share_for(available_bytes),
         llm_cache_share_bytes: llm_cache_share_for(available_bytes),
         text_writer_heap_share_bytes: text_writer_heap_share_for(available_bytes),
-        space_graph_share_bytes: space_graph_share_for(available_bytes),
         space_records_cache_share_bytes: None,
+        fd_soft_limit,
         shards,
         blocking_pool_width: SHARD_BLOCKING_THREADS,
         text_writers_per_shard: brain_core::bounds::TEXT_WRITERS_PER_SHARD,
@@ -529,6 +572,49 @@ pub fn model_thread_width_for(cores: Option<usize>, shards: usize) -> usize {
         .max(1)
 }
 
+/// Process resource limits read through `getrlimit(2)`.
+#[cfg(unix)]
+mod rlimit {
+    /// The soft open-files limit of this process. An unlimited or oversized
+    /// limit reads as the largest count a `usize` holds; a refused call reads
+    /// as `None`.
+    pub fn open_files_soft_limit() -> Option<usize> {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `limit` is a live, writable `struct rlimit` for the whole
+        // call, and `getrlimit` writes only that struct.
+        let status = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+        if status != 0 {
+            return None;
+        }
+        Some(usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn getrlimit_reads_the_limit_the_shell_reports() {
+            let limit = open_files_soft_limit().expect("every unix reports RLIMIT_NOFILE");
+            assert_eq!(crate::machine::fd_soft_limit(), Some(limit));
+            assert!(limit > 0, "a process with no descriptors could not run");
+            let shell = std::process::Command::new("sh")
+                .args(["-c", "ulimit -n"])
+                .output()
+                .expect("sh runs");
+            let reported = String::from_utf8(shell.stdout).expect("utf-8");
+            let expected = match reported.trim() {
+                "unlimited" => usize::MAX,
+                count => count.parse::<usize>().expect("a count"),
+            };
+            assert_eq!(limit, expected);
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::fs;
@@ -578,12 +664,12 @@ mod linux {
     }
 
     /// The ceiling this machine imposes, as the public sensor reports it.
-    pub(super) fn sense() -> Option<u64> {
+    pub fn sense() -> Option<u64> {
         sense_at(Path::new(CGROUP_ROOT), Path::new(PROC_ROOT))
     }
 
     /// The soft locked-memory limit published for this process by Linux.
-    pub(super) fn locked_memory_limit_bytes() -> Option<u64> {
+    pub fn locked_memory_limit_bytes() -> Option<u64> {
         locked_memory_limit_at(Path::new(PROC_ROOT).join("self/limits").as_path())
     }
 
@@ -596,10 +682,21 @@ mod linux {
 
     /// Parse the soft `Max locked memory` value from `/proc/self/limits`.
     fn parse_locked_memory_limit(limits: &str) -> Option<u64> {
+        parse_soft_limit(limits, &["locked", "memory"])
+    }
+
+    /// The soft column of the `Max <name>` row, with `unlimited` as
+    /// `u64::MAX`.
+    fn parse_soft_limit(limits: &str, name: &[&str]) -> Option<u64> {
         limits.lines().find_map(|line| {
             let mut fields = line.split_whitespace();
-            if fields.next()? != "Max" || fields.next()? != "locked" || fields.next()? != "memory" {
+            if fields.next()? != "Max" {
                 return None;
+            }
+            for word in name {
+                if fields.next()? != *word {
+                    return None;
+                }
             }
             match fields.next()? {
                 "unlimited" => Some(u64::MAX),
@@ -1077,7 +1174,7 @@ mod tests {
 
     fn resolved(available: Option<u64>, shards: usize) -> brain_core::bounds::MachineBounds {
         brain_core::bounds::resolve(
-            &probe(available, shards),
+            &probe(available, None, shards),
             &brain_core::bounds::Overrides::default(),
         )
     }
@@ -1128,7 +1225,7 @@ mod tests {
     /// the resolved table cannot see and nothing reports.
     #[test]
     fn every_share_this_sensor_computes_reaches_the_probe() {
-        let p = probe(Some(8 * GIB), 9);
+        let p = probe(Some(8 * GIB), Some(4096), 9);
         assert_eq!(
             p.derivation_share_bytes,
             derivation_share_for(Some(8 * GIB))
@@ -1143,14 +1240,37 @@ mod tests {
             text_writer_heap_share_for(Some(8 * GIB))
         );
         assert_eq!(
-            p.space_graph_share_bytes,
-            space_graph_share_for(Some(8 * GIB))
-        );
-        assert_eq!(
             p.text_writers_per_shard,
             brain_core::bounds::TEXT_WRITERS_PER_SHARD
         );
         assert_eq!(p.blocking_pool_width, SHARD_BLOCKING_THREADS);
+        assert_eq!(p.fd_soft_limit, Some(4096));
+    }
+
+    /// The descriptor limit sensed at boot is the one the segment-handle share
+    /// is a fraction of, and a machine that reports none is sized against the
+    /// default limit.
+    #[test]
+    fn the_sensed_descriptor_limit_sizes_the_segment_handle_share() {
+        let resolve = |fds| {
+            brain_core::bounds::resolve(
+                &probe(Some(8 * GIB), fds, 2),
+                &brain_core::bounds::Overrides::default(),
+            )
+        };
+        let raised = resolve(Some(65_536));
+        assert_eq!(raised.fd_soft_limit, Some(65_536));
+        assert_eq!(
+            raised.segment_handle_fd_share,
+            (65_536 - raised.fd_reserve) / brain_core::bounds::SEGMENT_HANDLE_FD_DIVISOR
+        );
+        let unsensed = resolve(None);
+        assert_eq!(unsensed.fd_soft_limit, None);
+        assert_eq!(
+            unsensed.segment_handle_fd_share,
+            resolve(Some(brain_core::bounds::DEFAULT_FD_SOFT_LIMIT)).segment_handle_fd_share
+        );
+        assert!(raised.segment_handle_fd_share > unsensed.segment_handle_fd_share);
     }
 
     #[test]
@@ -1219,7 +1339,7 @@ mod tests {
     /// idle per shard.
     #[test]
     fn the_probe_reports_the_pool_width_the_executors_are_built_with() {
-        let p = probe(available_memory_bytes(), 7);
+        let p = probe(available_memory_bytes(), fd_soft_limit(), 7);
         assert_eq!(p.shards, 7);
         assert_eq!(p.blocking_pool_width, SHARD_BLOCKING_THREADS);
         assert_eq!(p.available_memory_bytes, p.available_memory_bytes);
@@ -1237,7 +1357,7 @@ mod tests {
     fn the_resolved_table_for_this_host_is_consistent() {
         for shards in [1usize, 2, 9, 64] {
             let bounds = brain_core::bounds::resolve(
-                &probe(available_memory_bytes(), shards),
+                &probe(available_memory_bytes(), fd_soft_limit(), shards),
                 &brain_core::bounds::Overrides::default(),
             );
             brain_core::bounds::check(&bounds)
@@ -1368,13 +1488,16 @@ mod tests {
         assert_eq!(boot.granted(C::AidsPageCaches), 0, "never reserved at boot");
     }
 
+    /// Every consumer's share and floor fits the machine with room for one
+    /// namespace's aid and credential stores per shard. Sixteen shards' floors
+    /// (writer heaps and resident spaces) fill all but a few MiB of one GiB,
+    /// so that shape is checked on two.
     #[test]
     fn the_shares_together_fit_inside_the_machine() {
         use brain_core::CacheConsumer as C;
-        let gib = 1024 * 1024 * 1024;
         let writers_per_shard = u64::try_from(brain_core::bounds::TEXT_WRITERS_PER_SHARD)
             .expect("a plausible writer count");
-        for shards in [1_u64, 2, 4, 9, 16] {
+        for (gib, shards) in [(GIB, 1_u64), (GIB, 2), (GIB, 4), (GIB, 9), (2 * GIB, 16)] {
             let count = usize::try_from(shards).expect("a plausible shard count");
             let bounds = resolved(Some(gib), count);
             let boot = reserve_boot_memory(Some(gib), &bounds)
@@ -1385,7 +1508,8 @@ mod tests {
                 + bounds.text_writer_heap_bytes * shards * writers_per_shard
                 + embed_cache_for(Some(gib))
                 + brain_metadata::ApiKeyDb::CACHE_BYTES as u64
-                + brain_metadata::erasure_receipt::ReceiptLog::CACHE_BYTES as u64;
+                + brain_metadata::erasure_receipt::ReceiptLog::CACHE_BYTES as u64
+                + resident_space_bytes_per_shard(&bounds) * shards;
             assert_eq!(
                 boot.reserved_bytes(),
                 promised,
@@ -1412,6 +1536,23 @@ mod tests {
             drop(namespace_stores);
             assert_eq!(boot.budget.reserved_bytes(), promised);
         }
+    }
+
+    /// Every shard's resident spaces are reserved at the most its registry
+    /// keeps: each space's page cache, segment indexes, per-store state and
+    /// warm vector indexes, times the spaces a shard keeps, times the shards.
+    #[test]
+    fn every_shards_resident_spaces_are_reserved() {
+        use brain_core::CacheConsumer as C;
+        let bounds = resolved(Some(GIB), 4);
+        let registry =
+            brain_core::bounds::space_registry_bounds(&bounds, bounds.requests_per_shard);
+        let per_space = registry.slot_charge_bytes() + registry.slot_store().warm_vector_bytes();
+        let per_shard = resident_space_bytes_per_shard(&bounds);
+        assert_eq!(per_shard, per_space * registry.max_resident() as u64);
+        assert!(per_shard > 0, "a shard keeps at least its floor of spaces");
+        let boot = reserve_boot_memory(Some(GIB), &bounds).expect("a gibibyte fits");
+        assert_eq!(boot.granted(C::ResidentSpaces), per_shard * 4);
     }
 
     /// A machine whose floors alone exceed it is refused at boot, naming the

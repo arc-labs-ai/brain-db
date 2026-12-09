@@ -328,6 +328,7 @@ mod tests {
 
     fn configured_router() -> Arc<ModelRouter> {
         let client: Arc<dyn LlmClient> = Arc::new(AnthropicClient::with_endpoint(
+            Arc::new(crate::TenantGate::new(1, 1 << 20)),
             "claude-haiku-4-5",
             "test-key",
             "http://localhost",

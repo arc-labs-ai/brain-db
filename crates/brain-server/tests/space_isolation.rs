@@ -37,6 +37,7 @@ use tokio::time::{sleep, Instant};
 use brain_server::config;
 use redb::ReadableTable;
 
+mod support_derived;
 mod support_harness;
 
 #[cfg(feature = "wal-crash-test-hooks")]
@@ -48,6 +49,44 @@ use support_harness::start_with_real_keystore;
 use support_harness::start_with_real_keystore_paused_after_sync;
 
 const FLAG_EOS: u8 = 1 << 7;
+
+/// Stops `server` once the link worker has settled every memory written to
+/// `spaces`. A server booted afterwards over `data_dir` finds no link work:
+/// it opens no generation and syncs no record before the test's own requests.
+#[cfg(feature = "wal-crash-test-hooks")]
+async fn stop_with_links_settled(
+    server: support_harness::Server,
+    data_dir: &std::path::Path,
+    spaces: &[[u8; 16]],
+) {
+    let scratch = tempfile::tempdir().expect("scratch for store copies");
+    for space in spaces {
+        support_derived::wait_hint_cleared(
+            data_dir,
+            "test",
+            *space,
+            brain_metadata::SpaceWork::Links,
+            scratch.path(),
+        )
+        .await;
+    }
+    server.stop().await;
+}
+
+/// [`start_with_real_keystore`] on a shard that derives no `SimilarTo` or
+/// `FollowedBy` edge, so every memory edge in a space is one a caller linked.
+#[cfg(feature = "wal-crash-test-hooks")]
+async fn start_with_caller_edges_only(data_dir: &std::path::Path) -> support_harness::Server {
+    support_harness::start_with_real_keystore_from_config(
+        data_dir,
+        support_harness::stub_dispatcher(),
+        |cfg| {
+            cfg.workers.auto_edge.enabled = false;
+            cfg.workers.temporal_edge.enabled = false;
+        },
+    )
+    .await
+}
 
 // ---------------------------------------------------------------------------
 // Wire helpers
@@ -565,7 +604,7 @@ async fn native_txn_precommitted_targets() {
     seed_test_namespace(data_dir.path());
     let target_space = [0xD1; 16];
     let sibling_space = [0xD2; 16];
-    let server = start_with_real_keystore(data_dir.path()).await;
+    let server = start_with_caller_edges_only(data_dir.path()).await;
     let mut target = TcpStream::connect(server.data_plane_addr)
         .await
         .expect("connect precommitted target");
@@ -610,7 +649,7 @@ async fn native_txn_precommitted_targets() {
         sibling_space,
     );
 
-    let server = start_with_real_keystore(data_dir.path()).await;
+    let server = start_with_caller_edges_only(data_dir.path()).await;
     let mut target = TcpStream::connect(server.data_plane_addr)
         .await
         .expect("reconnect precommitted target after copied sibling rows");
@@ -1109,7 +1148,7 @@ async fn assert_generation_preview_refusal(fault: PreviewGenerationFault) {
     let source = encode(&mut client, 3, "generation refusal source").await;
     let target = encode(&mut client, 5, "generation refusal target").await;
     drop(client);
-    server.stop().await;
+    stop_with_links_settled(server, root, &[space]).await;
 
     let (records, _) = generation_records_paths(root, space, space);
     let namespace = test_namespace_paths(root);
@@ -2651,7 +2690,7 @@ async fn native_encode_restart_child() {
     let (sibling_id, sibling_lsn) =
         encode_with_request_id(&mut b, 1, SIBLING_TEXT, SIBLING_REQUEST_ID).await;
     assert!(sibling_id > 0 && sibling_lsn > 0);
-    initial.stop().await;
+    stop_with_links_settled(initial, &data_dir, &[space_a, space_b]).await;
 
     let marker = data_dir.join("post-sync.marker");
     let server = start_with_real_keystore_paused_after_sync(&data_dir, &marker).await;
@@ -3045,7 +3084,7 @@ async fn native_txn_restart_child() {
     let data_dir = std::path::PathBuf::from(data_dir);
     let space_a = [0xACu8; 16];
     let space_b = [0xBCu8; 16];
-    let initial = start_with_real_keystore(&data_dir).await;
+    let initial = start_with_caller_edges_only(&data_dir).await;
     let mut a = TcpStream::connect(initial.data_plane_addr)
         .await
         .expect("connect transaction target");
@@ -3080,7 +3119,7 @@ async fn native_txn_restart_child() {
         CRASH_TXN_SIBLING_REQUEST_ID,
     )
     .await;
-    initial.stop().await;
+    stop_with_links_settled(initial, &data_dir, &[space_a, space_b]).await;
     TransactionCrashBaseline::write(
         &data_dir,
         space_b,
@@ -3499,7 +3538,7 @@ async fn native_txn_forget_only_restart_child() {
         CRASH_FORGET_ONLY_SIBLING_REQUEST_ID,
     )
     .await;
-    initial.stop().await;
+    stop_with_links_settled(initial, &data_dir, &[space_a, space_b]).await;
     TransactionCrashBaseline::write(
         &data_dir,
         space_b,

@@ -18,9 +18,6 @@
       "text_len": 20,
       "lsn": 42
     },
-    "hype_questions": [
-      "Who works on brain?"
-    ],
     "keyword_fields": [
       {
         "field": "memory_text",

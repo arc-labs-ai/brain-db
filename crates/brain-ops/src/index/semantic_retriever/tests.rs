@@ -4322,7 +4322,7 @@ fn untraced_recall_does_not_collect_or_read_trace_snapshots() {
                 .unwrap();
         assert!(untraced.trace.is_none());
         super::TRACE_TIP_READS.with(|reads| assert_eq!(reads.get(), 0));
-        assert!(!super::super::read_trace::enabled());
+        assert!(!crate::read_capture::enabled());
         let traced = crate::handlers::recall::handle_recall(recall_request_with_trace(true), &ctx)
             .await
             .unwrap();
@@ -4400,7 +4400,7 @@ fn space_read_carries_the_frame_count_reported_by_the_scan() {
     let retriever = build_retriever(stores);
     let config = filters_for(space, vec![]);
     let ((hits, reads), events) = collect_exact_scan(|| {
-        futures_lite::future::block_on(super::super::read_trace::capture(true, async {
+        futures_lite::future::block_on(crate::read_capture::capture(true, async {
             retrieve_space(&retriever, &config, one_hot(0))
         }))
     });

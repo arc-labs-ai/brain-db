@@ -5,7 +5,7 @@
 //! (TCP → frame codec → connection layer → shard executor → the
 //! caller's exact generation) and asserts per-opcode behaviour and
 //! error paths. Every claim names an active memory of the space as
-//! evidence; the claim edits a space does not record are refused.
+//! evidence, and every claim edit commits in the caller's space.
 //!
 //! Linux-only via `target_os = "linux"` (glommio's shard executor).
 //! Cross-compile verified on macOS via `cargo zigbuild --tests`.
@@ -19,13 +19,13 @@ use brain_protocol::connection::handshake::{
 use brain_protocol::envelope::error::ErrorResponse;
 use brain_protocol::envelope::request::{EncodeRequest, RequestBody, SpaceCreateRequest};
 use brain_protocol::envelope::response::ResponseBody;
-use brain_protocol::shared::enums::ErrorCodeWire;
+use brain_protocol::shared::enums::{ClaimStateWire, ErrorCodeWire};
 use brain_protocol::Frame;
 use brain_protocol::{
     EntityCreateRequest, EvidenceRefWire, StatementCreateRequest, StatementGetRequest,
     StatementHistoryRequest, StatementKindWire, StatementListRequest, StatementObjectWire,
     StatementRetractRequest, StatementSupersedeRequest, StatementTombstoneRequest,
-    StatementValueWire,
+    StatementValueWire, StatementView,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -228,19 +228,6 @@ fn error_of((opcode, body): (u16, ResponseBody)) -> ErrorResponse {
         panic!("expected ERROR, got {body:?}");
     };
     error
-}
-
-/// A claim edit the space does not record is refused as an invalid request
-/// naming the operation, and points at the reads that serve its claims.
-fn assert_refused_on_space(response: (u16, ResponseBody), operation: &str) {
-    let error = error_of(response);
-    assert_eq!(
-        error.code,
-        ErrorCodeWire::InvalidArgument as u16,
-        "{error:?}"
-    );
-    assert!(error.message.contains(operation), "{error:?}");
-    assert!(error.message.contains("exact space"), "{error:?}");
 }
 
 /// Build a Fact create request against an `app:related_to` predicate
@@ -547,7 +534,7 @@ async fn get_missing_statement_returns_error() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn supersede_is_refused_on_a_space() {
+async fn supersede_replaces_the_claim_in_the_space() {
     let data = tempfile::tempdir().expect("data dir");
     let (server, mut client) = start_active_space(data.path()).await;
     let evidence = encode_evidence(&mut client, 1, "Priya reports to A, then B").await;
@@ -578,14 +565,31 @@ async fn supersede_is_refused_on_a_space() {
         }),
     )
     .await;
-    assert_refused_on_space(response, "STATEMENT_SUPERSEDE");
-    assert_claim_current(&mut client, 13, f1).await;
+    let replacement = match response {
+        (opcode, ResponseBody::StatementSupersede(r))
+            if opcode == Opcode::StatementSupersedeResp.as_u16() =>
+        {
+            assert_eq!(r.version, 2, "{r:?}");
+            assert_eq!(r.chain_root, f1, "{r:?}");
+            r.new_statement_id
+        }
+        other => panic!("expected StatementSupersedeResp, got {other:?}"),
+    };
+
+    let old = get_claim(&mut client, 13, f1).await;
+    assert_eq!(old.state, ClaimStateWire::Superseded);
+    assert_eq!(old.superseded_by, replacement);
+    let new = get_claim(&mut client, 15, replacement).await;
+    assert_eq!(new.state, ClaimStateWire::Current);
+    assert_eq!(new.version, 2);
+    assert_eq!(new.supersedes, f1);
+    assert_eq!(new.object, StatementObjectWire::EntityRef(mgr_b));
 
     server.stop().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn tombstone_is_refused_on_a_space() {
+async fn tombstone_hides_the_claim_in_the_space() {
     let data = tempfile::tempdir().expect("data dir");
     let (server, mut client) = start_active_space(data.path()).await;
     let evidence = encode_evidence(&mut client, 1, "Priya reports to M").await;
@@ -615,14 +619,27 @@ async fn tombstone_is_refused_on_a_space() {
         }),
     )
     .await;
-    assert_refused_on_space(response, "STATEMENT_TOMBSTONE");
-    assert_claim_current(&mut client, 11, sid).await;
+    let tombstoned_at = match response {
+        (opcode, ResponseBody::StatementTombstone(r))
+            if opcode == Opcode::StatementTombstoneResp.as_u16() =>
+        {
+            r.tombstoned_at_unix_nanos
+        }
+        other => panic!("expected StatementTombstoneResp, got {other:?}"),
+    };
+    assert_ne!(tombstoned_at, 0);
+
+    let claim = get_claim(&mut client, 11, sid).await;
+    assert!(claim.tombstoned, "{claim:?}");
+    assert_eq!(claim.tombstone_reason, 2, "{claim:?}");
+    assert_eq!(claim.tombstoned_at_unix_nanos, tombstoned_at);
+    assert_eq!(claim.version, 1, "a tombstone adds no version");
 
     server.stop().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn retract_is_refused_on_a_space() {
+async fn retract_withdraws_the_claim_in_the_space() {
     let data = tempfile::tempdir().expect("data dir");
     let (server, mut client) = start_active_space(data.path()).await;
     let evidence = encode_evidence(&mut client, 1, "Priya reports to M").await;
@@ -652,14 +669,27 @@ async fn retract_is_refused_on_a_space() {
         }),
     )
     .await;
-    assert_refused_on_space(response, "STATEMENT_RETRACT");
-    assert_claim_current(&mut client, 11, sid).await;
+    match response {
+        (opcode, ResponseBody::StatementRetract(r))
+            if opcode == Opcode::StatementRetractResp.as_u16() =>
+        {
+            assert!(
+                r.will_zero_at_unix_nanos > r.retracted_at_unix_nanos,
+                "{r:?}"
+            );
+        }
+        other => panic!("expected StatementRetractResp, got {other:?}"),
+    }
+
+    let claim = get_claim(&mut client, 11, sid).await;
+    assert_eq!(claim.state, ClaimStateWire::Retracted, "{claim:?}");
+    assert_eq!(claim.version, 1, "a retraction adds no version");
 
     server.stop().await;
 }
 
-/// The refused edit left the claim readable and untouched.
-async fn assert_claim_current(client: &mut TcpStream, stream_id: u32, sid: [u8; 16]) {
+/// The claim as the space reads it back.
+async fn get_claim(client: &mut TcpStream, stream_id: u32, sid: [u8; 16]) -> StatementView {
     let (_, body) = round_trip(
         client,
         stream_id,
@@ -673,8 +703,7 @@ async fn assert_claim_current(client: &mut TcpStream, stream_id: u32, sid: [u8; 
     match body {
         ResponseBody::StatementGet(r) => {
             assert_eq!(r.statement.statement_id, sid);
-            assert!(!r.statement.tombstoned, "a refused edit tombstones nothing");
-            assert_eq!(r.statement.version, 1, "a refused edit adds no version");
+            r.statement
         }
         other => panic!("expected StatementGetResp, got {other:?}"),
     }

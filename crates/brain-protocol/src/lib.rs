@@ -30,6 +30,7 @@
 )]
 #![forbid(unsafe_code)]
 
+mod cbor;
 pub mod codec;
 pub mod connection;
 pub mod envelope;

@@ -17,6 +17,10 @@
 use crate::context::PlannerContext;
 use crate::error::PlanError;
 use crate::plan::FilterRule;
+use crate::query::{
+    AccessStrategy, ExactRecallPlan, PhysicalPlan, SpacePlanContext, SpaceStats, UnaryOperator,
+    VectorResidency,
+};
 
 // ---------------------------------------------------------------------------
 // Per-op coefficients (table). All in milliseconds.
@@ -54,6 +58,23 @@ const CROSS_SHARD_PER_SHARD_SERIALISATION_MS: f32 = 0.1;
 // vocabulary. One lookup per surviving evidence item.
 const ANALOGICAL_BIND_UNBIND_MS: f32 = 0.01;
 const ANALOGICAL_COSINE_RANK_MS: f32 = 5.0;
+
+// Space RECALL per-row coefficients.
+/// Exact vector scan that decrypts each vector from the space's files: measured at
+/// 1,000 rows of 1024-dim vectors, the semantic lane took 13.871 ms (exact_recall
+/// bench, `hybrid` arm, traced `semantic_ms`).
+const EXACT_SCAN_DECRYPT_PER_ROW_MS: f32 = 0.014;
+/// Scan of vectors already resident in memory: measured at 4,096 rows of 1024-dim
+/// f32 vectors, a dot-product scan took 3.59 ms p50 (in-memory scan probe).
+const RESIDENT_SCAN_PER_ROW_MS: f32 = 0.0009;
+/// One lexical posting read: measured at 4,001 posting entries over 100,000 rows,
+/// the warm lexical lane took 6.746 ms (exact_recall bench, `lexical-warm` arm,
+/// traced `lexical_ms` and `posting_entries`).
+const LEXICAL_PER_POSTING_MS: f32 = 0.0017;
+/// One hydrated result row with its text: measured at 1,000 rows and k = 10, a warm
+/// lexical RECALL took 44 µs p50 of which the lexical lane took 19 µs, leaving 25 µs
+/// for 10 hydrated rows (exact_recall bench, `lexical-warm` arm).
+const HYDRATE_PER_ROW_MS: f32 = 0.0025;
 
 // Budget thresholds.
 /// Above this, the planner logs a `tracing::warn!`.
@@ -332,6 +353,111 @@ pub fn cost_reason(depth: usize, max_inferences: usize, ctx: &PlannerContext) ->
     embed + recall + traversal + analogical
 }
 
+/// Space RECALL cost of a lowered plan against the space's statistics.
+///
+/// The fixed part is always charged: one cue embedding when a vector lane runs and one
+/// point lookup for a claim lane. Per-row parts need known statistics: each vector scan
+/// reads every vector row (from memory when resident vectors are current at the
+/// statistics' LSN, otherwise decrypted from disk), the lexical lane reads the cue terms'
+/// document frequencies when known and otherwise every row, at most `LEXICAL_CANDIDATES`
+/// postings, when the space's postings are ready, and
+/// hydrate reads `min(limit, rows)` rows. With unknown statistics only the fixed part
+/// is charged.
+#[must_use]
+pub fn cost_space_recall(plan: &ExactRecallPlan, stats: &SpaceStats, embed_cache_hit: bool) -> f32 {
+    let mut work = RecallWork::default();
+    if let Some(pipeline) = plan.pipeline() {
+        work.visit(pipeline);
+    }
+    let mut ms = 0.0_f32;
+    if work.vector_lanes > 0 {
+        ms += embedding_cost(embed_cache_hit);
+    }
+    if plan.claim().is_some() {
+        ms += metadata_point_lookup_cost();
+    }
+    let Some(counts) = stats.counts() else {
+        return ms;
+    };
+    let scan_per_row = match stats.vectors() {
+        Some(VectorResidency::Resident { applied_lsn, .. })
+            if Some(applied_lsn) == stats.applied_lsn() =>
+        {
+            RESIDENT_SCAN_PER_ROW_MS
+        }
+        _ => EXACT_SCAN_DECRYPT_PER_ROW_MS,
+    };
+    #[allow(clippy::cast_precision_loss)]
+    {
+        ms += work.vector_lanes as f32 * counts.vector_rows() as f32 * scan_per_row;
+        if let Some(postings) = stats.lexical_postings() {
+            ms += work.lexical_lanes as f32 * postings as f32 * LEXICAL_PER_POSTING_MS;
+        }
+        if let Some(limit) = work.hydrate_limit {
+            ms += limit.min(counts.rows()) as f32 * HYDRATE_PER_ROW_MS;
+        }
+    }
+    ms
+}
+
+/// Operators of one ranked pipeline that carry a cost.
+#[derive(Default)]
+struct RecallWork {
+    vector_lanes: u32,
+    lexical_lanes: u32,
+    hydrate_limit: Option<u64>,
+    limit: Option<u64>,
+}
+
+impl RecallWork {
+    fn visit(&mut self, plan: &PhysicalPlan) {
+        match plan {
+            PhysicalPlan::Access(node) => match node.strategy() {
+                AccessStrategy::ExactVectorScan { .. } | AccessStrategy::Ann => {
+                    self.vector_lanes += 1;
+                }
+                AccessStrategy::GenerationPostings => self.lexical_lanes += 1,
+                AccessStrategy::Graph | AccessStrategy::Claim => {}
+            },
+            PhysicalPlan::Unary(node) => {
+                self.visit(node.input());
+                match node.operator() {
+                    UnaryOperator::Limit(limit) => self.limit = Some(limit.get() as u64),
+                    UnaryOperator::Hydrate { .. } => self.hydrate_limit = self.limit,
+                    UnaryOperator::Filter(_)
+                    | UnaryOperator::SingleLaneRrf { .. }
+                    | UnaryOperator::TxnOverlay => {}
+                }
+            }
+            PhysicalPlan::Fuse(node) => {
+                for input in node.inputs() {
+                    self.visit(input);
+                }
+            }
+        }
+    }
+}
+
+impl ExactRecallPlan {
+    /// Estimated cost of running this plan against the space's statistics.
+    #[must_use]
+    pub fn estimated_cost_ms(&self, stats: &SpaceStats, embed_cache_hit: bool) -> f32 {
+        cost_space_recall(self, stats, embed_cache_hit)
+    }
+}
+
+/// Costs a space RECALL plan and admits it under the context's cost budget, returning
+/// the estimate. A refusal carries both the estimate and the budget.
+pub fn check_space_recall_budget(
+    plan: &ExactRecallPlan,
+    context: &SpacePlanContext<'_>,
+    embed_cache_hit: bool,
+) -> Result<f32, PlanError> {
+    let estimated = plan.estimated_cost_ms(context.stats(), embed_cache_hit);
+    admit_cost(estimated, context.config().cost_budget_ms)?;
+    Ok(estimated)
+}
+
 // ---------------------------------------------------------------------------
 // Budget + fast path.
 // ---------------------------------------------------------------------------
@@ -339,7 +465,10 @@ pub fn cost_reason(depth: usize, max_inferences: usize, ctx: &PlannerContext) ->
 /// Above `ctx.config.cost_budget_ms` → hard error;
 /// above `BUDGET_WARN_MS` (100) → `tracing::warn!`.
 pub fn check_budget(estimated_cost_ms: f32, ctx: &PlannerContext) -> Result<(), PlanError> {
-    let budget = ctx.config.cost_budget_ms;
+    admit_cost(estimated_cost_ms, ctx.config.cost_budget_ms)
+}
+
+fn admit_cost(estimated_cost_ms: f32, budget: f32) -> Result<(), PlanError> {
     if estimated_cost_ms > budget {
         return Err(PlanError::QueryTooExpensive {
             estimated_ms: estimated_cost_ms,
@@ -642,6 +771,228 @@ mod tests {
         let narrow = cost_path(4, 16, &c);
         let wide = cost_path(4, 256, &c);
         assert!(wide > narrow);
+    }
+
+    // -----------------------------------------------------------------
+    // cost_space_recall.
+    // -----------------------------------------------------------------
+
+    mod space_recall {
+        use std::time::{Duration, Instant};
+
+        use brain_core::SpaceId;
+        use brain_storage::wal::Lsn;
+        use brain_storage::{NamespaceUuid, SpaceIdentity};
+        use uuid::Uuid;
+
+        use super::super::*;
+        use crate::config::PlannerConfig;
+        use crate::query::{
+            AnnTopK, BoundQuery, Fuse, Hydrate, LexicalState, LexicalTopK, Limit, LogicalPlan,
+            OperatorBudget, PhysicalPlan, QueryBudget, QueryScope, RowPredicateSummary,
+            SpaceCounts,
+        };
+        use crate::recall_limits::LEXICAL_CANDIDATES;
+
+        const LIMIT: u64 = 10;
+
+        fn bound() -> BoundQuery {
+            let identity = SpaceIdentity::new(
+                NamespaceUuid::from_bytes(Uuid::from_u128(1).into_bytes()),
+                SpaceId(Uuid::from_u128(2)),
+                Uuid::from_u128(3),
+            )
+            .unwrap();
+            BoundQuery::new(
+                QueryScope::from_authorized(identity),
+                Some("cue"),
+                Some(4),
+                RowPredicateSummary::Unfiltered,
+                LIMIT as usize,
+                Instant::now() + Duration::from_secs(60),
+            )
+            .unwrap()
+        }
+
+        fn hydrated(ranked: LogicalPlan) -> LogicalPlan {
+            let limited = LogicalPlan::Limit(Limit::new(ranked, LIMIT as usize).unwrap());
+            LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap())
+        }
+
+        fn hybrid_plan() -> ExactRecallPlan {
+            let bound = bound();
+            let ann = LogicalPlan::AnnTopK(AnnTopK::new(&bound, 4, LIMIT as usize).unwrap());
+            let lexical =
+                LogicalPlan::LexicalTopK(LexicalTopK::new(&bound, LIMIT as usize).unwrap());
+            let fused = LogicalPlan::Fuse(Fuse::new(vec![ann, lexical]).unwrap());
+            PhysicalPlan::lower_exact_recall(&bound, &hydrated(fused)).unwrap()
+        }
+
+        fn lexical_plan() -> ExactRecallPlan {
+            let bound = bound();
+            let lexical =
+                LogicalPlan::LexicalTopK(LexicalTopK::new(&bound, LIMIT as usize).unwrap());
+            PhysicalPlan::lower_exact_recall(&bound, &hydrated(lexical)).unwrap()
+        }
+
+        fn on_disk(rows: u64) -> SpaceStats {
+            let counts = SpaceCounts::new(rows, rows, 0, 0).unwrap();
+            SpaceStats::observed(
+                counts,
+                LexicalState::Ready,
+                VectorResidency::OnDisk,
+                Lsn(1),
+                0,
+            )
+            .unwrap()
+        }
+
+        fn resident(rows: u64, resident_lsn: u64) -> SpaceStats {
+            let counts = SpaceCounts::new(rows, rows, 0, 0).unwrap();
+            let vectors = VectorResidency::Resident {
+                rows,
+                applied_lsn: Lsn(resident_lsn),
+            };
+            SpaceStats::observed(counts, LexicalState::Ready, vectors, Lsn(5), 0).unwrap()
+        }
+
+        #[test]
+        fn cost_rises_monotonically_with_rows() {
+            for plan in [hybrid_plan(), lexical_plan()] {
+                let costs: Vec<f32> = [0, 1, 10, 100, 1_000, 4_096]
+                    .into_iter()
+                    .map(|rows| cost_space_recall(&plan, &on_disk(rows), false))
+                    .collect();
+                assert!(
+                    costs.windows(2).all(|pair| pair[1] > pair[0]),
+                    "costs must rise with rows: {costs:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn vector_scan_charges_every_decrypted_row() {
+            let plan = hybrid_plan();
+            let small = cost_space_recall(&plan, &on_disk(1_000), true);
+            let large = cost_space_recall(&plan, &on_disk(2_000), true);
+            let per_row = EXACT_SCAN_DECRYPT_PER_ROW_MS + LEXICAL_PER_POSTING_MS;
+            assert!(((large - small) - 1_000.0 * per_row).abs() < 1e-3);
+        }
+
+        #[test]
+        fn lexical_lane_charges_document_frequency_when_known() {
+            let plan = lexical_plan();
+            let rows = 100_000;
+            let every_row = cost_space_recall(&plan, &on_disk(rows), true);
+            let counts = SpaceCounts::new(rows, rows, 0, 0)
+                .unwrap()
+                .with_lexical_postings_estimate(40);
+            let stats = SpaceStats::observed(
+                counts,
+                LexicalState::Ready,
+                VectorResidency::OnDisk,
+                Lsn(1),
+                0,
+            )
+            .unwrap();
+            let by_df = cost_space_recall(&plan, &stats, true);
+            let hydrate = LIMIT as f32 * HYDRATE_PER_ROW_MS;
+            assert!((by_df - (40.0 * LEXICAL_PER_POSTING_MS + hydrate)).abs() < 1e-4);
+            assert!(
+                (every_row - (LEXICAL_CANDIDATES as f32 * LEXICAL_PER_POSTING_MS + hydrate)).abs()
+                    < 1e-2
+            );
+        }
+
+        #[test]
+        fn embed_hit_costs_less_than_miss() {
+            let plan = hybrid_plan();
+            for stats in [SpaceStats::unknown(), on_disk(1_000)] {
+                let hit = cost_space_recall(&plan, &stats, true);
+                let miss = cost_space_recall(&plan, &stats, false);
+                assert!(hit < miss, "hit {hit} must cost less than miss {miss}");
+                assert!(((miss - hit) - (EMBED_CACHE_MISS_MS - EMBED_CACHE_HIT_MS)).abs() < 1e-3);
+            }
+        }
+
+        #[test]
+        fn lexical_plan_charges_no_embedding() {
+            let plan = lexical_plan();
+            let stats = on_disk(1_000);
+            assert!(
+                (cost_space_recall(&plan, &stats, true) - cost_space_recall(&plan, &stats, false))
+                    .abs()
+                    < f32::EPSILON
+            );
+        }
+
+        #[test]
+        fn unknown_stats_give_the_fixed_cost() {
+            let unknown = SpaceStats::unknown();
+            assert!(
+                (cost_space_recall(&hybrid_plan(), &unknown, false) - EMBED_CACHE_MISS_MS).abs()
+                    < f32::EPSILON
+            );
+            assert!(cost_space_recall(&lexical_plan(), &unknown, false).abs() < f32::EPSILON);
+        }
+
+        #[test]
+        fn current_resident_vectors_cost_less_than_decrypting() {
+            let plan = hybrid_plan();
+            let decrypt = cost_space_recall(&plan, &on_disk(4_096), true);
+            let current = cost_space_recall(&plan, &resident(4_096, 5), true);
+            let stale = cost_space_recall(&plan, &resident(4_096, 4), true);
+            assert!(current < decrypt, "{current} must be below {decrypt}");
+            assert!((stale - decrypt).abs() < 1e-3, "stale residency decrypts");
+        }
+
+        #[test]
+        fn plan_reports_its_estimated_cost() {
+            let plan = hybrid_plan();
+            let stats = on_disk(1_000);
+            assert!(
+                (plan.estimated_cost_ms(&stats, false) - cost_space_recall(&plan, &stats, false))
+                    .abs()
+                    < f32::EPSILON
+            );
+        }
+
+        #[test]
+        fn refusal_carries_estimate_and_budget() {
+            let plan = hybrid_plan();
+            let stats = on_disk(4_096);
+            let config = PlannerConfig {
+                cost_budget_ms: 10.0,
+                ..PlannerConfig::default()
+            };
+            let budget = QueryBudget::new(OperatorBudget::new(1, 1, 1, 1));
+            let context = SpacePlanContext::new(&config, stats, budget);
+            let estimated = plan.estimated_cost_ms(&stats, false);
+            assert!(estimated > 10.0);
+            let err = check_space_recall_budget(&plan, &context, false).unwrap_err();
+            assert_eq!(
+                err,
+                PlanError::QueryTooExpensive {
+                    estimated_ms: estimated,
+                    budget_ms: 10.0,
+                }
+            );
+            let message = err.to_string();
+            assert!(message.contains(&format!("{estimated:.1}")), "{message}");
+            assert!(message.contains("10.0"), "{message}");
+        }
+
+        #[test]
+        fn admitted_plan_returns_its_estimate() {
+            let plan = hybrid_plan();
+            let config = PlannerConfig::default();
+            let budget = QueryBudget::new(OperatorBudget::new(1, 1, 1, 1));
+            let context = SpacePlanContext::new(&config, on_disk(1_000), budget);
+            let admitted = check_space_recall_budget(&plan, &context, true).unwrap();
+            assert!(
+                (admitted - plan.estimated_cost_ms(&on_disk(1_000), true)).abs() < f32::EPSILON
+            );
+        }
     }
 
     #[test]

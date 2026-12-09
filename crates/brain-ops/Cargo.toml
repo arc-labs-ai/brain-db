@@ -82,3 +82,8 @@ harness = false
 [[bench]]
 name = "scoped_search"
 harness = false
+
+[[bench]]
+name = "exact_recall"
+path = "benches/exact_recall/main.rs"
+harness = false

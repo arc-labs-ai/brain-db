@@ -19,8 +19,8 @@
 //! Proposals live in `__space_merge_proposals`, at most
 //! [`MAX_PROPOSALS_PER_ENTITY`] per proposed entity, with a reverse index by
 //! candidate so a merge or tombstone of either side removes its rows with
-//! [`merge_proposals_remove_entity`]. The merge and tombstone paths do not
-//! call it yet.
+//! [`merge_proposals_remove_entity`]. A space edit's merge and tombstone call
+//! it in the same transaction.
 
 use std::collections::HashSet;
 
@@ -369,11 +369,7 @@ fn is_untyped_concept(
     rtxn: &ReadTransaction,
     type_id: EntityTypeId,
 ) -> Result<bool, EntityOpError> {
-    let types = match rtxn.open_table(ENTITY_TYPES_TABLE) {
-        Ok(types) => types,
-        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
-        Err(error) => return Err(error.into()),
-    };
+    let types = rtxn.open_table(ENTITY_TYPES_TABLE)?;
     let row = types.get(&type_id.raw())?.map(|g| g.value());
     Ok(row.is_some_and(|row| row.name == UNTYPED_CONCEPT))
 }
@@ -381,6 +377,14 @@ fn is_untyped_concept(
 // ---------------------------------------------------------------------------
 // Merge proposals.
 // ---------------------------------------------------------------------------
+
+/// Creates both proposal tables, so a read transaction finds them on a store
+/// no proposal has reached yet.
+pub fn materialize_merge_proposal_tables(wtxn: &WriteTransaction) -> Result<(), redb::TableError> {
+    wtxn.open_table(PROPOSALS)?;
+    wtxn.open_table(PROPOSALS_BY_CANDIDATE)?;
+    Ok(())
+}
 
 /// Record that `new_entity` may duplicate `proposal.candidate`.
 ///
@@ -436,11 +440,7 @@ pub fn merge_proposals_of(
     rtxn: &ReadTransaction,
     new_entity: EntityId,
 ) -> Result<Vec<MergeProposal>, MergeProposalError> {
-    let table = match rtxn.open_table(PROPOSALS) {
-        Ok(table) => table,
-        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
+    let table = rtxn.open_table(PROPOSALS)?;
     let new_bytes = new_entity.to_bytes();
     let mut out = Vec::new();
     for entry in table
@@ -455,6 +455,35 @@ pub fn merge_proposals_of(
             rule: ProposalRule::from_byte(rule)?,
             at_unix_nanos,
         });
+    }
+    Ok(out)
+}
+
+/// The entities paired with `entity` by a merge proposal, on either side:
+/// first the candidates proposed for it, by candidate id, then the entities
+/// proposed as duplicates of it, by their id. Distinct, at most `limit`, and
+/// at most `limit` rows are read from each side.
+pub fn merge_proposal_counterparts(
+    rtxn: &ReadTransaction,
+    entity: EntityId,
+    limit: usize,
+) -> Result<Vec<EntityId>, MergeProposalError> {
+    let bytes = entity.to_bytes();
+    let range = (bytes, [0u8; 16])..=(bytes, [0xFF; 16]);
+    let mut out: Vec<EntityId> = Vec::with_capacity(limit);
+    let table = rtxn.open_table(PROPOSALS)?;
+    for entry in table.range(range.clone())?.take(limit) {
+        out.push(EntityId::from(entry?.0.value().1));
+    }
+    let reverse = rtxn.open_table(PROPOSALS_BY_CANDIDATE)?;
+    for entry in reverse.range(range)?.take(limit) {
+        if out.len() == limit {
+            break;
+        }
+        let other = EntityId::from(entry?.0.value().1);
+        if !out.contains(&other) {
+            out.push(other);
+        }
     }
     Ok(out)
 }

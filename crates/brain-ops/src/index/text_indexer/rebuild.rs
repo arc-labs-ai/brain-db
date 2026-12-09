@@ -29,13 +29,11 @@ use std::time::{Duration, Instant};
 
 use brain_core::{StatementKind, StatementObject, StatementValue, SubjectRef};
 use brain_index::{
-    build_analyzer, expanded_memory_body, memory_text_schema, schema_payload_json,
-    statements_schema, LexicalScope, SpaceAddress, BRAIN_TOKENIZER_NAME, TANTIVY_OLD_SUFFIX,
-    TANTIVY_REBUILD_SUFFIX,
+    build_analyzer, memory_text_schema, schema_payload_json, statements_schema, LexicalScope,
+    SpaceAddress, BRAIN_TOKENIZER_NAME, TANTIVY_OLD_SUFFIX, TANTIVY_REBUILD_SUFFIX,
 };
 use brain_metadata::tables::entity::ENTITIES_TABLE;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_metadata::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
 use brain_metadata::tables::predicate::PREDICATES_TABLE;
 use brain_metadata::tables::statement::{decode_object, STATEMENTS_TABLE};
 use brain_metadata::tables::text::TEXTS_TABLE;
@@ -68,9 +66,8 @@ pub enum RebuildError {
 }
 
 /// Rebuild one space's memory-text index. Iterates `MEMORIES_TABLE` (active
-/// rows of that space only) and joins against `TEXTS_TABLE` for the text body
-/// and `MEMORY_ARTIFACTS_TABLE` for persisted HyPE questions, projecting each
-/// to the memory-text lexical schema. `metadata` is the store of the space's
+/// rows of that space only) and joins against `TEXTS_TABLE` for the text body,
+/// projecting each to the memory-text lexical schema. `metadata` is the store of the space's
 /// namespace; the swap at the end touches no other space's documents.
 pub fn rebuild_memory_text(
     dirs: &dyn brain_index::LexicalDirs,
@@ -87,9 +84,8 @@ pub fn rebuild_memory_text(
 
 /// Iterate `MEMORIES_TABLE`, join `TEXTS_TABLE`, and index every
 /// active memory's lexical doc. Doc shape mirrors the live indexer
-/// (`text_indexer::memory`): `memory_id` (key bytes), expanded `text`
-/// followed by persisted HyPE questions, `kind` (u64), `created_at` (unix ms),
-/// `session` (u64).
+/// (`text_indexer::memory`): `memory_id` (key bytes), `text`, `kind` (u64),
+/// `created_at` (unix ms), `session` (u64).
 fn iterate_memories(
     writer: &mut IndexWriter,
     index: &Index,
@@ -122,20 +118,7 @@ fn iterate_memories(
     let texts = rtxn
         .open_table(TEXTS_TABLE)
         .map_err(|e| RebuildError::Metadata(format!("open TEXTS_TABLE: {e}")))?;
-    // A data set where no memory ever produced a write-artifact bundle has no
-    // such table, and every memory then rebuilds from its text alone. The
-    // open itself is a refusal rather than a shrug: a table that exists and
-    // will not open is not a store with no bundles.
-    let artifacts = match rtxn.open_table(MEMORY_ARTIFACTS_TABLE) {
-        Ok(t) => Some(t),
-        Err(redb::TableError::TableDoesNotExist(_)) => None,
-        Err(e) => {
-            return Err(RebuildError::Metadata(format!(
-                "open MEMORY_ARTIFACTS_TABLE: {e}"
-            )))
-        }
-    };
-    // Both payloads are sealed under each memory's own subject's data key,
+    // The text is sealed under each memory's own subject's data key,
     // so each row is opened by its own scope — see
     // `memory_payload::open_of_row`.
     let subject_keys = metadata.subject_keys();
@@ -177,34 +160,10 @@ fn iterate_memories(
         )
         .map_err(|e| RebuildError::Metadata(format!("text unreadable: {e}")))?;
         let text = String::from_utf8_lossy(&opened).into_owned();
-        let artifact_stored = match artifacts.as_ref() {
-            Some(table) => table
-                .get(&key_bytes)
-                .map_err(|e| RebuildError::Metadata(format!("artifact get: {e}")))?
-                .map(|g| g.value()),
-            None => None,
-        };
-        let questions = match artifact_stored {
-            None => Vec::new(),
-            Some(stored) => {
-                let bundle = brain_metadata::tables::memory_payload::open_of_row(
-                    subject_keys,
-                    &meta,
-                    brain_metadata::MemoryPayloadClass::Artifacts,
-                    &stored,
-                )
-                .map_err(|e| RebuildError::Metadata(format!("artifact unreadable: {e}")))?;
-                serde_json::from_slice::<brain_protocol::envelope::response::EncodeStageArtifact>(
-                    &bundle,
-                )
-                .map_or_else(|_| Vec::new(), |artifact| artifact.hype_questions)
-            }
-        };
-        let body = expanded_memory_body(&text, &questions);
 
         let mut doc = TantivyDocument::default();
         doc.add_bytes(memory_id_field, &key_bytes);
-        doc.add_text(text_field, &body);
+        doc.add_text(text_field, &text);
         doc.add_u64(kind_field, u64::from(meta.kind));
         doc.add_u64(created_at_field, meta.created_at_unix_nanos / 1_000_000);
         doc.add_u64(session_field, meta.session_id);

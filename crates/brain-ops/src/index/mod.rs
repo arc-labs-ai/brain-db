@@ -9,5 +9,6 @@ pub mod hype_contribution;
 pub mod read_trace;
 pub mod scan_plan;
 pub mod semantic_retriever;
+mod similarity;
 pub mod space_scan;
 pub mod text_indexer;

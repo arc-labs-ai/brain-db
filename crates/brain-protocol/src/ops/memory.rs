@@ -88,7 +88,7 @@ pub struct EncodeRequest {
     pub session_id: WireSessionId,
     #[serde(with = "serde_bytes")]
     pub request_id: WireUuid,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Client-supplied event time — when the memory's content actually
     /// happened, distinct from the server's write time (`created_at`).
@@ -107,13 +107,13 @@ pub struct EncodeRequest {
     ///
     /// - [`WaitMode::Ack`] (the default, omitted on the wire): return as soon
     ///   as the WAL record is durable — the synchronous ack. The async
-    ///   derivation stages (auto-edge / temporal-edge / extractor / HyPE) run
+    ///   derivation stages (auto-edge / temporal-edge / extractor) run
     ///   in the background and flow through SUBSCRIBE; the response carries
     ///   `lsn` + `pending_stages` to follow them, and `trace` is `None`.
     /// - [`WaitMode::Derived`]: block until the async derivation completes,
     ///   then return a populated `trace: EncodeTrace` — the full per-stage
     ///   timeline plus every artifact the write produced (vector, record,
-    ///   keyword terms, HyPE questions, entities / statements / relations /
+    ///   keyword terms, entities / statements / relations /
     ///   graph). Bounded by the shard's trace drain window so a stalled worker
     ///   can't hang the call; stragglers are marked `Timeout` and still land
     ///   in `MEMORY_INSPECT` later.
@@ -222,7 +222,7 @@ pub struct EncodeVectorDirectRequest {
     pub edges: Vec<EdgeRequest>,
     #[serde(with = "serde_bytes")]
     pub request_id: WireUuid,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     pub deduplicate: bool,
     /// Effective identity this direct-vector encode runs as, on behalf of the
@@ -278,11 +278,11 @@ pub struct RecallRequest {
     /// text. Costs one batched read against the per-shard `texts`
     /// table. When unset, `MemoryResult.text` is the empty string.
     pub include_text: bool,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub request_id: Option<WireUuid>,
     /// When set, RECALL reads against a snapshot that includes the
     /// txn's pending writes (read-your-writes).
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Opt-in per-stage observability. When `true`, the FINAL response
     /// frame carries a populated `trace: RecallTrace` describing each
@@ -438,9 +438,9 @@ pub struct PlanRequest {
     pub budget: PlanBudget,
     pub strategy_hint: Option<PlanStrategy>,
     pub session_filter: Option<Vec<WireSessionId>>,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub request_id: Option<WireUuid>,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Opt-in per-stage observability. When `true`, the FINAL response
     /// frame carries a populated `trace: PlanTrace` describing every node
@@ -474,9 +474,9 @@ pub struct ReasonRequest {
     pub session_filter: Option<Vec<WireSessionId>>,
     pub max_inferences: u32,
     pub budget_wall_time_ms: u32,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub request_id: Option<WireUuid>,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Opt-in per-stage observability. When `true`, the FINAL response
     /// frame carries a populated `trace: ReasonTrace` describing the full
@@ -501,7 +501,7 @@ pub struct ForgetRequest {
     pub mode: ForgetMode,
     #[serde(with = "serde_bytes")]
     pub request_id: WireUuid,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Effective identity this forget runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
@@ -669,7 +669,7 @@ pub struct MemoryInspectRequest {
 
 /// `MEMORY_INSPECT_RESP` — the durable per-memory artifact bundle: what each
 /// write stage produced (embedding vector, redb record, analyzed keyword terms,
-/// write-time HyPE questions, the extracted knowledge graph), plus the memory
+/// the extracted knowledge graph), plus the memory
 /// text. Reuses [`EncodeStageArtifact`] as the bundle shape so the live ENCODE
 /// trace and the stored inspection view are one type.
 ///
@@ -760,6 +760,299 @@ pub enum EdgeDirectionWire {
     /// ahead can describe a direction this build does not know.
     #[serde(other)]
     Unknown = 255,
+}
+
+// ============================================================
+// MEMORY_FEEDBACK — recall feedback
+// ============================================================
+
+/// Most items one `MEMORY_FEEDBACK_REQ` may carry.
+pub const MEMORY_FEEDBACK_MAX_ITEMS: usize = 64;
+
+/// Most current claims one `MEMORY_FEEDBACK_RESP` names in `wrong_claims`.
+pub const MEMORY_FEEDBACK_MAX_WRONG_CLAIMS: usize = 32;
+
+/// What the caller did with one recalled memory.
+///
+/// `Wrong` is a ranking signal, not a correction: the reply names the claims
+/// the memory evidences, and a claim changes only by an explicit
+/// `STATEMENT_SUPERSEDE` or `STATEMENT_RETRACT`. A verdict byte this build
+/// does not name refuses the whole frame, because a misread verdict would
+/// move ranking the wrong way.
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr,
+)]
+#[repr(u8)]
+pub enum FeedbackVerdictWire {
+    /// The memory contributed to the caller's answer.
+    Used = 0,
+    /// The memory was recalled and not used.
+    NotUsed = 1,
+    /// The memory states something the caller found to be false.
+    Wrong = 2,
+}
+
+/// One memory's verdict inside a [`MemoryFeedbackRequest`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryFeedbackItem {
+    pub memory_id: WireMemoryId,
+    pub verdict: FeedbackVerdictWire,
+    /// The claim the verdict is about, when the caller can name one.
+    #[serde(
+        with = "crate::cbor::opt_byte_array16",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub statement_id: Option<WireUuid>,
+}
+
+/// A feedback frame outside the bounds `MEMORY_FEEDBACK` accepts. A frame
+/// that breaks one is refused whole, at construction and at decode.
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
+pub enum MemoryFeedbackBoundError {
+    #[error("request_id must be nonzero")]
+    NilRequestId,
+    #[error("items must name at least one memory")]
+    NoItems,
+    #[error("items carries {count} entries; at most {MEMORY_FEEDBACK_MAX_ITEMS} are accepted")]
+    TooManyItems { count: usize },
+    #[error("memory {memory_id:#x} appears in items more than once")]
+    DuplicateMemory { memory_id: WireMemoryId },
+    #[error(
+        "recorded plus unknown is {count}; at most {MEMORY_FEEDBACK_MAX_ITEMS} items are answered"
+    )]
+    TooManyOutcomes { count: usize },
+    #[error(
+        "wrong_claims carries {count} claims; at most {MEMORY_FEEDBACK_MAX_WRONG_CLAIMS} are named"
+    )]
+    TooManyWrongClaims { count: usize },
+}
+
+/// `MEMORY_FEEDBACK_REQ` — the caller's verdicts on memories a recall
+/// returned. Idempotent on `request_id`: a repeat is answered from the first
+/// application's receipt and counts once.
+///
+/// Holds 1..=[`MEMORY_FEEDBACK_MAX_ITEMS`] items, each naming a distinct
+/// memory, under a nonzero `request_id`. [`MemoryFeedbackRequest::new`] and
+/// the decoder refuse anything else.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(
+    try_from = "MemoryFeedbackRequestFields",
+    into = "MemoryFeedbackRequestFields"
+)]
+pub struct MemoryFeedbackRequest {
+    request_id: WireUuid,
+    recall_request_id: Option<WireUuid>,
+    items: Vec<MemoryFeedbackItem>,
+    act_as: Option<ActAs>,
+}
+
+impl MemoryFeedbackRequest {
+    /// Build a feedback request, refusing a nil `request_id`, an empty or
+    /// oversized `items`, and a memory named twice.
+    pub fn new(
+        request_id: WireUuid,
+        recall_request_id: Option<WireUuid>,
+        items: Vec<MemoryFeedbackItem>,
+        act_as: Option<ActAs>,
+    ) -> Result<Self, MemoryFeedbackBoundError> {
+        if request_id == [0u8; 16] {
+            return Err(MemoryFeedbackBoundError::NilRequestId);
+        }
+        if items.is_empty() {
+            return Err(MemoryFeedbackBoundError::NoItems);
+        }
+        if items.len() > MEMORY_FEEDBACK_MAX_ITEMS {
+            return Err(MemoryFeedbackBoundError::TooManyItems { count: items.len() });
+        }
+        let mut ids = [0 as WireMemoryId; MEMORY_FEEDBACK_MAX_ITEMS];
+        let ids = &mut ids[..items.len()];
+        for (slot, item) in ids.iter_mut().zip(&items) {
+            *slot = item.memory_id;
+        }
+        ids.sort_unstable();
+        if let Some(pair) = ids.windows(2).find(|pair| pair[0] == pair[1]) {
+            return Err(MemoryFeedbackBoundError::DuplicateMemory { memory_id: pair[0] });
+        }
+        Ok(Self {
+            request_id,
+            recall_request_id,
+            items,
+            act_as,
+        })
+    }
+
+    /// Idempotency key of this feedback.
+    #[must_use]
+    pub fn request_id(&self) -> WireUuid {
+        self.request_id
+    }
+
+    /// The recall whose results this feedback judges, when the caller kept it.
+    #[must_use]
+    pub fn recall_request_id(&self) -> Option<WireUuid> {
+        self.recall_request_id
+    }
+
+    /// The verdicts, one per distinct memory.
+    #[must_use]
+    pub fn items(&self) -> &[MemoryFeedbackItem] {
+        &self.items
+    }
+
+    /// Effective identity this feedback runs as; `None` runs it as the
+    /// connection's own key-bound identity.
+    #[must_use]
+    pub fn act_as(&self) -> Option<&ActAs> {
+        self.act_as.as_ref()
+    }
+}
+
+/// Wire mirror of [`MemoryFeedbackRequest`]; decoding goes through
+/// [`MemoryFeedbackRequest::new`].
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct MemoryFeedbackRequestFields {
+    #[serde(with = "serde_bytes")]
+    request_id: WireUuid,
+    #[serde(
+        with = "crate::cbor::opt_byte_array16",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    recall_request_id: Option<WireUuid>,
+    items: Vec<MemoryFeedbackItem>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    act_as: Option<ActAs>,
+}
+
+impl TryFrom<MemoryFeedbackRequestFields> for MemoryFeedbackRequest {
+    type Error = MemoryFeedbackBoundError;
+
+    fn try_from(fields: MemoryFeedbackRequestFields) -> Result<Self, Self::Error> {
+        Self::new(
+            fields.request_id,
+            fields.recall_request_id,
+            fields.items,
+            fields.act_as,
+        )
+    }
+}
+
+impl From<MemoryFeedbackRequest> for MemoryFeedbackRequestFields {
+    fn from(request: MemoryFeedbackRequest) -> Self {
+        Self {
+            request_id: request.request_id,
+            recall_request_id: request.recall_request_id,
+            items: request.items,
+            act_as: request.act_as,
+        }
+    }
+}
+
+/// `MEMORY_FEEDBACK_RESP` — what one feedback request recorded.
+///
+/// `recorded` counts the items applied; `unknown` names the memories that
+/// are absent from the caller's `(namespace, space)`, which are not
+/// recorded. Together they answer at most [`MEMORY_FEEDBACK_MAX_ITEMS`]
+/// items. `wrong_claims` names at most
+/// [`MEMORY_FEEDBACK_MAX_WRONG_CLAIMS`] current claims that the `Wrong`
+/// memories evidence, for the caller to supersede or retract.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(
+    try_from = "MemoryFeedbackResponseFields",
+    into = "MemoryFeedbackResponseFields"
+)]
+pub struct MemoryFeedbackResponse {
+    recorded: u32,
+    unknown: Vec<WireMemoryId>,
+    wrong_claims: Vec<WireUuid>,
+    recorded_at_unix_nanos: u64,
+}
+
+impl MemoryFeedbackResponse {
+    /// Build a feedback reply, refusing more answered items than a request
+    /// may carry and more than [`MEMORY_FEEDBACK_MAX_WRONG_CLAIMS`] claims.
+    pub fn new(
+        recorded: u32,
+        unknown: Vec<WireMemoryId>,
+        wrong_claims: Vec<WireUuid>,
+        recorded_at_unix_nanos: u64,
+    ) -> Result<Self, MemoryFeedbackBoundError> {
+        let count = (recorded as usize).saturating_add(unknown.len());
+        if count > MEMORY_FEEDBACK_MAX_ITEMS {
+            return Err(MemoryFeedbackBoundError::TooManyOutcomes { count });
+        }
+        if wrong_claims.len() > MEMORY_FEEDBACK_MAX_WRONG_CLAIMS {
+            return Err(MemoryFeedbackBoundError::TooManyWrongClaims {
+                count: wrong_claims.len(),
+            });
+        }
+        Ok(Self {
+            recorded,
+            unknown,
+            wrong_claims,
+            recorded_at_unix_nanos,
+        })
+    }
+
+    /// Items applied.
+    #[must_use]
+    pub fn recorded(&self) -> u32 {
+        self.recorded
+    }
+
+    /// Memories absent from the caller's space; not recorded.
+    #[must_use]
+    pub fn unknown(&self) -> &[WireMemoryId] {
+        &self.unknown
+    }
+
+    /// Current claims the `Wrong` memories evidence.
+    #[must_use]
+    pub fn wrong_claims(&self) -> &[WireUuid] {
+        &self.wrong_claims
+    }
+
+    /// When the feedback was first applied; a repeat answers the same time.
+    #[must_use]
+    pub fn recorded_at_unix_nanos(&self) -> u64 {
+        self.recorded_at_unix_nanos
+    }
+}
+
+/// Wire mirror of [`MemoryFeedbackResponse`]; decoding goes through
+/// [`MemoryFeedbackResponse::new`].
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct MemoryFeedbackResponseFields {
+    recorded: u32,
+    unknown: Vec<WireMemoryId>,
+    #[serde(with = "crate::cbor::vec_byte_array16")]
+    wrong_claims: Vec<WireUuid>,
+    recorded_at_unix_nanos: u64,
+}
+
+impl TryFrom<MemoryFeedbackResponseFields> for MemoryFeedbackResponse {
+    type Error = MemoryFeedbackBoundError;
+
+    fn try_from(fields: MemoryFeedbackResponseFields) -> Result<Self, Self::Error> {
+        Self::new(
+            fields.recorded,
+            fields.unknown,
+            fields.wrong_claims,
+            fields.recorded_at_unix_nanos,
+        )
+    }
+}
+
+impl From<MemoryFeedbackResponse> for MemoryFeedbackResponseFields {
+    fn from(response: MemoryFeedbackResponse) -> Self {
+        Self {
+            recorded: response.recorded,
+            unknown: response.unknown,
+            wrong_claims: response.wrong_claims,
+            recorded_at_unix_nanos: response.recorded_at_unix_nanos,
+        }
+    }
 }
 
 // ============================================================
@@ -879,7 +1172,7 @@ pub struct EncodeTraceStage {
     /// audit status, and for a `Timeout`/`Failed` stage the reason.
     pub detail: String,
     /// The concrete data this stage produced — the embedding vector (`embed`),
-    /// the redb metadata row (`persist`), the write-time HyPE questions, the
+    /// the redb metadata row (`persist`), the
     /// analyzed keyword terms (text-index stages), or the extracted knowledge
     /// graph (`extractor`). Present only when the caller set `wait = Derived`
     /// and the stage produced inspectable output; `None` otherwise (and absent
@@ -893,7 +1186,7 @@ pub struct EncodeTraceStage {
 /// `wait = Derived` callers that want to inspect *what each step built* — not
 /// just its latency. This is a per-stage output bag: every field is optional and
 /// each stage populates only the subset it generated (`embed` → `vector`,
-/// `persist` → `record`, the HyPE step → `hype_questions`, a text-index stage →
+/// `persist` → `record`, a text-index stage →
 /// `keyword_fields`, the extractor → `graph`, an edge stage → `graph.edges`).
 /// Empty/absent fields are omitted from the wire map. Reused by
 /// [`MemoryInspectResponse`] so the live ENCODE trace and the stored inspection
@@ -907,10 +1200,6 @@ pub struct EncodeStageArtifact {
     /// The metadata row the `persist` stage committed to redb.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<EncodeStageRecord>,
-    /// Hypothetical questions the write-time HyPE step generated for this memory
-    /// (the alternate phrasings it also embeds so recall can match a question).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub hype_questions: Vec<String>,
     /// The analyzed keyword terms a text-index stage derived, per index field —
     /// the actual tokens tantivy will match on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1296,7 +1585,7 @@ pub struct ClaimView {
     /// literal. `object_label` alone cannot answer "is this an entity?",
     /// and guessing from the label invents links for a literal whose text
     /// equals an entity's name.
-    #[serde(default, with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(default, with = "crate::cbor::opt_byte_array16")]
     pub object_entity_id: Option<WireUuid>,
     /// The claim's stored state. `Contested` on every claim of a contested
     /// cell; `Current` on a `SINGULAR` or `SET` member.
@@ -2001,13 +2290,16 @@ pub struct MemoryResult {
     /// never wired a WAL sink. Lets the client say "subscribe from
     /// the moment this memory was written."
     pub lsn: u64,
-    /// Status flags, copied verbatim from the memory row's stored flags
-    /// (`brain_metadata::tables::memory::flags`): `ACTIVE = 0x1`,
-    /// `HARD_FORGOTTEN = 0x2`, `PINNED = 0x4`, `STALE = 0x8`. Bits
-    /// `4..=31` are reserved and always clear.
+    /// Status flags: `ACTIVE = 0x1`, `HARD_FORGOTTEN = 0x2`,
+    /// `PINNED = 0x4`, `STALE = 0x8`. Bits `4..=31` are reserved and always
+    /// clear.
     ///
-    /// Only `ACTIVE` and `HARD_FORGOTTEN` are set by any writer, so a
-    /// client sees `PINNED` and `STALE` clear on every row. Whether a
+    /// `ACTIVE`, `HARD_FORGOTTEN` and `PINNED` are the memory row's stored
+    /// flags; no writer sets `PINNED`. On a recall from a created space,
+    /// `STALE` is decided when the recall runs: it is set when the memory
+    /// evidences at least one claim and every claim it evidences was
+    /// superseded, retracted or voided, and such a memory ranks at half its
+    /// score. A contested claim does not make its evidence stale. Whether a
     /// row is a consolidation summary is carried by
     /// `consolidated_at_unix_nanos`, not by a flag bit.
     pub flags: u32,
@@ -2106,7 +2398,7 @@ pub struct EnrichedStatement {
     ///
     /// Optional on the wire so an older peer that omits it still decodes;
     /// absent means "no entity object", which is the safe reading.
-    #[serde(default, with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(default, with = "crate::cbor::opt_byte_array16")]
     pub object_entity_id: Option<[u8; 16]>,
     pub confidence: f32,
     /// When the statement's EVENT happened, in unix nanos — the reified
@@ -2406,7 +2698,7 @@ pub struct LinkRequest {
     pub weight: f32,
     #[serde(with = "serde_bytes")]
     pub request_id: WireUuid,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Effective identity this link runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
@@ -2425,7 +2717,7 @@ pub struct UnlinkRequest {
     pub kind: EdgeKindWire,
     #[serde(with = "serde_bytes")]
     pub request_id: WireUuid,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Effective identity this unlink runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
@@ -2564,7 +2856,7 @@ mod serde_smoke {
 
     #[test]
     fn recall_space_read_round_trips_through_the_wire_codec() {
-        use crate::codec::cbor::{from_cbor_bytes, to_cbor_bytes};
+        use crate::cbor::{from_cbor_bytes, to_cbor_bytes};
         let read = RecallTraceSpaceRead {
             space: [7; 16],
             tip: Some(RecallTraceSpaceTip {
@@ -2615,7 +2907,7 @@ mod serde_smoke {
             text: "older response".into(),
             artifact: EncodeStageArtifact::default(),
         };
-        let bytes = crate::codec::cbor::to_cbor_bytes(&older);
+        let bytes = crate::cbor::to_cbor_bytes(&older);
         let decoded = ResponseBody::decode(Opcode::MemoryInspectResp, &bytes)
             .expect("a missing edge key must not cost the caller the whole response");
 
@@ -2667,8 +2959,8 @@ mod serde_smoke {
         // what proves the floats are not double-encoded into the map.
         let mut req_other = req.clone();
         req_other.vector = vec![9.0; 32];
-        let cbor_a = crate::codec::cbor::to_cbor_bytes(&req);
-        let cbor_b = crate::codec::cbor::to_cbor_bytes(&req_other);
+        let cbor_a = crate::cbor::to_cbor_bytes(&req);
+        let cbor_b = crate::cbor::to_cbor_bytes(&req_other);
         assert_eq!(
             cbor_a, cbor_b,
             "CBOR prefix must be invariant to vector contents (single-encode)"
@@ -2676,7 +2968,7 @@ mod serde_smoke {
 
         // The raw little-endian f32 trailer bytes must NOT appear inside
         // the CBOR section.
-        let raw = crate::codec::cbor::f32_slice_to_le_bytes(&vector);
+        let raw = crate::cbor::f32_slice_to_le_bytes(&vector);
         assert!(
             !cbor_a.windows(raw.len()).any(|w| w == raw.as_slice()),
             "CBOR section must not contain the raw f32 vector bytes"
@@ -2804,5 +3096,219 @@ mod serde_smoke {
         let bytes = body.encode();
         let decoded = ResponseBody::decode(Opcode::EncodeResp, &bytes).expect("decode");
         assert_eq!(decoded, body);
+    }
+}
+
+#[cfg(test)]
+mod feedback_tests {
+    use super::*;
+    use crate::cbor::to_cbor_bytes;
+    use crate::codec::opcode::Opcode;
+    use crate::envelope::request::RequestBody;
+    use crate::envelope::response::ResponseBody;
+    use crate::error::ProtocolError;
+
+    fn item(memory_id: WireMemoryId, verdict: FeedbackVerdictWire) -> MemoryFeedbackItem {
+        MemoryFeedbackItem {
+            memory_id,
+            verdict,
+            statement_id: None,
+        }
+    }
+
+    fn items(count: usize) -> Vec<MemoryFeedbackItem> {
+        (0..count)
+            .map(|i| item(1000 + i as WireMemoryId, FeedbackVerdictWire::Used))
+            .collect()
+    }
+
+    fn assert_request_refused(fields: &MemoryFeedbackRequestFields, needle: &str) {
+        let bytes = to_cbor_bytes(fields);
+        match RequestBody::decode(Opcode::MemoryFeedbackReq, &bytes) {
+            Err(ProtocolError::MalformedPayload(message)) => {
+                assert!(message.contains(needle), "{message}");
+            }
+            other => panic!("expected a refused frame, got {other:?}"),
+        }
+    }
+
+    fn assert_response_refused(fields: &MemoryFeedbackResponseFields, needle: &str) {
+        let bytes = to_cbor_bytes(fields);
+        match ResponseBody::decode(Opcode::MemoryFeedbackResp, &bytes) {
+            Err(ProtocolError::MalformedPayload(message)) => {
+                assert!(message.contains(needle), "{message}");
+            }
+            other => panic!("expected a refused frame, got {other:?}"),
+        }
+    }
+
+    fn request_fields(items: Vec<MemoryFeedbackItem>) -> MemoryFeedbackRequestFields {
+        MemoryFeedbackRequestFields {
+            request_id: [7; 16],
+            recall_request_id: None,
+            items,
+            act_as: None,
+        }
+    }
+
+    #[test]
+    fn feedback_request_round_trips_every_verdict() {
+        let request = MemoryFeedbackRequest::new(
+            [7; 16],
+            Some([9; 16]),
+            vec![
+                item(11, FeedbackVerdictWire::Used),
+                item(12, FeedbackVerdictWire::NotUsed),
+                MemoryFeedbackItem {
+                    memory_id: 13,
+                    verdict: FeedbackVerdictWire::Wrong,
+                    statement_id: Some([3; 16]),
+                },
+            ],
+            Some(ActAs {
+                namespace: "acme".into(),
+                space: "acme:u1".into(),
+                subject: String::new(),
+                grant: 0,
+            }),
+        )
+        .expect("within bounds");
+        let body = RequestBody::MemoryFeedback(request);
+        assert_eq!(body.opcode(), Opcode::MemoryFeedbackReq);
+        let decoded = RequestBody::decode(body.opcode(), &body.encode()).expect("decode");
+        assert_eq!(decoded, body);
+        assert_eq!(
+            crate::envelope::request::act_as_of(&decoded).map(|a| a.namespace.as_str()),
+            Some("acme")
+        );
+    }
+
+    #[test]
+    fn feedback_request_accepts_the_item_ceiling() {
+        let request = MemoryFeedbackRequest::new([7; 16], None, items(64), None).expect("64");
+        let body = RequestBody::MemoryFeedback(request);
+        let decoded = RequestBody::decode(body.opcode(), &body.encode()).expect("decode");
+        assert_eq!(decoded, body);
+    }
+
+    #[test]
+    fn feedback_request_refuses_nil_request_id() {
+        assert_eq!(
+            MemoryFeedbackRequest::new([0; 16], None, items(1), None),
+            Err(MemoryFeedbackBoundError::NilRequestId)
+        );
+        let mut fields = request_fields(items(1));
+        fields.request_id = [0; 16];
+        assert_request_refused(&fields, "request_id must be nonzero");
+    }
+
+    #[test]
+    fn feedback_request_refuses_no_items() {
+        assert_eq!(
+            MemoryFeedbackRequest::new([7; 16], None, Vec::new(), None),
+            Err(MemoryFeedbackBoundError::NoItems)
+        );
+        assert_request_refused(&request_fields(Vec::new()), "at least one memory");
+    }
+
+    #[test]
+    fn feedback_request_refuses_items_over_the_ceiling() {
+        assert_eq!(
+            MemoryFeedbackRequest::new([7; 16], None, items(65), None),
+            Err(MemoryFeedbackBoundError::TooManyItems { count: 65 })
+        );
+        assert_request_refused(&request_fields(items(65)), "carries 65 entries");
+    }
+
+    #[test]
+    fn feedback_request_refuses_a_memory_named_twice() {
+        let mut twice = items(3);
+        twice.push(item(1001, FeedbackVerdictWire::Wrong));
+        assert_eq!(
+            MemoryFeedbackRequest::new([7; 16], None, twice.clone(), None),
+            Err(MemoryFeedbackBoundError::DuplicateMemory { memory_id: 1001 })
+        );
+        assert_request_refused(&request_fields(twice), "more than once");
+    }
+
+    #[test]
+    fn feedback_request_refuses_an_unknown_verdict() {
+        #[derive(serde::Serialize)]
+        struct RawItem {
+            memory_id: WireMemoryId,
+            verdict: u8,
+        }
+        #[derive(serde::Serialize)]
+        struct RawRequest {
+            #[serde(with = "serde_bytes")]
+            request_id: WireUuid,
+            items: Vec<RawItem>,
+        }
+        let frame = |verdict| {
+            to_cbor_bytes(&RawRequest {
+                request_id: [7; 16],
+                items: vec![RawItem {
+                    memory_id: 11,
+                    verdict,
+                }],
+            })
+        };
+        let known = RequestBody::decode(Opcode::MemoryFeedbackReq, &frame(2)).expect("Wrong");
+        let RequestBody::MemoryFeedback(known) = known else {
+            panic!("expected a feedback body");
+        };
+        assert_eq!(known.items()[0].verdict, FeedbackVerdictWire::Wrong);
+        assert!(matches!(
+            RequestBody::decode(Opcode::MemoryFeedbackReq, &frame(3)),
+            Err(ProtocolError::MalformedPayload(_))
+        ));
+    }
+
+    #[test]
+    fn feedback_response_round_trips() {
+        let response =
+            MemoryFeedbackResponse::new(2, vec![99], vec![[4; 16], [5; 16]], 1_700_000_000)
+                .expect("within bounds");
+        let body = ResponseBody::MemoryFeedback(response);
+        assert_eq!(body.opcode(), Opcode::MemoryFeedbackResp);
+        assert_eq!(body.is_final(), None);
+        let decoded = ResponseBody::decode(body.opcode(), &body.encode()).expect("decode");
+        assert_eq!(decoded, body);
+    }
+
+    #[test]
+    fn feedback_response_refuses_more_outcomes_than_items() {
+        assert_eq!(
+            MemoryFeedbackResponse::new(64, vec![1], Vec::new(), 0),
+            Err(MemoryFeedbackBoundError::TooManyOutcomes { count: 65 })
+        );
+        assert_response_refused(
+            &MemoryFeedbackResponseFields {
+                recorded: 64,
+                unknown: vec![1],
+                wrong_claims: Vec::new(),
+                recorded_at_unix_nanos: 0,
+            },
+            "recorded plus unknown is 65",
+        );
+    }
+
+    #[test]
+    fn feedback_response_refuses_wrong_claims_over_the_ceiling() {
+        let claims = vec![[4; 16]; 33];
+        assert_eq!(
+            MemoryFeedbackResponse::new(1, Vec::new(), claims.clone(), 0),
+            Err(MemoryFeedbackBoundError::TooManyWrongClaims { count: 33 })
+        );
+        assert_response_refused(
+            &MemoryFeedbackResponseFields {
+                recorded: 1,
+                unknown: Vec::new(),
+                wrong_claims: claims,
+                recorded_at_unix_nanos: 0,
+            },
+            "wrong_claims carries 33 claims",
+        );
+        assert!(MemoryFeedbackResponse::new(1, Vec::new(), vec![[4; 16]; 32], 0).is_ok());
     }
 }

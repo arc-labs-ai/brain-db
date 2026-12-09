@@ -8,9 +8,14 @@
 //!   the same credential, against the same model, for the same side of
 //!   retrieval and the same text. Neither the text nor the namespace name is
 //!   stored, and a key computed in one process means nothing in another.
-//! - Every namespace shares the one LRU; capacity is a byte budget divided by
-//!   [`ENTRY_BYTES`]. A budget below one entry disables the cache, and
+//! - Every namespace shares the one store; capacity is a byte budget divided
+//!   by [`ENTRY_BYTES`]. A budget below one entry disables the cache, and
 //!   [`CueCache::scoped`] then hands back the provider untouched.
+//! - The store is striped: each stripe is its own LRU behind its own lock, a
+//!   key always lands in the same stripe, and the stripes' capacities sum to
+//!   at most the budget. LRU order is kept per stripe. One stripe per shard,
+//!   rounded up to a power of two ([`stripes_for_shards`]), so shards cueing
+//!   at once mostly take different locks.
 //! - A provider error leaves no row: the next call reaches the provider again.
 //! - [`CueCache::purge_namespace`] drops every row of one namespace, operator
 //!   and tenant alike; credential registration and revocation call it.
@@ -186,6 +191,27 @@ pub const fn entries_for_bytes(capacity_bytes: u64) -> usize {
     }
 }
 
+/// Stripes a cue cache shared by `shards` shards is split into.
+///
+/// One stripe per shard, rounded up to a power of two, so shards cueing at
+/// once mostly take different locks and no lock is crossed by every shard.
+/// Zero shards is read as the one shard that must exist.
+#[must_use]
+pub fn stripes_for_shards(shards: usize) -> NonZeroUsize {
+    NonZeroUsize::new(shards.max(1).next_power_of_two()).unwrap_or(NonZeroUsize::MIN)
+}
+
+/// The stripe `key` lives in, out of `stripes`. A key is a keyed BLAKE3
+/// digest, so its leading bytes are already uniform.
+fn stripe_of(key: &CueKey, stripes: usize) -> usize {
+    let mut leading = [0u8; 8];
+    leading.copy_from_slice(&key[..8]);
+    // The modulus is below `usize::MAX`, so the remainder fits.
+    #[allow(clippy::cast_possible_truncation)]
+    let stripe = (u64::from_le_bytes(leading) % stripes as u64) as usize;
+    stripe
+}
+
 /// One billing kind's counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CueCounts {
@@ -230,7 +256,9 @@ struct BillingCounters {
 /// The live cache behind an enabled [`CueCache`].
 struct CueStore {
     keyer: CueKeyer,
-    rows: Mutex<LruCache<CueKey, CueRow>>,
+    /// Never empty: a budget that buys no stripe builds no store.
+    stripes: Box<[Mutex<LruCache<CueKey, CueRow>>]>,
+    /// The entries the stripes hold between them at most.
     capacity: usize,
     counters: [BillingCounters; 2],
 }
@@ -240,12 +268,16 @@ impl CueStore {
         &self.counters[billing.slot()]
     }
 
-    /// The row's vector, promoted to most recently used, or `None`. Counts the
-    /// hit or the miss under `billing`.
+    fn stripe(&self, key: &CueKey) -> &Mutex<LruCache<CueKey, CueRow>> {
+        &self.stripes[stripe_of(key, self.stripes.len())]
+    }
+
+    /// The row's vector, promoted to most recently used in its stripe, or
+    /// `None`. Counts the hit or the miss under `billing`.
     fn lookup(&self, key: &CueKey, billing: CueBilling) -> Option<[f32; VECTOR_DIM]> {
         let found = {
             let _span = tracing::info_span!("brain.embedder.cache_lookup").entered();
-            self.rows.lock().get(key).map(|row| row.vector)
+            self.stripe(key).lock().get(key).map(|row| row.vector)
         };
         let counter = match found {
             Some(_) => &self.counters(billing).hits,
@@ -257,8 +289,7 @@ impl CueStore {
 
     /// Store `row` under `key`, counting the row it displaced, if any.
     fn insert(&self, key: CueKey, row: CueRow) {
-        let mut rows = self.rows.lock();
-        let displaced = rows.push(key, row);
+        let displaced = self.stripe(&key).lock().push(key, row);
         self.counters(row.billing)
             .entries
             .fetch_add(1, Ordering::Relaxed);
@@ -281,35 +312,54 @@ pub struct CueCache {
     store: Option<Arc<CueStore>>,
 }
 
-/// Renders the capacity and the resident count, never a key or the secret.
+/// Renders the capacity, the stripes and the resident count, never a key or
+/// the secret.
 impl std::fmt::Debug for CueCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CueCache")
             .field("capacity_entries", &self.capacity_entries())
+            .field("stripes", &self.stripe_count())
             .field("entries", &self.stats().entries())
             .finish_non_exhaustive()
     }
 }
 
 impl CueCache {
-    /// A cache holding as many entries as `capacity_bytes` buys, keyed under
-    /// a fresh secret. A budget below one entry builds a disabled cache and
-    /// draws no secret.
+    /// A cache holding at most as many entries as `capacity_bytes` buys,
+    /// split into at most `stripes` stripes and keyed under a fresh secret.
+    ///
+    /// The budget is shared by the stripes, never multiplied by them: a
+    /// budget too small to give every stripe one entry gets fewer stripes,
+    /// one entry each, and a budget below one entry builds a disabled cache
+    /// and draws no secret.
     ///
     /// # Errors
     /// [`CueCacheError::Entropy`] when the system random source refuses.
-    pub fn new(capacity_bytes: u64) -> Result<Self, CueCacheError> {
-        let Some(capacity) = NonZeroUsize::new(entries_for_bytes(capacity_bytes)) else {
+    pub fn new(capacity_bytes: u64, stripes: NonZeroUsize) -> Result<Self, CueCacheError> {
+        let entries = entries_for_bytes(capacity_bytes);
+        let count = stripes.get().min(entries);
+        let Some(per_stripe) = entries.checked_div(count).and_then(NonZeroUsize::new) else {
             return Ok(Self::disabled());
         };
         Ok(Self {
             store: Some(Arc::new(CueStore {
                 keyer: CueKeyer::generate()?,
-                rows: Mutex::new(LruCache::new(capacity)),
-                capacity: capacity.get(),
+                stripes: (0..count)
+                    .map(|_| Mutex::new(LruCache::new(per_stripe)))
+                    .collect(),
+                capacity: per_stripe.get() * count,
                 counters: Default::default(),
             })),
         })
+    }
+
+    /// A cache bounded to `capacity_bytes`, striped for `shards` shards by
+    /// [`stripes_for_shards`].
+    ///
+    /// # Errors
+    /// [`CueCacheError::Entropy`] when the system random source refuses.
+    pub fn for_shards(capacity_bytes: u64, shards: usize) -> Result<Self, CueCacheError> {
+        Self::new(capacity_bytes, stripes_for_shards(shards))
     }
 
     /// A cache that holds nothing: every scoped provider is the provider
@@ -319,13 +369,20 @@ impl CueCache {
         Self { store: None }
     }
 
-    /// Entries the byte budget bought; zero for a disabled cache.
+    /// Entries the byte budget bought, every stripe together; zero for a
+    /// disabled cache.
     #[must_use]
     pub fn capacity_entries(&self) -> usize {
         self.store.as_ref().map_or(0, |store| store.capacity)
     }
 
-    /// The counts by billing kind. Reads atomics only; never takes the lock.
+    /// The stripes the cache is split into; zero when disabled.
+    #[must_use]
+    pub fn stripe_count(&self) -> usize {
+        self.store.as_ref().map_or(0, |store| store.stripes.len())
+    }
+
+    /// The counts by billing kind. Reads atomics only; never takes a lock.
     #[must_use]
     pub fn stats(&self) -> CueStats {
         let Some(store) = &self.store else {
@@ -346,28 +403,32 @@ impl CueCache {
 
     /// Drop every row of `namespace`, whichever credential paid for it, and
     /// answer how many were dropped. Other namespaces' rows stay. A scan of
-    /// the whole cache under its lock: credential registration and
-    /// revocation call it, never a read or a write.
+    /// the whole cache, one stripe lock at a time: credential registration
+    /// and revocation call it, never a read or a write.
     pub fn purge_namespace(&self, namespace: &str) -> usize {
         let Some(store) = &self.store else {
             return 0;
         };
         let tag = store.keyer.namespace_tag(namespace);
-        let mut rows = store.rows.lock();
-        let doomed: Vec<CueKey> = rows
-            .iter()
-            .filter(|(_, row)| row.namespace == tag)
-            .map(|(key, _)| *key)
-            .collect();
-        for key in &doomed {
-            if let Some(row) = rows.pop(key) {
-                store
-                    .counters(row.billing)
-                    .entries
-                    .fetch_sub(1, Ordering::Relaxed);
+        let mut purged = 0;
+        for stripe in &*store.stripes {
+            let mut rows = stripe.lock();
+            let doomed: Vec<CueKey> = rows
+                .iter()
+                .filter(|(_, row)| row.namespace == tag)
+                .map(|(key, _)| *key)
+                .collect();
+            for key in &doomed {
+                if let Some(row) = rows.pop(key) {
+                    store
+                        .counters(row.billing)
+                        .entries
+                        .fetch_sub(1, Ordering::Relaxed);
+                    purged += 1;
+                }
             }
         }
-        doomed.len()
+        purged
     }
 
     /// `inner`, answering single embeds for `namespace` from this cache.
@@ -575,7 +636,8 @@ mod tests {
     }
 
     fn cache(entries: u64) -> CueCache {
-        CueCache::new(room_for(entries)).expect("the system random source answers")
+        CueCache::new(room_for(entries), NonZeroUsize::MIN)
+            .expect("the system random source answers")
     }
 
     fn scoped<D: Dispatcher + 'static>(
@@ -899,7 +961,7 @@ mod tests {
 
     #[test]
     fn a_budget_under_one_entry_disables_entirely() {
-        let cache = CueCache::new(ENTRY_BYTES as u64 - 1).unwrap();
+        let cache = CueCache::new(ENTRY_BYTES as u64 - 1, NonZeroUsize::MIN).unwrap();
         assert_eq!(cache.capacity_entries(), 0);
         let mock = CountingMock::operator(fp(0x44));
         let inner = Arc::clone(&mock) as Arc<dyn Dispatcher>;
@@ -1140,5 +1202,96 @@ mod tests {
             ENTRY_BYTES,
             32 + VECTOR_DIM * 4 + 32 + 4 + ENTRY_OVERHEAD_BYTES
         );
+    }
+
+    /// The byte budget bounds the whole cache, every namespace and every
+    /// stripe together: many namespaces filling it never hold more than the
+    /// budget covers.
+    #[test]
+    fn the_byte_bound_holds_across_namespaces() {
+        let cache = cache(5);
+        let mock = CountingMock::operator(fp(0x31));
+        for namespace in ["acme", "globex", "initech"] {
+            let view = scoped(&cache, namespace, &mock);
+            for text in ["a", "b", "c", "d"] {
+                block_on(view.embed(text)).unwrap();
+                assert!(cache.stats().entries() <= 5);
+            }
+        }
+        let counts = cache.stats().of(CueBilling::Operator);
+        assert_eq!(counts.entries, 5);
+        assert_eq!(
+            counts.evictions,
+            12 - 5,
+            "every fill past the budget evicted one row"
+        );
+    }
+
+    /// A striped cache keeps the whole budget, not a budget per stripe: its
+    /// stripes' capacities sum to at most the entries the bytes buy, and a
+    /// budget smaller than the stripe count gets fewer stripes.
+    #[test]
+    fn a_striped_cache_stays_within_its_budget() {
+        let stripes = NonZeroUsize::new(8).unwrap();
+        let cache = CueCache::new(room_for(20), stripes).unwrap();
+        assert_eq!(cache.stripe_count(), 8);
+        assert!(cache.capacity_entries() <= 20);
+        let mock = CountingMock::operator(fp(0x32));
+        let view = scoped(&cache, NS, &mock);
+        for i in 0..1_000 {
+            block_on(view.embed(&format!("cue {i}"))).unwrap();
+            let held = cache.stats().entries();
+            assert!(held <= 20, "{held} entries over a 20-entry budget");
+        }
+        assert_eq!(
+            cache.stats().entries(),
+            cache.capacity_entries() as u64,
+            "every stripe filled to its share"
+        );
+
+        let small = CueCache::new(room_for(3), stripes).unwrap();
+        assert_eq!(
+            small.stripe_count(),
+            3,
+            "one entry per stripe at most three stripes"
+        );
+        assert_eq!(small.capacity_entries(), 3);
+
+        let none = CueCache::new(ENTRY_BYTES as u64 - 1, stripes).unwrap();
+        assert_eq!(none.stripe_count(), 0);
+        assert_eq!(none.capacity_entries(), 0);
+    }
+
+    /// The stripe count follows the shard count, so shards do not all queue
+    /// on one lock.
+    #[test]
+    fn the_stripe_count_follows_the_shard_count() {
+        assert_eq!(stripes_for_shards(0).get(), 1);
+        assert_eq!(stripes_for_shards(1).get(), 1);
+        assert_eq!(stripes_for_shards(9).get(), 16);
+        assert_eq!(stripes_for_shards(127).get(), 128);
+        let cache = CueCache::for_shards(room_for(1_000), 9).unwrap();
+        assert_eq!(cache.stripe_count(), 16);
+    }
+
+    /// A purge reaches every stripe: a namespace's rows are gone wherever
+    /// their keys landed, and other namespaces' rows stay.
+    #[test]
+    fn a_purge_reaches_every_stripe() {
+        let cache = CueCache::new(room_for(512), NonZeroUsize::new(8).unwrap()).unwrap();
+        let mock = CountingMock::operator(fp(0x33));
+        let acme = scoped(&cache, NS, &mock);
+        let globex = scoped(&cache, OTHER_NS, &mock);
+        for i in 0..16 {
+            block_on(acme.embed(&format!("cue {i}"))).unwrap();
+            block_on(globex.embed(&format!("cue {i}"))).unwrap();
+        }
+        assert_eq!(cache.stats().entries(), 32);
+        assert_eq!(cache.purge_namespace(NS), 16);
+        assert_eq!(cache.stats().entries(), 16);
+        for i in 0..16 {
+            block_on(globex.embed(&format!("cue {i}"))).unwrap();
+        }
+        assert_eq!(mock.calls(), 32, "the other namespace's rows all survive");
     }
 }

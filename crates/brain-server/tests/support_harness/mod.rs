@@ -22,7 +22,7 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
@@ -72,6 +72,128 @@ impl Dispatcher for TestStubDispatcher {
 
 pub fn stub_dispatcher() -> Arc<dyn Dispatcher> {
     Arc::new(TestStubDispatcher)
+}
+
+/// Axes a text maps to when it names no keyword: the upper half of the
+/// vector, one axis per text hash.
+const UNKEYED_AXES: std::ops::Range<usize> = (VECTOR_DIM / 2)..VECTOR_DIM;
+
+/// A deterministic embedder for wire tests: each text embeds as the unit
+/// vector of one axis, chosen by the first keyword of its table that the text
+/// contains (case-insensitive), or by a hash of the whole text when it
+/// contains none. Two texts sharing a keyword's axis have cosine 1; texts on
+/// different axes have cosine 0.
+///
+/// The test holding it can switch its model fingerprint, make embeds fail
+/// as a transient transport fault, and read every text it was asked to
+/// embed.
+pub struct KeywordDispatcher {
+    keywords: Vec<(&'static str, usize)>,
+    fingerprint: Mutex<[u8; 16]>,
+    failing: Mutex<Failing>,
+    embedded: Mutex<Vec<String>>,
+}
+
+/// Which embed calls fail.
+enum Failing {
+    None,
+    All,
+    /// A call naming any of these texts exactly.
+    Texts(Vec<String>),
+}
+
+impl KeywordDispatcher {
+    /// `keywords` pairs each keyword with its axis, below `VECTOR_DIM / 2`;
+    /// synonyms share an axis.
+    pub fn new(keywords: &[(&'static str, usize)], fingerprint: [u8; 16]) -> Arc<Self> {
+        assert!(
+            keywords.iter().all(|(_, axis)| *axis < UNKEYED_AXES.start),
+            "keyword axes stay below the unkeyed half"
+        );
+        Arc::new(Self {
+            keywords: keywords.to_vec(),
+            fingerprint: Mutex::new(fingerprint),
+            failing: Mutex::new(Failing::None),
+            embedded: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The model every later embed reports.
+    pub fn set_fingerprint(&self, fingerprint: [u8; 16]) {
+        *self.fingerprint.lock().expect("fingerprint lock") = fingerprint;
+    }
+
+    /// Whether every later embed fails as a transient transport fault.
+    pub fn set_failing(&self, failing: bool) {
+        *self.failing.lock().expect("failing lock") =
+            if failing { Failing::All } else { Failing::None };
+    }
+
+    /// Fail every later embed call that names one of `texts` exactly.
+    pub fn fail_texts(&self, texts: &[&str]) {
+        *self.failing.lock().expect("failing lock") =
+            Failing::Texts(texts.iter().map(|text| (*text).to_owned()).collect());
+    }
+
+    /// Every text embedded so far, in call order, failed calls included.
+    pub fn embedded(&self) -> Vec<String> {
+        self.embedded.lock().expect("embedded lock").clone()
+    }
+
+    /// The unit vector `text` embeds as.
+    pub fn vector_of(&self, text: &str) -> [f32; VECTOR_DIM] {
+        let lower = text.to_lowercase();
+        let axis = self
+            .keywords
+            .iter()
+            .find(|(keyword, _)| lower.contains(keyword))
+            .map_or_else(
+                || {
+                    let hash = lower.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+                        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+                    });
+                    UNKEYED_AXES.start + (hash % UNKEYED_AXES.len() as u64) as usize
+                },
+                |(_, axis)| *axis,
+            );
+        let mut vector = [0.0; VECTOR_DIM];
+        vector[axis] = 1.0;
+        vector
+    }
+
+    fn answer(&self, texts: &[&str]) -> Result<Vec<[f32; VECTOR_DIM]>, brain_embed::EmbedError> {
+        self.embedded
+            .lock()
+            .expect("embedded lock")
+            .extend(texts.iter().map(|text| (*text).to_owned()));
+        let fails = match &*self.failing.lock().expect("failing lock") {
+            Failing::None => false,
+            Failing::All => true,
+            Failing::Texts(failing) => texts.iter().any(|text| failing.iter().any(|f| f == text)),
+        };
+        if fails {
+            return Err(brain_embed::EmbedError::ProviderTransport {
+                provider: "keyword-fixture",
+                detail: "the fixture is failing".into(),
+            });
+        }
+        Ok(texts.iter().map(|text| self.vector_of(text)).collect())
+    }
+}
+
+impl Dispatcher for KeywordDispatcher {
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async move { self.answer(&[text]).map(|mut vectors| vectors.remove(0)) })
+    }
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move { self.answer(texts) })
+    }
+    fn query_prefix(&self) -> &str {
+        ""
+    }
+    fn fingerprint(&self) -> [u8; 16] {
+        *self.fingerprint.lock().expect("fingerprint lock")
+    }
 }
 
 pub struct Server {
@@ -180,7 +302,7 @@ pub async fn start_in(data_dir: &Path, n_shards: usize) -> Server {
 /// depends on: config → `shard::keys::open` → the `NamespaceKeySources`
 /// factory → the namespace store's attached key sources → a sealed mention.
 pub async fn start_with_real_keystore(data_dir: &Path) -> Server {
-    start_with_real_keystore_and(data_dir, |config| config).await
+    start_with_real_keystore_and(data_dir, stub_dispatcher(), |config| config).await
 }
 
 /// [`start_with_real_keystore`] with the extractor's queues left undrained:
@@ -189,27 +311,86 @@ pub async fn start_with_real_keystore(data_dir: &Path) -> Server {
 pub async fn start_with_real_keystore_drain_disabled(data_dir: &Path) -> Server {
     start_with_real_keystore_and(
         data_dir,
+        stub_dispatcher(),
         ShardSpawnConfig::with_fixture_extractor_drain_disabled,
     )
     .await
 }
 
-async fn start_with_real_keystore_and(
+/// [`start_with_real_keystore`] embedding on `dispatcher`.
+pub async fn start_with_real_keystore_with_dispatcher(
     data_dir: &Path,
-    configure: fn(ShardSpawnConfig) -> ShardSpawnConfig,
+    dispatcher: Arc<dyn Dispatcher>,
 ) -> Server {
+    start_with_real_keystore_and(data_dir, dispatcher, |config| config).await
+}
+
+/// [`start_with_real_keystore_with_dispatcher`] with the extractor's queues
+/// left undrained.
+pub async fn start_with_real_keystore_with_dispatcher_drain_disabled(
+    data_dir: &Path,
+    dispatcher: Arc<dyn Dispatcher>,
+) -> Server {
+    start_with_real_keystore_and(
+        data_dir,
+        dispatcher,
+        ShardSpawnConfig::with_fixture_extractor_drain_disabled,
+    )
+    .await
+}
+
+/// Boot one shard on the deployment's real key material and `dispatcher`,
+/// its spawn configuration resolved from a [`config::Config`] the way the
+/// server binary resolves it: [`config::Config::for_tests`] as `configure`
+/// leaves it.
+pub async fn start_with_real_keystore_from_config(
+    data_dir: &Path,
+    dispatcher: Arc<dyn Dispatcher>,
+    configure: impl Fn(&mut config::Config),
+) -> Server {
+    let sources = real_key_sources(data_dir);
+    let mut cfg = config::Config::for_tests();
+    cfg.storage.data_dir = data_dir.to_path_buf();
+    cfg.rerank.enabled = false;
+    configure(&mut cfg);
+    start_in_with_keys(data_dir, 1, Some(sources.clone()), move |_| {
+        let deps = brain_server::shard::ShardDeps::new(
+            dispatcher.clone(),
+            Arc::new(brain_embed::CueCache::disabled()),
+            Arc::new(brain_workers::DisabledSummarizer),
+            None,
+            None,
+            Some(sources.clone() as Arc<dyn brain_planner::executor::context::NamespaceKeySources>),
+            brain_server::shard::ShardClassifier::default(),
+        );
+        ShardSpawnConfig::from_config(&cfg, deps)
+            .expect("the configuration resolves a shard")
+            .with_generation_custody(Some(sources.clone()))
+    })
+    .await
+}
+
+fn real_key_sources(data_dir: &Path) -> Arc<brain_server::shard::keys::KeystoreKeySources> {
     let keystore_cfg = brain_server::config::KeystoreConfig {
         dir: Some(data_dir.join("keystore")),
         replica_dir: Some(data_dir.join("destruction-log")),
         signing_seed: None,
     };
-    let sources = Arc::new(
+    Arc::new(
         brain_server::shard::keys::open(&keystore_cfg, data_dir, None)
             .expect("the deployment's key material opens"),
-    );
+    )
+}
+
+async fn start_with_real_keystore_and(
+    data_dir: &Path,
+    dispatcher: Arc<dyn Dispatcher>,
+    configure: fn(ShardSpawnConfig) -> ShardSpawnConfig,
+) -> Server {
+    let sources = real_key_sources(data_dir);
     start_in_with_keys(data_dir, 1, Some(sources.clone()), move |dd| {
         configure(
-            ShardSpawnConfig::new(dd, stub_dispatcher())
+            ShardSpawnConfig::new(dd, dispatcher.clone())
                 .with_key_sources(sources.clone())
                 .with_generation_custody(Some(sources.clone())),
         )
@@ -238,6 +419,112 @@ pub async fn start_with_real_keystore_paused_after_sync(data_dir: &Path, marker:
     .await
 }
 
+/// [`start_with_real_keystore_paused_after_sync`] embedding on `dispatcher`,
+/// its spawn configuration then passed through `configure`: the first write
+/// of any space whose record syncs is never applied.
+#[cfg(feature = "wal-crash-test-hooks")]
+pub async fn start_with_real_keystore_with_dispatcher_paused_after_sync(
+    data_dir: &Path,
+    marker: &Path,
+    dispatcher: Arc<dyn Dispatcher>,
+    configure: fn(ShardSpawnConfig) -> ShardSpawnConfig,
+) -> Server {
+    let sources = real_key_sources(data_dir);
+    let marker = marker.to_path_buf();
+    start_in_with_keys(data_dir, 1, Some(sources.clone()), move |dd| {
+        configure(
+            ShardSpawnConfig::new(dd, dispatcher.clone())
+                .with_key_sources(sources.clone())
+                .with_generation_custody(Some(sources.clone()))
+                .with_wal_sync_marker(marker.clone()),
+        )
+    })
+    .await
+}
+
+/// A tenant's chat credential, registered the way LLM_CREDENTIAL_PUT stores
+/// it.
+pub struct ProviderKey<'a> {
+    pub namespace: &'a str,
+    pub provider: &'a str,
+    pub base_url: &'a str,
+    pub model: &'a str,
+    pub api_key: &'a str,
+}
+
+/// Register `key` for its namespace on shard 0 before the shard boots.
+///
+/// A tenant's provider key lives in that tenant's own directory on the shard
+/// that holds it, so registering one before the shard boots means naming the
+/// namespace to that shard's registry first. Every handle opened here is
+/// closed again before the shard opens the same files: redb refuses a second
+/// open.
+fn register_provider_key(data_dir: &Path, ring: &Arc<brain_crypto::KeyRing>, key: ProviderKey<'_>) {
+    let shard_root = data_dir.join("0");
+    brain_storage::ensure_dirs(&shard_root).expect("the shard directories");
+    let setup = brain_server::shard::credential_resolver::ShardCredentials::new(ring.clone());
+    let shard = Arc::new(
+        brain_metadata::MetadataDb::open(shard_root.join("metadata.redb"))
+            .expect("the shard store"),
+    );
+    let id = {
+        let wtxn = shard.write_txn().expect("a write transaction");
+        let id = brain_metadata::namespace::namespace_intern_or_get(&wtxn, key.namespace, 0)
+            .expect("intern the namespace");
+        wtxn.commit().expect("commit");
+        id
+    };
+    let catalog = brain_storage::NamespaceCatalog::reconcile(
+        &shard_root,
+        &[(id.raw(), key.namespace.to_owned())],
+    )
+    .expect("reconcile shard catalog");
+    setup
+        .open_for_shard(shard, catalog)
+        .put(
+            brain_metadata::tables::scope::DeclScope::base(key.namespace),
+            brain_metadata::llm_credential::CredentialWrite {
+                purpose: brain_metadata::tables::llm_credential::CredentialPurpose::Chat,
+                kind: brain_metadata::tables::llm_credential::ProviderKind::from_wire_name(
+                    key.provider,
+                )
+                .expect("a dialect this build serves"),
+                provider: key.provider,
+                base_url: key.base_url,
+                model: key.model,
+                api_key: key.api_key,
+            },
+            0,
+        )
+        .expect("register credential");
+}
+
+/// [`start_with_real_keystore_with_dispatcher`] with Brain's credential store
+/// wired and `key` registered for its namespace, so the model-backed stages
+/// of that namespace resolve it.
+pub async fn start_with_real_keystore_and_provider(
+    data_dir: &Path,
+    dispatcher: Arc<dyn Dispatcher>,
+    key: ProviderKey<'_>,
+) -> Server {
+    let ring = Arc::new(brain_crypto::load_or_create(data_dir).expect("sealing key"));
+    register_provider_key(data_dir, &ring, key);
+    let credentials =
+        Arc::new(brain_server::shard::credential_resolver::ShardCredentials::new(ring));
+    let sources = real_key_sources(data_dir);
+    start_in_with_keys(data_dir, 1, Some(sources.clone()), move |dd| {
+        ShardSpawnConfig::new(dd, dispatcher.clone())
+            .with_key_sources(sources.clone())
+            .with_generation_custody(Some(sources.clone()))
+            .with_llm(LlmSpawnConfig {
+                extractor_max_tokens: None,
+                model: None,
+                credentials: Some(credentials.clone()),
+            })
+    })
+    .await
+}
+
 /// Boot a single shard with the FULL extraction pipeline live: a real
 /// embedding dispatcher plus the pattern + classifier (GLiNER) + LLM extractor
 /// tiers enabled, with the OpenAI key ferried into the LLM tier. Rerank is left
@@ -259,48 +546,17 @@ pub async fn start_full_pipeline_in(
     let ring = Arc::new(brain_crypto::load_or_create(data_dir).expect("sealing key"));
 
     if let Some((namespace, provider, model, api_key)) = provider_key {
-        // A tenant's provider key lives in that tenant's own directory on the
-        // shard that holds it, so registering one before the shard boots
-        // means naming the namespace to that shard's registry first. Every
-        // handle opened here is closed again before the shard opens the same
-        // files: redb refuses a second open.
-        let shard_root = data_dir.join("0");
-        brain_storage::ensure_dirs(&shard_root).expect("the shard directories");
-        let setup = brain_server::shard::credential_resolver::ShardCredentials::new(ring.clone());
-        let shard = Arc::new(
-            brain_metadata::MetadataDb::open(shard_root.join("metadata.redb"))
-                .expect("the shard store"),
+        register_provider_key(
+            data_dir,
+            &ring,
+            ProviderKey {
+                namespace: &namespace,
+                provider: &provider,
+                base_url: "https://api.openai.com/v1",
+                model: &model,
+                api_key: &api_key,
+            },
         );
-        let id = {
-            let wtxn = shard.write_txn().expect("a write transaction");
-            let id = brain_metadata::namespace::namespace_intern_or_get(&wtxn, &namespace, 0)
-                .expect("intern the namespace");
-            wtxn.commit().expect("commit");
-            id
-        };
-        let catalog = brain_storage::NamespaceCatalog::reconcile(
-            &shard_root,
-            &[(id.raw(), namespace.clone())],
-        )
-        .expect("reconcile shard catalog");
-        setup
-            .open_for_shard(shard, catalog)
-            .put(
-                brain_metadata::tables::scope::DeclScope::base(&namespace),
-                brain_metadata::llm_credential::CredentialWrite {
-                    purpose: brain_metadata::tables::llm_credential::CredentialPurpose::Chat,
-                    kind: brain_metadata::tables::llm_credential::ProviderKind::from_wire_name(
-                        &provider,
-                    )
-                    .expect("a dialect this build serves"),
-                    provider: &provider,
-                    base_url: "https://api.openai.com/v1",
-                    model: &model,
-                    api_key: &api_key,
-                },
-                0,
-            )
-            .expect("register credential");
     }
 
     let credentials =

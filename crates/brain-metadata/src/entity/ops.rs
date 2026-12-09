@@ -58,14 +58,14 @@ use crate::tables::entity::{
     ENTITY_BY_TYPE_TABLE, ENTITY_MERGED_FROM_TABLE, ENTITY_VECTORS_TABLE, ENTITY_VECTOR_BYTES,
 };
 use crate::tables::entity_mention::{
-    citation_key_of_by_memory, citation_key_of_by_session, citations_for_mention_bounds,
-    mention_key_of_by_subject, mentions_of_entity_bounds, mentions_of_memory_bounds,
-    mentions_of_session_bounds, mentions_of_subject_bounds, put_mention_and_citation,
-    AttributeIntent, EntityKeys, EntityMentionRow, MentionAad, MentionBySubjectKey,
-    MentionCitation, MentionCitationKey, MentionCitationRow, MentionIdentity, MentionKey,
-    MentionKeyError, MentionPayload, MentionSequence, MentionStorageError, NameTag, SubjectId,
-    ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTIONS_TABLE,
-    ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
+    citation_key_of_by_session, citations_for_mention_bounds, mention_key_of_by_subject,
+    mentions_of_entity_bounds, mentions_of_session_bounds, mentions_of_subject_bounds,
+    put_mention_and_citation, AttributeIntent, EntityKeys, EntityMentionRow, MentionAad,
+    MentionBySubjectKey, MentionCitation, MentionCitationKey, MentionCitationRow, MentionIdentity,
+    MentionKey, MentionKeyError, MentionPayload, MentionSequence, MentionStorageError, NameTag,
+    SubjectId, ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_BY_SUBJECT_TABLE,
+    ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_BY_SESSION_TABLE,
+    ENTITY_MENTION_CITATIONS_TABLE,
 };
 use crate::tables::entity_type::ENTITY_TYPES_TABLE;
 use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
@@ -146,6 +146,11 @@ pub enum EntityOpError {
     /// or a teardown touches the trigram index transactionally.
     #[error("trigram op: {0}")]
     TrigramOp(#[from] super::trigram::TrigramOpError),
+
+    /// Merge-proposal table failure, forwarded when a tombstone removes the
+    /// proposals naming the entity.
+    #[error("merge proposal: {0}")]
+    MergeProposal(#[from] super::duplicates::MergeProposalError),
 }
 
 // ---------------------------------------------------------------------------
@@ -232,10 +237,11 @@ pub struct MentionWrite {
     /// The subject whose memory supplied the spelling, and the one key
     /// that opens the payload.
     ///
-    /// `None` for a mention of an entity in the namespace's reserved
-    /// knowledge space: the name is the tenant's, so it names no
-    /// contributing end user and seals under the space-level payload key
-    /// instead. The two are refused in each other's place — see
+    /// `None` when the name is the tenant's own rather than an end user's:
+    /// always in the namespace's reserved knowledge space, and in any other
+    /// space for a name written with no end user. It seals under the
+    /// space-level payload key, which a space purge destroys and no subject
+    /// erasure reaches. A subject is refused in the knowledge space — see
     /// [`entity_mention_record`].
     pub subject: Option<SubjectId>,
     pub session: SessionId,
@@ -296,15 +302,14 @@ impl MentionWrite {
 /// away from the entity's identity tag becomes an **alias tag**, and its
 /// trigrams join the entity's fuzzy set.
 ///
-/// **The entity's space decides, and the write must agree with it.** An
-/// entity in the namespace's reserved knowledge space takes a mention
-/// naming no subject, sealed under the space-level payload key; an entity
-/// in any other space takes one naming a subject, sealed under that
-/// subject's data key. A write that disagrees is refused rather than
-/// re-keyed, because both reconciliations are losses: a subject on a
-/// knowledge-space mention makes one end user's erasure destroy the whole
-/// tenant's name for the entity, and no subject on an ordinary mention
-/// puts an end user's own spelling beyond the reach of their erasure.
+/// **A mention naming a subject seals under that subject's data key; one
+/// naming none is the tenant's and seals under the space-level payload
+/// key.** An entity in the namespace's reserved knowledge space takes only
+/// tenant mentions: a subject there is refused rather than re-keyed, because
+/// one end user's erasure would destroy the whole tenant's name for the
+/// entity. An entity in any other space takes both: an end user's spelling
+/// names that user, and a spelling written with no end user is the
+/// tenant's.
 ///
 /// Each subject has one stable row per normalized spelling. Every citing
 /// memory/session and its attribute intent is stored in its own indexed row.
@@ -315,11 +320,11 @@ impl MentionWrite {
 /// [`EntityOpError::NotFound`] if the entity has no row;
 /// [`EntityOpError::MentionCap`] if a distinct mention would exceed the cap;
 /// [`EntityOpError::Key`] carrying
-/// [`MentionKeyError::SubjectScopeMismatch`] when the write's subject and
-/// the entity's space disagree, [`MentionKeyError::NoSubjectKey`] if the
+/// [`MentionKeyError::SubjectScopeMismatch`] when the write names a subject
+/// for a knowledge-space entity, [`MentionKeyError::NoSubjectKey`] if the
 /// named subject's data key is not loaded — an erased subject cannot
 /// contribute a mention — or [`MentionKeyError::NoSpaceKey`] if the
-/// knowledge space's payload key is gone.
+/// space's payload key is gone for a tenant mention.
 pub fn entity_mention_record(
     wtxn: &WriteTransaction,
     keys: &dyn EntityKeys,
@@ -340,7 +345,7 @@ fn record_mention(
 ) -> Result<(), EntityOpError> {
     let entity_id = row.entity_id();
     let scope = row.scope();
-    if mention.subject.is_some() == scope.is_knowledge_space() {
+    if mention.subject.is_some() && scope.is_knowledge_space() {
         return Err(EntityOpError::Key(MentionKeyError::SubjectScopeMismatch));
     }
 
@@ -472,7 +477,8 @@ fn open_citation_attributes(
     Ok(payload)
 }
 
-fn require_live(row: &EntityMetadata) -> Result<(), EntityOpError> {
+/// Refuses a tombstoned entity, and a merged one naming its survivor.
+pub fn require_live(row: &EntityMetadata) -> Result<(), EntityOpError> {
     if row.is_tombstoned() {
         return Err(EntityOpError::Tombstoned(row.entity_id()));
     }
@@ -960,7 +966,7 @@ pub fn rendered_name_from(
         citing_memories.extend_from_slice(&mention.citing_memories);
         let spelling = payload.spelling;
         let normalized = normalize_name(&spelling);
-        let subject = stable
+        let subject_order = stable
             .subject()
             .unwrap_or(SubjectId::KNOWLEDGE_BASE)
             .to_bytes();
@@ -968,9 +974,10 @@ pub fn rendered_name_from(
             stable.first_seen_at(),
             normalized,
             spelling,
-            subject,
+            subject_order,
             last_seen_at,
             summary.latest_attributes.clone(),
+            stable.subject(),
         ));
     }
     // Sequence is allocated by write order and must not choose the canonical
@@ -983,7 +990,7 @@ pub fn rendered_name_from(
             &right.3,
         ))
     });
-    for (first_seen, norm, spelling, _subject, last_seen_at, attributes) in render_order {
+    for (first_seen, norm, spelling, _order, last_seen_at, attributes, subject) in render_order {
         if let Some((at, attributes)) = attributes {
             if latest_attributes
                 .as_ref()
@@ -997,6 +1004,7 @@ pub fn rendered_name_from(
                 seen_norm.insert(norm);
                 out = Some(RenderedName {
                     canonical_name: spelling,
+                    subject,
                     aliases: Vec::new(),
                     attributes: Vec::new(),
                     mention_count: 0,
@@ -1033,6 +1041,24 @@ pub fn entity_rendered_name(
         return Ok(None);
     };
     let mentions = entity_mention_views(rtxn, keys, id)?;
+    Ok(rendered_name_from(
+        row.scope(),
+        keys,
+        &mentions,
+        MentionResidency::Live,
+    ))
+}
+
+/// [`entity_rendered_name`] as `wtxn` sees it, including its own writes.
+pub fn entity_rendered_name_inside_wtxn(
+    wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    id: EntityId,
+) -> Result<Option<RenderedName>, EntityOpError> {
+    let Some(row) = read_entity_inside_wtxn(wtxn, id)? else {
+        return Ok(None);
+    };
+    let mentions = entity_mention_views_inside_wtxn(wtxn, keys, id)?;
     Ok(rendered_name_from(
         row.scope(),
         keys,
@@ -2192,9 +2218,9 @@ pub fn entity_put(
 /// is a *rendered* view — a name plus the row it was rendered from — and a
 /// create is the one place a caller supplies both halves at once.
 ///
-/// `subject` is `None` for an entity in the namespace's reserved
-/// knowledge space, and `Some` everywhere else; the two are refused in
-/// each other's place.
+/// `subject` is `None` for a tenant's own name, and always `None` for an
+/// entity in the namespace's reserved knowledge space, where a subject is
+/// refused.
 ///
 /// # Errors
 /// [`EntityOpError::Unnamed`] if `entity` has no `canonical_name`: an
@@ -2479,18 +2505,22 @@ pub fn entity_set_kb_ref(
 // can survive: on a mention, through `entity_mention_record`.
 
 /// Tombstone an entity. Tears down the resolver indexes so the resolver
-/// never sees the row again, sets `flags::TOMBSTONED`, and keeps the
-/// primary row for audit / unmerge.
+/// never sees the row again, removes every merge proposal naming it on
+/// either side, sets `flags::TOMBSTONED`, and keeps the primary row for
+/// audit / unmerge. Returns how many proposals were removed.
 ///
 /// The mentions are left alone: a tombstone is a statement about
 /// resolution, not about storage, so an untombstone restores the name.
+/// The proposals are not restored: a tombstoned entity is no duplicate
+/// candidate, and duplicate detection proposes it again once it is live.
 pub fn entity_tombstone(
     wtxn: &WriteTransaction,
     keys: &dyn EntityKeys,
     id: EntityId,
-) -> Result<(), EntityOpError> {
+) -> Result<usize, EntityOpError> {
     let current = read_entity_inside_wtxn(wtxn, id)?.ok_or(EntityOpError::NotFound(id))?;
     teardown_resolver_indexes(wtxn, keys, &current)?;
+    let proposals_removed = super::duplicates::merge_proposals_remove_entity(wtxn, id)?;
 
     // The by-(scope, type) listing index is deliberately NOT torn down:
     // the primary row persists for audit/unmerge, and ENTITY_LIST supports
@@ -2500,7 +2530,7 @@ pub fn entity_tombstone(
     next.flags |= flags::TOMBSTONED;
     let mut t = wtxn.open_table(ENTITIES_TABLE)?;
     t.insert(&next.entity_id_bytes, &next)?;
-    Ok(())
+    Ok(proposals_removed)
 }
 
 /// Remove every resolver structure that names this entity: its identity
@@ -2565,7 +2595,7 @@ pub fn teardown_resolver_indexes(
 
 /// Read the current `EntityMetadata` row for `id` inside a write
 /// transaction. Returns `None` if the row doesn't exist.
-pub(crate) fn read_entity_inside_wtxn(
+fn read_entity_inside_wtxn(
     wtxn: &WriteTransaction,
     id: EntityId,
 ) -> Result<Option<EntityMetadata>, EntityOpError> {
@@ -2675,58 +2705,6 @@ pub type SubjectMentionKeyPage = (
     Vec<(EntityId, MentionCitationKey, MemoryId)>,
     Option<(MentionBySubjectKey, MentionCitationKey)>,
 );
-
-/// Every mention row one memory cites in one scope, with its key.
-pub(crate) fn memory_mention_keys(
-    wtxn: &WriteTransaction,
-    scope: RowScope,
-    memory_id: MemoryId,
-) -> Result<Vec<(EntityId, MentionCitationKey)>, EntityOpError> {
-    let index = wtxn.open_table(ENTITY_MENTIONS_BY_MEMORY_TABLE)?;
-    let citations = wtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE)?;
-    let (lo, hi) = mentions_of_memory_bounds(scope, memory_id);
-    let mut out = Vec::new();
-    for entry in index.range(lo..=hi)? {
-        let (k, _) = entry?;
-        let citation_key = citation_key_of_by_memory(k.value());
-        let Some(citation) = citations.get(&citation_key)?.map(|guard| guard.value()) else {
-            return Err(EntityOpError::MentionIndexCorrupt);
-        };
-        if citation.key() != citation_key
-            || citation.scope() != scope
-            || citation.memory_id() != memory_id
-        {
-            return Err(EntityOpError::MentionIndexCorrupt);
-        }
-        out.push((citation.entity_id(), citation_key));
-    }
-    Ok(out)
-}
-
-/// Set or clear the archive flag on one mention. Returns whether the row
-/// existed.
-pub(crate) fn set_mention_archived(
-    wtxn: &WriteTransaction,
-    scope: RowScope,
-    key: MentionCitationKey,
-    archived: bool,
-) -> Result<bool, EntityOpError> {
-    if key.0 != scope.namespace_id || key.1 != scope.space_id_bytes {
-        return Err(EntityOpError::MentionIndexCorrupt);
-    }
-    Ok(crate::tables::entity_mention::set_citation_archived(
-        wtxn, key, archived,
-    )?)
-}
-
-/// Physically remove one mention and its two enumeration index rows.
-pub(crate) fn remove_mention(
-    wtxn: &WriteTransaction,
-    scope: RowScope,
-    key: MentionCitationKey,
-) -> Result<bool, EntityOpError> {
-    Ok(crate::tables::entity_mention::remove_citation(wtxn, scope, key)?.citation_removed)
-}
 
 // ---------------------------------------------------------------------------
 // Tests.
@@ -3405,6 +3383,60 @@ mod tests {
             entity_mentions(&rtxn, id).unwrap().len(),
             2,
             "both mentions stay, so the name is still recoverable"
+        );
+    }
+
+    #[test]
+    fn a_tombstone_removes_every_merge_proposal_naming_the_entity() {
+        use crate::entity::duplicates::{
+            merge_proposal_counterparts, merge_proposal_put, merge_proposals_of, MergeProposal,
+            ProposalRule,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let db = fresh_db(&dir);
+        let keys = fixture_entity_keys();
+        let retired = put(&db, "Priya Patel");
+        let kept = put(&db, "Priya Patil");
+        let other = put(&db, "P. Patel");
+        let proposal = |candidate| MergeProposal {
+            candidate,
+            score: 9_000,
+            rule: ProposalRule::Extraction,
+            at_unix_nanos: NOW,
+        };
+        {
+            let wtxn = db.write_txn().unwrap();
+            merge_proposal_put(&wtxn, retired, proposal(kept)).unwrap();
+            merge_proposal_put(&wtxn, other, proposal(retired)).unwrap();
+            merge_proposal_put(&wtxn, other, proposal(kept)).unwrap();
+            wtxn.commit().unwrap();
+        }
+        {
+            let wtxn = db.write_txn().unwrap();
+            assert_eq!(
+                entity_tombstone(&wtxn, &keys, retired).unwrap(),
+                2,
+                "one proposal names it as proposed, one as candidate"
+            );
+            wtxn.commit().unwrap();
+        }
+
+        let rtxn = db.read_txn().unwrap();
+        assert!(merge_proposals_of(&rtxn, retired).unwrap().is_empty());
+        let left: Vec<EntityId> = merge_proposals_of(&rtxn, other)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.candidate)
+            .collect();
+        assert_eq!(left, vec![kept], "a proposal not naming it stays");
+        assert!(merge_proposal_counterparts(&rtxn, retired, 8)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            merge_proposal_counterparts(&rtxn, kept, 8).unwrap(),
+            vec![other],
+            "the reverse index forgets the retired entity too"
         );
     }
 

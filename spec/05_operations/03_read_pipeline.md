@@ -234,12 +234,11 @@ The response carries `found`, the `memory_id`, the `text`, and an
 `EncodeStageArtifact` bundle with the same shape the live ENCODE trace uses for
 its per-stage `artifact`: the embedding `vector`, the stored `record` (kind,
 salience, times, dims, text length), the analyzed `keyword_fields` (the exact
-terms the `memory_text` index matches on), the generated `hype_questions`, and
-the typed `graph` (nodes + edges). The bundle is persisted in the
+terms the `memory_text` index matches on), and the typed `graph` (nodes + edges). The bundle is persisted in the
 `memory_artifacts` table (§10.9a) — except the vector, which is read from
 `memory_vectors`, its one durable home — and populated incrementally: the sync
-fields (record, keywords) are present the instant the write acks; the graph and
-HyPE fields fill in as the async workers settle. A memory whose async stages
+fields (record, keywords) are present the instant the write acks; the graph
+fills in as the async workers settle. A memory whose async stages
 have not yet run therefore returns `found = true` with those fields still empty
 — the same "how far along is this write" signal the ENCODE trace's drain window
 exposes, but readable for any memory at any later time.

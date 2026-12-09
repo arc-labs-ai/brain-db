@@ -12,8 +12,9 @@
 //! - Graceful shutdown via a `watch::channel`-based [`ShutdownSignal`]
 //!   shared with `main`.
 //! - Admission control at accept time via [`gate::ConnectionGate`]: a
-//!   process-wide live-connection cap (4096) and a per-peer-IP cap
-//!   (64). A cap of `0` means unlimited for that dimension.
+//!   process-wide live-connection cap sized from the descriptor budget
+//!   ([`brain_core::bounds::MachineBounds::max_connections`]) and a
+//!   per-peer-IP cap (64). A cap of `0` means unlimited for that dimension.
 //!
 //! ## Not wired
 //!
@@ -44,9 +45,9 @@ use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn, Instrument as _};
 
-pub use crate::dispatch::Topology;
+pub use super::dispatch::Topology;
 
-use crate::dispatch::{
+use super::dispatch::{
     build_server_ping_frame, dispatch_frame, error_frame, run_op_dispatch, Action, CancelSubscribe,
     ConnState, IdleTimer, SubscribeStart, Tick, TxnRouteOutcome,
 };
@@ -178,10 +179,12 @@ pub struct ConnectionLimits {
     pub max_concurrent_subscriptions: u32,
 }
 
-impl Default for ConnectionLimits {
-    /// The request cap is read from the installed sizing table, so these
-    /// limits must be constructed after the bounds are installed.
-    fn default() -> Self {
+impl ConnectionLimits {
+    /// The limits a process sized by `bounds` enforces: the live-connection
+    /// cap is the table's share of the descriptor limit and the request cap is
+    /// what the process admits across every shard.
+    #[must_use]
+    pub fn for_bounds(bounds: &brain_core::bounds::MachineBounds) -> Self {
         Self {
             max_payload_bytes: MAX_PAYLOAD_BYTES as u32,
             read_timeout: Duration::from_secs(30),
@@ -189,17 +192,23 @@ impl Default for ConnectionLimits {
             idle_timeout: Duration::from_secs(300),
             ping_timeout: Duration::from_secs(30),
             outgoing_capacity: 256,
-            max_connections: 4096,
+            max_connections: bounds.max_connections,
             max_connections_per_ip: 64,
             // The requests this process admits across every shard. A
             // connection allowed more would spawn op tasks that pin their
             // bodies while no shard can reach for them.
-            max_concurrent_requests: u32::try_from(
-                brain_core::bounds::active().max_requests_in_flight,
-            )
-            .unwrap_or(u32::MAX),
+            max_concurrent_requests: u32::try_from(bounds.max_requests_in_flight)
+                .unwrap_or(u32::MAX),
             max_concurrent_subscriptions: MAX_CONCURRENT_SUBSCRIPTIONS,
         }
+    }
+}
+
+impl Default for ConnectionLimits {
+    /// The limits of the installed sizing table, so these limits must be
+    /// constructed after the bounds are installed.
+    fn default() -> Self {
+        Self::for_bounds(brain_core::bounds::active())
     }
 }
 
@@ -556,7 +565,7 @@ impl BoundConnectionListener {
 /// reader + writer halves and runs three loops:
 ///
 /// 1. **Reader** — pulls frames from the socket, decides via
-///    [`crate::dispatch::dispatch_frame`] whether to handle inline,
+///    [`super::dispatch::dispatch_frame`] whether to handle inline,
 ///    spawn a per-op dispatch sub-task, or close. Drives the idle /
 ///    auth timer in the same `select!`.
 /// 2. **Writer** — drains a per-connection `flume` queue and writes
@@ -584,7 +593,7 @@ struct Channel<'a> {
 /// `transport_confidential` says whether this connection's transport
 /// protects its contents — TLS, mTLS, or a loopback peer. Ops that accept
 /// a secret from the client refuse when it is false.
-pub(crate) async fn serve_connection<S>(
+async fn serve_connection<S>(
     stream: S,
     topology: Topology,
     event_hub: ShardEventHub,
@@ -700,8 +709,18 @@ async fn abort_orphaned_transactions(shards: &[ShardHandle], connection_id: [u8;
 // this frame" hint that lets the writer loop tear down on the right
 // frame (BYE, fatal ERROR).
 pub struct OutgoingFrame {
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) close_after: bool,
+    bytes: Vec<u8>,
+    close_after: bool,
+}
+
+impl OutgoingFrame {
+    /// A pre-encoded frame after which the connection stays open.
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            close_after: false,
+        }
+    }
 }
 
 async fn writer_loop<W>(
@@ -851,7 +870,7 @@ where
                         // Once handshake is complete, drop the auth deadline.
                         if matches!(
                             state.phase,
-                            crate::dispatch::ConnPhase::Established { .. }
+                            super::dispatch::ConnPhase::Established { .. }
                         ) {
                             handshake_deadline = None;
                         }
@@ -1431,13 +1450,46 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering as AtomicOrdering;
 
-    use crate::shard::ShardRequest;
+    use crate::shard::test_support::detached_handle;
 
     #[test]
     fn defaults_match_spec_caps() {
         let limits = ConnectionLimits::default();
         assert_eq!(limits.max_payload_bytes as usize, MAX_PAYLOAD_BYTES);
         assert_eq!(limits.read_timeout, Duration::from_secs(30));
+        assert_eq!(
+            limits.max_connections,
+            brain_core::bounds::active().max_connections
+        );
+    }
+
+    #[test]
+    fn the_connection_cap_follows_the_descriptor_limit() {
+        use brain_core::bounds::{
+            resolve, Overrides, Probe, DEFAULT_FD_SOFT_LIMIT, MAX_CONNECTIONS, MIN_CONNECTIONS,
+        };
+        let at = |fds: usize| {
+            let bounds = resolve(
+                &Probe {
+                    fd_soft_limit: Some(fds),
+                    ..Probe::unconfigured()
+                },
+                &Overrides::default(),
+            );
+            (bounds, ConnectionLimits::for_bounds(&bounds))
+        };
+        let (small_bounds, small) = at(DEFAULT_FD_SOFT_LIMIT);
+        let (_, raised) = at(4096);
+        assert_eq!(small.max_connections, small_bounds.max_connections);
+        assert!(small.max_connections < MAX_CONNECTIONS);
+        assert!(raised.max_connections > small.max_connections);
+        assert_eq!(at(1 << 20).1.max_connections, MAX_CONNECTIONS);
+        // Zero would disable the gate; a starved limit keeps the floor.
+        assert_eq!(at(0).1.max_connections, MIN_CONNECTIONS);
+        assert_eq!(
+            small.max_concurrent_requests as usize,
+            small_bounds.max_requests_in_flight
+        );
     }
 
     #[test]
@@ -1469,17 +1521,12 @@ mod tests {
         let counter = Arc::new(AtomicUsize::new(0));
         let mut shards = Vec::with_capacity(n as usize);
         for shard_id in 0..n {
-            let (tx, rx) = flume::unbounded::<ShardRequest>();
+            let (handle, inbox) = detached_handle(shard_id);
             let counter_for_task = counter.clone();
-            tokio::spawn(async move {
-                while let Ok(req) = rx.recv_async().await {
-                    if let ShardRequest::AbortOrphanedTxns { reply_tx, .. } = req {
-                        counter_for_task.fetch_add(1, AtomicOrdering::SeqCst);
-                        let _ = reply_tx.send_async(0).await;
-                    }
-                }
-            });
-            shards.push(ShardHandle::new_for_test(shard_id, tx));
+            tokio::spawn(inbox.answer_orphan_sweeps(move || {
+                counter_for_task.fetch_add(1, AtomicOrdering::SeqCst);
+            }));
+            shards.push(handle);
         }
         (shards, counter)
     }

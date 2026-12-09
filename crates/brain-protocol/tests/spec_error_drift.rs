@@ -278,7 +278,7 @@ fn discriminants() -> BTreeMap<String, u16> {
 
 /// Every `ErrorCodeWire` variant name, read from its declaration.
 ///
-/// The crate's CBOR helpers are `pub(crate)`, so an integration test cannot
+/// The crate's CBOR helpers are not public, so an integration test cannot
 /// enumerate the vocabulary at runtime. Reading the declaration is the
 /// honest alternative: this is a drift test between two documents, and it
 /// reads both as text rather than widening the library API for a test.

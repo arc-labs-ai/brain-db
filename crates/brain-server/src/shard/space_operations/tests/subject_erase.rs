@@ -1,0 +1,390 @@
+//! Subject erasure on an exact space: one synced record destroys the
+//! subject's keys in the generation, then its memories are hard-forgotten,
+//! and the published read keys keep no ring of it. A legal hold refuses the
+//! erasure whole, and no other subject, space or generation changes.
+
+use brain_core::VECTOR_DIM;
+use brain_metadata::legal_hold::{legal_hold_set, HoldScope};
+use brain_metadata::tables::entity_mention::{SubjectDataKeys, SubjectKeyState};
+use brain_metadata::{work_pending_list, RowScope, SpaceWork};
+use brain_planner::executor::WarmState;
+use brain_storage::wal::payload::{SpaceSubjectErasePayload, MAX_SPACE_SUBJECT_ERASE_LIMIT};
+use brain_workers::workers::space_entity_index::EntityVector;
+use brain_workers::workers::SpaceDerivationPortError;
+
+use super::super::erasure::{SpaceSubjectEraseOutcome, SpaceSubjectErasure};
+use super::derivation::{encode, extracted_graph, target};
+use super::*;
+
+const ALICE: SubjectId = SubjectId::from_bytes([0x41; 16]);
+const BOB: SubjectId = SubjectId::from_bytes([0x42; 16]);
+
+/// ENCODE memory `slot` into `identity` as `subject`, committed at `lsn`.
+async fn encode_as(
+    fixture: &Fixture,
+    owner: &Arc<SpaceOperations>,
+    drain: &flume::Receiver<WalAppendMessage>,
+    identity: SpaceIdentity,
+    subject: Option<SubjectId>,
+    slot: u64,
+    lsn: u64,
+) -> RequestCaller {
+    let caller = fixture.caller(identity, subject);
+    let request = RequestId::from([slot as u8; 16]);
+    let intent = fixture.intent(identity, &caller, slot, request, slot as u8);
+    let task = glommio::spawn_local(owner.clone().persist_encode(caller.clone(), intent));
+    let message = drain.recv_async().await.unwrap();
+    expect_payload(&message, identity);
+    deliver(message, owner, Lsn(lsn));
+    task.await.unwrap();
+    caller
+}
+
+async fn inspect(
+    owner: &Arc<SpaceOperations>,
+    caller: &RequestCaller,
+    memory: MemoryId,
+) -> Result<String, OpError> {
+    owner
+        .clone()
+        .inspect(
+            caller.clone(),
+            MemoryInspectRequest {
+                memory_id: memory.raw(),
+                act_as: None,
+            },
+        )
+        .await
+        .map(|inspected| inspected.text)
+}
+
+/// Erase `subject` from `identity`'s space, committing its record at `lsn`.
+async fn erase(
+    fixture: &Fixture,
+    owner: &Arc<SpaceOperations>,
+    drain: &flume::Receiver<WalAppendMessage>,
+    identity: SpaceIdentity,
+    subject: SubjectId,
+    lsn: u64,
+) -> SpaceSubjectErasure {
+    let request = RequestId::from([lsn as u8; 16]);
+    let task = glommio::spawn_local(owner.clone().erase_space_subject(
+        fixture.namespace,
+        identity.space(),
+        subject,
+        request,
+    ));
+    let message = drain.recv_async().await.unwrap();
+    let [record] = message.records.as_slice() else {
+        panic!("a subject erasure issues one WAL record");
+    };
+    assert_eq!(record.kind, WalRecordKind::SpaceSubjectErase);
+    let payload = SpaceSubjectErasePayload::from_wal_record(record).unwrap();
+    assert_eq!(payload.identity(), identity);
+    assert_eq!(payload.local_namespace(), fixture.namespace);
+    assert_eq!(payload.subject(), subject);
+    assert_eq!(payload.request_id(), request);
+    assert_eq!(payload.limit(), MAX_SPACE_SUBJECT_ERASE_LIMIT);
+    deliver(message, owner, Lsn(lsn));
+    let SpaceSubjectEraseOutcome::Erased(erasure) = task.await.unwrap() else {
+        panic!("a held space answers its erasure");
+    };
+    assert_eq!(erasure.identity(), identity);
+    erasure
+}
+
+/// The published read keys of `identity`'s space, as every reader holds them.
+async fn published_keys(
+    fixture: &Fixture,
+    owner: &Arc<SpaceOperations>,
+    identity: SpaceIdentity,
+) -> SlotRead {
+    let key = SlotKey::new(fixture.namespace, identity.space()).unwrap();
+    owner.published(key, None).await.unwrap().read().unwrap()
+}
+
+#[test]
+fn subject_erase_destroys_keys_forgets_memories_and_drops_the_cached_ring() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let (first, sibling) = (fixture.first, fixture.sibling);
+        let alice = encode_as(&fixture, &owner, &drain, first, Some(ALICE), 1, 1).await;
+        encode_as(&fixture, &owner, &drain, first, Some(ALICE), 2, 2).await;
+        let bob = encode_as(&fixture, &owner, &drain, first, Some(BOB), 3, 3).await;
+        let tenant = encode_as(&fixture, &owner, &drain, first, None, 4, 4).await;
+        let alice_sibling = encode_as(&fixture, &owner, &drain, sibling, Some(ALICE), 5, 5).await;
+
+        // A reader opens Alice's memory: her ring is now cached.
+        assert_eq!(
+            inspect(&owner, &alice, fixture.memory(1)).await.unwrap(),
+            TEXT
+        );
+        let before = published_keys(&fixture, &owner, first).await;
+        assert!(before.keys().holds_subject(ALICE));
+        drop(before);
+
+        let erasure = erase(&fixture, &owner, &drain, first, ALICE, 6).await;
+        assert!(erasure.key_was_live());
+        assert_eq!(erasure.memories(), 2);
+        assert_eq!(erasure.steps(), 1);
+        // No derivation ran: no edge, mention or entity names Alice.
+        assert_eq!(erasure.edges_unlinked(), 0);
+        assert_eq!(erasure.mentions_removed(), 0);
+        assert_eq!(erasure.entities_orphaned(), 0);
+
+        let after = published_keys(&fixture, &owner, first).await;
+        assert!(!after.keys().holds_subject(ALICE));
+        assert_eq!(
+            after.keys().subject_key_state(ALICE),
+            SubjectKeyState::Erased
+        );
+        assert!(after.keys().holds_subject(BOB));
+        drop(after);
+        for slot in [1, 2] {
+            assert!(inspect(&owner, &alice, fixture.memory(slot)).await.is_err());
+        }
+        assert_eq!(
+            inspect(&owner, &bob, fixture.memory(3)).await.unwrap(),
+            TEXT
+        );
+        assert_eq!(
+            inspect(&owner, &tenant, fixture.memory(4)).await.unwrap(),
+            TEXT
+        );
+        // The sibling space's generation keeps its own key for Alice.
+        assert_eq!(
+            inspect(&owner, &alice_sibling, fixture.memory(5))
+                .await
+                .unwrap(),
+            TEXT
+        );
+        let sibling_keys = published_keys(&fixture, &owner, sibling).await;
+        assert_eq!(
+            sibling_keys.keys().subject_key_state(ALICE),
+            SubjectKeyState::Live
+        );
+        drop(sibling_keys);
+
+        let repeat = erase(&fixture, &owner, &drain, first, ALICE, 7).await;
+        assert!(!repeat.key_was_live());
+        assert_eq!(repeat.memories(), 0);
+        assert_eq!(repeat.wrappings(), 0);
+        assert!(drain.try_recv().is_err());
+        owner.close().await;
+
+        fixture.stored(first, |operation, keys, binding| {
+            assert!(keys.replay_payload_key(binding, Some(ALICE)).is_err());
+            assert!(keys.replay_payload_key(binding, Some(BOB)).is_ok());
+            for slot in [1, 2] {
+                assert!(operation
+                    .memory_get(fixture.memory(slot))
+                    .unwrap()
+                    .is_none());
+            }
+            assert!(operation
+                .memory_get(fixture.memory(3))
+                .unwrap()
+                .unwrap()
+                .is_active());
+        });
+        fixture.stored(sibling, |_, keys, binding| {
+            assert!(keys.replay_payload_key(binding, Some(ALICE)).is_ok());
+        });
+    });
+}
+
+#[test]
+fn subject_erase_under_legal_hold_is_refused_whole() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let first = fixture.first;
+        let bob = encode_as(&fixture, &owner, &drain, first, Some(BOB), 1, 1).await;
+        let control = fixture.stores.get(fixture.namespace).unwrap();
+        let txn = control.write_txn().unwrap();
+        assert!(legal_hold_set(
+            &txn,
+            fixture.paths.uuid(),
+            RowScope::new(fixture.namespace, first.space()),
+            HoldScope::Subject(BOB),
+            "ops",
+            "litigation",
+            1,
+        )
+        .unwrap());
+        txn.commit().unwrap();
+
+        let refused = owner
+            .clone()
+            .erase_space_subject(
+                fixture.namespace,
+                first.space(),
+                BOB,
+                RequestId::from([0xB0; 16]),
+            )
+            .await;
+        assert!(matches!(refused, Err(OpError::Conflict(_))), "{refused:?}");
+        assert!(drain.try_recv().is_err());
+        assert_eq!(
+            inspect(&owner, &bob, fixture.memory(1)).await.unwrap(),
+            TEXT
+        );
+        let keys = published_keys(&fixture, &owner, first).await;
+        assert_eq!(keys.keys().subject_key_state(BOB), SubjectKeyState::Live);
+        drop(keys);
+
+        // The hold names Bob only: Alice in the same space is erased.
+        let erasure = erase(&fixture, &owner, &drain, first, ALICE, 2).await;
+        assert_eq!(erasure.memories(), 0);
+        owner.close().await;
+    });
+}
+
+#[test]
+fn subject_erase_refuses_the_knowledge_base_and_answers_an_unheld_space_not_found() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let refused = owner
+            .clone()
+            .erase_space_subject(
+                fixture.namespace,
+                fixture.first.space(),
+                SubjectId::KNOWLEDGE_BASE,
+                RequestId::from([0xC0; 16]),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(OpError::InvalidRequest(_))),
+            "{refused:?}"
+        );
+        let absent = owner
+            .clone()
+            .erase_space_subject(
+                fixture.namespace,
+                SpaceId::from([9; 16]),
+                ALICE,
+                RequestId::from([0xC1; 16]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(absent, SpaceSubjectEraseOutcome::NotFound);
+        assert!(drain.try_recv().is_err());
+        owner.close().await;
+    });
+}
+
+/// Whether `identity`'s space holds a durable entity-vector hint.
+fn entity_vectors_marked(fixture: &Fixture, identity: SpaceIdentity) -> bool {
+    let control = fixture.stores.get(fixture.namespace).unwrap();
+    let txn = control.read_txn().unwrap();
+    work_pending_list(&txn, Some(SpaceWork::EntityVectors), None, 16)
+        .unwrap()
+        .iter()
+        .any(|(space, _)| *space == identity.space())
+}
+
+/// `call`'s answer once the space's background seat, which a just-answered
+/// write may still hold, is free.
+async fn when_free<T, F, Fut>(mut call: F) -> Result<T, SpaceDerivationPortError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, SpaceDerivationPortError>>,
+{
+    for _ in 0..100 {
+        match call().await {
+            Err(SpaceDerivationPortError::QueueFull { .. }) => {
+                glommio::timer::sleep(Duration::from_millis(1)).await;
+            }
+            answered => return answered,
+        }
+    }
+    panic!("the background seat never freed");
+}
+
+#[test]
+fn subject_erase_marks_entity_vectors_before_its_record_and_drops_the_warm_vector() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let first = target(&fixture, fixture.first);
+        let limit = NonZeroUsize::new(16).unwrap();
+        // Memory 1 is the only mention of its derived entity.
+        encode(&fixture, &owner, &drain, 1, 1).await;
+        let derive = glommio::spawn_local(
+            owner
+                .clone()
+                .commit_derivations(first, vec![(fixture.memory(1), extracted_graph())]),
+        );
+        deliver(drain.recv_async().await.unwrap(), &owner, Lsn(2));
+        derive.await.unwrap();
+        let load = when_free(|| owner.clone().entity_embed_load(first, limit))
+            .await
+            .unwrap();
+        let [candidate] = load.candidates() else {
+            panic!("one queued entity: {:?}", load.candidates());
+        };
+        let vectors = vec![EntityVector::new(
+            candidate.entity(),
+            candidate.spelling().to_owned(),
+            candidate.sealed_under(),
+            Box::new([0.5; VECTOR_DIM]),
+        )];
+        let store = {
+            let owner = owner.clone();
+            glommio::spawn_local(async move {
+                when_free(|| {
+                    owner
+                        .clone()
+                        .store_entity_vectors(first, [0x3C; 16], vectors.clone())
+                })
+                .await
+            })
+        };
+        deliver(drain.recv_async().await.unwrap(), &owner, Lsn(3));
+        assert_eq!(store.await.unwrap(), 1);
+        // The drained queue clears the hint.
+        let load = when_free(|| owner.clone().entity_embed_load(first, limit))
+            .await
+            .unwrap();
+        assert!(load.candidates().is_empty());
+        assert!(!entity_vectors_marked(&fixture, fixture.first));
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        let published = owner.published(key, None).await.unwrap();
+        assert_eq!(
+            published.vectors().entity_state(),
+            WarmState::Warming { rows: 1 }
+        );
+        drop(published);
+
+        let subject = SubjectId::from_bytes([9; 16]);
+        let task = glommio::spawn_local(owner.clone().erase_space_subject(
+            fixture.namespace,
+            fixture.first.space(),
+            subject,
+            RequestId::from([0xE0; 16]),
+        ));
+        let message = drain.recv_async().await.unwrap();
+        assert!(
+            entity_vectors_marked(&fixture, fixture.first),
+            "the space is marked before the erasure's record reaches the WAL"
+        );
+        assert!(!entity_vectors_marked(&fixture, fixture.sibling));
+        deliver(message, &owner, Lsn(4));
+        let SpaceSubjectEraseOutcome::Erased(erasure) = task.await.unwrap() else {
+            panic!("a held space answers its erasure");
+        };
+        assert_eq!(erasure.memories(), 1);
+        assert_eq!(erasure.entities_orphaned(), 1);
+
+        let published = owner.published(key, None).await.unwrap();
+        assert_eq!(
+            published.vectors().entity_state(),
+            WarmState::Warming { rows: 0 },
+            "the erased entity's vector leaves the warm index"
+        );
+        drop(published);
+        owner.close().await;
+    });
+}

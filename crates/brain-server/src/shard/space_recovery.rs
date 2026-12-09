@@ -1,46 +1,108 @@
 //! Exclusive startup owner for exact-generation WAL replay.
+//!
+//! Replay reaches each namespace's keystore through one custody cache, so a
+//! namespace's custody opens once however its spaces interleave in the WAL.
+//! Replay holds up to as many generations open as the shard keeps spaces
+//! resident, so within that bound a generation opens once however its space
+//! interleaves with others.
+//! Every space slot with a pending repair intent has its own repair range,
+//! verified independently after the replay.
+//!
+//! A record of a generation whose root key is destroyed is skipped: nothing
+//! under a destroyed root can be applied or read. A generation a delete has
+//! claimed (`Retiring`) still owns its records: the claim is returned to
+//! `Active` before the generation opens, because a claim with no `SpaceRetire`
+//! record was never acknowledged, and a later `SpaceRetire` record erases the
+//! generation whatever its placement state.
+//!
+//! A `SpaceSubjectErase` record replays the erasure the live lane ran, to the
+//! same end state. Custody refuses to admit a subject's key once it records
+//! the key's destruction, and destroys it only after the subject's erasure
+//! record is synced, so every record sealed under that key precedes the
+//! erasure record and is replayed before it. Each such record converges to
+//! the live end state:
+//! - an ENCODE or transaction of the subject is skipped whole;
+//! - a derivation record applies its other entries and leaves out the
+//!   subject's, which open under no key;
+//! - an entity-vector entry of the subject opens with no vector and settles
+//!   storing none;
+//! - an entity update or rename of the subject, whose spellings open under
+//!   no key, is skipped whole; every other edit seals nothing and applies as
+//!   written;
+//! - a link record seals nothing and applies as written.
+//!
+//! The live lane committed each of them before the erasure ran, so replay
+//! finds their receipts and writes nothing again; a generation behind its
+//! WAL loses only rows the erasure record's sweep removes when it replays.
+//! Entries left out are counted once per boot.
 
-use std::cell::RefCell;
+mod consolidation;
+mod replay_generations;
+
+use std::cell::{Cell, RefCell, RefMut};
+use std::collections::{BTreeMap, HashSet};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
-use brain_core::{NamespaceId, SubjectId};
+use brain_core::bounds::SlotStoreBounds;
+use brain_core::{NamespaceId, RequestId, SpaceId, SubjectId};
 use brain_crypto::GenerationBindingId;
 use brain_metadata::{
-    commit_space_claim, commit_space_derivation, read_space_claim_receipt,
-    read_space_derivation_receipt, read_space_encode_receipt,
+    abort_space_retirement, check_space_entity_vectors, check_space_link, commit_space_claim,
+    commit_space_derivations, commit_space_entity_vectors, commit_space_link,
+    read_space_claim_receipt, read_space_derivation_receipt, read_space_encode_receipt,
     recovery::memory::{SpaceRangeRefusal, SpaceTransactionEffects},
     select_active_space,
+    space_edit::{commit_space_edit, read_space_edit_receipt, SpaceEditError},
     space_stats::StatsReconcile,
+    space_usage::{
+        commit_space_usage, read_space_usage_receipt, SpaceUsageBatch, SpaceUsageCorruption,
+        SpaceUsageError,
+    },
     tables::{
         extraction_queue::EXTRACTION_QUEUE_TABLE, memory::MEMORIES_TABLE,
         statement::STATEMENTS_TABLE,
     },
-    DerivationOrigin, EntityOpError, ExtractionQueueError, GenerationRootKeys, MentionKeyError,
-    MetadataDb, PlacementState, PredicateOpError, PublishedSpaceRecords, RelationOpError,
-    RelationTypeOpError, SpaceClaim, SpaceClaimCorruption, SpaceClaimError, SpaceDerivation,
-    SpaceDerivationError, SpaceEncodeReceipt, SpacePlacement, SpaceRepairIntent,
-    SpaceRepairJournal, SpaceRepairJournalError, SpaceRepairTarget, SubjectDataKeys,
+    DerivationOrigin, EntityOpError, ExtractionQueueError, GenerationKeyState, GenerationReadKeys,
+    GenerationRootKeys, LexicalIndexing, MentionKeyError, MetadataDb, PlacementState,
+    PredicateOpError, PublishedSpaceRecords, RelationOpError, RelationTypeOpError,
+    SealedSpaceEntityVectors, SpaceClaim, SpaceClaimCorruption, SpaceClaimError, SpaceDerivation,
+    SpaceDerivationError, SpaceEncodeReceipt, SpaceEntityVectorsCorruption,
+    SpaceEntityVectorsError, SpaceEntityVectorsOutcome, SpaceLinkBatch, SpaceLinkCorruption,
+    SpaceLinkError, SpaceLinkOutcome, SpacePlacement, SpacePlacements, SpaceRepairIntent,
+    SpaceRepairJournal, SpaceRepairJournalError, SpaceRepairTarget, SpaceRetirementError,
+    SubjectDataKeys, SubjectKeyState, SubjectSweep,
 };
 use brain_planner::executor::context::NamespaceStores;
-use brain_planner::executor::ResidentSpaceRecords;
+use brain_planner::executor::{ProcessLexicalAnalyzer, ResidentSpaceRecords};
 use brain_storage::arena::{ArenaFile, SlotAllocator};
 use brain_storage::recovery::{
     recover, MetadataSink, MetadataSinkError, RecoveryError, RecoveryReport,
 };
 use brain_storage::wal::{
     payload::{
-        SpaceClaimPayload, SpaceDerivationOrigin, SpaceDerivationPayload, SpaceEncodePayload,
-        SpaceTransactionOperationPayload, SpaceTransactionPayload,
+        SpaceClaimPayload, SpaceDerivationOrigin, SpaceDerivationPayload, SpaceEditPayload,
+        SpaceEncodePayload, SpaceEntityVectorsPayload, SpaceLinkPayload, SpaceRetirePayload,
+        SpaceSubjectErasePayload, SpaceTransactionOperationPayload, SpaceTransactionPayload,
+        SpaceUsagePayload,
     },
     record::Lsn,
     WalReader,
 };
-use brain_storage::{NamespaceCatalog, ShardPaths};
+use brain_storage::{NamespaceCatalog, NamespaceUuid, ShardPaths, SpaceIdentity};
 use redb::ReadableTable;
+use tracing::{debug, info, warn};
 
-use super::keys::{KeystoreKeySources, NamespaceGenerationCustody};
+use super::keys::KeystoreKeySources;
+use super::space_operations::{
+    edit_of_record, edit_record_header, usage_batch_of_record, CustodyCache, CustodyError,
+    EditRecordError, EditRecordHeader, ErasedGeneration, NamespaceCustody, PayloadKeys, SlotKey,
+    SubjectEraseError, SubjectErasure,
+};
+use super::space_retire::GenerationRetirement;
 use super::{ShardError, ShardRecoverySinks};
+use crate::erasure_access::DestructionSigner as _;
+use replay_generations::ReplayGenerations;
 
 /// Startup proof bound to the exact catalog and shared metadata owner used by replay.
 pub struct ReconciledSpaceWal {
@@ -48,40 +110,52 @@ pub struct ReconciledSpaceWal {
     shared: Arc<MetadataDb>,
     paths: ShardPaths,
     shard_uuid: [u8; 16],
+    repair_capacity: NonZeroUsize,
     through: Lsn,
 }
 
 impl ReconciledSpaceWal {
+    /// Replays the shard WAL and proves every pending repair intent's bound
+    /// lies inside the replayed prefix. `repair_capacity` is how many repair
+    /// intents the shard admits at once: as many as it keeps spaces resident.
     pub fn reconcile(
         arena: &mut ArenaFile,
         paths: ShardPaths,
         shard_uuid: [u8; 16],
         stores: &NamespaceStores,
         custody: Option<Arc<KeystoreKeySources>>,
+        repair_capacity: NonZeroUsize,
     ) -> Result<(Option<RecoveryReport>, SlotAllocator, Self), ShardError> {
         let shared = stores.shared();
-        let pending = SpaceRepairJournal::new(shared, &paths, shard_uuid)?.pending()?;
+        let pending =
+            SpaceRepairJournal::new(shared, &paths, shard_uuid, repair_capacity)?.pending_all()?;
+        let required = pending
+            .iter()
+            .map(|intent| intent.resolved_through())
+            .max_by_key(|through| through.raw());
         let wal_dir = paths.wal_dir();
         let durable = MetadataSink::durable_lsn(shared.as_ref());
         let (report, allocator) = if super::wal_segments_present(&wal_dir)? {
-            if let Some(intent) = pending.filter(|intent| intent.resolved_through().raw() > durable)
-            {
+            if let Some(required) = required.filter(|required| required.raw() > durable) {
                 let mut reader =
                     WalReader::open(&wal_dir, shard_uuid).map_err(RecoveryError::from)?;
                 let mut found = durable;
                 for record in &mut reader {
                     found = record.map_err(RecoveryError::from)?.lsn.raw();
-                    if found >= intent.resolved_through().raw() {
+                    if found >= required.raw() {
                         break;
                     }
                 }
-                require_repair_prefix(Some(intent), Lsn(found))?;
+                require_repair_prefix(Some(required), Lsn(found))?;
             }
-            let sinks =
-                ShardRecoverySinks::new(stores.clone()).with_space_custody(custody, pending);
+            let sinks = ShardRecoverySinks::new(stores.clone()).with_space_custody(
+                custody,
+                pending,
+                repair_capacity,
+            )?;
             let (report, allocator) = recover(arena, &wal_dir, shard_uuid, &sinks)?;
-            if let Some(space) = sinks.space.as_ref() {
-                space.verify_repair_range(stores)?;
+            if let Some(space) = sinks.space {
+                space.finish(stores)?;
             }
             (Some(report), allocator)
         } else {
@@ -94,12 +168,13 @@ impl ReconciledSpaceWal {
             (None, SlotAllocator::rebuild_from_arena(arena))
         };
         let through = Lsn(report.as_ref().map_or(0, |report| report.next_lsn - 1));
-        require_repair_prefix(pending, through)?;
+        require_repair_prefix(required, through)?;
         let proof = Self {
             catalog: Arc::clone(stores.catalog()),
             shared: Arc::clone(shared),
             paths,
             shard_uuid,
+            repair_capacity,
             through,
         };
         Ok((report, allocator, proof))
@@ -118,15 +193,21 @@ impl ReconciledSpaceWal {
         {
             return Err(SpaceRepairJournalError::WrongStore);
         }
-        SpaceRepairJournal::new(stores.shared(), &self.paths, self.shard_uuid)
+        SpaceRepairJournal::new(
+            stores.shared(),
+            &self.paths,
+            self.shard_uuid,
+            self.repair_capacity,
+        )
     }
 }
 
-fn require_repair_prefix(pending: Option<SpaceRepairIntent>, found: Lsn) -> Result<(), ShardError> {
-    if let Some(intent) = pending {
-        if found.raw() < intent.resolved_through().raw() {
+/// `found` must reach `required`, the highest bound of any pending repair.
+fn require_repair_prefix(required: Option<Lsn>, found: Lsn) -> Result<(), ShardError> {
+    if let Some(required) = required {
+        if found.raw() < required.raw() {
             return Err(ShardError::SpaceRepairPrefix {
-                required: intent.resolved_through().raw(),
+                required: required.raw(),
                 found: found.raw(),
             });
         }
@@ -135,13 +216,21 @@ fn require_repair_prefix(pending: Option<SpaceRepairIntent>, found: Lsn) -> Resu
 }
 
 /// The startup replay driver is synchronous and visits records in LSN order.
-/// Retain one generation engine, closing it before admitting another one.
+/// Generations stay open across records, at most `resident` of them; the
+/// least recently used one is closed before another is admitted.
+/// Each space slot with a pending repair intent is verified against its own
+/// intent and collects its own repair range.
 pub struct SpaceRecovery {
-    custody: Arc<KeystoreKeySources>,
-    current: RefCell<Option<ReplayGeneration>>,
+    custody: CustodyCache,
+    generations: RefCell<ReplayGenerations>,
     cache_bytes: NonZeroUsize,
-    pending_repair: Option<SpaceRepairIntent>,
-    repair_range: RefCell<Option<RepairRange>>,
+    read_keys: NonZeroUsize,
+    pending_repair: BTreeMap<SlotKey, SpaceRepairIntent>,
+    repair_ranges: RefCell<BTreeMap<SlotKey, RepairRange>>,
+    retired_skipped: Cell<u64>,
+    erased_skipped: Cell<u64>,
+    /// The generations whose replay left out an erased subject's entries.
+    left_out_rows: RefCell<HashSet<SpaceIdentity>>,
 }
 
 /// The WAL transactions a pending repair covers for its target space, in LSN
@@ -179,26 +268,46 @@ impl RepairRange {
 struct ReplayGeneration {
     db: MetadataDb,
     pin: PublishedSpaceRecords,
-    custody: NamespaceGenerationCustody,
+    custody: NamespaceCustody,
     placement: SpacePlacement,
     namespace: NamespaceId,
     binding: GenerationBindingId,
+    read_keys: NonZeroUsize,
+    entity_keys: Option<GenerationReadKeys>,
     verify_through: Option<Lsn>,
 }
 
 impl SpaceRecovery {
+    /// Replay through `custody`'s key sources, verifying every intent in
+    /// `pending_repair` against its own slot. Each slot has at most one
+    /// intent; a second intent for a slot is refused. At most `resident`
+    /// generations are open at once, each with a resident space's page cache.
     pub fn new(
         custody: Arc<KeystoreKeySources>,
-        pending_repair: Option<SpaceRepairIntent>,
-    ) -> Self {
-        Self {
-            custody,
-            current: RefCell::new(None),
-            cache_bytes: NonZeroUsize::new(brain_metadata::page_cache::metadata_bytes())
-                .unwrap_or(NonZeroUsize::MIN),
-            pending_repair,
-            repair_range: RefCell::new(None),
+        pending_repair: Vec<SpaceRepairIntent>,
+        resident: NonZeroUsize,
+    ) -> Result<Self, SpaceRepairJournalError> {
+        let mut pending = BTreeMap::new();
+        for intent in pending_repair {
+            let target = intent.target();
+            let key = SlotKey::new(target.namespace(), target.identity().space())
+                .map_err(|_| SpaceRepairJournalError::MalformedIntent)?;
+            if pending.insert(key, intent).is_some() {
+                return Err(SpaceRepairJournalError::MalformedIntent);
+            }
         }
+        let slot = SlotStoreBounds::for_machine(brain_core::bounds::active());
+        Ok(Self {
+            custody: CustodyCache::new(Some(custody)),
+            generations: RefCell::new(ReplayGenerations::new(resident)),
+            cache_bytes: slot.page_cache_bytes(),
+            read_keys: slot.read_keys(),
+            pending_repair: pending,
+            repair_ranges: RefCell::new(BTreeMap::new()),
+            retired_skipped: Cell::new(0),
+            erased_skipped: Cell::new(0),
+            left_out_rows: RefCell::new(HashSet::new()),
+        })
     }
 
     pub fn apply(
@@ -210,12 +319,12 @@ impl SpaceRecovery {
         let identity = record.identity();
         let namespace = record.local_namespace();
         record.body_for(identity, namespace).map_err(scope)?;
-        self.ensure_owner(stores, identity, namespace, lsn)?;
-        let mut current = self.current.borrow_mut();
-        current
-            .as_mut()
-            .expect("ensure_owner installs the exact generation")
-            .apply(lsn, record)
+        let Some(mut owner) = self.ensure_owner(stores, identity, namespace, lsn)? else {
+            return Ok(());
+        };
+        let erased = owner.apply(lsn, record)?;
+        self.count_erased(identity, erased);
+        Ok(())
     }
 
     pub fn apply_transaction(
@@ -240,30 +349,154 @@ impl SpaceRecovery {
                 _ => {}
             }
         }
-        self.ensure_owner(stores, identity, namespace, lsn)?;
-        let mut current = self.current.borrow_mut();
-        let generation = current
-            .as_mut()
-            .expect("ensure_owner installs the exact generation");
+        let Some(mut generation) = self.ensure_owner(stores, identity, namespace, lsn)? else {
+            return Ok(());
+        };
         if let Some(ceiling) = generation.verify_through {
             if lsn.raw() > ceiling.raw() {
                 return Err(scope("WAL record exceeds its pending space repair ceiling"));
             }
+            let key = SlotKey::new(namespace, identity.space()).map_err(scope)?;
             return self
-                .repair_range
+                .repair_ranges
                 .borrow_mut()
-                .get_or_insert_with(|| RepairRange::new(identity, namespace))
+                .entry(key)
+                .or_insert_with(|| RepairRange::new(identity, namespace))
                 .push(lsn, transaction);
         }
-        generation.apply_transaction(lsn, transaction)
+        let erased = generation.apply_transaction(lsn, transaction)?;
+        drop(generation);
+        self.count_erased(identity, erased);
+        Ok(())
     }
 
-    /// Verifies the transactions a pending repair covers against the saved
-    /// state at the repair ceiling. Called once, after the WAL replay.
-    pub fn verify_repair_range(&self, stores: &NamespaceStores) -> Result<(), RecoveryError> {
-        let Some(range) = self.repair_range.borrow_mut().take() else {
+    /// Ends the replay: verifies the transactions each pending repair covers
+    /// against its slot's saved state at that repair's ceiling, slot by slot
+    /// in slot order, then closes every generation still open, in slot order.
+    /// A refused range leaves the remaining generations to close on drop.
+    /// Records skipped because their generation was retired, and entries
+    /// left out because their subject was erased, are reported once.
+    pub fn finish(self, stores: &NamespaceStores) -> Result<(), RecoveryError> {
+        let ranges = std::mem::take(&mut *self.repair_ranges.borrow_mut());
+        for range in ranges.into_values() {
+            self.verify_one_range(stores, &range)?;
+        }
+        self.generations.borrow_mut().close_all();
+        let skipped = self.retired_skipped.get();
+        if skipped > 0 {
+            info!(
+                replay_retired_skipped = skipped,
+                "space replay skipped records of retired generations"
+            );
+        }
+        let erased = self.erased_skipped.get();
+        if erased > 0 {
+            info!(
+                replay_erased_subject_skipped = erased,
+                "space replay left out entries of erased subjects"
+            );
+        }
+        Ok(())
+    }
+
+    /// Counts `entries` of one record of `identity`'s generation left out
+    /// because their subject's key in the generation is erased.
+    fn count_erased(&self, identity: SpaceIdentity, entries: u64) {
+        if entries == 0 {
+            return;
+        }
+        self.erased_skipped
+            .set(self.erased_skipped.get().saturating_add(entries));
+        self.left_out_rows.borrow_mut().insert(identity);
+    }
+
+    /// Replays one `SpaceRetire` record: the generation it names is erased
+    /// through [`GenerationRetirement::run`], which repeats as a no-op for
+    /// every step a previous run completed. A generation replay holds open
+    /// for the slot is closed first, so no later record reaches its erased
+    /// files. Replay never begins a repair intent, so the boot's pending intents are
+    /// every intent the journal holds; a pending intent for the retired
+    /// generation is refused, as a live delete is never admitted on a slot
+    /// whose repair is unresolved.
+    pub fn apply_retire(
+        &self,
+        stores: &NamespaceStores,
+        lsn: Lsn,
+        record: &SpaceRetirePayload,
+    ) -> Result<(), MetadataSinkError> {
+        let identity = record.identity();
+        let namespace = record.local_namespace();
+        if namespace.is_system() {
+            return Err(scope("the system namespace cannot own a space"));
+        }
+        stores
+            .catalog()
+            .lookup(namespace)
+            .filter(|paths| paths.uuid() == identity.namespace())
+            .ok_or_else(|| scope("WAL namespace differs from the shard catalog address"))?;
+        let key = SlotKey::new(namespace, identity.space()).map_err(scope)?;
+        if self
+            .pending_repair
+            .get(&key)
+            .is_some_and(|intent| intent.target().identity() == identity)
+        {
+            return Err(scope("WAL retires a generation with a pending repair"));
+        }
+        self.generations.borrow_mut().close(&key);
+        let report = GenerationRetirement::new(stores, &self.custody, None)
+            .run(record, lsn, None)
+            .map_err(unavailable)?;
+        report.log();
+        Ok(())
+    }
+
+    /// Replays one `SpaceSubjectErase` record into the generation that owns
+    /// it, as the live lane ran it: the subject's keys destroyed first, then
+    /// its rows swept step by step, the last step advancing the generation
+    /// past the record. A rerun finds the keys destroyed and nothing left to
+    /// sweep. A record of a retired generation is skipped. A record inside a
+    /// pending repair's range is refused, as a live erasure is never admitted
+    /// on a slot whose repair is unresolved.
+    pub fn apply_subject_erase(
+        &self,
+        stores: &NamespaceStores,
+        lsn: Lsn,
+        record: &SpaceSubjectErasePayload,
+    ) -> Result<(), MetadataSinkError> {
+        let Some(owner) =
+            self.ensure_owner(stores, record.identity(), record.local_namespace(), lsn)?
+        else {
             return Ok(());
         };
+        if owner.verify_through.is_some() {
+            return Err(scope("WAL erases a subject inside a pending space repair"));
+        }
+        let signer = self
+            .custody
+            .sources()
+            .ok_or_else(|| scope("no key custody holds destruction records"))?
+            .signer()
+            .map_err(unavailable)?;
+        let mut erased = Vec::new();
+        let erasure = SubjectErasure::new(record, &signer, lsn)
+            .run(&*owner, &mut erased)
+            .map_err(|error| erase_refusal(lsn, error))?;
+        debug!(
+            wal_lsn = lsn.raw(),
+            generation = %erasure.identity().generation(),
+            key_was_live = erasure.key_was_live(),
+            memories = erasure.memories(),
+            steps = erasure.steps(),
+            "space replay erased a subject"
+        );
+        Ok(())
+    }
+
+    fn verify_one_range(
+        &self,
+        stores: &NamespaceStores,
+        range: &RepairRange,
+    ) -> Result<(), RecoveryError> {
         let Some(&(last, _)) = range.transactions.last() else {
             return Ok(());
         };
@@ -271,16 +504,16 @@ impl SpaceRecovery {
             lsn: lsn.raw(),
             source,
         };
-        self.ensure_owner(stores, range.identity, range.namespace, last)
-            .map_err(|source| refused(last, source))?;
-        let mut current = self.current.borrow_mut();
-        let generation = current
-            .as_mut()
-            .expect("ensure_owner installs the exact generation");
-        generation
-            .verify_range(&range)
+        let Some(mut owner) = self
+            .ensure_owner(stores, range.identity, range.namespace, last)
+            .map_err(|source| refused(last, source))?
+        else {
+            return Ok(());
+        };
+        owner
+            .verify_range(range)
             .map_err(|refusal| refused(refusal.lsn(), refusal.into_source()))?;
-        generation
+        owner
             .reconcile_stats()
             .map_err(|source| refused(last, source))
     }
@@ -305,61 +538,152 @@ impl SpaceRecovery {
                     lsn.raw()
                 ))
             })?;
-        self.ensure_owner(stores, identity, namespace, lsn)?;
-        let mut current = self.current.borrow_mut();
-        current
-            .as_mut()
-            .expect("ensure_owner installs the exact generation")
-            .apply_claim(lsn, record)
+        let Some(mut owner) = self.ensure_owner(stores, identity, namespace, lsn)? else {
+            return Ok(());
+        };
+        owner.apply_claim(lsn, record)
     }
 
-    /// Replays one derivation into the generation that owns it, through the
-    /// same apply as the live owner. The record's local namespace owns it.
+    /// Replays one derivation record into the generation that owns it, every
+    /// entry at the record's LSN in one commit. The record's local namespace
+    /// owns it.
     pub fn apply_derivation(
         &self,
         stores: &NamespaceStores,
         lsn: Lsn,
         record: &SpaceDerivationPayload,
     ) -> Result<(), MetadataSinkError> {
-        self.ensure_owner(stores, record.identity(), record.local_namespace(), lsn)?;
-        let mut current = self.current.borrow_mut();
-        current
-            .as_mut()
-            .expect("ensure_owner installs the exact generation")
-            .apply_derivation(lsn, record)
+        let Some(mut owner) =
+            self.ensure_owner(stores, record.identity(), record.local_namespace(), lsn)?
+        else {
+            return Ok(());
+        };
+        let erased = owner.apply_derivation(lsn, record)?;
+        drop(owner);
+        self.count_erased(record.identity(), erased);
+        Ok(())
     }
 
+    /// Replays one claim, entity or relation correction into the generation
+    /// that owns it. The record's local namespace owns it, and its body
+    /// rebuilds the edit the owner committed; a body that does not rebuild is
+    /// corruption, unless its spellings are sealed under an erased subject's
+    /// key, or it names a row this replay left out of its generation as an
+    /// erased subject's.
+    pub fn apply_edit(
+        &self,
+        stores: &NamespaceStores,
+        lsn: Lsn,
+        record: &SpaceEditPayload,
+    ) -> Result<(), MetadataSinkError> {
+        let Some(mut owner) =
+            self.ensure_owner(stores, record.identity(), record.local_namespace(), lsn)?
+        else {
+            return Ok(());
+        };
+        let rows_left_out = self.left_out_rows.borrow().contains(&record.identity());
+        let erased = owner.apply_edit(lsn, record, rows_left_out)?;
+        drop(owner);
+        self.count_erased(record.identity(), erased);
+        Ok(())
+    }
+
+    /// Replays one feedback record into the generation that owns it. The
+    /// record's local namespace owns it, and its body rebuilds the batch the
+    /// owner counted; a body that does not rebuild is corruption.
+    pub fn apply_usage(
+        &self,
+        stores: &NamespaceStores,
+        lsn: Lsn,
+        record: &SpaceUsagePayload,
+    ) -> Result<(), MetadataSinkError> {
+        let Some(mut owner) =
+            self.ensure_owner(stores, record.identity(), record.local_namespace(), lsn)?
+        else {
+            return Ok(());
+        };
+        owner.apply_usage(lsn, record)
+    }
+
+    /// Replays one schema record into the generation that owns it. The
+    /// record's local namespace owns it, and its body rebuilds the request the
+    /// owner applied; a body that does not rebuild is corruption.
+    pub fn apply_schema(
+        &self,
+        stores: &NamespaceStores,
+        lsn: Lsn,
+        record: &brain_storage::wal::payload::SpaceSchemaPayload,
+    ) -> Result<(), MetadataSinkError> {
+        let Some(mut owner) =
+            self.ensure_owner(stores, record.identity(), record.local_namespace(), lsn)?
+        else {
+            return Ok(());
+        };
+        owner.apply_schema(lsn, record)
+    }
+
+    /// Replays one link record into the generation that owns it. The record's
+    /// local namespace owns it; a body that does not decode is corruption.
+    pub fn apply_link(
+        &self,
+        stores: &NamespaceStores,
+        lsn: Lsn,
+        record: &SpaceLinkPayload,
+    ) -> Result<(), MetadataSinkError> {
+        let Some(mut owner) =
+            self.ensure_owner(stores, record.identity(), record.local_namespace(), lsn)?
+        else {
+            return Ok(());
+        };
+        owner.apply_link(lsn, record)
+    }
+
+    /// Replays one entity-vector record into the generation that owns it,
+    /// opening its sealed body under the generation's entity keys. The
+    /// record's local namespace owns it.
+    pub fn apply_entity_vectors(
+        &self,
+        stores: &NamespaceStores,
+        lsn: Lsn,
+        record: &SpaceEntityVectorsPayload,
+    ) -> Result<(), MetadataSinkError> {
+        let Some(mut owner) =
+            self.ensure_owner(stores, record.identity(), record.local_namespace(), lsn)?
+        else {
+            return Ok(());
+        };
+        let erased = owner.apply_entity_vectors(lsn, record)?;
+        drop(owner);
+        self.count_erased(record.identity(), erased);
+        Ok(())
+    }
+
+    /// The open generation of `identity`'s slot in `namespace`, opened for
+    /// replay when it is not held, or `None` when `identity`'s root key is
+    /// destroyed and its record is skipped. A held generation of another
+    /// identity for the same slot is closed first. A delete's claim on the
+    /// slot's placement is returned to `Active` before the generation opens.
     fn ensure_owner(
         &self,
         stores: &NamespaceStores,
-        identity: brain_storage::SpaceIdentity,
+        identity: SpaceIdentity,
         namespace: NamespaceId,
         lsn: Lsn,
-    ) -> Result<(), MetadataSinkError> {
-        let mut current = self.current.borrow_mut();
-        if current
-            .as_ref()
-            .is_some_and(|owner| owner.pin.identity() == identity && owner.namespace == namespace)
-        {
-            return Ok(());
-        }
-        drop(current.take());
-
-        let pending = self.pending_repair.filter(|intent| {
-            let target = intent.target();
-            target.identity().space() == identity.space()
-                && (target.namespace() == namespace
-                    || target.identity().namespace() == identity.namespace())
-        });
-        if let Some(intent) = pending {
-            if intent.target().identity() != identity || lsn.raw() > intent.resolved_through().raw()
-            {
-                return Err(scope("WAL conflicts with a pending exact space repair"));
-            }
-        }
+    ) -> Result<Option<RefMut<'_, ReplayGeneration>>, MetadataSinkError> {
         if namespace.is_system() {
             return Err(scope("the system namespace cannot own a space ENCODE"));
         }
+        let key = SlotKey::new(namespace, identity.space()).map_err(scope)?;
+        let held = RefMut::filter_map(self.generations.borrow_mut(), |generations| {
+            generations
+                .get_mut(&key)
+                .filter(|held| held.pin.identity() == identity)
+        });
+        let mut generations = match held {
+            Ok(held) => return Ok(Some(held)),
+            Err(generations) => generations,
+        };
+
         let catalog = stores.catalog();
         let paths = catalog
             .lookup(namespace)
@@ -371,23 +695,48 @@ impl SpaceRecovery {
         {
             return Err(scope("namespace control is not an existing file"));
         }
+        let custody = self.custody.existing(&paths).map_err(unavailable)?;
+        let root = custody
+            .write(|keystore, ring| {
+                GenerationRootKeys::new(identity, keystore, ring)?.lookup_existing()
+            })
+            .map_err(custody_refusal)?;
+        if let GenerationKeyState::Destroyed(_) = root {
+            self.retired_skipped.set(self.retired_skipped.get() + 1);
+            debug!(
+                wal_lsn = lsn.raw(),
+                generation = %identity.generation(),
+                "space replay skipped a record of a retired generation"
+            );
+            return Ok(None);
+        }
+        generations.close(&key);
+
+        let pending = self.pending_repair.get(&key).copied();
+        if let Some(intent) = pending {
+            if intent.target().identity() != identity || lsn.raw() > intent.resolved_through().raw()
+            {
+                return Err(scope("WAL conflicts with a pending exact space repair"));
+            }
+        }
         let control = stores.get(namespace).map_err(unavailable)?;
-        let mut custody = self
-            .custody
-            .open_generation_custody_existing(&paths)
+        revert_unlogged_retirement(&control, paths.uuid(), identity.space())
             .map_err(unavailable)?;
-        let (keystore, ring) = custody.parts_mut();
         // Selection only reads placement. Its creation admission limit is unused.
-        let selected = select_active_space(
-            &control,
-            catalog,
-            namespace,
-            identity.space(),
-            keystore,
-            ring,
-            NonZeroU64::MIN,
-        )
-        .map_err(scope)?;
+        let selected = custody
+            .write(|keystore, ring| {
+                Ok(select_active_space(
+                    &control,
+                    catalog,
+                    namespace,
+                    identity.space(),
+                    keystore,
+                    ring,
+                    NonZeroU64::MIN,
+                ))
+            })
+            .map_err(custody_refusal)?
+            .map_err(scope)?;
         if selected.identity() != identity {
             return Err(scope(
                 "WAL names a generation other than the active placement",
@@ -421,38 +770,113 @@ impl SpaceRecovery {
             placement,
             namespace,
             binding,
+            read_keys: self.read_keys,
+            entity_keys: None,
             verify_through,
         };
-        *current = Some(owner);
-        Ok(())
+        Ok(Some(RefMut::map(generations, |generations| {
+            generations.admit(key, owner)
+        })))
     }
 }
 
+impl ErasedGeneration for ReplayGeneration {
+    fn custody(&self) -> &NamespaceCustody {
+        &self.custody
+    }
+
+    fn binding(&self) -> GenerationBindingId {
+        self.binding
+    }
+
+    fn namespace(&self) -> NamespaceId {
+        self.namespace
+    }
+
+    fn forget_subject(&self, subject: SubjectId) {
+        if let Some(keys) = &self.entity_keys {
+            keys.forget_subject(subject);
+        }
+    }
+
+    fn commit_step(
+        &self,
+        step: impl FnOnce(
+            &MetadataDb,
+            redb::WriteTransaction,
+        ) -> Result<SubjectSweep, SubjectEraseError>,
+    ) -> Result<SubjectSweep, SubjectEraseError> {
+        let txn = self
+            .db
+            .write_txn()
+            .map_err(|error| SubjectEraseError::Store(error.into()))?;
+        self.pin
+            .require_encode_owner(&self.db, &txn, self.namespace, self.placement)
+            .map_err(SubjectEraseError::Owner)?;
+        step(&self.db, txn)
+    }
+}
+
+/// Returns a delete's claim on `space`'s placement to `Active`. A claim that
+/// survives a restart without a replayed `SpaceRetire` record belongs to a
+/// delete that was never logged, so never acknowledged, and its generation
+/// serves again. Every other placement is left as found. Answers the
+/// generation whose claim was reverted.
+pub fn revert_unlogged_retirement(
+    control: &MetadataDb,
+    namespace: NamespaceUuid,
+    space: SpaceId,
+) -> Result<Option<SpaceIdentity>, SpaceRetirementError> {
+    let placement =
+        SpacePlacements::new(control.db(), namespace, NonZeroU64::MIN)?.lookup(space)?;
+    let Some(placement) = placement else {
+        return Ok(None);
+    };
+    let PlacementState::Retiring { request_id, .. } = placement.state() else {
+        return Ok(None);
+    };
+    let identity = placement.intent().identity();
+    abort_space_retirement(control.db(), identity, request_id)?;
+    warn!(
+        generation = %identity.generation(),
+        "unlogged space delete reverted"
+    );
+    Ok(Some(identity))
+}
+
 impl ReplayGeneration {
-    fn apply(&mut self, lsn: Lsn, record: &SpaceEncodePayload) -> Result<(), MetadataSinkError> {
+    /// Releases the generation's record store and its pin. Every replayed
+    /// record is already committed, so closing publishes nothing further.
+    fn close(self) {
+        drop(self);
+    }
+
+    /// Applies one ENCODE; answers 1 when it is left out because its
+    /// subject's key is erased, else 0.
+    fn apply(&mut self, lsn: Lsn, record: &SpaceEncodePayload) -> Result<u64, MetadataSinkError> {
         if let Some(ceiling) = self.verify_through {
             if lsn.raw() > ceiling.raw() {
                 return Err(scope("WAL record exceeds its pending space repair ceiling"));
             }
-            return self.verify_committed(lsn, record);
+            return self.verify_committed(lsn, record).map(|()| 0);
         }
         let identity = self.pin.identity();
         let body = record.body_for(identity, self.namespace).map_err(scope)?;
-        let (keystore, ring) = self.custody.parts_mut();
-        let keys = GenerationRootKeys::new(identity, keystore, ring)
-            .and_then(|keys| {
-                keys.replay_payload_key(self.binding, body.subject.map(SubjectId::from_bytes))
-            })
-            .map_err(scope)?;
-        self.pin.commit_space_encode_with_keys(
+        let Some(keys) = self.payload_keys(lsn, body.subject.map(SubjectId::from_bytes))? else {
+            return Ok(1);
+        };
+        let analyzer = ProcessLexicalAnalyzer;
+        let lexical = LexicalIndexing::new(&analyzer, &keys);
+        self.pin.commit_space_encode_indexed(
             &self.db,
             self.namespace,
             self.placement,
             lsn,
             record,
             &keys,
+            Some(&lexical),
         )?;
-        Ok(())
+        Ok(0)
     }
 
     fn apply_claim(
@@ -538,73 +962,307 @@ impl ReplayGeneration {
         }
     }
 
-    /// Opens the sealed body under this generation's entity keys and commits
-    /// it at the record's LSN. Under a pending repair the committed receipt is
-    /// verified instead, and nothing is written.
+    /// Opens each entry's sealed body under this generation's entity keys,
+    /// its own subject's key for each, and commits every opened entry at the
+    /// record's LSN in one transaction: all of them or none. An entry of a
+    /// subject whose key custody cites as destroyed in this generation is
+    /// left out: no reader can open what it wrote, the live lane committed it
+    /// before the erasure ran, and the erasure record that follows it sweeps
+    /// the subject's rows. Every other entry that does not open refuses the
+    /// record. Answers how many entries were left out. Under a pending repair
+    /// the committed receipts are verified instead, and nothing is written.
     fn apply_derivation(
         &mut self,
         lsn: Lsn,
         record: &SpaceDerivationPayload,
-    ) -> Result<(), MetadataSinkError> {
+    ) -> Result<u64, MetadataSinkError> {
         if let Some(ceiling) = self.verify_through {
             if lsn.raw() > ceiling.raw() {
                 return Err(scope("WAL record exceeds its pending space repair ceiling"));
             }
-            return self.verify_derivation(lsn, record);
+            return self.verify_derivation(lsn, record).map(|()| 0);
         }
         let identity = self.pin.identity();
         let refused = |error| derivation_refusal(identity, lsn, error);
-        let (keystore, ring) = self.custody.parts_mut();
-        let root = GenerationRootKeys::new(identity, keystore, ring).map_err(scope)?;
-        let keys = root.entity_keys(self.binding).map_err(scope)?;
-        let derivation = SpaceDerivation::open(
-            identity,
-            self.namespace,
-            derivation_origin(record.origin()),
-            record.subject().map(SubjectId::from_bytes),
-            record.derived_at_unix_nanos(),
-            record.sealed_body(),
-            &keys,
-        )
-        .map_err(refused)?;
+        let keys = match self.entity_keys.take() {
+            Some(keys) => keys,
+            None => self
+                .custody
+                .read_keys(identity, self.binding, self.read_keys)
+                .map_err(scope)?,
+        };
+        let keys = &*self.entity_keys.insert(keys);
+        let mut derivations = Vec::with_capacity(record.entries().len());
+        let mut erased = 0;
+        for entry in record.entries() {
+            let subject = entry.subject().map(SubjectId::from_bytes);
+            let opened = SpaceDerivation::open(
+                identity,
+                self.namespace,
+                derivation_origin(entry.origin()),
+                subject,
+                record.derived_at_unix_nanos(),
+                entry.sealed_body(),
+                keys,
+            );
+            match opened {
+                Ok(derivation) => derivations.push(derivation),
+                Err(SpaceDerivationError::Seal(MentionKeyError::NoSubjectKey))
+                    if subject_erased(keys, subject) =>
+                {
+                    erased += 1;
+                }
+                Err(error) => return Err(refused(error)),
+            }
+        }
+        if erased > 0 {
+            debug!(
+                wal_lsn = lsn.raw(),
+                generation = %identity.generation(),
+                entries = erased,
+                "space replay left out derivation entries of an erased subject"
+            );
+        }
+        if derivations.is_empty() {
+            return Ok(erased);
+        }
         let txn = self.db.write_txn().map_err(unavailable)?;
         self.pin
             .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
-        commit_space_derivation(txn, &derivation, &keys, lsn).map_err(refused)?;
-        Ok(())
+        commit_space_derivations(txn, &derivations, keys, lsn).map_err(refused)?;
+        Ok(erased)
     }
 
-    /// A derivation inside a pending repair must already hold its receipt at
-    /// the record's LSN, and an extraction origin's queue row must be settled.
+    /// A derivation record inside a pending repair must already hold every
+    /// entry's receipt at the record's LSN, and each extraction origin's queue
+    /// row must be settled.
     fn verify_derivation(
         &self,
         lsn: Lsn,
         record: &SpaceDerivationPayload,
     ) -> Result<(), MetadataSinkError> {
         let identity = self.pin.identity();
-        let origin = derivation_origin(record.origin());
         let txn = self.db.read_txn().map_err(unavailable)?;
-        let receipt = read_space_derivation_receipt(&txn, identity, origin)
-            .map_err(|error| derivation_refusal(identity, lsn, error))?;
-        let queue_settled = match origin {
-            DerivationOrigin::Extraction { memory_id } => {
-                match txn.open_table(EXTRACTION_QUEUE_TABLE) {
-                    Ok(queue) => queue
-                        .get(memory_id.to_be_bytes())
-                        .map_err(unavailable)?
-                        .is_none(),
-                    Err(redb::TableError::TableDoesNotExist(_)) => true,
-                    Err(error) => return Err(unavailable(error)),
-                }
+        for entry in record.entries() {
+            let origin = derivation_origin(entry.origin());
+            if !derivation_committed(&txn, identity, origin, lsn)? {
+                return Err(scope(format!(
+                    "pending repair requires exact committed derivation evidence in generation {} at lsn {}",
+                    identity.generation(),
+                    lsn.raw()
+                )));
             }
-            DerivationOrigin::Request { .. } => true,
+        }
+        Ok(())
+    }
+
+    /// Opens the record's sealed spellings under this generation's keys and
+    /// commits its edit at its LSN unless its receipt already holds it. An
+    /// entity update or rename whose subject custody cites as erased in this
+    /// generation is left out: its spellings open under no key, the live lane
+    /// committed it before the erasure ran, and the erasure record that
+    /// follows it sweeps the subject's mentions. When `rows_left_out`, an
+    /// edit naming an entity, relation, claim or memory this generation does
+    /// not hold is left out too: replay left that row out as an erased
+    /// subject's, and the live lane committed the edit before the erasure
+    /// ran. Answers 1 when the record is left out, else 0. Under a pending
+    /// repair the committed receipt is verified from the record's clear part
+    /// instead, and nothing is written.
+    fn apply_edit(
+        &mut self,
+        lsn: Lsn,
+        record: &SpaceEditPayload,
+        rows_left_out: bool,
+    ) -> Result<u64, MetadataSinkError> {
+        if let Some(ceiling) = self.verify_through {
+            if lsn.raw() > ceiling.raw() {
+                return Err(scope("WAL record exceeds its pending space repair ceiling"));
+            }
+        }
+        let identity = self.pin.identity();
+        let unreadable = move |error: EditRecordError| {
+            MetadataSinkError::Corruption(format!(
+                "space edit at lsn {} refused by generation {}: {error}",
+                lsn.raw(),
+                identity.generation()
+            ))
         };
-        let matches = receipt.is_some_and(|receipt| {
-            receipt.identity() == identity && receipt.origin() == origin && receipt.lsn() == lsn
+        let header = edit_record_header(record).map_err(unreadable)?;
+        if self.verify_through.is_some() {
+            return self
+                .verify_edit(lsn, record.request_id(), header)
+                .map(|()| 0);
+        }
+        let keys = match self.entity_keys.take() {
+            Some(keys) => keys,
+            None => self
+                .custody
+                .read_keys(identity, self.binding, self.read_keys)
+                .map_err(scope)?,
+        };
+        let keys = &*self.entity_keys.insert(keys);
+        let edit = match edit_of_record(record, keys) {
+            Ok(edit) => edit,
+            Err(EditRecordError::Seal(MentionKeyError::NoSubjectKey))
+                if subject_erased(keys, header.subject) =>
+            {
+                debug!(
+                    wal_lsn = lsn.raw(),
+                    generation = %identity.generation(),
+                    "space replay left out an edit of an erased subject"
+                );
+                return Ok(1);
+            }
+            Err(error) => return Err(unreadable(error)),
+        };
+        let txn = self.db.write_txn().map_err(unavailable)?;
+        self.pin
+            .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
+        match commit_space_edit(txn, &edit, keys, lsn) {
+            Ok(_) => Ok(0),
+            Err(error) if rows_left_out && names_absent_row(&error) => {
+                debug!(
+                    wal_lsn = lsn.raw(),
+                    generation = %identity.generation(),
+                    "space replay left out an edit of a row of an erased subject"
+                );
+                Ok(1)
+            }
+            Err(error) => Err(edit_refusal(identity, lsn, error)),
+        }
+    }
+
+    /// An edit record inside a pending repair must already hold its receipt,
+    /// with the record's operation and digest, at the record's LSN.
+    fn verify_edit(
+        &self,
+        lsn: Lsn,
+        request_id: RequestId,
+        header: EditRecordHeader,
+    ) -> Result<(), MetadataSinkError> {
+        let identity = self.pin.identity();
+        let txn = self.db.read_txn().map_err(unavailable)?;
+        let receipt = read_space_edit_receipt(&txn, identity, self.namespace, request_id)
+            .map_err(|error| edit_refusal(identity, lsn, error))?;
+        let committed = receipt.is_some_and(|receipt| {
+            receipt.request_digest() == header.request_digest
+                && receipt.kind() == header.kind
+                && receipt.lsn() == lsn
         });
-        if !matches || !queue_settled {
+        if !committed {
+            return Err(unproven("edit", identity, lsn));
+        }
+        Ok(())
+    }
+
+    /// Counts the record's batch at its LSN unless its receipt already holds
+    /// it. Under a pending repair the committed receipt is verified instead,
+    /// and nothing is written.
+    fn apply_usage(
+        &mut self,
+        lsn: Lsn,
+        record: &SpaceUsagePayload,
+    ) -> Result<(), MetadataSinkError> {
+        if let Some(ceiling) = self.verify_through {
+            if lsn.raw() > ceiling.raw() {
+                return Err(scope("WAL record exceeds its pending space repair ceiling"));
+            }
+        }
+        let identity = self.pin.identity();
+        let batch = usage_batch_of_record(record).map_err(|error| {
+            MetadataSinkError::Corruption(format!(
+                "space usage at lsn {} refused by generation {}: {error}",
+                lsn.raw(),
+                identity.generation()
+            ))
+        })?;
+        if self.verify_through.is_some() {
+            return self.verify_usage(lsn, &batch);
+        }
+        let txn = self.db.write_txn().map_err(unavailable)?;
+        self.pin
+            .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
+        commit_space_usage(txn, &batch, lsn)
+            .map_err(|error| usage_refusal(identity, lsn, error))?;
+        Ok(())
+    }
+
+    /// Applies the record's schema change at its LSN unless its receipt
+    /// already holds it. Under a pending repair the committed receipt is
+    /// verified instead, and nothing is written.
+    fn apply_schema(
+        &mut self,
+        lsn: Lsn,
+        record: &brain_storage::wal::payload::SpaceSchemaPayload,
+    ) -> Result<(), MetadataSinkError> {
+        if let Some(ceiling) = self.verify_through {
+            if lsn.raw() > ceiling.raw() {
+                return Err(scope("WAL record exceeds its pending space repair ceiling"));
+            }
+        }
+        let identity = self.pin.identity();
+        let request = brain_metadata::space_schema::SpaceSchemaRequest::from_record(record)
+            .map_err(|error| {
+                MetadataSinkError::Corruption(format!(
+                    "space schema at lsn {} refused by generation {}: {error}",
+                    lsn.raw(),
+                    identity.generation()
+                ))
+            })?;
+        if self.verify_through.is_some() {
+            return self.verify_schema(lsn, &request);
+        }
+        let txn = self.db.write_txn().map_err(unavailable)?;
+        self.pin
+            .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
+        brain_metadata::space_schema::commit_space_schema(txn, &request, lsn)
+            .map_err(|error| schema_refusal(identity, lsn, error))?;
+        Ok(())
+    }
+
+    /// A schema record inside a pending repair must already hold its receipt,
+    /// with the record's digest and mode, at the record's LSN.
+    fn verify_schema(
+        &self,
+        lsn: Lsn,
+        request: &brain_metadata::space_schema::SpaceSchemaRequest,
+    ) -> Result<(), MetadataSinkError> {
+        let identity = self.pin.identity();
+        let origin = request.origin();
+        let txn = self.db.read_txn().map_err(unavailable)?;
+        let receipt = brain_metadata::space_schema::read_space_schema_receipt(
+            &txn,
+            identity,
+            self.namespace,
+            origin.request_id,
+        )
+        .map_err(|error| schema_refusal(identity, lsn, error))?;
+        let committed = receipt.is_some_and(|receipt| {
+            receipt.request_digest() == origin.request_digest
+                && receipt.mode() == request.mode().kind()
+                && receipt.lsn() == lsn
+        });
+        if !committed {
+            return Err(unproven("schema", identity, lsn));
+        }
+        Ok(())
+    }
+
+    /// A feedback record inside a pending repair must already hold its
+    /// receipt, with the record's content, at the record's LSN.
+    fn verify_usage(&self, lsn: Lsn, batch: &SpaceUsageBatch) -> Result<(), MetadataSinkError> {
+        let identity = self.pin.identity();
+        let txn = self.db.read_txn().map_err(unavailable)?;
+        let receipt = read_space_usage_receipt(&txn, identity, self.namespace, batch.request_id())
+            .map_err(|error| usage_refusal(identity, lsn, error))?;
+        let committed = receipt.is_some_and(|receipt| {
+            receipt.origin() == batch.origin()
+                && receipt.digest() == batch.digest()
+                && receipt.lsn() == lsn
+        });
+        if !committed {
             return Err(scope(format!(
-                "pending repair requires exact committed derivation evidence in generation {} at lsn {}",
+                "pending repair requires exact committed usage evidence in generation {} at lsn {}",
                 identity.generation(),
                 lsn.raw()
             )));
@@ -612,11 +1270,124 @@ impl ReplayGeneration {
         Ok(())
     }
 
+    /// Applies the record's link batch at its LSN; a batch already applied
+    /// writes nothing. Under a pending repair the batch must already be
+    /// applied at this LSN with the same content, and nothing is written.
+    fn apply_link(&mut self, lsn: Lsn, record: &SpaceLinkPayload) -> Result<(), MetadataSinkError> {
+        if let Some(ceiling) = self.verify_through {
+            if lsn.raw() > ceiling.raw() {
+                return Err(scope("WAL record exceeds its pending space repair ceiling"));
+            }
+        }
+        let identity = self.pin.identity();
+        let refused = |error| link_refusal(identity, lsn, error);
+        let batch = SpaceLinkBatch::decode(
+            identity,
+            self.namespace,
+            record.batch(),
+            record.derived_at_unix_nanos(),
+            record.body(),
+        )
+        .map_err(|invalid| {
+            MetadataSinkError::Corruption(format!(
+                "space link at lsn {} refused by generation {}: {invalid}",
+                lsn.raw(),
+                identity.generation()
+            ))
+        })?;
+        if self.verify_through.is_some() {
+            let txn = self.db.write_txn().map_err(unavailable)?;
+            let checked = check_space_link(&txn, &batch).map_err(refused)?;
+            drop(txn);
+            return match checked.outcome() {
+                SpaceLinkOutcome::ExactRepeat(receipt) if receipt.lsn() == lsn => Ok(()),
+                _ => Err(unproven("link", identity, lsn)),
+            };
+        }
+        let txn = self.db.write_txn().map_err(unavailable)?;
+        self.pin
+            .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
+        commit_space_link(txn, &batch, lsn).map_err(refused)?;
+        Ok(())
+    }
+
+    /// Opens the record under this generation's entity keys and applies it at
+    /// its LSN, sealing its vectors into the held generation's frames; a
+    /// record already applied writes nothing. An entry sealed under a
+    /// destroyed key opens with no vector and settles storing none, as the
+    /// live lane settles it once the key is gone; answers how many of those
+    /// belong to a subject custody cites as erased in this generation. Under
+    /// a pending repair the record must already be applied at this LSN with
+    /// the same body, and nothing is written.
+    fn apply_entity_vectors(
+        &mut self,
+        lsn: Lsn,
+        record: &SpaceEntityVectorsPayload,
+    ) -> Result<u64, MetadataSinkError> {
+        if let Some(ceiling) = self.verify_through {
+            if lsn.raw() > ceiling.raw() {
+                return Err(scope("WAL record exceeds its pending space repair ceiling"));
+            }
+        }
+        let identity = self.pin.identity();
+        let refused = |error| entity_vectors_refusal(identity, lsn, error);
+        if self.entity_keys.is_none() {
+            let keys = self
+                .custody
+                .read_keys(identity, self.binding, self.read_keys)
+                .map_err(scope)?;
+            self.entity_keys = Some(keys);
+        }
+        let Some(keys) = self.entity_keys.as_ref() else {
+            return Err(scope("generation entity keys are not open"));
+        };
+        let sealed = SealedSpaceEntityVectors::open(
+            identity,
+            self.namespace,
+            record.batch(),
+            record.derived_at_unix_nanos(),
+            record.body(),
+            keys,
+        )
+        .map_err(refused)?;
+        if self.verify_through.is_some() {
+            let txn = self.db.write_txn().map_err(unavailable)?;
+            let checked = check_space_entity_vectors(&txn, &sealed, keys).map_err(refused)?;
+            drop(txn);
+            return match checked.outcome() {
+                SpaceEntityVectorsOutcome::ExactRepeat(receipt) if receipt.lsn() == lsn => Ok(0),
+                _ => Err(unproven("entity vector", identity, lsn)),
+            };
+        }
+        let erased = sealed
+            .record()
+            .entries()
+            .iter()
+            .filter(|entry| entry.vector().is_none() && subject_erased(keys, entry.sealed_under()))
+            .count() as u64;
+        if erased > 0 {
+            debug!(
+                wal_lsn = lsn.raw(),
+                generation = %identity.generation(),
+                entries = erased,
+                "space replay settled entity vectors of an erased subject without a vector"
+            );
+        }
+        let frames = self.pin.generation().frame_paths().map_err(unavailable)?;
+        let txn = self.db.write_txn().map_err(unavailable)?;
+        self.pin
+            .require_encode_owner(&self.db, &txn, self.namespace, self.placement)?;
+        commit_space_entity_vectors(txn, &sealed, keys, &frames, lsn).map_err(refused)?;
+        Ok(erased)
+    }
+
+    /// Applies one transaction; answers 1 when it is left out because its
+    /// ENCODE subject's key is erased, else 0.
     fn apply_transaction(
         &mut self,
         lsn: Lsn,
         transaction: &SpaceTransactionPayload,
-    ) -> Result<(), MetadataSinkError> {
+    ) -> Result<u64, MetadataSinkError> {
         let encode_subject =
             transaction
                 .members()
@@ -629,29 +1400,28 @@ impl ReplayGeneration {
             let body = record
                 .body_for(self.pin.identity(), self.namespace)
                 .map_err(scope)?;
-            let (keystore, ring) = self.custody.parts_mut();
-            Some(
-                GenerationRootKeys::new(self.pin.identity(), keystore, ring)
-                    .and_then(|keys| {
-                        keys.replay_payload_key(
-                            self.binding,
-                            body.subject.map(SubjectId::from_bytes),
-                        )
-                    })
-                    .map_err(scope)?,
-            )
+            let Some(keys) = self.payload_keys(lsn, body.subject.map(SubjectId::from_bytes))?
+            else {
+                return Ok(1);
+            };
+            Some(keys)
         } else {
             None
         };
         match keys.as_ref() {
-            Some(keys) => self.pin.commit_space_transaction_with_keys(
-                &self.db,
-                self.namespace,
-                self.placement,
-                lsn,
-                transaction,
-                keys,
-            )?,
+            Some(keys) => {
+                let analyzer = ProcessLexicalAnalyzer;
+                let lexical = LexicalIndexing::new(&analyzer, keys);
+                self.pin.commit_space_transaction_indexed(
+                    &self.db,
+                    self.namespace,
+                    self.placement,
+                    lsn,
+                    transaction,
+                    keys,
+                    Some(&lexical),
+                )?
+            }
             None => self.pin.commit_space_transaction_without_keys(
                 &self.db,
                 self.namespace,
@@ -660,7 +1430,7 @@ impl ReplayGeneration {
                 transaction,
             )?,
         };
-        Ok(())
+        Ok(0)
     }
 
     /// Bring the space's stats index into line with its verified rows. A
@@ -683,7 +1453,7 @@ impl ReplayGeneration {
         let namespace = self.namespace;
         let binding = self.binding;
         let effects = &range.effects;
-        let custody = &mut self.custody;
+        let custody = &self.custody;
         let transactions = range
             .transactions
             .iter()
@@ -700,15 +1470,57 @@ impl ReplayGeneration {
                 let Some(body) = survivor else {
                     return Ok(None);
                 };
-                let (keystore, ring) = custody.parts_mut();
-                let keys = GenerationRootKeys::new(identity, keystore, ring)
-                    .and_then(|keys| {
-                        keys.replay_payload_key(binding, body.subject.map(SubjectId::from_bytes))
+                let subject = body.subject.map(SubjectId::from_bytes);
+                let keys = custody
+                    .write(|keystore, ring| {
+                        GenerationRootKeys::new(identity, keystore, ring)?
+                            .replay_payload_key(binding, subject)
                     })
-                    .map_err(scope)?;
+                    .map_err(custody_refusal)?;
                 let keys: Box<dyn SubjectDataKeys> = Box::new(keys);
                 Ok(Some(keys))
             })
+    }
+
+    /// The existing payload keys of a replayed record's subject. Never mints:
+    /// a ring that cannot be opened is the error, except a subject erased
+    /// from the generation, whose record is skipped (`None`). A subject's
+    /// key is destroyed only by its erasure record, which follows every
+    /// record of the subject in the space's lane and sweeps whatever they
+    /// wrote.
+    fn payload_keys(
+        &self,
+        lsn: Lsn,
+        subject: Option<SubjectId>,
+    ) -> Result<Option<PayloadKeys>, MetadataSinkError> {
+        let identity = self.pin.identity();
+        let binding = self.binding;
+        let keys = self
+            .custody
+            .write(|keystore, ring| {
+                let root = GenerationRootKeys::new(identity, keystore, ring)?;
+                match PayloadKeys::replay(&root, binding, subject) {
+                    Ok(keys) => Ok(Some(keys)),
+                    Err(error) => match subject {
+                        Some(subject)
+                            if root.entity_keys(binding)?.subject_key_state(subject)
+                                == SubjectKeyState::Erased =>
+                        {
+                            Ok(None)
+                        }
+                        _ => Err(error),
+                    },
+                }
+            })
+            .map_err(custody_refusal)?;
+        if keys.is_none() {
+            debug!(
+                wal_lsn = lsn.raw(),
+                generation = %identity.generation(),
+                "space replay skipped a record of an erased subject"
+            );
+        }
+        Ok(keys)
     }
 
     fn verify_committed(
@@ -749,6 +1561,41 @@ impl ReplayGeneration {
         }
         Ok(())
     }
+}
+
+/// Whether `subject` names a subject whose key custody cites as destroyed in
+/// the generation `keys` open. The space payload key is never erased this way.
+fn subject_erased(keys: &dyn SubjectDataKeys, subject: Option<SubjectId>) -> bool {
+    subject.is_some_and(|subject| keys.subject_key_state(subject) == SubjectKeyState::Erased)
+}
+
+/// Whether `origin`'s receipt in this generation records `lsn`, with an
+/// extraction origin's queue row settled.
+fn derivation_committed(
+    txn: &redb::ReadTransaction,
+    identity: brain_storage::SpaceIdentity,
+    origin: DerivationOrigin,
+    lsn: Lsn,
+) -> Result<bool, MetadataSinkError> {
+    let receipt = read_space_derivation_receipt(txn, identity, origin)
+        .map_err(|error| derivation_refusal(identity, lsn, error))?;
+    let queue_settled = match origin {
+        DerivationOrigin::Extraction { memory_id } => {
+            match txn.open_table(EXTRACTION_QUEUE_TABLE) {
+                Ok(queue) => queue
+                    .get(memory_id.to_be_bytes())
+                    .map_err(unavailable)?
+                    .is_none(),
+                Err(redb::TableError::TableDoesNotExist(_)) => true,
+                Err(error) => return Err(unavailable(error)),
+            }
+        }
+        DerivationOrigin::Request { .. } => true,
+    };
+    let matches = receipt.is_some_and(|receipt| {
+        receipt.identity() == identity && receipt.origin() == origin && receipt.lsn() == lsn
+    });
+    Ok(matches && queue_settled)
 }
 
 fn derivation_origin(origin: SpaceDerivationOrigin) -> DerivationOrigin {
@@ -824,6 +1671,242 @@ fn derivation_refusal(
     }
 }
 
+/// Storage faults are transient. A synced edit the generation refuses, or a
+/// receipt it cannot read as written, is corruption. An edit invalid for
+/// this owner does not belong to it.
+/// Whether `error` refuses an edit because an entity, relation, claim or
+/// memory it names is not in the generation.
+fn names_absent_row(error: &SpaceEditError) -> bool {
+    use brain_metadata::entity::merge::EntityMergeOpError;
+    use brain_metadata::statement::StatementOpError;
+    let absent_claim = |error: &StatementOpError| {
+        matches!(
+            error,
+            StatementOpError::NotFound(_)
+                | StatementOpError::UnknownSubject(_)
+                | StatementOpError::UnknownObjectEntity(_)
+                | StatementOpError::UnknownEvidenceMemory(_)
+        )
+    };
+    match error {
+        SpaceEditError::Entity(EntityOpError::NotFound(_))
+        | SpaceEditError::EntityMerge(
+            EntityMergeOpError::EntityNotFound(_)
+            | EntityMergeOpError::EntityOp(EntityOpError::NotFound(_)),
+        )
+        | SpaceEditError::Relation(
+            RelationOpError::NotFound(_) | RelationOpError::UnknownEntity(_),
+        ) => true,
+        SpaceEditError::Statement(error)
+        | SpaceEditError::EntityMerge(EntityMergeOpError::StatementOp(error)) => {
+            absent_claim(error)
+        }
+        _ => false,
+    }
+}
+
+fn edit_refusal(
+    identity: brain_storage::SpaceIdentity,
+    lsn: Lsn,
+    error: SpaceEditError,
+) -> MetadataSinkError {
+    use brain_metadata::statement::StatementOpError;
+    let detail = format!(
+        "space edit at lsn {} refused by generation {}: {error}",
+        lsn.raw(),
+        identity.generation()
+    );
+    match error {
+        SpaceEditError::Table(_)
+        | SpaceEditError::Storage(_)
+        | SpaceEditError::Commit(_)
+        | SpaceEditError::Statement(StatementOpError::Storage(_) | StatementOpError::Table(_)) => {
+            MetadataSinkError::Transient(detail)
+        }
+        SpaceEditError::Invalid(_) | SpaceEditError::MissingLsn => {
+            MetadataSinkError::ScopeMismatch(detail)
+        }
+        SpaceEditError::Refused(_)
+        | SpaceEditError::Corruption(_)
+        | SpaceEditError::Statement(_)
+        | SpaceEditError::Entity(_)
+        | SpaceEditError::EntityMerge(_)
+        | SpaceEditError::MergeProposal(_)
+        | SpaceEditError::Relation(_) => MetadataSinkError::Corruption(detail),
+    }
+}
+
+/// Storage faults are transient. A batch the generation cannot count as
+/// written (a conflicting repeat, an unreadable stored row or receipt) is
+/// corruption. A batch invalid for this owner does not belong to it.
+fn usage_refusal(
+    identity: brain_storage::SpaceIdentity,
+    lsn: Lsn,
+    error: SpaceUsageError,
+) -> MetadataSinkError {
+    let detail = format!(
+        "space usage at lsn {} refused by generation {}: {error}",
+        lsn.raw(),
+        identity.generation()
+    );
+    match error {
+        SpaceUsageError::Table(_) | SpaceUsageError::Storage(_) | SpaceUsageError::Commit(_) => {
+            MetadataSinkError::Transient(detail)
+        }
+        SpaceUsageError::Corruption(
+            SpaceUsageCorruption::ConflictingRepeat
+            | SpaceUsageCorruption::ReceiptEncoding
+            | SpaceUsageCorruption::WrongOwner
+            | SpaceUsageCorruption::RequestKeyMismatch
+            | SpaceUsageCorruption::RowEncoding,
+        ) => MetadataSinkError::Corruption(detail),
+        SpaceUsageError::Invalid(_) | SpaceUsageError::MissingLsn => {
+            MetadataSinkError::ScopeMismatch(detail)
+        }
+    }
+}
+
+/// Storage faults are transient. A change the generation cannot apply as its
+/// lane applied it (a refusal, a conflicting repeat, an unreadable receipt or
+/// stored schema) is corruption. A change invalid for this owner does not
+/// belong to it.
+fn schema_refusal(
+    identity: brain_storage::SpaceIdentity,
+    lsn: Lsn,
+    error: brain_metadata::space_schema::SpaceSchemaError,
+) -> MetadataSinkError {
+    use brain_metadata::space_schema::SpaceSchemaError;
+    let detail = format!(
+        "space schema at lsn {} refused by generation {}: {error}",
+        lsn.raw(),
+        identity.generation()
+    );
+    match error {
+        SpaceSchemaError::Table(_) | SpaceSchemaError::Storage(_) | SpaceSchemaError::Commit(_) => {
+            MetadataSinkError::Transient(detail)
+        }
+        SpaceSchemaError::Refused(_)
+        | SpaceSchemaError::Corruption(_)
+        | SpaceSchemaError::UnknownPredicate(_) => MetadataSinkError::Corruption(detail),
+        SpaceSchemaError::Invalid(_) | SpaceSchemaError::MissingLsn => {
+            MetadataSinkError::ScopeMismatch(detail)
+        }
+    }
+}
+
+/// A pending repair whose `kind` record at `lsn` is not applied with the
+/// same content.
+fn unproven(kind: &str, identity: brain_storage::SpaceIdentity, lsn: Lsn) -> MetadataSinkError {
+    scope(format!(
+        "pending repair requires exact committed {kind} evidence in generation {} at lsn {}",
+        identity.generation(),
+        lsn.raw()
+    ))
+}
+
+/// Storage faults are transient. A batch the generation cannot apply as
+/// written (a conflicting repeat, an unreadable receipt or edge key) is
+/// corruption. A batch invalid for this owner does not belong to it.
+fn link_refusal(
+    identity: brain_storage::SpaceIdentity,
+    lsn: Lsn,
+    error: SpaceLinkError,
+) -> MetadataSinkError {
+    let detail = format!(
+        "space link at lsn {} refused by generation {}: {error}",
+        lsn.raw(),
+        identity.generation()
+    );
+    match error {
+        SpaceLinkError::Table(_)
+        | SpaceLinkError::Storage(_)
+        | SpaceLinkError::Commit(_)
+        | SpaceLinkError::Edge(
+            brain_metadata::tables::edge::EdgeOpError::Storage(_)
+            | brain_metadata::tables::edge::EdgeOpError::Table(_),
+        ) => MetadataSinkError::Transient(detail),
+        SpaceLinkError::Corruption(
+            SpaceLinkCorruption::ConflictingRepeat
+            | SpaceLinkCorruption::WrongOwner
+            | SpaceLinkCorruption::ReceiptEncoding,
+        )
+        | SpaceLinkError::Edge(_) => MetadataSinkError::Corruption(detail),
+        SpaceLinkError::Invalid(_) | SpaceLinkError::MissingLsn => {
+            MetadataSinkError::ScopeMismatch(detail)
+        }
+    }
+}
+
+/// Storage and frame I/O faults are transient. A record the generation
+/// cannot apply as written (a conflicting repeat, a body or stored row that
+/// does not decode) is corruption. A record whose keys are gone, or that is
+/// invalid for this owner, does not belong to it.
+fn entity_vectors_refusal(
+    identity: brain_storage::SpaceIdentity,
+    lsn: Lsn,
+    error: SpaceEntityVectorsError,
+) -> MetadataSinkError {
+    let detail = format!(
+        "space entity vectors at lsn {} refused by generation {}: {error}",
+        lsn.raw(),
+        identity.generation()
+    );
+    match error {
+        SpaceEntityVectorsError::Table(_)
+        | SpaceEntityVectorsError::Storage(_)
+        | SpaceEntityVectorsError::Commit(_)
+        | SpaceEntityVectorsError::Frame(_)
+        | SpaceEntityVectorsError::Entity(EntityOpError::Storage(_) | EntityOpError::Table(_)) => {
+            MetadataSinkError::Transient(detail)
+        }
+        SpaceEntityVectorsError::Seal(_)
+        | SpaceEntityVectorsError::NameTag(_)
+        | SpaceEntityVectorsError::MissingLsn => MetadataSinkError::ScopeMismatch(detail),
+        SpaceEntityVectorsError::Invalid(_)
+        | SpaceEntityVectorsError::Corruption(
+            SpaceEntityVectorsCorruption::ConflictingRepeat
+            | SpaceEntityVectorsCorruption::WrongOwner
+            | SpaceEntityVectorsCorruption::ReceiptEncoding
+            | SpaceEntityVectorsCorruption::PointerEncoding
+            | SpaceEntityVectorsCorruption::FrameRow
+            | SpaceEntityVectorsCorruption::AbsentSegment { .. }
+            | SpaceEntityVectorsCorruption::PlacementIndex,
+        )
+        | SpaceEntityVectorsError::Unreadable
+        | SpaceEntityVectorsError::Entity(_)
+        | SpaceEntityVectorsError::Segment(_)
+        | SpaceEntityVectorsError::FrameBody(_)
+        | SpaceEntityVectorsError::Pointer(_)
+        | SpaceEntityVectorsError::ReclaimWatch(_) => MetadataSinkError::Corruption(detail),
+    }
+}
+
+/// A refused key lookup does not belong to this owner; custody that cannot
+/// be reached is transient.
+/// A replayed subject erasure that did not complete refuses the boot: an
+/// ownership refusal as itself, a custody refusal as custody refuses, any
+/// other failure as retryable.
+fn erase_refusal(lsn: Lsn, error: SubjectEraseError) -> MetadataSinkError {
+    match error {
+        SubjectEraseError::Owner(refusal) => refusal,
+        SubjectEraseError::Destroy(error) | SubjectEraseError::Sweep(error) => {
+            custody_refusal(error)
+        }
+        other => MetadataSinkError::Transient(format!(
+            "space subject erasure at lsn {} failed in {}: {other}",
+            lsn.raw(),
+            other.step()
+        )),
+    }
+}
+
+fn custody_refusal(error: CustodyError) -> MetadataSinkError {
+    match error {
+        CustodyError::Key(error) => scope(error),
+        CustodyError::Faulted(_) | CustodyError::Uncertain(_) => unavailable(error),
+    }
+}
+
 fn scope(error: impl std::fmt::Display) -> MetadataSinkError {
     MetadataSinkError::ScopeMismatch(error.to_string())
 }
@@ -852,14 +1935,17 @@ mod tests {
         tables::{
             edge,
             fingerprint::{content_hash, fingerprint_key, FingerprintEntry, FINGERPRINTS_TABLE},
-            memory::{flags, space_timeline_key, MemoryMetadata, MEMORIES_BY_SPACE_TIMELINE_TABLE},
+            memory::{
+                flags, space_timeline_key, MemoryMetadata, MemorySubject,
+                MEMORIES_BY_SPACE_TIMELINE_TABLE,
+            },
             memory_payload::{open_artifacts_in_write, put_artifacts, put_text},
             text::TEXTS_TABLE,
             vector_pointer::MEMORY_VECTOR_POINTERS_TABLE,
         },
-        ContentHitRequest, GenerationKeyScope, GenerationPayloadKey, RowScope, SpacePlacements,
-        SpaceProvisionOutcome, SpacePublicationContinuation, SpaceRecordsError, SpaceTxnReceipt,
-        StagedSpaceRegistration, TextReader,
+        ContentHitRequest, GenerationKeyScope, GenerationPayloadKey, LexicalAnalyzer, RowScope,
+        SpacePlacements, SpaceProvisionOutcome, SpacePublicationContinuation, SpaceRecordsError,
+        SpaceTxnReceipt, StagedSpaceRegistration, TextReader,
     };
     use brain_ops::write::{Phase, SpaceEncodeIntent, Write, WriteId};
     use brain_ops::{DispatchOutcome, OpError, RequestCaller};
@@ -887,6 +1973,7 @@ mod tests {
     const MODEL: [u8; 16] = [9; 16];
     const LIMIT: NonZeroU64 = NonZeroU64::new(2).unwrap();
     const CACHE: NonZeroUsize = NonZeroUsize::new(4 * 1024 * 1024).unwrap();
+    const REPAIR_CAPACITY: NonZeroUsize = NonZeroUsize::new(8).unwrap();
 
     struct Fixture {
         root: tempfile::TempDir,
@@ -950,16 +2037,15 @@ mod tests {
             vector: [f32; brain_core::VECTOR_DIM],
         ) -> SpaceEncodePayload {
             let space = SpaceId::from([number; 16]);
-            let request = RequestId::from([4; 16]);
-            let memory = self.memory();
             let control = MetadataDb::open(self.paths.metadata_db()).unwrap();
-            let mut generation = if self.paths.spaces_keystore().is_file() {
+            let generation = if self.paths.spaces_keystore().is_file() {
                 self.custody.open_generation_custody_existing(&self.paths)
             } else {
                 self.custody.initialize_generation_custody(&self.paths)
             }
             .unwrap();
-            let (keystore, ring) = generation.parts_mut();
+            let (_, mut generation, ring) = generation.into_parts();
+            let (keystore, ring) = (&mut generation, ring.as_ref());
             let mut publication = SpacePublicationContinuation::new(
                 &control,
                 &self.catalog,
@@ -1028,15 +2114,40 @@ mod tests {
             drop(key_store);
             drop(generation);
 
-            let mut generation = self
+            let generation = self
                 .custody
                 .open_generation_custody_existing(&self.paths)
                 .unwrap();
-            let (keystore, ring) = generation.parts_mut();
+            let (_, mut generation, ring) = generation.into_parts();
+            let (keystore, ring) = (&mut generation, ring.as_ref());
             let keys = GenerationRootKeys::new(identity, keystore, ring)
                 .unwrap()
                 .replay_payload_key(binding, None)
                 .unwrap();
+            self.encode_payload(
+                identity,
+                &keys,
+                space,
+                self.memory(),
+                RequestId::from([4; 16]),
+                text,
+                deduplicate,
+                vector,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn encode_payload(
+            &self,
+            identity: SpaceIdentity,
+            keys: &GenerationPayloadKey,
+            space: SpaceId,
+            memory: MemoryId,
+            request: RequestId,
+            text: &str,
+            deduplicate: bool,
+            vector: [f32; brain_core::VECTOR_DIM],
+        ) -> SpaceEncodePayload {
             let write = Write::single(
                 WriteId::from_request(request, space),
                 space,
@@ -1060,7 +2171,7 @@ mod tests {
             .with_namespace(self.namespace)
             .with_request_hash([6; 32]);
             let intent = SpaceEncodeIntent::new(identity, &self.catalog, request, write).unwrap();
-            brain_ops::writer::wal_map::space_encode_to_wal_payload(&intent, &keys).unwrap()
+            brain_ops::writer::wal_map::space_encode_to_wal_payload(&intent, keys).unwrap()
         }
 
         fn memory(&self) -> MemoryId {
@@ -1096,6 +2207,296 @@ mod tests {
             signing_seed: None,
         };
         super::super::keys::open(&config, root, None).unwrap()
+    }
+
+    /// Commits as the live path does: the postings are filed with the row.
+    trait IndexedCommit {
+        fn commit_encode_indexed(
+            &self,
+            db: &MetadataDb,
+            namespace: NamespaceId,
+            active: SpacePlacement,
+            lsn: Lsn,
+            record: &SpaceEncodePayload,
+            keys: &dyn SubjectDataKeys,
+        ) -> Result<SpaceEncodeReceipt, MetadataSinkError>;
+
+        fn commit_transaction_indexed(
+            &self,
+            db: &MetadataDb,
+            namespace: NamespaceId,
+            active: SpacePlacement,
+            lsn: Lsn,
+            transaction: &SpaceTransactionPayload,
+            keys: &dyn SubjectDataKeys,
+        ) -> Result<Vec<SpaceEncodeReceipt>, MetadataSinkError>;
+    }
+
+    impl IndexedCommit for PublishedSpaceRecords {
+        fn commit_encode_indexed(
+            &self,
+            db: &MetadataDb,
+            namespace: NamespaceId,
+            active: SpacePlacement,
+            lsn: Lsn,
+            record: &SpaceEncodePayload,
+            keys: &dyn SubjectDataKeys,
+        ) -> Result<SpaceEncodeReceipt, MetadataSinkError> {
+            let lexical = LexicalIndexing::new(&ProcessLexicalAnalyzer, keys);
+            self.commit_space_encode_indexed(
+                db,
+                namespace,
+                active,
+                lsn,
+                record,
+                keys,
+                Some(&lexical),
+            )
+        }
+
+        fn commit_transaction_indexed(
+            &self,
+            db: &MetadataDb,
+            namespace: NamespaceId,
+            active: SpacePlacement,
+            lsn: Lsn,
+            transaction: &SpaceTransactionPayload,
+            keys: &dyn SubjectDataKeys,
+        ) -> Result<Vec<SpaceEncodeReceipt>, MetadataSinkError> {
+            let lexical = LexicalIndexing::new(&ProcessLexicalAnalyzer, keys);
+            self.commit_space_transaction_indexed(
+                db,
+                namespace,
+                active,
+                lsn,
+                transaction,
+                keys,
+                Some(&lexical),
+            )
+        }
+    }
+
+    const POSTINGS_SUBJECT: [u8; 16] = [0x5A; 16];
+
+    impl Fixture {
+        /// Publish a generation for `number` holding no payload ring.
+        fn provisioned(&self, number: u8) -> (SpaceIdentity, GenerationBindingId) {
+            let control = MetadataDb::open(self.paths.metadata_db()).unwrap();
+            let generation = if self.paths.spaces_keystore().is_file() {
+                self.custody.open_generation_custody_existing(&self.paths)
+            } else {
+                self.custody.initialize_generation_custody(&self.paths)
+            }
+            .unwrap();
+            let (_, mut generation, ring) = generation.into_parts();
+            let (keystore, ring) = (&mut generation, ring.as_ref());
+            let mut publication = SpacePublicationContinuation::new(
+                &control,
+                &self.catalog,
+                self.namespace,
+                keystore,
+                ring,
+                CACHE,
+                LIMIT,
+            )
+            .unwrap();
+            let registration = StagedSpaceRegistration::new(
+                self.paths.uuid(),
+                SpaceId::from([number; 16]),
+                [5; 16],
+                10,
+                "replay target".into(),
+                None,
+            )
+            .unwrap();
+            let SpaceProvisionOutcome::Published(receipt) =
+                publication.provision_first(registration).unwrap()
+            else {
+                panic!("fresh generation should publish");
+            };
+            let active = publication
+                .active_after_publication(receipt)
+                .unwrap()
+                .placement();
+            let PlacementState::Active(evidence) = active.state() else {
+                panic!("placement should be active");
+            };
+            (
+                active.intent().identity(),
+                GenerationBindingId::from_bytes(evidence.key_binding()).unwrap(),
+            )
+        }
+
+        /// A subject-attributed ENCODE sealed under the subject ring, and
+        /// under the space ring too when `admit_space`.
+        fn subject_payload(
+            &self,
+            number: u8,
+            text: &str,
+            admit_space: bool,
+        ) -> (SpaceEncodePayload, GenerationBindingId, SpaceIdentity) {
+            let (identity, binding) = self.provisioned(number);
+            let subject = SubjectId::from_bytes(POSTINGS_SUBJECT);
+            let generation = self
+                .custody
+                .open_generation_custody_existing(&self.paths)
+                .unwrap();
+            let (_, mut generation, ring) = generation.into_parts();
+            let (keystore, ring) = (&mut generation, ring.as_ref());
+            let mut source = GenerationRootKeys::new(identity, keystore, ring).unwrap();
+            let keys: Box<dyn SubjectDataKeys> = if admit_space {
+                Box::new(PayloadKeys::admit(&mut source, binding, Some(subject)).unwrap())
+            } else {
+                Box::new(source.admit_payload_key(binding, Some(subject)).unwrap())
+            };
+            let space = SpaceId::from([number; 16]);
+            let request = RequestId::from([4; 16]);
+            let memory = self.memory();
+            let write = Write::single(
+                WriteId::from_request(request, space),
+                space,
+                Phase::UpsertMemory {
+                    id: memory,
+                    text: text.into(),
+                    vector: Box::new([0.25; brain_core::VECTOR_DIM]),
+                    kind: MemoryKind::Episodic,
+                    salience: Salience::default(),
+                    session_id: SessionId(2),
+                    subject: Some(MemorySubject::new(subject).unwrap()),
+                    tier: TrustTier::Observed,
+                    created_at_unix_nanos: 11,
+                    occurred_at_unix_nanos: None,
+                    arena_slot: memory.slot(),
+                    embedding_model_fp: MODEL,
+                    content_hash: None,
+                    deduplicate: false,
+                },
+            )
+            .with_namespace(self.namespace)
+            .with_request_hash([6; 32]);
+            let intent = SpaceEncodeIntent::new(identity, &self.catalog, request, write).unwrap();
+            let payload =
+                brain_ops::writer::wal_map::space_encode_to_wal_payload(&intent, keys.as_ref())
+                    .unwrap();
+            (payload, binding, identity)
+        }
+
+        fn space_ring_present(
+            &self,
+            identity: SpaceIdentity,
+            binding: GenerationBindingId,
+        ) -> bool {
+            let generation = self
+                .custody
+                .open_generation_custody_existing(&self.paths)
+                .unwrap();
+            let (_, mut generation, ring) = generation.into_parts();
+            let (keystore, ring) = (&mut generation, ring.as_ref());
+            GenerationRootKeys::new(identity, keystore, ring)
+                .unwrap()
+                .replay_payload_key(binding, None)
+                .is_ok()
+        }
+    }
+
+    #[test]
+    fn postings_subject_write_admits_space_ring() {
+        let fixture = Fixture::new();
+        let (identity, binding) = fixture.provisioned(3);
+        assert!(!fixture.space_ring_present(identity, binding));
+        let subject = SubjectId::from_bytes(POSTINGS_SUBJECT);
+        let generation = fixture
+            .custody
+            .open_generation_custody_existing(&fixture.paths)
+            .unwrap();
+        let (_, mut generation, ring) = generation.into_parts();
+        let (keystore, ring) = (&mut generation, ring.as_ref());
+        let mut source = GenerationRootKeys::new(identity, keystore, ring).unwrap();
+        let keys = PayloadKeys::admit(&mut source, binding, Some(subject)).unwrap();
+        assert!(keys.holds_subject(subject));
+        assert!(keys.holds_space_payload_key());
+        // The lexical lane asks the recall key source for `None`; it is the
+        // space ring the write just admitted.
+        assert!(source
+            .replay_payload_key(binding, None)
+            .unwrap()
+            .holds_space_payload_key());
+    }
+
+    #[test]
+    fn postings_replay_never_mints_space_ring() {
+        let fixture = Fixture::new();
+        let (payload, binding, identity) = fixture.subject_payload(3, "alpha beta", false);
+        assert!(!fixture.space_ring_present(identity, binding));
+        let subject = SubjectId::from_bytes(POSTINGS_SUBJECT);
+        {
+            let generation = fixture
+                .custody
+                .open_generation_custody_existing(&fixture.paths)
+                .unwrap();
+            let (_, mut generation, ring) = generation.into_parts();
+            let (keystore, ring) = (&mut generation, ring.as_ref());
+            let source = GenerationRootKeys::new(identity, keystore, ring).unwrap();
+            assert!(PayloadKeys::replay(&source, binding, Some(subject)).is_err());
+        }
+        fixture.write_wal(vec![payload.wal_record()]);
+        match spawn_shard(
+            0,
+            fixture.spawn_config(crate::shard::tests::stub_dispatcher()),
+        ) {
+            Err(ShardError::Recovery(RecoveryError::SinkError {
+                lsn: 1,
+                source: MetadataSinkError::ScopeMismatch(cause),
+            })) => assert!(!cause.is_empty(), "the refusal names its cause"),
+            Err(error) => panic!("unexpected startup refusal: {error}"),
+            Ok(_) => panic!("replay accepted a write whose space ring is unavailable"),
+        }
+        assert!(!fixture.space_ring_present(identity, binding));
+    }
+
+    #[test]
+    fn postings_subject_encode_replays_to_identical_postings() {
+        let fixture = Fixture::new();
+        let text = "alpha beta gamma";
+        let (payload, binding, identity) = fixture.subject_payload(3, text, true);
+        assert!(fixture.space_ring_present(identity, binding));
+        fixture.write_wal(vec![payload.wal_record()]);
+        let (handle, joiner) = spawn_shard(0, fixture.spawn_config(Arc::new(ReadEmbedder)))
+            .unwrap_or_else(|error| panic!("replay failed: {error}"));
+        drop(handle);
+        joiner.join().unwrap();
+
+        let (pin, _, keys) = select_fixture_generation(fixture.root.path(), fixture.namespace, 3);
+        let (db, _pin) = pin.open_clean_pinned(CACHE).unwrap();
+        let txn = db.read_txn().unwrap();
+        let stamp = ProcessLexicalAnalyzer.stamp();
+        let key = brain_metadata::lexical_key(
+            &txn,
+            Some(&keys),
+            fixture.namespace.raw(),
+            identity.space(),
+            &stamp,
+        )
+        .unwrap();
+        let reader = brain_metadata::PostingsReader::open(&txn).unwrap();
+        let mut terms = brain_index::tantivy_shard::tokenizer::lexical_terms(text);
+        terms.sort();
+        terms.dedup();
+        assert!(!terms.is_empty());
+        for term in &terms {
+            let filed = reader
+                .memories(&key.digest(term))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(filed, vec![fixture.memory()], "term {term}");
+        }
+        let absent = reader
+            .memories(&key.digest("zzzabsent"))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(absent.is_empty());
     }
 
     #[test]
@@ -1137,11 +2538,12 @@ mod tests {
         }
 
         let control = MetadataDb::open(fixture.paths.metadata_db()).unwrap();
-        let mut generation = fixture
+        let generation = fixture
             .custody
             .open_generation_custody_existing(&fixture.paths)
             .unwrap();
-        let (keystore, ring) = generation.parts_mut();
+        let (_, mut generation, ring) = generation.into_parts();
+        let (keystore, ring) = (&mut generation, ring.as_ref());
         let selected = select_active_space(
             &control,
             &fixture.catalog,
@@ -1390,8 +2792,9 @@ mod tests {
         let paths = catalog.lookup(namespace).unwrap();
         let control = MetadataDb::open(paths.metadata_db()).unwrap();
         let custody = fixture_custody(root);
-        let mut generation = custody.open_generation_custody_existing(&paths).unwrap();
-        let (keystore, ring) = generation.parts_mut();
+        let generation = custody.open_generation_custody_existing(&paths).unwrap();
+        let (_, mut generation, ring) = generation.into_parts();
+        let (keystore, ring) = (&mut generation, ring.as_ref());
         let selected = select_active_space(
             &control,
             &catalog,
@@ -1644,20 +3047,24 @@ mod tests {
         }
     }
 
-    fn pending_intent(fixture: &Fixture) -> Option<SpaceRepairIntent> {
+    fn pending_intents(fixture: &Fixture) -> Vec<SpaceRepairIntent> {
         let shared = MetadataDb::open(fixture.layout.metadata_db()).unwrap();
-        SpaceRepairJournal::new(&shared, &fixture.layout, SHARD)
+        SpaceRepairJournal::new(&shared, &fixture.layout, SHARD, REPAIR_CAPACITY)
             .unwrap()
-            .pending()
+            .pending_all()
             .unwrap()
     }
 
     fn record_intent(fixture: &Fixture, through: Lsn) -> SpaceRepairIntent {
+        record_intent_for(fixture, DIRTY_TARGET, through)
+    }
+
+    fn record_intent_for(fixture: &Fixture, number: u8, through: Lsn) -> SpaceRepairIntent {
         let shared = MetadataDb::open(fixture.layout.metadata_db()).unwrap();
         let (_, placement, _) =
-            select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+            select_fixture_generation(fixture.root.path(), fixture.namespace, number);
         let target = SpaceRepairTarget::from_active(fixture.namespace, placement).unwrap();
-        SpaceRepairJournal::new(&shared, &fixture.layout, SHARD)
+        SpaceRepairJournal::new(&shared, &fixture.layout, SHARD, REPAIR_CAPACITY)
             .unwrap()
             .begin(target, through)
             .unwrap()
@@ -1788,7 +3195,7 @@ mod tests {
         let (selected, placement, keys) =
             select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
         let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
-        pin.commit_space_transaction_with_keys(
+        pin.commit_transaction_indexed(
             &db,
             fixture.namespace,
             placement,
@@ -1910,11 +3317,11 @@ mod tests {
         let shared = MetadataDb::open(fixture.layout.metadata_db()).unwrap();
         assert_eq!(MetadataSink::durable_lsn(&shared), checkpoint, "{case}");
         assert_eq!(
-            SpaceRepairJournal::new(&shared, &fixture.layout, SHARD)
+            SpaceRepairJournal::new(&shared, &fixture.layout, SHARD, REPAIR_CAPACITY)
                 .unwrap()
-                .pending()
+                .pending_all()
                 .unwrap(),
-            Some(intent),
+            vec![intent],
             "{case}"
         );
     }
@@ -1943,11 +3350,11 @@ mod tests {
         let shared = MetadataDb::open(fixture.layout.metadata_db()).unwrap();
         assert_eq!(MetadataSink::durable_lsn(&shared), 0);
         assert_eq!(
-            SpaceRepairJournal::new(&shared, &fixture.layout, SHARD)
+            SpaceRepairJournal::new(&shared, &fixture.layout, SHARD, REPAIR_CAPACITY)
                 .unwrap()
-                .pending()
+                .pending_all()
                 .unwrap(),
-            None
+            vec![]
         );
     }
 
@@ -1984,7 +3391,7 @@ mod tests {
         assert!(
             matches!(result.unwrap(), DispatchOutcome::Single(ResponseBody::Recall(frame)) if frame.memories.is_empty())
         );
-        assert_eq!(pending_intent(&fixture), None);
+        assert_eq!(pending_intents(&fixture), vec![]);
     }
 
     async fn refuse_dirty_target(fixture: &Fixture, expected: &str) {
@@ -2013,10 +3420,10 @@ mod tests {
             matches!(&first, Err(DispatchError::Op(OpError::NamespaceStorageUnavailable { detail })) if detail.contains(expected)),
             "{first:?}"
         );
-        assert!(matches!(
-            retry,
-            Err(DispatchError::Op(OpError::PermanentFault(_)))
-        ));
+        assert!(
+            matches!(retry, Err(DispatchError::Op(OpError::PermanentFault(_)))),
+            "{retry:?}"
+        );
     }
 
     fn append_unrelated_wal(fixture: &Fixture, record: WalRecord) {
@@ -2054,18 +3461,19 @@ mod tests {
         fixture: &Fixture,
         payload: &SpaceEncodePayload,
     ) -> (MetadataDb, PublishedSpaceRecords) {
+        seed_fixture_space(fixture, DIRTY_TARGET, payload)
+    }
+
+    fn seed_fixture_space(
+        fixture: &Fixture,
+        number: u8,
+        payload: &SpaceEncodePayload,
+    ) -> (MetadataDb, PublishedSpaceRecords) {
         let (pin, placement, keys) =
-            select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+            select_fixture_generation(fixture.root.path(), fixture.namespace, number);
         let (db, pin) = pin.open_clean_pinned(CACHE).unwrap();
-        pin.commit_space_encode_with_keys(
-            &db,
-            fixture.namespace,
-            placement,
-            Lsn(1),
-            payload,
-            &keys,
-        )
-        .unwrap();
+        pin.commit_encode_indexed(&db, fixture.namespace, placement, Lsn(1), payload, &keys)
+            .unwrap();
         (db, pin)
     }
 
@@ -2077,7 +3485,9 @@ mod tests {
         drop(seed_fixture_target(&fixture, &target));
         kill_with_open_records(&fixture, None);
         refuse_dirty_target(&fixture, "exceeds reconciled WAL LSN 0").await;
-        let original = pending_intent(&fixture).unwrap();
+        let [original] = pending_intents(&fixture)[..] else {
+            panic!("one pending repair");
+        };
         assert_eq!(original.resolved_through(), Lsn::ZERO);
         let (pin, _, _) =
             select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
@@ -2085,7 +3495,7 @@ mod tests {
 
         append_unrelated_wal(&fixture, sibling.wal_record());
         refuse_dirty_target(&fixture, "exceeds reconciled WAL LSN 0").await;
-        assert_eq!(pending_intent(&fixture), Some(original));
+        assert_eq!(pending_intents(&fixture), vec![original]);
     }
 
     #[tokio::test]
@@ -2105,7 +3515,7 @@ mod tests {
         fixture.write_wal(vec![sibling.wal_record()]);
         kill_with_open_records(&fixture, None);
         refuse_dirty_target(&fixture, "invalid scoped WAL cursor").await;
-        assert_eq!(pending_intent(&fixture).unwrap().resolved_through(), Lsn(1));
+        assert_eq!(pending_intents(&fixture)[0].resolved_through(), Lsn(1));
     }
 
     #[tokio::test]
@@ -2118,7 +3528,7 @@ mod tests {
         record_intent(&fixture, Lsn(1));
         kill_with_open_records(&fixture, Some(Lsn(1)));
         checkpointed_space_reads(&fixture, "restart with an uncheckpointed repaired receipt").await;
-        assert_eq!(pending_intent(&fixture), None);
+        assert_eq!(pending_intents(&fixture), vec![]);
     }
 
     const CLAIM_REQUEST: RequestId = RequestId(uuid::Uuid::from_bytes([0x31; 16]));
@@ -2431,15 +3841,8 @@ mod tests {
         let (selected, placement, keys) =
             select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
         let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
-        pin.commit_space_encode_with_keys(
-            &db,
-            fixture.namespace,
-            placement,
-            Lsn(1),
-            &encode,
-            &keys,
-        )
-        .unwrap();
+        pin.commit_encode_indexed(&db, fixture.namespace, placement, Lsn(1), &encode, &keys)
+            .unwrap();
         pin.commit_space_transaction_without_keys(
             &db,
             fixture.namespace,
@@ -2469,15 +3872,8 @@ mod tests {
         let (selected, placement, keys) =
             select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
         let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
-        pin.commit_space_encode_with_keys(
-            &db,
-            fixture.namespace,
-            placement,
-            Lsn(1),
-            &encode,
-            &keys,
-        )
-        .unwrap();
+        pin.commit_encode_indexed(&db, fixture.namespace, placement, Lsn(1), &encode, &keys)
+            .unwrap();
         pin.commit_space_transaction_without_keys(
             &db,
             fixture.namespace,
@@ -2530,6 +3926,123 @@ mod tests {
         assert_eq!(row.tombstoned_at_unix_nanos, Some(32));
         drop(db);
         drop(pin);
+    }
+
+    fn repeated_hard_forget_transaction(
+        fixture: &Fixture,
+        identity: SpaceIdentity,
+    ) -> SpaceTransactionPayload {
+        let member = SpaceTransactionOperation::forget(
+            ForgetPayload {
+                memory_id: fixture.memory(),
+                request_id: RequestId::from([19; 16]),
+                space_id: SpaceId::from([DIRTY_TARGET; 16]),
+                namespace_id: fixture.namespace,
+                mode: ForgetMode::Hard,
+                reason: ForgetReason::ClientRequest,
+            },
+            [19; 32],
+            34,
+        )
+        .unwrap();
+        SpaceTransactionPayload::new_group(
+            identity,
+            TxnId(uuid::Uuid::from_bytes([21; 16])),
+            35,
+            vec![member],
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn pending_repair_forget_already_forgotten_member_is_accepted() {
+        let fixture = Fixture::new();
+        let encode = fixture.payload_with_dedup(DIRTY_TARGET, DIRTY_TEXT, true);
+        let first = forget_only_transaction(&fixture, encode.identity());
+        let repeated = repeated_hard_forget_transaction(&fixture, encode.identity());
+        fixture.write_wal(vec![
+            preceding_abort(),
+            first.wal_record(),
+            repeated.wal_record(),
+        ]);
+        drop(seed_transactions_after_encode(
+            &fixture,
+            &encode,
+            &[&first, &repeated],
+        ));
+        record_intent(&fixture, Lsn(3));
+        kill_with_open_records(&fixture, None);
+        assert_pending_transaction_resolved(&fixture, 0).await;
+    }
+
+    #[test]
+    fn pending_repair_forget_absent_member_is_refused() {
+        let fixture = Fixture::new();
+        let encode = fixture.payload_with_dedup(DIRTY_TARGET, DIRTY_TEXT, true);
+        let forget = forget_only_transaction(&fixture, encode.identity());
+        fixture.write_wal(vec![preceding_abort(), forget.wal_record()]);
+        let (selected, placement, _) =
+            select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+        let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
+        pin.commit_space_transaction_without_keys(
+            &db,
+            fixture.namespace,
+            placement,
+            Lsn(2),
+            &forget,
+        )
+        .unwrap();
+        drop(db);
+        drop(pin);
+        assert_pending_transaction_refused(
+            &fixture,
+            "absent forget target",
+            Lsn(2),
+            Lsn(2),
+            PendingFailure::Corruption("pending repair requires the exact committed FORGET effect"),
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_repair_forget_then_dedup_encode_of_same_text_in_one_range() {
+        let fixture = Fixture::new();
+        let encode = fixture.payload_with_dedup(DIRTY_TARGET, DIRTY_TEXT, true);
+        let forget = forget_only_transaction(&fixture, encode.identity());
+        let (selected, placement, keys) =
+            select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+        let later = fixture.encode_payload(
+            encode.identity(),
+            &keys,
+            SpaceId::from([DIRTY_TARGET; 16]),
+            MemoryId::pack(fixture.namespace.raw(), 41, 1),
+            RequestId::from([0x71; 16]),
+            DIRTY_TEXT,
+            true,
+            [0.25; brain_core::VECTOR_DIM],
+        );
+        fixture.write_wal(vec![
+            preceding_abort(),
+            forget.wal_record(),
+            later.wal_record(),
+        ]);
+        let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
+        pin.commit_encode_indexed(&db, fixture.namespace, placement, Lsn(1), &encode, &keys)
+            .unwrap();
+        pin.commit_space_transaction_without_keys(
+            &db,
+            fixture.namespace,
+            placement,
+            Lsn(2),
+            &forget,
+        )
+        .unwrap();
+        pin.commit_encode_indexed(&db, fixture.namespace, placement, Lsn(3), &later, &keys)
+            .unwrap();
+        drop(db);
+        drop(pin);
+        record_intent(&fixture, Lsn(3));
+        kill_with_open_records(&fixture, None);
+        assert_pending_transaction_resolved(&fixture, 1).await;
     }
 
     fn edge_transaction(
@@ -2590,7 +4103,7 @@ mod tests {
         let (selected, placement, keys) =
             select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
         let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
-        pin.commit_space_encode_with_keys(&db, fixture.namespace, placement, Lsn(1), encode, &keys)
+        pin.commit_encode_indexed(&db, fixture.namespace, placement, Lsn(1), encode, &keys)
             .unwrap();
         for (offset, transaction) in transactions.iter().enumerate() {
             pin.commit_space_transaction_without_keys(
@@ -2660,15 +4173,8 @@ mod tests {
         let (selected, placement, keys) =
             select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
         let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
-        pin.commit_space_transaction_with_keys(
-            &db,
-            fixture.namespace,
-            placement,
-            Lsn(2),
-            &encode,
-            &keys,
-        )
-        .unwrap();
+        pin.commit_transaction_indexed(&db, fixture.namespace, placement, Lsn(2), &encode, &keys)
+            .unwrap();
         pin.commit_space_transaction_without_keys(
             &db,
             fixture.namespace,
@@ -3070,7 +4576,7 @@ mod tests {
             select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
         let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
         assert!(matches!(
-            pin.commit_space_transaction_with_keys(
+            pin.commit_transaction_indexed(
                 &db,
                 fixture.namespace,
                 placement,
@@ -3080,15 +4586,8 @@ mod tests {
             ),
             Err(MetadataSinkError::Corruption(actual)) if actual == reason
         ));
-        pin.commit_space_transaction_with_keys(
-            &db,
-            fixture.namespace,
-            placement,
-            Lsn(2),
-            &original,
-            &keys,
-        )
-        .unwrap();
+        pin.commit_transaction_indexed(&db, fixture.namespace, placement, Lsn(2), &original, &keys)
+            .unwrap();
 
         // A matching group receipt cannot authorize an inline ENCODE edge.
         let write = db.write_txn().unwrap();
@@ -3407,15 +4906,8 @@ mod tests {
             let (selected, placement, keys) =
                 select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
             let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
-            pin.commit_space_encode_with_keys(
-                &db,
-                fixture.namespace,
-                placement,
-                Lsn(1),
-                &encode,
-                &keys,
-            )
-            .unwrap();
+            pin.commit_encode_indexed(&db, fixture.namespace, placement, Lsn(1), &encode, &keys)
+                .unwrap();
             pin.commit_space_transaction_without_keys(
                 &db,
                 fixture.namespace,
@@ -3521,7 +5013,7 @@ mod tests {
                 found: 0
             })
         ));
-        assert_eq!(pending_intent(&fixture), Some(original));
+        assert_eq!(pending_intents(&fixture), vec![original]);
         let (pin, _, _) =
             select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
         assert!(matches!(
@@ -3537,6 +5029,7 @@ mod tests {
             DerivedObject, DerivedStatement, EntityKeys, QualifiedName, SpaceDerivationOutcome,
             SpaceDerivationReceipt,
         };
+        use brain_storage::wal::payload::SpaceDerivationEntry;
 
         use super::*;
 
@@ -3549,11 +5042,12 @@ mod tests {
             f: impl FnOnce(SpaceIdentity, &MetadataDb, &dyn EntityKeys) -> T,
         ) -> T {
             let control = MetadataDb::open(fixture.paths.metadata_db()).unwrap();
-            let mut generation = fixture
+            let generation = fixture
                 .custody
                 .open_generation_custody_existing(&fixture.paths)
                 .unwrap();
-            let (keystore, ring) = generation.parts_mut();
+            let (_, mut generation, ring) = generation.into_parts();
+            let (keystore, ring) = (&mut generation, ring.as_ref());
             let selected = select_active_space(
                 &control,
                 &fixture.catalog,
@@ -3605,19 +5099,97 @@ mod tests {
             .unwrap()
         }
 
+        /// A request-origin derivation that settles without a graph.
+        fn request_derivation(
+            fixture: &Fixture,
+            identity: SpaceIdentity,
+            tag: u8,
+        ) -> SpaceDerivation {
+            SpaceDerivation::new(
+                identity,
+                fixture.namespace,
+                DerivationOrigin::Request {
+                    request_id: RequestId::from([tag; 16]),
+                    request_digest: [tag; 32],
+                },
+                None,
+                SessionId(2),
+                DERIVED_AT,
+                DerivationSettlement::Abandoned {
+                    reason: "withdrawn".into(),
+                },
+            )
+            .unwrap()
+        }
+
+        fn wal_origin(origin: DerivationOrigin) -> SpaceDerivationOrigin {
+            match origin {
+                DerivationOrigin::Extraction { memory_id } => {
+                    SpaceDerivationOrigin::Extraction { memory_id }
+                }
+                DerivationOrigin::Request {
+                    request_id,
+                    request_digest,
+                } => SpaceDerivationOrigin::Request {
+                    request_id,
+                    request_hash: request_digest,
+                },
+            }
+        }
+
+        /// The WAL record the live owner would append for `members`.
+        fn record_of(
+            fixture: &Fixture,
+            members: impl FnOnce(SpaceIdentity) -> Vec<SpaceDerivation>,
+        ) -> SpaceDerivationPayload {
+            with_generation(fixture, |identity, _, keys| {
+                let entries = members(identity)
+                    .iter()
+                    .map(|member| {
+                        SpaceDerivationEntry::new(
+                            wal_origin(member.origin()),
+                            member.subject().map(SubjectId::to_bytes),
+                            member.seal_body(keys).unwrap(),
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+                SpaceDerivationPayload::new(identity, fixture.namespace, DERIVED_AT, entries)
+                    .unwrap()
+            })
+        }
+
         /// The WAL record the live owner would append for `text`.
         fn derivation_payload(fixture: &Fixture, text: &str) -> SpaceDerivationPayload {
-            with_generation(fixture, |identity, _, keys| {
-                let sealed = derivation(fixture, identity, text).seal_body(keys).unwrap();
-                SpaceDerivationPayload::new(
+            record_of(fixture, |identity| {
+                vec![derivation(fixture, identity, text)]
+            })
+        }
+
+        /// The memory's extraction, then two requests tagged `first` and `second`.
+        fn three(
+            fixture: &Fixture,
+            identity: SpaceIdentity,
+            first: u8,
+            second: u8,
+        ) -> Vec<SpaceDerivation> {
+            vec![
+                derivation(fixture, identity, "a meeting"),
+                request_derivation(fixture, identity, first),
+                request_derivation(fixture, identity, second),
+            ]
+        }
+
+        fn request_receipt(fixture: &Fixture, tag: u8) -> Option<SpaceDerivationReceipt> {
+            with_generation(fixture, |identity, db, _| {
+                let txn = db.read_txn().unwrap();
+                read_space_derivation_receipt(
+                    &txn,
                     identity,
-                    fixture.namespace,
-                    SpaceDerivationOrigin::Extraction {
-                        memory_id: fixture.memory(),
+                    DerivationOrigin::Request {
+                        request_id: RequestId::from([tag; 16]),
+                        request_digest: [tag; 32],
                     },
-                    None,
-                    DERIVED_AT,
-                    sealed,
                 )
                 .unwrap()
             })
@@ -3640,7 +5212,12 @@ mod tests {
         ) -> Result<(), MetadataSinkError> {
             let shared = Arc::new(MetadataDb::open(fixture.layout.metadata_db()).unwrap());
             let stores = NamespaceStores::try_new(shared, &fixture.root.path().join("0")).unwrap();
-            let recovery = SpaceRecovery::new(fixture.custody.clone(), pending);
+            let recovery = SpaceRecovery::new(
+                fixture.custody.clone(),
+                pending.into_iter().collect(),
+                REPAIR_CAPACITY,
+            )
+            .unwrap();
             recovery.apply_derivation(&stores, lsn, record)
         }
 
@@ -3783,6 +5360,109 @@ mod tests {
         }
 
         #[test]
+        fn derivation_replay_of_a_three_entry_record_is_idempotent() {
+            let fixture = seeded();
+            let record = record_of(&fixture, |identity| three(&fixture, identity, 0x61, 0x62));
+            assert_eq!(record.entries().len(), 3);
+
+            replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
+            let applied = derived_state(&fixture);
+            assert_eq!(applied.statements.len(), 1);
+            assert!(
+                !applied.queued,
+                "the extraction entry settles its queue row"
+            );
+            assert_eq!(applied.receipt.unwrap().lsn(), DERIVATION_LSN);
+            for tag in [0x61, 0x62] {
+                let receipt = request_receipt(&fixture, tag).expect("every entry is committed");
+                assert_eq!(
+                    receipt.lsn(),
+                    DERIVATION_LSN,
+                    "every entry shares the record LSN"
+                );
+            }
+
+            replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
+            assert_eq!(
+                derived_state(&fixture),
+                applied,
+                "a second replay writes nothing"
+            );
+
+            let outcomes = with_generation(&fixture, |identity, db, keys| {
+                commit_space_derivations(
+                    db.write_txn().unwrap(),
+                    &three(&fixture, identity, 0x61, 0x62),
+                    keys,
+                    Lsn(5),
+                )
+                .unwrap()
+            });
+            assert_eq!(outcomes.len(), 3);
+            for applied in &outcomes {
+                assert!(
+                    matches!(applied.outcome(), SpaceDerivationOutcome::ExactRepeat(receipt)
+                        if receipt.lsn() == DERIVATION_LSN),
+                    "{:?}",
+                    applied.outcome()
+                );
+            }
+        }
+
+        #[test]
+        fn derivation_replay_of_a_record_commits_every_entry_or_none() {
+            let fixture = seeded();
+            let record = derivation_payload(&fixture, "a meeting");
+            replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
+            let committed = derived_state(&fixture);
+
+            // A fresh request before an extraction that conflicts with its receipt.
+            let conflicting = record_of(&fixture, |identity| {
+                vec![
+                    request_derivation(&fixture, identity, 0x63),
+                    derivation(&fixture, identity, "a different meeting"),
+                ]
+            });
+            let refused = replay(&fixture, None, Lsn(3), &conflicting).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::Corruption(_)),
+                "{refused:?}"
+            );
+            assert_eq!(derived_state(&fixture), committed);
+            assert_eq!(
+                request_receipt(&fixture, 0x63),
+                None,
+                "the refused record commits none of its entries"
+            );
+        }
+
+        #[test]
+        fn derivation_replay_verifies_every_entry_of_a_pending_repair() {
+            let fixture = seeded();
+            let record = record_of(&fixture, |identity| three(&fixture, identity, 0x61, 0x62));
+            replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
+            let committed = derived_state(&fixture);
+            let intent = record_intent(&fixture, DERIVATION_LSN);
+
+            replay(&fixture, Some(intent), DERIVATION_LSN, &record).unwrap();
+            assert_eq!(derived_state(&fixture), committed);
+
+            // The last entry was never committed.
+            let unproven = record_of(&fixture, |identity| three(&fixture, identity, 0x61, 0x64));
+            let refused = replay(&fixture, Some(intent), DERIVATION_LSN, &unproven).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::ScopeMismatch(detail)
+                    if detail.starts_with("pending repair requires exact committed derivation evidence")),
+                "{refused:?}"
+            );
+            assert_eq!(
+                request_receipt(&fixture, 0x64),
+                None,
+                "verification writes nothing"
+            );
+        }
+
+        #[test]
         fn derivation_replay_refuses_an_unsettled_pending_repair() {
             let fixture = seeded();
             let record = derivation_payload(&fixture, "a meeting");
@@ -3800,5 +5480,2047 @@ mod tests {
                 "verification writes nothing"
             );
         }
+
+        /// A claim correction of the statement a replayed extraction derived.
+        mod edit {
+            use brain_core::TombstoneReason;
+            use brain_metadata::space_edit::{
+                SpaceEdit, SpaceEditAnswer, SpaceEditOp, SpaceEditOrigin, SpaceEditReceipt,
+            };
+            use brain_storage::wal::payload::ClaimWriter;
+
+            use super::super::super::super::space_operations::edit_record;
+            use super::*;
+
+            const EDIT_LSN: Lsn = Lsn(3);
+            const DERIVED: [u8; 16] = [0x52; 16];
+
+            fn tombstone(fixture: &Fixture, request: u8, statement: [u8; 16]) -> SpaceEditPayload {
+                with_generation(fixture, |identity, _, keys| {
+                    let origin = SpaceEditOrigin {
+                        identity,
+                        namespace: fixture.namespace,
+                        request_id: RequestId::from([request; 16]),
+                        request_digest: [request; 32],
+                        at_unix_nanos: 60,
+                        writer: ClaimWriter::new(2, 7, 8, None, None).unwrap(),
+                        subject: None,
+                    };
+                    let op = SpaceEditOp::Tombstone {
+                        id: StatementId::from_bytes(statement),
+                        reason: TombstoneReason::UserRequest,
+                    };
+                    edit_record(&SpaceEdit::new(origin, op).unwrap(), keys).unwrap()
+                })
+            }
+
+            fn replay_edit(
+                fixture: &Fixture,
+                pending: Option<SpaceRepairIntent>,
+                lsn: Lsn,
+                record: &SpaceEditPayload,
+            ) -> Result<(), MetadataSinkError> {
+                let shared = Arc::new(MetadataDb::open(fixture.layout.metadata_db()).unwrap());
+                let stores =
+                    NamespaceStores::try_new(shared, &fixture.root.path().join("0")).unwrap();
+                let recovery = SpaceRecovery::new(
+                    fixture.custody.clone(),
+                    pending.into_iter().collect(),
+                    REPAIR_CAPACITY,
+                )
+                .unwrap();
+                recovery.apply_edit(&stores, lsn, record)
+            }
+
+            fn receipt(fixture: &Fixture, request: u8) -> Option<SpaceEditReceipt> {
+                with_generation(fixture, |identity, db, _| {
+                    let txn = db.read_txn().unwrap();
+                    read_space_edit_receipt(
+                        &txn,
+                        identity,
+                        fixture.namespace,
+                        RequestId::from([request; 16]),
+                    )
+                    .unwrap()
+                })
+            }
+
+            /// A target generation holding the extraction's derived claim.
+            fn derived() -> Fixture {
+                let fixture = seeded();
+                let record = derivation_payload(&fixture, "a meeting");
+                replay(&fixture, None, DERIVATION_LSN, &record).unwrap();
+                assert_eq!(derived_state(&fixture).statements, vec![DERIVED]);
+                fixture
+            }
+
+            #[test]
+            fn edit_replay_commits_once_and_verifies_a_pending_repair() {
+                let fixture = derived();
+                let record = tombstone(&fixture, 0x91, DERIVED);
+                let decoded = SpaceEditPayload::decode(&record.encode()).unwrap();
+                replay_edit(&fixture, None, EDIT_LSN, &decoded).unwrap();
+                let committed = receipt(&fixture, 0x91).expect("replay wrote the receipt");
+                assert_eq!(committed.lsn(), EDIT_LSN);
+                assert_eq!(
+                    committed.answer(),
+                    SpaceEditAnswer::Tombstoned {
+                        id: StatementId::from_bytes(DERIVED),
+                        reason: TombstoneReason::UserRequest,
+                    }
+                );
+
+                replay_edit(&fixture, None, EDIT_LSN, &record).unwrap();
+                assert_eq!(
+                    receipt(&fixture, 0x91),
+                    Some(committed),
+                    "a repeat writes nothing"
+                );
+
+                let intent = record_intent(&fixture, EDIT_LSN);
+                replay_edit(&fixture, Some(intent), EDIT_LSN, &record).unwrap();
+                let unproven = tombstone(&fixture, 0x93, DERIVED);
+                let refused = replay_edit(&fixture, Some(intent), EDIT_LSN, &unproven).unwrap_err();
+                assert!(
+                    matches!(&refused, MetadataSinkError::ScopeMismatch(detail)
+                        if detail.starts_with("pending repair requires exact committed edit evidence")),
+                    "{refused:?}"
+                );
+                assert_eq!(receipt(&fixture, 0x93), None, "verification writes nothing");
+            }
+
+            #[test]
+            fn edit_replay_refuses_a_record_its_generation_cannot_commit() {
+                let fixture = derived();
+                let absent = tombstone(&fixture, 0x94, [0x5F; 16]);
+                let refused = replay_edit(&fixture, None, EDIT_LSN, &absent).unwrap_err();
+                assert!(
+                    matches!(&refused, MetadataSinkError::Corruption(detail)
+                        if detail.starts_with("space edit at lsn 3")),
+                    "{refused:?}"
+                );
+                assert_eq!(receipt(&fixture, 0x94), None);
+
+                let valid = tombstone(&fixture, 0x95, DERIVED);
+                let mut body = valid.body().to_vec();
+                body[0] = 9;
+                let unreadable = SpaceEditPayload::new(
+                    valid.identity(),
+                    valid.local_namespace(),
+                    valid.request_id(),
+                    valid.at_unix_nanos(),
+                    body,
+                )
+                .unwrap();
+                let refused = replay_edit(&fixture, None, EDIT_LSN, &unreadable).unwrap_err();
+                assert!(
+                    matches!(&refused, MetadataSinkError::Corruption(detail)
+                        if detail.contains("schema 9")),
+                    "{refused:?}"
+                );
+                assert_eq!(receipt(&fixture, 0x95), None);
+            }
+        }
     }
+
+    mod schema;
+
+    mod usage {
+        use brain_metadata::space_usage::{usage_of, SpaceMemoryUsage, SpaceUsageOutcome};
+
+        use super::*;
+
+        const USAGE_REQUEST: RequestId = RequestId(uuid::Uuid::from_bytes([0x71; 16]));
+        const USAGE_DIGEST: [u8; 32] = [0x72; 32];
+        const USAGE_AT: u64 = 50;
+        const USAGE_LSN: Lsn = Lsn(2);
+        const USED: u8 = 0;
+
+        /// A `SpaceUsage` record body: `schema | digest | count | (memory | verdict)*`.
+        fn body(items: &[(MemoryId, u8)]) -> Vec<u8> {
+            let mut body = vec![1];
+            body.extend_from_slice(&USAGE_DIGEST);
+            body.push(u8::try_from(items.len()).unwrap());
+            for (memory, verdict) in items {
+                body.extend_from_slice(&memory.to_be_bytes());
+                body.push(*verdict);
+            }
+            body
+        }
+
+        fn usage_record(
+            fixture: &Fixture,
+            encode: &SpaceEncodePayload,
+            request: RequestId,
+            body: Vec<u8>,
+        ) -> SpaceUsagePayload {
+            SpaceUsagePayload::new(
+                encode.identity(),
+                fixture.namespace,
+                request,
+                USAGE_AT,
+                body,
+            )
+            .unwrap()
+        }
+
+        fn used_record(fixture: &Fixture, encode: &SpaceEncodePayload) -> SpaceUsagePayload {
+            usage_record(
+                fixture,
+                encode,
+                USAGE_REQUEST,
+                body(&[(fixture.memory(), USED)]),
+            )
+        }
+
+        fn replay(
+            fixture: &Fixture,
+            pending: Option<SpaceRepairIntent>,
+            lsn: Lsn,
+            record: &SpaceUsagePayload,
+        ) -> Result<(), MetadataSinkError> {
+            let shared = Arc::new(MetadataDb::open(fixture.layout.metadata_db()).unwrap());
+            let stores = NamespaceStores::try_new(shared, &fixture.root.path().join("0")).unwrap();
+            let recovery = SpaceRecovery::new(
+                fixture.custody.clone(),
+                pending.into_iter().collect(),
+                REPAIR_CAPACITY,
+            )
+            .unwrap();
+            recovery.apply_usage(&stores, lsn, record)
+        }
+
+        /// The memory's usage row and the request's receipt LSN.
+        fn counted(fixture: &Fixture) -> (Option<SpaceMemoryUsage>, Option<Lsn>) {
+            let (pin, _, _) =
+                select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+            let identity = pin.identity();
+            let (db, _pin) = pin.open_clean_pinned(CACHE).unwrap();
+            let txn = db.read_txn().unwrap();
+            let scope =
+                RowScope::from_bytes(fixture.namespace.raw(), <[u8; 16]>::from(identity.space()));
+            let row = usage_of(&txn, scope, fixture.memory()).unwrap();
+            let receipt =
+                read_space_usage_receipt(&txn, identity, fixture.namespace, USAGE_REQUEST)
+                    .unwrap()
+                    .map(|receipt| receipt.lsn());
+            (row, receipt)
+        }
+
+        #[test]
+        fn usage_replay_counts_an_uncommitted_record_once_at_boot() {
+            let fixture = Fixture::new();
+            let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+            let record = used_record(&fixture, &encode);
+            fixture.write_wal(vec![encode.wal_record(), record.wal_record()]);
+            let (handle, joiner) = spawn_shard(0, fixture.spawn_config(Arc::new(ReadEmbedder)))
+                .unwrap_or_else(|error| panic!("feedback replay refused the boot: {error}"));
+            drop(handle);
+            joiner.join().unwrap();
+
+            let (row, receipt) = counted(&fixture);
+            let row = row.expect("replay counts the feedback");
+            assert_eq!((row.used, row.not_used, row.wrong), (1, 0, 0));
+            assert_eq!(row.applied_lsn, USAGE_LSN.raw());
+            assert_eq!(receipt, Some(USAGE_LSN));
+
+            replay(&fixture, None, USAGE_LSN, &record).unwrap();
+            assert_eq!(
+                counted(&fixture),
+                (Some(row), Some(USAGE_LSN)),
+                "a second replay counts nothing"
+            );
+
+            let (pin, _, _) =
+                select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+            let (db, _pin) = pin.open_clean_pinned(CACHE).unwrap();
+            let batch = usage_batch_of_record(&record).unwrap();
+            let outcome = commit_space_usage(db.write_txn().unwrap(), &batch, Lsn(5)).unwrap();
+            assert!(
+                matches!(outcome, SpaceUsageOutcome::ExactRepeat(_)),
+                "{outcome:?}"
+            );
+        }
+
+        #[test]
+        fn usage_replay_refuses_a_corrupt_body_as_corruption() {
+            let fixture = Fixture::new();
+            let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+            let corrupt = usage_record(
+                &fixture,
+                &encode,
+                USAGE_REQUEST,
+                body(&[(fixture.memory(), 9)]),
+            );
+            fixture.write_wal(vec![encode.wal_record(), corrupt.wal_record()]);
+            match spawn_shard(0, fixture.spawn_config(Arc::new(ReadEmbedder))) {
+                Err(ShardError::Recovery(RecoveryError::SinkError {
+                    lsn: 2,
+                    source: MetadataSinkError::Corruption(detail),
+                })) => assert!(detail.contains("verdict 9 is unknown"), "{detail}"),
+                Err(error) => panic!("unexpected startup refusal: {error}"),
+                Ok(_) => panic!("replay accepted a usage record it cannot decode"),
+            }
+        }
+
+        #[test]
+        fn usage_replay_conflicting_repeat_is_corruption() {
+            let fixture = Fixture::new();
+            let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+            drop(seed_fixture_target(&fixture, &encode));
+            replay(&fixture, None, USAGE_LSN, &used_record(&fixture, &encode)).unwrap();
+            let applied = counted(&fixture);
+
+            let mut other = body(&[(fixture.memory(), USED)]);
+            other[1] ^= 0xFF;
+            let conflicting = usage_record(&fixture, &encode, USAGE_REQUEST, other);
+            let refused = replay(&fixture, None, Lsn(3), &conflicting).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::Corruption(_)),
+                "{refused:?}"
+            );
+            assert_eq!(counted(&fixture), applied, "a refusal counts nothing");
+        }
+
+        #[test]
+        fn usage_replay_verifies_pending_repair() {
+            let fixture = Fixture::new();
+            let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+            drop(seed_fixture_target(&fixture, &encode));
+            let record = used_record(&fixture, &encode);
+            replay(&fixture, None, USAGE_LSN, &record).unwrap();
+            let committed = counted(&fixture);
+            let intent = record_intent(&fixture, USAGE_LSN);
+
+            replay(&fixture, Some(intent), USAGE_LSN, &record).unwrap();
+            assert_eq!(counted(&fixture), committed, "verification counts nothing");
+
+            let unproven = usage_record(
+                &fixture,
+                &encode,
+                RequestId::from([0x73; 16]),
+                body(&[(fixture.memory(), USED)]),
+            );
+            let refused = replay(&fixture, Some(intent), USAGE_LSN, &unproven).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::ScopeMismatch(detail)
+                    if detail.starts_with("pending repair requires exact committed usage evidence")),
+                "{refused:?}"
+            );
+        }
+
+        #[test]
+        fn usage_replay_verifies_two_pending_repairs_each_against_its_own_slot() {
+            let fixture = Fixture::new();
+            let target = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+            let sibling = fixture.payload(DIRTY_SIBLING, SIBLING_TEXT);
+            drop(seed_fixture_space(&fixture, DIRTY_TARGET, &target));
+            drop(seed_fixture_space(&fixture, DIRTY_SIBLING, &sibling));
+            let target_usage = used_record(&fixture, &target);
+            let sibling_usage = used_record(&fixture, &sibling);
+            let sibling_lsn = Lsn(USAGE_LSN.raw() + 1);
+            replay(&fixture, None, USAGE_LSN, &target_usage).unwrap();
+            replay(&fixture, None, sibling_lsn, &sibling_usage).unwrap();
+            let committed = counted(&fixture);
+            let target_intent = record_intent_for(&fixture, DIRTY_TARGET, USAGE_LSN);
+            let sibling_intent = record_intent_for(&fixture, DIRTY_SIBLING, sibling_lsn);
+            assert_eq!(
+                pending_intents(&fixture),
+                vec![target_intent, sibling_intent],
+                "both slots hold a repair intent at once"
+            );
+
+            let shared = Arc::new(MetadataDb::open(fixture.layout.metadata_db()).unwrap());
+            let stores = NamespaceStores::try_new(shared, &fixture.root.path().join("0")).unwrap();
+            let recovery = SpaceRecovery::new(
+                fixture.custody.clone(),
+                vec![sibling_intent, target_intent],
+                REPAIR_CAPACITY,
+            )
+            .unwrap();
+            recovery
+                .apply_usage(&stores, USAGE_LSN, &target_usage)
+                .unwrap();
+            recovery
+                .apply_usage(&stores, sibling_lsn, &sibling_usage)
+                .unwrap();
+            recovery
+                .apply_usage(&stores, USAGE_LSN, &target_usage)
+                .unwrap();
+            let refused = recovery
+                .apply_usage(&stores, sibling_lsn, &target_usage)
+                .unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::ScopeMismatch(detail)
+                    if detail.contains("pending space repair ceiling")),
+                "the target's ceiling holds beside the sibling's higher one: {refused:?}"
+            );
+            drop((recovery, stores));
+            assert_eq!(counted(&fixture), committed, "verification counts nothing");
+            assert!(
+                SpaceRecovery::new(
+                    fixture.custody.clone(),
+                    vec![target_intent, target_intent],
+                    REPAIR_CAPACITY,
+                )
+                .is_err(),
+                "a slot holds at most one intent"
+            );
+        }
+    }
+
+    /// Runs `f` against the target generation's records, its pin and its
+    /// entity keys.
+    fn with_target<T>(
+        fixture: &Fixture,
+        f: impl FnOnce(SpaceIdentity, &MetadataDb, &PublishedSpaceRecords, &dyn EntityKeysForTests) -> T,
+    ) -> T {
+        let control = MetadataDb::open(fixture.paths.metadata_db()).unwrap();
+        let generation = fixture
+            .custody
+            .open_generation_custody_existing(&fixture.paths)
+            .unwrap();
+        let (_, mut generation, ring) = generation.into_parts();
+        let (keystore, ring) = (&mut generation, ring.as_ref());
+        let selected = select_active_space(
+            &control,
+            &fixture.catalog,
+            fixture.namespace,
+            SpaceId::from([DIRTY_TARGET; 16]),
+            keystore,
+            ring,
+            LIMIT,
+        )
+        .unwrap();
+        let placement = selected.placement();
+        let PlacementState::Active(evidence) = placement.state() else {
+            panic!("published fixture must have active placement");
+        };
+        let binding = GenerationBindingId::from_bytes(evidence.key_binding()).unwrap();
+        let identity = placement.intent().identity();
+        let (db, pin) = selected.pin().unwrap().open_clean_pinned(CACHE).unwrap();
+        let root = GenerationRootKeys::new(identity, keystore, ring).unwrap();
+        let keys = root.entity_keys(binding).unwrap();
+        f(identity, &db, &pin, &keys)
+    }
+
+    use brain_metadata::EntityKeys as EntityKeysForTests;
+
+    fn stores_of(fixture: &Fixture) -> NamespaceStores {
+        let shared = Arc::new(MetadataDb::open(fixture.layout.metadata_db()).unwrap());
+        NamespaceStores::try_new(shared, &fixture.root.path().join("0")).unwrap()
+    }
+
+    mod links {
+        use brain_metadata::{
+            link_queue, read_space_link_receipt, LinkStageOutcome, SimilarLink, SourceLinks,
+            SpaceLinkReceipt,
+        };
+
+        use super::*;
+
+        const LINK_LSN: Lsn = Lsn(3);
+        const LINKED_AT: u64 = 60;
+        const BATCH: [u8; 16] = [0x4C; 16];
+
+        fn second_memory(fixture: &Fixture) -> MemoryId {
+            MemoryId::pack(fixture.namespace.raw(), 41, 1)
+        }
+
+        /// The target generation holding two encoded memories at LSNs 1 and
+        /// 2, both queued for linking: a generation rewound to before its
+        /// link record.
+        fn seeded() -> Fixture {
+            let fixture = Fixture::new();
+            let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+            let (db, pin) = seed_fixture_target(&fixture, &encode);
+            let (_, placement, keys) =
+                select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+            let second = fixture.encode_payload(
+                encode.identity(),
+                &keys,
+                SpaceId::from([DIRTY_TARGET; 16]),
+                second_memory(&fixture),
+                RequestId::from([5; 16]),
+                SIBLING_TEXT,
+                false,
+                [0.5; brain_core::VECTOR_DIM],
+            );
+            pin.commit_encode_indexed(&db, fixture.namespace, placement, Lsn(2), &second, &keys)
+                .unwrap();
+            drop((db, pin));
+            fixture
+        }
+
+        /// The first memory links to the second at `weight`; the second has
+        /// nothing to link.
+        fn link_record(fixture: &Fixture, batch: [u8; 16], weight: f32) -> SpaceLinkPayload {
+            let identity = with_target(fixture, |identity, _, _, _| identity);
+            let linked = SourceLinks::new(
+                fixture.memory(),
+                LinkStageOutcome::Linked,
+                vec![SimilarLink::new(second_memory(fixture), weight).unwrap()],
+                LinkStageOutcome::Empty,
+                None,
+            )
+            .unwrap();
+            let unlinked = SourceLinks::empty(second_memory(fixture)).unwrap();
+            let body = SpaceLinkBatch::new(
+                identity,
+                fixture.namespace,
+                batch,
+                LINKED_AT,
+                vec![linked, unlinked],
+            )
+            .unwrap()
+            .encode_body();
+            SpaceLinkPayload::new(identity, fixture.namespace, batch, LINKED_AT, body).unwrap()
+        }
+
+        fn replay(
+            fixture: &Fixture,
+            pending: Option<SpaceRepairIntent>,
+            lsn: Lsn,
+            record: &SpaceLinkPayload,
+        ) -> Result<(), MetadataSinkError> {
+            let recovery = SpaceRecovery::new(
+                fixture.custody.clone(),
+                pending.into_iter().collect(),
+                REPAIR_CAPACITY,
+            )
+            .unwrap();
+            recovery.apply_link(&stores_of(fixture), lsn, record)
+        }
+
+        #[derive(Debug, PartialEq)]
+        struct LinkState {
+            edges: usize,
+            queued: Vec<MemoryId>,
+            receipt: Option<SpaceLinkReceipt>,
+        }
+
+        fn link_state(fixture: &Fixture) -> LinkState {
+            with_target(fixture, |identity, db, _, _| {
+                let txn = db.read_txn().unwrap();
+                LinkState {
+                    edges: redb::ReadableTableMetadata::len(
+                        &txn.open_table(edge::EDGES_TABLE).unwrap(),
+                    )
+                    .unwrap() as usize,
+                    queued: link_queue(&txn, 8).unwrap(),
+                    receipt: read_space_link_receipt(&txn, identity, BATCH).unwrap(),
+                }
+            })
+        }
+
+        #[test]
+        fn links_replay_of_a_rewound_generation_applies_exactly_once() {
+            let fixture = seeded();
+            let record = link_record(&fixture, BATCH, 0.9);
+            let before = link_state(&fixture);
+            assert_eq!(before.edges, 0);
+            assert_eq!(before.queued.len(), 2, "both memories await linking");
+            assert_eq!(before.receipt, None);
+
+            replay(&fixture, None, LINK_LSN, &record).unwrap();
+            let applied = link_state(&fixture);
+            assert_eq!(
+                applied.edges, 2,
+                "the similarity edge and its mirror are written"
+            );
+            assert!(applied.queued.is_empty(), "both sources settle");
+            let receipt = applied.receipt.expect("replay writes the receipt");
+            assert_eq!(receipt.lsn(), LINK_LSN);
+            assert_eq!((receipt.sources(), receipt.similar()), (2, 1));
+
+            replay(&fixture, None, LINK_LSN, &record).unwrap();
+            assert_eq!(
+                link_state(&fixture),
+                applied,
+                "a second replay writes nothing"
+            );
+        }
+
+        #[test]
+        fn links_replay_conflicting_digest_is_corruption() {
+            let fixture = seeded();
+            replay(&fixture, None, LINK_LSN, &link_record(&fixture, BATCH, 0.9)).unwrap();
+            let applied = link_state(&fixture);
+
+            let conflicting = link_record(&fixture, BATCH, 0.5);
+            let refused = replay(&fixture, None, Lsn(4), &conflicting).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::Corruption(detail)
+                    if detail.contains("repeated with different content")),
+                "{refused:?}"
+            );
+            assert_eq!(link_state(&fixture), applied, "a refusal commits nothing");
+        }
+
+        #[test]
+        fn links_replay_refuses_a_body_that_does_not_decode() {
+            let fixture = seeded();
+            let record = link_record(&fixture, BATCH, 0.9);
+            let mut body = record.body().to_vec();
+            body.push(0);
+            let corrupt =
+                SpaceLinkPayload::new(record.identity(), fixture.namespace, BATCH, LINKED_AT, body)
+                    .unwrap();
+            let refused = replay(&fixture, None, LINK_LSN, &corrupt).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::Corruption(_)),
+                "{refused:?}"
+            );
+            assert_eq!(link_state(&fixture).receipt, None);
+        }
+
+        #[test]
+        fn links_replay_verifies_pending_repair() {
+            let fixture = seeded();
+            let record = link_record(&fixture, BATCH, 0.9);
+            replay(&fixture, None, LINK_LSN, &record).unwrap();
+            let committed = link_state(&fixture);
+            let intent = record_intent(&fixture, LINK_LSN);
+
+            replay(&fixture, Some(intent), LINK_LSN, &record).unwrap();
+            assert_eq!(
+                link_state(&fixture),
+                committed,
+                "verification applies nothing again"
+            );
+
+            let identity = committed.receipt.unwrap().identity();
+            let expected = format!(
+                "pending repair requires exact committed link evidence in generation {} at lsn 2",
+                identity.generation()
+            );
+            let refused = replay(&fixture, Some(intent), Lsn(2), &record).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::ScopeMismatch(detail) if *detail == expected),
+                "a receipt at another LSN does not prove the record: {refused:?}"
+            );
+            let unapplied = link_record(&fixture, [0x4D; 16], 0.9);
+            let refused = replay(&fixture, Some(intent), LINK_LSN, &unapplied).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::ScopeMismatch(detail)
+                    if detail.starts_with("pending repair requires exact committed link evidence")),
+                "{refused:?}"
+            );
+            let conflicting = link_record(&fixture, BATCH, 0.5);
+            let refused = replay(&fixture, Some(intent), LINK_LSN, &conflicting).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::Corruption(_)),
+                "{refused:?}"
+            );
+            let refused = replay(&fixture, Some(intent), Lsn(4), &record).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::ScopeMismatch(detail)
+                    if detail.contains("conflicts with a pending exact space repair")),
+                "{refused:?}"
+            );
+            assert_eq!(
+                link_state(&fixture),
+                committed,
+                "verification writes nothing"
+            );
+        }
+    }
+
+    mod entity_vectors {
+        use brain_core::EntityId;
+        use brain_metadata::{
+            commit_space_derivations, entity_embed_queue, entity_vector_rows,
+            read_space_entity_vectors_receipt, DerivationSettlement, DerivedEntity, DerivedGraph,
+            EmbedCandidate, QualifiedName, SpaceEntityVectors, SpaceEntityVectorsReceipt,
+        };
+
+        use super::*;
+
+        const VECTORS_LSN: Lsn = Lsn(3);
+        const EMBEDDED_AT: u64 = 70;
+        const BATCH: [u8; 16] = [0x45; 16];
+        const MODEL_FP: [u8; 16] = [0x3C; 16];
+        const VECTOR: [f32; brain_core::VECTOR_DIM] = [0.5; brain_core::VECTOR_DIM];
+
+        /// The target generation holding one encoded memory at LSN 1 and a
+        /// tenant ENTITY_CREATE at LSN 2, its entity now queued for a vector:
+        /// a generation rewound to before its entity-vector record.
+        fn seeded() -> (Fixture, EntityId) {
+            let fixture = Fixture::new();
+            let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+            drop(seed_fixture_target(&fixture, &encode));
+            let entity = EntityId::from_bytes([0x45; 16]);
+            with_target(&fixture, |identity, db, _, keys| {
+                let created = DerivedEntity::new(
+                    entity,
+                    QualifiedName::parse("brain:Concept").unwrap(),
+                    "Acme Corporation".into(),
+                    Vec::new(),
+                    0.9,
+                )
+                .unwrap();
+                let derivation = SpaceDerivation::new(
+                    identity,
+                    fixture.namespace,
+                    DerivationOrigin::Request {
+                        request_id: RequestId::from([0x44; 16]),
+                        request_digest: [0x44; 32],
+                    },
+                    None,
+                    SessionId(2),
+                    EMBEDDED_AT,
+                    DerivationSettlement::Graph(
+                        DerivedGraph::new(vec![created], Vec::new(), Vec::new()).unwrap(),
+                    ),
+                )
+                .unwrap();
+                commit_space_derivations(db.write_txn().unwrap(), &[derivation], keys, Lsn(2))
+                    .unwrap();
+            });
+            (fixture, entity)
+        }
+
+        /// The record the live lane would append for the queued entity under
+        /// `batch`, embedding `vector`.
+        fn vectors_record(
+            fixture: &Fixture,
+            batch: [u8; 16],
+            vector: &[f32; brain_core::VECTOR_DIM],
+        ) -> SpaceEntityVectorsPayload {
+            with_target(fixture, |identity, db, _, keys| {
+                let txn = db.read_txn().unwrap();
+                let [EmbedCandidate::Embed(request)] =
+                    &entity_embed_queue(&txn, keys, 8).unwrap()[..]
+                else {
+                    panic!("the created entity is queued with its spelling");
+                };
+                let entry = request.clone().into_entry(MODEL_FP, vector).unwrap();
+                let sealed = SpaceEntityVectors::new(
+                    identity,
+                    fixture.namespace,
+                    batch,
+                    EMBEDDED_AT,
+                    vec![entry],
+                )
+                .unwrap()
+                .seal(keys)
+                .unwrap();
+                SpaceEntityVectorsPayload::new(
+                    identity,
+                    fixture.namespace,
+                    batch,
+                    EMBEDDED_AT,
+                    sealed.body().to_vec(),
+                )
+                .unwrap()
+            })
+        }
+
+        fn replay(
+            fixture: &Fixture,
+            pending: Option<SpaceRepairIntent>,
+            lsn: Lsn,
+            record: &SpaceEntityVectorsPayload,
+        ) -> Result<(), MetadataSinkError> {
+            let recovery = SpaceRecovery::new(
+                fixture.custody.clone(),
+                pending.into_iter().collect(),
+                REPAIR_CAPACITY,
+            )
+            .unwrap();
+            recovery.apply_entity_vectors(&stores_of(fixture), lsn, record)
+        }
+
+        #[derive(Debug, PartialEq)]
+        struct VectorState {
+            queued: usize,
+            stored: Vec<(EntityId, [u8; 16], bool)>,
+            receipt: Option<SpaceEntityVectorsReceipt>,
+        }
+
+        fn vector_state(fixture: &Fixture) -> VectorState {
+            with_target(fixture, |identity, db, pin, keys| {
+                let txn = db.read_txn().unwrap();
+                let frames = pin.generation().frame_paths().unwrap();
+                let scope = RowScope::from_bytes(
+                    fixture.namespace.raw(),
+                    <[u8; 16]>::from(identity.space()),
+                );
+                let page = entity_vector_rows(&txn, &frames, scope, keys, None, 8).unwrap();
+                VectorState {
+                    queued: entity_embed_queue(&txn, keys, 8).unwrap().len(),
+                    stored: page
+                        .rows
+                        .iter()
+                        .map(|row| (row.entity, row.model_fp, row.vector == VECTOR))
+                        .collect(),
+                    receipt: read_space_entity_vectors_receipt(&txn, identity, BATCH).unwrap(),
+                }
+            })
+        }
+
+        #[test]
+        fn entity_vectors_replay_of_a_rewound_generation_applies_exactly_once() {
+            let (fixture, entity) = seeded();
+            let record = vectors_record(&fixture, BATCH, &VECTOR);
+            let before = vector_state(&fixture);
+            assert_eq!(before.queued, 1, "the created entity awaits a vector");
+            assert!(before.stored.is_empty());
+            assert_eq!(before.receipt, None);
+
+            replay(&fixture, None, VECTORS_LSN, &record).unwrap();
+            let applied = vector_state(&fixture);
+            assert_eq!(applied.queued, 0, "the entity's queue row settles");
+            assert_eq!(
+                applied.stored,
+                [(entity, MODEL_FP, true)],
+                "the vector opens from the generation's frames"
+            );
+            let receipt = applied.receipt.expect("replay writes the receipt");
+            assert_eq!(receipt.lsn(), VECTORS_LSN);
+            assert_eq!((receipt.entries(), receipt.stored()), (1, 1));
+
+            replay(&fixture, None, VECTORS_LSN, &record).unwrap();
+            assert_eq!(
+                vector_state(&fixture),
+                applied,
+                "a second replay writes nothing"
+            );
+        }
+
+        #[test]
+        fn entity_vectors_replay_conflicting_digest_is_corruption() {
+            let (fixture, _) = seeded();
+            let record = vectors_record(&fixture, BATCH, &VECTOR);
+            replay(&fixture, None, VECTORS_LSN, &record).unwrap();
+            let applied = vector_state(&fixture);
+
+            let mut body = record.body().to_vec();
+            let last = body.len() - 1;
+            body[last] ^= 0xFF;
+            let conflicting = SpaceEntityVectorsPayload::new(
+                record.identity(),
+                fixture.namespace,
+                BATCH,
+                EMBEDDED_AT,
+                body,
+            )
+            .unwrap();
+            let refused = replay(&fixture, None, Lsn(4), &conflicting).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::Corruption(_)),
+                "{refused:?}"
+            );
+            assert_eq!(vector_state(&fixture), applied, "a refusal commits nothing");
+        }
+
+        #[test]
+        fn entity_vectors_replay_verifies_pending_repair() {
+            let (fixture, _) = seeded();
+            let record = vectors_record(&fixture, BATCH, &VECTOR);
+            let unapplied = record_after(&fixture, &record);
+            replay(&fixture, None, VECTORS_LSN, &record).unwrap();
+            let committed = vector_state(&fixture);
+            let intent = record_intent(&fixture, VECTORS_LSN);
+
+            replay(&fixture, Some(intent), VECTORS_LSN, &record).unwrap();
+            assert_eq!(
+                vector_state(&fixture),
+                committed,
+                "verification applies nothing again"
+            );
+
+            let refused = replay(&fixture, Some(intent), Lsn(2), &record).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::ScopeMismatch(detail)
+                    if detail.starts_with("pending repair requires exact committed entity vector evidence")),
+                "a receipt at another LSN does not prove the record: {refused:?}"
+            );
+            let refused = replay(&fixture, Some(intent), VECTORS_LSN, &unapplied).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::ScopeMismatch(detail)
+                    if detail.starts_with("pending repair requires exact committed entity vector evidence")),
+                "{refused:?}"
+            );
+            let refused = replay(&fixture, Some(intent), Lsn(4), &record).unwrap_err();
+            assert!(
+                matches!(&refused, MetadataSinkError::ScopeMismatch(detail)
+                    if detail.contains("conflicts with a pending exact space repair")),
+                "{refused:?}"
+            );
+            assert_eq!(
+                vector_state(&fixture),
+                committed,
+                "verification writes nothing"
+            );
+        }
+
+        /// The same entry under another batch id, built while the entity is
+        /// still queued.
+        fn record_after(
+            fixture: &Fixture,
+            record: &SpaceEntityVectorsPayload,
+        ) -> SpaceEntityVectorsPayload {
+            let other = vectors_record(fixture, [0x46; 16], &VECTOR);
+            assert_ne!(other.batch(), record.batch());
+            other
+        }
+    }
+
+    use brain_storage::recovery::{RecoverySinks, SinkRouteError};
+
+    /// The record kinds every space of the interleaved WAL appends, in the
+    /// order each space appends them.
+    const INTERLEAVED_KINDS: usize = 6;
+    /// The spaces of the interleaved WAL, in the order their records
+    /// alternate. The last two hold a pending repair intent at restart.
+    const INTERLEAVED_SPACES: [u8; 3] = [21, 22, 23];
+    const INTERLEAVED_PENDING: [u8; 2] = [22, 23];
+    const INTERLEAVED_LINK_BATCH: [u8; 16] = [0x4C; 16];
+    const INTERLEAVED_VECTOR_BATCH: [u8; 16] = [0x45; 16];
+    const INTERLEAVED_ENTITY: [u8; 16] = [0x45; 16];
+    const INTERLEAVED_USAGE_REQUEST: RequestId = RequestId(uuid::Uuid::from_bytes([0x71; 16]));
+    const INTERLEAVED_ENTITY_REQUEST: RequestId = RequestId(uuid::Uuid::from_bytes([0x44; 16]));
+    const INTERLEAVED_SPELLING: &str = "Acme Corporation";
+
+    /// The WAL LSN of space `space`'s record of kind `kind`: every kind is
+    /// appended by each space in turn before the next kind.
+    fn interleaved_lsn(kind: usize, space: usize) -> Lsn {
+        Lsn((kind * INTERLEAVED_SPACES.len() + space + 1) as u64)
+    }
+
+    fn interleaved_second_memory(fixture: &Fixture) -> MemoryId {
+        MemoryId::pack(fixture.namespace.raw(), 41, 1)
+    }
+
+    /// One exact-space WAL record as the live owner appends it.
+    enum SpaceRecord {
+        Encode(Box<SpaceEncodePayload>),
+        Transaction(SpaceTransactionPayload),
+        Derivation(SpaceDerivationPayload),
+        Link(SpaceLinkPayload),
+        EntityVectors(SpaceEntityVectorsPayload),
+        Usage(SpaceUsagePayload),
+    }
+
+    impl SpaceRecord {
+        fn wal_record(&self) -> WalRecord {
+            match self {
+                Self::Encode(record) => record.wal_record(),
+                Self::Transaction(record) => record.wal_record(),
+                Self::Derivation(record) => record.wal_record(),
+                Self::Link(record) => record.wal_record(),
+                Self::EntityVectors(record) => record.wal_record(),
+                Self::Usage(record) => record.wal_record(),
+            }
+        }
+
+        /// Commits the record as the live owner did before the crash.
+        fn commit(&self, recovery: &SpaceRecovery, stores: &NamespaceStores, lsn: Lsn) {
+            match self {
+                Self::Encode(record) => recovery.apply(stores, lsn, record),
+                Self::Transaction(record) => recovery.apply_transaction(stores, lsn, record),
+                Self::Derivation(record) => recovery.apply_derivation(stores, lsn, record),
+                Self::Link(record) => recovery.apply_link(stores, lsn, record),
+                Self::EntityVectors(record) => recovery.apply_entity_vectors(stores, lsn, record),
+                Self::Usage(record) => recovery.apply_usage(stores, lsn, record),
+            }
+            .unwrap_or_else(|error| panic!("live commit at lsn {}: {error:?}", lsn.raw()));
+        }
+    }
+
+    /// Publishes space `number` and builds its six records: an ENCODE, a
+    /// transaction encoding a second memory, a derivation settling the first
+    /// memory's extraction and creating an entity, a link batch, the entity's
+    /// vector and a usage report. Every space uses the same memory, entity,
+    /// batch and request ids; only its text differs.
+    fn interleaved_records(fixture: &Fixture, number: u8) -> (SpaceIdentity, Vec<SpaceRecord>) {
+        use brain_core::{EntityId, ExtractorId, StatementId, StatementKind};
+        use brain_metadata::{
+            DerivationSettlement, DerivedEntity, DerivedGraph, DerivedNode, DerivedObject,
+            DerivedStatement, EmbedRequest, LinkStageOutcome, QualifiedName, SimilarLink,
+            SourceLinks, SpaceEntityVectors,
+        };
+        use brain_storage::wal::payload::SpaceDerivationEntry;
+
+        let first_text = format!("space {number} keeps its first memory");
+        let second_text = format!("space {number} keeps its second memory");
+        let encode = fixture.payload(number, &first_text);
+        let control = MetadataDb::open(fixture.paths.metadata_db()).unwrap();
+        let generation = fixture
+            .custody
+            .open_generation_custody_existing(&fixture.paths)
+            .unwrap();
+        let (_, mut generation, ring) = generation.into_parts();
+        let (keystore, ring) = (&mut generation, ring.as_ref());
+        let selected = select_active_space(
+            &control,
+            &fixture.catalog,
+            fixture.namespace,
+            SpaceId::from([number; 16]),
+            keystore,
+            ring,
+            LIMIT,
+        )
+        .unwrap();
+        let placement = selected.placement();
+        let PlacementState::Active(evidence) = placement.state() else {
+            panic!("published fixture must have active placement");
+        };
+        let binding = GenerationBindingId::from_bytes(evidence.key_binding()).unwrap();
+        let identity = placement.intent().identity();
+        drop(selected);
+        let root = GenerationRootKeys::new(identity, keystore, ring).unwrap();
+        let payload_key = root.replay_payload_key(binding, None).unwrap();
+        let keys = root.entity_keys(binding).unwrap();
+        let namespace = fixture.namespace;
+        let first = fixture.memory();
+        let second = interleaved_second_memory(fixture);
+
+        let second_encode = fixture.encode_payload(
+            identity,
+            &payload_key,
+            SpaceId::from([number; 16]),
+            second,
+            RequestId::from([5; 16]),
+            &second_text,
+            false,
+            [0.5; brain_core::VECTOR_DIM],
+        );
+        let transaction = SpaceTransactionPayload::new_group(
+            identity,
+            TxnId(uuid::Uuid::from_bytes([number; 16])),
+            25,
+            vec![SpaceTransactionOperation::encode(second_encode).unwrap()],
+        )
+        .unwrap();
+
+        let statement = DerivedStatement::new(
+            StatementId::from_bytes([0x52; 16]),
+            StatementKind::Event,
+            DerivedNode::Memory,
+            QualifiedName::parse("replay:met").unwrap(),
+            DerivedObject::Text(first_text.clone()),
+            0.7,
+            ExtractorId::from(3),
+            false,
+            Some(30),
+        )
+        .unwrap();
+        let entity = DerivedEntity::new(
+            EntityId::from_bytes(INTERLEAVED_ENTITY),
+            QualifiedName::parse("brain:Concept").unwrap(),
+            INTERLEAVED_SPELLING.into(),
+            Vec::new(),
+            0.9,
+        )
+        .unwrap();
+        let derivations = [
+            (
+                SpaceDerivationOrigin::Extraction { memory_id: first },
+                DerivationOrigin::Extraction { memory_id: first },
+                DerivedGraph::new(Vec::new(), vec![statement], Vec::new()).unwrap(),
+            ),
+            (
+                SpaceDerivationOrigin::Request {
+                    request_id: INTERLEAVED_ENTITY_REQUEST,
+                    request_hash: [0x44; 32],
+                },
+                DerivationOrigin::Request {
+                    request_id: INTERLEAVED_ENTITY_REQUEST,
+                    request_digest: [0x44; 32],
+                },
+                DerivedGraph::new(vec![entity], Vec::new(), Vec::new()).unwrap(),
+            ),
+        ];
+        let entries = derivations
+            .into_iter()
+            .map(|(wal_origin, origin, graph)| {
+                let derivation = SpaceDerivation::new(
+                    identity,
+                    namespace,
+                    origin,
+                    None,
+                    SessionId(2),
+                    40,
+                    DerivationSettlement::Graph(graph),
+                )
+                .unwrap();
+                SpaceDerivationEntry::new(wal_origin, None, derivation.seal_body(&keys).unwrap())
+                    .unwrap()
+            })
+            .collect();
+        let derivation = SpaceDerivationPayload::new(identity, namespace, 40, entries).unwrap();
+
+        let linked = SourceLinks::new(
+            first,
+            LinkStageOutcome::Linked,
+            vec![SimilarLink::new(second, 0.9).unwrap()],
+            LinkStageOutcome::Empty,
+            None,
+        )
+        .unwrap();
+        let body = SpaceLinkBatch::new(
+            identity,
+            namespace,
+            INTERLEAVED_LINK_BATCH,
+            60,
+            vec![linked, SourceLinks::empty(second).unwrap()],
+        )
+        .unwrap()
+        .encode_body();
+        let link =
+            SpaceLinkPayload::new(identity, namespace, INTERLEAVED_LINK_BATCH, 60, body).unwrap();
+
+        let entry = EmbedRequest::new(
+            &keys,
+            EntityId::from_bytes(INTERLEAVED_ENTITY),
+            INTERLEAVED_SPELLING.into(),
+            None,
+        )
+        .unwrap()
+        .into_entry([0x3C; 16], &[0.5; brain_core::VECTOR_DIM])
+        .unwrap();
+        let sealed = SpaceEntityVectors::new(
+            identity,
+            namespace,
+            INTERLEAVED_VECTOR_BATCH,
+            70,
+            vec![entry],
+        )
+        .unwrap()
+        .seal(&keys)
+        .unwrap();
+        let vectors = SpaceEntityVectorsPayload::new(
+            identity,
+            namespace,
+            INTERLEAVED_VECTOR_BATCH,
+            70,
+            sealed.body().to_vec(),
+        )
+        .unwrap();
+
+        let mut usage_body = vec![1];
+        usage_body.extend_from_slice(&[0x72; 32]);
+        usage_body.push(1);
+        usage_body.extend_from_slice(&first.to_be_bytes());
+        usage_body.push(0);
+        let usage = SpaceUsagePayload::new(
+            identity,
+            namespace,
+            INTERLEAVED_USAGE_REQUEST,
+            50,
+            usage_body,
+        )
+        .unwrap();
+
+        let records = vec![
+            SpaceRecord::Encode(Box::new(encode)),
+            SpaceRecord::Transaction(transaction),
+            SpaceRecord::Derivation(derivation),
+            SpaceRecord::Link(link),
+            SpaceRecord::EntityVectors(vectors),
+            SpaceRecord::Usage(usage),
+        ];
+        assert_eq!(records.len(), INTERLEAVED_KINDS);
+        (identity, records)
+    }
+
+    /// Startup sinks that note, after each exact-space record, the space whose
+    /// generation took it and whether that generation was opened for it.
+    struct ReplayProbe {
+        sinks: ShardRecoverySinks,
+        visits: RefCell<Vec<(u64, SpaceIdentity)>>,
+        opens: std::cell::Cell<usize>,
+        resident: NonZeroUsize,
+    }
+
+    impl ReplayProbe {
+        fn recovery(&self) -> &SpaceRecovery {
+            self.sinks
+                .space
+                .as_ref()
+                .expect("replay holds generation custody")
+        }
+
+        /// A freshly opened generation carries the recovery's read-key bound;
+        /// the probe marks the held one with another bound, so a generation
+        /// still carrying the recovery's was opened for this record.
+        fn observe(&self, lsn: Lsn, identity: SpaceIdentity) {
+            let recovery = self.recovery();
+            let fresh = recovery.read_keys;
+            let mut generations = recovery.generations.borrow_mut();
+            assert!(
+                generations.len() <= self.resident.get(),
+                "replay holds at most its resident bound of generations"
+            );
+            let held = generations
+                .iter_mut()
+                .find(|held| held.pin.identity() == identity)
+                .unwrap_or_else(|| panic!("lsn {} replayed into no held generation", lsn.raw()));
+            if held.read_keys == fresh {
+                self.opens.set(self.opens.get() + 1);
+                held.read_keys = NonZeroUsize::new(fresh.get() + 1).unwrap_or(NonZeroUsize::MIN);
+            }
+            self.visits.borrow_mut().push((lsn.raw(), identity));
+        }
+
+        fn observed<T>(
+            &self,
+            lsn: Lsn,
+            identity: SpaceIdentity,
+            applied: Result<T, MetadataSinkError>,
+        ) -> Result<T, MetadataSinkError> {
+            let applied = applied?;
+            self.observe(lsn, identity);
+            Ok(applied)
+        }
+    }
+
+    impl RecoverySinks for ReplayProbe {
+        fn durable_lsn(&self) -> u64 {
+            self.sinks.durable_lsn()
+        }
+
+        fn apply_space_encode(
+            &self,
+            lsn: Lsn,
+            record: &SpaceEncodePayload,
+        ) -> Result<(), MetadataSinkError> {
+            self.observed(
+                lsn,
+                record.identity(),
+                self.sinks.apply_space_encode(lsn, record),
+            )
+        }
+
+        fn apply_space_transaction(
+            &self,
+            lsn: Lsn,
+            record: &SpaceTransactionPayload,
+        ) -> Result<(), MetadataSinkError> {
+            self.observed(
+                lsn,
+                record.identity(),
+                self.sinks.apply_space_transaction(lsn, record),
+            )
+        }
+
+        fn apply_space_derivation(
+            &self,
+            lsn: Lsn,
+            record: &SpaceDerivationPayload,
+        ) -> Result<(), MetadataSinkError> {
+            self.observed(
+                lsn,
+                record.identity(),
+                self.sinks.apply_space_derivation(lsn, record),
+            )
+        }
+
+        fn apply_space_usage(
+            &self,
+            lsn: Lsn,
+            record: &SpaceUsagePayload,
+        ) -> Result<(), MetadataSinkError> {
+            self.observed(
+                lsn,
+                record.identity(),
+                self.sinks.apply_space_usage(lsn, record),
+            )
+        }
+
+        fn apply_space_link(
+            &self,
+            lsn: Lsn,
+            record: &SpaceLinkPayload,
+        ) -> Result<(), MetadataSinkError> {
+            self.observed(
+                lsn,
+                record.identity(),
+                self.sinks.apply_space_link(lsn, record),
+            )
+        }
+
+        fn apply_space_entity_vectors(
+            &self,
+            lsn: Lsn,
+            record: &SpaceEntityVectorsPayload,
+        ) -> Result<(), MetadataSinkError> {
+            self.observed(
+                lsn,
+                record.identity(),
+                self.sinks.apply_space_entity_vectors(lsn, record),
+            )
+        }
+
+        fn namespace_sink(
+            &self,
+            namespace: NamespaceId,
+        ) -> Result<Arc<dyn MetadataSink>, SinkRouteError> {
+            self.sinks.namespace_sink(namespace)
+        }
+
+        fn shard_sink(&self) -> Arc<dyn MetadataSink> {
+            self.sinks.shard_sink()
+        }
+
+        fn phase_body_namespace(
+            &self,
+            record: &brain_storage::wal::payload::PhaseBodyRecord,
+        ) -> Result<NamespaceId, SinkRouteError> {
+            self.sinks.phase_body_namespace(record)
+        }
+    }
+
+    /// What one space's generation holds of the interleaved WAL.
+    #[derive(Debug, PartialEq)]
+    struct ReplayedSpace {
+        rows: Vec<(u64, [u8; 16])>,
+        encode_receipts: [Option<Lsn>; 2],
+        derivation_receipts: [Option<Lsn>; 2],
+        link_receipt: Option<Lsn>,
+        vector_receipt: Option<(Lsn, u16)>,
+        usage: Option<(u32, u32, u32, u64)>,
+        usage_receipt: Option<Lsn>,
+        watermark: Option<u64>,
+    }
+
+    impl ReplayedSpace {
+        /// Space `space`'s records each applied exactly once, at its own LSN.
+        fn expected(space: usize) -> Self {
+            let lsn = |kind| interleaved_lsn(kind, space);
+            let number = INTERLEAVED_SPACES[space];
+            Self {
+                rows: vec![(lsn(0).raw(), [number; 16]), (lsn(1).raw(), [number; 16])],
+                encode_receipts: [Some(lsn(0)), Some(lsn(1))],
+                derivation_receipts: [Some(lsn(2)), Some(lsn(2))],
+                link_receipt: Some(lsn(3)),
+                vector_receipt: Some((lsn(4), 1)),
+                usage: Some((1, 0, 0, lsn(5).raw())),
+                usage_receipt: Some(lsn(5)),
+                watermark: Some(lsn(5).raw()),
+            }
+        }
+
+        fn read(fixture: &Fixture, number: u8) -> Self {
+            use brain_metadata::{read_space_entity_vectors_receipt, read_space_link_receipt};
+
+            let (pin, _, _) =
+                select_fixture_generation(fixture.root.path(), fixture.namespace, number);
+            let (db, pin) = pin.open_clean_pinned(CACHE).unwrap();
+            let identity = pin.identity();
+            let namespace = fixture.namespace;
+            let txn = db.read_txn().unwrap();
+            let mut rows = txn
+                .open_table(MEMORIES_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .map(|row| {
+                    let row = row.unwrap().1.value();
+                    (row.encoded_at_lsn, row.space_id_bytes)
+                })
+                .collect::<Vec<_>>();
+            rows.sort_unstable();
+            let encode = |request: [u8; 16]| {
+                read_space_encode_receipt(&txn, identity, namespace, RequestId::from(request))
+                    .unwrap()
+                    .map(|receipt| receipt.lsn())
+            };
+            let derivation = |origin| {
+                read_space_derivation_receipt(&txn, identity, origin)
+                    .unwrap()
+                    .map(|receipt| receipt.lsn())
+            };
+            let scope = RowScope::from_bytes(namespace.raw(), <[u8; 16]>::from(identity.space()));
+            Self {
+                rows,
+                encode_receipts: [encode([4; 16]), encode([5; 16])],
+                derivation_receipts: [
+                    derivation(DerivationOrigin::Extraction {
+                        memory_id: fixture.memory(),
+                    }),
+                    derivation(DerivationOrigin::Request {
+                        request_id: INTERLEAVED_ENTITY_REQUEST,
+                        request_digest: [0x44; 32],
+                    }),
+                ],
+                link_receipt: read_space_link_receipt(&txn, identity, INTERLEAVED_LINK_BATCH)
+                    .unwrap()
+                    .map(|receipt| receipt.lsn()),
+                vector_receipt: read_space_entity_vectors_receipt(
+                    &txn,
+                    identity,
+                    INTERLEAVED_VECTOR_BATCH,
+                )
+                .unwrap()
+                .map(|receipt| (receipt.lsn(), receipt.stored())),
+                usage: brain_metadata::space_usage::usage_of(&txn, scope, fixture.memory())
+                    .unwrap()
+                    .map(|row| (row.used, row.not_used, row.wrong, row.applied_lsn)),
+                usage_receipt: read_space_usage_receipt(
+                    &txn,
+                    identity,
+                    namespace,
+                    INTERLEAVED_USAGE_REQUEST,
+                )
+                .unwrap()
+                .map(|receipt| receipt.lsn()),
+                watermark: txn
+                    .open_table(brain_metadata::tables::next_lsn::NEXT_LSN_TABLE)
+                    .ok()
+                    .and_then(|table| table.get(()).unwrap().map(|next| next.value() - 1)),
+            }
+        }
+    }
+
+    /// Three spaces append ENCODE, transaction, derivation, link, entity
+    /// vector and usage records in turn, so every record is a space switch.
+    /// The first space's records were synced but never applied; the other two
+    /// were applied and each holds a pending repair intent with its own
+    /// bound. A restart holding at most `resident` generations applies the
+    /// first space's records once and verifies the others', every record in
+    /// its own space's generation, and a second restart through the startup
+    /// reconciler changes nothing. Answers how many generations the restart
+    /// opened.
+    fn replay_interleaved(resident: NonZeroUsize) -> usize {
+        let fixture = Fixture::new();
+        let spaces = INTERLEAVED_SPACES
+            .iter()
+            .map(|&number| interleaved_records(&fixture, number))
+            .collect::<Vec<_>>();
+        let mut plan = Vec::new();
+        for kind in 0..INTERLEAVED_KINDS {
+            for (space, (identity, records)) in spaces.iter().enumerate() {
+                plan.push((interleaved_lsn(kind, space), *identity, &records[kind]));
+            }
+        }
+        fixture.write_wal(
+            plan.iter()
+                .map(|(_, _, record)| record.wal_record())
+                .collect(),
+        );
+
+        let pending = spaces
+            .iter()
+            .zip(INTERLEAVED_SPACES)
+            .filter(|(_, number)| INTERLEAVED_PENDING.contains(number))
+            .map(|((identity, _), _)| *identity)
+            .collect::<Vec<_>>();
+        {
+            let stores = stores_of(&fixture);
+            let live =
+                SpaceRecovery::new(fixture.custody.clone(), Vec::new(), REPAIR_CAPACITY).unwrap();
+            for (lsn, identity, record) in &plan {
+                if pending.contains(identity) {
+                    record.commit(&live, &stores, *lsn);
+                }
+            }
+        }
+        let bounds = INTERLEAVED_PENDING.map(|number| {
+            let space = INTERLEAVED_SPACES
+                .iter()
+                .position(|&each| each == number)
+                .unwrap();
+            let through = interleaved_lsn(INTERLEAVED_KINDS - 1, space);
+            (number, record_intent_for(&fixture, number, through))
+        });
+        assert_ne!(
+            bounds[0].1.resolved_through(),
+            bounds[1].1.resolved_through(),
+            "each pending space keeps its own bound"
+        );
+        for (space, &number) in INTERLEAVED_SPACES.iter().enumerate() {
+            let state = ReplayedSpace::read(&fixture, number);
+            if INTERLEAVED_PENDING.contains(&number) {
+                assert_eq!(
+                    state,
+                    ReplayedSpace::expected(space),
+                    "space {number} before restart"
+                );
+            } else {
+                assert_eq!(state.rows, Vec::new(), "space {number} was never applied");
+                assert_eq!(state.watermark, None, "space {number} was never applied");
+            }
+        }
+
+        let mut arena = ArenaFile::open(fixture.layout.arena(), SHARD, 16).unwrap();
+        let opens = {
+            let intents = pending_intents(&fixture);
+            let stores = stores_of(&fixture);
+            assert_eq!(intents.len(), INTERLEAVED_PENDING.len());
+            let probe = ReplayProbe {
+                sinks: ShardRecoverySinks::new(stores.clone())
+                    .with_space_custody(Some(fixture.custody.clone()), intents, resident)
+                    .unwrap(),
+                visits: RefCell::new(Vec::new()),
+                opens: std::cell::Cell::new(0),
+                resident,
+            };
+            let (report, _) =
+                recover(&mut arena, &fixture.layout.wal_dir(), SHARD, &probe).unwrap();
+            assert_eq!(report.next_lsn - 1, plan.len() as u64);
+            assert_eq!(
+                *probe.visits.borrow(),
+                plan.iter()
+                    .map(|(lsn, identity, _)| (lsn.raw(), *identity))
+                    .collect::<Vec<_>>(),
+                "every record replays once, in WAL order, into its own space"
+            );
+
+            let ranges = std::mem::take(&mut *probe.recovery().repair_ranges.borrow_mut());
+            assert_eq!(
+                ranges
+                    .values()
+                    .map(|range| range.identity)
+                    .collect::<Vec<_>>(),
+                pending,
+                "each pending space collects its own transaction range"
+            );
+            for range in ranges.into_values() {
+                let last = range.transactions.last().unwrap().0;
+                probe.recovery().verify_one_range(&stores, &range).unwrap();
+                probe.observe(last, range.identity);
+            }
+            probe.opens.get()
+        };
+
+        let replayed = INTERLEAVED_SPACES
+            .iter()
+            .map(|&number| ReplayedSpace::read(&fixture, number))
+            .collect::<Vec<_>>();
+        for (space, state) in replayed.iter().enumerate() {
+            assert_eq!(
+                *state,
+                ReplayedSpace::expected(space),
+                "space {} after restart",
+                INTERLEAVED_SPACES[space]
+            );
+        }
+
+        let stores = stores_of(&fixture);
+        let (report, _, proof) = ReconciledSpaceWal::reconcile(
+            &mut arena,
+            fixture.layout.clone(),
+            SHARD,
+            &stores,
+            Some(fixture.custody.clone()),
+            resident,
+        )
+        .unwrap();
+        assert_eq!(report.unwrap().next_lsn - 1, plan.len() as u64);
+        assert_eq!(proof.through(), Lsn(plan.len() as u64));
+        drop((proof, stores));
+        for (space, &number) in INTERLEAVED_SPACES.iter().enumerate() {
+            assert_eq!(
+                ReplayedSpace::read(&fixture, number),
+                replayed[space],
+                "a second restart applies nothing to space {number}"
+            );
+        }
+        opens
+    }
+
+    /// Within the resident bound every generation opens once, however its
+    /// space interleaves with the others, and verification reuses it.
+    #[test]
+    fn interleaved_spaces_replay_once_each() {
+        assert!(REPAIR_CAPACITY.get() >= INTERLEAVED_SPACES.len());
+        assert_eq!(
+            replay_interleaved(REPAIR_CAPACITY),
+            INTERLEAVED_SPACES.len(),
+            "replay opens each generation once, one per space"
+        );
+    }
+
+    /// With fewer resident generations than interleaved spaces, round robin
+    /// closes the least recently used generation before its space's next
+    /// record, so every record reopens its generation, and the two pending
+    /// spaces, used last, are still held for verification. Each record still
+    /// applies once.
+    #[test]
+    fn interleaved_spaces_past_the_resident_bound_reopen_and_apply_once() {
+        let resident = NonZeroUsize::new(INTERLEAVED_SPACES.len() - 1).unwrap();
+        assert_eq!(resident.get(), INTERLEAVED_PENDING.len());
+        assert_eq!(
+            replay_interleaved(resident),
+            INTERLEAVED_KINDS * INTERLEAVED_SPACES.len(),
+            "each record past the bound reopens its evicted generation"
+        );
+    }
+
+    mod retire {
+        use brain_metadata::{begin_space_retirement, finish_space_retirement, GenerationKeyError};
+
+        use super::*;
+
+        const DELETE: [u8; 16] = [0xD1; 16];
+
+        fn retire_record(fixture: &Fixture, identity: SpaceIdentity) -> SpaceRetirePayload {
+            SpaceRetirePayload::new(
+                identity,
+                fixture.namespace,
+                RequestId::from(DELETE),
+                [7; 32],
+                1_700_000_000_000_000_000,
+            )
+            .unwrap()
+        }
+
+        fn recovery(fixture: &Fixture) -> SpaceRecovery {
+            SpaceRecovery::new(fixture.custody.clone(), Vec::new(), REPAIR_CAPACITY).unwrap()
+        }
+
+        fn placement(
+            stores: &NamespaceStores,
+            fixture: &Fixture,
+            identity: SpaceIdentity,
+        ) -> Option<SpacePlacement> {
+            let control = stores.get(fixture.namespace).unwrap();
+            SpacePlacements::new(control.db(), fixture.paths.uuid(), LIMIT)
+                .unwrap()
+                .lookup(identity.space())
+                .unwrap()
+        }
+
+        fn root_state(fixture: &Fixture, identity: SpaceIdentity) -> &'static str {
+            let custody = CustodyCache::new(Some(fixture.custody.clone()))
+                .existing(&fixture.paths)
+                .unwrap();
+            let state = custody
+                .write(|keystore, ring| {
+                    GenerationRootKeys::new(identity, keystore, ring)?.lookup_existing()
+                })
+                .unwrap();
+            match state {
+                GenerationKeyState::Live(_) => "live",
+                GenerationKeyState::Absent => "absent",
+                GenerationKeyState::Destroyed(_) => "destroyed",
+            }
+        }
+
+        fn generation_root(fixture: &Fixture, identity: SpaceIdentity) -> PathBuf {
+            brain_storage::SpaceGenerationPaths::new(
+                fixture.catalog.shard_root(),
+                &fixture.paths,
+                identity,
+            )
+            .unwrap()
+            .root()
+            .to_path_buf()
+        }
+
+        fn mark_retiring(fixture: &Fixture, identity: SpaceIdentity) {
+            let control = MetadataDb::open(fixture.paths.metadata_db()).unwrap();
+            begin_space_retirement(control.db(), identity, fixture.namespace, DELETE).unwrap();
+        }
+
+        fn destroy_root(fixture: &Fixture, identity: SpaceIdentity) {
+            let cache = CustodyCache::new(Some(fixture.custody.clone()));
+            let signer = cache.sources().unwrap().signer().unwrap();
+            let names = GenerationKeyScope::new(identity).unwrap();
+            cache
+                .existing(&fixture.paths)
+                .unwrap()
+                .write(|keystore, _ring| {
+                    keystore
+                        .destroy_root(&signer, names.names(), 1)
+                        .map_err(GenerationKeyError::Custody)
+                })
+                .unwrap();
+        }
+
+        /// A retire record closes the generation replay holds for its slot
+        /// before erasing it, so a later record of the generation finds its
+        /// root destroyed and is skipped rather than applied to the erased
+        /// generation. A rerun of the record changes nothing.
+        #[test]
+        fn retire_replay_erases_the_held_generation_and_skips_its_later_records() {
+            let fixture = Fixture::new();
+            let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+            let identity = encode.identity();
+            let record = retire_record(&fixture, identity);
+            let stores = stores_of(&fixture);
+            let recovery = recovery(&fixture);
+
+            recovery.apply(&stores, Lsn(1), &encode).unwrap();
+            assert_eq!(recovery.generations.borrow().len(), 1);
+            recovery.apply_retire(&stores, Lsn(2), &record).unwrap();
+            assert_eq!(
+                recovery.generations.borrow().len(),
+                0,
+                "the retired generation is not held"
+            );
+            recovery.apply(&stores, Lsn(3), &encode).unwrap();
+            assert_eq!(recovery.retired_skipped.get(), 1);
+            assert_eq!(recovery.generations.borrow().len(), 0);
+            recovery.apply_retire(&stores, Lsn(2), &record).unwrap();
+            recovery.finish(&stores).unwrap();
+
+            assert_eq!(placement(&stores, &fixture, identity), None);
+            assert!(!generation_root(&fixture, identity).exists());
+            assert_eq!(root_state(&fixture, identity), "destroyed");
+        }
+
+        /// A delete's claim owns its generation for replay: the records
+        /// before the retire record apply, and the record then erases it.
+        #[test]
+        fn retire_replay_applies_earlier_records_of_a_retiring_generation() {
+            let fixture = Fixture::new();
+            let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+            let identity = encode.identity();
+            mark_retiring(&fixture, identity);
+            let record = retire_record(&fixture, identity);
+            let stores = stores_of(&fixture);
+            let recovery = recovery(&fixture);
+
+            recovery.apply(&stores, Lsn(1), &encode).unwrap();
+            assert_eq!(recovery.retired_skipped.get(), 0);
+            assert!(matches!(
+                placement(&stores, &fixture, identity).map(SpacePlacement::state),
+                Some(PlacementState::Active(_))
+            ));
+            recovery.apply_retire(&stores, Lsn(2), &record).unwrap();
+            recovery.finish(&stores).unwrap();
+
+            assert_eq!(placement(&stores, &fixture, identity), None);
+            assert!(!generation_root(&fixture, identity).exists());
+        }
+
+        /// After a crash past the root's destruction, every record of the
+        /// generation is skipped though its placement still claims it, and
+        /// the retire record's rerun completes the erase.
+        #[test]
+        fn retire_replay_skips_records_once_the_root_is_destroyed() {
+            let fixture = Fixture::new();
+            let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+            let identity = encode.identity();
+            mark_retiring(&fixture, identity);
+            destroy_root(&fixture, identity);
+            let record = retire_record(&fixture, identity);
+            let stores = stores_of(&fixture);
+            let recovery = recovery(&fixture);
+
+            recovery.apply(&stores, Lsn(1), &encode).unwrap();
+            assert_eq!(recovery.retired_skipped.get(), 1);
+            assert!(matches!(
+                placement(&stores, &fixture, identity).map(SpacePlacement::state),
+                Some(PlacementState::Retiring { .. })
+            ));
+            recovery.apply_retire(&stores, Lsn(2), &record).unwrap();
+            recovery.finish(&stores).unwrap();
+
+            assert_eq!(placement(&stores, &fixture, identity), None);
+            assert!(!generation_root(&fixture, identity).exists());
+        }
+
+        /// A record whose generation has no placement while its root is live
+        /// is still refused.
+        #[test]
+        fn retire_rule_keeps_refusing_a_missing_placement_with_a_live_root() {
+            let fixture = Fixture::new();
+            let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+            let identity = encode.identity();
+            let control = MetadataDb::open(fixture.paths.metadata_db()).unwrap();
+            finish_space_retirement(control.db(), identity).unwrap();
+            drop(control);
+            let stores = stores_of(&fixture);
+            let recovery = recovery(&fixture);
+
+            assert!(recovery.apply(&stores, Lsn(1), &encode).is_err());
+            assert_eq!(recovery.retired_skipped.get(), 0);
+            assert_eq!(root_state(&fixture, identity), "live");
+        }
+
+        /// A synced retire record whose range the watermark never committed
+        /// replays at boot: the boot completes the delete.
+        #[test]
+        fn retire_record_synced_before_a_crash_completes_at_boot() {
+            let fixture = Fixture::new();
+            let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+            let identity = encode.identity();
+            mark_retiring(&fixture, identity);
+            let record = retire_record(&fixture, identity);
+            fixture.write_wal(vec![encode.wal_record(), record.wal_record()]);
+
+            let (handle, joiner) = spawn_shard(0, fixture.spawn_config(Arc::new(ReadEmbedder)))
+                .unwrap_or_else(|error| panic!("retire replay refused the boot: {error}"));
+            drop(handle);
+            joiner.join().unwrap();
+
+            let stores = stores_of(&fixture);
+            assert_eq!(placement(&stores, &fixture, identity), None);
+            assert!(!generation_root(&fixture, identity).exists());
+            assert_eq!(root_state(&fixture, identity), "destroyed");
+        }
+    }
+
+    mod subject_erase {
+        use brain_metadata::GenerationKeyError;
+        use brain_storage::wal::payload::MAX_SPACE_SUBJECT_ERASE_LIMIT;
+
+        use super::*;
+
+        const ERASE: [u8; 16] = [0xE5; 16];
+        const TARGET: u8 = 3;
+        const TEXT: &str = "alpha beta gamma";
+        const ERASED_AT_UNIX_NANOS: u64 = 1_700_000_000_000_000_000;
+
+        fn subject() -> SubjectId {
+            SubjectId::from_bytes(POSTINGS_SUBJECT)
+        }
+
+        fn erase_record(fixture: &Fixture, identity: SpaceIdentity) -> SpaceSubjectErasePayload {
+            SpaceSubjectErasePayload::new(
+                identity,
+                fixture.namespace,
+                subject(),
+                RequestId::from(ERASE),
+                ERASED_AT_UNIX_NANOS,
+                MAX_SPACE_SUBJECT_ERASE_LIMIT,
+            )
+            .unwrap()
+        }
+
+        fn recovery(fixture: &Fixture) -> SpaceRecovery {
+            SpaceRecovery::new(fixture.custody.clone(), Vec::new(), REPAIR_CAPACITY).unwrap()
+        }
+
+        /// What the erasure leaves of the subject in the generation.
+        #[derive(Debug, PartialEq, Eq)]
+        struct Erased {
+            key: SubjectKeyState,
+            active: bool,
+            hard_forgotten: bool,
+            subject: Option<SubjectId>,
+            watermark: Option<u64>,
+        }
+
+        impl Erased {
+            fn read(
+                fixture: &Fixture,
+                identity: SpaceIdentity,
+                binding: GenerationBindingId,
+            ) -> Self {
+                let generation = fixture
+                    .custody
+                    .open_generation_custody_existing(&fixture.paths)
+                    .unwrap();
+                let (_, mut generation, ring) = generation.into_parts();
+                let (keystore, ring) = (&mut generation, ring.as_ref());
+                let key = GenerationRootKeys::new(identity, keystore, ring)
+                    .unwrap()
+                    .entity_keys(binding)
+                    .unwrap()
+                    .subject_key_state(subject());
+                drop(generation);
+                let (pin, _, _) =
+                    select_fixture_generation(fixture.root.path(), fixture.namespace, TARGET);
+                let (db, _pin) = pin.open_clean_pinned(CACHE).unwrap();
+                let txn = db.read_txn().unwrap();
+                let row = txn
+                    .open_table(MEMORIES_TABLE)
+                    .unwrap()
+                    .get(fixture.memory().to_be_bytes())
+                    .unwrap()
+                    .unwrap()
+                    .value();
+                let watermark = txn
+                    .open_table(brain_metadata::tables::next_lsn::NEXT_LSN_TABLE)
+                    .ok()
+                    .and_then(|table| table.get(()).unwrap().map(|next| next.value() - 1));
+                Self {
+                    key,
+                    active: row.is_active(),
+                    hard_forgotten: row.is_hard_forgotten(),
+                    subject: row.subject(),
+                    watermark,
+                }
+            }
+
+            /// The subject erased by the record at `lsn`.
+            fn complete(lsn: u64) -> Self {
+                Self {
+                    key: SubjectKeyState::Erased,
+                    active: false,
+                    hard_forgotten: true,
+                    subject: None,
+                    watermark: Some(lsn),
+                }
+            }
+        }
+
+        /// The live lane's first part, done before a crash: the subject's
+        /// keys in the generation destroyed, no row swept.
+        fn destroy_subject_keys(
+            fixture: &Fixture,
+            identity: SpaceIdentity,
+            binding: GenerationBindingId,
+        ) {
+            let cache = CustodyCache::new(Some(fixture.custody.clone()));
+            let signer = cache.sources().unwrap().signer().unwrap();
+            cache
+                .existing(&fixture.paths)
+                .unwrap()
+                .write(|keystore, ring| {
+                    GenerationRootKeys::new(identity, keystore, ring)?
+                        .destroy_subject_payload(
+                            &signer,
+                            binding,
+                            subject(),
+                            ERASED_AT_UNIX_NANOS / 1_000_000,
+                        )
+                        .map(|_| ())
+                })
+                .unwrap();
+        }
+
+        fn boot(fixture: &Fixture) {
+            let (handle, joiner) = spawn_shard(0, fixture.spawn_config(Arc::new(ReadEmbedder)))
+                .unwrap_or_else(|error| panic!("subject erase replay refused the boot: {error}"));
+            drop(handle);
+            joiner.join().unwrap();
+        }
+
+        /// A synced erase record whose erasure never ran before a crash
+        /// completes at boot: the subject's key is destroyed, its memory
+        /// hard-forgotten and unnamed, and the generation advanced past the
+        /// record.
+        #[test]
+        fn subject_erase_synced_before_a_crash_completes_at_boot() {
+            let fixture = Fixture::new();
+            let (encode, binding, identity) = fixture.subject_payload(TARGET, TEXT, true);
+            let record = erase_record(&fixture, identity);
+            fixture.write_wal(vec![encode.wal_record(), record.wal_record()]);
+
+            boot(&fixture);
+
+            assert_eq!(
+                Erased::read(&fixture, identity, binding),
+                Erased::complete(2)
+            );
+        }
+
+        /// A crash after the subject's keys were destroyed and before the
+        /// sweep's last step: the subject's earlier ENCODE no longer opens
+        /// and is skipped, and the erase record completes the sweep.
+        #[test]
+        fn subject_erase_after_key_destruction_completes_at_boot() {
+            let fixture = Fixture::new();
+            let (encode, binding, identity) = fixture.subject_payload(TARGET, TEXT, true);
+            let record = erase_record(&fixture, identity);
+            {
+                let stores = stores_of(&fixture);
+                let recovery = recovery(&fixture);
+                recovery.apply(&stores, Lsn(1), &encode).unwrap();
+                recovery.finish(&stores).unwrap();
+            }
+            destroy_subject_keys(&fixture, identity, binding);
+            fixture.write_wal(vec![encode.wal_record(), record.wal_record()]);
+
+            boot(&fixture);
+
+            assert_eq!(
+                Erased::read(&fixture, identity, binding),
+                Erased::complete(2)
+            );
+        }
+
+        /// Replaying the erase record again, and booting again over the same
+        /// WAL, changes nothing.
+        #[test]
+        fn subject_erase_replayed_twice_changes_nothing() {
+            let fixture = Fixture::new();
+            let (encode, binding, identity) = fixture.subject_payload(TARGET, TEXT, true);
+            let record = erase_record(&fixture, identity);
+            {
+                let stores = stores_of(&fixture);
+                let recovery = recovery(&fixture);
+                recovery.apply(&stores, Lsn(1), &encode).unwrap();
+                recovery
+                    .apply_subject_erase(&stores, Lsn(2), &record)
+                    .unwrap();
+                recovery
+                    .apply_subject_erase(&stores, Lsn(2), &record)
+                    .unwrap();
+                recovery.finish(&stores).unwrap();
+            }
+            let once = Erased::read(&fixture, identity, binding);
+            assert_eq!(once, Erased::complete(2));
+            fixture.write_wal(vec![encode.wal_record(), record.wal_record()]);
+
+            boot(&fixture);
+            boot(&fixture);
+
+            assert_eq!(Erased::read(&fixture, identity, binding), once);
+        }
+
+        /// The erasure drops the subject's ring from the entity keys replay
+        /// holds for the generation, so no later record opens it.
+        #[test]
+        fn subject_erase_replay_drops_the_held_generation_ring() {
+            let fixture = Fixture::new();
+            let (encode, binding, identity) = fixture.subject_payload(TARGET, TEXT, true);
+            let record = erase_record(&fixture, identity);
+            let stores = stores_of(&fixture);
+            let recovery = recovery(&fixture);
+            recovery.apply(&stores, Lsn(1), &encode).unwrap();
+            {
+                let mut generations = recovery.generations.borrow_mut();
+                let held = generations.iter_mut().next().unwrap();
+                let keys = held
+                    .custody
+                    .read_keys(identity, binding, held.read_keys)
+                    .unwrap();
+                assert!(keys.holds_subject(subject()));
+                held.entity_keys = Some(keys);
+            }
+
+            recovery
+                .apply_subject_erase(&stores, Lsn(2), &record)
+                .unwrap();
+
+            let mut generations = recovery.generations.borrow_mut();
+            let held = generations.iter_mut().next().unwrap();
+            let keys = held.entity_keys.as_ref().unwrap();
+            assert!(!keys.holds_subject(subject()));
+            assert_eq!(keys.subject_key_state(subject()), SubjectKeyState::Erased);
+        }
+
+        /// An erase record of a retired generation is skipped, as every other
+        /// record of it is.
+        #[test]
+        fn subject_erase_of_a_retired_generation_is_skipped() {
+            let fixture = Fixture::new();
+            let (encode, _, identity) = fixture.subject_payload(TARGET, TEXT, true);
+            let record = erase_record(&fixture, identity);
+            let cache = CustodyCache::new(Some(fixture.custody.clone()));
+            let signer = cache.sources().unwrap().signer().unwrap();
+            let names = GenerationKeyScope::new(identity).unwrap();
+            cache
+                .existing(&fixture.paths)
+                .unwrap()
+                .write(|keystore, _ring| {
+                    keystore
+                        .destroy_root(&signer, names.names(), 1)
+                        .map_err(GenerationKeyError::Custody)
+                })
+                .unwrap();
+            let stores = stores_of(&fixture);
+            let recovery = recovery(&fixture);
+
+            recovery.apply(&stores, Lsn(1), &encode).unwrap();
+            recovery
+                .apply_subject_erase(&stores, Lsn(2), &record)
+                .unwrap();
+
+            assert_eq!(recovery.retired_skipped.get(), 2);
+            assert_eq!(recovery.generations.borrow().len(), 0);
+            recovery.finish(&stores).unwrap();
+        }
+    }
+
+    mod consolidation;
+    mod erased_subject;
 }

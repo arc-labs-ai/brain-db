@@ -28,7 +28,7 @@ pub struct SubscriptionFilter {
     /// `act_as` target when the subscription carries one) and refuses
     /// `None`, an empty list, or any other id: a shard is multi-tenant, so
     /// an unfiltered feed would carry other tenants' events.
-    #[serde(with = "crate::codec::cbor::opt_vec_byte_array16")]
+    #[serde(with = "crate::cbor::opt_vec_byte_array16")]
     pub spaces: Option<Vec<WireUuid>>,
     /// Subset of memory ids whose events the subscriber wants. `None`
     /// or empty = all memories. Lets a client scope a subscription to
@@ -120,11 +120,11 @@ pub struct EdgeEventPayload {
     pub weight: f32,
     /// `Some(_)` for typed-relation events — the per-relation
     /// disambiguator id. `None` for memory-graph / mentions edges.
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub relation_id: Option<WireUuid>,
     /// Only populated for `EdgeSuperseded` — the prior relation that
     /// got replaced.
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub superseded_relation_id: Option<WireUuid>,
     /// Origin discriminator copied from
     /// `brain_metadata::tables::edge::origin::*`:
@@ -348,7 +348,7 @@ pub struct SchemaUpdatedEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::cbor::{from_cbor_bytes, to_cbor_bytes};
+    use crate::cbor::{from_cbor_bytes, to_cbor_bytes};
 
     fn uuid(seed: u8) -> WireUuid {
         let mut u = [0u8; 16];

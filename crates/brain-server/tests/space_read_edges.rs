@@ -22,10 +22,10 @@ use brain_protocol::envelope::request::{
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::shared::enums::{ErrorCategoryWire, ErrorCodeWire};
 use brain_protocol::{
-    ActAs, EvidenceRefWire, Frame, MemoryKindWire, MemoryListDirWire, MemoryListItem,
-    MemoryListRequest, MemoryListResponseFrame, MemoryListSortWire, MemoryListTimeAxisWire,
-    StatementCreateRequest, StatementGetRequest, StatementHistoryRequest, StatementKindWire,
-    StatementListRequest, StatementObjectWire, StatementValueWire,
+    ActAs, EntityCreateRequest, EvidenceRefWire, Frame, MemoryKindWire, MemoryListDirWire,
+    MemoryListItem, MemoryListRequest, MemoryListResponseFrame, MemoryListSortWire,
+    MemoryListTimeAxisWire, StatementCreateRequest, StatementGetRequest, StatementHistoryRequest,
+    StatementKindWire, StatementListRequest, StatementObjectWire, StatementValueWire,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -43,10 +43,9 @@ const SPACE_B: &str = "space-b";
 const UNCREATED: &str = "space-uncreated";
 const MEMORY_LIST_MAX_LIMIT: u32 = 100;
 const STATEMENT_LIST_MAX_LIMIT: u32 = 1000;
-const CLAIM_SUBJECT: [u8; 16] = [0x31; 16];
+/// The built-in Person entity type.
+const PERSON: u32 = 1;
 const CONCURRENCY_DEADLINE: Duration = Duration::from_secs(90);
-const OWNER_BUSY_MAX_RETRIES: u32 = 400;
-const OWNER_BUSY_BACKOFF_CAP: Duration = Duration::from_millis(100);
 
 async fn read_one_frame(stream: &mut TcpStream) -> Frame {
     let mut header = [0u8; brain_protocol::HEADER_SIZE];
@@ -135,7 +134,6 @@ fn space_id(space: &str) -> [u8; 16] {
 struct Conn {
     stream: TcpStream,
     next_stream_id: u32,
-    busy_retries: u32,
 }
 
 impl Conn {
@@ -164,30 +162,13 @@ impl Conn {
         Self {
             stream,
             next_stream_id: 1,
-            busy_retries: 0,
         }
     }
 
-    /// One request, resent while the space owner answers Overloaded: the
-    /// owner serves one operation at a time and asks the client to retry.
+    /// One request and its answer. Readers never wait on a writer and this
+    /// suite stays inside the write lane's bounds, so no answer is
+    /// Overloaded.
     async fn call(&mut self, req: RequestBody) -> (u16, ResponseBody) {
-        for _ in 0..OWNER_BUSY_MAX_RETRIES {
-            match self.call_once(req.clone()).await {
-                (opcode, ResponseBody::Error(error))
-                    if error.code == ErrorCodeWire::Overloaded as u16 =>
-                {
-                    assert_eq!(opcode, Opcode::Error.as_u16());
-                    self.busy_retries += 1;
-                    let hint = Duration::from_millis(error.retry_after_ms.unwrap_or(50).into());
-                    tokio::time::sleep(hint.min(OWNER_BUSY_BACKOFF_CAP)).await;
-                }
-                answer => return answer,
-            }
-        }
-        panic!("the space owner stayed busy through {OWNER_BUSY_MAX_RETRIES} retries");
-    }
-
-    async fn call_once(&mut self, req: RequestBody) -> (u16, ResponseBody) {
         let stream_id = self.next_stream_id;
         self.next_stream_id += 2;
         let opcode = req.opcode().as_u16();
@@ -203,6 +184,13 @@ impl Conn {
             &resp.payload,
         )
         .expect("decode resp");
+        if let ResponseBody::Error(error) = &body {
+            assert_ne!(
+                error.code,
+                ErrorCodeWire::Overloaded as u16,
+                "opcode {opcode} answered Overloaded: {error:?}"
+            );
+        }
         (resp_opcode, body)
     }
 
@@ -271,18 +259,42 @@ impl Conn {
         assert_eq!(opcode, Opcode::ForgetResp.as_u16(), "{body:?}");
     }
 
+    /// Creates the claim subject in `space` through the space's own key and
+    /// returns its id: a claim is refused unless its subject exists there.
+    async fn create_subject(server: &support_harness::Server, space: &str) -> [u8; 16] {
+        let request = RequestBody::EntityCreate(EntityCreateRequest {
+            entity_type_id: PERSON,
+            canonical_name: "priya".into(),
+            aliases: Vec::new(),
+            attributes_blob: Vec::new(),
+            session_id: 0,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
+        });
+        let mut owner = Self::space_bound(server, space).await;
+        match owner.call(request).await {
+            (opcode, ResponseBody::EntityCreate(created))
+                if opcode == Opcode::EntityCreateResp.as_u16() =>
+            {
+                created.entity_id
+            }
+            (opcode, body) => panic!("ENTITY_CREATE failed: opcode={opcode} body={body:?}"),
+        }
+    }
+
     /// A claim written through the space's own key: exact-space
     /// STATEMENT_CREATE refuses `act_as`.
     async fn claim(
         server: &support_harness::Server,
         space: &str,
+        subject: [u8; 16],
         predicate: &str,
         object: &str,
         evidence: u128,
     ) -> [u8; 16] {
         let request = StatementCreateRequest {
             kind: StatementKindWire::Fact,
-            subject: CLAIM_SUBJECT,
+            subject,
             predicate: predicate.into(),
             object: StatementObjectWire::Value(StatementValueWire::Text(object.into())),
             confidence: 0.8,
@@ -378,9 +390,9 @@ fn history_request(space: &str, anchor: [u8; 16], limit: u32, cursor: Vec<u8>) -
     })
 }
 
-fn statement_list_request(space: &str, limit: u32) -> StatementListRequest {
+fn statement_list_request(space: &str, subject: [u8; 16], limit: u32) -> StatementListRequest {
     StatementListRequest {
-        subject: CLAIM_SUBJECT,
+        subject,
         predicate: String::new(),
         kind: 0,
         min_confidence: 0.0,
@@ -944,12 +956,15 @@ async fn act_as_reads_only_the_named_space() {
     svc.create_space(SPACE_B).await;
     let a_memory = svc.encode(SPACE_A, "space a keeps the blue notebook").await;
     let b_memory = svc.encode(SPACE_B, "space b keeps the red notebook").await;
-    let a_claim = Conn::claim(&server, SPACE_A, "facts:keeps", "blue", a_memory).await;
-    let b_claim = Conn::claim(&server, SPACE_B, "facts:keeps", "red", b_memory).await;
+    let a_subject = Conn::create_subject(&server, SPACE_A).await;
+    let b_subject = Conn::create_subject(&server, SPACE_B).await;
+    let a_claim = Conn::claim(&server, SPACE_A, a_subject, "facts:keeps", "blue", a_memory).await;
+    let b_claim = Conn::claim(&server, SPACE_B, b_subject, "facts:keeps", "red", b_memory).await;
 
-    for (space, memory, claim, foreign_claim, text) in [
+    for (space, subject, memory, claim, foreign_claim, text) in [
         (
             SPACE_A,
+            a_subject,
             a_memory,
             a_claim,
             b_claim,
@@ -957,6 +972,7 @@ async fn act_as_reads_only_the_named_space() {
         ),
         (
             SPACE_B,
+            b_subject,
             b_memory,
             b_claim,
             a_claim,
@@ -970,7 +986,9 @@ async fn act_as_reads_only_the_named_space() {
         assert_eq!(page.items[0].text, text);
         assert_eq!(page.items[0].space_id, space_id(space));
 
-        let listed = svc.statement_list(statement_list_request(space, 50)).await;
+        let listed = svc
+            .statement_list(statement_list_request(space, subject, 50))
+            .await;
         assert_eq!(
             listed
                 .items
@@ -1001,7 +1019,8 @@ async fn every_read_of_an_uncreated_space_is_space_not_found() {
     let mut svc = Conn::service(&server).await;
     svc.create_space(SPACE_A).await;
     let memory = svc.encode(SPACE_A, "a memory in a created space").await;
-    let claim = Conn::claim(&server, SPACE_A, "facts:keeps", "memory", memory).await;
+    let subject = Conn::create_subject(&server, SPACE_A).await;
+    let claim = Conn::claim(&server, SPACE_A, subject, "facts:keeps", "memory", memory).await;
 
     let missing = svc
         .refused(encode_request(
@@ -1022,7 +1041,7 @@ async fn every_read_of_an_uncreated_space_is_space_not_found() {
         ),
         (
             "STATEMENT_LIST",
-            RequestBody::StatementList(statement_list_request(UNCREATED, 10)),
+            RequestBody::StatementList(statement_list_request(UNCREATED, subject, 10)),
         ),
     ];
     for (kind, request) in reads {
@@ -1047,7 +1066,8 @@ async fn statement_reads_of_unknown_and_sibling_ids() {
     let memory = svc
         .encode(SPACE_A, "the user drinks tea every morning")
         .await;
-    let claim = Conn::claim(&server, SPACE_A, "facts:likes", "tea", memory).await;
+    let subject = Conn::create_subject(&server, SPACE_A).await;
+    let claim = Conn::claim(&server, SPACE_A, subject, "facts:likes", "tea", memory).await;
 
     for unknown in [[0u8; 16], [0xEE; 16], *uuid::Uuid::now_v7().as_bytes()] {
         for follow in [false, true] {
@@ -1066,7 +1086,7 @@ async fn statement_reads_of_unknown_and_sibling_ids() {
             .await,
     );
     assert!(svc
-        .statement_list(statement_list_request(SPACE_B, 10))
+        .statement_list(statement_list_request(SPACE_B, subject, 10))
         .await
         .items
         .is_empty());
@@ -1122,6 +1142,7 @@ async fn statement_list_pages_and_refuses_tampered_cursors() {
     svc.create_space(SPACE_A).await;
     svc.create_space(SPACE_B).await;
     let memory = svc.encode(SPACE_A, "the user keeps several facts").await;
+    let subject = Conn::create_subject(&server, SPACE_A).await;
     let mut claims = HashSet::new();
     for (index, predicate) in ["facts:a", "facts:b", "facts:c", "facts:d", "facts:e"]
         .iter()
@@ -1131,6 +1152,7 @@ async fn statement_list_pages_and_refuses_tampered_cursors() {
             Conn::claim(
                 &server,
                 SPACE_A,
+                subject,
                 predicate,
                 &format!("value {index}"),
                 memory,
@@ -1139,25 +1161,30 @@ async fn statement_list_pages_and_refuses_tampered_cursors() {
         );
     }
     let b_memory = svc.encode(SPACE_B, "space b keeps one fact").await;
-    Conn::claim(&server, SPACE_B, "facts:a", "value b", b_memory).await;
+    let b_subject = Conn::create_subject(&server, SPACE_B).await;
+    Conn::claim(&server, SPACE_B, b_subject, "facts:a", "value b", b_memory).await;
 
     for limit in [0, STATEMENT_LIST_MAX_LIMIT + 1] {
         assert_invalid(
             &svc.refused(RequestBody::StatementList(statement_list_request(
-                SPACE_A, limit,
+                SPACE_A, subject, limit,
             )))
             .await,
             "limit",
         );
     }
     let at_max = svc
-        .statement_list(statement_list_request(SPACE_A, STATEMENT_LIST_MAX_LIMIT))
+        .statement_list(statement_list_request(
+            SPACE_A,
+            subject,
+            STATEMENT_LIST_MAX_LIMIT,
+        ))
         .await;
     assert_eq!(at_max.items.len(), claims.len());
     assert!(at_max.next_cursor.is_empty());
 
     for limit in [1, 2, 4, 5] {
-        let mut request = statement_list_request(SPACE_A, limit);
+        let mut request = statement_list_request(SPACE_A, subject, limit);
         let mut walked = Vec::new();
         loop {
             let page = svc.statement_list(request.clone()).await;
@@ -1178,7 +1205,7 @@ async fn statement_list_pages_and_refuses_tampered_cursors() {
         assert_eq!(walked.iter().copied().collect::<HashSet<_>>(), claims);
     }
 
-    let base = statement_list_request(SPACE_A, 2);
+    let base = statement_list_request(SPACE_A, subject, 2);
     let cursor = svc.statement_list(base.clone()).await.next_cursor;
     assert!(!cursor.is_empty());
     let mut bad_cursors = vec![
@@ -1206,7 +1233,7 @@ async fn statement_list_pages_and_refuses_tampered_cursors() {
             .await,
         "cursor",
     );
-    let mut foreign = statement_list_request(SPACE_B, 2);
+    let mut foreign = statement_list_request(SPACE_B, subject, 2);
     foreign.cursor = cursor;
     assert_invalid(
         &svc.refused(RequestBody::StatementList(foreign)).await,
@@ -1281,7 +1308,7 @@ async fn concurrent_writes_and_lists_stay_consistent() {
                         "a writer lists every memory it has written"
                     );
                 }
-                (mine, conn.busy_retries)
+                mine
             }));
         }
         // A pager walks the space in small pages while the writers run.
@@ -1310,7 +1337,7 @@ async fn concurrent_writes_and_lists_stay_consistent() {
                 let unique: HashSet<u128> = ids(&walked).into_iter().collect();
                 assert_eq!(unique.len(), walked.len(), "paging repeats no memory");
             }
-            (Vec::new(), conn.busy_retries)
+            Vec::new()
         }));
     }
 
@@ -1325,9 +1352,7 @@ async fn concurrent_writes_and_lists_stay_consistent() {
     .expect("concurrent writes and lists finish before the deadline");
 
     let mut expected: HashMap<&str, HashSet<u128>> = HashMap::new();
-    let mut busy_retries = 0;
-    for (index, (ids, retries)) in written.into_iter().enumerate() {
-        busy_retries += retries;
+    for (index, ids) in written.into_iter().enumerate() {
         let per_space = WRITERS_PER_SPACE + 1;
         let space = if index < per_space { SPACE_A } else { SPACE_B };
         expected.entry(space).or_default().extend(ids);
@@ -1350,7 +1375,6 @@ async fn concurrent_writes_and_lists_stay_consistent() {
         );
         assert_eq!(page.items.len(), WRITERS_PER_SPACE * WRITES_PER_WRITER);
     }
-    eprintln!("space owner busy retries across the concurrent run: {busy_retries}");
 
     drop(setup);
     server.stop().await;

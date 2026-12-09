@@ -350,20 +350,6 @@ pub fn restore_session_memory(
     bump_space_counts(wtxn, namespace_id, space_id, created, false)
 }
 
-/// Remove a dropped row's contribution to the session's live count.
-pub(crate) fn drop_session_memory(
-    wtxn: &WriteTransaction,
-    namespace_id: u32,
-    space_id: [u8; 16],
-    session_id: u64,
-    was_active: bool,
-) -> Result<(), RegistryError> {
-    if was_active {
-        tombstone_session_memory(wtxn, namespace_id, space_id, session_id)?;
-    }
-    Ok(())
-}
-
 /// A memory this space holds became a tombstone.
 /// Call only when the memory's ACTIVE bit changes from set to clear.
 /// An absent space stays absent, and the live count cannot underflow.
@@ -400,29 +386,6 @@ pub fn restore_space_memory(
     let mut m = row.value();
     m.memory_count = m.memory_count.saturating_add(1);
     m.tombstone_count = m.tombstone_count.saturating_sub(1);
-    row.insert(&m)?;
-    Ok(())
-}
-
-/// Decrement the owning space's live or tombstone count after reclamation removes a row.
-/// An absent space stays absent, and a count already at zero stays at zero.
-pub(crate) fn drop_space_memory(
-    wtxn: &WriteTransaction,
-    namespace_id: u32,
-    space_id: [u8; 16],
-    was_active: bool,
-) -> Result<(), RegistryError> {
-    let key = space_key(namespace_id, space_id);
-    let mut spaces = wtxn.open_table(SPACES_TABLE)?;
-    let Some(mut row) = spaces.get_mut(&key)? else {
-        return Ok(());
-    };
-    let mut m = row.value();
-    if was_active {
-        m.memory_count = m.memory_count.saturating_sub(1);
-    } else {
-        m.tombstone_count = m.tombstone_count.saturating_sub(1);
-    }
     row.insert(&m)?;
     Ok(())
 }
@@ -709,6 +672,7 @@ pub fn session_delete_registry(
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use crate::reclaim_counts::{drop_session_memory, drop_space_memory};
     use crate::registry::keys::{InMemorySpaceKeys, RefuseSpaceKeys};
     use crate::MetadataDb;
 

@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use brain_core::{MemoryId, NamespaceId, NodeRef, RequestId, SpaceId, TxnId};
+use brain_core::{MemoryId, NamespaceId, NodeRef, RequestId, SessionId, SpaceId, TxnId};
 use uuid::Uuid;
 
 use crate::{NamespaceUuid, SpaceIdentity};
@@ -8,8 +8,8 @@ use crate::{NamespaceUuid, SpaceIdentity};
 use super::super::kinds::WalRecordKind;
 use super::super::record::{Lsn, WalRecord, MAX_PAYLOAD};
 use super::{
-    ForgetPayload, LinkPayload, Reader, RestorePayload, SpaceEncodePayload, UnlinkPayload,
-    WalPayload,
+    ForgetMode, ForgetPayload, LinkPayload, Reader, RestorePayload, SpaceEncodePayload,
+    UnlinkPayload, WalPayload,
 };
 
 const MARKER: &[u8] = b"space-native-transaction\0";
@@ -27,6 +27,120 @@ pub enum SpaceTransactionOperationPayload {
     Restore(RestorePayload),
     /// Puts the selected memories of this space back on its derivation queue.
     Requeue(DerivationRequeuePayload),
+    /// Forgets the listed memories of one session of this space, each as a
+    /// FORGET in `mode`. The owner selects `memories` when it stages the
+    /// record, so a replay forgets exactly the same set. The apply forgets a
+    /// listed memory only while it is active and still belongs to
+    /// `session_id` in this space; any other listed memory is left as it is.
+    /// A session FORGET never names the default session, and lists between 1
+    /// and [`MAX_SPACE_TRANSACTION_OPS`] memories of its namespace in strictly
+    /// ascending order.
+    ForgetSession {
+        namespace_id: NamespaceId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        mode: ForgetMode,
+        memories: Vec<MemoryId>,
+    },
+}
+
+/// Encoded length of a session FORGET member's nested bytes before its
+/// memory ids.
+const FORGET_SESSION_HEADER_LEN: usize = 4 + 16 + 8 + 1 + 2;
+
+fn encode_forget_session(
+    namespace_id: NamespaceId,
+    space_id: SpaceId,
+    session_id: SessionId,
+    mode: ForgetMode,
+    memories: &[MemoryId],
+) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(FORGET_SESSION_HEADER_LEN + 16 * memories.len());
+    bytes.extend_from_slice(&namespace_id.raw().to_le_bytes());
+    bytes.extend_from_slice(&<[u8; 16]>::from(space_id));
+    bytes.extend_from_slice(&session_id.raw().to_le_bytes());
+    bytes.push(mode as u8);
+    // The constructor bounds the list to MAX_SPACE_TRANSACTION_OPS.
+    bytes.extend_from_slice(&(memories.len() as u16).to_le_bytes());
+    for memory_id in memories {
+        bytes.extend_from_slice(&memory_id.to_be_bytes());
+    }
+    bytes
+}
+
+/// Refuses a session FORGET that names the default session, or whose memory
+/// list is empty, longer than [`MAX_SPACE_TRANSACTION_OPS`], not strictly
+/// ascending, or names a memory of another namespace.
+fn validate_forget_session(
+    namespace_id: NamespaceId,
+    session_id: SessionId,
+    memories: &[MemoryId],
+) -> Result<(), SpaceTransactionPayloadError> {
+    if session_id == SessionId::DEFAULT {
+        return Err(SpaceTransactionPayloadError::Invalid(
+            "session FORGET names the default session",
+        ));
+    }
+    if memories.is_empty() || memories.len() > MAX_SPACE_TRANSACTION_OPS {
+        return Err(SpaceTransactionPayloadError::Invalid(
+            "session FORGET lists outside 1..=1000 memories",
+        ));
+    }
+    if memories.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(SpaceTransactionPayloadError::Invalid(
+            "session FORGET memories are not strictly ascending",
+        ));
+    }
+    if memories
+        .iter()
+        .any(|memory_id| memory_id.namespace() != namespace_id)
+    {
+        return Err(SpaceTransactionPayloadError::Invalid(
+            "session FORGET memory belongs to another namespace",
+        ));
+    }
+    Ok(())
+}
+
+fn decode_forget_session(
+    bytes: &[u8],
+) -> Result<SpaceTransactionOperationPayload, SpaceTransactionPayloadError> {
+    let truncated = |_| SpaceTransactionPayloadError::Truncated;
+    let mut reader = Reader::new(bytes);
+    let namespace_id = NamespaceId::from(reader.u32_le().map_err(truncated)?);
+    let space_id = SpaceId::from(reader.array16().map_err(truncated)?);
+    let session_id = SessionId(reader.u64_le().map_err(truncated)?);
+    let mode = match reader.u8().map_err(truncated)? {
+        0 => ForgetMode::Soft,
+        1 => ForgetMode::Hard,
+        _ => {
+            return Err(SpaceTransactionPayloadError::Invalid(
+                "unknown session FORGET mode",
+            ))
+        }
+    };
+    let count = usize::from(reader.u16_le().map_err(truncated)?);
+    if count == 0 || count > MAX_SPACE_TRANSACTION_OPS {
+        return Err(SpaceTransactionPayloadError::Invalid(
+            "session FORGET lists outside 1..=1000 memories",
+        ));
+    }
+    let mut memories = Vec::with_capacity(count);
+    for _ in 0..count {
+        memories.push(reader.memory_id().map_err(truncated)?);
+    }
+    if !reader.is_at_end() {
+        return Err(SpaceTransactionPayloadError::Invalid(
+            "trailing session FORGET bytes",
+        ));
+    }
+    Ok(SpaceTransactionOperationPayload::ForgetSession {
+        namespace_id,
+        space_id,
+        session_id,
+        mode,
+        memories,
+    })
 }
 
 /// Which memories of a space a derivation requeue selects. The apply decides
@@ -194,12 +308,53 @@ impl SpaceTransactionOperation {
         )
     }
 
+    /// A member that forgets the listed `memories` of `session_id` that are
+    /// still active in it when the record applies.
+    ///
+    /// # Errors
+    /// Refuses the default session, and a memory list that is empty, longer
+    /// than [`MAX_SPACE_TRANSACTION_OPS`], not strictly ascending, or names a
+    /// memory of another namespace.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forget_session(
+        namespace_id: NamespaceId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        mode: ForgetMode,
+        memories: Vec<MemoryId>,
+        request_id: RequestId,
+        request_hash: [u8; 32],
+        created_at_unix_nanos: u64,
+    ) -> Result<Self, SpaceTransactionPayloadError> {
+        Self::new(
+            request_id,
+            request_hash,
+            created_at_unix_nanos,
+            SpaceTransactionOperationPayload::ForgetSession {
+                namespace_id,
+                space_id,
+                session_id,
+                mode,
+                memories,
+            },
+        )
+    }
+
     fn new(
         request_id: RequestId,
         request_hash: [u8; 32],
         created_at_unix_nanos: u64,
         payload: SpaceTransactionOperationPayload,
     ) -> Result<Self, SpaceTransactionPayloadError> {
+        if let SpaceTransactionOperationPayload::ForgetSession {
+            namespace_id,
+            session_id,
+            memories,
+            ..
+        } = &payload
+        {
+            validate_forget_session(*namespace_id, *session_id, memories)?;
+        }
         if request_hash == [0; 32] {
             return Err(SpaceTransactionPayloadError::Invalid(
                 "operation request digest is zero",
@@ -246,6 +401,7 @@ impl SpaceTransactionOperation {
             SpaceTransactionOperationPayload::Unlink(payload) => payload.namespace_id,
             SpaceTransactionOperationPayload::Restore(payload) => payload.namespace_id,
             SpaceTransactionOperationPayload::Requeue(payload) => payload.namespace_id,
+            SpaceTransactionOperationPayload::ForgetSession { namespace_id, .. } => *namespace_id,
         }
     }
 
@@ -257,6 +413,7 @@ impl SpaceTransactionOperation {
             SpaceTransactionOperationPayload::Unlink(payload) => payload.space_id,
             SpaceTransactionOperationPayload::Restore(payload) => payload.space_id,
             SpaceTransactionOperationPayload::Requeue(payload) => payload.space_id,
+            SpaceTransactionOperationPayload::ForgetSession { space_id, .. } => *space_id,
         }
     }
 
@@ -276,6 +433,16 @@ impl SpaceTransactionOperation {
                 (4, WalPayload::RestoreMemory(*payload).encode_to_bytes())
             }
             SpaceTransactionOperationPayload::Requeue(payload) => (5, payload.encode_to_bytes()),
+            SpaceTransactionOperationPayload::ForgetSession {
+                namespace_id,
+                space_id,
+                session_id,
+                mode,
+                memories,
+            } => (
+                6,
+                encode_forget_session(*namespace_id, *space_id, *session_id, *mode, memories),
+            ),
         };
         let mut bytes = Vec::with_capacity(1 + 16 + 32 + 8 + 4 + nested.len());
         bytes.push(tag);
@@ -376,6 +543,7 @@ impl SpaceTransactionOperation {
             5 => {
                 SpaceTransactionOperationPayload::Requeue(DerivationRequeuePayload::decode(nested)?)
             }
+            6 => decode_forget_session(nested)?,
             _ => {
                 return Err(SpaceTransactionPayloadError::Invalid(
                     "unknown operation tag",
@@ -548,6 +716,18 @@ impl SpaceTransactionPayload {
                             ));
                         }
                     }
+                }
+                SpaceTransactionOperationPayload::ForgetSession {
+                    namespace_id,
+                    space_id,
+                    ..
+                } => {
+                    validate_operation_scope(
+                        *space_id,
+                        *namespace_id,
+                        identity.space(),
+                        local_namespace,
+                    )?;
                 }
                 SpaceTransactionOperationPayload::Link(payload) => {
                     validate_operation_scope(
@@ -1152,6 +1332,236 @@ mod tests {
                 "unknown REQUEUE selector"
             ))
         ));
+    }
+
+    #[test]
+    fn space_txn_forget_session_member_round_trips_and_checks_its_bounds() {
+        let identity = fixture_identity(2, 3);
+        let namespace = NamespaceId::from(7);
+        let session = SessionId(11);
+        let ids = |slots: &[u64]| -> Vec<MemoryId> {
+            slots
+                .iter()
+                .map(|slot| MemoryId::pack(namespace.raw(), *slot, 1))
+                .collect()
+        };
+        let member = |session_id, mode, memories, space_id, namespace_id, request: u8| {
+            SpaceTransactionOperation::forget_session(
+                namespace_id,
+                space_id,
+                session_id,
+                mode,
+                memories,
+                RequestId::from([request; 16]),
+                [0xD0; 32],
+                500,
+            )
+        };
+        let full: Vec<MemoryId> = (1..=1_000).map(|slot| ids(&[slot])[0]).collect();
+        let members = vec![
+            member(
+                session,
+                ForgetMode::Soft,
+                ids(&[4]),
+                identity.space(),
+                namespace,
+                0x61,
+            )
+            .unwrap(),
+            member(
+                SessionId(u64::MAX),
+                ForgetMode::Hard,
+                full.clone(),
+                identity.space(),
+                namespace,
+                0x62,
+            )
+            .unwrap(),
+        ];
+        let transaction = SpaceTransactionPayload::new_group(
+            identity,
+            TxnId(Uuid::from_bytes([0x47; 16])),
+            500,
+            members,
+        )
+        .unwrap();
+        let mut record = transaction.wal_record();
+        record.lsn = Lsn(8);
+        let DecodeOutcome::Record {
+            record: decoded_record,
+            ..
+        } = WalRecord::decode_one(&record.encode()).unwrap()
+        else {
+            panic!("expected a complete transaction frame");
+        };
+        let decoded = SpaceTransactionPayload::decode(&decoded_record.payload).unwrap();
+        assert_eq!(decoded.members(), transaction.members());
+        assert_eq!(
+            decoded.members()[1].payload(),
+            &SpaceTransactionOperationPayload::ForgetSession {
+                namespace_id: namespace,
+                space_id: identity.space(),
+                session_id: SessionId(u64::MAX),
+                mode: ForgetMode::Hard,
+                memories: full.clone(),
+            }
+        );
+        assert_eq!(
+            decoded.members()[0].request_id(),
+            RequestId::from([0x61; 16])
+        );
+
+        let mut over_bound = full.clone();
+        over_bound.push(MemoryId::pack(namespace.raw(), 1_001, 1));
+        let foreign_namespace = vec![MemoryId::pack(8, 1, 1)];
+        for (session_id, memories, refusal) in [
+            (
+                SessionId::DEFAULT,
+                ids(&[1]),
+                "session FORGET names the default session",
+            ),
+            (
+                session,
+                Vec::new(),
+                "session FORGET lists outside 1..=1000 memories",
+            ),
+            (
+                session,
+                over_bound,
+                "session FORGET lists outside 1..=1000 memories",
+            ),
+            (
+                session,
+                ids(&[2, 1]),
+                "session FORGET memories are not strictly ascending",
+            ),
+            (
+                session,
+                ids(&[1, 1]),
+                "session FORGET memories are not strictly ascending",
+            ),
+            (
+                session,
+                foreign_namespace,
+                "session FORGET memory belongs to another namespace",
+            ),
+        ] {
+            assert!(matches!(
+                member(
+                    session_id,
+                    ForgetMode::Soft,
+                    memories,
+                    identity.space(),
+                    namespace,
+                    0x63
+                ),
+                Err(SpaceTransactionPayloadError::Invalid(message)) if message == refusal
+            ));
+        }
+        for (space_id, namespace_id) in [
+            (SpaceId::from([9; 16]), namespace),
+            (identity.space(), NamespaceId::from(8)),
+        ] {
+            let memories = vec![MemoryId::pack(namespace_id.raw(), 5, 1)];
+            let foreign = member(
+                session,
+                ForgetMode::Soft,
+                memories,
+                space_id,
+                namespace_id,
+                0x64,
+            )
+            .unwrap();
+            let anchor =
+                SpaceTransactionOperation::encode(operation(identity, 1, 0x65, 4)).unwrap();
+            assert!(SpaceTransactionPayload::new_group(
+                identity,
+                TxnId(Uuid::from_bytes([0x48; 16])),
+                500,
+                vec![anchor, foreign],
+            )
+            .is_err());
+        }
+
+        let pair = member(
+            session,
+            ForgetMode::Soft,
+            ids(&[3, 4]),
+            identity.space(),
+            namespace,
+            0x66,
+        )
+        .unwrap()
+        .encode_to_bytes();
+        let body_at = 1 + 16 + 32 + 8 + 4;
+        let mode_at = body_at + 4 + 16 + 8;
+        let count_at = mode_at + 1;
+        let ids_at = count_at + 2;
+        let refused = |bytes: &[u8], refusal: &str| {
+            assert!(matches!(
+                SpaceTransactionOperation::decode(bytes),
+                Err(SpaceTransactionPayloadError::Invalid(message)) if message == refusal
+            ));
+        };
+        let mut bad_mode = pair.clone();
+        bad_mode[mode_at] = 7;
+        refused(&bad_mode, "unknown session FORGET mode");
+        let mut unsorted = pair.clone();
+        let (first, second) = (ids(&[3])[0].to_be_bytes(), ids(&[4])[0].to_be_bytes());
+        unsorted[ids_at..ids_at + 16].copy_from_slice(&second);
+        unsorted[ids_at + 16..ids_at + 32].copy_from_slice(&first);
+        refused(
+            &unsorted,
+            "session FORGET memories are not strictly ascending",
+        );
+        let mut duplicate = pair.clone();
+        duplicate[ids_at + 16..ids_at + 32].copy_from_slice(&second);
+        duplicate[ids_at..ids_at + 16].copy_from_slice(&second);
+        refused(
+            &duplicate,
+            "session FORGET memories are not strictly ascending",
+        );
+        let mut foreign = pair.clone();
+        foreign[ids_at + 16..ids_at + 32].copy_from_slice(&MemoryId::pack(8, 1, 1).to_be_bytes());
+        refused(
+            &foreign,
+            "session FORGET memory belongs to another namespace",
+        );
+        let mut default_session = pair.clone();
+        default_session[body_at + 20..body_at + 28].copy_from_slice(&0u64.to_le_bytes());
+        refused(&default_session, "session FORGET names the default session");
+
+        let with_count = |count: u16| {
+            let mut bytes = pair.clone();
+            bytes[count_at..count_at + 2].copy_from_slice(&count.to_le_bytes());
+            bytes
+        };
+        refused(
+            &with_count(0),
+            "session FORGET lists outside 1..=1000 memories",
+        );
+        refused(
+            &with_count(1_001),
+            "session FORGET lists outside 1..=1000 memories",
+        );
+        refused(&with_count(1), "trailing session FORGET bytes");
+        assert!(matches!(
+            SpaceTransactionOperation::decode(&with_count(3)),
+            Err(SpaceTransactionPayloadError::Truncated)
+        ));
+
+        let over_bound = decoded.members()[1].encode_to_bytes();
+        let mut over_bound = over_bound;
+        let extra = MemoryId::pack(namespace.raw(), 1_001, 1).to_be_bytes();
+        over_bound.extend_from_slice(&extra);
+        over_bound[count_at..count_at + 2].copy_from_slice(&1_001u16.to_le_bytes());
+        let length_at = 1 + 16 + 32 + 8;
+        let nested_len = (over_bound.len() - body_at) as u32;
+        over_bound[length_at..length_at + 4].copy_from_slice(&nested_len.to_le_bytes());
+        refused(
+            &over_bound,
+            "session FORGET lists outside 1..=1000 memories",
+        );
     }
 
     #[test]

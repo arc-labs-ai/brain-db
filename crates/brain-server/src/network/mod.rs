@@ -10,7 +10,7 @@ pub mod auth;
 #[cfg(target_os = "linux")]
 pub mod connection;
 #[cfg(target_os = "linux")]
-pub mod dispatch;
+mod dispatch;
 #[cfg(target_os = "linux")]
 pub mod routing;
 #[cfg(target_os = "linux")]

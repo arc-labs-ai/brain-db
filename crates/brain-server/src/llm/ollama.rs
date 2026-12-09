@@ -14,10 +14,10 @@ use brain_workers::{Summarizer, SummarizerError};
 use serde::Serialize;
 use tracing::warn;
 
+use crate::consolidation_prompt::combined_prompt;
 use crate::llm::bridge::{BridgePayload, SummarizerBridge};
-use crate::llm::prompt::combined_prompt;
 
-pub(crate) struct OllamaSummarizer {
+pub struct OllamaSummarizer {
     base_url: String,
     model: String,
     temperature: f32,
@@ -25,7 +25,7 @@ pub(crate) struct OllamaSummarizer {
 }
 
 impl OllamaSummarizer {
-    pub(crate) fn new(
+    pub fn new(
         base_url: String,
         model: String,
         temperature: f32,
@@ -78,13 +78,13 @@ impl Summarizer for OllamaSummarizer {
     }
 }
 
-pub(crate) struct OllamaRequest {
+pub struct OllamaRequest {
     pub url: String,
     pub body: OllamaBody,
 }
 
 #[derive(Serialize)]
-pub(crate) struct OllamaBody {
+pub struct OllamaBody {
     pub model: String,
     pub prompt: String,
     pub stream: bool,
@@ -92,13 +92,13 @@ pub(crate) struct OllamaBody {
 }
 
 #[derive(Serialize)]
-pub(crate) struct OllamaOptions {
+pub struct OllamaOptions {
     pub temperature: f32,
 }
 
 /// Abandons the whole round trip past `timeout`; the client bounds only how
 /// long a connection may take to establish.
-pub(crate) async fn execute(
+pub async fn execute(
     client: &reqwest::Client,
     req: OllamaRequest,
     timeout: std::time::Duration,

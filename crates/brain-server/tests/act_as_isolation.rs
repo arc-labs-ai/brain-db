@@ -1050,7 +1050,7 @@ async fn schema_upload_as(
             allow_breaking: false,
             request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as,
-            scope: brain_protocol::SchemaScope::Namespace,
+            scope: brain_protocol::SchemaScope::Space,
         }),
     )
     .await
@@ -1080,16 +1080,16 @@ async fn capabilities_as(
 
 /// The shared-pool gateway runs schema ops and capability discovery AS the
 /// tenant: a delegated SCHEMA_UPLOAD (with an explicit `SCHEMA_UPLOAD`
-/// grant) lands in the tenant's namespace, SCHEMA_GET binds to the effective
+/// grant) lands in the tenant's space, SCHEMA_GET binds to the effective
 /// namespace (a foreign one is refused), a delegated upload that does not
 /// name `SCHEMA_UPLOAD` is refused, and GET_CAPABILITIES lists only the
-/// effective caller's own namespace.
+/// effective caller's own space schema namespace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn act_as_schema_ops_and_capabilities_run_as_tenant() {
     use brain_metadata::api_keys::bits;
     use brain_protocol::SchemaGetRequest;
 
-    let server = start(1).await;
+    let (server, _data_dir) = start_real().await;
     let svc_space = *uuid::Uuid::now_v7().as_bytes();
     let svc_token = server.mint_with_may_act(
         "svc",
@@ -1129,7 +1129,9 @@ async fn act_as_schema_ops_and_capabilities_run_as_tenant() {
         expect_error(op, &body, ErrorCodeWire::PermissionDenied, what);
     }
 
-    // Granted: each tenant's upload lands in its own namespace.
+    // Granted: each tenant's upload lands in its own space.
+    create_space_as(&mut svc, 21, "tenant_a", "space-a").await;
+    create_space_as(&mut svc, 25, "tenant_b", "space-b").await;
     for (i, (ns, space, doc)) in [
         ("tenant_a", "space-a", doc_a),
         ("tenant_b", "space-b", doc_b),
@@ -1148,7 +1150,7 @@ async fn act_as_schema_ops_and_capabilities_run_as_tenant() {
             ResponseBody::SchemaUpload(r) if op == Opcode::SchemaUploadResp.as_u16() => {
                 assert!(r.validation_errors.is_empty(), "{:?}", r.validation_errors);
                 assert_eq!(r.namespace, ns);
-                assert!(r.schema_version >= 1);
+                assert_eq!(r.schema_version, 1);
             }
             other => panic!("granted upload for {ns} failed: 0x{op:04x} {other:?}"),
         }
@@ -1169,7 +1171,8 @@ async fn act_as_schema_ops_and_capabilities_run_as_tenant() {
         "cross-tenant upload",
     );
 
-    // SCHEMA_GET binds to the effective namespace.
+    // SCHEMA_GET binds to the effective namespace and answers the effective
+    // space's own schema.
     let get = |namespace: &str| {
         RequestBody::SchemaGet(SchemaGetRequest {
             namespace: namespace.into(),
@@ -1181,6 +1184,12 @@ async fn act_as_schema_ops_and_capabilities_run_as_tenant() {
     match body {
         ResponseBody::SchemaGet(r) if op == Opcode::SchemaGetResp.as_u16() => {
             assert_eq!(r.namespace, "tenant_a");
+            assert_eq!(r.schema_version, 1);
+            assert!(
+                r.schema_document.contains("prefers"),
+                "{}",
+                r.schema_document
+            );
         }
         other => panic!("own-namespace get failed: 0x{op:04x} {other:?}"),
     }
@@ -1192,8 +1201,10 @@ async fn act_as_schema_ops_and_capabilities_run_as_tenant() {
         "cross-tenant get",
     );
 
-    // Capabilities: each effective caller sees only its own namespace; the
-    // gateway's own identity ("svc", no schema) sees none of the tenants.
+    // Capabilities: each effective caller sees only its own space's schema
+    // namespace, a sibling space without a schema sees none, and the
+    // gateway's own identity ("svc", no space created) sees none of the
+    // tenants.
     assert_eq!(
         capabilities_as(&mut svc, 13, Some(act_as("tenant_a", "space-a"))).await,
         ["tenant_a"]
@@ -1201,6 +1212,12 @@ async fn act_as_schema_ops_and_capabilities_run_as_tenant() {
     assert_eq!(
         capabilities_as(&mut svc, 15, Some(act_as("tenant_b", "space-b"))).await,
         ["tenant_b"]
+    );
+    create_space_as(&mut svc, 27, "tenant_a", "space-c").await;
+    assert!(
+        capabilities_as(&mut svc, 29, Some(act_as("tenant_a", "space-c")))
+            .await
+            .is_empty()
     );
     assert!(capabilities_as(&mut svc, 17, None).await.is_empty());
 
@@ -1301,7 +1318,7 @@ async fn admin_never_survives_a_delegation_hop() {
     use brain_metadata::api_keys::bits;
     use brain_protocol::SchemaReplaceRequest;
 
-    let server = start(1).await;
+    let (server, _data_dir) = start_real().await;
     let svc_space = *uuid::Uuid::now_v7().as_bytes();
     // The service principal holds ADMIN itself — the exploitable shape.
     let svc_token = server.mint_with_may_act(
@@ -1314,6 +1331,7 @@ async fn admin_never_survives_a_delegation_hop() {
         .await
         .expect("connect svc");
     handshake_as(&mut svc, &svc_token).await;
+    create_space_as(&mut svc, 101, "tenant_a", "space-a").await;
 
     // Naming ADMIN is refused outright: it is not delegable.
     let replace = |selector: ActAs| {
@@ -1325,7 +1343,7 @@ define predicate prefers { kind: Preference object: Value<text> }
             force_drop_existing: true,
             request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: Some(selector),
-            scope: brain_protocol::SchemaScope::Namespace,
+            scope: brain_protocol::SchemaScope::Space,
         })
     };
     let (op, body) = round_trip(
@@ -1407,7 +1425,7 @@ async fn act_as_grant_beyond_delegator_is_denied() {
         force_drop_existing: true,
         request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: Some(act_as_granting("tenant_a", "space-a", bits::ADMIN)),
-        scope: brain_protocol::SchemaScope::Namespace,
+        scope: brain_protocol::SchemaScope::Space,
     });
     let (op, body) = round_trip(&mut svc, 1, replace).await;
     expect_error(
@@ -1449,35 +1467,24 @@ async fn act_as_grant_beyond_delegator_is_denied() {
     server.stop().await;
 }
 
-/// The typed-graph write verbs are **unreachable under a delegation that
-/// names no end user**, and this pins both halves of why.
+/// A typed-graph create under a delegation that names no end user lands in
+/// the delegated space as the tenant's own name, and nowhere else; the
+/// delegation reaches no row outside it, and an `act_as` the connection may
+/// not use is refused.
 ///
-/// A name lives on a per-subject **mention** sealed under that subject's
-/// data key, so a write names a subject or it does not happen. The selectors
-/// here carry no subject, so `RequestCaller::mention_subject` answers `None`
-/// and `brain-ops` refuses rather than filing the mention under the
-/// delegating credential, which would put every end user's names on one
-/// identity and out of reach of any one erasure. A selector that names an end
-/// user reaches these verbs; that path is asserted in `brain-ops`
-/// (`delegated_subject_erasure`, `encode_subject_and_tier`).
-///
-/// The two halves compose into a closed door:
-///
-/// - a delegated **create** is refused for want of a subject, so no row ever
-///   comes into being inside a delegated scope;
-/// - a delegated **mutation** can therefore only ever name a row created
-///   outside the delegation, and that is refused by scope.
+/// - a delegated **create** with no subject is the tenant's name in the
+///   delegated space: readable there, and not found from the delegating
+///   credential's own space or from a sibling delegation;
+/// - a delegated **mutation** of a row created outside the delegation is
+///   refused;
+/// - a connection holding one space's own key, which carries no `act_as`
+///   grant, is refused when it names another space.
 ///
 /// A first-party write by the same connection still works, which is the
-/// control: the refusals above are about the delegation, not about the verbs
-/// being broken.
-///
-/// **What this does not cover**: that a delegated mutation of a row *inside*
-/// the delegated scope stays inside it. A selector naming no end user cannot
-/// create the row to mutate, so that case is unconstructible here; it belongs
-/// to a test whose selector names one.
+/// control: the refusals are about the delegation, not about the verbs being
+/// broken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn delegated_typed_graph_writes_are_unreachable_and_say_which_check_refused() {
+async fn delegated_typed_graph_writes_stay_in_the_delegated_space_and_say_which_check_refused() {
     use brain_metadata::api_keys::bits;
     use brain_protocol::{
         EntityCreateRequest, EntityGetRequest, EntityRenameRequest, EntityTombstoneRequest,
@@ -1509,15 +1516,16 @@ async fn delegated_typed_graph_writes_are_unreachable_and_say_which_check_refuse
     let as_a = || Some(act_as("tenant_a", "space-a"));
     let as_b = || Some(act_as("tenant_b", "space-b"));
 
-    // Every entity write under a subjectless delegation is refused, and the
-    // refusal names the missing subject rather than a scope or a permission —
-    // an entity's name is stored per subject, and these selectors name none.
-    let created = round_trip(
+    let get = |entity_id, act_as| RequestBody::EntityGet(EntityGetRequest { entity_id, act_as });
+
+    // A delegated create naming no end user is the tenant's own name in the
+    // delegated space.
+    let (op, body) = round_trip(
         &mut svc,
         1,
         RequestBody::EntityCreate(EntityCreateRequest {
             entity_type_id: PERSON_TYPE_ID,
-            canonical_name: "Alice".into(),
+            canonical_name: "Tenant Alice".into(),
             aliases: vec![],
             attributes_blob: Vec::new(),
             session_id: 0,
@@ -1526,7 +1534,31 @@ async fn delegated_typed_graph_writes_are_unreachable_and_say_which_check_refuse
         }),
     )
     .await;
-    assert_refused_for_want_of_a_subject(created.0, &created.1, "delegated create");
+    let delegated_id = match body {
+        ResponseBody::EntityCreate(r) if op == Opcode::EntityCreateResp.as_u16() => r.entity_id,
+        other => panic!("delegated create must succeed: 0x{op:04x} {other:?}"),
+    };
+    let (op, body) = round_trip(&mut svc, 15, get(delegated_id, as_a())).await;
+    match body {
+        ResponseBody::EntityGet(r) if op == Opcode::EntityGetResp.as_u16() => assert_eq!(
+            r.entity.canonical_name.as_deref(),
+            Some("Tenant Alice"),
+            "the delegated create is readable in the delegated space"
+        ),
+        other => panic!("delegated get failed: 0x{op:04x} {other:?}"),
+    }
+    for (stream_id, label, act_as) in [
+        (17u32, "the delegating credential's own space", None),
+        (19, "a sibling delegation", as_b()),
+    ] {
+        let (op, body) = round_trip(&mut svc, stream_id, get(delegated_id, act_as)).await;
+        expect_error(
+            op,
+            &body,
+            ErrorCodeWire::EntityNotFound,
+            &format!("ISOLATION BREACH: the delegated create was read from {label}"),
+        );
+    }
 
     // The control: the same connection writing for ITSELF carries its own
     // credential identity as the contributing subject, so the verb works and
@@ -1614,15 +1646,7 @@ async fn delegated_typed_graph_writes_are_unreachable_and_say_which_check_refuse
 
     // And the row is intact, under the identity that wrote it: still there,
     // still named "Alice", carrying none of the attempts above.
-    let (op, body) = round_trip(
-        &mut svc,
-        13,
-        RequestBody::EntityGet(EntityGetRequest {
-            entity_id,
-            act_as: None,
-        }),
-    )
-    .await;
+    let (op, body) = round_trip(&mut svc, 13, get(entity_id, None)).await;
     match body {
         ResponseBody::EntityGet(r) if op == Opcode::EntityGetResp.as_u16() => {
             assert_eq!(r.entity.entity_id, entity_id);
@@ -1636,28 +1660,36 @@ async fn delegated_typed_graph_writes_are_unreachable_and_say_which_check_refuse
         other => panic!("first-party get failed: 0x{op:04x} {other:?}"),
     }
 
-    server.stop().await;
-}
-
-/// A refusal that names the missing subject, not a scope and not a permission.
-///
-/// The distinction is the point: a delegated write that came back
-/// `PermissionDenied` or `not_found` would send an operator looking at the
-/// grant or at the row, when the cause is that nothing on the wire carries the
-/// end user a mention would be filed under.
-fn assert_refused_for_want_of_a_subject(opcode: u16, body: &ResponseBody, what: &str) {
-    assert_eq!(
-        opcode,
-        Opcode::Error.as_u16(),
-        "{what}: a delegated entity write must be refused, got 0x{opcode:04x}: {body:?}"
+    // A space's own key carries no act_as grant: naming another space is
+    // refused, and nothing is created there.
+    let space_a = *brain_core::SpaceId::derive_from_string("tenant_a", "space-a")
+        .0
+        .as_bytes();
+    let owner_token = server.mint("tenant_a", space_a, bits::FULL);
+    let mut owner = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect space-a owner");
+    handshake_as(&mut owner, &owner_token).await;
+    let (op, body) = round_trip(
+        &mut owner,
+        1,
+        RequestBody::EntityCreate(EntityCreateRequest {
+            entity_type_id: PERSON_TYPE_ID,
+            canonical_name: "Written Into B".into(),
+            aliases: vec![],
+            attributes_blob: Vec::new(),
+            session_id: 0,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: as_b(),
+        }),
+    )
+    .await;
+    expect_error(
+        op,
+        &body,
+        ErrorCodeWire::ActAsDenied,
+        "a space key acting as another space",
     );
-    match body {
-        ResponseBody::Error(e) => assert!(
-            e.message.contains("non-nil subject"),
-            "{what}: the refusal must name the missing subject, got {}: {}",
-            e.code,
-            e.message
-        ),
-        other => panic!("{what}: expected an Error body, got {other:?}"),
-    }
+
+    server.stop().await;
 }

@@ -167,7 +167,8 @@ async fn create_space(client: &mut TcpStream, stream_id: &mut u32) {
 }
 
 /// Encode `text` into the caller's space. A space write acknowledges once the
-/// memory is durable and promises extraction as its one pending stage.
+/// memory is durable and promises similarity links, the temporal link and
+/// extraction as its pending stages.
 async fn encode(client: &mut TcpStream, stream_id: &mut u32, text: &str) {
     let req = EncodeRequest {
         text: text.into(),
@@ -182,8 +183,12 @@ async fn encode(client: &mut TcpStream, stream_id: &mut u32, text: &str) {
     match call(client, stream_id, RequestBody::Encode(req)).await {
         (_, ResponseBody::Encode(response)) => assert_eq!(
             response.pending_stages,
-            [StageKind::Extractor],
-            "a space memory promises extraction"
+            [
+                StageKind::AutoEdge,
+                StageKind::TemporalEdge,
+                StageKind::Extractor
+            ],
+            "a space memory promises its derivation stages"
         ),
         (opcode, other) => panic!("ENCODE failed: opcode={opcode} {other:?}"),
     }

@@ -3,8 +3,7 @@
 //!
 //! §9a names memory text among the classes a destroyed subject data key must
 //! reach, and the artifact bundle holds the **analyzed term list** for that
-//! same text, the only persisted copy of the aid question text, and the
-//! display names of every node an extraction produced. Sealing one without
+//! same text and the display names of every node an extraction produced. Sealing one without
 //! the other would be cosmetic, so the two land together and are asserted
 //! together here.
 //!
@@ -63,11 +62,9 @@ const AT_MS: u64 = 1_700_000_000_000;
 const SECRET_TEXT: &str = "alice banked at northgate credit union until march";
 
 /// The bundle an erasure must make unreadable with it: the analyzed terms of
-/// the text above, the aid question whose only persisted copy this is, and an
-/// entity node whose display name IS the entity name §9a counts as sealed.
+/// the text above and an entity node whose display name IS the entity name §9a counts as sealed.
 const SECRET_BUNDLE: &str = concat!(
     r#"{"keyword_fields":[{"field":"text","terms":["alice","bank","northgate","credit","union"]}],"#,
-    r#""hype_questions":["Where did Alice bank before March?"],"#,
     r#""graph":{"nodes":[{"id":"00","name":"Northgate Credit Union","kind":"entity","#,
     r#""type_qname":"acme:Organization"}],"edges":[]}}"#,
 );
@@ -259,9 +256,8 @@ fn after_a_subjects_key_is_destroyed_that_subjects_memory_text_is_unreadable() {
 /// The assertion that proves the pairing was worth doing.
 ///
 /// The artifact bundle holds the analyzed term list for the very text above —
-/// the tokens the lexical index matches on — the only persisted copy of the
-/// aid question text, and node display names that for an entity node ARE the
-/// entity name. Sealing the text while these sat beside it in the clear, in
+/// the tokens the lexical index matches on — and node display names that for
+/// an entity node ARE the entity name. Sealing the text while these sat beside it in the clear, in
 /// the same file and the same snapshot, would have left the text's seal
 /// cosmetic.
 #[test]
@@ -283,7 +279,7 @@ fn and_its_analyzed_terms_and_node_names_are_unreadable_too() {
     assert_eq!(
         read_bundle(&db, id),
         Err(MemoryPayloadError::NoSubjectKey),
-        "the analyzed terms, the aid question text and the node display names die with the key"
+        "the analyzed terms and the node display names die with the key"
     );
 }
 

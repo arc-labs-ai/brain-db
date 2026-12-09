@@ -18,11 +18,11 @@ struct ActAs {
 
 The selector field is named `space`, not `space_id`. `space_id` is the derived 16-byte storage id (`UUIDv5(namespace, space)`) everywhere else in this protocol; the input string that it is derived from is a different value and carries a different name. The server derives `space_id` at request ingress and never parses the string for sub-scopes.
 
-`act_as: Option<ActAs>` appears on **every tenant-scoped request** — all 57 of them:
+`act_as: Option<ActAs>` appears on **every tenant-scoped request** — all 58 of them:
 
 | Family | Requests carrying `act_as` |
 |---|---|
-| Cognitive | `ENCODE`, `ENCODE_VECTOR_DIRECT`, `RECALL`, `PLAN`, `REASON`, `FORGET`, `LINK`, `UNLINK`, `MEMORY_LIST`, `MEMORY_INSPECT` |
+| Cognitive | `ENCODE`, `ENCODE_VECTOR_DIRECT`, `RECALL`, `PLAN`, `REASON`, `FORGET`, `LINK`, `UNLINK`, `MEMORY_LIST`, `MEMORY_INSPECT`, `MEMORY_FEEDBACK` |
 | Registry | `SPACE_CREATE`, `SPACE_LIST`, `SPACE_DELETE`, `SESSION_CREATE`, `SESSION_LIST`, `SESSION_DELETE` |
 | LLM credential | `LLM_CREDENTIAL_PUT`, `LLM_CREDENTIAL_GET`, `LLM_CREDENTIAL_DELETE`, `LLM_CREDENTIAL_VERIFY` |
 | Schema | `SCHEMA_UPLOAD`, `SCHEMA_GET`, `SCHEMA_LIST`, `SCHEMA_VALIDATE`, `SCHEMA_REPLACE`, `SCHEMA_DROP` |
@@ -288,7 +288,7 @@ Notes:
 - `from_lsn` resumes a previously-disconnected subscription (per-shard LSN).
 - `max_inflight` is per-subscription rate control. The server stops sending events after this many unacked.
 - `spaces` is also an authorization boundary, not just a filter dimension: the server requires it to resolve to exactly the caller's own effective space (the connection principal's space, or — with `act_as` present — the effective identity's space named by `act_as`). Subscribing across spaces is not supported.
-- `memory_ids` scopes the stream to specific memories — e.g. watching one write's async derivation as it happens. This is the mechanism behind the live write-progress pattern: `ENCODE` with `wait: ack`, then `SUBSCRIBE` with `filter.memory_ids: [that memory_id]`, to receive that write's `StageCompleted` events (§43.2) as `auto_edge`/`temporal_edge`/`extractor`/`hype` each complete. See [05. Operations](../05_operations/02_write_pipeline.md) §17e.
+- `memory_ids` scopes the stream to specific memories — e.g. watching one write's async derivation as it happens. This is the mechanism behind the live write-progress pattern: `ENCODE` with `wait: ack`, then `SUBSCRIBE` with `filter.memory_ids: [that memory_id]`, to receive that write's `StageCompleted` events (§43.2) as `auto_edge`/`temporal_edge`/`extractor` each complete. See [05. Operations](../05_operations/02_write_pipeline.md) §17e.
 - `act_as` follows the standard mechanism (§10a of [`04_handshake.md`](04_handshake.md)), with one structural note: `SUBSCRIBE`/`UNSUBSCRIBE`/`CANCEL_STREAM` dispatch through a code path separate from the normal `act_as`-aware dispatch, so the effective identity is resolved explicitly in that branch rather than inherited from the shared mechanism. With `act_as` absent, the subscription observes the connection's own identity.
 
 ### 8. UNSUBSCRIBE_REQ (0x31)
@@ -450,6 +450,30 @@ Three outcomes, deliberately kept apart:
 - **The memory does not exist, belongs to another `(namespace, space)`, or has been forgotten** — `MemoryNotFound`. A tombstoned memory is gone for this verb exactly as it is for `RECALL` and for `MEMORY_LIST`; answering a forgotten memory with an empty-artifact success would collide with the second case above, which is the one condition this response shape exists to express.
 
 A foreign-tenant id is deliberately indistinguishable from a missing one.
+
+### 28a. MEMORY_FEEDBACK_REQ (0x29)
+
+```rust
+struct MemoryFeedbackRequest {
+    request_id: RequestId,                   // nonzero; feedback is idempotent on it
+    recall_request_id: Option<RequestId>,    // optional (omitted when absent): the recall being judged
+    items: Vec<MemoryFeedbackItem>,          // 1..=64, each naming a distinct memory
+    act_as: Option<ActAs>,
+}
+
+struct MemoryFeedbackItem {
+    memory_id: MemoryId,
+    verdict: FeedbackVerdict,                // Used = 0 | NotUsed = 1 | Wrong = 2
+    statement_id: Option<StatementId>,       // optional (omitted when absent): the claim the verdict is about
+}
+```
+
+The caller's verdicts on memories a recall returned. They feed recall ranking in the caller's `(namespace, space)`; they change no memory and no claim. Requires the `ENCODE` permission bit, because the request writes.
+
+- A nil `request_id`, an empty `items`, more than 64 items, or a memory named twice refuses the whole frame as `MalformedPayload`. Nothing is recorded from a refused frame.
+- A `verdict` byte outside `0..=2` refuses the whole frame. There is no unknown-verdict fallback: a misread verdict would move ranking the wrong way.
+- `Wrong` is a ranking signal, not a correction. The response names the current claims the `Wrong` memories evidence; the caller changes them with `STATEMENT_SUPERSEDE` or `STATEMENT_RETRACT`.
+- A repeat of a `request_id` counts once and is answered from the first application's receipt.
 
 ### 29. GET_CAPABILITIES_REQ (0x32)
 
@@ -723,7 +747,6 @@ enum EncodeTraceStageStatus {
 struct EncodeStageArtifact {
     vector: Vec<f32>,
     record: Option<EncodeStageRecord>,
-    hype_questions: Vec<String>,
     keyword_fields: Vec<EncodeStageKeywordField>,
     graph: Option<EncodeStageGraph>,
 }
@@ -1043,7 +1066,6 @@ enum StageKind {
     AutoEdge = 0,      // `SimilarTo` edges derived from HNSW k-NN of the new memory
     TemporalEdge = 1,  // `FollowedBy` edges derived from session adjacency
     Extractor = 2,     // entities/statements/relations extracted via the three-tier pipeline
-    Hype = 3,          // write-time hypothetical questions generated, embedded, and indexed
 }
 
 #[repr(u8)]
@@ -1057,17 +1079,10 @@ enum StagePayload {
     AutoEdge(StageAutoEdgePayload),
     TemporalEdge(StageTemporalEdgePayload),
     Extractor(StageExtractorPayload),
-    Hype(StageHypePayload),
 }
 
 struct StageAutoEdgePayload { edges_written: u32 }
 struct StageTemporalEdgePayload { edges_written: u32 }
-
-struct StageHypePayload {
-    questions_written: u32,
-    cost_micro_usd: u64,                     // LLM cost; 0 on a cache hit
-    error_message: String,                   // why the stage failed; empty unless outcome = Failed
-}
 
 struct StageExtractorPayload {
     entity_count: u32,
@@ -1078,9 +1093,9 @@ struct StageExtractorPayload {
 }
 ```
 
-**`Empty` and `Failed` are different answers and MUST NOT be collapsed.** A stage that ran and found nothing to write (`Empty`, zero counts) and a stage that could not run at all (`Failed`, also zero counts) produce identical counters, and the difference is the whole story: the first is a property of the memory's content, the second is a broken or unconfigured deployment. `stage_outcome` carries the distinction and `error_message` carries the reason — this is how a client sees that HyPE was skipped because the namespace has no registered LLM credential (see [`07_error_handling.md`](07_error_handling.md) §3.9) rather than because the text yielded no questions.
+**`Empty` and `Failed` are different answers and MUST NOT be collapsed.** A stage that ran and found nothing to write (`Empty`, zero counts) and a stage that could not run at all (`Failed`, also zero counts) produce identical counters, and the difference is the whole story: the first is a property of the memory's content, the second is a broken or unconfigured deployment. `stage_outcome` carries the distinction and `error_message` carries the reason — this is how a client sees that extraction was skipped because the namespace's LLM credential could not be resolved (see [`07_error_handling.md`](07_error_handling.md) §3.9) rather than because the text yielded nothing.
 
-A write triggers at most one `StageCompleted` event per `StageKind` — up to four per `ENCODE` (`AutoEdge`, `TemporalEdge`, `Extractor`, `Hype`), matching the `pending_stages` list on the `ENCODE_RESP` — published by the background worker that owns that stage as soon as it commits, in whatever order the workers actually finish (they are independent; a subscriber MUST NOT assume a fixed sequence). This is the live counterpart to the `EncodeTrace` returned by `ENCODE(wait: derived)` (see [05. Operations](../05_operations/02_write_pipeline.md) §17): `wait: derived` blocks for the same events and returns one populated snapshot afterward, while a `memory_ids`-scoped SUBSCRIBE (§7) surfaces each one live as it happens, without blocking the write. See §17e there for the recommended pattern combining `wait: ack` with a scoped SUBSCRIBE.
+A write triggers at most one `StageCompleted` event per `StageKind` — up to three per `ENCODE` (`AutoEdge`, `TemporalEdge`, `Extractor`), matching the `pending_stages` list on the `ENCODE_RESP` — published by the background worker that owns that stage as soon as it commits, in whatever order the workers actually finish (they are independent; a subscriber MUST NOT assume a fixed sequence). This is the live counterpart to the `EncodeTrace` returned by `ENCODE(wait: derived)` (see [05. Operations](../05_operations/02_write_pipeline.md) §17): `wait: derived` blocks for the same events and returns one populated snapshot afterward, while a `memory_ids`-scoped SUBSCRIBE (§7) surfaces each one live as it happens, without blocking the write. See §17e there for the recommended pattern combining `wait: ack` with a scoped SUBSCRIBE.
 
 #### 43.3 Edge-change events
 
@@ -1260,6 +1275,19 @@ The budget is spent per direction rather than across the pair. A single combined
 `annotation` is a per-edge label the wire type permits and no write path sets on a memory↔memory edge. The annotated edges the extractor writes are `Mentions` edges anchored on entities, which this view does not carry. The field is present because the edge record carries it, not because this verb populates it.
 
 There is no `found: bool` on this response. An absent, foreign or forgotten memory is `MemoryNotFound`; an empty `artifact` means the bundle has not been written yet.
+
+### 63a. MEMORY_FEEDBACK_RESP (0xA9)
+
+```rust
+struct MemoryFeedbackResponse {
+    recorded: u32,                           // items applied
+    unknown: Vec<MemoryId>,                  // memories absent from the caller's space; not recorded
+    wrong_claims: Vec<StatementId>,          // at most 32 current claims the Wrong memories evidence
+    recorded_at_unix_nanos: u64,             // when the feedback was first applied; a repeat answers the same time
+}
+```
+
+`recorded + unknown.len()` is at most 64, the item ceiling of the request, and `wrong_claims` carries at most 32 claims. A frame outside either bound is refused as `MalformedPayload`. Unary: one frame per request.
 
 ### 64. GET_CAPABILITIES_RESP (0xB2)
 

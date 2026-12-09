@@ -793,8 +793,10 @@ A `QueryResultItem.contributing_retrievers = vec![0b011]` means semantic + lexic
 
 Returns a physical plan for exact-space passage RECALL in the effective
 caller's active space generation. The operation requires RECALL permission
-and applies the shared `act_as` rules. Planning uses authorized control
-metadata only. It makes no record, payload, key or embedding-provider calls.
+and applies the shared `act_as` rules. Planning reads one read snapshot of
+the space's records for its statistics, the same statistics RECALL plans
+against. EXPLAIN writes nothing and executes no part of the plan. It makes no
+payload-key or embedding-provider calls.
 
 #### Request
 
@@ -819,15 +821,22 @@ effective limit and estimates labelled `exact`, `estimated` or `unknown`.
 The text omits cue and memory content and secrets. For a cue, the plan shows
 the lexical fallback and marks the conditional exact-vector access and
 fusion as `estimated/deferred` pending embedding availability.
-`estimated_cost_ms` is zero as a placeholder for unknown time cost, indicated
-by `cost=unknown` in the plan text.
+`estimated_cost_ms` is the cost model's estimate for the plan without
+embedding ([`../12_query_optimizer/03_cost_estimation.md`](../12_query_optimizer/03_cost_estimation.md)),
+and the plan text shows it as `cost=<ms>ms`. For a cue, the conditional plan
+shows its own cost with the embedding charged as a cache miss, since EXPLAIN
+does not embed.
 
 #### Errors
 
 Unsupported options return typed InvalidRequest (`0x0040`). This includes
 explicit retriever selection, a fusion override, graph anchoring and
 statement-only filters or flags. Existing scope, permission and input
-validation errors apply.
+validation errors apply. A plan RECALL would refuse as over its cost budget is
+refused with the same error. EXPLAIN is admitted to the space like RECALL: when
+the space cannot be made resident or its owner is busy, it is refused as
+`Overloaded` with a retry delay, as RECALL is, and an expired deadline refuses
+it as RECALL's does.
 
 ### QUERY_TRACE (0x0162)
 

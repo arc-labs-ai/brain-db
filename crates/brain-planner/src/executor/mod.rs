@@ -12,11 +12,12 @@ mod evidence;
 mod path;
 mod query_context;
 pub mod reason;
-mod resident_space_directory;
+mod resident_space_links;
 mod resident_space_records;
+mod resident_space_vectors;
 pub mod result;
+mod space_access;
 mod space_store_budget;
-mod space_use_permit;
 pub mod stance;
 pub mod writer;
 
@@ -27,15 +28,18 @@ pub use error::ExecError;
 pub use path::{execute_path, execute_path_stream};
 pub use query_context::{ExecutionContext, QueryDeadline, QueryExecutionError, QueryInterrupted};
 pub use reason::{execute_reason, execute_reason_stream};
-pub use resident_space_directory::{
-    FailedSpaceOpenCleanup, RefusedSpaceOpen, ResidentSpaceAdmission, ResidentSpaceClose,
-    ResidentSpaceDirectory, ResidentSpaceDirectoryError,
+pub use resident_space_links::{
+    plan_space_links, propose_space_links, SpaceLinkPlan, TEMPORAL_PROBE_ROWS,
 };
 pub use resident_space_records::{
     ClaimOutcome, ClosedSpaceRecords, DrainingSpaceRecords, ExactRecallInputs, ExactRecallMetrics,
-    ExactRecallOutput, RecallLaneMetrics, RecordsFrontier, RecordsPhaseSnapshot,
-    ResidentMemoryLifecycle, ResidentSpaceRead, ResidentSpaceRecords, ResidentSpaceRecordsError,
-    ResidentSpaceUse, ResidentSpaceWrite,
+    ExactRecallOutput, ProcessLexicalAnalyzer, RecallLaneMetrics, RecordsFrontier,
+    RecordsPhaseSnapshot, ResidentMemoryLifecycle, ResidentMemorySnapshot, ResidentSpaceRead,
+    ResidentSpaceRecords, ResidentSpaceRecordsError, ResidentSpaceUse, ResidentSpaceWrite,
+};
+pub use resident_space_vectors::{
+    with_vector_snapshot, EntityHits, ResidentSpaceVectors, SpaceVectorSnapshot, SpaceVectorsError,
+    WarmState, WarmStep, WarmVector, WARM_ROWS_PER_STEP,
 };
 pub use result::{
     DerivedInference, EncodeResult, EvidenceItem, ForgetResult, InferenceKind, InferenceStep,
@@ -45,16 +49,14 @@ pub use result::{
     ReasonTraceCandidate, ReasonTraceCentroid, ReasonTraceEdgeCandidate, ReasonTraceScoreBreakdown,
     ReasonTraceTrim, ReasonTraceWalk,
 };
+pub use space_access::{
+    SpaceAccessAdmission, SpaceAccessDrain, SpaceAccessDrained, SpaceAccessError, SpaceAccessGate,
+    SpaceAccessState, SpaceReadCapacity, SpaceReadPermit, SpaceWritePermit,
+};
 pub use space_store_budget::{
     SpaceStoreAdmission, SpaceStoreAdmissionClass, SpaceStoreBudget, SpaceStoreBudgetError,
     SpaceStoreCapacity, SpaceStoreCharge, SpaceStoreCloseAttempt, SpaceStoreOpenAttempt,
     SpaceStoreResource,
-};
-pub use space_use_permit::{
-    SpaceAccessAdmission, SpaceAccessDrain, SpaceAccessDrained, SpaceAccessError, SpaceAccessGate,
-    SpaceAccessState, SpaceReadCapacity, SpaceReadPermit, SpaceUseAdmission, SpaceUseDrain,
-    SpaceUseDrained, SpaceUseGate, SpaceUsePermit, SpaceUsePermitError, SpaceUseState,
-    SpaceWritePermit,
 };
 pub use writer::{
     EdgeOutcome, EncodeOp, EncodeOpEdge, ForgetOp, ForgetOutcome, LinkOp, UnlinkOp, WriterError,

@@ -255,14 +255,6 @@ impl SpaceStoreBudget {
         self.total
     }
 
-    /// Check completion ownership without consuming capacity or changing phase.
-    pub fn validate_open_attempt(
-        &self,
-        attempt: &SpaceStoreOpenAttempt,
-    ) -> Result<(), SpaceStoreBudgetError> {
-        self.validate_attempt(&attempt.0, Phase::Opening)
-    }
-
     pub fn admit(
         &mut self,
         identity: SpaceIdentity,
@@ -627,8 +619,6 @@ mod tests {
         let foreign = start(&mut first, id, Ordinary, charge(10, 2));
         let local = start(&mut second, id, Ordinary, charge(10, 2));
         assert_eq!(foreign.identity(), id);
-        assert_eq!(first.validate_open_attempt(&foreign), Ok(()));
-        assert_eq!(second.validate_open_attempt(&foreign), Err(StaleAttempt));
         assert_eq!(second.reserved(), capacity(1, 1, 10, 2));
         assert_eq!(second.mark_resident(&foreign), Err(StaleAttempt));
         assert_eq!(
@@ -636,7 +626,6 @@ mod tests {
             Err(StaleAttempt)
         );
         first.mark_resident(&foreign).unwrap();
-        assert_eq!(first.validate_open_attempt(&foreign), Err(StaleAttempt));
         second.mark_resident(&local).unwrap();
         let foreign_close = first.begin_close(id).unwrap();
         let local_close = second.begin_close(id).unwrap();

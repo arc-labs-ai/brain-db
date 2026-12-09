@@ -183,7 +183,7 @@ fn upgrade_system_extractors(
         };
         let blob = serde_json::to_vec(e)
             .map_err(|err| SchemaApplyError::ExtractorEncode(err.to_string()))?;
-        let kind = crate::schema::apply::map_extractor_kind(e.kind);
+        let kind = crate::schema_extractor_kind::extractor_kind(e.kind);
         crate::extractor::ops::extractor_replace_system_definition(
             wtxn,
             &schema.namespace,

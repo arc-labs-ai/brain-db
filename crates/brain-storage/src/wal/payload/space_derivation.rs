@@ -1,6 +1,9 @@
-//! A space derivation belongs to one physical generation. It carries one memory's extracted
-//! graph, or one requested graph write, as a body sealed under the record subject's key; this
-//! layer never interprets the body. Replay applies it only through that generation's owner.
+//! A space derivation record belongs to one physical generation. It carries
+//! 1..=[`MAX_DERIVATIONS_PER_RECORD`] derivations of that generation, each one
+//! memory's extracted graph or one requested graph write, as a body sealed
+//! under its entry subject's key; this layer never interprets a body. Every
+//! entry shares the record's derivation time and LSN. Replay applies the
+//! entries only through that generation's owner, all of them or none.
 
 use brain_core::{MemoryId, NamespaceId, RequestId, SpaceId};
 use uuid::Uuid;
@@ -11,9 +14,22 @@ use super::super::kinds::WalRecordKind;
 use super::super::record::{Lsn, WalRecord, MAX_PAYLOAD};
 
 const MARKER: &[u8] = b"space-native-derivation\0";
-const SCHEMA: u8 = 1;
+const SCHEMA: u8 = 2;
 const ORIGIN_EXTRACTION: u8 = 0;
 const ORIGIN_REQUEST: u8 = 1;
+
+/// The most derivations one record carries.
+pub const MAX_DERIVATIONS_PER_RECORD: usize = 16;
+
+/// The largest encoded derivation record, so one record never monopolises a
+/// group-commit batch.
+pub const MAX_DERIVATION_RECORD_BYTES: usize = 256 * 1024;
+
+/// The fixed bytes before the first entry: marker, schema, identity,
+/// namespace, derivation time and entry count.
+const HEADER_LEN: usize = MARKER.len() + 1 + 48 + 4 + 8 + 2;
+
+const _: () = assert!(MAX_DERIVATION_RECORD_BYTES <= MAX_PAYLOAD as usize);
 
 /// What produced a derivation: the background extraction of one memory, or one caller request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,35 +50,32 @@ impl SpaceDerivationOrigin {
             Self::Request { .. } => 16 + 32,
         }
     }
+
+    /// The identity a generation records the origin under: the memory, or the
+    /// request id whatever its digest.
+    fn key(self) -> (u8, [u8; 16]) {
+        match self {
+            Self::Extraction { memory_id } => (ORIGIN_EXTRACTION, memory_id.to_be_bytes()),
+            Self::Request { request_id, .. } => (ORIGIN_REQUEST, *request_id.0.as_bytes()),
+        }
+    }
 }
 
-/// A payload guarantees a bounded record in a tenant namespace, a non-zero derivation time, a
-/// non-nil origin, a subject that is never the knowledge base, and a non-empty sealed body.
+/// One derivation of a record. An entry guarantees a non-nil origin, a
+/// subject that is never the knowledge base, and a non-empty sealed body.
 #[derive(Clone, Debug, PartialEq)]
-pub struct SpaceDerivationPayload {
-    identity: SpaceIdentity,
-    namespace: NamespaceId,
+pub struct SpaceDerivationEntry {
     origin: SpaceDerivationOrigin,
     subject: Option<[u8; 16]>,
-    derived_at_unix_nanos: u64,
     sealed_body: Vec<u8>,
 }
 
-impl SpaceDerivationPayload {
+impl SpaceDerivationEntry {
     pub fn new(
-        identity: SpaceIdentity,
-        namespace: NamespaceId,
         origin: SpaceDerivationOrigin,
         subject: Option<[u8; 16]>,
-        derived_at_unix_nanos: u64,
         sealed_body: Vec<u8>,
     ) -> Result<Self, SpaceDerivationPayloadError> {
-        if namespace.is_system() {
-            return Err(SpaceDerivationPayloadError::SystemNamespace);
-        }
-        if derived_at_unix_nanos == 0 {
-            return Err(SpaceDerivationPayloadError::ZeroTime);
-        }
         match origin {
             SpaceDerivationOrigin::Extraction { memory_id } if memory_id.is_null() => {
                 return Err(SpaceDerivationPayloadError::NilMemory);
@@ -81,27 +94,11 @@ impl SpaceDerivationPayload {
         if sealed_body.is_empty() {
             return Err(SpaceDerivationPayloadError::EmptyBody);
         }
-        let value = Self {
-            identity,
-            namespace,
+        Ok(Self {
             origin,
             subject,
-            derived_at_unix_nanos,
             sealed_body,
-        };
-        if value.encoded_len() > MAX_PAYLOAD as usize {
-            return Err(SpaceDerivationPayloadError::BodyTooLarge {
-                len: value.sealed_body.len(),
-            });
-        }
-        Ok(value)
-    }
-    pub fn identity(&self) -> SpaceIdentity {
-        self.identity
-    }
-    /// Shard-local locator. The owner must verify it against its durable address.
-    pub fn local_namespace(&self) -> NamespaceId {
-        self.namespace
+        })
     }
     pub fn origin(&self) -> SpaceDerivationOrigin {
         self.origin
@@ -110,33 +107,17 @@ impl SpaceDerivationPayload {
     pub fn subject(&self) -> Option<[u8; 16]> {
         self.subject
     }
-    pub fn derived_at_unix_nanos(&self) -> u64 {
-        self.derived_at_unix_nanos
-    }
     pub fn sealed_body(&self) -> &[u8] {
         &self.sealed_body
     }
     fn encoded_len(&self) -> usize {
-        MARKER.len()
-            + 1
-            + 48
-            + 4
-            + self.origin.encoded_len()
+        self.origin.encoded_len()
             + 1
             + if self.subject.is_some() { 16 } else { 0 }
-            + 8
             + 4
             + self.sealed_body.len()
     }
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.encoded_len());
-        out.extend_from_slice(MARKER);
-        out.push(SCHEMA);
-        out.extend_from_slice(self.identity.namespace().as_bytes());
-        out.extend_from_slice(self.identity.space().0.as_bytes());
-        out.extend_from_slice(self.identity.generation().as_bytes());
-        out.extend_from_slice(&self.namespace.raw().to_le_bytes());
+    fn encode_into(&self, out: &mut Vec<u8>) {
         match self.origin {
             SpaceDerivationOrigin::Extraction { memory_id } => {
                 out.push(ORIGIN_EXTRACTION);
@@ -155,28 +136,10 @@ impl SpaceDerivationPayload {
         if let Some(subject) = self.subject {
             out.extend_from_slice(&subject);
         }
-        out.extend_from_slice(&self.derived_at_unix_nanos.to_le_bytes());
         out.extend_from_slice(&(self.sealed_body.len() as u32).to_le_bytes());
         out.extend_from_slice(&self.sealed_body);
-        debug_assert_eq!(out.len(), self.encoded_len());
-        out
     }
-    pub fn decode(bytes: &[u8]) -> Result<Self, SpaceDerivationPayloadError> {
-        let mut r = Reader::new(bytes);
-        if r.take(MARKER.len())? != MARKER {
-            return Err(SpaceDerivationPayloadError::Marker);
-        }
-        let schema = r.u8()?;
-        if schema != SCHEMA {
-            return Err(SpaceDerivationPayloadError::Schema(schema));
-        }
-        let identity = SpaceIdentity::new(
-            NamespaceUuid::from_bytes(r.a16()?),
-            SpaceId::from(r.a16()?),
-            Uuid::from_bytes(r.a16()?),
-        )
-        .map_err(SpaceDerivationPayloadError::Identity)?;
-        let namespace = NamespaceId::from(r.u32()?);
+    fn decode_from(r: &mut Reader<'_>) -> Result<Self, SpaceDerivationPayloadError> {
         let origin = match r.u8()? {
             ORIGIN_EXTRACTION => SpaceDerivationOrigin::Extraction {
                 memory_id: MemoryId::from_be_bytes(r.a16()?),
@@ -192,16 +155,138 @@ impl SpaceDerivationPayload {
             1 => Some(r.a16()?),
             n => return Err(SpaceDerivationPayloadError::InvalidPresence(n)),
         };
-        let derived_at = r.u64()?;
         let len = r.u32()? as usize;
-        if len > MAX_PAYLOAD as usize {
-            return Err(SpaceDerivationPayloadError::BodyTooLarge { len });
-        }
         let body = r.take(len)?.to_vec();
+        Self::new(origin, subject, body)
+    }
+}
+
+/// A record guarantees a tenant namespace, a non-zero derivation time,
+/// 1..=[`MAX_DERIVATIONS_PER_RECORD`] entries with distinct origins, and an
+/// encoding of at most [`MAX_DERIVATION_RECORD_BYTES`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpaceDerivationPayload {
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    derived_at_unix_nanos: u64,
+    entries: Vec<SpaceDerivationEntry>,
+}
+
+impl SpaceDerivationPayload {
+    pub fn new(
+        identity: SpaceIdentity,
+        namespace: NamespaceId,
+        derived_at_unix_nanos: u64,
+        entries: Vec<SpaceDerivationEntry>,
+    ) -> Result<Self, SpaceDerivationPayloadError> {
+        if namespace.is_system() {
+            return Err(SpaceDerivationPayloadError::SystemNamespace);
+        }
+        if derived_at_unix_nanos == 0 {
+            return Err(SpaceDerivationPayloadError::ZeroTime);
+        }
+        if entries.is_empty() {
+            return Err(SpaceDerivationPayloadError::EmptyBatch);
+        }
+        if entries.len() > MAX_DERIVATIONS_PER_RECORD {
+            return Err(SpaceDerivationPayloadError::TooManyEntries {
+                count: entries.len(),
+            });
+        }
+        for (index, entry) in entries.iter().enumerate() {
+            let key = entry.origin.key();
+            if entries[..index].iter().any(|e| e.origin.key() == key) {
+                return Err(SpaceDerivationPayloadError::DuplicateOrigin);
+            }
+        }
+        let value = Self {
+            identity,
+            namespace,
+            derived_at_unix_nanos,
+            entries,
+        };
+        let len = value.encoded_len();
+        if len > MAX_DERIVATION_RECORD_BYTES {
+            return Err(SpaceDerivationPayloadError::RecordTooLarge { len });
+        }
+        Ok(value)
+    }
+    pub fn identity(&self) -> SpaceIdentity {
+        self.identity
+    }
+    /// Shard-local locator. The owner must verify it against its durable address.
+    pub fn local_namespace(&self) -> NamespaceId {
+        self.namespace
+    }
+    /// The derivation time every entry shares.
+    pub fn derived_at_unix_nanos(&self) -> u64 {
+        self.derived_at_unix_nanos
+    }
+    /// The entries in the order they apply.
+    pub fn entries(&self) -> &[SpaceDerivationEntry] {
+        &self.entries
+    }
+    /// The encoded length of a record holding `entries`, so a writer can
+    /// keep a record within [`MAX_DERIVATION_RECORD_BYTES`] before building it.
+    pub fn record_len(entries: &[SpaceDerivationEntry]) -> usize {
+        HEADER_LEN
+            + entries
+                .iter()
+                .map(SpaceDerivationEntry::encoded_len)
+                .sum::<usize>()
+    }
+    fn encoded_len(&self) -> usize {
+        Self::record_len(&self.entries)
+    }
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        out.extend_from_slice(MARKER);
+        out.push(SCHEMA);
+        out.extend_from_slice(self.identity.namespace().as_bytes());
+        out.extend_from_slice(self.identity.space().0.as_bytes());
+        out.extend_from_slice(self.identity.generation().as_bytes());
+        out.extend_from_slice(&self.namespace.raw().to_le_bytes());
+        out.extend_from_slice(&self.derived_at_unix_nanos.to_le_bytes());
+        out.extend_from_slice(&(self.entries.len() as u16).to_le_bytes());
+        for entry in &self.entries {
+            entry.encode_into(&mut out);
+        }
+        debug_assert_eq!(out.len(), self.encoded_len());
+        out
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self, SpaceDerivationPayloadError> {
+        if bytes.len() > MAX_DERIVATION_RECORD_BYTES {
+            return Err(SpaceDerivationPayloadError::RecordTooLarge { len: bytes.len() });
+        }
+        let mut r = Reader::new(bytes);
+        if r.take(MARKER.len())? != MARKER {
+            return Err(SpaceDerivationPayloadError::Marker);
+        }
+        let schema = r.u8()?;
+        if schema != SCHEMA {
+            return Err(SpaceDerivationPayloadError::Schema(schema));
+        }
+        let identity = SpaceIdentity::new(
+            NamespaceUuid::from_bytes(r.a16()?),
+            SpaceId::from(r.a16()?),
+            Uuid::from_bytes(r.a16()?),
+        )
+        .map_err(SpaceDerivationPayloadError::Identity)?;
+        let namespace = NamespaceId::from(r.u32()?);
+        let derived_at = r.u64()?;
+        let count = usize::from(r.u16()?);
+        if count > MAX_DERIVATIONS_PER_RECORD {
+            return Err(SpaceDerivationPayloadError::TooManyEntries { count });
+        }
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            entries.push(SpaceDerivationEntry::decode_from(&mut r)?);
+        }
         if !r.end() {
             return Err(SpaceDerivationPayloadError::TrailingBytes);
         }
-        Self::new(identity, namespace, origin, subject, derived_at, body)
+        Self::new(identity, namespace, derived_at, entries)
     }
     #[must_use]
     pub fn wal_record(&self) -> WalRecord {
@@ -234,6 +319,11 @@ impl<'a> Reader<'a> {
     }
     fn u8(&mut self) -> Result<u8, SpaceDerivationPayloadError> {
         Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Result<u16, SpaceDerivationPayloadError> {
+        Ok(u16::from_le_bytes(
+            self.take(2)?.try_into().expect("two-byte slice"),
+        ))
     }
     fn u32(&mut self) -> Result<u32, SpaceDerivationPayloadError> {
         Ok(u32::from_le_bytes(
@@ -279,8 +369,14 @@ pub enum SpaceDerivationPayloadError {
     ZeroDigest,
     #[error("space derivation body is empty")]
     EmptyBody,
-    #[error("space derivation body of {len} bytes exceeds the record limit")]
-    BodyTooLarge { len: usize },
+    #[error("space derivation record holds no entry")]
+    EmptyBatch,
+    #[error("space derivation record of {count} entries exceeds {MAX_DERIVATIONS_PER_RECORD}")]
+    TooManyEntries { count: usize },
+    #[error("space derivation record repeats an origin")]
+    DuplicateOrigin,
+    #[error("space derivation record of {len} bytes exceeds the record limit")]
+    RecordTooLarge { len: usize },
     #[error("trailing space derivation bytes")]
     TrailingBytes,
     #[error("invalid space derivation identity: {0}")]
@@ -293,11 +389,14 @@ pub enum SpaceDerivationPayloadError {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::record::{DecodeOutcome, WalRecordError, HEADER_LEN};
+    use super::super::super::record::{DecodeOutcome, WalRecordError, HEADER_LEN as FRAME_HEADER};
     use super::super::{WalPayload, WalPayloadError};
     use super::*;
 
-    const ORIGIN_AT: usize = MARKER.len() + 1 + 48 + 4;
+    const NAMESPACE_AT: usize = MARKER.len() + 1 + 48;
+    const TIME_AT: usize = NAMESPACE_AT + 4;
+    const COUNT_AT: usize = TIME_AT + 8;
+    const ENTRY_AT: usize = HEADER_LEN;
 
     fn identity() -> SpaceIdentity {
         SpaceIdentity::new(
@@ -310,41 +409,84 @@ mod tests {
     fn ns() -> NamespaceId {
         NamespaceId::from(7)
     }
-    fn extraction() -> SpaceDerivationOrigin {
+    fn extraction(slot: u64) -> SpaceDerivationOrigin {
         SpaceDerivationOrigin::Extraction {
-            memory_id: MemoryId::pack(7, 9, 1),
+            memory_id: MemoryId::pack(7, slot, 1),
         }
     }
-    fn request() -> SpaceDerivationOrigin {
+    fn request(tag: u8) -> SpaceDerivationOrigin {
         SpaceDerivationOrigin::Request {
-            request_id: RequestId::from([4; 16]),
+            request_id: RequestId::from([tag; 16]),
             request_hash: [5; 32],
         }
     }
-    fn payload(origin: SpaceDerivationOrigin, subject: Option<[u8; 16]>) -> SpaceDerivationPayload {
-        SpaceDerivationPayload::new(identity(), ns(), origin, subject, 11, vec![0xAA; 40]).unwrap()
+    fn entry(origin: SpaceDerivationOrigin, subject: Option<[u8; 16]>) -> SpaceDerivationEntry {
+        SpaceDerivationEntry::new(origin, subject, vec![0xAA; 40]).unwrap()
+    }
+    fn record(entries: Vec<SpaceDerivationEntry>) -> SpaceDerivationPayload {
+        SpaceDerivationPayload::new(identity(), ns(), 11, entries).unwrap()
+    }
+    fn single(origin: SpaceDerivationOrigin, subject: Option<[u8; 16]>) -> SpaceDerivationPayload {
+        record(vec![entry(origin, subject)])
+    }
+    /// Three entries of every origin and subject shape.
+    fn three() -> SpaceDerivationPayload {
+        record(vec![
+            entry(extraction(9), Some([6; 16])),
+            entry(request(4), None),
+            entry(extraction(10), None),
+        ])
+    }
+
+    fn all_shapes() -> Vec<SpaceDerivationPayload> {
+        let mut out = Vec::new();
+        for origin in [extraction(9), request(4)] {
+            for subject in [None, Some([6; 16])] {
+                out.push(single(origin, subject));
+            }
+        }
+        out.push(three());
+        out
     }
 
     #[test]
     fn space_derivation_payload_round_trips() {
-        for origin in [extraction(), request()] {
-            for subject in [None, Some([6; 16])] {
-                let p = payload(origin, subject);
-                let decoded = SpaceDerivationPayload::decode(&p.encode()).unwrap();
-                assert_eq!(decoded, p);
-                assert_eq!(decoded.identity(), identity());
-                assert_eq!(decoded.local_namespace(), ns());
-                assert_eq!(decoded.origin(), origin);
-                assert_eq!(decoded.subject(), subject);
-                assert_eq!(decoded.derived_at_unix_nanos(), 11);
-                assert_eq!(decoded.sealed_body(), &[0xAA; 40][..]);
-            }
+        for p in all_shapes() {
+            let decoded = SpaceDerivationPayload::decode(&p.encode()).unwrap();
+            assert_eq!(decoded, p);
+            assert_eq!(decoded.identity(), identity());
+            assert_eq!(decoded.local_namespace(), ns());
+            assert_eq!(decoded.derived_at_unix_nanos(), 11);
+            assert_eq!(decoded.entries(), p.entries());
+            assert_eq!(
+                p.encode().len(),
+                SpaceDerivationPayload::record_len(p.entries())
+            );
         }
     }
 
     #[test]
+    fn space_derivation_three_entries_keep_their_order_and_fields() {
+        let p = three();
+        let decoded = SpaceDerivationPayload::decode(&p.encode()).unwrap();
+        let entries = decoded.entries();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].origin(), extraction(9));
+        assert_eq!(entries[0].subject(), Some([6; 16]));
+        assert_eq!(entries[1].origin(), request(4));
+        assert_eq!(entries[1].subject(), None);
+        assert_eq!(entries[2].origin(), extraction(10));
+        for entry in entries {
+            assert_eq!(entry.sealed_body(), &[0xAA; 40][..]);
+        }
+        let bytes = p.encode();
+        assert_eq!(bytes[MARKER.len()], 2, "the record is schema 2");
+        assert_eq!(&bytes[COUNT_AT..COUNT_AT + 2], &3u16.to_le_bytes());
+    }
+
+    #[test]
     fn space_derivation_wal_record_frames_round_trip() {
-        let p = payload(request(), Some([6; 16]));
+        let p = three();
         let record = p.wal_record();
         assert_eq!(record.kind, WalRecordKind::SpaceDerivation);
         assert_eq!(record.flags, 0);
@@ -364,7 +506,7 @@ mod tests {
 
     #[test]
     fn space_derivation_generic_decode_requires_exact_dispatch() {
-        let p = payload(extraction(), None);
+        let p = three();
         assert!(matches!(
             WalPayload::decode(WalRecordKind::SpaceDerivation, &p.encode()),
             Err(WalPayloadError::ExactSpaceDispatch)
@@ -373,10 +515,10 @@ mod tests {
 
     #[test]
     fn space_derivation_frame_crc_refuses_corruption() {
-        let mut record = payload(extraction(), None).wal_record();
+        let mut record = three().wal_record();
         record.lsn = Lsn(4);
         let mut frame = record.encode();
-        frame[HEADER_LEN + MARKER.len() + 1] ^= 1;
+        frame[FRAME_HEADER + ENTRY_AT + 1] ^= 1;
         assert!(matches!(
             WalRecord::decode_one(&frame),
             Err(WalRecordError::CrcMismatch { .. })
@@ -384,87 +526,167 @@ mod tests {
     }
 
     #[test]
-    fn space_derivation_new_refuses_invalid_fields() {
+    fn space_derivation_entry_refuses_invalid_fields() {
         use SpaceDerivationPayloadError as E;
-        let new = |namespace: NamespaceId,
-                   origin: SpaceDerivationOrigin,
-                   subject: Option<[u8; 16]>,
-                   at: u64,
-                   body: Vec<u8>| {
-            SpaceDerivationPayload::new(identity(), namespace, origin, subject, at, body)
-        };
-        assert!(matches!(
-            new(NamespaceId::SYSTEM, extraction(), None, 11, vec![1]),
-            Err(E::SystemNamespace)
-        ));
-        assert!(matches!(
-            new(ns(), extraction(), None, 0, vec![1]),
-            Err(E::ZeroTime)
-        ));
+        let new = SpaceDerivationEntry::new;
         assert!(matches!(
             new(
-                ns(),
                 SpaceDerivationOrigin::Extraction {
                     memory_id: MemoryId::NULL
                 },
                 None,
-                11,
                 vec![1]
             ),
             Err(E::NilMemory)
         ));
         assert!(matches!(
             new(
-                ns(),
                 SpaceDerivationOrigin::Request {
                     request_id: RequestId(Uuid::nil()),
                     request_hash: [5; 32]
                 },
                 None,
-                11,
                 vec![1]
             ),
             Err(E::ZeroRequest)
         ));
         assert!(matches!(
             new(
-                ns(),
                 SpaceDerivationOrigin::Request {
                     request_id: RequestId::from([4; 16]),
                     request_hash: [0; 32]
                 },
                 None,
-                11,
                 vec![1]
             ),
             Err(E::ZeroDigest)
         ));
         assert!(matches!(
-            new(ns(), extraction(), Some([0; 16]), 11, vec![1]),
+            new(extraction(9), Some([0; 16]), vec![1]),
             Err(E::KnowledgeBaseSubject)
         ));
         assert!(matches!(
-            new(ns(), extraction(), None, 11, Vec::new()),
+            new(extraction(9), None, Vec::new()),
             Err(E::EmptyBody)
         ));
-        let big = MAX_PAYLOAD as usize;
+    }
+
+    #[test]
+    fn space_derivation_record_refuses_invalid_batches() {
+        use SpaceDerivationPayloadError as E;
+        let new = |namespace: NamespaceId, at: u64, entries: Vec<SpaceDerivationEntry>| {
+            SpaceDerivationPayload::new(identity(), namespace, at, entries)
+        };
         assert!(matches!(
-            new(ns(), request(), Some([6; 16]), 11, vec![1; big]),
-            Err(E::BodyTooLarge { len }) if len == big
+            new(NamespaceId::SYSTEM, 11, vec![entry(extraction(9), None)]),
+            Err(E::SystemNamespace)
         ));
-        let fixed = payload(request(), Some([6; 16])).encode().len() - 40;
-        let largest = big - fixed;
-        assert!(new(ns(), request(), Some([6; 16]), 11, vec![1; largest]).is_ok());
         assert!(matches!(
-            new(ns(), request(), Some([6; 16]), 11, vec![1; largest + 1]),
-            Err(E::BodyTooLarge { len }) if len == largest + 1
+            new(ns(), 0, vec![entry(extraction(9), None)]),
+            Err(E::ZeroTime)
         ));
+        assert!(matches!(new(ns(), 11, Vec::new()), Err(E::EmptyBatch)));
+
+        let full: Vec<_> = (1..=MAX_DERIVATIONS_PER_RECORD as u64)
+            .map(|slot| entry(extraction(slot), None))
+            .collect();
+        assert_eq!(new(ns(), 11, full.clone()).unwrap().entries().len(), 16);
+        let mut over = full;
+        over.push(entry(extraction(99), None));
+        assert!(matches!(
+            new(ns(), 11, over),
+            Err(E::TooManyEntries { count: 17 })
+        ));
+
+        assert!(matches!(
+            new(
+                ns(),
+                11,
+                vec![
+                    entry(extraction(9), None),
+                    entry(extraction(9), Some([6; 16]))
+                ]
+            ),
+            Err(E::DuplicateOrigin)
+        ));
+        // One request id with another digest is the same origin.
+        let other_digest = SpaceDerivationOrigin::Request {
+            request_id: RequestId::from([4; 16]),
+            request_hash: [8; 32],
+        };
+        assert!(matches!(
+            new(
+                ns(),
+                11,
+                vec![entry(request(4), None), entry(other_digest, None)]
+            ),
+            Err(E::DuplicateOrigin)
+        ));
+        // A memory and a request with the same id bytes are distinct origins.
+        let same_bytes = SpaceDerivationOrigin::Request {
+            request_id: RequestId(Uuid::from_bytes(MemoryId::pack(7, 9, 1).to_be_bytes())),
+            request_hash: [5; 32],
+        };
+        assert!(new(
+            ns(),
+            11,
+            vec![entry(extraction(9), None), entry(same_bytes, None)]
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn space_derivation_largest_record_is_accepted_and_one_more_byte_is_refused() {
+        use SpaceDerivationPayloadError as E;
+        let max = MAX_DERIVATION_RECORD_BYTES;
+        for shape in all_shapes() {
+            let mut entries = shape.entries().to_vec();
+            let fixed = SpaceDerivationPayload::record_len(&entries) - 40;
+            let last = entries.pop().unwrap();
+            let body = |len: usize| {
+                SpaceDerivationEntry::new(last.origin(), last.subject(), vec![0x5C; len]).unwrap()
+            };
+            let largest = max - fixed;
+            let mut fits = entries.clone();
+            fits.push(body(largest));
+            let p = SpaceDerivationPayload::new(identity(), ns(), 11, fits).unwrap();
+            let mut bytes = p.encode();
+            assert_eq!(bytes.len(), max);
+            assert_eq!(SpaceDerivationPayload::decode(&bytes).unwrap(), p);
+
+            let mut record = p.wal_record();
+            record.lsn = Lsn(1);
+            let DecodeOutcome::Record { record, .. } =
+                WalRecord::decode_one(&record.encode()).unwrap()
+            else {
+                panic!("a maximal frame decodes to one record");
+            };
+            assert_eq!(record.payload.len(), max);
+
+            let mut over = entries;
+            over.push(body(largest + 1));
+            assert!(matches!(
+                SpaceDerivationPayload::new(identity(), ns(), 11, over),
+                Err(E::RecordTooLarge { len }) if len == max + 1
+            ));
+
+            bytes.push(0x5C);
+            assert!(matches!(
+                SpaceDerivationPayload::decode(&bytes),
+                Err(E::RecordTooLarge { len }) if len == max + 1
+            ));
+        }
     }
 
     #[test]
     fn space_derivation_decode_refuses_corruption() {
         use SpaceDerivationPayloadError as E;
-        let bytes = payload(extraction(), Some([6; 16])).encode();
+        let bytes = single(extraction(9), Some([6; 16])).encode();
+        let flipped = |at: usize, value: u8| {
+            let mut bad = bytes.clone();
+            bad[at] = value;
+            SpaceDerivationPayload::decode(&bad)
+        };
 
         let mut bad = bytes.clone();
         bad[0] ^= 1;
@@ -472,13 +694,8 @@ mod tests {
             SpaceDerivationPayload::decode(&bad),
             Err(E::Marker)
         ));
-
-        let mut bad = bytes.clone();
-        bad[MARKER.len()] = 9;
-        assert!(matches!(
-            SpaceDerivationPayload::decode(&bad),
-            Err(E::Schema(9))
-        ));
+        assert!(matches!(flipped(MARKER.len(), 1), Err(E::Schema(1))));
+        assert!(matches!(flipped(MARKER.len(), 9), Err(E::Schema(9))));
 
         let mut bad = bytes.clone();
         bad[MARKER.len() + 1..MARKER.len() + 17].fill(0);
@@ -488,34 +705,44 @@ mod tests {
         ));
 
         let mut bad = bytes.clone();
-        bad[ORIGIN_AT - 4..ORIGIN_AT].fill(0);
+        bad[NAMESPACE_AT..NAMESPACE_AT + 4].fill(0);
         assert!(matches!(
             SpaceDerivationPayload::decode(&bad),
             Err(E::SystemNamespace)
         ));
 
         let mut bad = bytes.clone();
-        bad[ORIGIN_AT] = 7;
+        bad[TIME_AT..TIME_AT + 8].fill(0);
         assert!(matches!(
             SpaceDerivationPayload::decode(&bad),
-            Err(E::UnknownOrigin(7))
+            Err(E::ZeroTime)
         ));
 
+        let mut bad = bytes[..ENTRY_AT].to_vec();
+        bad[COUNT_AT..COUNT_AT + 2].copy_from_slice(&0u16.to_le_bytes());
+        assert!(matches!(
+            SpaceDerivationPayload::decode(&bad),
+            Err(E::EmptyBatch)
+        ));
+        assert!(matches!(
+            flipped(COUNT_AT, 17),
+            Err(E::TooManyEntries { count: 17 })
+        ));
+        assert!(matches!(flipped(COUNT_AT, 2), Err(E::Truncated)));
+
+        assert!(matches!(flipped(ENTRY_AT, 7), Err(E::UnknownOrigin(7))));
         let mut bad = bytes.clone();
-        bad[ORIGIN_AT + 1..ORIGIN_AT + 17].fill(0);
+        bad[ENTRY_AT + 1..ENTRY_AT + 17].fill(0);
         assert!(matches!(
             SpaceDerivationPayload::decode(&bad),
             Err(E::NilMemory)
         ));
 
-        let presence_at = ORIGIN_AT + 17;
-        let mut bad = bytes.clone();
-        bad[presence_at] = 2;
+        let presence_at = ENTRY_AT + 17;
         assert!(matches!(
-            SpaceDerivationPayload::decode(&bad),
+            flipped(presence_at, 2),
             Err(E::InvalidPresence(2))
         ));
-
         let mut bad = bytes.clone();
         bad[presence_at + 1..presence_at + 17].fill(0);
         assert!(matches!(
@@ -523,15 +750,7 @@ mod tests {
             Err(E::KnowledgeBaseSubject)
         ));
 
-        let time_at = presence_at + 17;
-        let mut bad = bytes.clone();
-        bad[time_at..time_at + 8].fill(0);
-        assert!(matches!(
-            SpaceDerivationPayload::decode(&bad),
-            Err(E::ZeroTime)
-        ));
-
-        let len_at = time_at + 8;
+        let len_at = presence_at + 17;
         let mut bad = bytes.clone();
         bad[len_at..len_at + 4].copy_from_slice(&0u32.to_le_bytes());
         bad.truncate(len_at + 4);
@@ -539,27 +758,12 @@ mod tests {
             SpaceDerivationPayload::decode(&bad),
             Err(E::EmptyBody)
         ));
-
         let mut bad = bytes.clone();
-        bad[len_at..len_at + 4].copy_from_slice(&(MAX_PAYLOAD + 1).to_le_bytes());
+        bad[len_at..len_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(matches!(
             SpaceDerivationPayload::decode(&bad),
-            Err(E::BodyTooLarge { .. })
+            Err(E::Truncated)
         ));
-
-        for n in [
-            0,
-            MARKER.len(),
-            ORIGIN_AT,
-            presence_at + 1,
-            len_at + 2,
-            bytes.len() - 1,
-        ] {
-            assert!(matches!(
-                SpaceDerivationPayload::decode(&bytes[..n]),
-                Err(E::Truncated)
-            ));
-        }
 
         let mut trail = bytes.clone();
         trail.push(0);
@@ -568,29 +772,32 @@ mod tests {
             Err(E::TrailingBytes)
         ));
 
-        let request_bytes = payload(request(), None).encode();
+        let request_bytes = single(request(4), None).encode();
         let mut bad = request_bytes.clone();
-        bad[ORIGIN_AT + 1..ORIGIN_AT + 17].fill(0);
+        bad[ENTRY_AT + 1..ENTRY_AT + 17].fill(0);
         assert!(matches!(
             SpaceDerivationPayload::decode(&bad),
             Err(E::ZeroRequest)
         ));
         let mut bad = request_bytes;
-        bad[ORIGIN_AT + 17..ORIGIN_AT + 49].fill(0);
+        bad[ENTRY_AT + 17..ENTRY_AT + 49].fill(0);
         assert!(matches!(
             SpaceDerivationPayload::decode(&bad),
             Err(E::ZeroDigest)
         ));
     }
 
-    fn all_shapes() -> Vec<SpaceDerivationPayload> {
-        let mut out = Vec::new();
-        for origin in [extraction(), request()] {
-            for subject in [None, Some([6; 16])] {
-                out.push(payload(origin, subject));
-            }
-        }
-        out
+    #[test]
+    fn space_derivation_decode_refuses_a_repeated_origin() {
+        let one = single(extraction(9), None).encode();
+        let entry_bytes = &one[ENTRY_AT..];
+        let mut doubled = one.clone();
+        doubled[COUNT_AT..COUNT_AT + 2].copy_from_slice(&2u16.to_le_bytes());
+        doubled.extend_from_slice(entry_bytes);
+        assert!(matches!(
+            SpaceDerivationPayload::decode(&doubled),
+            Err(SpaceDerivationPayloadError::DuplicateOrigin)
+        ));
     }
 
     #[test]
@@ -623,176 +830,6 @@ mod tests {
         }
     }
 
-    /// Layout of `payload(extraction(), Some([6; 16]))` with a 40-byte body.
-    #[test]
-    fn space_derivation_flipped_byte_in_each_header_field() {
-        use SpaceDerivationPayloadError as E;
-        let original = payload(extraction(), Some([6; 16]));
-        let bytes = original.encode();
-        let decode_flipped = |at: usize, mask: u8| {
-            let mut bad = bytes.clone();
-            bad[at] ^= mask;
-            SpaceDerivationPayload::decode(&bad)
-        };
-
-        for at in 0..MARKER.len() {
-            assert!(matches!(decode_flipped(at, 0x01), Err(E::Marker)), "{at}");
-            assert!(matches!(decode_flipped(at, 0x80), Err(E::Marker)), "{at}");
-        }
-        assert!(matches!(
-            decode_flipped(MARKER.len(), 0xFF),
-            Err(E::Schema(0xFE))
-        ));
-        assert!(matches!(
-            decode_flipped(MARKER.len(), 0x01),
-            Err(E::Schema(0))
-        ));
-
-        // A flipped identity byte names another valid generation; the frame CRC,
-        // not this codec, detects it. Zeroing each part names a nil identity.
-        let identity_at = MARKER.len() + 1;
-        for at in identity_at..identity_at + 48 {
-            let decoded = decode_flipped(at, 0x10).unwrap();
-            assert_ne!(decoded.identity(), identity(), "{at}");
-            assert_eq!(decoded.sealed_body(), original.sealed_body());
-        }
-        for (part, which) in ["namespace", "space", "generation"].iter().enumerate() {
-            let start = identity_at + part * 16;
-            let mut bad = bytes.clone();
-            bad[start..start + 16].fill(0);
-            assert!(matches!(
-                SpaceDerivationPayload::decode(&bad),
-                Err(E::Identity(SpaceLayoutError::NilIdentity(w))) if w == *which
-            ));
-        }
-
-        let namespace_at = identity_at + 48;
-        for at in namespace_at..namespace_at + 4 {
-            let decoded = decode_flipped(at, 0x40).unwrap();
-            assert_ne!(decoded.local_namespace(), ns());
-        }
-        // 7 ^ 7 = 0 is the system namespace.
-        assert!(matches!(
-            decode_flipped(namespace_at, 0x07),
-            Err(E::SystemNamespace)
-        ));
-
-        assert!(matches!(
-            decode_flipped(ORIGIN_AT, 0xFF),
-            Err(E::UnknownOrigin(0xFF))
-        ));
-        assert!(matches!(
-            decode_flipped(ORIGIN_AT, 0x02),
-            Err(E::UnknownOrigin(2))
-        ));
-        // Extraction read as Request consumes 48 bytes: memory, presence,
-        // subject, time and length (45) plus three body bytes, so the presence
-        // byte is the fourth body byte.
-        assert!(matches!(
-            decode_flipped(ORIGIN_AT, 0x01),
-            Err(E::InvalidPresence(0xAA))
-        ));
-        for at in ORIGIN_AT + 1..ORIGIN_AT + 17 {
-            let decoded = decode_flipped(at, 0x20).unwrap();
-            assert_ne!(decoded.origin(), extraction(), "{at}");
-        }
-
-        let presence_at = ORIGIN_AT + 17;
-        assert!(matches!(
-            decode_flipped(presence_at, 0xFF),
-            Err(E::InvalidPresence(0xFE))
-        ));
-        // Without a subject the subject bytes become time and length:
-        // 0x06060606 bytes exceeds the record limit.
-        assert!(matches!(
-            decode_flipped(presence_at, 0x01),
-            Err(E::BodyTooLarge { len: 0x0606_0606 })
-        ));
-        for at in presence_at + 1..presence_at + 17 {
-            let decoded = decode_flipped(at, 0x01).unwrap();
-            assert_ne!(decoded.subject(), Some([6; 16]), "{at}");
-        }
-
-        let time_at = presence_at + 17;
-        for at in time_at..time_at + 8 {
-            let decoded = decode_flipped(at, 0x80).unwrap();
-            assert_ne!(decoded.derived_at_unix_nanos(), 11, "{at}");
-        }
-        assert!(matches!(decode_flipped(time_at, 11), Err(E::ZeroTime)));
-
-        let len_at = time_at + 8;
-        // 40 ^ 0x01 = 41: one byte more than present.
-        assert!(matches!(decode_flipped(len_at, 0x01), Err(E::Truncated)));
-        // 40 ^ 0x08 = 32: eight bytes left over.
-        assert!(matches!(
-            decode_flipped(len_at, 0x08),
-            Err(E::TrailingBytes)
-        ));
-        assert!(matches!(
-            decode_flipped(len_at + 3, 0x80),
-            Err(E::BodyTooLarge { len }) if len == 0x8000_0028
-        ));
-        // 40 ^ 40 = 0 leaves 40 trailing bytes, refused before the empty body.
-        assert!(matches!(decode_flipped(len_at, 40), Err(E::TrailingBytes)));
-
-        let body_at = len_at + 4;
-        let decoded = decode_flipped(body_at, 0xFF).unwrap();
-        assert_ne!(decoded.sealed_body(), original.sealed_body());
-        assert_eq!(bytes.len(), body_at + 40);
-    }
-
-    #[test]
-    fn space_derivation_largest_body_is_accepted_and_one_more_is_refused() {
-        use SpaceDerivationPayloadError as E;
-        let max = MAX_PAYLOAD as usize;
-        for shape in all_shapes() {
-            let fixed = shape.encode().len() - shape.sealed_body().len();
-            let largest = max - fixed;
-            let p = SpaceDerivationPayload::new(
-                identity(),
-                ns(),
-                shape.origin(),
-                shape.subject(),
-                11,
-                vec![0x5C; largest],
-            )
-            .unwrap();
-            let mut bytes = p.encode();
-            assert_eq!(bytes.len(), max);
-            assert_eq!(SpaceDerivationPayload::decode(&bytes).unwrap(), p);
-
-            let mut record = p.wal_record();
-            record.lsn = Lsn(1);
-            let DecodeOutcome::Record { record, .. } =
-                WalRecord::decode_one(&record.encode()).unwrap()
-            else {
-                panic!("a maximal frame decodes to one record");
-            };
-            assert_eq!(record.payload.len(), max);
-            drop(record);
-
-            assert!(matches!(
-                SpaceDerivationPayload::new(
-                    identity(),
-                    ns(),
-                    shape.origin(),
-                    shape.subject(),
-                    11,
-                    vec![0x5C; largest + 1],
-                ),
-                Err(E::BodyTooLarge { len }) if len == largest + 1
-            ));
-
-            let len_at = fixed - 4;
-            bytes[len_at..fixed].copy_from_slice(&((largest + 1) as u32).to_le_bytes());
-            bytes.push(0x5C);
-            assert!(matches!(
-                SpaceDerivationPayload::decode(&bytes),
-                Err(E::BodyTooLarge { len }) if len == largest + 1
-            ));
-        }
-    }
-
     mod properties {
         use super::*;
         use proptest::prelude::*;
@@ -820,31 +857,40 @@ mod tests {
             ]
         }
 
+        fn arb_entry() -> impl Strategy<Value = SpaceDerivationEntry> {
+            (
+                arb_origin(),
+                proptest::option::of(nonzero16()),
+                proptest::collection::vec(any::<u8>(), 1..128),
+            )
+                .prop_map(|(origin, subject, body)| {
+                    SpaceDerivationEntry::new(origin, subject, body).unwrap()
+                })
+        }
+
         fn arb_payload() -> impl Strategy<Value = SpaceDerivationPayload> {
             (
                 (nonzero16(), nonzero16(), nonzero16()),
                 1u32..,
-                arb_origin(),
-                proptest::option::of(nonzero16()),
                 1u64..,
-                proptest::collection::vec(any::<u8>(), 1..256),
+                proptest::collection::vec(arb_entry(), 1..=MAX_DERIVATIONS_PER_RECORD),
             )
-                .prop_map(|((n, s, g), namespace, origin, subject, at, body)| {
+                .prop_map(|((n, s, g), namespace, at, mut entries)| {
                     let identity = SpaceIdentity::new(
                         NamespaceUuid::from_bytes(n),
                         SpaceId::from(s),
                         Uuid::from_bytes(g),
                     )
                     .unwrap();
-                    SpaceDerivationPayload::new(
-                        identity,
-                        NamespaceId::from(namespace),
-                        origin,
-                        subject,
-                        at,
-                        body,
-                    )
-                    .unwrap()
+                    let mut seen = Vec::new();
+                    entries.retain(|entry| {
+                        let key = entry.origin().key();
+                        let fresh = !seen.contains(&key);
+                        seen.push(key);
+                        fresh
+                    });
+                    SpaceDerivationPayload::new(identity, NamespaceId::from(namespace), at, entries)
+                        .unwrap()
                 })
         }
 

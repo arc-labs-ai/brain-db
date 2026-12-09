@@ -39,8 +39,8 @@ use brain_core::{
 use brain_core::{EdgeKindRef, MemoryId, NodeRef, RelationId};
 use redb::{ReadableTable, WriteTransaction};
 
+use crate::evidence_reclaim::rescore_after_evidence_removal;
 use crate::relation::ops::{relation_tombstone, RelationOpError};
-use crate::statement::evidence::rescore_after_evidence_removal;
 use crate::statement::{
     add_to_predicate_index, flip_by_subject_to_current, rekey_predicate_index, StatementOpError,
 };

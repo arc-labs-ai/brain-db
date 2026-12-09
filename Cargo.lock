@@ -628,6 +628,7 @@ dependencies = [
  "http",
  "http-body-util",
  "hyper",
+ "libc",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry-semantic-conventions",

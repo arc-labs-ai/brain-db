@@ -15,9 +15,9 @@ use brain_protocol::envelope::request::{
 };
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
-    ActAs, EvidenceRefWire, Frame, MemoryListDirWire, MemoryListItem, MemoryListRequest,
-    MemoryListResponseFrame, MemoryListSortWire, MemoryListTimeAxisWire, StatementCreateRequest,
-    StatementKindWire, StatementObjectWire, StatementValueWire,
+    ActAs, EntityCreateRequest, EvidenceRefWire, Frame, MemoryListDirWire, MemoryListItem,
+    MemoryListRequest, MemoryListResponseFrame, MemoryListSortWire, MemoryListTimeAxisWire,
+    StatementCreateRequest, StatementKindWire, StatementObjectWire, StatementValueWire,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -33,6 +33,8 @@ const NAMESPACE: &str = "tenant_memory_list";
 const TARGET: &str = "space-target";
 const SIBLING: &str = "space-sibling";
 const UNCREATED: &str = "space-uncreated";
+/// The built-in Person entity type.
+const PERSON: u32 = 1;
 
 async fn read_one_frame(stream: &mut TcpStream) -> Frame {
     let mut header = [0u8; brain_protocol::HEADER_SIZE];
@@ -182,6 +184,27 @@ async fn encode(client: &mut TcpStream, stream_id: u32, space: &str, text: &str)
             response.memory_id
         }
         (opcode, body) => panic!("ENCODE failed: opcode={opcode} body={body:?}"),
+    }
+}
+
+/// Creates the claim subject in the connection's space and returns its id.
+async fn create_subject(client: &mut TcpStream, stream_id: u32) -> [u8; 16] {
+    let request = RequestBody::EntityCreate(EntityCreateRequest {
+        entity_type_id: PERSON,
+        canonical_name: "priya".into(),
+        aliases: Vec::new(),
+        attributes_blob: Vec::new(),
+        session_id: 0,
+        request_id: *uuid::Uuid::now_v7().as_bytes(),
+        act_as: None,
+    });
+    match round_trip(client, stream_id, request).await {
+        (opcode, ResponseBody::EntityCreate(created))
+            if opcode == Opcode::EntityCreateResp.as_u16() =>
+        {
+            created.entity_id
+        }
+        (opcode, body) => panic!("ENTITY_CREATE failed: opcode={opcode} body={body:?}"),
     }
 }
 
@@ -355,12 +378,13 @@ async fn memory_list_counts_the_generation_claims_of_each_memory() {
         &server.mint(NAMESPACE, space_id(TARGET), bits::FULL),
     )
     .await;
+    let subject = create_subject(&mut owner, 1).await;
     let (opcode, body) = round_trip(
         &mut owner,
-        1,
+        3,
         RequestBody::StatementCreate(StatementCreateRequest {
             kind: StatementKindWire::Fact,
-            subject: [0x31; 16],
+            subject,
             predicate: "facts:likes".into(),
             object: StatementObjectWire::Value(StatementValueWire::Text("tea".into())),
             confidence: 0.8,

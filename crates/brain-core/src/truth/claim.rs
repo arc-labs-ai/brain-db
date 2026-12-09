@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::nodes::statement::SubjectRef;
 
-/// Provenance of a claim, ordered: a higher tier wins a resolution outright.
+/// Provenance of a claim, ordered. A higher tier wins outright among claims
+/// competing for one value: the values of a single-valued cell, or one object
+/// named twice in any cell. Claims naming different objects of a multi-valued
+/// cell coexist whatever their tiers.
 ///
 /// A writer may lower its own tier, never raise it, so the ceiling is computed
 /// from the credential rather than accepted from the caller. A derived claim

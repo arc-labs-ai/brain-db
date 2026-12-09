@@ -449,7 +449,7 @@ async fn live_tantivy_rebuild_preserves_data_and_resumes_indexing() {
 
     // 2. Live rebuild of the lexical indexes on shard 0.
     server.handles[0]
-        .rebuild_index(shard::rebuild::RebuildTarget::TantivyMemory)
+        .rebuild_index(shard::RebuildTarget::TantivyMemory)
         .await
         .expect("live tantivy rebuild succeeds");
 

@@ -4,7 +4,9 @@
 //! Supersede(Relation).
 
 use brain_core::{Relation, RelationId};
-use brain_metadata::entity::{ops::EntityOpError, trigram::TrigramOpError};
+use brain_metadata::entity::{
+    duplicates::MergeProposalError, ops::EntityOpError, trigram::TrigramOpError,
+};
 use brain_metadata::relation::ops::{
     relation_create, relation_supersede, relation_tombstone, RelationOpError,
 };
@@ -109,7 +111,8 @@ fn relation_op_err(ctx: &'static str, e: RelationOpError) -> ApplyError {
         | E::EntityOp(
             EntityOpError::Storage(ref e)
             | EntityOpError::TrigramOp(TrigramOpError::Storage(ref e))
-            | EntityOpError::MentionStorage(MentionStorageError::Storage(ref e)),
+            | EntityOpError::MentionStorage(MentionStorageError::Storage(ref e))
+            | EntityOpError::MergeProposal(MergeProposalError::Storage(ref e)),
         ) => ApplyError::Storage {
             fault: e.storage_fault(),
             detail,
@@ -120,7 +123,8 @@ fn relation_op_err(ctx: &'static str, e: RelationOpError) -> ApplyError {
         | E::EntityOp(
             EntityOpError::Table(ref e)
             | EntityOpError::TrigramOp(TrigramOpError::Table(ref e))
-            | EntityOpError::MentionStorage(MentionStorageError::Table(ref e)),
+            | EntityOpError::MentionStorage(MentionStorageError::Table(ref e))
+            | EntityOpError::MergeProposal(MergeProposalError::Table(ref e)),
         ) => ApplyError::Storage {
             fault: e.storage_fault(),
             detail,
@@ -154,7 +158,8 @@ fn relation_op_err(ctx: &'static str, e: RelationOpError) -> ApplyError {
             EntityOpError::Key(_)
             | EntityOpError::MergeRedirectCycle(_)
             | EntityOpError::MentionStorage(_)
-            | EntityOpError::MentionIndexCorrupt,
+            | EntityOpError::MentionIndexCorrupt
+            | EntityOpError::MergeProposal(MergeProposalError::UnknownRule(_)),
         ) => ApplyError::Invariant(detail),
     }
 }

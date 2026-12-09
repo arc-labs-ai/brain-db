@@ -65,7 +65,7 @@
 //!   can only be given by a caller naming that id — and no application
 //!   string derives it;
 //! - a knowledge-space relation writes no by-subject index row at all, so
-//!   [`relations_asserted_by`] never names it and the sweep that
+//!   [`crate::relations_asserted_by`] never names it and the sweep that
 //!   unnames a surviving relation never sees it.
 //!
 //! Naming that subject is therefore **refused** rather than swept
@@ -175,12 +175,15 @@
 //! outside every key in the tree, and the receipt
 //! ([`crate::erasure_receipt`]) is where that limit travels.
 
+use std::num::NonZeroUsize;
+
 use brain_crypto::{LogSigner, WriteOnceReplica};
 use redb::WriteTransaction;
 
 use super::keys::{KeystoreEntityKeys, SubjectDestruction};
-use super::lifecycle::{entity_erase_subject_phase1, relations_asserted_by, ErasureReport};
-use super::ops::{memory_mention_keys, subject_mention_key_page, EntityOpError};
+use super::lifecycle::{entity_erase_subject_step, ErasureReport};
+use super::ops::EntityOpError;
+use super::wtxn_rows::memory_mention_keys;
 use crate::db::MetadataDb;
 use crate::legal_hold::{LegalHold, LegalHoldError};
 use crate::tables::entity_mention::{SubjectId, SubjectKeyState};
@@ -455,6 +458,49 @@ pub fn subject_erase_phase1_live_store(
     scope: RowScope,
     subject: SubjectId,
 ) -> Result<LiveStoreReport, Phase1Error> {
+    match subject_erase_live_store_step(wtxn, aids, keys, scope, subject, NonZeroUsize::MAX)? {
+        LiveStoreSweep::More(report) | LiveStoreSweep::Done(report) => Ok(report),
+    }
+}
+
+/// One bounded step of the live-store half of phase 1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveStoreSweep {
+    /// The step spent its limit and more of the subject's rows remain.
+    More(LiveStoreReport),
+    /// No row of the scope names the subject any more.
+    Done(LiveStoreReport),
+}
+
+impl LiveStoreSweep {
+    #[must_use]
+    pub fn report(&self) -> &LiveStoreReport {
+        match self {
+            Self::More(report) | Self::Done(report) => report,
+        }
+    }
+}
+
+/// The live-store half of phase 1, changing at most `limit` rows that name
+/// the subject: relation attributions and mentions first, then dedup
+/// entries, memory rows and statements, in that order. Citation records and
+/// retrieval aids go with the memories this step erased.
+///
+/// Each step selects from the state it runs against, so repeating steps
+/// until [`LiveStoreSweep::Done`] reaches the state
+/// [`subject_erase_phase1_live_store`] reaches in one call, and a step after
+/// that changes nothing. Each report counts only its own step.
+///
+/// # Errors
+/// As [`subject_erase_phase1_live_store`].
+pub fn subject_erase_live_store_step(
+    wtxn: &WriteTransaction,
+    aids: Option<&crate::AidsCache>,
+    keys: &dyn crate::EntityKeys,
+    scope: RowScope,
+    subject: SubjectId,
+    limit: NonZeroUsize,
+) -> Result<LiveStoreSweep, Phase1Error> {
     if subject.is_knowledge_base() {
         return Err(Phase1Error::KnowledgeBaseSubject);
     }
@@ -464,46 +510,64 @@ pub fn subject_erase_phase1_live_store(
         SubjectKeyState::Unknown => return Err(Phase1Error::NoDestructionRecord),
     }
 
-    // Read before anything is removed: the entity half deletes the index
-    // rows both of these are enumerated from.
-    let memories = subject_memories(wtxn, scope, subject)?;
-    let attributed = relations_asserted_by(wtxn, scope, subject)?;
-
-    let entity = entity_erase_subject_phase1(wtxn, keys, scope, subject)?;
-
-    let mut report = LiveStoreReport {
-        entity,
-        ..LiveStoreReport::default()
-    };
-    for relation in attributed {
-        let (unattributed, properties) = unname_surviving_relation(wtxn, relation, subject)?;
+    let graph = entity_erase_subject_step(wtxn, keys, scope, subject, limit)?;
+    let mut budget = limit.get() - graph.changed();
+    let mut report = LiveStoreReport::default();
+    for relation in graph.surviving() {
+        let (unattributed, properties) = unname_surviving_relation(wtxn, *relation, subject)?;
         report.rows_unattributed += usize::from(unattributed);
         report.properties_dropped += usize::from(properties);
     }
     let mut erased: Vec<MemoryId> = Vec::new();
-    for memory in memories {
+    for memory in graph.cited() {
         // Every mention of this memory was the erased subject's: the
         // entity graph attributed it to nobody else, so what is left of
         // it here is a record about one subject.
-        if memory_mention_keys(wtxn, scope, memory)?.is_empty() {
-            report.citations_dropped += drop_citation_records(wtxn, scope, memory)?;
-            erased.push(memory);
+        if memory_mention_keys(wtxn, scope, *memory)?.is_empty() {
+            report.citations_dropped += drop_citation_records(wtxn, scope, *memory)?;
+            erased.push(*memory);
         }
     }
-    report.dedup_entries_dropped += drop_dedup_entries(wtxn, scope, subject)?;
-    let unnamed = unname_subject_memory_rows(wtxn, scope, subject)?;
-    report.memories_unnamed += unnamed.len();
-    // A memory has exactly one subject, so its aids are not shared with
-    // surviving subjects. Drop aids for every memory filed under this
-    // subject, including those with no mentions, as well as the memories
-    // reached through this subject's mentions alone.
-    erased.extend(unnamed);
+    let mut more = graph.more();
+    report.entity = graph.into_report();
+    if !more {
+        let dropped = drop_dedup_entries(wtxn, scope, subject, budget)?;
+        report.dedup_entries_dropped += dropped.changed;
+        budget -= dropped.changed;
+        more = dropped.more;
+    }
+    if !more {
+        let unnamed = unname_subject_memory_rows(wtxn, scope, subject, budget)?;
+        report.memories_unnamed += unnamed.changed.len();
+        budget -= unnamed.changed.len();
+        more = unnamed.more;
+        // A memory has exactly one subject, so its aids are not shared with
+        // surviving subjects. Drop aids for every memory filed under this
+        // subject, including those with no mentions, as well as the
+        // memories reached through this subject's mentions alone.
+        erased.extend(unnamed.changed);
+    }
+    if !more {
+        let unnamed = unname_subject_statements(wtxn, scope, subject, budget)?;
+        report.statements_unnamed += unnamed.changed;
+        more = unnamed.more;
+    }
     erased.sort_unstable();
     erased.dedup();
-    report.statements_unnamed += unname_subject_statements(wtxn, scope, subject)?;
     report.aids_dropped += drop_aids(aids, &erased)?;
     report.affected_memory_ids = erased;
-    Ok(report)
+    Ok(if more {
+        LiveStoreSweep::More(report)
+    } else {
+        LiveStoreSweep::Done(report)
+    })
+}
+
+/// How many rows one bounded pass changed, and whether rows it did not
+/// reach remain.
+struct Bounded<T> {
+    changed: T,
+    more: bool,
 }
 
 /// Drop every retrieval aid belonging to `memories`, in the aid cache's own
@@ -537,30 +601,6 @@ fn drop_aids(aids: Option<&crate::AidsCache>, memories: &[MemoryId]) -> Result<u
     wtxn.commit()
         .map_err(|e| Phase1Error::Aids(format!("commit: {e}")))?;
     Ok(dropped)
-}
-
-/// The memories this subject's mentions came from, deduplicated.
-fn subject_memories(
-    wtxn: &WriteTransaction,
-    scope: RowScope,
-    subject: SubjectId,
-) -> Result<Vec<MemoryId>, EntityOpError> {
-    let mut out: Vec<MemoryId> = Vec::new();
-    let mut after = None;
-    loop {
-        let (page, next) = subject_mention_key_page(wtxn, scope, subject, after)?;
-        if page.is_empty() {
-            break;
-        }
-        for (_, _, memory) in page {
-            if !out.contains(&memory) {
-                out.push(memory);
-            }
-        }
-        let Some(cursor) = next else { break };
-        after = Some(cursor);
-    }
-    Ok(out)
 }
 
 /// Overwrite the plaintext identifier columns of a relation row that
@@ -628,12 +668,14 @@ fn unname_surviving_relation(
 /// Ranges the space's own membership index and filters on the column:
 /// the cost is this space's memories, never another tenant's rows.
 /// Idempotent — a second pass finds no row naming the subject.
-/// Returns the ids of the rows unnamed, whose retrieval aids erasure reaches.
+/// Unnames at most `limit` rows and returns their ids, whose retrieval aids
+/// erasure reaches.
 fn unname_subject_memory_rows(
     wtxn: &WriteTransaction,
     scope: RowScope,
     subject: SubjectId,
-) -> Result<Vec<MemoryId>, EntityOpError> {
+    limit: usize,
+) -> Result<Bounded<Vec<MemoryId>>, EntityOpError> {
     let in_space: Vec<[u8; 16]> = {
         let t = wtxn.open_table(MEMORIES_BY_SCOPE_TABLE)?;
         let low = (scope.namespace_id, scope.space_id_bytes, [0u8; 16]);
@@ -647,6 +689,7 @@ fn unname_subject_memory_rows(
     };
 
     let held = subject.to_bytes();
+    let mut more = false;
     let doomed: Vec<([u8; 16], MemoryMetadata)> = {
         let t = wtxn.open_table(MEMORIES_TABLE)?;
         let mut found = Vec::new();
@@ -654,6 +697,10 @@ fn unname_subject_memory_rows(
             let Some(row) = t.get(&id)? else { continue };
             let row = row.value();
             if row.subject_bytes == Some(held) {
+                if found.len() == limit {
+                    more = true;
+                    break;
+                }
                 found.push((id, row));
             }
         }
@@ -676,7 +723,10 @@ fn unname_subject_memory_rows(
         t.insert(&id, &row)?;
         unnamed.push(MemoryId::from_be_bytes(id));
     }
-    Ok(unnamed)
+    Ok(Bounded {
+        changed: unnamed,
+        more,
+    })
 }
 
 /// Overwrite the plaintext `asserted_by` column of every statement row this
@@ -691,14 +741,16 @@ fn unname_subject_memory_rows(
 /// Scans the namespace store's statement rows and filters on the row's own
 /// `(namespace, space)` and column, because no index lists every statement of
 /// a space regardless of its currency: the cost is this namespace's
-/// statements per call. Idempotent — a second pass finds no row naming the
-/// subject.
+/// statements per call. Unnames at most `limit` rows. Idempotent — a second
+/// pass finds no row naming the subject.
 fn unname_subject_statements(
     wtxn: &WriteTransaction,
     scope: RowScope,
     subject: SubjectId,
-) -> Result<usize, EntityOpError> {
+    limit: usize,
+) -> Result<Bounded<usize>, EntityOpError> {
     let held = subject.to_bytes();
+    let mut more = false;
     let doomed: Vec<([u8; 16], StatementMetadata)> = {
         let t = wtxn.open_table(STATEMENTS_TABLE)?;
         let mut found = Vec::new();
@@ -709,6 +761,10 @@ fn unname_subject_statements(
                 && row.space_id_bytes == scope.space_id_bytes
                 && row.asserted_by_bytes == Some(held)
             {
+                if found.len() == limit {
+                    more = true;
+                    break;
+                }
                 found.push((k.value(), row));
             }
         }
@@ -722,7 +778,10 @@ fn unname_subject_statements(
         t.insert(&id, &row)?;
         unnamed += 1;
     }
-    Ok(unnamed)
+    Ok(Bounded {
+        changed: unnamed,
+        more,
+    })
 }
 
 /// Destroy this subject's content-dedup index entries and the MAC key they
@@ -740,6 +799,8 @@ fn unname_subject_statements(
 /// index rather than only the live one: a pre-erasure snapshot is left
 /// holding digests nothing can compute a probe against.
 ///
+/// Drops at most `limit` entries; the MAC key goes with the last of them.
+///
 /// The subjectless partition is left alone. No subject erasure can name the
 /// space-level payload key its digests are under, and a space purge is that
 /// class's remedy (**I4**).
@@ -747,14 +808,20 @@ fn drop_dedup_entries(
     wtxn: &WriteTransaction,
     scope: RowScope,
     subject: SubjectId,
-) -> Result<usize, EntityOpError> {
+    limit: usize,
+) -> Result<Bounded<usize>, EntityOpError> {
     let space = brain_core::SpaceId::from(scope.space_id_bytes);
     let (low, high) = partition_bounds(space, Some(subject));
 
+    let mut more = false;
     let doomed: Vec<[u8; 64]> = {
         let t = wtxn.open_table(FINGERPRINTS_TABLE)?;
         let mut found = Vec::new();
         for entry in t.range(low..=high)? {
+            if found.len() == limit {
+                more = true;
+                break;
+            }
             found.push(entry?.0.value());
         }
         found
@@ -768,11 +835,14 @@ fn drop_dedup_entries(
             }
         }
     }
-    {
+    if !more {
         let mut t = wtxn.open_table(DEDUP_MAC_KEYS_TABLE)?;
         let _ = t.remove(&dedup_mac_key_row(space, Some(subject)))?;
     }
-    Ok(dropped)
+    Ok(Bounded {
+        changed: dropped,
+        more,
+    })
 }
 
 /// Delete every forget-undo record about `memory`.
@@ -809,4 +879,167 @@ fn drop_citation_records(
         }
     }
     Ok(dropped)
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use brain_core::{EntityId, EntityType, SessionId};
+    use tempfile::TempDir;
+
+    use crate::tables::entity_mention::{InMemoryEntityKeys, KEY_LEN};
+    use crate::tables::fingerprint::{fingerprint_key, FingerprintEntry};
+    use crate::test_support::write_memory;
+    use crate::{entity_resolve_or_create, MentionWrite};
+
+    const AT: u64 = 1_700_000_000_000_000_000;
+    const ALICE: SubjectId = SubjectId::from_bytes([0x22; 16]);
+    const BOB: SubjectId = SubjectId::from_bytes([0x23; 16]);
+
+    fn scope() -> RowScope {
+        RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16])
+    }
+
+    fn mem(slot: u64) -> MemoryId {
+        MemoryId::pack(brain_core::NamespaceId::SYSTEM.raw(), slot, 1)
+    }
+
+    fn entity(byte: u8) -> EntityId {
+        EntityId::from_bytes([byte; 16])
+    }
+
+    /// Alice: memories 1..=3, each with a dedup entry, and four mentions
+    /// across three entities (two of "Priya Patel", "Zed" alone, "Acme"
+    /// shared with Bob's memory 10).
+    fn seeded(dir: &TempDir) -> (MetadataDb, InMemoryEntityKeys) {
+        let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+        let mut keys = InMemoryEntityKeys::new([7; KEY_LEN]);
+        keys.admit_subject(ALICE, [0x31; KEY_LEN]);
+        keys.admit_subject(BOB, [0x32; KEY_LEN]);
+        let txn = db.write_txn().unwrap();
+        for (slot, subject) in [(1, ALICE), (2, ALICE), (3, ALICE), (10, BOB)] {
+            write_memory(&txn, scope(), mem(slot)).unwrap();
+            let mut rows = txn.open_table(MEMORIES_TABLE).unwrap();
+            let mut row = rows.get(&mem(slot).to_be_bytes()).unwrap().unwrap().value();
+            row.subject_bytes = Some(subject.to_bytes());
+            row.content_hash = Some([slot as u8; 32]);
+            rows.insert(&mem(slot).to_be_bytes(), &row).unwrap();
+            txn.open_table(FINGERPRINTS_TABLE)
+                .unwrap()
+                .insert(
+                    fingerprint_key(scope().space(), Some(subject), &[slot as u8; 32]),
+                    FingerprintEntry::new(mem(slot), AT),
+                )
+                .unwrap();
+        }
+        for (id, subject, slot, name) in [
+            (0x41, ALICE, 1, "Priya Patel"),
+            (0x41, ALICE, 2, "Priya Patel"),
+            (0x42, ALICE, 3, "Acme"),
+            (0x42, BOB, 10, "Acme"),
+            (0x43, ALICE, 1, "Zed"),
+        ] {
+            let mention = MentionWrite::named(subject, SessionId(1), mem(slot), AT, name);
+            let got = entity_resolve_or_create(
+                &txn,
+                &keys,
+                scope(),
+                entity(id),
+                EntityType::PERSON_ID,
+                &mention,
+            )
+            .unwrap();
+            assert_eq!(got, entity(id));
+        }
+        txn.commit().unwrap();
+        keys.destroy_subject(ALICE);
+        (db, keys)
+    }
+
+    fn rows_changed(report: &LiveStoreReport) -> usize {
+        report.entity.mentions_removed
+            + report.dedup_entries_dropped
+            + report.memories_unnamed
+            + report.statements_unnamed
+    }
+
+    #[test]
+    fn live_store_steps_stay_within_their_limit_and_reach_the_unbounded_state() {
+        let (whole_dir, stepped_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let (whole_db, whole_keys) = seeded(&whole_dir);
+        let (stepped_db, stepped_keys) = seeded(&stepped_dir);
+
+        let txn = whole_db.write_txn().unwrap();
+        let whole =
+            subject_erase_phase1_live_store(&txn, None, &whole_keys, scope(), ALICE).unwrap();
+        txn.commit().unwrap();
+        assert_eq!(whole.entity.mentions_removed, 4);
+        assert_eq!(whole.entity.orphaned, [entity(0x41), entity(0x43)]);
+        assert_eq!(whole.entity.renamed, [entity(0x42)]);
+        assert_eq!(
+            (whole.dedup_entries_dropped, whole.memories_unnamed),
+            (3, 3)
+        );
+
+        let one = NonZeroUsize::new(1).unwrap();
+        let mut steps = Vec::new();
+        loop {
+            let txn = stepped_db.write_txn().unwrap();
+            let step =
+                subject_erase_live_store_step(&txn, None, &stepped_keys, scope(), ALICE, one)
+                    .unwrap();
+            txn.commit().unwrap();
+            let done = matches!(step, LiveStoreSweep::Done(_));
+            assert!(rows_changed(step.report()) <= 1, "{step:?}");
+            steps.push(step);
+            if done {
+                break;
+            }
+            assert!(steps.len() < 20, "the steps never finish");
+        }
+        assert_eq!(steps.len(), 10);
+        assert!(steps.iter().all(|s| rows_changed(s.report()) == 1));
+        let mut orphaned: Vec<EntityId> = steps
+            .iter()
+            .flat_map(|s| s.report().entity.orphaned.clone())
+            .collect();
+        orphaned.sort_unstable();
+        let renamed: Vec<EntityId> = steps
+            .iter()
+            .flat_map(|s| s.report().entity.renamed.clone())
+            .collect();
+        assert_eq!(orphaned, whole.entity.orphaned);
+        assert_eq!(renamed, whole.entity.renamed);
+        let mut affected: Vec<MemoryId> = steps
+            .iter()
+            .flat_map(|s| s.report().affected_memory_ids.clone())
+            .collect();
+        affected.sort_unstable();
+        affected.dedup();
+        assert_eq!(affected, whole.affected_memory_ids);
+
+        for (db, keys) in [(&whole_db, &whole_keys), (&stepped_db, &stepped_keys)] {
+            let txn = db.write_txn().unwrap();
+            let again = subject_erase_live_store_step(&txn, None, keys, scope(), ALICE, one);
+            assert!(matches!(again, Ok(LiveStoreSweep::Done(r)) if r.is_empty()));
+        }
+    }
+
+    #[test]
+    fn live_store_step_refuses_without_a_recorded_destruction() {
+        let dir = TempDir::new().unwrap();
+        let (db, mut keys) = seeded(&dir);
+        let one = NonZeroUsize::new(1).unwrap();
+        let txn = db.write_txn().unwrap();
+        assert!(matches!(
+            subject_erase_live_store_step(&txn, None, &keys, scope(), BOB, one),
+            Err(Phase1Error::KeyStillLive)
+        ));
+        keys.destroy_space();
+        let stranger = SubjectId::from_bytes([0x24; 16]);
+        assert!(matches!(
+            subject_erase_live_store_step(&txn, None, &keys, scope(), stranger, one),
+            Err(Phase1Error::NoDestructionRecord)
+        ));
+    }
 }

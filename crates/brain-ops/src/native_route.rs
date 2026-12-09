@@ -24,9 +24,10 @@ pub enum NativeRoute {
     /// A FORGET, LINK or UNLINK buffered in the caller's open transaction;
     /// TXN_COMMIT commits it to that transaction's generation.
     Transaction,
-    /// Namespace-wide state that belongs to no space (schema, extractors, the
-    /// space registry, capabilities, credentials), a connection-level frame,
-    /// or any request of a caller with no space.
+    /// Namespace-wide state that belongs to no space (extractors, the space
+    /// registry, credentials), a connection-level frame, or a request of a
+    /// caller with no space that only an exact space's owner would answer
+    /// otherwise (sessions, procedural claims, capabilities, schema changes).
     Namespace,
     /// No exact generation records or answers it.
     Refused(ExactSpaceRefusal),
@@ -56,18 +57,40 @@ impl NativeRoute {
                 Self::Owner
             }
         };
+        let exact_only = || {
+            if exact {
+                Self::Owner
+            } else {
+                Self::Namespace
+            }
+        };
         match body {
             RequestBody::Encode(_)
             | RequestBody::Recall(_)
             | RequestBody::MemoryInspect(_)
+            | RequestBody::MemoryFeedback(_)
             | RequestBody::QueryExplain(_)
             | RequestBody::SpaceCreate(_)
+            | RequestBody::SpaceDelete(_)
             | RequestBody::TxnBegin(_)
             | RequestBody::TxnCommit(_)
             | RequestBody::TxnAbort(_)
             | RequestBody::StatementCreate(_)
+            | RequestBody::StatementSupersede(_)
+            | RequestBody::StatementTombstone(_)
+            | RequestBody::StatementRetract(_)
+            | RequestBody::StatementVoid(_)
+            | RequestBody::StatementResolveConflict(_)
+            | RequestBody::StatementRetier(_)
             | RequestBody::EntityCreate(_)
+            | RequestBody::EntityUpdate(_)
+            | RequestBody::EntityRename(_)
+            | RequestBody::EntityMerge(_)
+            | RequestBody::EntityUnmerge(_)
+            | RequestBody::EntityTombstone(_)
             | RequestBody::RelationCreate(_)
+            | RequestBody::RelationSupersede(_)
+            | RequestBody::RelationTombstone(_)
             | RequestBody::MemoryList(_)
             | RequestBody::StatementGet(_)
             | RequestBody::StatementHistory(_)
@@ -79,7 +102,9 @@ impl NativeRoute {
             | RequestBody::RelationGet(_)
             | RequestBody::RelationListFrom(_)
             | RequestBody::RelationListTo(_)
-            | RequestBody::RelationTraverse(_) => Self::Owner,
+            | RequestBody::RelationTraverse(_)
+            | RequestBody::SchemaGet(_)
+            | RequestBody::SchemaList(_) => Self::Owner,
             RequestBody::Forget(request) => single(request.txn_id),
             RequestBody::Link(request) => single(request.txn_id),
             RequestBody::Unlink(request) => single(request.txn_id),
@@ -90,36 +115,14 @@ impl NativeRoute {
                     Self::Owner
                 }
             }
-            RequestBody::SessionList(_) | RequestBody::MaterializeProcedural(_) => {
-                if exact {
-                    Self::Owner
-                } else {
-                    Self::Namespace
-                }
-            }
-            RequestBody::EntityUpdate(_) => refused("ENTITY_UPDATE", Reason::GraphEdit),
-            RequestBody::EntityRename(_) => refused("ENTITY_RENAME", Reason::GraphEdit),
-            RequestBody::EntityMerge(_) => refused("ENTITY_MERGE", Reason::GraphEdit),
-            RequestBody::EntityUnmerge(_) => refused("ENTITY_UNMERGE", Reason::GraphEdit),
-            RequestBody::EntityTombstone(_) => refused("ENTITY_TOMBSTONE", Reason::GraphEdit),
-            RequestBody::RelationSupersede(_) => refused("RELATION_SUPERSEDE", Reason::GraphEdit),
-            RequestBody::RelationTombstone(_) => refused("RELATION_TOMBSTONE", Reason::GraphEdit),
-            RequestBody::StatementSupersede(_) => {
-                refused("STATEMENT_SUPERSEDE", Reason::StatementEdit)
-            }
-            RequestBody::StatementTombstone(_) => {
-                refused("STATEMENT_TOMBSTONE", Reason::StatementEdit)
-            }
-            RequestBody::StatementRetract(_) => refused("STATEMENT_RETRACT", Reason::StatementEdit),
-            RequestBody::StatementVoid(_) => refused("STATEMENT_VOID", Reason::StatementEdit),
-            RequestBody::StatementResolveConflict(_) => {
-                refused("STATEMENT_RESOLVE_CONFLICT", Reason::StatementEdit)
-            }
-            RequestBody::StatementRetier(_) => refused("STATEMENT_RETIER", Reason::StatementEdit),
-            RequestBody::SpaceDelete(_) => in_exact_space("SPACE_DELETE", Reason::NamespaceStore),
-            RequestBody::SessionDelete(_) => {
-                in_exact_space("SESSION_DELETE", Reason::NamespaceStore)
-            }
+            RequestBody::SessionList(_)
+            | RequestBody::MaterializeProcedural(_)
+            | RequestBody::SessionDelete(_)
+            | RequestBody::GetCapabilities(_)
+            | RequestBody::SchemaUpload(_)
+            | RequestBody::SchemaValidate(_)
+            | RequestBody::SchemaReplace(_)
+            | RequestBody::SchemaDrop(_) => exact_only(),
             RequestBody::EncodeVectorDirect(_) => {
                 in_exact_space("ENCODE_VECTOR_DIRECT", Reason::NamespaceStore)
             }
@@ -150,13 +153,6 @@ impl NativeRoute {
             | RequestBody::Subscribe(_)
             | RequestBody::Unsubscribe(_)
             | RequestBody::CancelStream(_)
-            | RequestBody::GetCapabilities(_)
-            | RequestBody::SchemaUpload(_)
-            | RequestBody::SchemaGet(_)
-            | RequestBody::SchemaList(_)
-            | RequestBody::SchemaValidate(_)
-            | RequestBody::SchemaReplace(_)
-            | RequestBody::SchemaDrop(_)
             | RequestBody::ExtractorList(_)
             | RequestBody::SpaceList(_)
             | RequestBody::LlmCredentialPut(_)
@@ -196,12 +192,8 @@ impl ExactSpaceRefusal {
 /// Why an exact space refuses an operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExactSpaceRefusalReason {
-    /// An edit addressed to a claim by id. A space's claims are written by
-    /// STATEMENT_CREATE and read through STATEMENT_GET, STATEMENT_LIST,
-    /// STATEMENT_HISTORY and RECALL.
-    StatementEdit,
-    /// A graph edit. A space's graph is written by extraction, ENTITY_CREATE
-    /// and RELATION_CREATE.
+    /// An ENTITY_RESOLVE that would mint an entity. A space's graph is
+    /// written by extraction, ENTITY_CREATE and RELATION_CREATE.
     GraphEdit,
     /// Its effect lands in the namespace store and leaves the generation
     /// untouched while reporting success.
@@ -219,9 +211,6 @@ impl fmt::Display for ExactSpaceRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} is not supported on an exact space", self.operation)?;
         match self.reason {
-            ExactSpaceRefusalReason::StatementEdit => f.write_str(
-                ": its claims are read through STATEMENT_GET, STATEMENT_LIST, STATEMENT_HISTORY and RECALL",
-            ),
             ExactSpaceRefusalReason::GraphEdit => f.write_str(
                 ": its graph is written by extraction, ENTITY_CREATE and RELATION_CREATE",
             ),

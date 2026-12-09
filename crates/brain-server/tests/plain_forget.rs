@@ -27,9 +27,12 @@ use tokio::net::TcpStream;
 
 use brain_server::config;
 
+mod support_derived;
 mod support_harness;
 
-use support_harness::{start_with_real_keystore, Server};
+use support_harness::{
+    start_with_real_keystore, start_with_real_keystore_from_config, stub_dispatcher, Server,
+};
 use tempfile::TempDir;
 
 const FLAG_EOS: u8 = 1 << 7;
@@ -156,6 +159,23 @@ async fn create_space(client: &mut TcpStream) {
 async fn start_active_space(data_dir: &std::path::Path) -> (Server, TcpStream) {
     prepare_namespace(data_dir);
     let server = start_with_real_keystore(data_dir).await;
+    let mut client = connect(&server, &server.token.clone()).await;
+    create_space(&mut client).await;
+    (server, client)
+}
+
+/// [`start_active_space`] on a shard that derives no `SimilarTo` or
+/// `FollowedBy` edge, so every memory edge in the space is one a caller
+/// linked.
+async fn start_active_space_with_caller_edges_only(
+    data_dir: &std::path::Path,
+) -> (Server, TcpStream) {
+    prepare_namespace(data_dir);
+    let server = start_with_real_keystore_from_config(data_dir, stub_dispatcher(), |cfg| {
+        cfg.workers.auto_edge.enabled = false;
+        cfg.workers.temporal_edge.enabled = false;
+    })
+    .await;
     let mut client = connect(&server, &server.token.clone()).await;
     create_space(&mut client).await;
     (server, client)
@@ -457,7 +477,7 @@ fn unlink_request(source: u128, target: u128) -> RequestBody {
 #[tokio::test(flavor = "current_thread")]
 async fn plain_link_and_unlink_commit_in_the_space() {
     let data_dir = TempDir::new().expect("tmp");
-    let (server, mut client) = start_active_space(data_dir.path()).await;
+    let (server, mut client) = start_active_space_with_caller_edges_only(data_dir.path()).await;
     let source = encode(&mut client, 1, "link source").await;
     let target = encode(&mut client, 3, "link target").await;
 
@@ -637,6 +657,17 @@ async fn plain_forget_synced_before_apply_replays_after_crash() {
     let forgotten = encode(&mut client, 1, "crash HERON-6 forget").await;
     let kept = encode(&mut client, 3, "crash HERON-6 keep").await;
     drop(client);
+    // No link work is left, so the child's first synced space write is its
+    // FORGET.
+    let scratch = TempDir::new().expect("scratch for store copies");
+    support_derived::wait_hint_cleared(
+        data_dir.path(),
+        "test",
+        CRASH_CHILD_SPACE,
+        brain_metadata::SpaceWork::Links,
+        scratch.path(),
+    )
+    .await;
     server.stop().await;
 
     let marker = data_dir.path().join("post-sync.marker");

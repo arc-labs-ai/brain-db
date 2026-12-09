@@ -35,7 +35,9 @@
 use crate::impl_redb_rkyv_value;
 use crate::tables::entity_mention::{NameTag, NAME_TAG_LEN, NO_NAME_TAG};
 use crate::tables::scope::RowScope;
-use brain_core::{Entity, EntityAttributes, EntityId, EntityTypeId, NamespaceId, SpaceId};
+use brain_core::{
+    Entity, EntityAttributes, EntityId, EntityTypeId, NamespaceId, SpaceId, SubjectId,
+};
 use redb::TableDefinition;
 
 // ---------------------------------------------------------------------------
@@ -365,6 +367,11 @@ impl EntityMetadata {
 pub struct RenderedName {
     /// The earliest surviving mention's spelling.
     pub canonical_name: String,
+    /// The subject of the earliest surviving mention, `None` when that
+    /// mention is the tenant's own, sealed under the space payload key.
+    /// Anything derived from the canonical spelling is sealed under the same
+    /// key, so erasing the subject makes both unreadable together.
+    pub subject: Option<SubjectId>,
     /// Every other distinct spelling, earliest first.
     pub aliases: Vec<String>,
     /// The earliest surviving mention's attribute blob.
@@ -473,6 +480,7 @@ mod tests {
         );
         let empty = RenderedName {
             canonical_name: String::new(),
+            subject: None,
             aliases: Vec::new(),
             attributes: Vec::new(),
             mention_count: 1,
@@ -500,6 +508,7 @@ mod tests {
         );
         let name = RenderedName {
             canonical_name: "Acme Corp".into(),
+            subject: None,
             aliases: vec!["ACME".into()],
             attributes: vec![1, 2],
             mention_count: 2,

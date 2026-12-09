@@ -8,11 +8,11 @@ use redb::ReadableTable;
 
 use crate::cascade::DEFAULT_CASCADE_CONFIDENCE_THRESHOLD;
 use crate::db::MetadataDb;
-use crate::registry::{drop_session_memory, drop_space_memory};
-use crate::space_stats::{record_transition, StatsBudget, StatsImage};
-use crate::statement::evidence::{
+use crate::evidence_reclaim::{
     read_statement_evidence_entries_w, remove_evidence_memory, rescore_after_evidence_removal,
 };
+use crate::reclaim_counts::{drop_session_memory, drop_space_memory};
+use crate::space_stats::{record_transition, StatsBudget, StatsImage};
 use crate::tables::edge::{EdgeKey, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::forget_undo::{
     forget_undo_key, forget_undo_memory_bounds, FORGET_UNDO_LOG_TABLE,
@@ -40,7 +40,7 @@ impl MetadataDb {
     pub fn apply_reclaim(&self, lsn: u64, p: &ReclaimPayload) -> Result<(), MetadataSinkError> {
         p.validate()
             .map_err(|reason| MetadataSinkError::Corruption(reason.into()))?;
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             // O(1) delete: `ReclaimPayload.memory_id` carries the row's
             // primary key directly, so no scan is needed. The row names the

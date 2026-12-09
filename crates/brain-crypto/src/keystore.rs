@@ -950,7 +950,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
         }
         let space_key = SpaceKey::generate()?;
         let slot = root_slot(key_id, FIRST_GENERATION, binding);
-        let sealed = ring.seal(space_key.expose(), root_binding(namespace, &slot, binding))?;
+        let sealed = space_key.seal_under(ring, root_binding(namespace, &slot, binding))?;
         let sealed = with_binding_prefix(sealed, binding);
         self.state.space_keys.insert(
             key_id,
@@ -1050,8 +1050,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
             return Ok(GenerationProbe::Absent);
         };
         let binding = generation_binding(&entry.sealed)?;
-        let material = self.space_key_material(ring, names.namespace(), key_id)?;
-        SpaceKey::from_bytes(&material)?;
+        self.space_key(ring, names.namespace(), key_id)?;
         if expected.is_some_and(|expected| expected != binding) {
             return Err(KeystoreError::GenerationBindingMismatch);
         }
@@ -1104,9 +1103,9 @@ impl<R: WriteOnceReplica> Keystore<R> {
         namespace: &str,
         space: &str,
     ) -> Result<NameTagMacKey, KeystoreError> {
-        let material =
-            self.space_key_material(ring, namespace, KeyId::space_key(namespace, space))?;
-        Ok(SpaceKey::from_bytes(&material)?.name_tag_mac_key())
+        Ok(self
+            .space_key(ring, namespace, KeyId::space_key(namespace, space))?
+            .name_tag_mac_key())
     }
 
     /// Wrap `data_key` — one subject's data key in one space — into the slot
@@ -1373,7 +1372,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
             .generation;
         let to_generation = from_generation + 1;
 
-        let old = SpaceKey::from_bytes(&self.space_key_material(ring, namespace, key_id)?)?;
+        let old = self.space_key(ring, namespace, key_id)?;
         let new = SpaceKey::generate()?;
 
         let children = self.wrappings_beneath(key_id);
@@ -1396,8 +1395,8 @@ impl<R: WriteOnceReplica> Keystore<R> {
             SpaceKeyEntry {
                 generation: to_generation,
                 sealed: with_binding_prefix(
-                    ring.seal(
-                        new.expose(),
+                    new.seal_under(
+                        ring,
                         root_binding(
                             namespace,
                             &root_slot(key_id, to_generation, binding),
@@ -1408,7 +1407,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
                 ),
             },
         );
-        let new_ring = wrapping_ring(new.expose(), to_generation)?;
+        let new_ring = new.wrapping_ring(to_generation)?;
         for child in &children {
             let material = self.unwrap_data_key(ring, namespace, *child)?;
             next.wrapped.insert(
@@ -1578,7 +1577,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
             return Err(KeystoreError::AlreadyWrapped { key_id });
         }
 
-        let (parent_id, generation, material) = match parent {
+        let (parent_id, generation, wrapping) = match parent {
             Parent::Space(id) => {
                 let generation = self
                     .state
@@ -1586,16 +1585,18 @@ impl<R: WriteOnceReplica> Keystore<R> {
                     .get(&id)
                     .ok_or(KeystoreError::UnknownSpaceKey { key_id: id })?
                     .generation;
-                (
-                    id,
-                    generation,
-                    self.space_key_material(ring, namespace, id)?,
-                )
+                let wrapping = self
+                    .space_key(ring, namespace, id)?
+                    .wrapping_ring(generation)?;
+                (id, generation, wrapping)
             }
-            Parent::DataKey(id) => (id, UNROTATED, self.unwrap_data_key(ring, namespace, id)?),
+            Parent::DataKey(id) => {
+                let material = self.unwrap_data_key(ring, namespace, id)?;
+                (id, UNROTATED, wrapping_ring(&material, UNROTATED)?)
+            }
         };
 
-        let sealed = wrapping_ring(&material, generation)?.seal(
+        let sealed = wrapping.seal(
             key,
             wrapped_key_binding(namespace, &wrapped_slot(key_id, parent_id, generation)),
         )?;
@@ -1650,7 +1651,8 @@ impl<R: WriteOnceReplica> Keystore<R> {
             }
         };
 
-        let mut material = self.space_key_material(ring, namespace, root)?;
+        let space_key = self.space_key(ring, namespace, root)?;
+        let mut material: Option<Zeroizing<Vec<u8>>> = None;
         for (slot, entry) in chain.iter().rev() {
             let generation = entry.generation();
             if let Some(parent) = self.state.space_keys.get(&entry.parent) {
@@ -1662,21 +1664,25 @@ impl<R: WriteOnceReplica> Keystore<R> {
                     });
                 }
             }
-            material = wrapping_ring(&material, generation)?.open(
+            let wrapping = match &material {
+                None => space_key.wrapping_ring(generation)?,
+                Some(parent) => wrapping_ring(parent, generation)?,
+            };
+            material = Some(wrapping.open(
                 &entry.sealed,
                 wrapped_key_binding(namespace, &wrapped_slot(*slot, entry.parent, generation)),
-            )?;
+            )?);
         }
-        Ok(material)
+        material.ok_or(KeystoreError::UnknownDataKey { key_id })
     }
 
-    /// One space key's material, unwrapped from the deployment key ring.
-    fn space_key_material(
+    /// One space key, unwrapped from the deployment key ring.
+    fn space_key(
         &self,
         ring: &KeyRing,
         namespace: &str,
         key_id: KeyId,
-    ) -> Result<Zeroizing<Vec<u8>>, KeystoreError> {
+    ) -> Result<SpaceKey, KeystoreError> {
         self.persistence.require_ready()?;
         if let Some(t) = self.state.tombstones.get(&key_id) {
             return Err(KeystoreError::SpaceKeyDestroyed { key_id, seq: t.seq });
@@ -1686,16 +1692,17 @@ impl<R: WriteOnceReplica> Keystore<R> {
             .space_keys
             .get(&key_id)
             .ok_or(KeystoreError::UnknownSpaceKey { key_id })?;
-        if self.format == CustodyFormat::Generation {
+        let material = if self.format == CustodyFormat::Generation {
             let (binding, sealed) = generation_envelope(&entry.sealed)?;
             let slot = root_slot(key_id, entry.generation, Some(binding));
-            Ok(ring.open(&sealed, root_binding(namespace, &slot, Some(binding)))?)
+            ring.open(&sealed, root_binding(namespace, &slot, Some(binding)))?
         } else {
-            Ok(ring.open(
+            ring.open(
                 &entry.sealed,
                 space_key_binding(namespace, &space_slot(key_id, entry.generation)),
-            )?)
-        }
+            )?
+        };
+        Ok(SpaceKey::from_unwrapped(material)?)
     }
 
     /// The space key a wrapped slot's chain roots at, for the enumerations a

@@ -100,7 +100,7 @@ pub fn statement_tombstone(
         t.insert(&row.statement_id_bytes, &row)?;
     }
     if was_current {
-        super::crud::flip_by_subject_to_noncurrent(
+        super::row_write::flip_by_subject_to_noncurrent(
             wtxn,
             scope,
             subject_bytes,

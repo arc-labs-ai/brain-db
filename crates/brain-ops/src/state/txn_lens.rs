@@ -174,10 +174,10 @@ mod tests {
 
     #[test]
     fn recall_overlay_admission_refusal_is_backpressure() {
-        use brain_planner::executor::{ResidentSpaceRecordsError, SpaceUsePermitError};
+        use brain_planner::executor::{ResidentSpaceRecordsError, SpaceAccessError};
 
         let busy = map_overlay_error(QueryExecutionError::Records(
-            ResidentSpaceRecordsError::Admission(SpaceUsePermitError::AtCapacity),
+            ResidentSpaceRecordsError::Access(SpaceAccessError::ReadersAtCapacity),
         ));
         assert!(
             matches!(

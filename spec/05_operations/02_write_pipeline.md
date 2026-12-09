@@ -31,7 +31,7 @@ Brain, in order:
 4. **`persist`** — appends and **fsyncs the WAL** (the ack barrier), inserts the memory's HNSW point, commits the redb metadata row.
 
 After the response, the memory is durable and its vector is in the semantic
-index. What the write *derives* — the lexical index entry and the four post-ack
+index. What the write *derives* — the lexical index entry and the three post-ack
 stages — is still settling; see §6 and §17a.
 
 ### 2. The arguments
@@ -205,7 +205,7 @@ the **first** call **47 times out of 57**. State that figure; do not promise
 immediate recall visibility.
 
 What is also not yet visible is the rest of what the write **derives**: the
-auto-edge / temporal-edge / extractor / HyPE stages. Those announce themselves —
+auto-edge / temporal-edge / extractor stages. Those announce themselves —
 see §17e and [`07_consistency.md`](07_consistency.md) §3.
 
 ### 7. Failure modes
@@ -222,10 +222,11 @@ encode fails; no memory is created.
 
 #### `LlmCredentialMissing` (0x0066)
 
-The owning namespace has no usable LLM provider credential. HyPE is mandatory,
-so the write is refused **at admission** rather than storing a memory with no
-questions indexed against it. Category `Conflict`; terminal, not retryable.
-§17a-i.
+The owning namespace has no usable LLM provider credential. The extractor's LLM
+tier needs one, so the write is refused **at admission** rather than storing a
+memory that can never be grounded. Category `Conflict`; terminal, not
+retryable. A credential that could not be *resolved* is the other case: the
+write lands, and the extractor stage reports `Failed` with a reason.
 
 #### `IdempotencyConflict` (0x0060)
 
@@ -387,8 +388,7 @@ values:
 - **`derived`**: the handler blocks until the async derivation completes, then
   returns a populated `EncodeTrace` — the full per-stage timeline **plus the
   concrete output each stage produced** (embedding vector, stored record,
-  analyzed keyword terms, write-time HyPE questions, entities / statements /
-  relations / graph), so a caller inspects *what was built* at every step, not
+  analyzed keyword terms, entities / statements / relations / graph), so a caller inspects *what was built* at every step, not
   just how long it took. Bounded by the shard's trace drain window; a stalled
   worker can't hang the call (stragglers → `Timeout`, still land in
   `MEMORY_INSPECT`).
@@ -418,7 +418,7 @@ it is observable live on SUBSCRIBE keyed by the write's `lsn`.
 | `reserve` | Allocates the arena slot + mints the version-stamped `MemoryId`. | (id in `detail`) |
 | `persist` | Writes the vector to the arena, **fsyncs the WAL** (the ack barrier), commits the redb metadata row, inserts the memory HNSW point. | the redb `record` (id, kind, salience, created/occurred time, vector dim, text length, lsn) |
 
-**Asynchronous stages** (post-ack; the four first-class `StageKind`s that emit
+**Asynchronous stages** (post-ack; the three first-class `StageKind`s that emit
 `StageCompleted` events):
 
 | Stage | `StageKind` | What it does | Stage output (`artifact`) |
@@ -426,20 +426,14 @@ it is observable live on SUBSCRIBE keyed by the write's `lsn`.
 | `auto_edge` | `AutoEdge` | HNSW k-NN of the new vector → `SimilarTo` edges. | edges (in `graph`) |
 | `temporal_edge` | `TemporalEdge` | Session adjacency → `FollowedBy` edges. | edges (in `graph`) |
 | `extractor` | `Extractor` | Three-tier pipeline (pattern → classifier → LLM): entities, statements, relations → the typed graph; statement-text indexing. | the knowledge `graph` (nodes + edges), plus the `keyword_fields` (analyzed text-index terms) |
-| `hype` | `Hype` | Write-time HyPE: hypothetical questions generated for the new memory, embedded, and inserted into the memory HNSW index. | `hype_questions` (the generated question text) |
 
 One derivation runs asynchronously but is **not** a `StageKind` (it does not
 emit `StageCompleted`): the `memory_text` tantivy index upsert. Its output
 isn't captured as a stage artifact.
 
-Note the question *text* in `hype_questions` is not otherwise persisted (only
-its embedding is), so it is available only through the trace or
-`MEMORY_INSPECT` (§17d) — the live `StageCompleted` event for `Hype` carries
-only a compact summary (`questions_written`, `cost_micro_usd`, and an
-`error_message` when it failed), not the text itself. See
-[04. Wire Protocol](../04_wire_protocol/05_frame_layouts.md) §43.2 for the
-wire payload shapes and §17e below for the live-progress pattern built on top
-of them.
+See [04. Wire Protocol](../04_wire_protocol/05_frame_layouts.md) §43.2 for
+the `StageCompleted` payload shapes and §17e below for the live-progress
+pattern built on top of them.
 
 **Every stage reports an outcome, and `Empty` is not `Failed`.** A stage that
 ran and found nothing to write, and a stage that could not run at all, both
@@ -448,44 +442,9 @@ difference is the whole story — the first is a property of this memory's
 content, the second is a broken or unconfigured deployment. Each
 `StageCompleted` therefore carries a `StageOutcome` (`Ok` / `Empty` /
 `Failed`) alongside its payload, and a failed stage carries the reason in
-`error_message`. This is how a client learns that HyPE was skipped because the
-namespace has no registered LLM credential rather than because the text
-yielded no questions.
-
-#### 17a-i. The `hype` stage
-
-HyPE (Hypothetical Prompt Embeddings) is **mandatory and always-on**. There is
-no flag to disable it, and it is why an LLM credential is a write-path
-dependency at all.
-
-For each freshly-encoded memory the generator asks an LLM for several diverse
-questions whose answer is that memory, embeds each **locally** with the same
-BGE model the rest of the write path uses, and both persists the vectors
-(`hype_question_vectors`) and inserts them into the live per-shard HyPE HNSW
-index. At read time the caller's query vector probes that pool; a hit on a
-stored question maps back to the owning memory.
-
-The point is the phrasing gap. A memory is written as a statement and queried
-as a question, and the direct passage embedding sits on the statement side of
-that gap. Indexing the questions a memory *answers* puts a vector on the query
-side of it.
-
-Properties worth stating:
-
-- **Cost lands at write time, once.** The generation call is cached on the
-  memory text with a 30-day TTL, so a re-ingest of the same text is free. It
-  also respects the extractor worker's per-cycle LLM budget.
-- **The credential is the owning tenant's.** HyPE runs on every write, making
-  it the largest LLM cost on the write path and the one most visibly mis-billed
-  if it resolved to a shard-wide key. It resolves per namespace, like the
-  extractor's LLM tier.
-- **Questions per memory are clamped** (16) so a runaway reply cannot overflow
-  the storage key's index byte.
-- **A namespace with no key does not write.** HyPE is mandatory, so ENCODE is
-  refused at admission with `LlmCredentialMissing` rather than storing a memory
-  with no questions indexed. A credential that could not be *resolved* is the
-  other case: the write lands, the stage reports `Failed` with a reason, and
-  the memory, its vector and its lexical index are unaffected.
+`error_message`. This is how a client learns that extraction was skipped
+because the namespace's LLM credential could not be resolved rather than
+because the text yielded nothing.
 
 #### 17b. The per-stage artifact contract
 
@@ -497,7 +456,6 @@ generated:
 struct EncodeStageArtifact {
     vector: Vec<f32>,                       // embed → the full embedding
     record: Option<EncodeStageRecord>,      // persist → the redb row
-    hype_questions: Vec<String>,            // HyPE → generated question variations
     keyword_fields: Vec<EncodeStageKeywordField>, // text index → analyzed terms per field
     graph: Option<EncodeStageGraph>,        // extractor → nodes + edges (renderable graph)
 }
@@ -543,12 +501,12 @@ durable state rather than a transient event:
   same txn; it is not stored in the bundle (§10.9a), and `MEMORY_INSPECT`
   reads it from there.
 - **async**, off the ack path: the extractor worker merges `graph` after its
-  typed-graph commit; the HyPE worker merges `hype_questions`.
+  typed-graph commit; the edge workers merge their edges into it.
 
 Each producer merges its own portion via a read-modify-write inside a single
 redb write txn, so a later stage never clobbers an earlier stage's fields. This
 is why `MEMORY_INSPECT` on a just-written memory can return the sync fields
-immediately while the graph / HyPE fields are still empty — the durable analogue
+immediately while the graph is still empty — the durable analogue
 of a `Timeout` stage in the live trace. The one intentional divergence:
 `record.lsn` is `0` in the durable bundle (the WAL position isn't known at apply
 time), whereas the live trace's `persist` stage carries the real LSN from the
@@ -565,16 +523,16 @@ combines two calls instead of leaning on `wait` alone:
    async stage has even started.
 2. Immediately `SUBSCRIBE` with `filter.memory_ids: [that memory_id]` (no
    other filter dimension is needed — the stream only ever concerns this one
-   write). Each of the four async stages (`auto_edge`, `temporal_edge`,
-   `extractor`, `hype`) publishes its own `StageCompleted` event (§43.2 of
+   write). Each of the three async stages (`auto_edge`, `temporal_edge`,
+   `extractor`) publishes its own `StageCompleted` event (§43.2 of
    [04. Wire Protocol](../04_wire_protocol/05_frame_layouts.md)) onto the
    same event bus the instant it commits; the client renders each as it
-   arrives instead of waiting for all of them. Because the four stages are
+   arrives instead of waiting for all of them. Because the three stages are
    independent background workers, they do **not** complete in a fixed
    order — a client MUST NOT assume `auto_edge` → `temporal_edge` →
-   `extractor` → `hype` sequencing.
+   `extractor` sequencing.
 3. The client considers the write's derivation complete once it has received
-   a `StageCompleted` for all four `StageKind`s, or applies its own bounded
+   a `StageCompleted` for every `StageKind` in `pending_stages`, or applies its own bounded
    timeout as a safety cap. A stage that doesn't report within the timeout
    should be surfaced honestly as "unknown" / "timed out" — never silently
    marked complete.

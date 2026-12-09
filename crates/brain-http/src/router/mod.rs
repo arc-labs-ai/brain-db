@@ -382,7 +382,10 @@ mod tests {
         let text = std::str::from_utf8(&body).expect("utf8");
 
         let display = crate::Error::Upgrade("say \"hi\"\nboom".to_string()).to_string();
-        let detail = crate::problem::json_escape(&display);
+        let detail = display
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n");
         assert!(text.contains(&format!("\"detail\":\"{detail}\"")), "{text}");
         assert_eq!(text.matches('\n').count(), 1, "raw newline leaked: {text}");
     }

@@ -522,7 +522,8 @@ impl core::fmt::Debug for WalReader {
 /// single-pass over its bytes.
 /// Count only records whose CRC validates and whose LSN is at or past
 /// `expected_lsn`.
-pub(crate) fn scan_survivors(bytes: &[u8], expected_lsn: u64) -> SurvivorScan {
+#[must_use]
+pub fn scan_survivors(bytes: &[u8], expected_lsn: u64) -> SurvivorScan {
     let mut scan = SurvivorScan::default();
     let mut cursor = 0;
     while cursor < bytes.len() {

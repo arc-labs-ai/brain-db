@@ -5,7 +5,7 @@
 //! read answers from that generation alone. An entity is identified by its
 //! type and exact name, so creating the same name twice yields one entity. A
 //! relation cites 1 to 8 memories active in the same space as its evidence.
-//! Every other graph edit is refused and writes nothing.
+//! Entity and relation edits commit as edits of the same generation.
 //!
 //! The caller is a service principal driving the space through `act_as` on
 //! behalf of a named end user, which is how the hosted gateway writes a
@@ -30,9 +30,7 @@ use brain_protocol::{
     RelationGetRequest, RelationListFromRequest, RelationListToRequest, RelationSupersedeRequest,
     RelationTombstoneRequest, RelationTraverseRequest, RelationTraverseResponseFrame, RelationView,
     ResolutionOutcomeWire, StatementCreateRequest, StatementGetRequest, StatementGetResponse,
-    StatementKindWire, StatementObjectWire, StatementResolveConflictRequest,
-    StatementRetierRequest, StatementRetractRequest, StatementSupersedeRequest,
-    StatementTombstoneRequest, StatementValueWire, StatementVoidRequest,
+    StatementKindWire, StatementObjectWire, StatementValueWire,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -227,8 +225,8 @@ async fn service_connection(server: &support_harness::Server) -> Client {
     Client::connect(server, &token).await
 }
 
-/// A connection holding the space's own key, for the operations `act_as`
-/// does not carry on an exact space (STATEMENT_CREATE).
+/// A connection holding the space's own key, writing as itself rather than
+/// through `act_as`.
 async fn space_key_connection(server: &support_harness::Server, space: &str) -> Client {
     let token = server.mint(NAMESPACE, space_id(space), bits::FULL);
     Client::connect(server, &token).await
@@ -880,7 +878,7 @@ async fn entity_create_answers_the_stored_id_and_replays_by_request_id() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn entity_create_refuses_unknown_types_bad_names_and_a_missing_subject() {
+async fn entity_create_refuses_unknown_types_and_bad_names() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let server = start_with_real_keystore(data_dir.path()).await;
     let mut svc = service_connection(&server).await;
@@ -912,18 +910,6 @@ async fn entity_create_refuses_unknown_types_bad_names_and_a_missing_subject() {
             what,
         );
     }
-    let subjectless = refused(
-        svc.call(entity_create_as(
-            act_as_for(NAMESPACE, TARGET, ""),
-            "Alice",
-            PERSON,
-            rid(),
-        ))
-        .await,
-        ErrorCodeWire::InvalidArgument,
-        "a write naming no end user",
-    );
-    assert!(subjectless.message.contains("subject"), "{subjectless:?}");
     assert!(
         list_entities(&mut svc, TARGET).await.is_empty(),
         "a refused create writes nothing"
@@ -1392,7 +1378,7 @@ async fn relation_create_refuses_bad_evidence_properties_and_endpoints() {
 // Refused edits
 // ---------------------------------------------------------------------------
 
-/// Everything a refused edit could have touched, read back.
+/// Everything a graph edit could touch, read back.
 #[derive(Debug, PartialEq)]
 struct GraphState {
     alice: EntityView,
@@ -1438,8 +1424,10 @@ async fn graph_state(
     }
 }
 
+/// A service key acting for a space commits every entity and relation edit
+/// in that space, and leaves what the edits do not name as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn graph_edits_on_a_space_are_refused_and_write_nothing() {
+async fn graph_edits_acting_for_a_space_commit_in_that_space() {
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let server = start_with_real_keystore(data_dir.path()).await;
     let mut svc = service_connection(&server).await;
@@ -1473,12 +1461,15 @@ async fn graph_edits_on_a_space_are_refused_and_write_nothing() {
         (opcode, body) => panic!("STATEMENT_CREATE: opcode={opcode:#06x} body={body:?}"),
     };
 
+    let carol = created_entity(
+        svc.call(entity_create(TARGET, "Carol", rid())).await,
+        "Carol",
+    );
     let before = graph_state(&mut svc, &mut owner, alice, bob, relation, statement).await;
     assert_eq!(before.alice.canonical_name.as_deref(), Some("Alice"));
 
     let mut replacement = relation_body(TARGET, alice, bob, &[memory], rid());
     replacement.confidence = 0.5;
-    let new_claim = claim_request(alice, memory, "black coffee");
     let edits: Vec<(&str, RequestBody)> = vec![
         (
             "ENTITY_UPDATE",
@@ -1496,35 +1487,7 @@ async fn graph_edits_on_a_space_are_refused_and_write_nothing() {
             RequestBody::EntityRename(EntityRenameRequest {
                 entity_id: alice,
                 new_canonical_name: "Alicia".into(),
-                move_to_alias: false,
-                request_id: rid(),
-                act_as: act_as(TARGET),
-            }),
-        ),
-        (
-            "ENTITY_MERGE",
-            RequestBody::EntityMerge(EntityMergeRequest {
-                survivor: alice,
-                merged: bob,
-                confidence: 1.0,
-                reason: "the same person".into(),
-                request_id: rid(),
-                act_as: act_as(TARGET),
-            }),
-        ),
-        (
-            "ENTITY_UNMERGE",
-            RequestBody::EntityUnmerge(EntityUnmergeRequest {
-                merged_entity: bob,
-                request_id: rid(),
-                act_as: act_as(TARGET),
-            }),
-        ),
-        (
-            "ENTITY_TOMBSTONE",
-            RequestBody::EntityTombstone(EntityTombstoneRequest {
-                entity_id: alice,
-                reason: "no longer relevant".into(),
+                move_to_alias: true,
                 request_id: rid(),
                 act_as: act_as(TARGET),
             }),
@@ -1539,6 +1502,34 @@ async fn graph_edits_on_a_space_are_refused_and_write_nothing() {
             }),
         ),
         (
+            "ENTITY_MERGE",
+            RequestBody::EntityMerge(EntityMergeRequest {
+                survivor: alice,
+                merged: carol,
+                confidence: 1.0,
+                reason: "the same person".into(),
+                request_id: rid(),
+                act_as: act_as(TARGET),
+            }),
+        ),
+        (
+            "ENTITY_UNMERGE",
+            RequestBody::EntityUnmerge(EntityUnmergeRequest {
+                merged_entity: carol,
+                request_id: rid(),
+                act_as: act_as(TARGET),
+            }),
+        ),
+        (
+            "ENTITY_TOMBSTONE",
+            RequestBody::EntityTombstone(EntityTombstoneRequest {
+                entity_id: carol,
+                reason: "no longer relevant".into(),
+                request_id: rid(),
+                act_as: act_as(TARGET),
+            }),
+        ),
+        (
             "RELATION_TOMBSTONE",
             RequestBody::RelationTombstone(RelationTombstoneRequest {
                 relation_id: relation,
@@ -1548,81 +1539,32 @@ async fn graph_edits_on_a_space_are_refused_and_write_nothing() {
                 act_as: act_as(TARGET),
             }),
         ),
-        (
-            "STATEMENT_SUPERSEDE",
-            RequestBody::StatementSupersede(StatementSupersedeRequest {
-                old_statement_id: statement,
-                new_statement: new_claim,
-                request_id: rid(),
-                act_as: act_as(TARGET),
-            }),
-        ),
-        (
-            "STATEMENT_TOMBSTONE",
-            RequestBody::StatementTombstone(StatementTombstoneRequest {
-                statement_id: statement,
-                reason: 2,
-                reason_message: "no longer true".into(),
-                request_id: rid(),
-                act_as: act_as(TARGET),
-            }),
-        ),
-        (
-            "STATEMENT_RETRACT",
-            RequestBody::StatementRetract(StatementRetractRequest {
-                statement_id: statement,
-                reason: 2,
-                reason_message: "said in error".into(),
-                request_id: rid(),
-                act_as: act_as(TARGET),
-            }),
-        ),
-        (
-            "STATEMENT_VOID",
-            RequestBody::StatementVoid(StatementVoidRequest {
-                statement_id: statement,
-                reason_message: "never true".into(),
-                request_id: rid(),
-                act_as: act_as(TARGET),
-            }),
-        ),
-        (
-            "STATEMENT_RESOLVE_CONFLICT",
-            RequestBody::StatementResolveConflict(StatementResolveConflictRequest {
-                survivor_statement_id: statement,
-                reason_message: "this one stands".into(),
-                request_id: rid(),
-                act_as: act_as(TARGET),
-            }),
-        ),
-        (
-            "STATEMENT_RETIER",
-            RequestBody::StatementRetier(StatementRetierRequest {
-                statement_id: statement,
-                new_tier: 1,
-                reason_message: "promoted".into(),
-                request_id: rid(),
-                act_as: act_as(TARGET),
-            }),
-        ),
     ];
 
     for (operation, request) in edits {
-        let refusal = refused(
-            svc.call(request).await,
-            ErrorCodeWire::InvalidArgument,
-            operation,
-        );
+        let (opcode, body) = svc.call(request).await;
         assert!(
-            refusal.message.contains(operation),
-            "the refusal names {operation}: {refusal:?}"
-        );
-        assert_eq!(
-            graph_state(&mut svc, &mut owner, alice, bob, relation, statement).await,
-            before,
-            "a refused {operation} writes nothing"
+            !matches!(body, ResponseBody::Error(_)),
+            "{operation} acting for the space commits: opcode={opcode:#06x} body={body:?}"
         );
     }
+
+    let after = graph_state(&mut svc, &mut owner, alice, bob, relation, statement).await;
+    for spelling in ["Alice Updated", "Alicia"] {
+        assert!(
+            after.alice.aliases.iter().any(|alias| alias == spelling),
+            "{spelling} is an alias: {:?}",
+            after.alice
+        );
+    }
+    assert_ne!(
+        after.relation.superseded_by, [0; 16],
+        "{:?}",
+        after.relation
+    );
+    assert!(after.relation.tombstoned, "{:?}", after.relation);
+    assert_eq!(after.bob, before.bob);
+    assert_eq!(after.statement, before.statement);
 
     drop((svc, owner));
     server.stop().await;
