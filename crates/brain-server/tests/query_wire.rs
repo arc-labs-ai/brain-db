@@ -29,6 +29,7 @@ use tokio::net::TcpStream;
 
 use brain_server::config;
 
+mod support_derived;
 mod support_harness;
 
 use support_harness::{
@@ -291,6 +292,16 @@ async fn query_explain_returns_plan_text_without_execution() {
     .await;
     assert_eq!(opcode, Opcode::EncodeResp.as_u16(), "{body:?}");
     drop(client);
+    // No link work is left for the next boot to write into the generation.
+    let scratch = tempfile::tempdir().expect("scratch for store copies");
+    support_derived::wait_hint_cleared(
+        data.path(),
+        "test",
+        server.default_space,
+        brain_metadata::SpaceWork::Links,
+        scratch.path(),
+    )
+    .await;
     server.stop().await;
 
     let shard_root = data.path().join("0");

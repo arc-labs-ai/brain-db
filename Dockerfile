@@ -30,7 +30,8 @@
 # ----------------------------------------------------------------------------
 # Builder
 # ----------------------------------------------------------------------------
-FROM rust:1-bookworm AS builder
+# The builder runs the exact Rust version rust-toolchain.toml pins.
+FROM rust:1.100.1-bookworm AS builder
 
 ARG CARGO_FEATURES=""
 

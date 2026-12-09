@@ -130,9 +130,10 @@ pub fn statement_create_resolved(
 ) -> Result<CellEnding, StatementOpError> {
     validate_statement_shape(s)?;
 
-    // Entity subjects must reside in scope. Memory subjects are checked with
-    // evidence below; they bypass the entity resolution ladder. Pending
-    // subjects are not supported.
+    // Entity subjects must be live entities of scope: a tombstoned subject is
+    // refused, and a merged one is refused naming its survivor. Memory
+    // subjects are checked with evidence below; they bypass the entity
+    // resolution ladder. Pending subjects are not supported.
     let subject_entity: Option<EntityId> = match s.subject {
         SubjectRef::Entity(e) => Some(e),
         SubjectRef::Memory(_) => None,
@@ -143,9 +144,7 @@ pub fn statement_create_resolved(
         }
     };
     if let Some(e) = subject_entity {
-        if entity_type_in_scope(wtxn, scope, e)?.is_none() {
-            return Err(StatementOpError::UnknownSubject(e));
-        }
+        require_live_subject(wtxn, scope, e)?;
     }
 
     // Resolution may fold evidence into an existing claim without inserting
@@ -891,6 +890,24 @@ fn entity_type_in_scope(
     Ok(row
         .filter(|r| r.scope() == scope)
         .map(|r| EntityTypeId::from(r.entity_type_id)))
+}
+
+/// Refuses a subject that is not an entity of `scope`, a tombstoned one, and
+/// a merged one naming its survivor.
+fn require_live_subject(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    id: EntityId,
+) -> Result<(), StatementOpError> {
+    use crate::tables::entity::ENTITIES_TABLE;
+    let row = wtxn
+        .open_table(ENTITIES_TABLE)?
+        .get(&id.to_bytes())?
+        .map(|g| g.value())
+        .filter(|r| r.scope() == scope)
+        .ok_or(StatementOpError::UnknownSubject(id))?;
+    crate::entity::ops::require_live(&row)?;
+    Ok(())
 }
 
 fn predicate_get_via(
@@ -1899,6 +1916,62 @@ mod tests {
         matches!(err, StatementOpError::UnknownSubject(_))
             .then_some(())
             .expect("expected UnknownSubject");
+    }
+
+    #[test]
+    fn create_refuses_tombstoned_and_merged_subjects() {
+        use crate::entity::merge::{merge_entity, MergeActor};
+        use crate::entity::ops::{entity_tombstone, EntityOpError};
+        use crate::tables::entity_mention::fixture_entity_keys;
+
+        let (_dir, mut db) = open_db();
+        let pred = intern_fact_entity_pred(&mut db, "liveness");
+        let gone = make_entity(&mut db, "gone");
+        let loser = make_entity(&mut db, "loser");
+        let survivor = make_entity(&mut db, "survivor");
+        let object = make_entity(&mut db, "object");
+        {
+            let wtxn = db.write_txn().unwrap();
+            entity_tombstone(&wtxn, &fixture_entity_keys(), gone).unwrap();
+            merge_entity(
+                &wtxn,
+                survivor,
+                loser,
+                0.9,
+                "duplicate".into(),
+                MergeActor::Space(test_scope().space_id_bytes),
+                3600,
+                T0,
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        }
+        let wtxn = db.write_txn().unwrap();
+        let refused = |subject| {
+            let s = fresh_fact(subject, pred, object);
+            let error =
+                statement_create(&wtxn, test_scope(), SessionId::DEFAULT, &s, T0).unwrap_err();
+            let stored = wtxn
+                .open_table(STATEMENTS_TABLE)
+                .unwrap()
+                .get(&s.id.to_bytes())
+                .unwrap()
+                .is_some();
+            assert!(!stored, "a refused claim writes no row");
+            error
+        };
+        assert!(matches!(
+            refused(gone),
+            StatementOpError::EntityOp(EntityOpError::Tombstoned(id)) if id == gone
+        ));
+        assert!(matches!(
+            refused(loser),
+            StatementOpError::EntityOp(EntityOpError::Merged { id, into })
+                if id == loser && into == survivor
+        ));
+        let s = fresh_fact(survivor, pred, object);
+        statement_create(&wtxn, test_scope(), SessionId::DEFAULT, &s, T0)
+            .expect("the survivor takes the claim");
     }
 
     #[test]

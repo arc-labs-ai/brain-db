@@ -27,6 +27,7 @@ use crate::entity::duplicates::{
 use crate::entity::ops::{
     entity_get_inside_wtxn, entity_identity_get_inside_wtxn, entity_mention_record,
     entity_resolve_or_create, name_tag_of, normalize_name, EntityOpError, MentionWrite,
+    MERGE_REDIRECT_MAX_HOPS,
 };
 use crate::entity::types::{entity_type_lookup, entity_type_lookup_rtxn};
 use crate::extraction::queue::{extraction_queue_remove, ExtractionQueueError};
@@ -34,9 +35,11 @@ use crate::relation::ops::{relation_create, RelationOpError};
 use crate::relation::types::{
     relation_type_intern_or_get, relation_type_system_declared, RelationTypeOpError,
 };
+use crate::row_aad::push_hex;
 use crate::schema::predicate::{predicate_id_by_qname, predicate_intern_or_get, PredicateOpError};
 use crate::space_edit::{EntitySpelling, ENTITY_SPELLINGS_MAX, ENTITY_SPELLING_MAX_BYTES};
 use crate::space_entity_vectors::entity_embed_enqueue;
+use crate::space_schema::{space_predicate_rule, SpacePredicateRule};
 use crate::statement::{
     pack_evidence_ids, statement_create, statement_tombstone, StatementOpError,
 };
@@ -82,7 +85,7 @@ const MAX_REQUEST_EVIDENCE: usize = 8;
 const RECEIPTS: TableDefinition<[u8; 17], &[u8]> =
     TableDefinition::new("__space_derivation_receipts");
 const RECEIPT_TAG: [u8; 4] = *b"BDRV";
-const RECEIPT_LEN: usize = 4 + 16 + 16 + 16 + 4 + 17 + 32 + 32 + 8 + 24 + 1;
+const RECEIPT_LEN: usize = 4 + 16 + 16 + 16 + 4 + 17 + 32 + 32 + 8 + 28 + 1;
 const BODY_PURPOSE: &str = "brain:space-derivation:v1";
 const BODY_VERSION: u8 = 3;
 const DIGEST_DOMAIN: &[u8] = b"brain:space-derivation-digest:v1";
@@ -976,6 +979,10 @@ pub struct DerivedCounts {
     pub retracted: u32,
     /// Merge proposals the record stored.
     pub proposals: u32,
+    /// Extracted statements and relations left out: a statement of a kind the
+    /// space's schema does not admit for its predicate, and a statement or
+    /// relation naming an entity whose merge ends at a deleted entity.
+    pub dropped: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1261,8 +1268,9 @@ fn apply_graph(
 
     let retraction_only = retraction_only_entities(graph);
     let mut entities = Vec::with_capacity(graph.entities.len());
+    let extraction = source.is_some();
     for (entity, retraction_only) in graph.entities.iter().zip(retraction_only) {
-        let entity_type = entity_type_id(txn, scope, &entity.entity_type, source.is_some())?;
+        let entity_type = entity_type_id(txn, scope, &entity.entity_type, extraction)?;
         let payload = if entity.attributes.is_empty() {
             MentionPayload::named(entity.spelling.clone())
         } else {
@@ -1289,13 +1297,25 @@ fn apply_graph(
             }
             _ => None,
         };
-        // An entity only retractions name is resolved, never created: when
-        // the space holds none under its tag it is left out, and the
-        // retractions naming it withdraw nothing.
+        // An extraction, and an entity only retractions name, resolve by tag
+        // through any merge to its survivor. An entity only retractions name
+        // is resolved, never created: when the space holds none under its tag
+        // it is left out, and the retractions naming it withdraw nothing. A
+        // tag whose merge ends at a deleted entity leaves the entity out, and
+        // the statements and relations naming it are dropped. A request
+        // resolves by tag without following a merge, so it is refused naming
+        // the survivor.
         let held = match attach_to {
             Some(target) => Some(target),
-            None if retraction_only => {
-                held_entity_by_tag(txn, keys, scope, entity_type, &entity.spelling)?
+            None if extraction || retraction_only => {
+                match tag_holder(txn, keys, scope, entity_type, &entity.spelling)? {
+                    TagHolder::Live(id) => Some(id),
+                    TagHolder::Vacant if !retraction_only => None,
+                    TagHolder::Vacant | TagHolder::Deleted => {
+                        entities.push(None);
+                        continue;
+                    }
+                }
             }
             None => None,
         };
@@ -1303,10 +1323,6 @@ fn apply_graph(
             Some(target) => {
                 entity_mention_record(txn, keys, target, &mention(payload, at))?;
                 target
-            }
-            None if retraction_only => {
-                entities.push(None);
-                continue;
             }
             None => entity_resolve_or_create(
                 txn,
@@ -1344,9 +1360,6 @@ fn apply_graph(
         DerivedNode::Derived(ordinal) => entities[usize::from(ordinal)],
         DerivedNode::Existing(id) => Some(id),
         DerivedNode::Memory => unreachable!("a memory node is not an entity"),
-    };
-    let node = |node: DerivedNode| {
-        held(node).expect("a statement or relation endpoint is never retraction-only")
     };
 
     // Retractions run before the record's own statements, so a claim the
@@ -1390,6 +1403,32 @@ fn apply_graph(
     if let (Some((memory_id, _)), Some(tier)) = (source, source_tier) {
         let writer = WriterChannel::first_party(0);
         for derived in &graph.statements {
+            if !kind_admitted(txn, scope, &derived.predicate, derived.kind)? {
+                counts.dropped += 1;
+                continue;
+            }
+            let subject = match derived.subject {
+                DerivedNode::Memory => SubjectRef::Memory(memory_id),
+                other => match held(other) {
+                    Some(id) => SubjectRef::Entity(id),
+                    None => {
+                        counts.dropped += 1;
+                        continue;
+                    }
+                },
+            };
+            let object = match &derived.object {
+                DerivedObject::Text(text) => {
+                    StatementObject::Value(StatementValue::Text(text.clone()))
+                }
+                DerivedObject::Node(other) => match held(*other) {
+                    Some(id) => StatementObject::Entity(id),
+                    None => {
+                        counts.dropped += 1;
+                        continue;
+                    }
+                },
+            };
             let predicate = predicate_intern_or_get(
                 txn,
                 DeclScope::space(derived.predicate.namespace(), space_bytes),
@@ -1397,16 +1436,6 @@ fn apply_graph(
                 lsn.raw(),
                 at,
             )?;
-            let subject = match derived.subject {
-                DerivedNode::Memory => SubjectRef::Memory(memory_id),
-                other => SubjectRef::Entity(node(other)),
-            };
-            let object = match &derived.object {
-                DerivedObject::Text(text) => {
-                    StatementObject::Value(StatementValue::Text(text.clone()))
-                }
-                DerivedObject::Node(other) => StatementObject::Entity(node(*other)),
-            };
             let evidence = pack_evidence_ids(
                 txn,
                 scope,
@@ -1472,6 +1501,10 @@ fn apply_graph(
     let mut relations = Vec::with_capacity(graph.relations.len());
     if let Some(subject) = derivation.subject {
         for derived in &graph.relations {
+            let (Some(from), Some(to)) = (held(derived.from), held(derived.to)) else {
+                counts.dropped += 1;
+                continue;
+            };
             let relation_type = relation_type_id(
                 txn,
                 &derived.relation_type,
@@ -1487,8 +1520,8 @@ fn apply_graph(
             let mut relation = Relation::new_root(
                 derived.id,
                 relation_type,
-                node(derived.from),
-                node(derived.to),
+                from,
+                to,
                 derived.confidence,
                 evidence,
                 derived.extractor_id,
@@ -1535,15 +1568,26 @@ fn retraction_only_entities(graph: &DerivedGraph) -> Vec<bool> {
     only
 }
 
-/// The live entity of `entity_type` in `scope` that `spelling`'s name tag
-/// names, if the space holds one.
-fn held_entity_by_tag(
+/// What `spelling`'s name tag under `entity_type` holds in `scope`.
+enum TagHolder {
+    /// The space holds no entity under the tag.
+    Vacant,
+    /// The live entity the tag names, or the live survivor its merges end at.
+    Live(EntityId),
+    /// The tag's entity, or the end of its merges, is deleted or not of this
+    /// space.
+    Deleted,
+}
+
+/// Resolves `spelling`'s name tag, following merges to their survivor. A
+/// merge chain longer than [`MERGE_REDIRECT_MAX_HOPS`] is a corrupt cycle.
+fn tag_holder(
     txn: &WriteTransaction,
     keys: &dyn EntityKeys,
     scope: RowScope,
     entity_type: EntityTypeId,
     spelling: &str,
-) -> Result<Option<EntityId>, SpaceDerivationError> {
+) -> Result<TagHolder, SpaceDerivationError> {
     let tag = name_tag_of(keys, entity_type, spelling)?;
     let found = txn
         .open_table(ENTITY_BY_NAME_TAG_TABLE)?
@@ -1554,10 +1598,47 @@ fn held_entity_by_tag(
             tag,
         ))?
         .map(|g| EntityId::from(g.value()));
-    match found {
-        Some(id) if live_entity_of_type(txn, scope, entity_type, id)? => Ok(Some(id)),
-        _ => Ok(None),
+    let Some(start) = found else {
+        return Ok(TagHolder::Vacant);
+    };
+    let mut current = start;
+    for _ in 0..=MERGE_REDIRECT_MAX_HOPS {
+        let Some(row) = entity_identity_get_inside_wtxn(txn, current)? else {
+            return Ok(TagHolder::Deleted);
+        };
+        if row.scope() != scope || row.is_tombstoned() {
+            return Ok(TagHolder::Deleted);
+        }
+        match row.merged_into() {
+            Some(into) => current = into,
+            None => return Ok(TagHolder::Live(current)),
+        }
     }
+    Err(EntityOpError::MergeRedirectCycle(start).into())
+}
+
+/// Whether the space's active schema admits a `kind` claim on `predicate`.
+/// A reserved predicate, an undeclared one and one declared without a kind
+/// admit every kind.
+fn kind_admitted(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    predicate: &QualifiedName,
+    kind: StatementKind,
+) -> Result<bool, SpaceDerivationError> {
+    if predicate.namespace() == SYSTEM_SCHEMA_NAMESPACE {
+        return Ok(true);
+    }
+    Ok(
+        match space_predicate_rule(txn, scope, predicate.as_str())? {
+            SpacePredicateRule::Declared {
+                kind: Some(declared),
+            } => declared == kind,
+            SpacePredicateRule::Declared { kind: None }
+            | SpacePredicateRule::Open
+            | SpacePredicateRule::Undeclared => true,
+        },
+    )
 }
 
 /// Whether `id` is a live, unmerged entity of `scope`.
@@ -1945,13 +2026,6 @@ fn body_aad(identity: SpaceIdentity, origin: DerivationOrigin) -> RowAad {
     RowAad::new(identity.namespace().to_string(), row, BODY_PURPOSE)
 }
 
-fn push_hex(out: &mut String, bytes: &[u8]) {
-    use std::fmt::Write;
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-}
-
 /// A digest of the whole record keyed by the generation's name-tag key, so it
 /// confirms no guessed content to a reader without that key.
 fn body_digest(
@@ -2011,6 +2085,7 @@ fn encode_receipt(receipt: SpaceDerivationReceipt) -> Vec<u8> {
         receipt.counts.relations,
         receipt.counts.retracted,
         receipt.counts.proposals,
+        receipt.counts.dropped,
     ] {
         bytes.extend_from_slice(&count.to_be_bytes());
     }
@@ -2055,6 +2130,7 @@ fn decode_receipt(
         relations: count()?,
         retracted: count()?,
         proposals: count()?,
+        dropped: count()?,
     };
     let stale = match reader.u8() {
         Some(0) => false,
@@ -3067,6 +3143,7 @@ mod tests {
                 relations: 1,
                 retracted: 0,
                 proposals: 0,
+                dropped: 0,
             }
         );
         assert_eq!(receipt.lsn(), Lsn(9));
@@ -4829,4 +4906,5 @@ mod tests {
 
     mod batch;
     mod corrections;
+    mod liveness;
 }

@@ -99,6 +99,8 @@ use brain_storage::{NamespacePaths, NamespaceUuid};
 use parking_lot::{Mutex, RwLock};
 use zeroize::Zeroizing;
 
+use crate::erasure_access::DestructionSigner;
+
 /// The keystore scope the entity graph's key tree lives under, inside a
 /// namespace's own keystore.
 ///
@@ -316,7 +318,9 @@ impl NamespaceGenerationCustody {
 /// the same handles rather than a second writer onto the same files.
 #[derive(Clone)]
 struct OpenNamespace {
-    #[cfg_attr(not(test), expect(dead_code))]
+    /// The concrete entity key tree behind `entity`, which tests destroy
+    /// subject keys through.
+    #[cfg(test)]
     erasure: Arc<KeystoreEntityKeys<Arc<FileReplica>>>,
     entity: Arc<dyn EntityKeys + Send + Sync>,
     space: Arc<dyn SpaceKeys + Send + Sync>,
@@ -548,34 +552,12 @@ impl KeystoreKeySources {
         })
     }
 
-    /// The same entity key tree used by the row store in `namespace`'s own
-    /// directory.
-    #[cfg_attr(not(test), expect(dead_code))]
-    pub(crate) fn erasure_keys(
-        &self,
-        namespace: &NamespacePaths,
-    ) -> Result<Arc<KeystoreEntityKeys<Arc<FileReplica>>>, NamespaceKeyError> {
-        self.key_sources(namespace)?;
-        let address = namespace.uuid();
-        let opened = self.opened.lock();
-        opened
-            .get(&address)
-            .map(|keys| Arc::clone(&keys.erasure))
-            .ok_or_else(|| {
-                NamespaceKeyError::new(&address.to_string(), "namespace key tree is not open")
-            })
-    }
-
     /// The verifier a tenant checks this engine's destruction records and
     /// receipts against. Public by construction: it is the half of the
     /// signing key that is meant to travel.
     #[must_use]
     pub fn verifier(&self) -> LogVerifier {
         self.verifier
-    }
-
-    pub(crate) fn signer(&self) -> Result<LogSigner, LogError> {
-        LogSigner::from_seed(self.seed.as_ref())
     }
 
     /// The write-once replica one keystore's destruction log is replicated to.
@@ -676,10 +658,17 @@ impl KeystoreKeySources {
         }
 
         Ok(OpenNamespace {
+            #[cfg(test)]
             erasure: Arc::clone(&entity),
             entity: Arc::new(MintOnFirstWrite { inner: entity }),
             space,
         })
+    }
+}
+
+impl DestructionSigner for KeystoreKeySources {
+    fn signer(&self) -> Result<LogSigner, LogError> {
+        LogSigner::from_seed(self.seed.as_ref())
     }
 }
 
@@ -2094,9 +2083,9 @@ mod tests {
             .expect("globex's first seal mints its own subject key");
 
         let signer = sources.signer().expect("signer");
-        sources
-            .erasure_keys(&acme_paths)
-            .expect("acme erasure keys")
+        sources.key_sources(&acme_paths).expect("acme key sources");
+        let acme_erasure = Arc::clone(&sources.opened.lock()[&acme_paths.uuid()].erasure);
+        acme_erasure
             .destroy_subject(&signer, subject(), 1_700_000_000_000)
             .expect("the erasure records its destruction");
 

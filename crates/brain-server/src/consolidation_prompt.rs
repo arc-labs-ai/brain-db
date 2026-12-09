@@ -1,6 +1,7 @@
 //! The consolidation prompt builder.
 //!
-//! Both summarizer adapters use this one prompt. It is hard-coded:
+//! Both summarizer adapters and the space consolidation adapter use this
+//! one prompt. It is hard-coded:
 //! `[summarizer]` carries no prompt knob, so there is nothing an
 //! operator can override.
 
@@ -14,7 +15,7 @@ const SYSTEM_PROMPT: &str =
 /// `(system_prompt, user_prompt)` so the OpenAI adapter (which uses
 /// messages) and the Ollama adapter (which takes a single prompt
 /// string) can format as needed.
-pub(crate) fn build_consolidation_prompt(memories: &[&str]) -> (&'static str, String) {
+pub fn build_consolidation_prompt(memories: &[&str]) -> (&'static str, String) {
     let mut user = String::with_capacity(64 + memories.iter().map(|m| m.len() + 8).sum::<usize>());
     user.push_str("Memories:\n");
     for (idx, memory) in memories.iter().enumerate() {
@@ -28,7 +29,7 @@ pub(crate) fn build_consolidation_prompt(memories: &[&str]) -> (&'static str, St
 /// Convenience for adapters that want a single combined string
 /// (Ollama's `/api/generate` doesn't take a system/user split).
 #[cfg_attr(not(feature = "summarizer-ollama"), allow(dead_code))]
-pub(crate) fn combined_prompt(memories: &[&str]) -> String {
+pub fn combined_prompt(memories: &[&str]) -> String {
     let (system, user) = build_consolidation_prompt(memories);
     format!("{system}\n\n{user}")
 }

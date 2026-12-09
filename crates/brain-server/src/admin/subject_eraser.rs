@@ -21,6 +21,7 @@ use brain_ops::OpError;
 use parking_lot::Mutex;
 
 use super::handlers::erasure::{EraseError, SubjectEraser};
+use crate::erasure_access::{DestructionSigner as _, ShardNamespaceStores as _};
 use crate::shard::keys::KeystoreKeySources;
 use crate::shard::{DispatchError, ShardHandle, SpaceSubjectEraseOutcome};
 
@@ -30,7 +31,7 @@ const PLACEMENT_PAGE_ROWS: NonZeroUsize = match NonZeroUsize::new(256) {
     None => panic!("a placement page holds at least one row"),
 };
 
-pub(crate) struct StoreSubjectEraser {
+pub struct StoreSubjectEraser {
     shards: Arc<Vec<ShardHandle>>,
     keys: Option<Arc<KeystoreKeySources>>,
     receipts: Mutex<HashMap<PathBuf, ReceiptLog>>,
@@ -55,10 +56,7 @@ fn failed(stage: &'static str, error: impl std::fmt::Display) -> EraseError {
 }
 
 impl StoreSubjectEraser {
-    pub(crate) fn new(
-        shards: Arc<Vec<ShardHandle>>,
-        keys: Option<Arc<KeystoreKeySources>>,
-    ) -> Self {
+    pub fn new(shards: Arc<Vec<ShardHandle>>, keys: Option<Arc<KeystoreKeySources>>) -> Self {
         Self {
             shards,
             keys,
@@ -68,7 +66,7 @@ impl StoreSubjectEraser {
 
     fn namespace(&self, name: &str) -> Result<NamespaceStore, EraseError> {
         for shard in self.shards.iter() {
-            let Some(stores) = &shard.namespace_stores else {
+            let Some(stores) = shard.namespace_stores() else {
                 continue;
             };
             let rtxn = stores

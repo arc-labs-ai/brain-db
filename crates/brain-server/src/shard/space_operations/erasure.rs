@@ -44,6 +44,7 @@ use super::writes::{
     apply_failed, unresolved, Effect, LaneCtx, LaneReply, SlotJob, SlotWrite, Stage, StageError,
 };
 use super::{now_unix_nanos, unavailable, KeystoreKeySources, SpaceOperations};
+use crate::erasure_access::DestructionSigner as _;
 
 /// What erasing a subject from one space answered, once per erasure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

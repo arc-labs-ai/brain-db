@@ -32,6 +32,8 @@ use super::super::errors::{custody_refusal, selection_failure, unavailable};
 use super::residency::RegistryBounds;
 use super::slot::{PublishedRead, ReadySlot};
 use super::SlotKey;
+#[cfg(feature = "wal-crash-test-hooks")]
+use crate::erasure_access::DestructionSigner as _;
 use crate::shard::space_recovery::{revert_unlogged_retirement, ReconciledSpaceWal};
 
 /// Where slots open their generations from: the shard's namespace stores, its

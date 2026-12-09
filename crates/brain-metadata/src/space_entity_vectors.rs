@@ -38,6 +38,7 @@ use crate::entity::ops::{
     entity_identity_get, entity_identity_get_inside_wtxn, entity_rendered_name,
     entity_rendered_name_inside_wtxn, EntityOpError,
 };
+use crate::row_aad::{push_hex, SPACE_KEYED};
 use crate::tables::entity::EntityMetadata;
 use crate::tables::entity_mention::{
     EntityKeys, MentionKeyError, NameTag, NameTagKey, RowAad, SubjectDataKeys, NAME_TAG_LEN,
@@ -538,7 +539,7 @@ impl SpaceEntityVectors {
         row.push('/');
         match sealed_under {
             Some(subject) => push_hex(&mut row, &subject.to_bytes()),
-            None => row.push_str("space"),
+            None => row.push_str(SPACE_KEYED),
         }
         row.push('/');
         push_hex(&mut row, &model);
@@ -1700,13 +1701,6 @@ fn vector_from_bytes(bytes: &[u8]) -> Option<Box<[f32; VECTOR_DIM]>> {
         *value = f32::from_le_bytes(*lane);
     }
     Some(out)
-}
-
-fn push_hex(out: &mut String, bytes: &[u8]) {
-    use std::fmt::Write;
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
 }
 
 /// Moves the generation's next LSN past `lsn`; it never moves back.

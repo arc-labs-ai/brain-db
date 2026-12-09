@@ -42,6 +42,7 @@ mod residency;
 pub mod schema_migration;
 pub mod slot_reclaim;
 pub mod snapshot;
+mod space_backoff;
 pub mod space_consolidation;
 mod space_derivation;
 pub mod space_entity_index;

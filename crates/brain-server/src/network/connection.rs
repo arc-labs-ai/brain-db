@@ -45,9 +45,9 @@ use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn, Instrument as _};
 
-pub use crate::dispatch::Topology;
+pub use super::dispatch::Topology;
 
-use crate::dispatch::{
+use super::dispatch::{
     build_server_ping_frame, dispatch_frame, error_frame, run_op_dispatch, Action, CancelSubscribe,
     ConnState, IdleTimer, SubscribeStart, Tick, TxnRouteOutcome,
 };
@@ -565,7 +565,7 @@ impl BoundConnectionListener {
 /// reader + writer halves and runs three loops:
 ///
 /// 1. **Reader** — pulls frames from the socket, decides via
-///    [`crate::dispatch::dispatch_frame`] whether to handle inline,
+///    [`super::dispatch::dispatch_frame`] whether to handle inline,
 ///    spawn a per-op dispatch sub-task, or close. Drives the idle /
 ///    auth timer in the same `select!`.
 /// 2. **Writer** — drains a per-connection `flume` queue and writes
@@ -870,7 +870,7 @@ where
                         // Once handshake is complete, drop the auth deadline.
                         if matches!(
                             state.phase,
-                            crate::dispatch::ConnPhase::Established { .. }
+                            super::dispatch::ConnPhase::Established { .. }
                         ) {
                             handshake_deadline = None;
                         }
@@ -1450,7 +1450,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering as AtomicOrdering;
 
-    use crate::shard::ShardRequest;
+    use crate::shard::test_support::detached_handle;
 
     #[test]
     fn defaults_match_spec_caps() {
@@ -1521,17 +1521,12 @@ mod tests {
         let counter = Arc::new(AtomicUsize::new(0));
         let mut shards = Vec::with_capacity(n as usize);
         for shard_id in 0..n {
-            let (tx, rx) = flume::unbounded::<ShardRequest>();
+            let (handle, inbox) = detached_handle(shard_id);
             let counter_for_task = counter.clone();
-            tokio::spawn(async move {
-                while let Ok(req) = rx.recv_async().await {
-                    if let ShardRequest::AbortOrphanedTxns { reply_tx, .. } = req {
-                        counter_for_task.fetch_add(1, AtomicOrdering::SeqCst);
-                        let _ = reply_tx.send_async(0).await;
-                    }
-                }
-            });
-            shards.push(ShardHandle::new_for_test(shard_id, tx));
+            tokio::spawn(inbox.answer_orphan_sweeps(move || {
+                counter_for_task.fetch_add(1, AtomicOrdering::SeqCst);
+            }));
+            shards.push(handle);
         }
         (shards, counter)
     }

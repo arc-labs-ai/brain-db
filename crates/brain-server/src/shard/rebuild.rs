@@ -40,27 +40,27 @@ use tracing::{debug, error, info, warn};
 
 /// Basenames for the four derived-index snapshot triples. All four triples
 /// share a checkpoint bundle with the memory graph's snapshot.
-pub(crate) const ENTITY_SNAPSHOT_BASENAME: &str = "entity_hnsw";
-pub(crate) const HYPE_SNAPSHOT_BASENAME: &str = "hype_hnsw";
-pub(crate) const STATEMENT_SNAPSHOT_BASENAME: &str = "statement_hnsw";
-pub(crate) const STATEMENT_QUESTION_SNAPSHOT_BASENAME: &str = "statement_question_hnsw";
+pub const ENTITY_SNAPSHOT_BASENAME: &str = "entity_hnsw";
+pub const HYPE_SNAPSHOT_BASENAME: &str = "hype_hnsw";
+pub const STATEMENT_SNAPSHOT_BASENAME: &str = "statement_hnsw";
+pub const STATEMENT_QUESTION_SNAPSHOT_BASENAME: &str = "statement_question_hnsw";
 
 /// The four derived HNSW indexes a shard snapshots beside the memory graph,
 /// with the embedding model whose vectors the statement index holds.
 #[derive(Clone)]
-pub(crate) struct DerivedIndexes {
-    pub(crate) entity: Arc<RwLock<EntityHnswIndex>>,
-    pub(crate) hype: Arc<RwLock<HypeHnswIndex>>,
-    pub(crate) statement: Arc<RwLock<StatementHnswIndex>>,
-    pub(crate) statement_question: Arc<RwLock<StatementQuestionHnswIndex>>,
-    pub(crate) embedding_model_fp: [u8; 16],
+pub struct DerivedIndexes {
+    pub entity: Arc<RwLock<EntityHnswIndex>>,
+    pub hype: Arc<RwLock<HypeHnswIndex>>,
+    pub statement: Arc<RwLock<StatementHnswIndex>>,
+    pub statement_question: Arc<RwLock<StatementQuestionHnswIndex>>,
+    pub embedding_model_fp: [u8; 16],
 }
 
 impl DerivedIndexes {
     /// Build the four indexes empty so a snapshot-source fixture can be
     /// constructed without a live shard.
     #[cfg(test)]
-    pub(crate) fn empty() -> Self {
+    pub fn empty() -> Self {
         Self {
             entity: Arc::new(RwLock::new(
                 EntityHnswIndex::new(brain_index::entity_hnsw::EntityHnswParams::default_v1())
@@ -97,7 +97,7 @@ impl DerivedIndexes {
 /// obtain one outside tests — a bare store handle does not implement this
 /// trait in a non-test build, so the shard store cannot reach a rebuild by
 /// being passed where a tenant store belongs.
-pub(crate) trait TenantStores {
+pub trait TenantStores {
     /// The stores to read, in a stable order.
     fn tenant_stores(&self) -> &[SharedMetadataDb];
 }
@@ -128,7 +128,7 @@ fn holds_namespace_directory(ns_root: &std::path::Path) -> bool {
 /// tenant publishes that tenant's entities as absent. This is the one caller
 /// for which partial coverage is worse than no rebuild at all.
 #[derive(Debug)]
-pub(crate) struct NamespaceSweep {
+pub struct NamespaceSweep {
     namespaces: Vec<brain_core::NamespaceId>,
     stores: Vec<SharedMetadataDb>,
 }
@@ -180,7 +180,7 @@ impl NamespaceSweep {
     /// that name. A rebuild that cannot read the catalog cannot prove it
     /// covered every namespace, so it refuses rather than publishing an index
     /// that reports a tenant's rows as absent.
-    pub(crate) fn complete(
+    pub fn complete(
         stores: &NamespaceStores,
         shard_root: &std::path::Path,
     ) -> Result<Self, String> {
@@ -243,9 +243,7 @@ impl NamespaceSweep {
     /// namespace, so a caller rebuilding one needs the id as well as the
     /// store. A shard-wide index does not, which is what
     /// [`TenantStores::tenant_stores`] still answers.
-    pub(crate) fn pairs(
-        &self,
-    ) -> impl Iterator<Item = (brain_core::NamespaceId, &SharedMetadataDb)> {
+    pub fn pairs(&self) -> impl Iterator<Item = (brain_core::NamespaceId, &SharedMetadataDb)> {
         self.namespaces.iter().copied().zip(self.stores.iter())
     }
 }
@@ -332,7 +330,7 @@ fn entity_rows(stores: &dyn TenantStores) -> Result<Vec<EntityRow>, String> {
 /// `None` when any live entity lacks a durable vector: the index is then
 /// ineligible because rebuilding it would re-embed that entity's canonical
 /// name, which a snapshot cannot prove it reproduced.
-pub(crate) fn entity_currency(stores: &dyn TenantStores) -> Currency<[u8; 16]> {
+pub fn entity_currency(stores: &dyn TenantStores) -> Currency<[u8; 16]> {
     let rows = entity_rows(stores).map_err(|e| format!("entity currency: {e}"))?;
     let mut digest = brain_index::persistence::SourceDigest::new("brain.entity_hnsw");
     let mut keys = Vec::with_capacity(rows.len());
@@ -433,7 +431,7 @@ fn hype_rows(stores: &dyn TenantStores) -> Result<Vec<HypeRow>, String> {
 
 /// Digest every durable HyPE question vector across every namespace and return
 /// the same sorted keys the digest absorbed.
-pub(crate) fn hype_currency(stores: &dyn TenantStores) -> Currency<[u8; 16]> {
+pub fn hype_currency(stores: &dyn TenantStores) -> Currency<[u8; 16]> {
     let rows = hype_rows(stores).map_err(|e| format!("HyPE currency: {e}"))?;
     let mut digest = brain_index::persistence::SourceDigest::new("brain.hype_hnsw");
     let mut keys = Vec::with_capacity(rows.len());
@@ -512,7 +510,7 @@ fn statement_rows_question(stores: &dyn TenantStores) -> Result<Vec<StatementQue
 
 /// Digest every durable statement-question vector across every namespace and
 /// return the same sorted keys the digest absorbed.
-pub(crate) fn statement_question_currency(stores: &dyn TenantStores) -> Currency<[u8; 17]> {
+pub fn statement_question_currency(stores: &dyn TenantStores) -> Currency<[u8; 17]> {
     let rows =
         statement_rows_question(stores).map_err(|e| format!("statement question currency: {e}"))?;
     let mut digest = brain_index::persistence::SourceDigest::new("brain.statement_question_hnsw");
@@ -539,7 +537,7 @@ pub(crate) fn statement_question_currency(stores: &dyn TenantStores) -> Currency
 /// sealed under the writing subject's data key. A store with none refuses the
 /// proof for the set rather than digesting a namespace's statements as
 /// unrenderable.
-pub(crate) fn statement_currency(
+pub fn statement_currency(
     stores: &dyn TenantStores,
     embedding_model_fp: [u8; 16],
 ) -> Currency<[u8; 16]> {
@@ -652,27 +650,6 @@ pub enum RebuildTarget {
     TantivyStatement,
 }
 
-impl RebuildTarget {
-    /// Parse the `?index=` admin query value. Returns `None` for an
-    /// unknown target so the route can answer `400`.
-    pub(crate) fn from_query(s: &str) -> Option<Self> {
-        match s {
-            "memory_hnsw" | "memory" | "ann" => Some(Self::MemoryHnsw),
-            "entity_hnsw" | "entity" => Some(Self::EntityHnsw),
-            "hype_hnsw" | "hype" => Some(Self::HypeHnsw),
-            "statement_question_hnsw" | "statement_question" | "question_bridge" => {
-                Some(Self::StatementQuestionHnsw)
-            }
-            "all" => Some(Self::All),
-            "tantivy_memory" | "memory_text" | "lexical_memory" => Some(Self::TantivyMemory),
-            "tantivy_statement" | "statement_text" | "lexical_statement" => {
-                Some(Self::TantivyStatement)
-            }
-            _ => None,
-        }
-    }
-}
-
 /// Rebuild the entity HNSW from `ENTITIES_TABLE` in every namespace.
 ///
 /// Gathers across the whole store set and publishes **once**: the index is
@@ -685,7 +662,7 @@ impl RebuildTarget {
 /// empty string: it contributes no re-embed, because embedding `""` would put
 /// a point in the resolver's index that every cue is equally near. A store
 /// with no key material can read no name at all and the rebuild is refused.
-pub(in crate::shard) fn rebuild_entity_hnsw(
+pub fn rebuild_entity_hnsw(
     index: &Arc<RwLock<EntityHnswIndex>>,
     stores: &dyn TenantStores,
     dispatcher: &dyn Dispatcher,
@@ -757,7 +734,7 @@ fn rebuild_entity_hnsw_rows(
 ///
 /// The vectors are the source of truth (no re-embed fallback); a
 /// missing/empty table just means that namespace holds no questions.
-pub(in crate::shard) fn rebuild_hype_hnsw(
+pub fn rebuild_hype_hnsw(
     index: &Arc<RwLock<HypeHnswIndex>>,
     stores: &dyn TenantStores,
 ) -> Result<usize, String> {
@@ -778,7 +755,7 @@ pub(in crate::shard) fn rebuild_hype_hnsw(
 /// Rebuild the per-statement question-bridge pool from the durable
 /// `statement_question_vectors` rows in every namespace, publishing **once**
 /// over the gathered set. Same durable-source model as HyPE.
-pub(in crate::shard) fn rebuild_statement_question_hnsw(
+pub fn rebuild_statement_question_hnsw(
     index: &Arc<RwLock<StatementQuestionHnswIndex>>,
     stores: &dyn TenantStores,
 ) -> Result<usize, String> {
@@ -803,7 +780,7 @@ pub(in crate::shard) fn rebuild_statement_question_hnsw(
 /// statements that the embed worker cannot render. Snapshots are refused for
 /// ineligible or drifted indexes, while a save failure leaves the checkpoint
 /// successful because these snapshots are caches over rows already captured.
-pub(crate) fn save_derived_snapshots(
+pub fn save_derived_snapshots(
     dir: &std::path::Path,
     shard_uuid: [u8; 16],
     taken_at_lsn: u64,
@@ -956,7 +933,7 @@ pub(crate) fn save_derived_snapshots(
 /// Serve a current entity snapshot when authoritative rows prove it current;
 /// otherwise rebuild from those rows. The return value is the number of
 /// indexed entities, whether loaded or rebuilt.
-pub(in crate::shard) fn load_or_rebuild_entity_hnsw(
+pub fn load_or_rebuild_entity_hnsw(
     index: &Arc<RwLock<EntityHnswIndex>>,
     stores: &dyn TenantStores,
     dispatcher: &dyn Dispatcher,
@@ -998,7 +975,7 @@ pub(in crate::shard) fn load_or_rebuild_entity_hnsw(
 /// Serve a current HyPE snapshot when authoritative rows prove it current;
 /// otherwise rebuild from those rows. The return value is the number of
 /// indexed questions, whether loaded or rebuilt.
-pub(in crate::shard) fn load_or_rebuild_hype_hnsw(
+pub fn load_or_rebuild_hype_hnsw(
     index: &Arc<RwLock<HypeHnswIndex>>,
     stores: &dyn TenantStores,
     shard_uuid: [u8; 16],
@@ -1039,7 +1016,7 @@ pub(in crate::shard) fn load_or_rebuild_hype_hnsw(
 /// Serve a current statement-question snapshot when authoritative rows prove
 /// it current; otherwise rebuild from those rows. The return value is the
 /// number of indexed statement-question vectors, whether loaded or rebuilt.
-pub(in crate::shard) fn load_or_rebuild_statement_question_hnsw(
+pub fn load_or_rebuild_statement_question_hnsw(
     index: &Arc<RwLock<StatementQuestionHnswIndex>>,
     stores: &dyn TenantStores,
     shard_uuid: [u8; 16],
@@ -1086,7 +1063,7 @@ pub(in crate::shard) fn load_or_rebuild_statement_question_hnsw(
 /// may omit statements the embed worker cannot render, but it never serves a
 /// node for a statement outside redb's live set. A refusal supplies the reason
 /// the caller must seed the embed queue.
-pub(crate) fn load_statement_hnsw(
+pub fn load_statement_hnsw(
     index: &Arc<RwLock<StatementHnswIndex>>,
     stores: &dyn TenantStores,
     shard_uuid: [u8; 16],
@@ -2660,47 +2637,5 @@ mod tests {
             live_ids.len(),
             "the bridge holds points for live statements only",
         );
-    }
-
-    // ----- target parsing ------------------------------------------------
-
-    #[test]
-    fn rebuild_target_from_query_parses_known_and_rejects_unknown() {
-        assert_eq!(
-            RebuildTarget::from_query("memory_hnsw"),
-            Some(RebuildTarget::MemoryHnsw)
-        );
-        assert_eq!(
-            RebuildTarget::from_query("entity_hnsw"),
-            Some(RebuildTarget::EntityHnsw)
-        );
-        assert_eq!(
-            RebuildTarget::from_query("hype_hnsw"),
-            Some(RebuildTarget::HypeHnsw)
-        );
-        assert_eq!(
-            RebuildTarget::from_query("statement_question_hnsw"),
-            Some(RebuildTarget::StatementQuestionHnsw)
-        );
-        assert_eq!(RebuildTarget::from_query("all"), Some(RebuildTarget::All));
-        assert_eq!(
-            RebuildTarget::from_query("tantivy_memory"),
-            Some(RebuildTarget::TantivyMemory)
-        );
-        assert_eq!(
-            RebuildTarget::from_query("memory_text"),
-            Some(RebuildTarget::TantivyMemory)
-        );
-        assert_eq!(
-            RebuildTarget::from_query("tantivy_statement"),
-            Some(RebuildTarget::TantivyStatement)
-        );
-        assert_eq!(
-            RebuildTarget::from_query("statement_text"),
-            Some(RebuildTarget::TantivyStatement)
-        );
-        // Bare "tantivy" is ambiguous (which lexical index?) → unknown.
-        assert_eq!(RebuildTarget::from_query("tantivy"), None);
-        assert_eq!(RebuildTarget::from_query(""), None);
     }
 }

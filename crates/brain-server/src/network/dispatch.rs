@@ -52,7 +52,7 @@ use crate::shard::{DispatchError, ShardHandle};
 
 /// Connection lifecycle phase.
 #[derive(Clone, Debug)]
-pub(crate) enum ConnPhase {
+pub enum ConnPhase {
     AwaitingHello,
     AwaitingAuth,
     Established {
@@ -66,17 +66,17 @@ pub(crate) enum ConnPhase {
 }
 
 /// Mutable per-connection state. Lives on the receiver-loop stack.
-pub(crate) struct ConnState {
-    pub(crate) phase: ConnPhase,
-    pub(crate) connection_id: [u8; 16],
-    pub(crate) negotiated_version: u8,
+pub struct ConnState {
+    pub phase: ConnPhase,
+    pub connection_id: [u8; 16],
+    pub negotiated_version: u8,
     /// Monotonic instant of the last authoritative revocation check for
     /// this connection's key. Stamped at AUTH (the full credential
     /// resolution) and refreshed by the live re-check in `dispatch_frame`.
     /// The common per-op path only compares this against
     /// [`REVOCATION_RECHECK_WINDOW`]; the redb read fires at most once per
     /// window. See [`enforce_live_revocation`].
-    pub(crate) last_revocation_check: Instant,
+    pub last_revocation_check: Instant,
     /// Set once this connection dispatches a `TXN_BEGIN`. Gates the
     /// disconnect-time orphan-txn sweep: a connection that never opened a
     /// transaction has nothing to abort, so it skips the per-shard sweep
@@ -84,7 +84,7 @@ pub(crate) struct ConnState {
     /// Conservatively latched on dispatch (not on shard-side success): if
     /// a `TXN_BEGIN` was sent we sweep, so a txn that did open is never
     /// missed even if its response never made it back.
-    pub(crate) opened_txn: bool,
+    pub opened_txn: bool,
     /// Per-connection transaction affinity: which shard each `txn_id` was
     /// begun on. A delegated (`act_as`) `TXN_BEGIN` routes to the target
     /// space's shard, but `TXN_COMMIT` / `TXN_ABORT` carry no `act_as` and
@@ -93,14 +93,14 @@ pub(crate) struct ConnState {
     /// begun (the commit fails as `TxnNotFound`). The `TxnStore` is
     /// per-shard, so a txn's whole lifecycle must land on one shard. This
     /// router records the begin-time shard and pins the commit/abort to it.
-    pub(crate) txn_shards: TxnShardRouter,
+    pub txn_shards: TxnShardRouter,
     /// Whether this connection's transport protects its contents (TLS, mTLS,
     /// or a loopback peer). Set once at accept and never changed.
-    pub(crate) transport_confidential: bool,
+    pub transport_confidential: bool,
 }
 
 impl ConnState {
-    pub(crate) fn new(transport_confidential: bool) -> Self {
+    pub fn new(transport_confidential: bool) -> Self {
         Self {
             phase: ConnPhase::AwaitingHello,
             connection_id: [0u8; 16],
@@ -134,13 +134,13 @@ const TERMINATED_TXN_ROUTE_WINDOW: usize = 256;
 const ACTIVE_TXN_ROUTE_CAP: usize = 1024;
 
 /// Completion of a BEGIN attempt or confirmation of a terminal transaction.
-pub(crate) struct TxnRouteOutcome {
-    pub(crate) txn_id: [u8; 16],
-    pub(crate) kind: TxnRouteOutcomeKind,
+pub struct TxnRouteOutcome {
+    pub txn_id: [u8; 16],
+    pub kind: TxnRouteOutcomeKind,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum TxnRouteOutcomeKind {
+pub enum TxnRouteOutcomeKind {
     ConfirmedTerminal(u16),
     BeginSucceeded(u16),
     BeginUnconfirmed(u16),
@@ -176,14 +176,14 @@ enum ActiveTxnRouteState {
 ///   `TXN_ABORT` still routes to the shard holding the cached replay response.
 ///   Oldest entries are evicted once the window is full, so this tier can never
 ///   grow past [`TERMINATED_TXN_ROUTE_WINDOW`].
-pub(crate) struct TxnShardRouter {
+pub struct TxnShardRouter {
     active: std::collections::HashMap<[u8; 16], ActiveTxnRoute>,
     terminated: std::collections::HashMap<[u8; 16], u16>,
     terminated_order: std::collections::VecDeque<[u8; 16]>,
 }
 
 impl TxnShardRouter {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             active: std::collections::HashMap::new(),
             terminated: std::collections::HashMap::new(),
@@ -194,7 +194,7 @@ impl TxnShardRouter {
     /// Record a BEGIN attempt before dispatch. Both the active tier and the
     /// number of outstanding BEGINs for any single ID are capped.
     #[must_use]
-    pub(crate) fn begin(&mut self, txn_id: [u8; 16], shard: u16) -> bool {
+    pub fn begin(&mut self, txn_id: [u8; 16], shard: u16) -> bool {
         let at_capacity = self.active.len() >= ACTIVE_TXN_ROUTE_CAP;
         let route = match self.active.entry(txn_id) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -221,14 +221,14 @@ impl TxnShardRouter {
 
     /// Resolve the begin-shard for a `txn_id`, checking active transactions
     /// first and then the bounded terminated-retry window.
-    pub(crate) fn route(&self, txn_id: &[u8; 16]) -> Option<u16> {
+    pub fn route(&self, txn_id: &[u8; 16]) -> Option<u16> {
         self.active
             .get(txn_id)
             .map(|route| route.shard)
             .or_else(|| self.terminated.get(txn_id).copied())
     }
 
-    pub(crate) fn apply_outcome(&mut self, outcome: TxnRouteOutcome) {
+    pub fn apply_outcome(&mut self, outcome: TxnRouteOutcome) {
         match outcome.kind {
             TxnRouteOutcomeKind::ConfirmedTerminal(shard) => {
                 self.confirm_terminated(&outcome.txn_id, shard);
@@ -362,7 +362,7 @@ pub struct Topology {
 // allocation on the dispatch hot path (every op) — which the perf guidance
 // forbids — so we keep the variant inline and accept the size spread.
 #[allow(clippy::large_enum_variant)]
-pub(crate) enum Action {
+pub enum Action {
     Inline(Frame),
     OpDispatch(OpDispatch),
     /// Open a new SUBSCRIBE stream. The connection
@@ -379,24 +379,24 @@ pub(crate) enum Action {
     Nothing,
 }
 
-pub(crate) struct OpDispatch {
-    pub(crate) stream_id: u32,
-    pub(crate) req: RequestBody,
-    pub(crate) target_shard: u16,
+pub struct OpDispatch {
+    pub stream_id: u32,
+    pub req: RequestBody,
+    pub target_shard: u16,
     /// Resolved AUTH-time scope (org / user / namespace / space /
     /// permissions). Threaded into `brain_ops::dispatch` as a
     /// `RequestCaller` so handlers read scope from here instead of
     /// trusting client-supplied fields.
-    pub(crate) scope: RequestScope,
+    pub scope: RequestScope,
     /// Wire-level session id minted at HELLO. Stamped onto the
     /// `RequestCaller` so TXN_BEGIN can link the new entry back to
     /// the originating connection — drives the connection-drop
     /// auto-abort sweep.
-    pub(crate) connection_id: [u8; 16],
+    pub connection_id: [u8; 16],
     /// Whether the connection this op arrived on protects its contents.
     /// Carried through to the `RequestCaller` so an op that accepts a secret
     /// can refuse a transport that would expose it.
-    pub(crate) transport_confidential: bool,
+    pub transport_confidential: bool,
     /// Effective-identity selector, present iff the request carried an
     /// `act_as` field that passed the R1/R2 authorization checks in
     /// `dispatch_frame`. When `Some`, `run_op_dispatch` builds the
@@ -404,30 +404,30 @@ pub(crate) struct OpDispatch {
     /// `STANDARD_SPACE` mask) instead of the principal's own caller, and
     /// records both principals on the request span. `None` = the op runs
     /// as the connection's own key-bound identity.
-    pub(crate) act_as: Option<brain_protocol::ActAs>,
+    pub act_as: Option<brain_protocol::ActAs>,
 }
 
-pub(crate) struct SubscribeStart {
+pub struct SubscribeStart {
     /// Stream id the SUBSCRIBE_REQ rode in on (and where SUBSCRIPTION_
     /// EVENT frames flow out).
-    pub(crate) stream_id: u32,
-    pub(crate) req: brain_protocol::envelope::request::SubscribeRequest,
-    pub(crate) target_shard: u16,
+    pub stream_id: u32,
+    pub req: brain_protocol::envelope::request::SubscribeRequest,
+    pub target_shard: u16,
     /// Effective space this subscription runs under (the `act_as`
     /// target when present, else the connection's key-bound space).
     /// Used to space-wall the one-time `similar_to` reference-vector
     /// lookup against the owning shard.
-    pub(crate) space: SpaceId,
+    pub space: SpaceId,
     /// Effective namespace, chosen the same way as `space`: the `act_as`
     /// target when present, else the connection's own. The reference-vector
     /// lookup resolves one memory from a bare id, so it needs the owning
     /// namespace to pick that tenant's store — without it the shard would have
     /// to search every store and take the first match, which is a cross-tenant
     /// read once stores are per-namespace.
-    pub(crate) namespace: String,
+    pub namespace: String,
 }
 
-pub(crate) enum CancelSubscribe {
+pub enum CancelSubscribe {
     Unsubscribe {
         request_stream_id: u32,
         req: brain_protocol::envelope::request::UnsubscribeRequest,
@@ -445,7 +445,7 @@ pub(crate) enum CancelSubscribe {
 /// Decide what to do with `frame` given the current `state`. Mutates
 /// `state` for handshake / phase transitions. Pure aside from
 /// `SystemTime::now()` in PONG and AUTH_OK.
-pub(crate) fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Topology) -> Action {
+pub fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Topology) -> Action {
     let opcode = match Opcode::from_u16(frame.header.opcode_u16()) {
         Ok(o) => o,
         Err(_) => {
@@ -872,7 +872,7 @@ fn on_bye() -> Action {
 /// Single-frame ops return a one-element `Vec`. Streaming ops (PLAN /
 /// REASON) return one frame per emitted body, with `is_final = true`
 /// on the last frame only.
-pub(crate) async fn run_op_dispatch(
+pub async fn run_op_dispatch(
     op: OpDispatch,
     shards: Arc<Vec<ShardHandle>>,
     txn_route_tx: Option<flume::Sender<TxnRouteOutcome>>,
@@ -1258,7 +1258,7 @@ fn pick_target_shard(
 // SERVER_PING (called by the connection layer's idle timer)
 // ---------------------------------------------------------------------------
 
-pub(crate) fn build_server_ping_frame() -> Frame {
+pub fn build_server_ping_frame() -> Frame {
     let payload = ResponseBody::ServerPing(ServerPingResponse {
         server_timestamp_unix_nanos: now_unix_nanos(),
     });
@@ -1328,7 +1328,7 @@ fn subscribe_spaces_allowed(own: SpaceId, spaces: Option<&[[u8; 16]]>) -> bool {
     spaces.is_some_and(|a| !a.is_empty() && a.iter().all(|b| SpaceId::from(*b) == own))
 }
 
-pub(crate) fn error_frame(stream_id: u32, code: ErrorCode, message: &str) -> Frame {
+pub fn error_frame(stream_id: u32, code: ErrorCode, message: &str) -> Frame {
     let body = ResponseBody::Error(ErrorResponse {
         code: ErrorCodeWire::from(code) as u16,
         category: ErrorCategoryWire::from(code.category()) as u8,
@@ -1451,15 +1451,15 @@ fn now_unix_nanos() -> u64 {
 /// Idle-timer state. Reset on every incoming frame; fires SERVER_PING
 /// after `idle_timeout` of silence, then expects a CLIENT_PONG within
 /// `ping_timeout` or closes the connection.
-pub(crate) struct IdleTimer {
-    pub(crate) idle_timeout: Duration,
-    pub(crate) ping_timeout: Duration,
-    pub(crate) last_activity: tokio::time::Instant,
-    pub(crate) ping_sent_at: Option<tokio::time::Instant>,
+pub struct IdleTimer {
+    pub idle_timeout: Duration,
+    pub ping_timeout: Duration,
+    pub last_activity: tokio::time::Instant,
+    pub ping_sent_at: Option<tokio::time::Instant>,
 }
 
 impl IdleTimer {
-    pub(crate) fn new(idle_timeout: Duration, ping_timeout: Duration) -> Self {
+    pub fn new(idle_timeout: Duration, ping_timeout: Duration) -> Self {
         Self {
             idle_timeout,
             ping_timeout,
@@ -1468,7 +1468,7 @@ impl IdleTimer {
         }
     }
 
-    pub(crate) fn on_frame_received(&mut self) {
+    pub fn on_frame_received(&mut self) {
         self.last_activity = tokio::time::Instant::now();
         self.ping_sent_at = None;
     }
@@ -1476,7 +1476,7 @@ impl IdleTimer {
     /// Wait until the next event the idle timer cares about. Returns
     /// `Tick::SendPing` if it's time to emit SERVER_PING; `Tick::Close`
     /// if the ping went unanswered past `ping_timeout`.
-    pub(crate) fn next_deadline(&self) -> tokio::time::Instant {
+    pub fn next_deadline(&self) -> tokio::time::Instant {
         match self.ping_sent_at {
             Some(t) => t + self.ping_timeout,
             None => self.last_activity + self.idle_timeout,
@@ -1484,7 +1484,7 @@ impl IdleTimer {
     }
 
     /// Classify the event at the current deadline.
-    pub(crate) fn fire(&mut self) -> Tick {
+    pub fn fire(&mut self) -> Tick {
         match self.ping_sent_at {
             Some(_) => Tick::Close,
             None => {
@@ -1495,7 +1495,7 @@ impl IdleTimer {
     }
 }
 
-pub(crate) enum Tick {
+pub enum Tick {
     SendPing,
     Close,
 }

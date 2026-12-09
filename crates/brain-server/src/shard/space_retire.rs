@@ -32,6 +32,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use super::space_operations::{CustodyCache, CustodyError, NamespaceCustody};
+use crate::erasure_access::DestructionSigner as _;
 
 /// One step of a retirement. [`RetireStep::ORDER`] is the only order the
 /// steps run in.

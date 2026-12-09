@@ -4,9 +4,10 @@
 //! published generation. A cluster's summary is written through the
 //! namespace's own LLM credential and embedded on the namespace's embedding
 //! credential, both off the space's write lane; the commit is then one record
-//! on the lane. A namespace with no LLM credential, a summary that fails and
-//! an embedding that fails each commit nothing, so the cluster's memories
-//! stay queued and the space's hint stays set.
+//! on the lane. A namespace with no LLM or embedding credential answers
+//! `NoCredential`. That answer, a summary that fails and an embedding that
+//! fails each commit nothing, so the cluster's memories stay queued and the
+//! space's hint stays set.
 
 use std::num::NonZeroUsize;
 use std::rc::Rc;
@@ -16,7 +17,7 @@ use std::time::Duration;
 use brain_core::MemoryId;
 use brain_llm::types::SystemBlock;
 use brain_llm::{CredentialOutcome, LlmCredentialResolver, LlmMessage, LlmRequest, LlmRole};
-use brain_ops::{OpsContext, RealWriterHandle};
+use brain_ops::{OpError, OpsContext, RealWriterHandle};
 use brain_workers::workers::space_consolidation::{
     ConsolidationApplied, ConsolidationCluster, ConsolidationCommit as PlannedCommit,
     ConsolidationGraph, SpaceConsolidationPort,
@@ -24,7 +25,7 @@ use brain_workers::workers::space_consolidation::{
 use brain_workers::workers::{PortFuture, SpaceDerivationPortError, SpaceDerivationTarget};
 
 use super::space_operations::{ConsolidatedSummary, ConsolidationCommit, SpaceOperations};
-use crate::llm::prompt::build_consolidation_prompt;
+use crate::consolidation_prompt::build_consolidation_prompt;
 
 /// The summary's sampling temperature.
 const SUMMARY_TEMPERATURE: f32 = 0.3;
@@ -49,9 +50,9 @@ impl ClusterSummarizer {
     /// One paragraph summarising `texts`, billed to `namespace`.
     ///
     /// # Errors
-    /// `Refused` when the namespace has no LLM credential, `Unavailable` when
-    /// its credential cannot be read now, the provider fails, or the summary
-    /// is blank.
+    /// `NoCredential` when the namespace has no LLM credential, `Unavailable`
+    /// when its credential cannot be read now, the provider fails, or the
+    /// summary is blank.
     pub async fn summarize(
         &self,
         namespace: &str,
@@ -60,7 +61,7 @@ impl ClusterSummarizer {
         let credential = match self.resolver.client_for(namespace, None).await {
             CredentialOutcome::Ready(credential) => credential,
             CredentialOutcome::Missing => {
-                return Err(SpaceDerivationPortError::Refused(
+                return Err(SpaceDerivationPortError::NoCredential(
                     self.resolver.missing_reason(namespace),
                 ))
             }
@@ -173,7 +174,12 @@ impl SpaceConsolidationAdapter {
             target.space().into(),
         )
         .await
-        .map_err(|error| SpaceDerivationPortError::Unavailable(error.to_string()))?;
+        .map_err(|error| match error {
+            OpError::LlmCredentialMissing { detail, .. } => {
+                SpaceDerivationPortError::NoCredential(detail)
+            }
+            other => SpaceDerivationPortError::Unavailable(other.to_string()),
+        })?;
         let vector = brain_ops::embedding::embed_reactor_safe(&embedder, &text)
             .await
             .map_err(|error| {
@@ -321,10 +327,10 @@ mod tests {
     }
 
     #[test]
-    fn no_credential_refuses_and_writes_nothing() {
+    fn no_credential_answers_no_credential_and_writes_nothing() {
         let error = summarize(Arc::new(Keyless)).unwrap_err();
         assert!(
-            matches!(&error, SpaceDerivationPortError::Refused(reason) if reason.contains("acme")),
+            matches!(&error, SpaceDerivationPortError::NoCredential(reason) if reason.contains("acme")),
             "{error:?}"
         );
     }

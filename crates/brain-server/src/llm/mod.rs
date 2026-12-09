@@ -21,18 +21,16 @@
 
 #![cfg(target_os = "linux")]
 
-pub(crate) mod prompt;
-
 // Ollama speaks its own HTTP and is not a brain-llm provider, so it keeps
 // its own cross-runtime bridge. The resolved summarizer needs none: its
 // client arrives already bridged from the resolver.
 #[cfg(feature = "summarizer-ollama")]
-pub(crate) mod bridge;
+mod bridge;
 
 #[cfg(feature = "summarizer-llm")]
-pub(crate) mod resolved;
+mod resolved;
 
 #[cfg(feature = "summarizer-ollama")]
-pub(crate) mod ollama;
+mod ollama;
 
 pub mod factory;

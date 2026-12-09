@@ -35,12 +35,13 @@
 //! is queued again by the next strong `SimilarTo` edge written to it.
 //!
 //! A failed commit leaves the queue rows and the hint in place, and the space
-//! is retried after its backoff. The hint is cleared only when a load finds
-//! the queue empty.
+//! is retried after its backoff. A namespace with no LLM credential is not a
+//! fault: its space is retried after [`NO_CREDENTIAL_RETRY_MS`]. The hint is
+//! cleared only when a load finds the queue empty.
 
 use std::cell::RefCell;
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
@@ -59,6 +60,7 @@ use redb::{ReadOnlyTable, ReadTransaction, ReadableTable};
 use tracing::{debug, warn};
 
 use super::cycle_deadline::CycleDeadline;
+use super::space_backoff::SpaceBackoff;
 use super::space_derivation::{PortFuture, SpaceDerivationPortError, SpaceDerivationTarget};
 use crate::config::{WorkerConfig, WorkerKind};
 use crate::context::WorkerContext;
@@ -87,11 +89,9 @@ pub const CONSOLIDATIONS_PER_CYCLE: usize = 4;
 /// The most incoming `DerivedFrom` edges a snapshot read visits per memory.
 const INCOMING_READ_CAP: usize = 32;
 
-/// The most spaces whose retry instant the worker remembers.
-const RETRY_CAPACITY: usize = 4096;
-
-/// The delay before a space whose owner faulted is reached again.
-const FAULT_RETRY_MS: u32 = 60_000;
+/// The delay before a space whose namespace has no LLM credential is
+/// reached again.
+const NO_CREDENTIAL_RETRY_MS: u32 = 15 * 60_000;
 
 const REQUEST_DOMAIN: &[u8] = b"space-consolidate";
 
@@ -598,55 +598,6 @@ pub trait SpaceConsolidationPort {
     fn clear_pending(&self, target: SpaceDerivationTarget) -> PortFuture<'_, bool>;
 }
 
-/// When a space, or the whole pass, may next reach the owner. Holds at most
-/// [`RETRY_CAPACITY`] spaces; a space added at capacity first drops every
-/// expired entry, then the entry due soonest.
-#[derive(Default)]
-struct RetryAfter {
-    phase_due_unix_nanos: u64,
-    spaces: HashMap<SpaceDerivationTarget, u64>,
-}
-
-impl RetryAfter {
-    fn phase_due(&self, now: u64) -> bool {
-        now >= self.phase_due_unix_nanos
-    }
-
-    fn defer_phase(&mut self, now: u64, retry_after_ms: u32) {
-        self.phase_due_unix_nanos = due_after(now, retry_after_ms);
-    }
-
-    fn space_due(&self, target: SpaceDerivationTarget, now: u64) -> bool {
-        self.spaces.get(&target).is_none_or(|due| *due <= now)
-    }
-
-    fn defer(&mut self, target: SpaceDerivationTarget, now: u64, retry_after_ms: u32) {
-        if !self.spaces.contains_key(&target) && self.spaces.len() >= RETRY_CAPACITY {
-            self.spaces.retain(|_, due| *due > now);
-            if self.spaces.len() >= RETRY_CAPACITY {
-                let soonest = self
-                    .spaces
-                    .iter()
-                    .min_by_key(|(_, due)| **due)
-                    .map(|(space, _)| *space);
-                if let Some(soonest) = soonest {
-                    self.spaces.remove(&soonest);
-                }
-            }
-        }
-        self.spaces.insert(target, due_after(now, retry_after_ms));
-    }
-
-    fn forget(&mut self, target: SpaceDerivationTarget) {
-        self.spaces.remove(&target);
-    }
-}
-
-/// `now` plus a delay of at least one millisecond.
-fn due_after(now: u64, delay_ms: u32) -> u64 {
-    now.saturating_add(u64::from(delay_ms.max(1)).saturating_mul(1_000_000))
-}
-
 /// What one pass did.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ConsolidationPassReport {
@@ -669,11 +620,18 @@ struct ConsolidationPassReport {
     max_retry_after_ms: u32,
     /// Spaces that answered `Refused` or `Unavailable`.
     faults: usize,
+    /// Spaces whose namespace has no LLM credential.
+    no_credential: usize,
 }
 
 impl ConsolidationPassReport {
     fn log(&self, pass_ms: u64) {
-        if self.spaces == 0 && self.backing_off == 0 && self.queue_full == 0 && self.faults == 0 {
+        if self.spaces == 0
+            && self.backing_off == 0
+            && self.queue_full == 0
+            && self.faults == 0
+            && self.no_credential == 0
+        {
             return;
         }
         debug!(
@@ -688,6 +646,7 @@ impl ConsolidationPassReport {
             queue_full = self.queue_full,
             max_retry_after_ms = self.max_retry_after_ms,
             faults = self.faults,
+            no_credential = self.no_credential,
             pass_ms,
             "space consolidation pass",
         );
@@ -721,7 +680,7 @@ struct PassBudget<'s> {
 /// the whole pass until its retry hint.
 async fn run_consolidation_pass(
     port: &dyn SpaceConsolidationPort,
-    retry: &RefCell<RetryAfter>,
+    retry: &RefCell<SpaceBackoff>,
     budget: usize,
     now: u64,
     stop: &dyn Fn() -> bool,
@@ -771,19 +730,31 @@ async fn run_consolidation_pass(
                 retry.borrow_mut().forget(target)
             }
             SpaceEnd::Failed(SpaceDerivationPortError::QueueFull { retry_after_ms }) => {
-                retry.borrow_mut().defer(target, now, retry_after_ms);
+                retry.borrow_mut().queue_full(target, now, retry_after_ms);
                 report.queue_full += 1;
                 report.max_retry_after_ms = report.max_retry_after_ms.max(retry_after_ms);
             }
+            SpaceEnd::Failed(SpaceDerivationPortError::NoCredential(reason)) => {
+                let delay_ms = retry.borrow_mut().hold(target, now, NO_CREDENTIAL_RETRY_MS);
+                report.no_credential += 1;
+                debug!(
+                    target: "brain_workers::space_consolidation",
+                    namespace = target.namespace().raw(),
+                    space = %target.space().0,
+                    %reason,
+                    retry_after_ms = delay_ms,
+                    "space consolidation waits for an LLM credential; the queue and its hint are kept",
+                );
+            }
             SpaceEnd::Failed(error) => {
-                retry.borrow_mut().defer(target, now, FAULT_RETRY_MS);
+                let delay_ms = retry.borrow_mut().fault(target, now);
                 report.faults += 1;
                 warn!(
                     target: "brain_workers::space_consolidation",
                     namespace = target.namespace().raw(),
                     space = %target.space().0,
                     %error,
-                    retry_after_ms = FAULT_RETRY_MS,
+                    retry_after_ms = delay_ms,
                     "space consolidation step failed; the queue and its hint are kept",
                 );
             }
@@ -855,7 +826,7 @@ fn now_unix_nanos() -> u64 {
 pub struct SpaceConsolidationWorker {
     config: WorkerConfig,
     port: Rc<dyn SpaceConsolidationPort>,
-    retry: RefCell<RetryAfter>,
+    retry: RefCell<SpaceBackoff>,
 }
 
 impl SpaceConsolidationWorker {
@@ -863,7 +834,7 @@ impl SpaceConsolidationWorker {
         Self {
             config: WorkerConfig::defaults_for(WorkerKind::SpaceConsolidation),
             port,
-            retry: RefCell::new(RetryAfter::default()),
+            retry: RefCell::new(SpaceBackoff::default()),
         }
     }
 

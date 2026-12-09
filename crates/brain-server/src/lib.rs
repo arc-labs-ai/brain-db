@@ -12,7 +12,11 @@ pub mod admin;
 pub mod bootstrap;
 pub mod config;
 #[cfg(target_os = "linux")]
+mod consolidation_prompt;
+#[cfg(target_os = "linux")]
 pub mod embed_binding;
+#[cfg(target_os = "linux")]
+mod erasure_access;
 #[cfg(target_os = "linux")]
 pub mod llm;
 pub mod machine;
@@ -34,10 +38,7 @@ pub mod storage_layout;
 #[cfg(target_os = "linux")]
 use bootstrap::{logging, shutdown, tls};
 #[cfg(target_os = "linux")]
-use network::{auth, connection, dispatch, routing, subscribe};
-#[cfg(target_os = "linux")]
-#[allow(unused_imports)] // re-export kept for symmetry; binary doesn't reach it directly
-use shard::adapters as shard_adapters;
+use network::{auth, connection, routing, subscribe};
 
 use std::env;
 use std::path::PathBuf;

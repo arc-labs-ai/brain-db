@@ -8,9 +8,12 @@ description: >
 
 inputs:
   toolchain:
-    description: Toolchain channel to install (stable, nightly, ...)
+    description: >
+      Toolchain to install. Empty installs the exact version pinned in
+      rust-toolchain.toml with its components; an explicit channel (nightly)
+      is for jobs that select it with `cargo +<channel>`.
     required: false
-    default: stable
+    default: ""
   components:
     description: Comma-separated rustup components (e.g. "rustfmt, clippy")
     required: false
@@ -23,14 +26,25 @@ inputs:
 runs:
   using: composite
   steps:
+    - id: pin
+      shell: bash
+      env:
+        TOOLCHAIN: ${{ inputs.toolchain }}
+      run: |
+        if [ -z "$TOOLCHAIN" ]; then
+          TOOLCHAIN="$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)"[[:space:]]*$/\1/p' rust-toolchain.toml | head -n 1)"
+          [ -n "$TOOLCHAIN" ] || { echo "::error::rust-toolchain.toml pins no channel"; exit 1; }
+        fi
+        echo "toolchain=$TOOLCHAIN" >> "$GITHUB_OUTPUT"
+
     # dtolnay/rust-toolchain normally selects the channel via the ref
     # (@stable / @nightly), but that can't be parameterized through an
     # input — `uses:` doesn't accept expressions. `@master` is the one ref
     # that instead takes the channel as a `toolchain` input, which is what
-    # lets this composite action pick stable vs. nightly per caller.
+    # lets this composite action pick the pinned version or nightly per caller.
     - uses: dtolnay/rust-toolchain@master
       with:
-        toolchain: ${{ inputs.toolchain }}
+        toolchain: ${{ steps.pin.outputs.toolchain }}
         components: ${{ inputs.components }}
 
     - if: inputs.cache == 'true'

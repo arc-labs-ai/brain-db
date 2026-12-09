@@ -59,6 +59,7 @@ use super::cycle_deadline::CycleDeadline;
 use super::hype_refresh::{
     RefreshBudget, RefreshCycle, RefreshSchedule, RefreshTurn, TurnEnd, TurnReport,
 };
+use super::space_backoff::SpaceBackoff;
 use super::space_derivation::{
     plan_space_graph, resolve_planned_entities, DerivationMemberOutcome, SpaceDerivationCommitted,
     SpaceDerivationInput, SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationTarget,
@@ -974,7 +975,9 @@ impl SpacePhaseReport {
                 self.note_queue_full(*retry_after_ms)
             }
             SpaceDerivationPortError::SpaceGone => {}
-            SpaceDerivationPortError::Refused(_) | SpaceDerivationPortError::Unavailable(_) => {
+            SpaceDerivationPortError::Refused(_)
+            | SpaceDerivationPortError::Unavailable(_)
+            | SpaceDerivationPortError::NoCredential(_) => {
                 warn!(
                     target: "brain_workers::extractor",
                     namespace = target.map_or(0, |t| t.namespace().raw()),
@@ -985,65 +988,6 @@ impl SpacePhaseReport {
             }
         }
     }
-}
-
-/// The most spaces whose full write queue the extractor remembers.
-const SPACE_BACKOFF_CAPACITY: usize = 4096;
-
-/// When the exact-space owner may next be reached after it answered
-/// `QueueFull`: per space for a load or a commit, and for the whole phase
-/// when the pending-space listing was refused.
-///
-/// Holds at most [`SPACE_BACKOFF_CAPACITY`] spaces. A space added at capacity
-/// first drops every expired entry, then the entry due soonest.
-#[derive(Default)]
-struct SpaceBackoff {
-    phase_due_unix_nanos: u64,
-    spaces: HashMap<SpaceDerivationTarget, u64>,
-}
-
-impl SpaceBackoff {
-    fn phase_due(&self, now: u64) -> bool {
-        now >= self.phase_due_unix_nanos
-    }
-
-    fn defer_phase(&mut self, now: u64, retry_after_ms: u32) {
-        self.phase_due_unix_nanos = due_after(now, retry_after_ms);
-    }
-
-    /// Whether `target` may be reached at `now`; an elapsed entry is removed.
-    fn space_due(&mut self, target: SpaceDerivationTarget, now: u64) -> bool {
-        match self.spaces.get(&target) {
-            Some(&due) if due > now => false,
-            Some(_) => {
-                self.spaces.remove(&target);
-                true
-            }
-            None => true,
-        }
-    }
-
-    fn defer_space(&mut self, target: SpaceDerivationTarget, now: u64, retry_after_ms: u32) {
-        if !self.spaces.contains_key(&target) && self.spaces.len() >= SPACE_BACKOFF_CAPACITY {
-            self.spaces.retain(|_, due| *due > now);
-            if self.spaces.len() >= SPACE_BACKOFF_CAPACITY {
-                let soonest = self
-                    .spaces
-                    .iter()
-                    .min_by_key(|(_, due)| **due)
-                    .map(|(space, _)| *space);
-                if let Some(soonest) = soonest {
-                    self.spaces.remove(&soonest);
-                }
-            }
-        }
-        self.spaces.insert(target, due_after(now, retry_after_ms));
-    }
-}
-
-/// `now` plus a retry hint of at least one millisecond.
-fn due_after(now: u64, retry_after_ms: u32) -> u64 {
-    now.saturating_add(u64::from(retry_after_ms.max(1)).saturating_mul(1_000_000))
 }
 
 /// The phase ends for this cycle: a space's write queue is full.
@@ -1137,12 +1081,15 @@ async fn run_space_phase(
         )
         .await;
         match drained {
-            Ok(used) => remaining = remaining.saturating_sub(used),
+            Ok(used) => {
+                worker.space_backoff.lock().forget(target);
+                remaining = remaining.saturating_sub(used);
+            }
             Err(SpaceQueueFull { retry_after_ms }) => {
                 worker
                     .space_backoff
                     .lock()
-                    .defer_space(target, now_unix_nanos(), retry_after_ms);
+                    .queue_full(target, now_unix_nanos(), retry_after_ms);
                 report.note_queue_full(retry_after_ms);
                 break;
             }
@@ -1277,7 +1224,9 @@ fn note_unresolved(
                 "entity duplicate search skipped; entities resolve by name tag",
             );
         }
-        SpaceDerivationPortError::Refused(_) | SpaceDerivationPortError::Unavailable(_) => {
+        SpaceDerivationPortError::Refused(_)
+        | SpaceDerivationPortError::Unavailable(_)
+        | SpaceDerivationPortError::NoCredential(_) => {
             warn!(
                 target: "brain_workers::extractor",
                 namespace = target.namespace().raw(),
@@ -16809,10 +16758,7 @@ define kind audit_entry {
             MAX_DERIVATIONS_PER_RECORD,
         };
 
-        use super::super::{
-            run_space_phase, CycleDeadline, ExtractorWorker, SpaceBackoff, SpacePhaseReport,
-            SPACE_BACKOFF_CAPACITY,
-        };
+        use super::super::{run_space_phase, CycleDeadline, ExtractorWorker, SpacePhaseReport};
         use crate::context::WorkerContext;
         use crate::worker::Worker;
         use crate::workers::space_derivation::{
@@ -17572,37 +17518,6 @@ define kind audit_entry {
             let report = phase(&env, &port, 32, 8);
             assert_eq!(report.settled, 1);
             assert_eq!(port.commits().len(), 1);
-        }
-
-        /// The remembered full spaces stay within their capacity: an elapsed
-        /// entry is dropped first, then the one due soonest.
-        #[test]
-        fn space_drain_backoff_map_is_bounded() {
-            let space = |i: usize| {
-                let mut bytes = [0u8; 16];
-                bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
-                SpaceDerivationTarget::new(NamespaceId::from(7), SpaceId::from(bytes))
-            };
-            let now = 1_000_000_000_000;
-            let mut backoff = SpaceBackoff::default();
-            for i in 0..SPACE_BACKOFF_CAPACITY {
-                backoff.defer_space(space(i), now, 1_000 + i as u32);
-            }
-            backoff.defer_space(space(SPACE_BACKOFF_CAPACITY), now, 5_000_000);
-            assert_eq!(backoff.spaces.len(), SPACE_BACKOFF_CAPACITY);
-            assert!(
-                backoff.space_due(space(0), now),
-                "the soonest entry was dropped"
-            );
-            assert!(!backoff.space_due(space(1), now));
-            assert!(!backoff.space_due(space(SPACE_BACKOFF_CAPACITY), now));
-
-            let later = now + 1_000 * 1_000_000 + 10 * 1_000_000;
-            backoff.defer_space(space(SPACE_BACKOFF_CAPACITY + 1), later, 1_000);
-            // Spaces 1..=10 have elapsed; the new space takes one of their places.
-            assert_eq!(backoff.spaces.len(), SPACE_BACKOFF_CAPACITY - 10 + 1);
-            assert!(backoff.space_due(space(5), later));
-            assert!(!backoff.space_due(space(20), later));
         }
 
         /// A transient LLM failure leaves the memory queued and backs it off:

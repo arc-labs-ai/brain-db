@@ -14,7 +14,6 @@
 //! publishes no stage event.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
@@ -26,6 +25,7 @@ use brain_core::{EntityId, SubjectId, VECTOR_DIM};
 use brain_embed::EmbedError;
 use tracing::{debug, warn};
 
+use super::space_backoff::{SpaceBackoff, FAULT_BACKOFF_MAX_MS};
 use super::space_derivation::{PortFuture, SpaceDerivationPortError, SpaceDerivationTarget};
 use crate::context::WorkerContext;
 
@@ -37,16 +37,6 @@ pub const SPACE_ENTITY_EMBEDS_PER_CYCLE: usize = 64;
 
 /// Spaces listed per cycle; the owner lists the resident space first.
 pub const SPACE_ENTITY_TARGETS_PER_CYCLE: usize = 2;
-
-/// The most spaces whose backoff the phase remembers.
-const ENTITY_BACKOFF_CAPACITY: usize = 4096;
-
-/// The first delay after a transient fault; each further fault doubles it.
-const FAULT_BACKOFF_BASE_MS: u32 = 1_000;
-
-/// The longest delay after repeated faults, and the delay after a permanent
-/// embed failure.
-const FAULT_BACKOFF_MAX_MS: u32 = 60_000;
 
 /// One queued entity: its canonical name as rendered from its earliest
 /// surviving mention, and the subject that mention is sealed under.
@@ -220,97 +210,6 @@ impl EntityEmbedder for WorkerContext {
     }
 }
 
-/// When a space, or the whole phase, may next reach the owner.
-///
-/// Holds at most [`ENTITY_BACKOFF_CAPACITY`] spaces. A space added at capacity
-/// first drops every expired entry, then the entry due soonest.
-#[derive(Default)]
-struct EntityBackoff {
-    phase_due_unix_nanos: u64,
-    spaces: HashMap<SpaceDerivationTarget, SpaceDue>,
-}
-
-#[derive(Clone, Copy)]
-struct SpaceDue {
-    at_unix_nanos: u64,
-    /// Consecutive transient faults; a full queue neither adds nor resets them.
-    faults: u32,
-}
-
-impl EntityBackoff {
-    fn phase_due(&self, now: u64) -> bool {
-        now >= self.phase_due_unix_nanos
-    }
-
-    fn defer_phase(&mut self, now: u64, retry_after_ms: u32) {
-        self.phase_due_unix_nanos = due_after(now, retry_after_ms);
-    }
-
-    fn space_due(&self, target: SpaceDerivationTarget, now: u64) -> bool {
-        self.spaces
-            .get(&target)
-            .is_none_or(|due| due.at_unix_nanos <= now)
-    }
-
-    fn queue_full(&mut self, target: SpaceDerivationTarget, now: u64, retry_after_ms: u32) {
-        let faults = self.faults(target);
-        self.insert(target, due_after(now, retry_after_ms), faults, now);
-    }
-
-    /// Records a transient fault and returns the delay it imposes.
-    fn fault(&mut self, target: SpaceDerivationTarget, now: u64) -> u32 {
-        let faults = self.faults(target).saturating_add(1);
-        let widened = u64::from(FAULT_BACKOFF_BASE_MS) << (faults - 1).min(16);
-        let delay_ms = u32::try_from(widened.min(u64::from(FAULT_BACKOFF_MAX_MS)))
-            .unwrap_or(FAULT_BACKOFF_MAX_MS);
-        self.insert(target, due_after(now, delay_ms), faults, now);
-        delay_ms
-    }
-
-    /// Records a permanent embed failure: the longest delay at once.
-    fn permanent(&mut self, target: SpaceDerivationTarget, now: u64) -> u32 {
-        let faults = self.faults(target);
-        self.insert(target, due_after(now, FAULT_BACKOFF_MAX_MS), faults, now);
-        FAULT_BACKOFF_MAX_MS
-    }
-
-    fn forget(&mut self, target: SpaceDerivationTarget) {
-        self.spaces.remove(&target);
-    }
-
-    fn faults(&self, target: SpaceDerivationTarget) -> u32 {
-        self.spaces.get(&target).map_or(0, |due| due.faults)
-    }
-
-    fn insert(&mut self, target: SpaceDerivationTarget, at: u64, faults: u32, now: u64) {
-        if !self.spaces.contains_key(&target) && self.spaces.len() >= ENTITY_BACKOFF_CAPACITY {
-            self.spaces.retain(|_, due| due.at_unix_nanos > now);
-            if self.spaces.len() >= ENTITY_BACKOFF_CAPACITY {
-                let soonest = self
-                    .spaces
-                    .iter()
-                    .min_by_key(|(_, due)| due.at_unix_nanos)
-                    .map(|(space, _)| *space);
-                if let Some(soonest) = soonest {
-                    self.spaces.remove(&soonest);
-                }
-            }
-        }
-        self.spaces.insert(
-            target,
-            SpaceDue {
-                at_unix_nanos: at,
-                faults,
-            },
-        );
-    }
-}
-
-/// `now` plus a delay of at least one millisecond.
-fn due_after(now: u64, delay_ms: u32) -> u64 {
-    now.saturating_add(u64::from(delay_ms.max(1)).saturating_mul(1_000_000))
-}
-
 /// What one phase did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SpaceEntityReport {
@@ -375,14 +274,14 @@ enum SpaceEnd {
 /// The entity-vector phase of one extractor: its owner and its backoff.
 pub struct SpaceEntityPhase {
     port: Rc<dyn SpaceEntityIndexPort>,
-    backoff: RefCell<EntityBackoff>,
+    backoff: RefCell<SpaceBackoff>,
 }
 
 impl SpaceEntityPhase {
     pub fn new(port: Rc<dyn SpaceEntityIndexPort>) -> Self {
         Self {
             port,
-            backoff: RefCell::new(EntityBackoff::default()),
+            backoff: RefCell::new(SpaceBackoff::default()),
         }
     }
 
@@ -411,7 +310,7 @@ impl SpaceEntityPhase {
 async fn run_space_entity_phase(
     port: &dyn SpaceEntityIndexPort,
     embedder: &dyn EntityEmbedder,
-    backoff: &RefCell<EntityBackoff>,
+    backoff: &RefCell<SpaceBackoff>,
     budget: usize,
     now: u64,
     stop: &dyn Fn() -> bool,
@@ -479,7 +378,7 @@ async fn run_space_entity_phase(
             SpaceEnd::Embed(error) => {
                 let permanent = error.is_permanent();
                 let delay_ms = if permanent {
-                    backoff.borrow_mut().permanent(target, now)
+                    backoff.borrow_mut().hold(target, now, FAULT_BACKOFF_MAX_MS)
                 } else {
                     backoff.borrow_mut().fault(target, now)
                 };
@@ -587,11 +486,11 @@ mod tests {
     use futures_lite::future::block_on;
 
     use super::{
-        run_space_entity_phase, EmbeddedSpellings, EntityBackoff, EntityEmbedCandidate,
-        EntityEmbedLoad, EntityEmbedder, EntityVector, SpaceEntityIndexPort, SpaceEntityReport,
-        SpellingsFuture, ENTITY_BACKOFF_CAPACITY, FAULT_BACKOFF_BASE_MS, FAULT_BACKOFF_MAX_MS,
-        MAX_ENTITY_VECTORS_PER_COMMIT,
+        run_space_entity_phase, EmbeddedSpellings, EntityEmbedCandidate, EntityEmbedLoad,
+        EntityEmbedder, EntityVector, SpaceBackoff, SpaceEntityIndexPort, SpaceEntityReport,
+        SpellingsFuture, MAX_ENTITY_VECTORS_PER_COMMIT,
     };
+    use crate::workers::space_backoff::{FAULT_BACKOFF_BASE_MS, FAULT_BACKOFF_MAX_MS};
     use crate::workers::space_derivation::{
         PortFuture, SpaceDerivationPortError, SpaceDerivationTarget,
     };
@@ -817,7 +716,7 @@ mod tests {
     struct Env {
         port: FakePort,
         embedder: FakeEmbedder,
-        backoff: RefCell<EntityBackoff>,
+        backoff: RefCell<SpaceBackoff>,
     }
 
     fn env(queues: Vec<(SpaceDerivationTarget, Vec<EntityEmbedCandidate>)>) -> Env {
@@ -825,7 +724,7 @@ mod tests {
         Env {
             port: FakePort::new(embedding.clone(), queues),
             embedder: FakeEmbedder::new(embedding),
-            backoff: RefCell::new(EntityBackoff::default()),
+            backoff: RefCell::new(SpaceBackoff::default()),
         }
     }
 
@@ -1089,17 +988,5 @@ mod tests {
         ));
         assert_eq!((report.embed_failures, report.stored), (1, 0));
         assert_eq!(env.port.queued(space_a()), 3);
-    }
-
-    #[test]
-    fn the_backoff_map_stays_bounded() {
-        let mut backoff = EntityBackoff::default();
-        for i in 0..(ENTITY_BACKOFF_CAPACITY as u64 + 10) {
-            let mut bytes = [0u8; 16];
-            bytes[..8].copy_from_slice(&(i + 1).to_be_bytes());
-            let target = SpaceDerivationTarget::new(NamespaceId::from(NS), SpaceId::from(bytes));
-            backoff.fault(target, NOW);
-        }
-        assert_eq!(backoff.spaces.len(), ENTITY_BACKOFF_CAPACITY);
     }
 }

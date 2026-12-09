@@ -27,6 +27,7 @@ use tokio::net::TcpStream;
 
 use brain_server::config;
 
+mod support_derived;
 mod support_harness;
 
 use support_harness::{
@@ -656,6 +657,17 @@ async fn plain_forget_synced_before_apply_replays_after_crash() {
     let forgotten = encode(&mut client, 1, "crash HERON-6 forget").await;
     let kept = encode(&mut client, 3, "crash HERON-6 keep").await;
     drop(client);
+    // No link work is left, so the child's first synced space write is its
+    // FORGET.
+    let scratch = TempDir::new().expect("scratch for store copies");
+    support_derived::wait_hint_cleared(
+        data_dir.path(),
+        "test",
+        CRASH_CHILD_SPACE,
+        brain_metadata::SpaceWork::Links,
+        scratch.path(),
+    )
+    .await;
     server.stop().await;
 
     let marker = data_dir.path().join("post-sync.marker");

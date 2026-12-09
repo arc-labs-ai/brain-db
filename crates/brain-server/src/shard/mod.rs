@@ -65,15 +65,16 @@
 #![allow(clippy::await_holding_refcell_ref)]
 
 use redb::ReadableTable;
-pub mod adapters;
+mod adapters;
 mod cpu_profile;
 pub mod credential_resolver;
 mod derived_sweep;
 pub mod keys;
 pub mod llm_bridge;
 pub mod llm_setup;
-pub mod rebuild;
+mod rebuild;
 pub mod restore;
+mod snapshot_bundle;
 pub mod snapshot_manifest;
 mod space_adapters;
 mod space_consolidation_adapter;
@@ -82,9 +83,12 @@ mod space_recovery;
 mod space_retire;
 pub mod tantivy_recovery;
 pub mod tenant_embedder;
+#[cfg(test)]
+pub mod test_support;
 pub mod worker_status;
 
 pub use cpu_profile::{ActiveCpuProfile, CpuProfile, CpuProfileError, PendingCpuProfile};
+pub use rebuild::RebuildTarget;
 pub use space_operations::{
     KeyDestruction, RegistrySample, SpaceRequeueOutcome, SpaceRequeueReport,
     SpaceSubjectEraseOutcome, SpaceSubjectErasure,
@@ -151,7 +155,7 @@ use tracing::{debug, error, info, warn, Instrument as _};
 // Request type.
 // ---------------------------------------------------------------------------
 
-pub(crate) enum ShardRequest {
+enum ShardRequest {
     /// Trivial round-trip. The shard replies with `()`.
     Ping { reply_tx: Sender<()> },
     /// Read a live memory's stored vector within its namespace and space.
@@ -1564,7 +1568,7 @@ pub enum ShardOpError {
 #[derive(Clone)]
 pub struct ShardHandle {
     /// Shared resolver for the namespace registry and tenant row stores.
-    pub(crate) namespace_stores: Option<brain_planner::executor::context::NamespaceStores>,
+    namespace_stores: Option<brain_planner::executor::context::NamespaceStores>,
     /// Memories queued for derivation in this shard's space generations.
     derivation_backlog: space_operations::SpaceDerivationBacklog,
     hype_cleanup: Arc<brain_ops::handlers::HypeCleanup>,
@@ -1629,6 +1633,12 @@ pub struct ShardHandle {
     writer_metrics: Arc<brain_ops::WriterMetrics>,
 }
 
+impl crate::erasure_access::ShardNamespaceStores for ShardHandle {
+    fn namespace_stores(&self) -> Option<&brain_planner::executor::context::NamespaceStores> {
+        self.namespace_stores.as_ref()
+    }
+}
+
 impl ShardHandle {
     /// Test-only constructor: builds a `ShardHandle` around a caller-owned
     /// request channel so tests can observe the `ShardRequest`s the
@@ -1636,7 +1646,7 @@ impl ShardHandle {
     /// without spawning a real Glommio executor. The caller drains `tx`'s
     /// receiver to count / reply to requests.
     #[cfg(test)]
-    pub(crate) fn new_for_test(shard_id: ShardId, tx: Sender<ShardRequest>) -> Self {
+    fn new_for_test(shard_id: ShardId, tx: Sender<ShardRequest>) -> Self {
         let (_events_tx, events_rx) = flume::bounded::<EventEnvelope>(1);
         Self {
             namespace_stores: None,
@@ -7115,7 +7125,8 @@ fn snapshot_entity_type_qnames(
 fn find_latest_snapshot_dir(
     root: &Path,
 ) -> std::io::Result<Option<(PathBuf, snapshot_manifest::SnapshotManifest)>> {
-    use snapshot_manifest::{parse_snapshot_id, SnapshotManifest, MANIFEST_FILE};
+    use snapshot_bundle::parse_snapshot_id;
+    use snapshot_manifest::{SnapshotManifest, MANIFEST_FILE};
     use std::io::ErrorKind;
 
     let entries = match std::fs::read_dir(root) {
@@ -7161,7 +7172,7 @@ fn clean_interrupted_snapshots(root: &Path) {
         let name = entry.file_name();
         let id = name
             .to_str()
-            .and_then(snapshot_manifest::parse_staging_snapshot_id);
+            .and_then(snapshot_bundle::parse_staging_snapshot_id);
         if let Some(id) = id {
             let path = entry.path();
             match std::fs::remove_dir_all(&path) {
@@ -7375,6 +7386,7 @@ const _: fn() = || {
 
 #[cfg(test)]
 mod tests {
+    use super::snapshot_bundle::NewSnapshotManifest as _;
     use super::*;
     use brain_metadata::tables::namespace::NAMESPACE_BY_NAME_TABLE;
     use redb::ReadableTable;
@@ -8092,7 +8104,7 @@ mod tests {
             .save_snapshot(&complete, "hnsw", 0, [0; 16])
             .unwrap());
 
-        let partial = snapshot_manifest::staging_dir(&root.path().join(format!("{:020}", 2)));
+        let partial = snapshot_bundle::staging_dir(&root.path().join(format!("{:020}", 2)));
         std::fs::create_dir(&partial).unwrap();
         std::fs::write(partial.join("hnsw.brain"), b"partial").unwrap();
         let no_manifest = root.path().join(format!("{:020}", 3));

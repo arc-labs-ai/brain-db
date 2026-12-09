@@ -59,9 +59,8 @@ use brain_workers::wal_retention::{
 };
 use redb::ReadableTable;
 
-use crate::shard::snapshot_manifest::{
-    blake3_hex, parse_snapshot_id, staging_dir, FileDigest, SnapshotManifest, MANIFEST_FILE,
-};
+use crate::shard::snapshot_bundle::{parse_snapshot_id, staging_dir, NewSnapshotManifest};
+use crate::shard::snapshot_manifest::{blake3_hex, FileDigest, SnapshotManifest, MANIFEST_FILE};
 
 // ---------------------------------------------------------------------------
 // EntityVectorIndex — expose the per-shard entity HNSW to the resolver's
@@ -72,12 +71,12 @@ use crate::shard::snapshot_manifest::{
 /// [`brain_index::EntityVectorIndex`] the resolve handler holds. Reads under a
 /// short lock and returns an empty result on a wrong-width query or an empty
 /// index, matching the resolver's "no in-band hit ⇒ create fallback" contract.
-pub(crate) struct ShardEntityVectorIndex {
+pub struct ShardEntityVectorIndex {
     index: std::sync::Arc<parking_lot::RwLock<brain_index::entity_hnsw::EntityHnswIndex>>,
 }
 
 impl ShardEntityVectorIndex {
-    pub(crate) fn new(
+    pub fn new(
         index: std::sync::Arc<parking_lot::RwLock<brain_index::entity_hnsw::EntityHnswIndex>>,
     ) -> Self {
         Self { index }
@@ -141,14 +140,14 @@ impl brain_index::EntityVectorIndex for ShardEntityVectorIndex {
 /// concurrent writer on the shard can't tear an enumeration. One bounded
 /// segment-offset index is local to that scan. Cache churn or index overflow
 /// retains the exact point-read fallback and its O(rows * frames) worst case.
-pub(crate) struct RedbRebuildSource<const D: usize> {
+pub struct RedbRebuildSource<const D: usize> {
     stores: brain_planner::executor::context::NamespaceStores,
     shard_root: PathBuf,
     read_index_budget_bytes: usize,
 }
 
 impl<const D: usize> RedbRebuildSource<D> {
-    pub(crate) fn new(
+    pub fn new(
         stores: brain_planner::executor::context::NamespaceStores,
         shard_root: PathBuf,
     ) -> Self {
@@ -267,10 +266,10 @@ impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
 ///
 /// It takes the shared arena handle and drops it, so the shard's wiring is
 /// unchanged and nothing holds a borrow across an `.await`.
-pub(crate) struct ArenaSpaceVectorSource;
+pub struct ArenaSpaceVectorSource;
 
 impl ArenaSpaceVectorSource {
-    pub(crate) fn new(_arena: Rc<RefCell<ArenaFile>>) -> Self {
+    pub fn new(_arena: Rc<RefCell<ArenaFile>>) -> Self {
         Self
     }
 }
@@ -304,14 +303,14 @@ impl SpaceVectorSource for ArenaSpaceVectorSource {
 /// segment). `delete_segment` is `std::fs::remove_file` — the worker
 /// is expected to call it only with segment ids strictly below the
 /// active segment.
-pub(crate) struct WalDirRetentionSource {
+pub struct WalDirRetentionSource {
     wal_dir: PathBuf,
     shard_uuid: [u8; 16],
     metadata: SharedMetadataDb,
 }
 
 impl WalDirRetentionSource {
-    pub(crate) fn new(wal_dir: PathBuf, shard_uuid: [u8; 16], metadata: SharedMetadataDb) -> Self {
+    pub fn new(wal_dir: PathBuf, shard_uuid: [u8; 16], metadata: SharedMetadataDb) -> Self {
         Self {
             wal_dir,
             shard_uuid,
@@ -458,7 +457,7 @@ fn list_retention_segments(
 /// reactor, and the checkpoint sequence holds the reactor from the msync
 /// through the `durable_lsn` sample without awaiting, so the bytes msynced
 /// cover every write the sampled `durable_lsn` admits.
-pub(crate) struct ShardSnapshotSource {
+pub struct ShardSnapshotSource {
     shard_uuid: [u8; 16],
     snapshots_root: PathBuf,
     arena_path: PathBuf,
@@ -500,7 +499,7 @@ const SNAPSHOT_ID_HIGH_WATER_FILE: &str = "snapshot-id-high-water";
 
 impl ShardSnapshotSource {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub fn new(
         shard_uuid: [u8; 16],
         snapshots_root: PathBuf,
         arena_path: PathBuf,
@@ -1108,7 +1107,7 @@ impl SnapshotSource for ShardSnapshotSource {
 /// reported back is the shard's redb-committed frontier — the highest WAL record
 /// whose state a restart finds in metadata without replay — so retention never
 /// retires a segment holding a record redb has not committed.
-pub(crate) struct ShardCheckpointBarrier {
+pub struct ShardCheckpointBarrier {
     snapshot: Rc<dyn SnapshotSource>,
     redb_committed_watermark: RedbCommittedWatermark,
 }
@@ -1129,7 +1128,7 @@ impl brain_storage::wal::CheckpointBarrier for ShardCheckpointBarrier {
 /// A shard installs exactly one barrier for the whole log, over the same
 /// snapshot source its snapshot worker drives, so one shared log shrinks on a
 /// single LSN rather than on whichever namespace checkpointed last.
-pub(crate) fn install_wal_checkpoint_barrier(
+pub fn install_wal_checkpoint_barrier(
     wal: &Wal,
     snapshot: Rc<dyn SnapshotSource>,
     redb_committed_watermark: RedbCommittedWatermark,

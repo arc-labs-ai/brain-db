@@ -335,6 +335,10 @@ pub enum SpaceDerivationPortError {
     Refused(String),
     #[error("space derivation unavailable: {0}")]
     Unavailable(String),
+    /// The namespace has registered no credential the work needs; nothing
+    /// was read or written, and the same call is refused until one is.
+    #[error("space derivation needs a credential: {0}")]
+    NoCredential(String),
 }
 
 /// What the owner did with one member of a derivation batch.

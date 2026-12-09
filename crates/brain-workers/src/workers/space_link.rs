@@ -15,7 +15,6 @@
 //! hint in place, and the space is retried after its backoff.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
@@ -34,6 +33,7 @@ use brain_protocol::shared::enums::{
 use tracing::{debug, warn};
 
 use super::cycle_deadline::CycleDeadline;
+use super::space_backoff::SpaceBackoff;
 use super::space_derivation::{PortFuture, SpaceDerivationPortError, SpaceDerivationTarget};
 use crate::config::{WorkerConfig, WorkerKind};
 use crate::context::WorkerContext;
@@ -46,15 +46,6 @@ pub const SPACE_LINK_TARGETS_PER_CYCLE: usize = 2;
 /// Index-warming answers a pass accepts across all its spaces. A space that
 /// is still warming when they are spent keeps its queue for the next pass.
 pub const SPACE_LINK_WARM_STEPS_PER_CYCLE: usize = 8;
-
-/// The most spaces whose backoff the worker remembers.
-const SPACE_LINK_BACKOFF_CAPACITY: usize = 4096;
-
-/// The first delay after an owner fault; each further fault doubles it.
-const FAULT_BACKOFF_BASE_MS: u32 = 1_000;
-
-/// The longest delay after repeated owner faults.
-const FAULT_BACKOFF_MAX_MS: u32 = 60_000;
 
 /// The owner's answer to a link proposal.
 #[derive(Debug)]
@@ -224,98 +215,6 @@ fn stage_events(
     ]
 }
 
-/// When a space, or the whole pass, may next reach the owner.
-///
-/// Holds at most [`SPACE_LINK_BACKOFF_CAPACITY`] spaces. A space added at
-/// capacity first drops every expired entry, then the entry due soonest.
-#[derive(Default)]
-struct LinkBackoff {
-    phase_due_unix_nanos: u64,
-    spaces: HashMap<SpaceDerivationTarget, SpaceDue>,
-}
-
-#[derive(Clone, Copy)]
-struct SpaceDue {
-    at_unix_nanos: u64,
-    /// Consecutive owner faults; a full queue neither adds nor resets them.
-    faults: u32,
-}
-
-impl LinkBackoff {
-    fn phase_due(&self, now: u64) -> bool {
-        now >= self.phase_due_unix_nanos
-    }
-
-    fn defer_phase(&mut self, now: u64, retry_after_ms: u32) {
-        self.phase_due_unix_nanos = due_after(now, retry_after_ms);
-    }
-
-    fn space_due(&self, target: SpaceDerivationTarget, now: u64) -> bool {
-        self.spaces
-            .get(&target)
-            .is_none_or(|due| due.at_unix_nanos <= now)
-    }
-
-    fn queue_full(&mut self, target: SpaceDerivationTarget, now: u64, retry_after_ms: u32) {
-        let faults = self.spaces.get(&target).map_or(0, |due| due.faults);
-        self.insert(
-            target,
-            SpaceDue {
-                at_unix_nanos: due_after(now, retry_after_ms),
-                faults,
-            },
-            now,
-        );
-    }
-
-    /// Records an owner fault and returns the delay it imposes.
-    fn fault(&mut self, target: SpaceDerivationTarget, now: u64) -> u32 {
-        let faults = self
-            .spaces
-            .get(&target)
-            .map_or(0, |due| due.faults)
-            .saturating_add(1);
-        let widened = u64::from(FAULT_BACKOFF_BASE_MS) << (faults - 1).min(16);
-        let delay_ms = u32::try_from(widened.min(u64::from(FAULT_BACKOFF_MAX_MS)))
-            .unwrap_or(FAULT_BACKOFF_MAX_MS);
-        self.insert(
-            target,
-            SpaceDue {
-                at_unix_nanos: due_after(now, delay_ms),
-                faults,
-            },
-            now,
-        );
-        delay_ms
-    }
-
-    fn forget(&mut self, target: SpaceDerivationTarget) {
-        self.spaces.remove(&target);
-    }
-
-    fn insert(&mut self, target: SpaceDerivationTarget, due: SpaceDue, now: u64) {
-        if !self.spaces.contains_key(&target) && self.spaces.len() >= SPACE_LINK_BACKOFF_CAPACITY {
-            self.spaces.retain(|_, due| due.at_unix_nanos > now);
-            if self.spaces.len() >= SPACE_LINK_BACKOFF_CAPACITY {
-                let soonest = self
-                    .spaces
-                    .iter()
-                    .min_by_key(|(_, due)| due.at_unix_nanos)
-                    .map(|(space, _)| *space);
-                if let Some(soonest) = soonest {
-                    self.spaces.remove(&soonest);
-                }
-            }
-        }
-        self.spaces.insert(target, due);
-    }
-}
-
-/// `now` plus a delay of at least one millisecond.
-fn due_after(now: u64, delay_ms: u32) -> u64 {
-    now.saturating_add(u64::from(delay_ms.max(1)).saturating_mul(1_000_000))
-}
-
 /// What one pass did.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct LinkPassReport {
@@ -389,7 +288,7 @@ struct PassBudget<'s> {
 async fn run_link_pass(
     port: &dyn SpaceLinkPort,
     events: &dyn StageEvents,
-    backoff: &RefCell<LinkBackoff>,
+    backoff: &RefCell<SpaceBackoff>,
     budget: usize,
     now: u64,
     stop: &dyn Fn() -> bool,
@@ -535,7 +434,7 @@ fn now_unix_nanos() -> u64 {
 pub struct SpaceLinkWorker {
     config: WorkerConfig,
     port: Rc<dyn SpaceLinkPort>,
-    backoff: RefCell<LinkBackoff>,
+    backoff: RefCell<SpaceBackoff>,
 }
 
 impl SpaceLinkWorker {
@@ -543,7 +442,7 @@ impl SpaceLinkWorker {
         Self {
             config: WorkerConfig::defaults_for(WorkerKind::SpaceLink),
             port,
-            backoff: RefCell::new(LinkBackoff::default()),
+            backoff: RefCell::new(SpaceBackoff::default()),
         }
     }
 
@@ -608,9 +507,10 @@ mod tests {
     use futures_lite::future::block_on;
 
     use super::{
-        run_link_pass, LinkBackoff, LinkPassReport, LinkSettled, SpaceLinkPort, SpaceLinkProposal,
-        StageEvents, FAULT_BACKOFF_BASE_MS, SPACE_LINK_BACKOFF_CAPACITY,
+        run_link_pass, LinkPassReport, LinkSettled, SpaceBackoff, SpaceLinkPort, SpaceLinkProposal,
+        StageEvents,
     };
+    use crate::workers::space_backoff::FAULT_BACKOFF_BASE_MS;
     use crate::workers::space_derivation::{
         PortFuture, SpaceDerivationPortError, SpaceDerivationTarget,
     };
@@ -850,7 +750,7 @@ mod tests {
     fn pass(
         port: &FakePort,
         events: &Recorded,
-        backoff: &RefCell<LinkBackoff>,
+        backoff: &RefCell<SpaceBackoff>,
         budget: usize,
         now: u64,
     ) -> LinkPassReport {
@@ -861,7 +761,7 @@ mod tests {
     fn drains_a_hinted_space_and_clears_its_hint_after_the_last_commit() {
         let port = FakePort::new(vec![(space_a(), mems(1, 40))]);
         let events = Recorded::default();
-        let backoff = RefCell::new(LinkBackoff::default());
+        let backoff = RefCell::new(SpaceBackoff::default());
 
         let report = pass(&port, &events, &backoff, 256, NOW);
 
@@ -912,7 +812,7 @@ mod tests {
                 (space_b(), mems(10_000, 5)),
             ]);
             let events = Recorded::default();
-            let backoff = RefCell::new(LinkBackoff::default());
+            let backoff = RefCell::new(SpaceBackoff::default());
 
             let report = pass(&port, &events, &backoff, 40, NOW);
 
@@ -947,7 +847,7 @@ mod tests {
         let port = FakePort::new(vec![(space_a(), mems(1, 3))]);
         port.warming.set(100);
         let events = Recorded::default();
-        let backoff = RefCell::new(LinkBackoff::default());
+        let backoff = RefCell::new(SpaceBackoff::default());
 
         let report = pass(&port, &events, &backoff, 256, NOW);
 
@@ -967,7 +867,7 @@ mod tests {
             },
         );
         let events = Recorded::default();
-        let backoff = RefCell::new(LinkBackoff::default());
+        let backoff = RefCell::new(SpaceBackoff::default());
 
         let report = pass(&port, &events, &backoff, 256, NOW);
         assert_eq!((report.queue_full, report.max_retry_after_ms), (1, 500));
@@ -1001,7 +901,7 @@ mod tests {
             SpaceDerivationPortError::Unavailable("lane faulted".into()),
         );
         let events = Recorded::default();
-        let backoff = RefCell::new(LinkBackoff::default());
+        let backoff = RefCell::new(SpaceBackoff::default());
 
         let report = pass(&port, &events, &backoff, 256, NOW);
         assert_eq!((report.faults, report.settled, report.cleared), (1, 0, 0));
@@ -1033,7 +933,7 @@ mod tests {
     fn no_pending_work_makes_no_owner_calls() {
         let port = FakePort::new(Vec::new());
         let events = Recorded::default();
-        let backoff = RefCell::new(LinkBackoff::default());
+        let backoff = RefCell::new(SpaceBackoff::default());
 
         let report = pass(&port, &events, &backoff, 256, NOW);
         assert_eq!(report, LinkPassReport::default());
@@ -1088,21 +988,5 @@ mod tests {
                 Some(StagePayload::TemporalEdge(p)) if p.edges_written == written
             ));
         }
-    }
-
-    #[test]
-    fn fault_backoff_widens_and_the_map_stays_bounded() {
-        let mut backoff = LinkBackoff::default();
-        let delays: Vec<u32> = (0..10).map(|_| backoff.fault(space_a(), NOW)).collect();
-        assert_eq!(&delays[..3], &[1_000, 2_000, 4_000]);
-        assert_eq!(*delays.last().unwrap(), super::FAULT_BACKOFF_MAX_MS);
-
-        for i in 0..(SPACE_LINK_BACKOFF_CAPACITY as u64 + 10) {
-            let mut bytes = [0u8; 16];
-            bytes[..8].copy_from_slice(&(i + 1).to_be_bytes());
-            let target = SpaceDerivationTarget::new(NamespaceId::from(NS), SpaceId::from(bytes));
-            backoff.queue_full(target, NOW, 1_000);
-        }
-        assert_eq!(backoff.spaces.len(), SPACE_LINK_BACKOFF_CAPACITY);
     }
 }

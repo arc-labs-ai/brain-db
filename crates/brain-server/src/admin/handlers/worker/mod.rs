@@ -30,7 +30,7 @@ pub use list::list;
 /// derived from the scheduler's live registration snapshot, so no
 /// C2 worker is uncontrollable merely because a hand-list went stale,
 /// and no C0 worker becomes pausable by being added to a hand-list.
-pub(super) const C0_WORKERS: &[&str] = &[
+const C0_WORKERS: &[&str] = &[
     "extractor",
     "forget_cascade",
     "schema_migration",
@@ -40,7 +40,7 @@ pub(super) const C0_WORKERS: &[&str] = &[
 /// Outcome of validating a worker-control request against the C0 guard
 /// and the live registration snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ControlDecision {
+enum ControlDecision {
     /// Registered, non-C0 worker — the action may be applied.
     Allow,
     /// C0 always-on worker — control is forbidden.
@@ -54,7 +54,7 @@ pub(super) enum ControlDecision {
 /// happens not to be registered on the queried shards. Any other name
 /// is `Allow` iff it appears in the registration snapshot, else
 /// `Unknown`.
-pub(super) fn classify_control(name: &str, registered: &[&str]) -> ControlDecision {
+fn classify_control(name: &str, registered: &[&str]) -> ControlDecision {
     if C0_WORKERS.contains(&name) {
         ControlDecision::RejectC0
     } else if registered.contains(&name) {
@@ -65,7 +65,7 @@ pub(super) fn classify_control(name: &str, registered: &[&str]) -> ControlDecisi
 }
 
 /// Control actions accepted on `POST /v1/workers/{name}/{action}`.
-pub(super) const KNOWN_ACTIONS: &[&str] = &["stop", "start", "run-now"];
+const KNOWN_ACTIONS: &[&str] = &["stop", "start", "run-now"];
 
 #[cfg(test)]
 mod tests {

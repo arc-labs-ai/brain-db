@@ -100,6 +100,7 @@ use super::space_operations::{
 };
 use super::space_retire::GenerationRetirement;
 use super::{ShardError, ShardRecoverySinks};
+use crate::erasure_access::DestructionSigner as _;
 use replay_generations::ReplayGenerations;
 
 /// Startup proof bound to the exact catalog and shared metadata owner used by replay.

@@ -664,6 +664,38 @@ pub fn hint_pending(
         .is_some_and(|hint| hint.is_pending(kind))
 }
 
+/// Polls byte copies of `namespace`'s control store under `scratch` until
+/// the `kind` hint of the space `space` names is clear. A write marks the
+/// hint durably before its record reaches the WAL, and a worker clears it only
+/// once it finds the space's queue empty after every record it committed
+/// applied: from then on that worker writes nothing more to the space.
+pub async fn wait_hint_cleared(
+    data_dir: &Path,
+    namespace: &str,
+    space: [u8; 16],
+    kind: brain_metadata::SpaceWork,
+    scratch: &Path,
+) {
+    let control = control_store(data_dir, namespace, Some(scratch));
+    let started = Instant::now();
+    loop {
+        let pending = open_copy(&control, scratch).map(|db| {
+            let txn = db.read_txn().expect("read control store");
+            brain_metadata::work_pending_get(&txn, brain_core::SpaceId::from(space))
+                .expect("read work hint")
+                .is_some_and(|hint| hint.is_pending(kind))
+        });
+        if pending == Some(false) {
+            return;
+        }
+        assert!(
+            started.elapsed() < POLL_DEADLINE,
+            "the {kind:?} hint of space {space:02x?} never cleared"
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
 /// The shard's WAL records of `kind`, by the batch id their payload names.
 pub fn wal_batches(data_dir: &Path, kind: WalRecordKind) -> BTreeMap<[u8; 16], usize> {
     let shard = data_dir.join("0");

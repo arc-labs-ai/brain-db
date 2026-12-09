@@ -16,6 +16,7 @@ use brain_storage::{NamespaceUuid, SpaceIdentity};
 use futures_lite::future::block_on;
 
 use super::*;
+use crate::workers::space_backoff::FAULT_BACKOFF_BASE_MS;
 
 const NS: u32 = 7;
 const NOW: u64 = 1_700_000_000_000_000_000;
@@ -497,7 +498,11 @@ impl SpaceConsolidationPort for FakeOwner {
     }
 }
 
-fn pass(owner: &FakeOwner, retry: &RefCell<RetryAfter>, budget: usize) -> ConsolidationPassReport {
+fn pass(
+    owner: &FakeOwner,
+    retry: &RefCell<SpaceBackoff>,
+    budget: usize,
+) -> ConsolidationPassReport {
     block_on(run_consolidation_pass(owner, retry, budget, NOW, &|| false))
 }
 
@@ -513,7 +518,7 @@ fn pairs() -> Vec<(u64, ConsolidationFacts)> {
 #[test]
 fn pass_consolidates_settles_and_clears_the_hint() {
     let owner = FakeOwner::with(&[1, 2, 3, 4, 7], pairs());
-    let retry = RefCell::new(RetryAfter::default());
+    let retry = RefCell::new(SpaceBackoff::default());
     let report = pass(&owner, &retry, 64);
     assert_eq!(report.consolidated, 2);
     assert_eq!(report.examined, 5);
@@ -531,7 +536,7 @@ fn pass_stops_at_the_consolidation_budget_and_keeps_the_rest_queued() {
         nodes.push((base + 1, candidate(&[(base, 0.9)])));
     }
     let owner = FakeOwner::with(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], nodes);
-    let retry = RefCell::new(RetryAfter::default());
+    let retry = RefCell::new(SpaceBackoff::default());
     let report = pass(&owner, &retry, 64);
     assert_eq!(report.consolidated, CONSOLIDATIONS_PER_CYCLE);
     assert_eq!(report.cleared, 0);
@@ -547,7 +552,7 @@ fn failed_commit_keeps_the_queue_and_defers_the_space() {
         .set(Some(SpaceDerivationPortError::Unavailable(
             "summariser".into(),
         )));
-    let retry = RefCell::new(RetryAfter::default());
+    let retry = RefCell::new(SpaceBackoff::default());
     let report = pass(&owner, &retry, 64);
     assert_eq!(report.faults, 1);
     assert_eq!(report.cleared, 0);
@@ -555,13 +560,45 @@ fn failed_commit_keeps_the_queue_and_defers_the_space() {
     assert!(!retry.borrow().space_due(target(), NOW));
     assert!(retry
         .borrow()
-        .space_due(target(), NOW + u64::from(FAULT_RETRY_MS) * MS));
+        .space_due(target(), NOW + u64::from(FAULT_BACKOFF_BASE_MS) * MS));
 
     // A pass before the retry instant does not reach the space.
     let loads = owner.loads.get();
     let report = pass(&owner, &retry, 64);
     assert_eq!(report.backing_off, 1);
     assert_eq!(owner.loads.get(), loads);
+}
+
+#[test]
+fn missing_credential_is_no_fault_and_waits_its_long_delay() {
+    let owner = FakeOwner::with(&[1, 2], pairs());
+    owner
+        .fail_commit
+        .set(Some(SpaceDerivationPortError::NoCredential(
+            "namespace `acme` has no LLM provider credential".into(),
+        )));
+    let retry = RefCell::new(SpaceBackoff::default());
+    let report = pass(&owner, &retry, 64);
+    assert_eq!((report.no_credential, report.faults), (1, 0));
+    assert_eq!(*owner.queue.borrow(), BTreeSet::from([1, 2]));
+    assert_eq!(owner.pending.borrow().len(), 1, "the hint stays");
+    let wait = u64::from(NO_CREDENTIAL_RETRY_MS) * MS;
+    assert!(wait >= 15 * 60_000 * MS);
+    assert!(!retry.borrow().space_due(target(), NOW + wait - 1));
+    assert!(retry.borrow().space_due(target(), NOW + wait));
+
+    // A fault after the credential arrives starts at the first fault delay.
+    owner
+        .fail_commit
+        .set(Some(SpaceDerivationPortError::Unavailable(
+            "provider".into(),
+        )));
+    let later = NOW + wait;
+    let report = block_on(run_consolidation_pass(&owner, &retry, 64, later, &|| false));
+    assert_eq!(report.faults, 1);
+    assert!(retry
+        .borrow()
+        .space_due(target(), later + u64::from(FAULT_BACKOFF_BASE_MS) * MS));
 }
 
 #[test]
@@ -572,7 +609,7 @@ fn full_write_queue_defers_until_its_retry_hint() {
         .set(Some(SpaceDerivationPortError::QueueFull {
             retry_after_ms: 250,
         }));
-    let retry = RefCell::new(RetryAfter::default());
+    let retry = RefCell::new(SpaceBackoff::default());
     let report = pass(&owner, &retry, 64);
     assert_eq!(report.queue_full, 1);
     assert_eq!(report.max_retry_after_ms, 250);
@@ -616,7 +653,7 @@ fn load_answering_another_space_is_refused() {
         }
     }
     let owner = Elsewhere(FakeOwner::with(&[1], Vec::new()));
-    let retry = RefCell::new(RetryAfter::default());
+    let retry = RefCell::new(SpaceBackoff::default());
     let report = block_on(run_consolidation_pass(&owner, &retry, 64, NOW, &|| false));
     assert_eq!(report.faults, 1);
     assert!(owner.0.commits.borrow().is_empty());
