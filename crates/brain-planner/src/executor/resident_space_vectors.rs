@@ -1268,6 +1268,40 @@ mod tests {
     }
 
     #[test]
+    fn warm_index_revision_rejects_admission_after_retirement() {
+        let g = Generation::new(1);
+        g.add(&[Memory::new(1, axis(0)), Memory::new(2, axis(0))]);
+        let v = vectors(&g);
+        assert_eq!(warm_memories_fully(&g, &v), [WarmStep::Warm]);
+        let revision = v.memory_revision().unwrap();
+
+        g.snapshot(|snapshot| {
+            let row = snapshot.memory(id(1)).unwrap().unwrap();
+            assert!(row.is_active());
+            let vector = snapshot.memory_vector(&row).unwrap().unwrap();
+            let model = row.embedding_model_fp;
+            let partition = subject_partition(row.subject());
+            let source = WarmVector::new(id(1), row.subject(), model, vector);
+
+            let change = v.begin_memory_change();
+            g.forget(1);
+            change.finish(std::iter::once(id(1)), false);
+
+            let result = v.admit_memories(snapshot, &revision, &[source]);
+            let hits = v
+                .memory_neighbours(snapshot, &vector, partition, model, 2)
+                .unwrap()
+                .unwrap();
+            let resident: Vec<_> = hits.into_iter().map(|(id, _)| id).collect();
+            assert_eq!(resident, [id(2)]);
+            assert!(matches!(
+                result,
+                Err(SpaceVectorsError::MemoryRevisionChanged)
+            ));
+        });
+    }
+
+    #[test]
     fn warm_index_revision_rejects_a_snapshot_between_forget_and_restore() {
         use super::super::{plan_space_links, SpaceLinkPlan};
         use brain_metadata::{AutoEdgePolicy, SpaceLinkPolicy};

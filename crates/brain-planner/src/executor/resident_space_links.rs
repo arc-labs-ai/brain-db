@@ -94,9 +94,6 @@ pub fn plan_space_links(
     if vectors.identity() != snapshot.identity() {
         return Err(SpaceVectorsError::ForeignGeneration);
     }
-    if !vectors.memory_revision_is_current(revision) {
-        return Ok(SpaceLinkPlan::Warming { rows: 0 });
-    }
     let result = plan_at_revision(
         snapshot,
         vectors,
@@ -222,7 +219,7 @@ pub fn propose_space_links(
     let Some(revision) = vectors.memory_revision() else {
         return Ok(SpaceLinkPlan::Warming { rows: 0 });
     };
-    let result = with_vector_snapshot(read, keys, |snapshot| {
+    with_vector_snapshot(read, keys, |snapshot| {
         plan_space_links(
             snapshot,
             vectors,
@@ -232,11 +229,7 @@ pub fn propose_space_links(
             batch,
             derived_at_unix_nanos,
         )
-    });
-    if !vectors.memory_revision_is_current(&revision) {
-        return Ok(SpaceLinkPlan::Warming { rows: 0 });
-    }
-    result
+    })
 }
 
 /// The `top_k` nearest active memories of the source's subject and
@@ -399,6 +392,24 @@ mod tests {
 
     fn both() -> SpaceLinkPolicy {
         SpaceLinkPolicy::new(Some(auto(4, 0.8)), Some(temporal(1800, 0.4, false)))
+    }
+
+    #[test]
+    fn warm_index_revision_rejects_a_stale_temporal_plan() {
+        let g = Generation::new(1);
+        g.add(&[Memory::new(1, axis(0))]);
+        let v = vectors(&g);
+        let policy = SpaceLinkPolicy::new(None, Some(temporal(1800, 0.0, false)));
+        let revision = v.memory_revision().unwrap();
+
+        let result = g.snapshot(|snapshot| {
+            let change = v.begin_memory_change();
+            g.forget(1);
+            change.finish(std::iter::once(id(1)), false);
+            plan_space_links(snapshot, &v, &revision, &policy, &[id(1)], BATCH, AT)
+        });
+
+        assert_eq!(result.unwrap(), SpaceLinkPlan::Warming { rows: 0 });
     }
 
     /// Plan until the index is warm; panics if warming never ends.
