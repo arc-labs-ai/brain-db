@@ -48,7 +48,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::num::NonZeroUsize;
-use std::ops::Bound::{Excluded, Unbounded};
+use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1172,7 +1172,15 @@ async fn drain_space(
     now: &impl Fn() -> u64,
     report: &mut SpacePhaseReport,
 ) -> Result<usize, SpaceDrainFailure> {
-    let scan = if worker.space_retries.lock().tracks(target) {
+    let ids = worker.space_retries.lock().tracked_page(target);
+    let tracked_inputs = if ids.is_empty() {
+        Vec::new()
+    } else {
+        port.load_tracked(target, ids.clone())
+            .await
+            .map_err(|error| SpaceDrainFailure { used: 0, error })?
+    };
+    let scan = if !ids.is_empty() {
         EXTRACTION_QUEUE_MAX_SCAN
     } else {
         remaining
@@ -1191,10 +1199,21 @@ async fn drain_space(
     let mut untracked = Vec::new();
     {
         let mut retries = worker.space_retries.lock();
-        if inputs.len() < scan.get() {
-            retries.reconcile(target, &inputs);
+        let found: HashSet<_> = tracked_inputs
+            .iter()
+            .chain(&inputs)
+            .map(SpaceDerivationInput::memory_id)
+            .collect();
+        for id in ids {
+            if !found.contains(&id) {
+                retries.remove(target, id);
+            }
         }
-        for input in &inputs {
+        let mut seen = HashSet::with_capacity(found.len());
+        for input in tracked_inputs.iter().chain(&inputs) {
+            if !seen.insert(input.memory_id()) {
+                continue;
+            }
             match retries.get(target, input.memory_id()) {
                 Some(retry) if retry.due() > scan_time => report.backing_off += 1,
                 Some(_) => tracked.push(input),
@@ -1202,7 +1221,7 @@ async fn drain_space(
             }
         }
     }
-    if inputs.is_empty() {
+    if inputs.is_empty() && tracked_inputs.is_empty() {
         worker
             .space_classifier_progress
             .lock()
@@ -2395,6 +2414,7 @@ struct SpaceRetries {
     targets: BTreeMap<SpaceDerivationTarget, BTreeMap<MemoryId, SpaceRetry>>,
     len: usize,
     revisit_after: Option<SpaceDerivationTarget>,
+    scan_after: HashMap<SpaceDerivationTarget, MemoryId>,
 }
 
 enum SpaceRetry {
@@ -2439,8 +2459,31 @@ impl SpaceRetry {
 }
 
 impl SpaceRetries {
-    fn tracks(&self, target: SpaceDerivationTarget) -> bool {
-        self.targets.contains_key(&target)
+    fn tracked_page(&mut self, target: SpaceDerivationTarget) -> Vec<MemoryId> {
+        let Some(members) = self.targets.get(&target) else {
+            return Vec::new();
+        };
+        let after = self.scan_after.get(&target).copied();
+        let start = after.map_or(Unbounded, Excluded);
+        let mut page = Vec::with_capacity(members.len().min(EXTRACTION_QUEUE_MAX_SCAN));
+        page.extend(
+            members
+                .range((start, Unbounded))
+                .take(EXTRACTION_QUEUE_MAX_SCAN)
+                .map(|(&id, _)| id),
+        );
+        if let Some(after) = after {
+            page.extend(
+                members
+                    .range((Unbounded, Included(after)))
+                    .take(EXTRACTION_QUEUE_MAX_SCAN - page.len())
+                    .map(|(&id, _)| id),
+            );
+        }
+        if let Some(&id) = page.last() {
+            self.scan_after.insert(target, id);
+        }
+        page
     }
 
     fn get(&self, target: SpaceDerivationTarget, id: MemoryId) -> Option<&SpaceRetry> {
@@ -2499,26 +2542,15 @@ impl SpaceRetries {
             self.len -= usize::from(members.remove(&id).is_some());
             if members.is_empty() {
                 self.targets.remove(&target);
+                self.scan_after.remove(&target);
             }
         }
     }
 
     fn forget_target(&mut self, target: SpaceDerivationTarget) {
+        self.scan_after.remove(&target);
         if let Some(members) = self.targets.remove(&target) {
             self.len -= members.len();
-        }
-    }
-
-    /// A complete queue load proves that absent members have left the queue.
-    fn reconcile(&mut self, target: SpaceDerivationTarget, inputs: &[SpaceDerivationInput]) {
-        if let Some(members) = self.targets.get_mut(&target) {
-            let queued: HashSet<_> = inputs.iter().map(SpaceDerivationInput::memory_id).collect();
-            let before = members.len();
-            members.retain(|id, _| queued.contains(id));
-            self.len -= before - members.len();
-            if members.is_empty() {
-                self.targets.remove(&target);
-            }
         }
     }
 
@@ -16983,7 +17015,7 @@ define kind audit_entry {
     /// The exact-space phase against a fake owner port.
     mod space_drain {
         use std::cell::{Cell, RefCell};
-        use std::collections::{HashMap, VecDeque};
+        use std::collections::{BTreeMap, HashMap, VecDeque};
         use std::num::NonZeroUsize;
         use std::rc::Rc;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -17076,6 +17108,9 @@ define kind audit_entry {
             queues: RefCell<Vec<(SpaceDerivationTarget, Vec<SpaceDerivationInput>)>>,
             pending_answer: RefCell<Option<SpaceDerivationPortError>>,
             load_answers: RefCell<VecDeque<SpaceDerivationPortError>>,
+            last_tracked_load: Cell<Option<SpaceDerivationTarget>>,
+            head_snapshot: RefCell<Option<Vec<SpaceDerivationInput>>>,
+            tracked_probes: Cell<usize>,
             vocabulary_answers: RefCell<VecDeque<SpaceDerivationPortError>>,
             commit_answers: RefCell<VecDeque<SpaceDerivationPortError>>,
             commit_fault: Cell<Option<fn() -> SpaceDerivationPortError>>,
@@ -17105,6 +17140,9 @@ define kind audit_entry {
                     queues: RefCell::new(queues),
                     pending_answer: RefCell::new(None),
                     load_answers: RefCell::new(VecDeque::new()),
+                    last_tracked_load: Cell::new(None),
+                    head_snapshot: RefCell::new(None),
+                    tracked_probes: Cell::new(0),
                     vocabulary_answers: RefCell::new(VecDeque::new()),
                     commit_answers: RefCell::new(VecDeque::new()),
                     commit_fault: Cell::new(None),
@@ -17171,6 +17209,7 @@ define kind audit_entry {
                 limit: NonZeroUsize,
             ) -> PortFuture<'_, Vec<SpaceDerivationTarget>> {
                 Box::pin(async move {
+                    self.last_tracked_load.set(None);
                     self.record(Call::Pending);
                     if let Some(answer) = self.pending_answer.borrow_mut().take() {
                         return Err(answer);
@@ -17185,9 +17224,14 @@ define kind audit_entry {
                 limit: NonZeroUsize,
             ) -> PortFuture<'_, Vec<SpaceDerivationInput>> {
                 Box::pin(async move {
-                    self.record(Call::Load(target));
+                    if self.last_tracked_load.take() != Some(target) {
+                        self.record(Call::Load(target));
+                    }
                     if let Some(answer) = self.load_answers.borrow_mut().pop_front() {
                         return Err(answer);
+                    }
+                    if let Some(snapshot) = self.head_snapshot.borrow_mut().take() {
+                        return Ok(snapshot.into_iter().take(limit.get()).collect());
                     }
                     let queues = self.queues.borrow();
                     let queue = queues
@@ -17196,6 +17240,34 @@ define kind audit_entry {
                         .map(|(_, q)| q.iter().take(limit.get()).cloned().collect())
                         .unwrap_or_default();
                     Ok(queue)
+                })
+            }
+
+            fn load_tracked(
+                &self,
+                target: SpaceDerivationTarget,
+                ids: Vec<MemoryId>,
+            ) -> PortFuture<'_, Vec<SpaceDerivationInput>> {
+                Box::pin(async move {
+                    self.record(Call::Load(target));
+                    self.tracked_probes
+                        .set(self.tracked_probes.get() + ids.len());
+                    if let Some(answer) = self.load_answers.borrow_mut().pop_front() {
+                        return Err(answer);
+                    }
+                    self.last_tracked_load.set(Some(target));
+                    let queues = self.queues.borrow();
+                    let Some((_, queue)) = queues.iter().find(|(t, _)| *t == target) else {
+                        return Ok(Vec::new());
+                    };
+                    let queued: BTreeMap<_, _> = queue
+                        .iter()
+                        .map(|input| (input.memory_id(), input))
+                        .collect();
+                    Ok(ids
+                        .into_iter()
+                        .filter_map(|id| queued.get(&id).map(|&input| input.clone()))
+                        .collect())
                 })
             }
 
@@ -18147,8 +18219,65 @@ define kind audit_entry {
         }
 
         #[test]
+        fn space_retry_capacity_probe_prefix_starvation() {
+            use super::super::{EXTRACTION_QUEUE_MAX_SCAN, MAX_TRACKED_APPLY_FAILURES};
+
+            for prefix in [1_024, 8_192] {
+                let env = setup(brain_core::ExtractorKind::Pattern, None);
+                let total = prefix + MAX_TRACKED_APPLY_FAILURES;
+                let queue = (1..=total as u64).map(input).collect();
+                let port = FakePort::new(env.running.clone(), vec![(target(), queue)]);
+                for slot in (prefix + 1) as u64..=total as u64 {
+                    seed_abandonment(&env, target(), slot, 0);
+                }
+                port.load_answers
+                    .borrow_mut()
+                    .push_back(SpaceDerivationPortError::Unavailable(
+                        "point read failed".into(),
+                    ));
+
+                glommio::LocalExecutor::default().run(async {
+                    let faulted = run_phase(&env, &port, 32, 8, || 0).await;
+                    assert_eq!(faulted.settled, 0);
+                    assert_eq!(port.take_calls(), [Call::Pending, Call::Load(target())]);
+                    assert_eq!(
+                        env.worker.space_retries.lock().len,
+                        MAX_TRACKED_APPLY_FAILURES
+                    );
+                    assert_eq!(env.runs.load(Ordering::SeqCst), 0);
+                    assert_eq!(port.tracked_probes.replace(0), EXTRACTION_QUEUE_MAX_SCAN);
+
+                    let report = run_phase(&env, &port, 32, 8, || 60 * SECOND_NS).await;
+                    assert_eq!(report.settled, 32);
+                    assert_eq!(report.abandoned, 32);
+                    assert_eq!(
+                        env.worker.space_retries.lock().len,
+                        MAX_TRACKED_APPLY_FAILURES - 32
+                    );
+                    assert_eq!(env.runs.load(Ordering::SeqCst), 0);
+                    assert_eq!(port.tracked_probes.get(), EXTRACTION_QUEUE_MAX_SCAN);
+                    let first_settled = (prefix + EXTRACTION_QUEUE_MAX_SCAN + 1) as u64;
+                    assert!(port
+                        .commits()
+                        .into_iter()
+                        .map(|(id, _, _)| id)
+                        .eq((first_settled..first_settled + 32)
+                            .map(|slot| MemoryId::pack(7, slot, 1))));
+                    let queues = port.queues.borrow();
+                    let queue = &queues[0].1;
+                    assert_eq!(queue.len(), total - 32);
+                    assert!(queue
+                        .iter()
+                        .take(EXTRACTION_QUEUE_MAX_SCAN)
+                        .map(SpaceDerivationInput::memory_id)
+                        .eq((1..=1_024).map(|slot| MemoryId::pack(7, slot, 1))));
+                });
+            }
+        }
+
+        #[test]
         fn space_retry_capacity_reclaims_terminal_targets() {
-            use super::super::MAX_TRACKED_APPLY_FAILURES;
+            use super::super::{EXTRACTION_QUEUE_MAX_SCAN, MAX_TRACKED_APPLY_FAILURES};
 
             for gone in [true, false] {
                 let env = setup(brain_core::ExtractorKind::Pattern, None);
@@ -18161,6 +18290,7 @@ define kind audit_entry {
                 seed_abandonment(&env, unrelated, 1, u64::MAX);
                 port.queues.borrow_mut().push((unrelated, vec![input(1)]));
 
+                let initial_len = env.worker.space_retries.lock().len;
                 glommio::LocalExecutor::default().run(async {
                     if gone {
                         port.load_answers
@@ -18171,9 +18301,19 @@ define kind audit_entry {
                     assert_eq!(port.take_calls().get(1), Some(&Call::Load(target())));
                     assert_eq!(report.settled, 1);
                     assert_eq!(env.runs.load(Ordering::SeqCst), 1);
+                    if !gone {
+                        assert_eq!(
+                            env.worker.space_retries.lock().len,
+                            initial_len - EXTRACTION_QUEUE_MAX_SCAN,
+                        );
+                        for _ in 0..2 * initial_len.div_ceil(EXTRACTION_QUEUE_MAX_SCAN) {
+                            assert_eq!(run_phase(&env, &port, 1, 8, || 0).await.settled, 0);
+                        }
+                    }
                     let retries = env.worker.space_retries.lock();
                     assert_eq!(retries.len, 1);
                     assert!(retries.get(unrelated, input(1).memory_id()).is_some());
+                    assert!(!retries.scan_after.contains_key(&target()));
                 });
             }
 
@@ -18186,7 +18326,8 @@ define kind audit_entry {
                 .push((target(), vec![input(1), input(2)]));
             seed_abandonment(&env, target(), 3, u64::MAX);
             glommio::LocalExecutor::default().run(async {
-                run_phase(&env, &port, 1, 8, || 0).await;
+                let report = run_phase(&env, &port, 1, 8, || 0).await;
+                assert_eq!(report.backing_off, 1);
                 assert_eq!(port.take_calls().get(1), Some(&Call::Load(target())));
                 assert!(env
                     .worker
@@ -18197,12 +18338,48 @@ define kind audit_entry {
                 run_phase(&env, &port, 1, 8, || 0).await;
                 assert_eq!(port.take_calls(), vec![Call::Pending, Call::Load(other())]);
                 assert_eq!(env.worker.space_retries.lock().len, 1);
+                assert!(!env
+                    .worker
+                    .space_retries
+                    .lock()
+                    .scan_after
+                    .contains_key(&other()));
+                let before = port.tracked_probes.get();
+                let report = run_phase(&env, &port, 1, 8, || 0).await;
+                assert_eq!(report.backing_off, 1);
+                assert_eq!(port.tracked_probes.get() - before, 1);
                 assert!(env
                     .worker
                     .space_retries
                     .lock()
                     .get(target(), input(1).memory_id())
                     .is_some());
+            });
+
+            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let port = FakePort::new(env.running.clone(), vec![(target(), Vec::new())]);
+            seed_abandonment(&env, target(), 1, u64::MAX);
+            glommio::LocalExecutor::default().run(async {
+                port.head_snapshot.replace(Some(vec![input(1)]));
+                let head_only = run_phase(&env, &port, 1, 8, || 0).await;
+                assert_eq!(head_only.backing_off, 1);
+                assert_eq!(env.worker.space_retries.lock().len, 1);
+
+                port.queues.borrow_mut()[0].1.push(input(1));
+                *env.worker
+                    .space_retries
+                    .lock()
+                    .member_mut(target(), input(1).memory_id()) =
+                    super::super::SpaceRetry::PendingAbandonment {
+                        reason: "pending".into(),
+                        attempts: 0,
+                        due: 0,
+                    };
+                port.head_snapshot.replace(Some(Vec::new()));
+                let point_only = run_phase(&env, &port, 1, 8, || 0).await;
+                assert_eq!(point_only.abandoned, 1);
+                assert_eq!(env.worker.space_retries.lock().len, 0);
+                assert_eq!(env.runs.load(Ordering::SeqCst), 0);
             });
         }
 

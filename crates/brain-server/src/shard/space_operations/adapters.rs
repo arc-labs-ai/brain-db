@@ -39,6 +39,14 @@ impl SpaceDerivationPort for SpaceDerivationAdapter {
         Box::pin(Arc::clone(&self.owner).derivation_inputs(target, limit))
     }
 
+    fn load_tracked(
+        &self,
+        target: SpaceDerivationTarget,
+        ids: Vec<MemoryId>,
+    ) -> PortFuture<'_, Vec<SpaceDerivationInput>> {
+        Box::pin(Arc::clone(&self.owner).derivation_tracked_inputs(target, ids))
+    }
+
     /// Reads the target's labels, kinds and schema from its published
     /// generation, off its write lane.
     fn vocabulary(&self, target: SpaceDerivationTarget) -> PortFuture<'_, SpaceVocabulary> {

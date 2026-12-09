@@ -357,6 +357,9 @@ pub enum DerivationMemberOutcome {
 ///   `retry_after_ms` has passed.
 /// - `load` returning no input means the space's queue is drained and its
 ///   pending hint is cleared.
+/// - `load_tracked` takes at most 1,024 distinct IDs, returns only those still
+///   queued in the target generation, and never clears the pending hint on an
+///   empty answer.
 /// - `vocabulary` answers the space's [`SpaceVocabulary`] from its published
 ///   generation, without holding its writer.
 /// - `candidates` takes 1..=[`MAX_DERIVED_ENTITIES`] `(type, spelling)`
@@ -375,6 +378,11 @@ pub trait SpaceDerivationPort {
         &self,
         target: SpaceDerivationTarget,
         limit: NonZeroUsize,
+    ) -> PortFuture<'_, Vec<SpaceDerivationInput>>;
+    fn load_tracked(
+        &self,
+        target: SpaceDerivationTarget,
+        ids: Vec<MemoryId>,
     ) -> PortFuture<'_, Vec<SpaceDerivationInput>>;
     fn vocabulary(&self, target: SpaceDerivationTarget) -> PortFuture<'_, SpaceVocabulary>;
     fn candidates(
@@ -1322,6 +1330,13 @@ mod tests {
             &self,
             _: SpaceDerivationTarget,
             _: NonZeroUsize,
+        ) -> PortFuture<'_, Vec<SpaceDerivationInput>> {
+            unreachable!("resolution only searches")
+        }
+        fn load_tracked(
+            &self,
+            _: SpaceDerivationTarget,
+            _: Vec<MemoryId>,
         ) -> PortFuture<'_, Vec<SpaceDerivationInput>> {
             unreachable!("resolution only searches")
         }
