@@ -459,6 +459,26 @@ pub async fn dispatch(
     };
     let per_request_ctx = build_per_request_ctx(&caller, ctx)?;
     let ctx = per_request_ctx.as_ref().unwrap_or(ctx);
+    let executor = &ctx.executor;
+    let namespace = executor.caller_namespace;
+    let uses_unscoped_store = matches!(
+        &req,
+        RequestBody::SpaceList(_) | RequestBody::ExtractorList(_)
+    );
+    let _store = if !namespace.is_system() || uses_unscoped_store {
+        #[cfg(target_os = "linux")]
+        let store = executor
+            .stores
+            .admit(namespace, |job| async move {
+                glommio::executor().spawn_blocking(job).await
+            })
+            .await?;
+        #[cfg(not(target_os = "linux"))]
+        let store = executor.stores.get(namespace)?;
+        Some(store)
+    } else {
+        None
+    };
     let single = DispatchOutcome::single;
     match req {
         RequestBody::Forget(r) => crate::forget::handle_forget(r, ctx)
@@ -809,6 +829,95 @@ mod tests {
     use super::*;
     use brain_protocol::EncodeRequest;
     use brain_protocol::{EntityResolveRequest, SchemaGetRequest, SchemaListRequest};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dispatch_admits_namespace_off_reactor() {
+        use std::sync::{Arc, Mutex};
+
+        use brain_planner::executor::context::{
+            FixtureKeySources, NamespaceKeyError, NamespaceKeySources, NamespaceKeys,
+            NamespaceStores,
+        };
+
+        struct NoEmbedding;
+        impl brain_embed::Dispatcher for NoEmbedding {
+            fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+                panic!("space listing does not embed")
+            }
+
+            fn embed_batch<'a>(&'a self, _: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+                panic!("space listing does not embed")
+            }
+
+            fn query_prefix(&self) -> &str {
+                ""
+            }
+
+            fn fingerprint(&self) -> [u8; 16] {
+                [0; 16]
+            }
+        }
+
+        #[derive(Debug, Default)]
+        struct RecordingKeys(Mutex<Vec<std::thread::ThreadId>>);
+
+        impl NamespaceKeySources for RecordingKeys {
+            fn key_sources(
+                &self,
+                paths: &brain_storage::NamespacePaths,
+            ) -> Result<NamespaceKeys, NamespaceKeyError> {
+                self.0.lock().unwrap().push(std::thread::current().id());
+                FixtureKeySources.key_sources(paths)
+            }
+        }
+
+        crate::test_support::run_in_glommio(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let keys = Arc::new(RecordingKeys::default());
+            let shared =
+                Arc::new(brain_metadata::MetadataDb::open(root.join("metadata.redb")).unwrap());
+            let stores =
+                NamespaceStores::new(shared, root.to_path_buf()).with_key_sources(keys.clone());
+            let namespace = stores.admit_namespace("cold-tenant").unwrap();
+            assert!(stores.sweep_namespaces().is_empty());
+            let (index, writer_index) =
+                brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+            let writer = Arc::new(crate::RealWriterHandle::new(stores.clone(), writer_index));
+            let executor = crate::test_support::executor_sharing_stores(
+                Arc::new(NoEmbedding),
+                index,
+                stores,
+                writer,
+            );
+            let ctx = crate::test_support::ops_context_for_tests(executor, root);
+            let reactor = std::thread::current().id();
+            for _ in 0..2 {
+                let request =
+                    RequestBody::SpaceList(brain_protocol::envelope::request::SpaceListRequest {
+                        limit: 1,
+                        act_as: None,
+                    });
+                dispatch(
+                    request,
+                    strict(perm_bits::FULL, "cold-tenant", space(1)),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            }
+            let threads = keys.0.lock().unwrap();
+            assert_eq!(threads.len(), 1);
+            assert_ne!(threads[0], reactor);
+            assert!(ctx
+                .executor
+                .stores
+                .sweep_namespaces()
+                .iter()
+                .any(|(id, _)| *id == namespace));
+        });
+    }
 
     fn space(byte: u8) -> SpaceId {
         let mut a = [0u8; 16];

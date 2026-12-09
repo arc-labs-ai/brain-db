@@ -8,18 +8,23 @@
 //! side). An `arena: Arc<Arena>` field may be added later if a caller
 //! needs raw arena access — current executors don't.
 
+use parking_lot::{Condvar, Mutex};
 use redb::ReadableTable;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::future::Future;
+use std::num::NonZeroUsize;
 use std::ops::Bound;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use brain_core::{
-    BackfillId, BackfillProgress, BackfillRequest, EdgeKind, MemoryId, MemoryKind, SessionId,
+    BackfillId, BackfillProgress, BackfillRequest, CacheConsumer, CacheGrant, EdgeKind,
+    MemoryBudget, MemoryId, MemoryKind, NamespaceId, SessionId,
 };
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{SemanticRetriever, SharedHnsw, SpaceVectorSource};
-use brain_metadata::{EntityKeys, MetadataDb, SpaceKeys};
+use brain_metadata::db::{StoreAdmission, StoreLifecycle, StoreObserver};
+use brain_metadata::{EntityKeys, MetadataDb, MetadataDbError, SpaceKeys};
 
 use super::writer::WriterHandle;
 
@@ -315,9 +320,9 @@ pub type SharedMetadataDb = Arc<MetadataDb>;
 #[derive(Clone)]
 pub struct NamespaceStores {
     shared: SharedMetadataDb,
-    per_namespace: Arc<std::sync::RwLock<BTreeMap<brain_core::NamespaceId, OpenNamespaceStore>>>,
+    registry: Arc<StoreRegistry>,
+    partition: Arc<NamespaceStorePartition>,
     catalog: Arc<brain_storage::NamespaceCatalog>,
-    open: Arc<OpenSlots>,
     /// What supplies each namespace's key sources, injected by whoever holds
     /// the deployment key material.
     ///
@@ -329,30 +334,242 @@ pub struct NamespaceStores {
     keys: Option<Arc<dyn NamespaceKeySources>>,
 }
 
-/// One open slot per namespace: callers of the same namespace queue behind a
-/// single open, and callers of another namespace never wait on it.
-///
-/// The slot map is locked only to fetch or insert a slot, never across an open.
-/// A slot holds no outcome, so a failed open leaves nothing behind and the next
-/// caller opens afresh.
-#[derive(Default)]
-struct OpenSlots {
-    slots: std::sync::Mutex<BTreeMap<brain_core::NamespaceId, Arc<std::sync::Mutex<()>>>>,
+/// Per-shard budget and limits for namespace metadata and aid caches.
+pub struct NamespaceStorePartition {
+    budget: MemoryBudget,
+    metadata: NonZeroUsize,
+    aids: NonZeroUsize,
+    capacity: NonZeroUsize,
 }
 
-impl OpenSlots {
-    fn slot(&self, namespace: brain_core::NamespaceId) -> Arc<std::sync::Mutex<()>> {
-        let mut slots = self
-            .slots
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(slots.entry(namespace).or_default())
+impl NamespaceStorePartition {
+    #[must_use]
+    pub fn new(budget: MemoryBudget, bounds: &brain_core::bounds::MachineBounds) -> Self {
+        fn cache_size(bytes: u64) -> NonZeroUsize {
+            let bytes = usize::try_from(bytes).expect("resolved cache size fits usize");
+            NonZeroUsize::new(bytes).expect("resolved cache size is positive")
+        }
+        Self {
+            budget,
+            metadata: cache_size(bounds.namespace_metadata_cache_bytes_per_store),
+            aids: cache_size(bounds.aids_cache_bytes_per_store),
+            capacity: NonZeroUsize::new(bounds.open_namespace_stores_per_shard)
+                .expect("resolved namespace store capacity is positive"),
+        }
+    }
+
+    fn reserve(&self) -> Result<(CacheGrant, CacheGrant), StoreAdmission> {
+        let metadata = self.budget.reserve(
+            CacheConsumer::NamespaceMetadataPageCaches,
+            self.metadata.get() as u64,
+        )?;
+        let aids = self
+            .budget
+            .reserve(CacheConsumer::AidsPageCaches, self.aids.get() as u64)?;
+        Ok((metadata, aids))
+    }
+}
+
+const MAX_VICTIM_PROBES: usize = 8;
+
+#[derive(Default)]
+struct StoreRegistry {
+    state: Mutex<RegistryState>,
+    released: Condvar,
+    #[cfg(test)]
+    before_open: Mutex<Option<Arc<std::sync::Barrier>>>,
+}
+
+#[derive(Default)]
+struct RegistryState {
+    slots: HashMap<NamespaceId, StoreSlot>,
+    published: BTreeSet<NamespaceId>,
+    idle: IdleOrder,
+    #[cfg(test)]
+    victim_probes: usize,
+}
+
+enum StoreSlot {
+    Opening(Arc<OpeningStore>),
+    Open(OpenNamespaceStore),
+    Closing { remaining: u8 },
+}
+
+#[derive(Default)]
+struct OpeningStore {
+    outcome: Mutex<Option<Result<SharedMetadataDb, Arc<MetadataDbError>>>>,
+    ready: Condvar,
+}
+
+impl OpeningStore {
+    fn wait(&self) -> Result<SharedMetadataDb, MetadataDbError> {
+        let mut outcome = self.outcome.lock();
+        while outcome.is_none() {
+            self.ready.wait(&mut outcome);
+        }
+        match outcome.as_ref().expect("completed open") {
+            Ok(store) => Ok(Arc::clone(store)),
+            Err(error) => Err(shared_open_error(Arc::clone(error))),
+        }
+    }
+
+    fn complete(&self, outcome: Result<SharedMetadataDb, Arc<MetadataDbError>>) {
+        *self.outcome.lock() = Some(outcome);
+        self.ready.notify_all();
+    }
+}
+
+fn shared_open_error(error: Arc<MetadataDbError>) -> MetadataDbError {
+    match Arc::try_unwrap(error) {
+        Ok(error) => error,
+        Err(shared) => match shared.as_ref() {
+            MetadataDbError::NamespaceAddress(
+                brain_storage::NamespaceCatalogError::UnknownNamespace(id),
+            ) => brain_storage::NamespaceCatalogError::UnknownNamespace(*id).into(),
+            MetadataDbError::NamespaceAddress(_) => {
+                brain_storage::NamespaceCatalogError::Io(std::io::Error::other(shared)).into()
+            }
+            _ => {
+                redb::DatabaseError::Storage(redb::StorageError::Io(std::io::Error::other(shared)))
+                    .into()
+            }
+        },
     }
 }
 
 struct OpenNamespaceStore {
     store: SharedMetadataDb,
     paths: brain_storage::NamespacePaths,
+    metadata: StoreLifecycle,
+    aids: Option<StoreLifecycle>,
+}
+
+impl OpenNamespaceStore {
+    fn is_active(&self) -> bool {
+        self.metadata.is_active() || self.aids.as_ref().is_some_and(StoreLifecycle::is_active)
+    }
+}
+
+#[derive(Default)]
+struct IdleOrder {
+    links: HashMap<NamespaceId, IdleLinks>,
+    oldest: Option<NamespaceId>,
+    newest: Option<NamespaceId>,
+}
+
+struct IdleLinks {
+    previous: Option<NamespaceId>,
+    next: Option<NamespaceId>,
+}
+
+impl IdleOrder {
+    fn remove(&mut self, id: NamespaceId) {
+        let Some(links) = self.links.remove(&id) else {
+            return;
+        };
+        if let Some(previous) = links.previous {
+            self.links
+                .get_mut(&previous)
+                .expect("previous idle slot")
+                .next = links.next;
+        } else {
+            self.oldest = links.next;
+        }
+        if let Some(next) = links.next {
+            self.links.get_mut(&next).expect("next idle slot").previous = links.previous;
+        } else {
+            self.newest = links.previous;
+        }
+    }
+
+    fn touch(&mut self, id: NamespaceId) {
+        self.remove(id);
+        if let Some(newest) = self.newest {
+            self.links.get_mut(&newest).expect("newest idle slot").next = Some(id);
+        } else {
+            self.oldest = Some(id);
+        }
+        self.links.insert(
+            id,
+            IdleLinks {
+                previous: self.newest,
+                next: None,
+            },
+        );
+        self.newest = Some(id);
+    }
+}
+
+impl RegistryState {
+    fn open(&self, id: NamespaceId) -> Option<&OpenNamespaceStore> {
+        match self.slots.get(&id) {
+            Some(StoreSlot::Open(open)) => Some(open),
+            _ => None,
+        }
+    }
+
+    fn refresh_idle(&mut self, id: NamespaceId) {
+        if self.open(id).is_some_and(|store| !store.is_active()) {
+            self.idle.touch(id);
+        } else {
+            self.idle.remove(id);
+        }
+    }
+
+    fn evict(&mut self) -> Option<OpenNamespaceStore> {
+        for _ in 0..self.idle.links.len().min(MAX_VICTIM_PROBES) {
+            let id = self.idle.oldest?;
+            self.idle.remove(id);
+            #[cfg(test)]
+            {
+                self.victim_probes += 1;
+            }
+            let opened = self.open(id).expect("idle slot is open");
+            if Arc::strong_count(&opened.store) > 1 || opened.is_active() {
+                self.refresh_idle(id);
+                continue;
+            }
+            let remaining = 1 + u8::from(opened.aids.is_some());
+            self.published.remove(&id);
+            let Some(StoreSlot::Open(victim)) =
+                self.slots.insert(id, StoreSlot::Closing { remaining })
+            else {
+                unreachable!("victim was open");
+            };
+            return Some(victim);
+        }
+        None
+    }
+}
+
+struct NamespaceStoreObserver {
+    registry: Weak<StoreRegistry>,
+    id: NamespaceId,
+}
+
+impl StoreObserver for NamespaceStoreObserver {
+    fn on_active(&self) {
+        if let Some(registry) = self.registry.upgrade() {
+            registry.state.lock().refresh_idle(self.id);
+        }
+    }
+
+    fn on_quiet(&self) {
+        self.on_active();
+    }
+
+    fn on_released(&self) {
+        if let Some(registry) = self.registry.upgrade() {
+            let mut state = registry.state.lock();
+            if let Some(StoreSlot::Closing { remaining }) = state.slots.get_mut(&self.id) {
+                *remaining -= 1;
+                if *remaining == 0 {
+                    state.slots.remove(&self.id);
+                    registry.released.notify_all();
+                }
+            }
+        }
+    }
 }
 
 /// Prints shape only, including **whether** key sources are attached — the one
@@ -364,7 +581,7 @@ impl std::fmt::Debug for NamespaceStores {
             .field("shard_root", &self.catalog.shard_root())
             .field(
                 "open_namespaces",
-                &self.per_namespace.read().map(|m| m.len()).ok(),
+                &self.registry.state.lock().published.len(),
             )
             .field("has_key_sources", &self.keys.is_some())
             .finish()
@@ -500,11 +717,30 @@ impl NamespaceStores {
     ) -> Self {
         Self {
             shared,
-            per_namespace: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
+            registry: Arc::new(StoreRegistry::default()),
+            partition: Arc::new(NamespaceStorePartition::new(
+                MemoryBudget::from_sensed(None),
+                &brain_core::bounds::MachineBounds::default(),
+            )),
             catalog,
-            open: Arc::new(OpenSlots::default()),
             keys: None,
         }
+    }
+
+    /// Install the shard partition before opening stores or sharing the resolver.
+    #[must_use]
+    pub fn with_admission(mut self, partition: NamespaceStorePartition) -> Self {
+        assert_eq!(
+            Arc::strong_count(&self.registry),
+            1,
+            "resolver is already shared"
+        );
+        assert!(
+            self.registry.state.lock().slots.is_empty(),
+            "resolver has resident stores"
+        );
+        self.partition = Arc::new(partition);
+        self
     }
 
     /// The catalog shared by all stores on this shard.
@@ -527,11 +763,7 @@ impl NamespaceStores {
         // cannot be: redb refuses a second open of the same file. Attaching
         // late therefore leaves some namespaces refusing writes while others
         // accept them, which is worth a line in the log.
-        let already_open = self
-            .per_namespace
-            .read()
-            .map(|map| map.len())
-            .unwrap_or_default();
+        let already_open = self.registry.state.lock().published.len();
         if already_open > 0 {
             tracing::warn!(
                 already_open,
@@ -550,7 +782,8 @@ impl NamespaceStores {
         self.keys.is_some()
     }
 
-    /// The store holding `namespace`'s rows, opened on first use and cached.
+    /// The store holding `namespace`'s rows. A miss opens it synchronously.
+    /// An outstanding handle keeps it resident.
     ///
     /// Returns an owned handle, which is what lets a call site write
     /// `get(ns)?.read_txn()` in one expression: a redb transaction outlives the
@@ -560,40 +793,140 @@ impl NamespaceStores {
         &self,
         namespace: brain_core::NamespaceId,
     ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
-        if let Some(store) = self.open_store(namespace) {
-            return Ok(store);
+        let mut state = self.registry.state.lock();
+        let mut evicted = false;
+        let (opening, grants) = loop {
+            match state.slots.get(&namespace) {
+                Some(StoreSlot::Open(opened)) => return Ok(Arc::clone(&opened.store)),
+                Some(StoreSlot::Opening(opening)) => {
+                    let opening = Arc::clone(opening);
+                    drop(state);
+                    return opening.wait();
+                }
+                Some(StoreSlot::Closing { .. }) => {
+                    self.registry.released.wait(&mut state);
+                    continue;
+                }
+                None => {}
+            }
+            if state.slots.len() < self.partition.capacity.get() {
+                let grants = self.partition.reserve()?;
+                let opening = Arc::new(OpeningStore::default());
+                state
+                    .slots
+                    .insert(namespace, StoreSlot::Opening(Arc::clone(&opening)));
+                break (opening, grants);
+            }
+            let victim = if evicted { None } else { state.evict() };
+            let Some(victim) = victim else {
+                return Err(StoreAdmission::Saturated {
+                    capacity: self.partition.capacity,
+                }
+                .into());
+            };
+            evicted = true;
+            drop(state);
+            drop(victim);
+            state = self.registry.state.lock();
+        };
+        drop(state);
+        #[cfg(test)]
+        {
+            let gate = self.registry.before_open.lock().take();
+            if let Some(gate) = gate {
+                gate.wait();
+                gate.wait();
+            }
         }
-        let slot = self.open.slot(namespace);
-        let _opening = slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(store) = self.open_store(namespace) {
-            return Ok(store);
+        let result = self.open_budgeted(namespace, grants);
+        let mut state = self.registry.state.lock();
+        match result {
+            Ok(opened) => {
+                let store = Arc::clone(&opened.store);
+                state.slots.insert(namespace, StoreSlot::Open(opened));
+                state.published.insert(namespace);
+                state.refresh_idle(namespace);
+                opening.complete(Ok(Arc::clone(&store)));
+                Ok(store)
+            }
+            Err(error) => {
+                state.slots.remove(&namespace);
+                if Arc::strong_count(&opening) == 1 {
+                    return Err(error);
+                }
+                let error = Arc::new(error);
+                opening.complete(Err(Arc::clone(&error)));
+                Err(shared_open_error(error))
+            }
         }
+    }
+
+    /// Admit a namespace, using the caller's blocking executor for a miss.
+    pub async fn admit<F, Fut>(
+        &self,
+        namespace: NamespaceId,
+        spawn_blocking: F,
+    ) -> Result<SharedMetadataDb, MetadataDbError>
+    where
+        F: FnOnce(Box<dyn FnOnce() -> Result<SharedMetadataDb, MetadataDbError> + Send>) -> Fut,
+        Fut: Future<Output = Result<SharedMetadataDb, MetadataDbError>>,
+    {
+        let opening = {
+            let state = self.registry.state.lock();
+            match state.slots.get(&namespace) {
+                Some(StoreSlot::Open(opened)) => return Ok(Arc::clone(&opened.store)),
+                Some(StoreSlot::Opening(opening)) => Some(Arc::clone(opening)),
+                _ => None,
+            }
+        };
+        let stores = self.clone();
+        let span = tracing::Span::current();
+        spawn_blocking(Box::new(move || {
+            span.in_scope(|| match opening {
+                Some(opening) => opening.wait(),
+                None => stores.get(namespace),
+            })
+        }))
+        .await
+    }
+
+    fn open_budgeted(
+        &self,
+        namespace: NamespaceId,
+        (metadata_grant, aids_grant): (CacheGrant, CacheGrant),
+    ) -> Result<OpenNamespaceStore, MetadataDbError> {
+        let lifecycle = || {
+            StoreLifecycle::new(NamespaceStoreObserver {
+                registry: Arc::downgrade(&self.registry),
+                id: namespace,
+            })
+        };
         let paths = self.catalog.resolve(namespace)?;
         brain_storage::ensure_namespace_dirs_at(&paths)
             .map_err(brain_storage::NamespaceCatalogError::from)?;
-        let path = paths.metadata_db();
-        let mut db = brain_metadata::MetadataDb::open(&path)?;
-        // §2's `aids.cache`, beside the row store it was taken out of. Opened
-        // here because this is the one place a namespace's store comes into
-        // existence, so no derivation worker has to remember to do it.
-        //
-        // A cache that will not open is NOT a reason to refuse the store: the
-        // aids are a cache (§4a), nothing an answer depends on is in them, and
-        // a store without one answers every read slightly worse ordered. That
-        // is the one place this file gets a "missing is fine" branch, and it is
-        // a cold cache rather than a compatibility fallback — there is no
-        // second place to read an aid from.
-        match brain_metadata::AidsCache::open_beside(&path) {
-            Ok(aids) => db.set_aids(Arc::new(aids)),
-            Err(error) => tracing::warn!(
-                namespace = namespace.raw(),
-                %error,
-                "aids.cache would not open; this namespace runs with a cold retrieval-aid \
-                 cache, which costs ranking and no answer",
-            ),
-        }
+        let metadata = lifecycle();
+        let mut db = MetadataDb::open_budgeted(
+            paths.metadata_db(),
+            self.partition.metadata,
+            metadata_grant,
+            metadata.clone(),
+        )?;
+        let aids_lifecycle = lifecycle();
+        let aids = match brain_metadata::AidsCache::open_budgeted(
+            paths.aids_cache(),
+            self.partition.aids,
+            aids_grant,
+            aids_lifecycle.clone(),
+        ) {
+            Ok(cache) => {
+                db.set_aids(Arc::new(cache));
+                Some(aids_lifecycle)
+            }
+            Err(error) => {
+                tracing::warn!(namespace = namespace.raw(), %error, "namespace aid cache unavailable");
+                None
+            }
+        };
         // The store is keyed here, at the one place a namespace's database comes
         // into existence, so no write path has to remember to do it. A store
         // that cannot be keyed is left keyless and refuses every write; it is
@@ -621,24 +954,20 @@ impl NamespaceStores {
                  refuses every entity write and every space provisioning",
             );
         }
-        let opened = OpenNamespaceStore {
+        Ok(OpenNamespaceStore {
             store: Arc::new(db),
             paths,
-        };
-        let mut map = self
-            .per_namespace
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let store = Arc::clone(&opened.store);
-        map.insert(namespace, opened);
-        Ok(store)
+            metadata,
+            aids,
+        })
     }
 
-    fn open_store(&self, namespace: brain_core::NamespaceId) -> Option<SharedMetadataDb> {
-        self.per_namespace
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&namespace)
+    #[cfg(test)]
+    fn open_store(&self, namespace: NamespaceId) -> Option<SharedMetadataDb> {
+        self.registry
+            .state
+            .lock()
+            .open(namespace)
             .map(|opened| Arc::clone(&opened.store))
     }
 
@@ -658,12 +987,7 @@ impl NamespaceStores {
         &self,
         namespace: brain_core::NamespaceId,
     ) -> Result<brain_storage::NamespacePaths, brain_metadata::MetadataDbError> {
-        if let Some(opened) = self
-            .per_namespace
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&namespace)
-        {
+        if let Some(opened) = self.registry.state.lock().open(namespace) {
             return Ok(opened.paths.clone());
         }
         Ok(self.catalog.resolve(namespace)?)
@@ -678,45 +1002,43 @@ impl NamespaceStores {
 
     /// The stores open on this shard, in namespace ID order.
     pub fn sweep_targets(&self) -> Vec<SharedMetadataDb> {
-        self.per_namespace
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .map(|opened| Arc::clone(&opened.store))
+        let state = self.registry.state.lock();
+        state
+            .published
+            .iter()
+            .map(|&id| Arc::clone(&state.open(id).expect("published slot is open").store))
             .collect()
     }
 
     /// The stores open on this shard and the namespaces that own them.
-    pub fn sweep_namespaces(&self) -> Vec<(brain_core::NamespaceId, SharedMetadataDb)> {
-        self.per_namespace
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    pub fn sweep_namespaces(&self) -> Vec<(NamespaceId, SharedMetadataDb)> {
+        let state = self.registry.state.lock();
+        state
+            .published
             .iter()
-            .map(|(&namespace, opened)| (namespace, Arc::clone(&opened.store)))
+            .map(|&id| {
+                (
+                    id,
+                    Arc::clone(&state.open(id).expect("published slot is open").store),
+                )
+            })
             .collect()
     }
 
-    /// Cataloged namespaces whose stores have yet to open.
-    pub fn unopened(&self) -> Vec<brain_core::NamespaceId> {
-        let stores = self
-            .per_namespace
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.catalog
-            .snapshot()
+    /// Cataloged namespaces with no slot in the registry.
+    pub fn unopened(&self) -> Vec<NamespaceId> {
+        let catalog = self.catalog.snapshot();
+        let state = self.registry.state.lock();
+        catalog
             .keys()
             .copied()
-            .filter(|namespace| !stores.contains_key(namespace))
+            .filter(|id| !state.slots.contains_key(id))
             .collect()
     }
 
     /// Upper namespace ID among the stores published on this shard.
-    pub fn last_open_namespace(&self) -> Option<brain_core::NamespaceId> {
-        let stores = self
-            .per_namespace
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        stores.last_key_value().map(|(&namespace, _)| namespace)
+    pub fn last_open_namespace(&self) -> Option<NamespaceId> {
+        self.registry.state.lock().published.last().copied()
     }
 
     /// First published store in the requested bounds and its canonical paths.
@@ -735,16 +1057,13 @@ impl NamespaceStores {
             Bound::Excluded(namespace) if namespace >= through => return None,
             _ => {}
         }
-        let stores = self
-            .per_namespace
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        stores
+        let state = self.registry.state.lock();
+        let &namespace = state
+            .published
             .range((lower, Bound::Included(through)))
-            .next()
-            .map(|(&namespace, opened)| {
-                (namespace, Arc::clone(&opened.store), opened.paths.clone())
-            })
+            .next()?;
+        let opened = state.open(namespace).expect("published slot is open");
+        Some((namespace, Arc::clone(&opened.store), opened.paths.clone()))
     }
 }
 
@@ -1048,6 +1367,177 @@ mod namespace_stores_tests {
     use super::*;
     use brain_core::NamespaceId;
 
+    #[test]
+    fn namespace_stores_lru_evicts_idle_only() {
+        const TABLE: redb::TableDefinition<u64, u64> =
+            redb::TableDefinition::new("admission-fixture");
+
+        fn setup(
+            capacity: usize,
+            ceiling: Option<u64>,
+        ) -> (
+            tempfile::TempDir,
+            NamespaceStores,
+            MemoryBudget,
+            Vec<NamespaceId>,
+        ) {
+            let names: Vec<_> = (0..=capacity).map(|n| format!("tenant-{n}")).collect();
+            let refs: Vec<_> = names.iter().map(String::as_str).collect();
+            let (dir, stores, _shared, ids) = shard(&refs);
+            let budget = MemoryBudget::from_sensed(ceiling);
+            let bounds = brain_core::bounds::MachineBounds {
+                open_namespace_stores_per_shard: capacity,
+                namespace_metadata_cache_bytes_per_store: 1 << 20,
+                aids_cache_bytes_per_store: 1 << 20,
+                ..Default::default()
+            };
+            let partition = NamespaceStorePartition::new(budget.clone(), &bounds);
+            (dir, stores.with_admission(partition), budget, ids)
+        }
+
+        const CACHE_BYTES: u64 = 1 << 20;
+        const PAIR_BYTES: u64 = 2 * CACHE_BYTES;
+        let (_dir, stores, budget, ids) = setup(4, Some(4 * PAIR_BYTES));
+        let held = stores.get(ids[0]).unwrap();
+        let reader = stores.get(ids[1]).unwrap().read_txn().unwrap();
+        let older = stores.get(ids[2]).unwrap();
+        let write = older.write_txn().unwrap();
+        write.open_table(TABLE).unwrap().insert(9, 42).unwrap();
+        write.commit().unwrap();
+        drop(older.read_txn().unwrap());
+        drop(older);
+        drop(stores.get(ids[3]).unwrap().read_txn().unwrap());
+        drop(stores.get(ids[4]).unwrap());
+        assert!(stores.open_store(ids[0]).is_some());
+        assert!(stores.open_store(ids[1]).is_some());
+        assert!(stores.open_store(ids[2]).is_none());
+        assert!(stores.open_store(ids[3]).is_some());
+        assert_eq!(budget.reserved_bytes(), 4 * PAIR_BYTES);
+        let reopened = stores.get(ids[2]).unwrap().read_txn().unwrap();
+        assert_eq!(
+            reopened
+                .open_table(TABLE)
+                .unwrap()
+                .get(9)
+                .unwrap()
+                .unwrap()
+                .value(),
+            42
+        );
+        drop((held, reader, reopened));
+
+        for capacity in [4, 64] {
+            let (_dir, stores, budget, ids) = setup(capacity, Some(capacity as u64 * PAIR_BYTES));
+            let held: Vec<_> = ids[..capacity]
+                .iter()
+                .map(|&id| stores.get(id).unwrap())
+                .collect();
+            assert!(matches!(
+                stores.get(ids[capacity]),
+                Err(MetadataDbError::Admission(StoreAdmission::Saturated { .. }))
+            ));
+            assert_eq!(
+                stores.registry.state.lock().victim_probes,
+                capacity.min(MAX_VICTIM_PROBES)
+            );
+            assert_eq!(budget.reserved_bytes(), capacity as u64 * PAIR_BYTES);
+            drop(held);
+        }
+
+        let (_dir, stores, budget, ids) = setup(1, Some(CACHE_BYTES));
+        assert!(matches!(
+            stores.get(ids[0]),
+            Err(MetadataDbError::Admission(StoreAdmission::Budget(_)))
+        ));
+        assert!(stores.registry.state.lock().slots.is_empty());
+        assert_eq!(budget.reserved_bytes(), 0);
+
+        let (_dir, stores, budget, ids) = setup(1, Some(PAIR_BYTES));
+        let id = ids[0];
+        let path = stores.namespace_paths(id).unwrap().metadata_db();
+        std::fs::create_dir_all(&path).unwrap();
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        *stores.registry.before_open.lock() = Some(gate.clone());
+
+        std::thread::scope(|scope| {
+            let opener = scope.spawn(|| stores.get(id));
+            gate.wait();
+            assert_eq!(budget.reserved_bytes(), PAIR_BYTES);
+            let joiner = scope.spawn(|| stores.get(id));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let joined = loop {
+                let state = stores.registry.state.lock();
+                let Some(StoreSlot::Opening(opening)) = state.slots.get(&id) else {
+                    panic!("open should be gated");
+                };
+                if Arc::strong_count(opening) == 3 {
+                    break true;
+                }
+                drop(state);
+                if std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::yield_now();
+            };
+            gate.wait();
+            let first = opener.join().unwrap().unwrap_err();
+            let second = joiner.join().unwrap().unwrap_err();
+            assert!(joined);
+            assert!(matches!(first, MetadataDbError::Database(_)));
+            assert!(matches!(second, MetadataDbError::Database(_)));
+            assert_eq!(first.to_string(), second.to_string());
+        });
+        assert!(stores.registry.state.lock().slots.is_empty());
+        assert_eq!(budget.reserved_bytes(), 0);
+        std::fs::remove_dir(&path).unwrap();
+
+        let aids = stores.get(id).unwrap().aids().unwrap().read_txn().unwrap();
+        assert!(matches!(
+            stores.get(ids[1]),
+            Err(MetadataDbError::Admission(StoreAdmission::Saturated { .. }))
+        ));
+        assert!(stores.open_store(id).is_some());
+        assert_eq!(budget.reserved_bytes(), PAIR_BYTES);
+        drop(aids);
+
+        let writer = stores.get(id).unwrap().write_txn().unwrap();
+        assert_eq!(budget.reserved_bytes(), PAIR_BYTES);
+        assert!(matches!(
+            stores.get(ids[1]),
+            Err(MetadataDbError::Admission(StoreAdmission::Saturated { .. }))
+        ));
+        assert!(matches!(
+            stores.registry.state.lock().slots.get(&id),
+            Some(StoreSlot::Closing { remaining: 1 })
+        ));
+        assert_eq!(budget.reserved_bytes(), CACHE_BYTES);
+
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let resolver = &stores;
+            scope.spawn(move || {
+                tx.send(resolver.get(id)).unwrap();
+            });
+            let pending = rx.recv_timeout(std::time::Duration::from_millis(50));
+            writer.commit().unwrap();
+            assert!(matches!(
+                pending,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            assert!(rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .is_ok());
+        });
+        assert_eq!(budget.reserved_bytes(), PAIR_BYTES);
+
+        let path = stores.namespace_paths(ids[1]).unwrap().aids_cache();
+        std::fs::create_dir_all(path).unwrap();
+        let cold = stores.get(ids[1]).unwrap();
+        assert!(cold.aids().is_none());
+        assert_eq!(budget.reserved_bytes(), CACHE_BYTES);
+    }
+
     /// A shard holding one interned tenant per name, with that tenant's
     /// directories on disk.
     ///
@@ -1079,7 +1569,13 @@ mod namespace_stores_tests {
             }
             wtxn.commit().expect("registry commit");
         }
-        let stores = NamespaceStores::new(Arc::clone(&shared), dir.path().to_path_buf());
+        let bounds = brain_core::bounds::MachineBounds {
+            open_namespace_stores_per_shard: names.len() + 1,
+            ..Default::default()
+        };
+        let partition = NamespaceStorePartition::new(MemoryBudget::from_sensed(None), &bounds);
+        let stores = NamespaceStores::new(Arc::clone(&shared), dir.path().to_path_buf())
+            .with_admission(partition);
         (dir, stores, shared, ids)
     }
 
