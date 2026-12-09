@@ -233,8 +233,8 @@ impl RetiredGeneration {
 }
 
 /// Observes published generations. Hooks perform bounded in-memory work.
-pub trait GenerationHooks: Send + Sync {
-    fn admitted(&self, identity: SpaceIdentity);
+pub trait GenerationHooks<J: LaneWork>: Send + Sync {
+    fn admitted(&self, key: SlotKey, identity: ResidentIdentity<J>);
     fn withdrawn(&self, identity: SpaceIdentity);
 }
 
@@ -253,13 +253,19 @@ pub struct ResidentIdentity<J: LaneWork> {
     slot: Weak<Slot<J>>,
 }
 
+impl<J: LaneWork> ResidentIdentity<J> {
+    pub fn space(&self) -> SpaceIdentity {
+        self.space
+    }
+}
+
 /// One shard's resident spaces, keyed by (namespace, space).
 pub struct SpaceRegistry<J: LaneWork> {
     slots: Mutex<HashMap<SlotKey, Arc<Slot<J>>>>,
     residency: Mutex<Residency<SlotKey, EvictedRecords>>,
-    /// Serializes publication with shutdown's extraction of the slot map.
+    /// Serializes admission with withdrawal and shutdown's slot extraction.
     publication: Mutex<()>,
-    generation_hooks: Arc<dyn GenerationHooks>,
+    generation_hooks: Arc<dyn GenerationHooks<J>>,
     custody: CustodyCache,
     source: SlotSource,
     bounds: RegistryBounds,
@@ -282,7 +288,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
         source: SlotSource,
         custody: CustodyCache,
         bounds: RegistryBounds,
-        generation_hooks: Arc<dyn GenerationHooks>,
+        generation_hooks: Arc<dyn GenerationHooks<J>>,
     ) -> Result<Self, OpError> {
         let read_capacity = bounds
             .read_capacity()
@@ -427,6 +433,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
     }
 
     fn withdraw(&self, published: Arc<PublishedRead>) {
+        let _publication = self.publication.lock();
         published.withdraw();
         self.generation_hooks.withdrawn(published.identity());
     }
@@ -1139,12 +1146,17 @@ impl<J: LaneWork> Opener<J> {
                     self.registry.poll_draining();
                     return Attempt::Failed(unavailable("the shard's space registry is closed"));
                 }
-                self.registry
-                    .generation_hooks
-                    .admitted(published.identity());
                 let published = published.signalled(Arc::clone(&self.registry.signal));
                 let slot = Arc::clone(&self.slot);
-                Attempt::Published(slot, ticket.publish(ready, published))
+                let published = ticket.publish(ready, published);
+                self.registry.generation_hooks.admitted(
+                    self.key,
+                    ResidentIdentity {
+                        space: published.identity(),
+                        slot: Arc::downgrade(&slot),
+                    },
+                );
+                Attempt::Published(slot, published)
             }
             Err(OpenFailure::Exhausted) => {
                 self.ticket = Some(ticket);

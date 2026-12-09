@@ -137,7 +137,7 @@ impl Fixture {
     fn registry_with_hooks(
         &self,
         bounds: RegistryBounds,
-        hooks: Arc<dyn GenerationHooks>,
+        hooks: Arc<dyn GenerationHooks<HeldWrite>>,
     ) -> Arc<SpaceRegistry<HeldWrite>> {
         Arc::new(SpaceRegistry::new(self.source(), self.custody(), bounds, hooks).unwrap())
     }
@@ -789,25 +789,47 @@ enum GenerationEvent {
     Withdrawn(SpaceIdentity),
 }
 
-#[derive(Default)]
-struct RecordedHooks(Mutex<Vec<GenerationEvent>>);
+struct RecordedAdmission {
+    key: SlotKey,
+    identity: ResidentIdentity<HeldWrite>,
+    was_ready: bool,
+}
 
-impl GenerationHooks for RecordedHooks {
-    fn admitted(&self, identity: SpaceIdentity) {
-        self.0.lock().push(GenerationEvent::Admitted(identity));
+#[derive(Default)]
+struct RecordedHooks {
+    events: Mutex<Vec<GenerationEvent>>,
+    admission: Mutex<Option<RecordedAdmission>>,
+}
+
+impl GenerationHooks<HeldWrite> for RecordedHooks {
+    fn admitted(&self, key: SlotKey, identity: ResidentIdentity<HeldWrite>) {
+        let was_ready = identity.slot.upgrade().is_some_and(|slot| {
+            slot.with_ready(|ready| ready.records().identity()) == Some(identity.space())
+        });
+        self.events
+            .lock()
+            .push(GenerationEvent::Admitted(identity.space()));
+        *self.admission.lock() = Some(RecordedAdmission {
+            key,
+            identity,
+            was_ready,
+        });
     }
 
     fn withdrawn(&self, identity: SpaceIdentity) {
-        self.0.lock().push(GenerationEvent::Withdrawn(identity));
+        self.events
+            .lock()
+            .push(GenerationEvent::Withdrawn(identity));
     }
 }
 
 #[test]
-fn stats_generation_hooks_continuation_runs_on_current_lane() {
+fn stats_admission_token_runs_on_current_lane_without_foreground_write() {
     let fixture = Fixture::new(1);
     run_on_shard(move || async move {
         let key = fixture.key(0);
-        let registry = fixture.registry(bounds(GIB, 16));
+        let hooks = Arc::new(RecordedHooks::default());
+        let registry = fixture.registry_with_hooks(bounds(GIB, 16), hooks.clone());
         drop(
             registry
                 .published(key, within(Duration::from_secs(10)))
@@ -815,15 +837,22 @@ fn stats_generation_hooks_continuation_runs_on_current_lane() {
                 .unwrap(),
         );
         let slot = registry.slot(key).unwrap();
-        let identity = SpaceRegistry::resident_identity(&slot).unwrap();
+        let admission = hooks.admission.lock().take().unwrap();
+        assert_eq!(admission.key, key);
+        assert!(admission.was_ready, "admission preceded publication");
         let (sent, received) = flume::bounded(1);
         registry
-            .continue_resident(key, &identity, HeldWrite, move |running, _| {
-                assert!(Arc::ptr_eq(&slot, &running));
-                assert!(!running.lane().is_idle());
-                sent.try_send(()).unwrap();
-                async {}
-            })
+            .continue_resident(
+                admission.key,
+                &admission.identity,
+                HeldWrite,
+                move |running, _| {
+                    assert!(Arc::ptr_eq(&slot, &running));
+                    assert!(!running.lane().is_idle());
+                    sent.try_send(()).unwrap();
+                    async {}
+                },
+            )
             .unwrap();
         glommio::timer::timeout(Duration::from_secs(2), async {
             received.recv_async().await.unwrap();
@@ -832,6 +861,35 @@ fn stats_generation_hooks_continuation_runs_on_current_lane() {
         .await
         .unwrap();
         assert_eq!(registry.sample().cold_opens(), 1);
+    });
+}
+
+#[test]
+fn stats_admission_token_stale_after_reopen_is_refused() {
+    let fixture = Fixture::new(1);
+    run_on_shard(move || async move {
+        let key = fixture.key(0);
+        let hooks = Arc::new(RecordedHooks::default());
+        let registry = fixture.registry_with_hooks(bounds(GIB, 16), hooks.clone());
+        let deadline = within(Duration::from_secs(10));
+        let original = registry.published(key, deadline).await.unwrap();
+        let admission = hooks.admission.lock().take().unwrap();
+        let token = admission.identity;
+        assert_eq!(admission.key, key);
+        assert_eq!(token.space(), original.identity());
+        drop(original);
+
+        assert!(registry.evict_one());
+        assert!(token.slot.upgrade().is_none());
+        let reopened = registry.published(key, deadline).await.unwrap();
+        assert_eq!(token.space(), reopened.identity());
+
+        let result = registry.continue_resident(admission.key, &token, HeldWrite, |_, _| async {
+            panic!("stale admission token entered the replacement lane")
+        });
+        assert!(matches!(result, Err(ContinuationRefusal::Stale)));
+        assert!(registry.slot(key).unwrap().lane().is_idle());
+        assert_eq!(registry.sample().cold_opens(), 2);
     });
 }
 
@@ -925,11 +983,18 @@ fn stats_generation_hooks_withdraw_by_identity() {
     )
     .unwrap();
     let slots = StatsRebuildSlots::new(NonZeroUsize::new(2).unwrap());
-    slots.admitted(old);
-    slots.admitted(new);
+    for space in [old, new] {
+        slots.admitted(
+            fixture.key(0),
+            ResidentIdentity::<HeldWrite> {
+                space,
+                slot: Weak::new(),
+            },
+        );
+    }
     let attempt = slots.attempt(new).unwrap();
     assert!(attempt > slots.attempt(old).unwrap());
-    slots.withdrawn(old);
+    <StatsRebuildSlots as GenerationHooks<HeldWrite>>::withdrawn(&slots, old);
     assert_eq!(slots.len(), 1);
     assert_eq!(slots.attempt(old), None);
     assert_eq!(slots.attempt(new), Some(attempt));
@@ -954,7 +1019,7 @@ fn stats_generation_hooks_close_withdraws_each_once() {
         assert!(is_space_not_found(&refusal(
             registry.published(missing, deadline).await
         )));
-        assert!(hooks.0.lock().is_empty());
+        assert!(hooks.events.lock().is_empty());
 
         drop(registry.published(key, deadline).await.unwrap());
         assert!(registry.evict_one());
@@ -982,7 +1047,7 @@ fn stats_generation_hooks_close_withdraws_each_once() {
         drop(registry.published(fixture.key(3), deadline).await.unwrap());
         registry.close().await;
         registry.close().await;
-        let events = hooks.0.lock();
+        let events = hooks.events.lock();
         assert_eq!(
             &events[..10],
             &[

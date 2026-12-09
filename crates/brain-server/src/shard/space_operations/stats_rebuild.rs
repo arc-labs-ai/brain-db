@@ -6,7 +6,8 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use brain_storage::SpaceIdentity;
 use parking_lot::Mutex;
 
-use super::registry::GenerationHooks;
+use super::registry::{GenerationHooks, ResidentIdentity, SlotKey};
+use super::LaneWork;
 
 #[derive(Default)]
 struct Slots {
@@ -35,8 +36,8 @@ impl StatsRebuildSlots {
     }
 }
 
-impl GenerationHooks for StatsRebuildSlots {
-    fn admitted(&self, identity: SpaceIdentity) {
+impl<J: LaneWork> GenerationHooks<J> for StatsRebuildSlots {
+    fn admitted(&self, _key: SlotKey, identity: ResidentIdentity<J>) {
         let mut slots = self.0.lock();
         let attempt = slots
             .last_attempt
@@ -44,7 +45,7 @@ impl GenerationHooks for StatsRebuildSlots {
             .and_then(NonZeroU64::new)
             .expect("stats attempt identifiers exhausted");
         slots.last_attempt = attempt.get();
-        slots.attempts.insert(identity, attempt);
+        slots.attempts.insert(identity.space(), attempt);
     }
 
     fn withdrawn(&self, identity: SpaceIdentity) {
