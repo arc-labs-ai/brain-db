@@ -897,6 +897,33 @@ fn txn_begun_with_act_as_commits_and_aborts_under_the_begin_scope() {
 fn txn_owner_request_validation() {
     use brain_ops::{handlers::txn::TxnAuthority, TxnStore};
 
+    use brain_protocol::{ForgetMode, ForgetRequest, RequestBody};
+    use TransactionReaderPurpose::{Authority, Query};
+
+    let txn_id = [0x98; 16];
+    assert!(matches!(
+        crate::shard::native_transaction_reader(&RequestBody::Recall(isolation::recall_request(
+            Some(txn_id)
+        ))),
+        Some((id, Query)) if id == txn_id
+    ));
+    assert!(matches!(
+        crate::shard::native_transaction_reader(&RequestBody::Forget(ForgetRequest {
+            memory_id: 1,
+            mode: ForgetMode::Soft,
+            request_id: [0x99; 16],
+            txn_id: Some(txn_id),
+            act_as: None,
+        })),
+        Some((id, Authority)) if id == txn_id
+    ));
+    assert!(
+        crate::shard::native_transaction_reader(&RequestBody::Recall(isolation::recall_request(
+            None
+        )))
+        .is_none()
+    );
+
     let fixture = Fixture::new();
     run_on_shard(move || async move {
         let (owner, _) = fixture.owner();
@@ -905,7 +932,6 @@ fn txn_owner_request_validation() {
         let caller = fixture
             .first_party_caller(fixture.first)
             .with_session_id(connection_id);
-        let txn_id = [0x98; 16];
         owner
             .clone()
             .begin_transaction(
@@ -919,6 +945,9 @@ fn txn_owner_request_validation() {
             )
             .await
             .unwrap();
+        let sample = owner.registry_sample();
+        assert_eq!(sample.reads(), 0);
+        assert_eq!(sample.read_reopens(), 0);
         let expected = TxnAuthority::new(
             fixture.first,
             fixture.namespace,
@@ -930,28 +959,209 @@ fn txn_owner_request_validation() {
         )
         .unwrap();
 
+        assert_eq!(
+            owner
+                .clone()
+                .authorize_transaction_request(caller.clone(), txn_id, Arc::clone(&store))
+                .await
+                .unwrap(),
+            expected
+        );
+        let sample = owner.registry_sample();
+        assert_eq!(sample.reads(), 0);
+        assert_eq!(sample.read_reopens(), 0);
+
         let (authority, reader) = owner
             .clone()
-            .authorize_transaction_request_with_reader(caller.clone(), txn_id, Arc::clone(&store))
+            .authorize_transaction_request_with_reader(
+                caller.clone(),
+                txn_id,
+                Arc::clone(&store),
+                TransactionReaderPurpose::Query,
+            )
             .await
             .unwrap();
         assert_eq!(authority, expected);
         assert_eq!(reader.identity(), fixture.first);
+        let sample = owner.registry_sample();
+        assert_eq!(sample.reads(), 1);
+        assert_eq!(sample.read_reopens(), 0);
         let sibling = fixture
             .first_party_caller(fixture.sibling)
             .with_session_id(connection_id);
         assert!(matches!(
             owner
                 .clone()
-                .authorize_transaction_request_with_reader(sibling, txn_id, Arc::clone(&store))
+                .authorize_transaction_request_with_reader(
+                    sibling,
+                    txn_id,
+                    Arc::clone(&store),
+                    TransactionReaderPurpose::Query
+                )
                 .await,
             Err(brain_ops::OpError::TxnNotFound)
         ));
+        let sample = owner.registry_sample();
+        assert_eq!(sample.reads(), 1);
+        assert_eq!(sample.read_reopens(), 0);
         store
             .with_scoped_buffer(txn_id, &expected, |_| Ok(()))
             .expect("a sibling attempt must leave the frozen buffer available");
         owner.close().await;
     });
+}
+
+#[test]
+fn txn_reader_foreign_generation_counts_no_read() {
+    use brain_ops::{handlers::txn::TxnAuthority, TxnStore};
+
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, _) = fixture.owner();
+        let connection_id = [0xa7; 16];
+        let caller = fixture
+            .first_party_caller(fixture.first)
+            .with_session_id(connection_id);
+        let store = Arc::new(TxnStore::new());
+        let txn_id = [0xa8; 16];
+        let foreign = SpaceIdentity::new(
+            fixture.first.namespace(),
+            fixture.first.space(),
+            uuid::Uuid::from_bytes([0xa9; 16]),
+        )
+        .unwrap();
+        let authority = TxnAuthority::new(
+            foreign,
+            fixture.namespace,
+            caller.space_id,
+            caller.space_string.clone(),
+            caller.mention_subject(),
+            caller.trust_tier(),
+            connection_id,
+        )
+        .unwrap();
+        store.begin_scoped(txn_id, 30, authority).unwrap();
+        let key = SlotKey::new(fixture.namespace, caller.space_id).unwrap();
+
+        for state in ["cold", "resident"] {
+            if state == "resident" {
+                assert_eq!(
+                    owner.published(key, None).await.unwrap().identity(),
+                    fixture.first
+                );
+            }
+            let before = owner.registry_sample();
+            let result = owner
+                .clone()
+                .authorize_transaction_request_with_reader(
+                    caller.clone(),
+                    txn_id,
+                    Arc::clone(&store),
+                    TransactionReaderPurpose::Query,
+                )
+                .await;
+            assert_eq!(
+                format!("{:?}", owner.registry_sample()),
+                format!("{before:?}"),
+                "{state} space",
+            );
+            assert!(matches!(result, Err(OpError::TxnNotFound)), "{state} space");
+        }
+        owner.close().await;
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn txn_plan_and_reason_refusals_count_no_read() {
+    use super::super::{spawn_shard, DispatchError, ShardSpawnConfig};
+    use brain_protocol::{
+        ObservationInput, PlanBudget, PlanRequest, PlanState, ReasonRequest, RequestBody,
+    };
+
+    let fixture = Fixture::new();
+    let caller = fixture
+        .first_party_caller(fixture.first)
+        .with_session_id([0xaa; 16]);
+    let Fixture {
+        _root: root,
+        stores,
+        keys,
+        ..
+    } = fixture;
+    drop(stores);
+    let config = ShardSpawnConfig::new(root.path(), Arc::new(NativeFixtureEmbedder::default()))
+        .with_fixture_key_sources()
+        .with_generation_custody(Some(keys))
+        .with_fixture_extractor_drain_disabled();
+    let (handle, joiner) = spawn_shard(0, config).unwrap();
+    let txn_id = [0xab; 16];
+    handle
+        .dispatch_op(
+            RequestBody::TxnBegin(brain_protocol::TxnBeginRequest {
+                txn_id,
+                timeout_seconds: 30,
+                act_as: None,
+            }),
+            caller.clone(),
+            tracing::Span::none(),
+        )
+        .await
+        .unwrap();
+
+    let requests = [
+        RequestBody::Plan(PlanRequest {
+            start: PlanState::ByText("start".into()),
+            goal: PlanState::ByText("goal".into()),
+            budget: PlanBudget {
+                max_steps: 1,
+                max_wall_time_ms: 100,
+                max_branches_explored: 1,
+            },
+            strategy_hint: None,
+            session_filter: None,
+            request_id: None,
+            txn_id: Some(txn_id),
+            trace: false,
+            act_as: None,
+        }),
+        RequestBody::Reason(ReasonRequest {
+            observation: ObservationInput::ByText("observation".into()),
+            depth: 1,
+            confidence_threshold: 0.0,
+            session_filter: None,
+            max_inferences: 1,
+            budget_wall_time_ms: 100,
+            request_id: None,
+            txn_id: Some(txn_id),
+            trace: false,
+            act_as: None,
+        }),
+    ];
+    for request in requests {
+        assert!(matches!(
+            crate::shard::native_transaction_reader(&request),
+            Some((id, TransactionReaderPurpose::Query)) if id == txn_id
+        ));
+        let before = handle.space_registry_sample().await.unwrap();
+        let result = handle
+            .dispatch_op(request, caller.clone(), tracing::Span::none())
+            .await;
+        assert_eq!(
+            format!("{:?}", handle.space_registry_sample().await.unwrap()),
+            format!("{before:?}"),
+        );
+        assert!(matches!(
+            result,
+            Err(DispatchError::Op(OpError::InvalidRequest(message)))
+                if message == "this transaction operation has no exact-generation WAL representation"
+        ));
+    }
+
+    drop(handle);
+    tokio::task::spawn_blocking(move || joiner.join())
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[test]

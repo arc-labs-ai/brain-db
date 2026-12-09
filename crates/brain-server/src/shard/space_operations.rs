@@ -91,6 +91,14 @@ use transaction::transaction_authority;
 pub use usage::usage_batch_of_record;
 use writes::{Effect, LaneCtx, LaneReply, PendingWrite, SlotJob, SlotWrite, Staged, WriteEnv};
 
+/// Query admits a reader for a query and counts one read.
+/// Authority validates the transaction and leaves read counters unchanged.
+#[derive(Clone, Copy)]
+pub enum TransactionReaderPurpose {
+    Query,
+    Authority,
+}
+
 /// The shard's space registry and the services its lanes write through.
 pub struct SpaceOperations {
     stores: NamespaceStores,
@@ -295,43 +303,62 @@ impl SpaceOperations {
         txn_id: [u8; 16],
         store: Arc<brain_ops::TxnStore>,
     ) -> Result<TxnAuthority, OpError> {
-        self.authorize_transaction_request_with_reader(caller, txn_id, store)
-            .await
-            .map(|(authority, _reader)| authority)
+        self.authorize_transaction_request_with_reader(
+            caller,
+            txn_id,
+            store,
+            TransactionReaderPurpose::Authority,
+        )
+        .await
+        .map(|(authority, _reader)| authority)
     }
 
     /// Revalidate a native transaction and admit one reader of the same
     /// active exact generation, held for the request, before handlers
-    /// inspect committed rows.
+    /// inspect committed rows. A request outside the transaction’s scope is
+    /// refused before the space is acquired. A Query reader counts one read.
     pub async fn authorize_transaction_request_with_reader(
         self: Arc<Self>,
         caller: RequestCaller,
         txn_id: [u8; 16],
         store: Arc<brain_ops::TxnStore>,
+        purpose: TransactionReaderPurpose,
     ) -> Result<(TxnAuthority, ResidentSpaceRead), OpError> {
+        let (key, authority) = self
+            .transaction_request_scope(caller, txn_id, store)
+            .await?;
+        let reader = self
+            .registry
+            .transaction_reader(key, self.wait_until(None), authority.identity(), purpose)
+            .await?;
+        Ok((authority, reader))
+    }
+
+    /// Validate the transaction's caller and scope without acquiring its space.
+    pub async fn transaction_request_scope(
+        self: &Arc<Self>,
+        caller: RequestCaller,
+        txn_id: [u8; 16],
+        store: Arc<brain_ops::TxnStore>,
+    ) -> Result<(SlotKey, TxnAuthority), OpError> {
         let key = self.slot_key(&caller).await?;
-        let published = self.published(key, None).await?;
-        glommio::executor()
+        let span = tracing::Span::current();
+        let authority = glommio::executor()
             .spawn_blocking(move || {
-                let request = brain_ops::handlers::txn::TxnRequestScope::new(
-                    key.namespace(),
-                    caller.space_id,
-                    caller.space_string.clone(),
-                    caller.mention_subject(),
-                    caller.trust_tier(),
-                    caller.connection_id,
-                )?;
-                let authority = store.scoped_authority_for_request(txn_id, &request)?;
-                let identity = published.identity();
-                #[cfg(feature = "wal-crash-test-hooks")]
-                let identity = registry::fixtures::selected_identity(&self.stores, identity)?;
-                if authority.identity() != identity {
-                    return Err(OpError::TxnNotFound);
-                }
-                let read = published.read()?;
-                Ok((authority, read.records().clone()))
+                span.in_scope(|| {
+                    let request = brain_ops::handlers::txn::TxnRequestScope::new(
+                        key.namespace(),
+                        caller.space_id,
+                        caller.space_string.clone(),
+                        caller.mention_subject(),
+                        caller.trust_tier(),
+                        caller.connection_id,
+                    )?;
+                    store.scoped_authority_for_request(txn_id, &request)
+                })
             })
-            .await
+            .await?;
+        Ok((key, authority))
     }
 
     pub async fn abort_transaction(

@@ -42,14 +42,15 @@ use std::time::{Duration, Instant};
 use brain_core::{NamespaceId, RequestId, SpaceId};
 use brain_ops::{BackpressureCause, OpError};
 use brain_planner::executor::{
-    ResidentSpaceRecords, SpaceReadCapacity, SpaceStoreAdmission, SpaceStoreBudgetError,
-    SpaceStoreOpenAttempt, SpaceStoreResource,
+    ResidentSpaceRead, ResidentSpaceRecords, SpaceReadCapacity, SpaceStoreAdmission,
+    SpaceStoreBudgetError, SpaceStoreOpenAttempt, SpaceStoreResource,
 };
 use brain_storage::SpaceIdentity;
 use parking_lot::Mutex;
 
 use super::custody::{CustodyCache, NamespaceCustody};
 use super::errors::{owner_faulted, space_retiring, unavailable};
+use super::TransactionReaderPurpose;
 
 pub use hints::{HintObservation, SpaceWorkHints};
 use metrics::ReadAcquisition;
@@ -344,7 +345,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
         key: SlotKey,
         deadline: Instant,
     ) -> Result<Arc<PublishedRead>, OpError> {
-        self.resolve(key, deadline)
+        self.resolve(key, deadline, None)
             .await
             .map(|(_slot, published, _)| published)
     }
@@ -355,9 +356,42 @@ impl<J: LaneWork> SpaceRegistry<J> {
         key: SlotKey,
         deadline: Instant,
     ) -> Result<Arc<PublishedRead>, OpError> {
-        let (_slot, published, acquisition) = self.resolve(key, deadline).await?;
+        let (_slot, published, acquisition) = self.resolve(key, deadline, None).await?;
         self.metrics.read_acquired(acquisition);
         Ok(published)
+    }
+
+    /// Admit a reader of the transaction's generation and count it for queries.
+    pub async fn transaction_reader(
+        self: &Arc<Self>,
+        key: SlotKey,
+        deadline: Instant,
+        expected: SpaceIdentity,
+        purpose: TransactionReaderPurpose,
+    ) -> Result<ResidentSpaceRead, OpError> {
+        let (_slot, published, acquisition) = self.resolve(key, deadline, Some(expected)).await?;
+        let registry = Arc::clone(self);
+        let span = tracing::Span::current();
+        glommio::executor()
+            .spawn_blocking(move || {
+                span.in_scope(|| {
+                    #[cfg(feature = "wal-crash-test-hooks")]
+                    if fixtures::selected_identity(registry.source.stores(), published.identity())?
+                        != expected
+                    {
+                        return Err(OpError::TxnNotFound);
+                    }
+                    let read = published.read()?;
+                    match purpose {
+                        TransactionReaderPurpose::Query => {
+                            registry.metrics.read_acquired(acquisition)
+                        }
+                        TransactionReaderPurpose::Authority => {}
+                    }
+                    Ok(read.records().clone())
+                })
+            })
+            .await
     }
 
     /// Admit `work` to the lane of `key`'s slot, opening the slot first when
@@ -382,7 +416,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
         F: FnMut(Arc<Slot<J>>, J) -> Fut + 'static,
         Fut: Future<Output = ()> + 'static,
     {
-        let (slot, _published, _) = self.resolve(key, deadline).await?;
+        let (slot, _published, _) = self.resolve(key, deadline, None).await?;
         let waits_until = deadline.min(Instant::now() + self.bounds.lane_max_wait());
         let (admission, queued) = slot.lane().try_submit(work, class, waits_until)?;
         let wait = LaneWait {
@@ -637,12 +671,16 @@ impl<J: LaneWork> SpaceRegistry<J> {
         self: &Arc<Self>,
         key: SlotKey,
         deadline: Instant,
+        expected: Option<SpaceIdentity>,
     ) -> Result<(Arc<Slot<J>>, Arc<PublishedRead>, ReadAcquisition), OpError> {
         let mut acquisition = ReadAcquisition::Warm;
         loop {
             let SlotTurn { slot, turn } = self.turn(key)?;
             match turn {
                 OpenTurn::Published(published) => {
+                    if expected.is_some_and(|expected| expected != published.identity()) {
+                        return Err(OpError::TxnNotFound);
+                    }
                     #[cfg(feature = "wal-crash-test-hooks")]
                     if fixtures::reopens(self.source.stores(), key, published.identity())
                         && self.withdraw_for_reopen(key, &slot)
@@ -654,7 +692,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
                 }
                 OpenTurn::Open(ticket) => {
                     return self
-                        .open(key, slot, ticket, deadline)
+                        .open(key, slot, ticket, deadline, expected)
                         .await
                         .map(|(slot, published)| (slot, published, ReadAcquisition::Reopened));
                 }
@@ -779,18 +817,21 @@ impl<J: LaneWork> SpaceRegistry<J> {
         slot: Arc<Slot<J>>,
         ticket: OpenTicket<Resident<J>>,
         deadline: Instant,
+        expected: Option<SpaceIdentity>,
     ) -> Result<(Arc<Slot<J>>, Arc<PublishedRead>), OpError> {
         let mut opener = Opener {
             registry: Arc::clone(self),
             key,
             slot,
             ticket: Some(ticket),
+            expected,
         };
         loop {
             let seen = self.signal.epoch();
             let started = Instant::now();
+            let span = tracing::Span::current();
             let attempt = glommio::executor()
-                .spawn_blocking(move || opener.attempt())
+                .spawn_blocking(move || span.in_scope(|| opener.attempt()))
                 .await;
             match attempt {
                 Attempt::Published(slot, published) => {
@@ -866,7 +907,11 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// One attempt at opening `key`, on the blocking pool: close what has
     /// drained, select and charge the generation, evicting to make room,
     /// then open it.
-    fn open_blocking(&self, key: SlotKey) -> Result<OpenedSlot, OpenFailure> {
+    fn open_blocking(
+        &self,
+        key: SlotKey,
+        expected: Option<SpaceIdentity>,
+    ) -> Result<OpenedSlot, OpenFailure> {
         let started = Instant::now();
         let _span = tracing::debug_span!(
             "space.slot",
@@ -883,6 +928,9 @@ impl<J: LaneWork> SpaceRegistry<J> {
             &self.bounds,
             self.read_capacity,
             |identity| {
+                if expected.is_some_and(|expected| expected != identity) {
+                    return Err(OpError::TxnNotFound.into());
+                }
                 attempt = Some(self.admit(identity)?);
                 Ok(())
             },
@@ -1065,6 +1113,7 @@ struct Opener<J: LaneWork> {
     key: SlotKey,
     slot: Arc<Slot<J>>,
     ticket: Option<OpenTicket<Resident<J>>>,
+    expected: Option<SpaceIdentity>,
 }
 
 /// How one open attempt ended.
@@ -1078,7 +1127,7 @@ enum Attempt<J: LaneWork> {
 impl<J: LaneWork> Opener<J> {
     /// One open attempt, on the blocking pool.
     fn attempt(mut self) -> Attempt<J> {
-        let opened = self.registry.open_blocking(self.key);
+        let opened = self.registry.open_blocking(self.key, self.expected);
         let Some(ticket) = self.ticket.take() else {
             return Attempt::Failed(OpError::Internal(
                 "a space slot opener lost its ticket".into(),

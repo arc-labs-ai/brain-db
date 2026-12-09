@@ -94,6 +94,7 @@ fn link_ports_plan_commit_and_clear_within_one_space() {
             [three]
         );
 
+        let reads_before = owner.registry_sample().reads();
         let SpaceLinkProposal::Planned(batch) = owner
             .clone()
             .propose_links(first, vec![one, two], similarity_only())
@@ -102,6 +103,11 @@ fn link_ports_plan_commit_and_clear_within_one_space() {
         else {
             panic!("a two-row generation warms in one step and plans at once");
         };
+        assert_eq!(
+            owner.registry_sample().reads(),
+            reads_before + 1,
+            "propose_links"
+        );
         assert_eq!(batch.identity(), fixture.first);
         let planned: Vec<_> = batch
             .sources()
@@ -213,9 +219,11 @@ fn entity_vector_ports_store_admit_and_resolve_one_model_in_one_space() {
             .await
             .unwrap());
 
+        let reads_before = owner.registry_sample().reads();
         let load = when_free(|| owner.clone().entity_embed_load(first, limit()))
             .await
             .unwrap();
+        assert_eq!(owner.registry_sample().reads(), reads_before + 1);
         assert_eq!(load.namespace_name(), NAMESPACE);
         let [candidate] = load.candidates() else {
             panic!("one queued entity: {:?}", load.candidates());
@@ -281,6 +289,7 @@ fn entity_vector_ports_store_admit_and_resolve_one_model_in_one_space() {
         else {
             panic!("ENTITY_GET answers an entity");
         };
+        let reads_before = owner.registry_sample().reads();
         let resolved = owner
             .clone()
             .resolve_entity_by_vector(
@@ -291,6 +300,11 @@ fn entity_vector_ports_store_admit_and_resolve_one_model_in_one_space() {
             )
             .await
             .unwrap();
+        assert_eq!(
+            owner.registry_sample().reads(),
+            reads_before + 1,
+            "resolve_entity_by_vector"
+        );
         assert_eq!(
             (resolved.outcome, resolved.tier, resolved.resolved_entity),
             (ResolutionOutcomeWire::Resolved, 3, entity.to_bytes())
@@ -326,6 +340,78 @@ fn entity_vector_ports_store_admit_and_resolve_one_model_in_one_space() {
             .await
             .unwrap();
         assert_eq!(sibling.outcome, ResolutionOutcomeWire::NotFound);
+        owner.close().await;
+    });
+}
+
+#[test]
+fn worker_reads_count_one_acquisition_each() {
+    use brain_metadata::QualifiedName;
+    use tracing::Instrument;
+
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let first = target(&fixture, fixture.first);
+        encode(&fixture, &owner, &drain, 1, 1).await;
+
+        let reads_before = owner.registry_sample().reads();
+        owner
+            .clone()
+            .derivation_inputs(first, limit())
+            .await
+            .unwrap();
+        assert_eq!(
+            owner.registry_sample().reads(),
+            reads_before + 1,
+            "derivation_inputs"
+        );
+
+        let derive = glommio::spawn_local(
+            owner
+                .clone()
+                .commit_derivations(first, vec![(fixture.memory(1), extracted_graph())])
+                .in_current_span(),
+        );
+        let message = receive_append(&drain).await;
+        deliver(message, &owner, Lsn(2));
+        derive.await.unwrap();
+
+        let reads_before = owner.registry_sample().reads();
+        owner.clone().derivation_vocabulary(first).await.unwrap();
+        assert_eq!(
+            owner.registry_sample().reads(),
+            reads_before + 1,
+            "derivation_vocabulary"
+        );
+
+        let lookups = vec![(
+            QualifiedName::parse("brain:Person").unwrap(),
+            "Acme Corporation".into(),
+        )];
+        let reads_before = owner.registry_sample().reads();
+        owner
+            .clone()
+            .derivation_candidates(first, SubjectId::from_bytes(SUBJECT), lookups)
+            .await
+            .unwrap();
+        assert_eq!(
+            owner.registry_sample().reads(),
+            reads_before + 1,
+            "derivation_candidates"
+        );
+
+        let reads_before = owner.registry_sample().reads();
+        owner
+            .clone()
+            .consolidation_graph(first, limit())
+            .await
+            .unwrap();
+        assert_eq!(
+            owner.registry_sample().reads(),
+            reads_before + 1,
+            "consolidation_graph"
+        );
         owner.close().await;
     });
 }

@@ -4209,19 +4209,92 @@ fn graph_edit_name(request: &RequestBody) -> &'static str {
     }
 }
 
-fn native_transaction_id(request: &RequestBody) -> Option<[u8; 16]> {
+fn native_transaction_reader(
+    request: &RequestBody,
+) -> Option<([u8; 16], space_operations::TransactionReaderPurpose)> {
+    use space_operations::TransactionReaderPurpose::{Authority, Query};
+    use RequestBody::*;
+
     match request {
-        RequestBody::Forget(request) => request.txn_id,
-        RequestBody::Link(request) => request.txn_id,
-        RequestBody::Unlink(request) => request.txn_id,
-        RequestBody::Recall(request) => request.txn_id,
-        RequestBody::Plan(request) => request.txn_id,
-        RequestBody::Reason(request) => request.txn_id,
-        // ENCODE resolves its prepared exact generation inside
-        // SpaceOperations; direct-vector ENCODE is refused while it carries
-        // a transaction ID.
-        RequestBody::Encode(_) | RequestBody::EncodeVectorDirect(_) => None,
-        _ => None,
+        Forget(request) => request.txn_id.map(|id| (id, Authority)),
+        Link(request) => request.txn_id.map(|id| (id, Authority)),
+        Unlink(request) => request.txn_id.map(|id| (id, Authority)),
+        Recall(request) => request.txn_id.map(|id| (id, Query)),
+        Plan(request) => request.txn_id.map(|id| (id, Query)),
+        Reason(request) => request.txn_id.map(|id| (id, Query)),
+        // ENCODE resolves its prepared generation inside SpaceOperations.
+        // Direct-vector ENCODE carrying a transaction ID is refused there.
+        Encode(_) | EncodeVectorDirect(_) => None,
+        Hello(_)
+        | Auth(_)
+        | MemoryList(_)
+        | MemoryInspect(_)
+        | MemoryFeedback(_)
+        | GraphFetch(_)
+        | Subscribe(_)
+        | Unsubscribe(_)
+        | GetCapabilities(_)
+        | TxnBegin(_)
+        | TxnCommit(_)
+        | TxnAbort(_)
+        | CancelStream(_)
+        | Ping(_)
+        | ClientPong(_)
+        | Bye(_)
+        | AdminListMergeProposals(_)
+        | AdminApproveMerge(_)
+        | AdminRejectMerge(_)
+        | AdminListPendingContradictions(_)
+        | EntityCreate(_)
+        | EntityGet(_)
+        | EntityUpdate(_)
+        | EntityRename(_)
+        | EntityMerge(_)
+        | EntityUnmerge(_)
+        | EntityResolve(_)
+        | EntityList(_)
+        | EntityTypeList(_)
+        | EntityTombstone(_)
+        | StatementCreate(_)
+        | StatementGet(_)
+        | StatementSupersede(_)
+        | StatementTombstone(_)
+        | StatementRetract(_)
+        | StatementHistory(_)
+        | StatementList(_)
+        | StatementResolveConflict(_)
+        | StatementVoid(_)
+        | StatementRetier(_)
+        | RelationCreate(_)
+        | RelationGet(_)
+        | RelationSupersede(_)
+        | RelationTombstone(_)
+        | RelationListFrom(_)
+        | RelationListTo(_)
+        | RelationTraverse(_)
+        | SchemaUpload(_)
+        | SchemaGet(_)
+        | SchemaList(_)
+        | SchemaValidate(_)
+        | SchemaReplace(_)
+        | SchemaDrop(_)
+        | ExtractorList(_)
+        | QueryExplain(_)
+        | QueryTrace(_)
+        | MaterializeProcedural(_)
+        | SpaceCreate(_)
+        | SpaceList(_)
+        | SpaceDelete(_)
+        | SessionCreate(_)
+        | SessionList(_)
+        | SessionDelete(_)
+        | LlmCredentialPut(_)
+        | LlmCredentialGet(_)
+        | LlmCredentialDelete(_)
+        | LlmCredentialVerify(_)
+        | EmbedCredentialPut(_)
+        | EmbedCredentialGet(_)
+        | EmbedCredentialDelete(_) => None,
     }
 }
 
@@ -6631,13 +6704,30 @@ async fn shard_main_loop(
                 let cancellable = is_cancellable_read(&req);
                 admit_and_spawn(permit_rx.clone(), permit_tx.clone(), move || {
                     dispatch_reply(reply_tx, cancellable, "DispatchOp", async move {
-                        let authorized_ops = if let Some(txn_id) = native_transaction_id(&req) {
+                        let authorized_ops = if let Some((txn_id, purpose)) = native_transaction_reader(&req) {
+                            // Only FORGET, LINK, UNLINK, and RECALL can acquire
+                            // the space through transactional dispatch.
+                            if !matches!(
+                                &*req,
+                                RequestBody::Forget(_)
+                                    | RequestBody::Link(_)
+                                    | RequestBody::Unlink(_)
+                                    | RequestBody::Recall(_)
+                            ) {
+                                space_operations
+                                    .transaction_request_scope(caller, txn_id, Arc::clone(&ops.txn_store))
+                                    .await?;
+                                return Err(OpError::InvalidRequest(
+                                    "this transaction operation has no exact-generation WAL representation".into(),
+                                ));
+                            }
                             let (authority, reader) = space_operations
                                 .clone()
                                 .authorize_transaction_request_with_reader(
                                     caller.clone(),
                                     txn_id,
                                     Arc::clone(&ops.txn_store),
+                                    purpose,
                                 )
                                 .await?;
                             (*ops)
@@ -6830,23 +6920,7 @@ async fn shard_main_loop(
                                 .map(|response| brain_ops::DispatchOutcome::single(
                                     brain_protocol::envelope::response::ResponseBody::TxnAbort(response),
                                 )),
-                            other => {
-                                let buffered_transaction_operation = matches!(
-                                    &other,
-                                    RequestBody::Forget(_)
-                                        | RequestBody::Link(_)
-                                        | RequestBody::Unlink(_)
-                                );
-                                if native_transaction_id(&other).is_some()
-                                    && !buffered_transaction_operation
-                                {
-                                    Err(OpError::InvalidRequest(
-                                        "this transaction operation has no exact-generation WAL representation".into(),
-                                    ))
-                                } else {
-                                    brain_ops::dispatch::dispatch(other, caller, &authorized_ops).await
-                                }
-                            }
+                            other => brain_ops::dispatch::dispatch(other, caller, &authorized_ops).await,
                         };
                         // Zero the arena slot only after a direct hard FORGET
                         // commits. The slot/version check prevents erasing a
