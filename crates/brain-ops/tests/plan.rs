@@ -952,11 +952,12 @@ fn plan_text_cue_embed_error_maps_as_before() {
 fn text_cue_embed_time_is_charged_to_the_wall_budget() {
     run_in_glommio(|| async {
         let calls = Arc::new(AtomicUsize::new(0));
-        let embedder: Arc<dyn Dispatcher> = Arc::new(SlowDispatcher(calls.clone()));
+        let fix =
+            build_fixture_with_dispatcher(0, &[], Arc::new(SlowDispatcher(calls.clone()))).await;
 
         let mut wall_ms = 1_000;
         let prepared = prepare_query_cues(
-            &embedder,
+            &fix.ctx,
             &["release", "customer handoff", "release"],
             &mut wall_ms,
         )
@@ -975,7 +976,7 @@ fn text_cue_embed_time_is_charged_to_the_wall_budget() {
         );
 
         let mut wall_ms = 1_000;
-        let prepared = prepare_query_cues(&embedder, &[], &mut wall_ms)
+        let prepared = prepare_query_cues(&fix.ctx, &[], &mut wall_ms)
             .await
             .unwrap();
         let CuePreparation::Ready(cues) = prepared else {
@@ -990,9 +991,9 @@ fn text_cue_embed_time_is_charged_to_the_wall_budget() {
 #[test]
 fn a_timed_out_cue_embed_leaves_no_wall_budget() {
     run_in_glommio(|| async {
-        let embedder: Arc<dyn Dispatcher> = Arc::new(NeverDispatcher);
+        let fix = build_fixture_with_dispatcher(0, &[], Arc::new(NeverDispatcher)).await;
         let mut wall_ms = 30;
-        let prepared = prepare_query_cues(&embedder, &["release"], &mut wall_ms)
+        let prepared = prepare_query_cues(&fix.ctx, &["release"], &mut wall_ms)
             .await
             .unwrap();
         assert!(matches!(prepared, CuePreparation::BudgetExhausted));
