@@ -1,22 +1,14 @@
-//! Where the shard answers a native request.
+//! Classifies native requests by the state they can access.
 //!
-//! A created space keeps its memories, claims, graph, sessions and schema in
-//! its own exact generation; the namespace store holds none of them. A
-//! request whose caller acts in an exact space is therefore answered by that
-//! space's owner, buffered in a transaction that commits to that generation,
-//! served from namespace-wide state that belongs to no space, or refused. It
-//! never reads or writes the namespace store's rows for that space.
-//!
-//! A caller with no space (`SpaceId::NIL`) has no exact generation. Memory,
-//! claim and graph writes and corrections, feedback, generation reads, schema
-//! reads, ENCODE, RECALL and the transaction verbs still go to the owner, which
-//! refuses that caller. Sessions, procedural claims, capabilities, schema
-//! changes and every request an exact space refuses go to the namespace
-//! store for that caller.
+//! Memory requests require an effective space. Catalog requests address
+//! namespace-wide state, and connection frames are answered at ingress.
 
 use std::fmt;
 
 use brain_core::SpaceId;
+
+use crate::dispatch::{authorize_native_request, RequestCaller};
+use crate::error::OpError;
 use brain_protocol::envelope::request::{
     EncodeRequest, GetCapabilitiesRequest, MemoryFeedbackRequest, MemoryInspectRequest,
     QueryExplainRequest, RecallRequest, RequestBody, SessionDeleteRequest, SpaceCreateRequest,
@@ -27,20 +19,17 @@ use brain_protocol::envelope::request::{
 /// the place that answers it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NativeRoute {
-    /// The exact space owner answers it in the caller's generation, and
-    /// refuses a caller with no space.
+    /// The space owner answers the request, including creation of a new space.
     Owner(OwnerRequest),
-    /// A FORGET, LINK or UNLINK buffered in the caller's open transaction;
-    /// TXN_COMMIT commits it to that transaction's generation.
+    /// A FORGET, LINK or UNLINK buffered in the caller's exact transaction.
     Transaction(RequestBody),
-    /// Namespace-wide state that belongs to no space (extractors, the space
-    /// registry, credentials) or a connection-level frame, for every caller.
-    /// For a caller with no space also SESSION_LIST, SESSION_DELETE,
-    /// MATERIALIZE_PROCEDURAL, GET_CAPABILITIES, the schema changes and every
-    /// request an exact space refuses; the namespace store answers them.
-    Namespace(RequestBody),
-    /// No exact generation records or answers it; refused before any store
-    /// is read or written.
+    /// A request for namespace-wide catalog state.
+    Catalog(RequestBody),
+    /// A frame answered by the connection layer.
+    Ingress,
+    /// The request requires an effective space.
+    SpaceRequired,
+    /// The selected exact space does not support the operation.
     Refused(ExactSpaceRefusal),
 }
 
@@ -96,21 +85,23 @@ pub enum OwnerRequest {
 }
 
 impl NativeRoute {
-    /// Every request kind has one answer for an exact-space caller and one
-    /// for a caller with no space; a new kind must choose both.
+    /// Authorize the original request before applying its scope and support rules.
+    pub fn for_caller(body: RequestBody, caller: &RequestCaller) -> Result<Self, OpError> {
+        authorize_native_request(caller, &body)?;
+        Ok(Self::of(body, caller.space_id))
+    }
+
+    /// Classify every request, then require a space for memory and subscription operations.
     #[must_use]
     pub fn of(body: RequestBody, space: SpaceId) -> Self {
         use ExactSpaceRefusalReason as Reason;
-        let exact = space != SpaceId::NIL;
-        let in_exact_space = |body: RequestBody, operation: &'static str, reason: Reason| {
-            if exact {
-                Self::Refused(ExactSpaceRefusal { operation, reason })
-            } else {
-                Self::Namespace(body)
-            }
-        };
+        let refused = |operation, reason| Self::Refused(ExactSpaceRefusal { operation, reason });
         let owner = Self::Owner;
-        match body {
+        let subscription = matches!(
+            &body,
+            RequestBody::Subscribe(_) | RequestBody::Unsubscribe(_)
+        );
+        let route = match body {
             RequestBody::Encode(request) => owner(OwnerRequest::Encode(request)),
             RequestBody::Recall(request) => owner(OwnerRequest::Recall(request)),
             RequestBody::MemoryInspect(request) => owner(OwnerRequest::MemoryInspect(request)),
@@ -144,7 +135,7 @@ impl NativeRoute {
             | RequestBody::EntityTombstone(_)
             | RequestBody::RelationSupersede(_)
             | RequestBody::RelationTombstone(_) => owner(OwnerRequest::Edit(body)),
-            RequestBody::EntityResolve(ref request) if request.allow_create && exact => {
+            RequestBody::EntityResolve(ref request) if request.allow_create => {
                 Self::Refused(ExactSpaceRefusal {
                     operation: "ENTITY_RESOLVE",
                     reason: Reason::GraphEdit,
@@ -164,56 +155,32 @@ impl NativeRoute {
             | RequestBody::RelationListTo(_)
             | RequestBody::RelationTraverse(_)
             | RequestBody::SchemaGet(_)
-            | RequestBody::SchemaList(_) => owner(OwnerRequest::Read(body)),
-            RequestBody::SessionList(_) | RequestBody::MaterializeProcedural(_) if exact => {
-                owner(OwnerRequest::Read(body))
-            }
-            RequestBody::SessionDelete(request) if exact => {
-                owner(OwnerRequest::SessionDelete(request))
-            }
-            RequestBody::GetCapabilities(request) if exact => {
-                owner(OwnerRequest::Capabilities(request))
-            }
+            | RequestBody::SchemaList(_)
+            | RequestBody::SessionList(_)
+            | RequestBody::MaterializeProcedural(_) => owner(OwnerRequest::Read(body)),
+            RequestBody::SessionDelete(request) => owner(OwnerRequest::SessionDelete(request)),
+            RequestBody::GetCapabilities(request) => owner(OwnerRequest::Capabilities(request)),
             RequestBody::SchemaUpload(_)
             | RequestBody::SchemaValidate(_)
             | RequestBody::SchemaReplace(_)
-            | RequestBody::SchemaDrop(_)
-                if exact =>
-            {
-                owner(OwnerRequest::Schema(body))
-            }
-            RequestBody::SessionList(_)
-            | RequestBody::MaterializeProcedural(_)
-            | RequestBody::SessionDelete(_)
-            | RequestBody::GetCapabilities(_)
-            | RequestBody::SchemaUpload(_)
-            | RequestBody::SchemaValidate(_)
-            | RequestBody::SchemaReplace(_)
-            | RequestBody::SchemaDrop(_) => Self::Namespace(body),
+            | RequestBody::SchemaDrop(_) => owner(OwnerRequest::Schema(body)),
             RequestBody::EncodeVectorDirect(_) => {
-                in_exact_space(body, "ENCODE_VECTOR_DIRECT", Reason::NamespaceStore)
+                refused("ENCODE_VECTOR_DIRECT", Reason::NamespaceStore)
             }
-            RequestBody::SessionCreate(_) => {
-                in_exact_space(body, "SESSION_CREATE", Reason::ImplicitSession)
+            RequestBody::SessionCreate(_) => refused("SESSION_CREATE", Reason::ImplicitSession),
+            RequestBody::Plan(_) => refused("PLAN", Reason::NoGenerationReader),
+            RequestBody::Reason(_) => refused("REASON", Reason::NoGenerationReader),
+            RequestBody::QueryTrace(_) => refused("QUERY_TRACE", Reason::NoGenerationReader),
+            RequestBody::AdminListMergeProposals(_) => {
+                refused("ADMIN_LIST_MERGE_PROPOSALS", Reason::NoGenerationRecord)
             }
-            RequestBody::Plan(_) => in_exact_space(body, "PLAN", Reason::NoGenerationReader),
-            RequestBody::Reason(_) => in_exact_space(body, "REASON", Reason::NoGenerationReader),
-            RequestBody::QueryTrace(_) => {
-                in_exact_space(body, "QUERY_TRACE", Reason::NoGenerationReader)
-            }
-            RequestBody::AdminListMergeProposals(_) => in_exact_space(
-                body,
-                "ADMIN_LIST_MERGE_PROPOSALS",
-                Reason::NoGenerationRecord,
-            ),
             RequestBody::AdminApproveMerge(_) => {
-                in_exact_space(body, "ADMIN_APPROVE_MERGE", Reason::NoGenerationRecord)
+                refused("ADMIN_APPROVE_MERGE", Reason::NoGenerationRecord)
             }
             RequestBody::AdminRejectMerge(_) => {
-                in_exact_space(body, "ADMIN_REJECT_MERGE", Reason::NoGenerationRecord)
+                refused("ADMIN_REJECT_MERGE", Reason::NoGenerationRecord)
             }
-            RequestBody::AdminListPendingContradictions(_) => in_exact_space(
-                body,
+            RequestBody::AdminListPendingContradictions(_) => refused(
                 "ADMIN_LIST_PENDING_CONTRADICTIONS",
                 Reason::NoGenerationRecord,
             ),
@@ -224,8 +191,8 @@ impl NativeRoute {
             | RequestBody::Bye(_)
             | RequestBody::Subscribe(_)
             | RequestBody::Unsubscribe(_)
-            | RequestBody::CancelStream(_)
-            | RequestBody::ExtractorList(_)
+            | RequestBody::CancelStream(_) => Self::Ingress,
+            RequestBody::ExtractorList(_)
             | RequestBody::SpaceList(_)
             | RequestBody::LlmCredentialPut(_)
             | RequestBody::LlmCredentialGet(_)
@@ -233,14 +200,23 @@ impl NativeRoute {
             | RequestBody::LlmCredentialVerify(_)
             | RequestBody::EmbedCredentialPut(_)
             | RequestBody::EmbedCredentialGet(_)
-            | RequestBody::EmbedCredentialDelete(_) => Self::Namespace(body),
+            | RequestBody::EmbedCredentialDelete(_) => Self::Catalog(body),
+        };
+        let requires_space = match &route {
+            Self::Owner(OwnerRequest::SpaceCreate(_)) | Self::Catalog(_) => false,
+            Self::Ingress => subscription,
+            Self::Owner(_) | Self::Transaction(_) | Self::Refused(_) | Self::SpaceRequired => true,
+        };
+        if requires_space && space == SpaceId::NIL {
+            Self::SpaceRequired
+        } else {
+            route
         }
     }
 }
 
 /// A request no exact generation answers, refused before any store is read
-/// or written. On the wire it is `INVALID_REQUEST` with the message
-/// `<OPERATION> is not supported on an exact space[: <reason>]`.
+/// or written. On the wire it is `EXACT_SPACE_UNSUPPORTED`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExactSpaceRefusal {
     operation: &'static str,

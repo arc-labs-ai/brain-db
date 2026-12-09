@@ -142,7 +142,7 @@ fn exact_space_refusals() -> Vec<(RequestBody, &'static str, ExactSpaceRefusalRe
 }
 
 #[test]
-fn exact_caller_refuses_every_unrouted_verb() {
+fn native_route_exact_caller_refuses_every_unsupported_verb() {
     for (body, operation, reason) in exact_space_refusals() {
         let NativeRoute::Refused(refusal) = NativeRoute::of(body, EXACT) else {
             panic!("{operation} must be refused for an exact space");
@@ -159,12 +159,12 @@ fn exact_caller_refuses_every_unrouted_verb() {
 }
 
 #[test]
-fn refusal_is_an_invalid_request_with_no_server_detail() {
+fn native_route_exact_refusal_has_its_own_code_and_no_server_detail() {
     let NativeRoute::Refused(refusal) = NativeRoute::of(plan(), EXACT) else {
         panic!("PLAN is refused for an exact space");
     };
     let error = OpError::ExactSpaceUnsupported(refusal);
-    assert_eq!(error.error_code(), ErrorCode::InvalidRequest);
+    assert_eq!(error.error_code(), ErrorCode::ExactSpaceUnsupported);
     assert_eq!(error.server_detail(), None);
     assert_eq!(
         error.to_string(),
@@ -204,10 +204,12 @@ fn label(route: NativeRoute, sent: &RequestBody) -> String {
             assert_eq!(&body, sent);
             "transaction".into()
         }
-        NativeRoute::Namespace(body) => {
+        NativeRoute::Catalog(body) => {
             assert_eq!(&body, sent);
-            "namespace".into()
+            "catalog".into()
         }
+        NativeRoute::Ingress => "ingress".into(),
+        NativeRoute::SpaceRequired => "space-required".into(),
         NativeRoute::Refused(refusal) => format!("refused:{}", refusal.operation()),
     }
 }
@@ -345,127 +347,119 @@ fn corpus_requests() -> Vec<RequestBody> {
 /// The route of every request form for an exact-space caller and for a
 /// caller with no space.
 const ROUTES: &[(&str, &str, &str)] = &[
-    ("Encode", "owner:Encode", "owner:Encode"),
-    ("Encode+txn", "owner:Encode", "owner:Encode"),
-    ("Recall", "owner:Recall", "owner:Recall"),
-    (
-        "MemoryInspect",
-        "owner:MemoryInspect",
-        "owner:MemoryInspect",
-    ),
-    (
-        "MemoryFeedback",
-        "owner:MemoryFeedback",
-        "owner:MemoryFeedback",
-    ),
-    ("QueryExplain", "owner:QueryExplain", "owner:QueryExplain"),
+    ("Encode", "owner:Encode", "space-required"),
+    ("Encode+txn", "owner:Encode", "space-required"),
+    ("Recall", "owner:Recall", "space-required"),
+    ("MemoryInspect", "owner:MemoryInspect", "space-required"),
+    ("MemoryFeedback", "owner:MemoryFeedback", "space-required"),
+    ("QueryExplain", "owner:QueryExplain", "space-required"),
     ("SpaceCreate", "owner:SpaceCreate", "owner:SpaceCreate"),
-    ("SpaceDelete", "owner:SpaceDelete", "owner:SpaceDelete"),
-    ("TxnBegin", "owner:TxnBegin", "owner:TxnBegin"),
-    ("TxnCommit", "owner:TxnCommit", "owner:TxnCommit"),
-    ("TxnAbort", "owner:TxnAbort", "owner:TxnAbort"),
-    ("Forget", "owner:SingleOperation", "owner:SingleOperation"),
-    ("Link", "owner:SingleOperation", "owner:SingleOperation"),
-    ("Unlink", "owner:SingleOperation", "owner:SingleOperation"),
-    ("Forget+txn", "transaction", "transaction"),
-    ("Link+txn", "transaction", "transaction"),
-    ("Unlink+txn", "transaction", "transaction"),
-    ("StatementCreate", "owner:Claim", "owner:Claim"),
-    ("EntityCreate", "owner:Graph", "owner:Graph"),
-    ("RelationCreate", "owner:Graph", "owner:Graph"),
-    ("StatementSupersede", "owner:Edit", "owner:Edit"),
-    ("StatementTombstone", "owner:Edit", "owner:Edit"),
-    ("StatementRetract", "owner:Edit", "owner:Edit"),
-    ("StatementVoid", "owner:Edit", "owner:Edit"),
-    ("StatementResolveConflict", "owner:Edit", "owner:Edit"),
-    ("StatementRetier", "owner:Edit", "owner:Edit"),
-    ("EntityUpdate", "owner:Edit", "owner:Edit"),
-    ("EntityRename", "owner:Edit", "owner:Edit"),
-    ("EntityMerge", "owner:Edit", "owner:Edit"),
-    ("EntityUnmerge", "owner:Edit", "owner:Edit"),
-    ("EntityTombstone", "owner:Edit", "owner:Edit"),
-    ("RelationSupersede", "owner:Edit", "owner:Edit"),
-    ("RelationTombstone", "owner:Edit", "owner:Edit"),
-    ("EntityResolve", "owner:Read", "owner:Read"),
+    ("SpaceDelete", "owner:SpaceDelete", "space-required"),
+    ("TxnBegin", "owner:TxnBegin", "space-required"),
+    ("TxnCommit", "owner:TxnCommit", "space-required"),
+    ("TxnAbort", "owner:TxnAbort", "space-required"),
+    ("Forget", "owner:SingleOperation", "space-required"),
+    ("Link", "owner:SingleOperation", "space-required"),
+    ("Unlink", "owner:SingleOperation", "space-required"),
+    ("Forget+txn", "transaction", "space-required"),
+    ("Link+txn", "transaction", "space-required"),
+    ("Unlink+txn", "transaction", "space-required"),
+    ("StatementCreate", "owner:Claim", "space-required"),
+    ("EntityCreate", "owner:Graph", "space-required"),
+    ("RelationCreate", "owner:Graph", "space-required"),
+    ("StatementSupersede", "owner:Edit", "space-required"),
+    ("StatementTombstone", "owner:Edit", "space-required"),
+    ("StatementRetract", "owner:Edit", "space-required"),
+    ("StatementVoid", "owner:Edit", "space-required"),
+    ("StatementResolveConflict", "owner:Edit", "space-required"),
+    ("StatementRetier", "owner:Edit", "space-required"),
+    ("EntityUpdate", "owner:Edit", "space-required"),
+    ("EntityRename", "owner:Edit", "space-required"),
+    ("EntityMerge", "owner:Edit", "space-required"),
+    ("EntityUnmerge", "owner:Edit", "space-required"),
+    ("EntityTombstone", "owner:Edit", "space-required"),
+    ("RelationSupersede", "owner:Edit", "space-required"),
+    ("RelationTombstone", "owner:Edit", "space-required"),
+    ("EntityResolve", "owner:Read", "space-required"),
     (
         "EntityResolve+create",
         "refused:ENTITY_RESOLVE",
-        "owner:Read",
+        "space-required",
     ),
-    ("MemoryList", "owner:Read", "owner:Read"),
-    ("StatementGet", "owner:Read", "owner:Read"),
-    ("StatementHistory", "owner:Read", "owner:Read"),
-    ("StatementList", "owner:Read", "owner:Read"),
-    ("EntityGet", "owner:Read", "owner:Read"),
-    ("EntityList", "owner:Read", "owner:Read"),
-    ("EntityTypeList", "owner:Read", "owner:Read"),
-    ("GraphFetch", "owner:Read", "owner:Read"),
-    ("RelationGet", "owner:Read", "owner:Read"),
-    ("RelationListFrom", "owner:Read", "owner:Read"),
-    ("RelationListTo", "owner:Read", "owner:Read"),
-    ("RelationTraverse", "owner:Read", "owner:Read"),
-    ("SchemaGet", "owner:Read", "owner:Read"),
-    ("SchemaList", "owner:Read", "owner:Read"),
-    ("SessionList", "owner:Read", "namespace"),
-    ("MaterializeProcedural", "owner:Read", "namespace"),
-    ("SessionDelete", "owner:SessionDelete", "namespace"),
-    ("GetCapabilities", "owner:Capabilities", "namespace"),
-    ("SchemaUpload", "owner:Schema", "namespace"),
-    ("SchemaValidate", "owner:Schema", "namespace"),
-    ("SchemaReplace", "owner:Schema", "namespace"),
-    ("SchemaDrop", "owner:Schema", "namespace"),
+    ("MemoryList", "owner:Read", "space-required"),
+    ("StatementGet", "owner:Read", "space-required"),
+    ("StatementHistory", "owner:Read", "space-required"),
+    ("StatementList", "owner:Read", "space-required"),
+    ("EntityGet", "owner:Read", "space-required"),
+    ("EntityList", "owner:Read", "space-required"),
+    ("EntityTypeList", "owner:Read", "space-required"),
+    ("GraphFetch", "owner:Read", "space-required"),
+    ("RelationGet", "owner:Read", "space-required"),
+    ("RelationListFrom", "owner:Read", "space-required"),
+    ("RelationListTo", "owner:Read", "space-required"),
+    ("RelationTraverse", "owner:Read", "space-required"),
+    ("SchemaGet", "owner:Read", "space-required"),
+    ("SchemaList", "owner:Read", "space-required"),
+    ("SessionList", "owner:Read", "space-required"),
+    ("MaterializeProcedural", "owner:Read", "space-required"),
+    ("SessionDelete", "owner:SessionDelete", "space-required"),
+    ("GetCapabilities", "owner:Capabilities", "space-required"),
+    ("SchemaUpload", "owner:Schema", "space-required"),
+    ("SchemaValidate", "owner:Schema", "space-required"),
+    ("SchemaReplace", "owner:Schema", "space-required"),
+    ("SchemaDrop", "owner:Schema", "space-required"),
     (
         "EncodeVectorDirect",
         "refused:ENCODE_VECTOR_DIRECT",
-        "namespace",
+        "space-required",
     ),
-    ("SessionCreate", "refused:SESSION_CREATE", "namespace"),
-    ("Plan", "refused:PLAN", "namespace"),
-    ("Reason", "refused:REASON", "namespace"),
-    ("QueryTrace", "refused:QUERY_TRACE", "namespace"),
+    ("SessionCreate", "refused:SESSION_CREATE", "space-required"),
+    ("Plan", "refused:PLAN", "space-required"),
+    ("Reason", "refused:REASON", "space-required"),
+    ("QueryTrace", "refused:QUERY_TRACE", "space-required"),
     (
         "AdminListMergeProposals",
         "refused:ADMIN_LIST_MERGE_PROPOSALS",
-        "namespace",
+        "space-required",
     ),
     (
         "AdminApproveMerge",
         "refused:ADMIN_APPROVE_MERGE",
-        "namespace",
+        "space-required",
     ),
     (
         "AdminRejectMerge",
         "refused:ADMIN_REJECT_MERGE",
-        "namespace",
+        "space-required",
     ),
     (
         "AdminListPendingContradictions",
         "refused:ADMIN_LIST_PENDING_CONTRADICTIONS",
-        "namespace",
+        "space-required",
     ),
-    ("Hello", "namespace", "namespace"),
-    ("Auth", "namespace", "namespace"),
-    ("Ping", "namespace", "namespace"),
-    ("ClientPong", "namespace", "namespace"),
-    ("Bye", "namespace", "namespace"),
-    ("Subscribe", "namespace", "namespace"),
-    ("Unsubscribe", "namespace", "namespace"),
-    ("CancelStream", "namespace", "namespace"),
-    ("ExtractorList", "namespace", "namespace"),
-    ("SpaceList", "namespace", "namespace"),
-    ("LlmCredentialPut", "namespace", "namespace"),
-    ("LlmCredentialGet", "namespace", "namespace"),
-    ("LlmCredentialDelete", "namespace", "namespace"),
-    ("LlmCredentialVerify", "namespace", "namespace"),
-    ("EmbedCredentialPut", "namespace", "namespace"),
-    ("EmbedCredentialGet", "namespace", "namespace"),
-    ("EmbedCredentialDelete", "namespace", "namespace"),
+    ("Hello", "ingress", "ingress"),
+    ("Auth", "ingress", "ingress"),
+    ("Ping", "ingress", "ingress"),
+    ("ClientPong", "ingress", "ingress"),
+    ("Bye", "ingress", "ingress"),
+    ("Subscribe", "ingress", "space-required"),
+    ("Unsubscribe", "ingress", "space-required"),
+    ("CancelStream", "ingress", "ingress"),
+    ("ExtractorList", "catalog", "catalog"),
+    ("SpaceList", "catalog", "catalog"),
+    ("LlmCredentialPut", "catalog", "catalog"),
+    ("LlmCredentialGet", "catalog", "catalog"),
+    ("LlmCredentialDelete", "catalog", "catalog"),
+    ("LlmCredentialVerify", "catalog", "catalog"),
+    ("EmbedCredentialPut", "catalog", "catalog"),
+    ("EmbedCredentialGet", "catalog", "catalog"),
+    ("EmbedCredentialDelete", "catalog", "catalog"),
 ];
 
 /// Every request opcode, through every form its route depends on, takes the
 /// route of its row for an exact-space caller and for a caller with no space.
 #[test]
-fn every_request_kind_takes_its_route_for_both_callers() {
+fn native_route_every_request_kind_takes_its_route_for_both_callers() {
     let expected: BTreeMap<&str, (&str, &str)> = ROUTES
         .iter()
         .map(|&(form, exact, nil)| (form, (exact, nil)))
@@ -508,14 +502,27 @@ fn every_request_kind_takes_its_route_for_both_callers() {
     );
 }
 
-/// A caller with no space has no generation to mint into: its creating
-/// ENTITY_RESOLVE goes to the owner, which refuses a caller with no space,
-/// and never to the namespace store.
 #[test]
-fn a_creating_entity_resolve_with_no_space_is_not_an_exact_space_refusal() {
-    let body = resolve(true);
-    assert_eq!(
-        NativeRoute::of(body.clone(), SpaceId::NIL),
-        NativeRoute::Owner(OwnerRequest::Read(body))
-    );
+fn native_route_authorization_precedes_space_refusals() {
+    use brain_metadata::api_keys::bits;
+    for (space, expected) in [
+        (SpaceId::NIL, NativeRoute::SpaceRequired),
+        (
+            EXACT,
+            NativeRoute::Refused(ExactSpaceRefusal {
+                operation: "PLAN",
+                reason: ExactSpaceRefusalReason::NoGenerationReader,
+            }),
+        ),
+    ] {
+        let denied = RequestCaller::from_scope(space, [1; 16], [2; 16], "acme".into(), 0);
+        assert!(matches!(
+            NativeRoute::for_caller(plan(), &denied),
+            Err(OpError::Unauthorized(_))
+        ));
+
+        let allowed =
+            RequestCaller::from_scope(space, [1; 16], [2; 16], "acme".into(), bits::RECALL);
+        assert_eq!(NativeRoute::for_caller(plan(), &allowed).unwrap(), expected);
+    }
 }

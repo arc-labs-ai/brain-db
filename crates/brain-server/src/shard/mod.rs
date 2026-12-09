@@ -3,7 +3,7 @@
 //! One OS thread per shard hosts a `glommio::LocalExecutor` (single-threaded,
 //! io_uring-driven) that owns the shard's `ArenaFile` + `SlotAllocator`.
 //! The Tokio connection sends work through a `flume::Sender<ShardRequest>`.
-//! `DispatchOp`, `RecallGather`, and `RecallShapeMerged` reply over a
+//! `DispatchOp` replies over a
 //! `tokio::sync::oneshot` channel. The shard stops polling a read's work when
 //! the caller drops the receiver. A write runs to completion.
 //! Every other request carries a per-call `flume::Sender` for its reply.
@@ -117,7 +117,7 @@ use brain_ops::writer::WalSinkError;
 use brain_ops::{OpsContext, RealWriterHandle, RedbCommittedWatermark};
 use brain_planner::executor::context::{NamespaceStores, NamespaceStoresError};
 use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
-use brain_protocol::envelope::request::{ForgetMode, RequestBody};
+use brain_protocol::envelope::request::RequestBody;
 use brain_storage::arena::{
     AllocError, ArenaFile, ArenaOpenError, SlotAllocator, DEFAULT_INITIAL_CAPACITY_SLOTS,
 };
@@ -171,15 +171,7 @@ enum ShardRequest {
     AllocSlot {
         reply_tx: Sender<Result<(u64, SlotVersion), ShardOpError>>,
     },
-    /// Dispatch a wire `RequestBody` through `brain_ops::dispatch` and
-    /// return the resulting `ResponseBody`. The
-    /// frame-dispatcher's primary boundary primitive.
-    ///
-    /// `caller` carries the authenticated space from the
-    /// connection's `ConnPhase::Established.space`. The shard
-    /// passes it to `brain_ops::dispatch`, which stamps it onto
-    /// the per-request `ExecutorContext` so the writer-built Ops
-    /// know who they belong to.
+    /// Route a native request using its authenticated effective caller.
     DispatchOp {
         req: Box<RequestBody>,
         caller: brain_ops::RequestCaller,
@@ -190,29 +182,6 @@ enum ShardRequest {
         /// re-enters it via `.instrument()` so the `brain.encode` span nests
         /// under it even though span context is thread-local and does not
         /// follow the Tokio→Glommio hop on its own.
-        parent_span: tracing::Span,
-    },
-    /// Namespace-wide RECALL — Phase C stage 1 (per shard). Runs the associative
-    /// and typed-graph fan-out over THIS shard's spaces (widened to the caller's
-    /// whole namespace) and returns the raw candidate pool WITHOUT any
-    /// membership shaping, so the connection layer can merge every shard's pool
-    /// and shape once globally. Fanned out to all shards.
-    RecallGather {
-        req: Box<brain_protocol::ops::memory::RecallRequest>,
-        caller: brain_ops::RequestCaller,
-        reply_tx: oneshot::Sender<Result<brain_ops::NamespaceRecallPartial, OpError>>,
-        parent_span: tracing::Span,
-    },
-    /// Namespace-wide RECALL — Phase C stage 3 (coordinator shard only). Shapes
-    /// the MERGED cross-shard inputs (pool + grounded + HyPE, merged by the
-    /// connection layer) into the final answer, reusing the identical
-    /// membership/abstention path single-space RECALL uses.
-    RecallShapeMerged {
-        merged: Box<brain_ops::MergedNamespaceRecall>,
-        req: Box<brain_protocol::ops::memory::RecallRequest>,
-        caller: brain_ops::RequestCaller,
-        reply_tx:
-            oneshot::Sender<Result<brain_protocol::ops::memory::RecallResponseFrame, OpError>>,
         parent_span: tracing::Span,
     },
     /// Append a pre-built record to the WAL. Returns the durable LSN.
@@ -2271,17 +2240,7 @@ impl ShardHandle {
             .map_err(ShardError::Snapshot)
     }
 
-    /// Dispatch a fully-decoded wire request through the shard's
-    /// `OpsContext`. Returns the wire `ResponseBody` (variant chosen by
-    /// `brain_ops::dispatch`). The frame-dispatcher's
-    /// boundary primitive.
-    ///
-    /// `caller` carries the authenticated space from the
-    /// connection's `ConnPhase::Established.space`. The shard
-    /// passes it through to `brain_ops::dispatch`, which stamps it
-    /// onto the per-request `ExecutorContext` so the writer-built
-    /// Ops know who they belong to — closing the multi-tenant leak
-    /// on shared shards.
+    /// Send a native request and its authenticated effective caller to the shard.
     pub async fn dispatch_op(
         &self,
         req: RequestBody,
@@ -2297,59 +2256,6 @@ impl ShardHandle {
                 req: Box::new(req),
                 caller,
                 query_deadline_at,
-                reply_tx,
-                parent_span,
-            })
-            .await
-            .map_err(|_| DispatchError::ShardDisconnected)?;
-        reply_rx
-            .await
-            .map_err(|_| DispatchError::ShardDisconnected)?
-            .map_err(DispatchError::Op)
-    }
-
-    /// Namespace-wide RECALL — stage 1 on THIS shard: gather the raw candidate
-    /// pool over the shard's own spaces (widened to the caller's namespace),
-    /// without any membership shaping. The connection layer fans this out to
-    /// every shard and merges the pools before a single global shaping pass.
-    pub async fn recall_gather(
-        &self,
-        req: brain_protocol::ops::memory::RecallRequest,
-        caller: brain_ops::RequestCaller,
-        parent_span: tracing::Span,
-    ) -> Result<brain_ops::NamespaceRecallPartial, DispatchError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send_async(ShardRequest::RecallGather {
-                req: Box::new(req),
-                caller,
-                reply_tx,
-                parent_span,
-            })
-            .await
-            .map_err(|_| DispatchError::ShardDisconnected)?;
-        reply_rx
-            .await
-            .map_err(|_| DispatchError::ShardDisconnected)?
-            .map_err(DispatchError::Op)
-    }
-
-    /// Namespace-wide RECALL — stage 3 on the coordinator shard: shape the
-    /// merged cross-shard candidate pool into the final answer, reusing the
-    /// identical membership/abstention path single-space RECALL uses.
-    pub async fn recall_shape_merged(
-        &self,
-        merged: brain_ops::MergedNamespaceRecall,
-        req: brain_protocol::ops::memory::RecallRequest,
-        caller: brain_ops::RequestCaller,
-        parent_span: tracing::Span,
-    ) -> Result<brain_protocol::ops::memory::RecallResponseFrame, DispatchError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send_async(ShardRequest::RecallShapeMerged {
-                merged: Box::new(merged),
-                req: Box::new(req),
-                caller,
                 reply_tx,
                 parent_span,
             })
@@ -4204,24 +4110,6 @@ enum WalReplyDisposition {
     OutsideMetadata,
     MayAbandon,
     MustReplay,
-}
-
-/// The transaction a native request names, which authorizes it as that
-/// transaction's member or read.
-fn native_transaction_id(request: &RequestBody) -> Option<[u8; 16]> {
-    match request {
-        RequestBody::Forget(request) => request.txn_id,
-        RequestBody::Link(request) => request.txn_id,
-        RequestBody::Unlink(request) => request.txn_id,
-        RequestBody::Recall(request) => request.txn_id,
-        RequestBody::Plan(request) => request.txn_id,
-        RequestBody::Reason(request) => request.txn_id,
-        // ENCODE resolves its prepared exact generation inside
-        // SpaceOperations; direct-vector ENCODE is refused while it carries
-        // a transaction ID.
-        RequestBody::Encode(_) | RequestBody::EncodeVectorDirect(_) => None,
-        _ => None,
-    }
 }
 
 impl WalReplyDisposition {
@@ -6602,27 +6490,9 @@ async fn shard_main_loop(
                 // points; a guard held across `.await` would mis-attribute
                 // spans from interleaved work. The protocol correlates replies
                 // by `stream_id`, so the shard imposes no ordering here.
-                // Peek for a direct (non-transactional) hard FORGET before
-                // moving `req` into dispatch. Hard forget promises the
-                // plaintext-derived embedding is "no longer recoverable from
-                // the file" immediately (invariant #6). The arena is the one
-                // at-rest home the apply layer can't reach — it holds only
-                // the redb wtxn, whereas the arena lives here on the shard —
-                // so we zero it at this boundary once the forget commits.
-                // Transactional forgets (`txn_id.is_some()`) are buffered and
-                // applied at COMMIT_TXN, and a rollback must not leave a
-                // zeroed slot, so they are covered by the recovery replay
-                // (which re-zeroes hard-forgotten slots) rather than here.
-                let hard_forget_id = match &*req {
-                    RequestBody::Forget(f) if f.mode == ForgetMode::Hard && f.txn_id.is_none() => {
-                        Some(MemoryId::from_raw(f.memory_id))
-                    }
-                    _ => None,
-                };
                 let ops = shard.ops.clone();
                 let space_operations = shard.space_operations.clone();
                 let writer = shard.writer.clone();
-                let arena = shard.arena.clone();
                 // Parking this receive also parks Ping, AllocSlot, and the
                 // other cheap requests. In-order service of a saturated shard
                 // is preferable to a second scheduling lane with unreasoned
@@ -6630,15 +6500,26 @@ async fn shard_main_loop(
                 let cancellable = is_cancellable_read(&req);
                 admit_and_spawn(permit_rx.clone(), permit_tx.clone(), move || {
                     dispatch_reply(reply_tx, cancellable, "DispatchOp", async move {
-                        // One decision per request: an exact space's request is
-                        // answered by its owner, buffered in its transaction,
-                        // served from namespace-wide state, or refused before any
-                        // store is touched.
-                        let requested_transaction = native_transaction_id(&req);
-                        let route = brain_ops::NativeRoute::of(*req, caller.space_id);
-                        let transaction = match route {
-                            brain_ops::NativeRoute::Refused(_) => None,
-                            _ => requested_transaction,
+                        use brain_ops::{NativeRoute, OwnerRequest};
+                        let route = NativeRoute::for_caller(*req, &caller)?;
+                        let transaction = match &route {
+                            NativeRoute::SpaceRequired => return Err(OpError::SpaceRequired),
+                            NativeRoute::Refused(refusal) => {
+                                return Err(OpError::ExactSpaceUnsupported(*refusal));
+                            }
+                            NativeRoute::Ingress => {
+                                return Err(OpError::InvalidRequest(
+                                    "request requires the connection layer".into(),
+                                ));
+                            }
+                            NativeRoute::Transaction(body) => match body {
+                                RequestBody::Forget(request) => request.txn_id,
+                                RequestBody::Link(request) => request.txn_id,
+                                RequestBody::Unlink(request) => request.txn_id,
+                                _ => unreachable!("only exact transaction members route here"),
+                            },
+                            NativeRoute::Owner(OwnerRequest::Recall(request)) => request.txn_id,
+                            NativeRoute::Owner(_) | NativeRoute::Catalog(_) => None,
                         };
                         let authorized_ops = if let Some(txn_id) = transaction {
                             let (authority, reader) = space_operations
@@ -6656,23 +6537,17 @@ async fn shard_main_loop(
                         } else {
                             (*ops).clone()
                         };
-                        let out = match route {
-                            brain_ops::NativeRoute::Refused(refusal) => {
-                                Err(OpError::ExactSpaceUnsupported(refusal))
+                        match route {
+                            NativeRoute::SpaceRequired | NativeRoute::Refused(_) | NativeRoute::Ingress => {
+                                unreachable!("refusals and ingress are resolved before accessing the store")
                             }
-                            brain_ops::NativeRoute::Transaction(body) => {
+                            NativeRoute::Transaction(body) => {
                                 brain_ops::dispatch::dispatch(body, caller, &authorized_ops).await
                             }
-                            brain_ops::NativeRoute::Namespace(body) => {
-                                if requested_transaction.is_some() {
-                                    Err(OpError::InvalidRequest(
-                                        "this transaction operation has no exact-generation WAL representation".into(),
-                                    ))
-                                } else {
-                                    brain_ops::dispatch::dispatch(body, caller, &authorized_ops).await
-                                }
+                            NativeRoute::Catalog(body) => {
+                                brain_ops::dispatch::dispatch(body, caller, &ops).await
                             }
-                            brain_ops::NativeRoute::Owner(owner) => match owner {
+                            NativeRoute::Owner(owner) => match owner {
                                 // A memory write outside a transaction commits
                                 // in the caller's exact generation or not at all.
                                 brain_ops::OwnerRequest::SingleOperation(single) => {
@@ -6825,57 +6700,10 @@ async fn shard_main_loop(
                                         brain_protocol::envelope::response::ResponseBody::TxnAbort(response),
                                     )),
                             },
-                        };
-                        // Zero the arena slot only after a direct hard FORGET
-                        // commits. The slot/version check prevents erasing a
-                        // newer memory that reused this slot while the request
-                        // was detached from the receive loop.
-                        if let (Some(id), Ok(_)) = (hard_forget_id, &out) {
-                            let zeroed = {
-                                let mut arena = arena.borrow_mut();
-                                arena.hard_forget_slot(id.slot(), id.version())
-                            };
-                            if zeroed {
-                                tracing::debug!(memory_id = ?id, "hard forget: zeroed arena slot at rest");
-                            }
                         }
-                        out
                     })
                     .instrument(parent_span)
                 })
-                .await;
-            }
-            ShardRequest::RecallGather {
-                req,
-                caller,
-                reply_tx,
-                parent_span,
-            } => {
-                dispatch_reply(
-                    reply_tx,
-                    true,
-                    "RecallGather",
-                    brain_ops::dispatch::dispatch_recall_gather(*req, caller, &shard.ops),
-                )
-                .instrument(parent_span)
-                .await;
-            }
-            ShardRequest::RecallShapeMerged {
-                merged,
-                req,
-                caller,
-                reply_tx,
-                parent_span,
-            } => {
-                dispatch_reply(
-                    reply_tx,
-                    true,
-                    "RecallShapeMerged",
-                    brain_ops::dispatch::dispatch_recall_shape_merged(
-                        *merged, *req, caller, &shard.ops,
-                    ),
-                )
-                .instrument(parent_span)
                 .await;
             }
             ShardRequest::AppendWalRecord { record, reply_tx } => {
