@@ -417,6 +417,8 @@ struct StatsStore<'table, 'txn> {
 impl StatsStore<'_, '_> {
     /// The container at `key` and its accounted bytes, `0` when absent.
     fn load(&self, key: &StatsKey) -> Result<(RoaringBitmap, u64), SpaceStatsError> {
+        #[cfg(debug_assertions)]
+        tracing::trace!(target: "brain_metadata::space_stats::table_operation", bitmap = true);
         match self.table.get(key)? {
             Some(row) => {
                 let bytes = row.value();
@@ -434,12 +436,16 @@ impl StatsStore<'_, '_> {
             .map_err(SpaceStatsError::CorruptBitmap)?;
         let checksum = row_checksum(key, &self.buffer);
         self.buffer.extend_from_slice(&checksum);
+        #[cfg(debug_assertions)]
+        tracing::trace!(target: "brain_metadata::space_stats::table_operation", bitmap = true);
         self.table.insert(key, self.buffer.as_slice())?;
         Ok(())
     }
 
     fn members(&self, dimension: StatsDimension) -> Result<u64, SpaceStatsError> {
         let key = bank_cardinality_key(self.scope, self.bank, dimension);
+        #[cfg(debug_assertions)]
+        tracing::trace!(target: "brain_metadata::space_stats::table_operation", cardinality = true);
         let stored = self.table.get(key)?;
         decode_cardinality(&key, stored.as_ref().map(|row| row.value()))
     }
@@ -451,12 +457,16 @@ impl StatsStore<'_, '_> {
     ) -> Result<(), SpaceStatsError> {
         let key = bank_cardinality_key(self.scope, self.bank, dimension);
         if members == 0 {
+            #[cfg(debug_assertions)]
+            tracing::trace!(target: "brain_metadata::space_stats::table_operation", cardinality = true);
             self.table.remove(&key)?;
         } else {
             let mut row = [0; 8 + CHECKSUM_LEN];
             let (payload, digest) = row.split_at_mut(8);
             payload.copy_from_slice(&members.to_be_bytes());
             digest.copy_from_slice(&row_checksum(&key, payload));
+            #[cfg(debug_assertions)]
+            tracing::trace!(target: "brain_metadata::space_stats::table_operation", cardinality = true);
             self.table.insert(&key, row.as_slice())?;
         }
         Ok(())
@@ -513,6 +523,8 @@ impl StatsStore<'_, '_> {
             return Ok(());
         }
         if bitmap.is_empty() {
+            #[cfg(debug_assertions)]
+            tracing::trace!(target: "brain_metadata::space_stats::table_operation", bitmap = true);
             self.table.remove(&container)?;
             self.header.resize(old_bytes, 0);
         } else {
