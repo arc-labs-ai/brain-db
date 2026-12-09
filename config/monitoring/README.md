@@ -19,7 +19,7 @@ apply the stage and per-poll timing tiers.
 
 ## Gateway → Brain (Phase 4)
 
-The `Gateway → Brain` dashboard (`dashboards/gateway-brain.json`, uid
+The `Gateway → Brain` dashboard (`grafana/dashboards/gateway-brain.json`, uid
 `arc-gateway-brain`) follows one call from the gateway into Brain. It shows
 the call history from ClickHouse `analytics.analytics_events` in the Calls
 table, and the gateway's Brain client metrics (job `gateway`, scraped from

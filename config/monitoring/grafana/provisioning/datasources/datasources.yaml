@@ -15,6 +15,14 @@ datasources:
     access: proxy
     url: http://tempo:3200
     editable: false
+    correlations:
+      - label: Brain CPU flame graph (±30s)
+        description: brain-server CPU flame graph for the 60 seconds around the span start
+        type: external
+        config:
+          field: startTime
+          target:
+            url: '/d/brain-drilldown/?time=$${__value.raw}&time.window=60000&viewPanel=panel-16'
     jsonData:
       tracesToLogsV2:
         datasourceUid: loki
@@ -22,12 +30,6 @@ datasources:
         spanEndTimeShift: '30s'
         customQuery: true
         query: '{container=~"brain|arc-gateway"} | trace_id="$${__trace.traceId}"'
-      tracesToProfiles:
-        datasourceUid: pyroscope
-        tags:
-          - key: service.name
-            value: service_name
-        profileTypeId: 'process_cpu:cpu:nanoseconds:cpu:nanoseconds'
       serviceMap:
         datasourceUid: prometheus
 

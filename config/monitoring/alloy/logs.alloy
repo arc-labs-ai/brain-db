@@ -139,6 +139,22 @@ loki.process "docker_logs" {
 			}
 		}
 	}
+
+	// Gateway lines inside a traced request carry trace_id metadata. Other gateway lines pass through this stage unchanged.
+	stage.match {
+		selector = `{container="arc-gateway"}`
+
+		stage.json {
+			drop_malformed = false
+			expressions    = {
+				trace_id = "(spans[].trace_id | [-1]) || span.trace_id",
+			}
+		}
+
+		stage.structured_metadata {
+			values = {trace_id = ""}
+		}
+	}
 }
 
 loki.write "docker_logs" {
