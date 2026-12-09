@@ -24,7 +24,10 @@ mod store;
 pub use header::{SpaceStatsError, SpaceStatsHeader, StatsBudget, HEADER_LEN};
 pub use image::{Entries, IdentityChanged, StatsDelta, StatsDimension, StatsFacet, StatsImage};
 pub use provider::{RedbSpaceStats, SpaceCounts, StatsAnswer, StatsProvider};
-pub use reconcile::{reconcile_space_stats, StatsReconcile};
+pub use reconcile::{
+    reconcile_space_stats, StatsRebuildError, StatsRebuildProgress, StatsRebuildScan,
+    StatsRebuildWriter, StatsReconcile,
+};
 pub use store::{materialize, purge_space_stats, record_transition, SPACE_STATS_TABLE};
 
 #[cfg(test)]
