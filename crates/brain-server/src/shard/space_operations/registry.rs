@@ -378,7 +378,6 @@ impl<J: LaneWork> SpaceRegistry<J> {
 
     /// Enqueue a background continuation on the exact resident generation.
     /// The slot must still be ready when its lane accepts the job.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn continue_resident<F, Fut>(
         self: &Arc<Self>,
         key: SlotKey,

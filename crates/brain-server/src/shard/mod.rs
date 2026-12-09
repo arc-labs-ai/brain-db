@@ -5096,6 +5096,42 @@ pub fn spawn_shard(
             // would re-open files this one already holds, which redb refuses.
             let stores = stores_for_closure;
             let holds_generation_custody = generation_custody.is_some();
+            let stats_consumer = brain_core::CacheConsumer::StatsRebuildScans;
+            let Some(stats_envelope) = runtime_memory.runtime_envelope(stats_consumer).cloned()
+            else {
+                if shard_ready_tx
+                    .send(Err(ShardError::Spawn(format!(
+                        "missing {stats_consumer} envelope"
+                    ))))
+                    .is_err()
+                {
+                    tracing::debug!("shard readiness receiver closed");
+                }
+                return;
+            };
+            let span = tracing::Span::current();
+            let stats_scans = glommio::executor()
+                .spawn_blocking(move || {
+                    span.in_scope(|| {
+                        crate::machine::StatsScanExecutor::new(
+                            stats_envelope,
+                            brain_core::bounds::active(),
+                        )
+                    })
+                })
+                .await;
+            let stats_scans = match stats_scans {
+                Ok(executor) => Arc::new(executor),
+                Err(error) => {
+                    if shard_ready_tx
+                        .send(Err(ShardError::SpaceRegistry(error.to_string())))
+                        .is_err()
+                    {
+                        tracing::debug!("shard readiness receiver closed");
+                    }
+                    return;
+                }
+            };
             let space_operations = space_operations::SpaceOperations::with_bounds(
                 stores.clone(),
                 generation_custody,
@@ -5103,14 +5139,25 @@ pub fn spawn_shard(
                 redb_committed_watermark.clone(),
                 space_registry_bounds,
                 Some(reconciled_wal),
+                stats_scans.clone(),
             );
             let space_operations = match space_operations {
                 Ok(space_operations) => space_operations,
                 Err(error) => {
-                    let _ = shard_ready_tx.send(Err(ShardError::SpaceRegistry(error.to_string())));
+                    let span = tracing::Span::current();
+                    glommio::executor()
+                        .spawn_blocking(move || span.in_scope(|| drop(stats_scans)))
+                        .await;
+                    if shard_ready_tx
+                        .send(Err(ShardError::SpaceRegistry(error.to_string())))
+                        .is_err()
+                    {
+                        tracing::debug!("shard readiness receiver closed");
+                    }
                     return;
                 }
             };
+            drop(stats_scans);
             #[cfg(feature = "wal-crash-test-hooks")]
             let space_operations =
                 space_operations.with_wal_sync_marker(cfg.wal_sync_marker.clone());

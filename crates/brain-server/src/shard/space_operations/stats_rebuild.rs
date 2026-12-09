@@ -1,18 +1,66 @@
-//! Attempt slots for the generations published by a shard's space registry.
+//! Rebuild attempts follow the lifetime of a published space generation.
 
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::path::Path;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
+use brain_metadata::space_stats::{StatsRebuildError, StatsRebuildProgress, StatsReconcile};
 use brain_storage::SpaceIdentity;
 use parking_lot::Mutex;
+use tracing::Instrument;
 
-use super::registry::{GenerationHooks, ResidentIdentity, SlotKey};
+use super::registry::{
+    ContinuationRefusal, GenerationHooks, ResidentIdentity, Slot, SlotKey, SlotRead,
+};
+#[cfg(test)]
 use super::LaneWork;
+use super::{LaneJob, OpError, SpaceOperations};
+use crate::machine::StatsScanExecutor;
+
+const FIRST_RETRY: Duration = Duration::from_millis(10);
+const MAX_RETRY: Duration = Duration::from_secs(1);
+const SCAN_POLL: Duration = Duration::from_millis(2);
 
 #[derive(Default)]
 struct Slots {
     last_attempt: u64,
-    attempts: HashMap<SpaceIdentity, NonZeroU64>,
+    attempts: HashMap<SpaceIdentity, Entry>,
+    pending: HashMap<SpaceIdentity, Admission>,
+    admission_wake: Option<flume::Sender<()>>,
+    executor: Option<Arc<StatsScanExecutor>>,
+    #[cfg(test)]
+    scan_fault: Option<flume::Sender<()>>,
+    #[cfg(test)]
+    publish_gate: Option<(flume::Sender<()>, flume::Receiver<()>)>,
+}
+
+impl Slots {
+    fn next_attempt(&mut self) -> NonZeroU64 {
+        let attempt = self
+            .last_attempt
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .expect("stats attempt identifiers exhausted");
+        self.last_attempt = attempt.get();
+        attempt
+    }
+}
+
+struct Admission {
+    key: SlotKey,
+    identity: ResidentIdentity<LaneJob>,
+    wake: flume::Receiver<()>,
+    withdrawn: tokio::sync::oneshot::Receiver<()>,
+    span: tracing::Span,
+}
+
+struct Entry {
+    attempt: NonZeroU64,
+    wake: flume::Sender<()>,
+    withdraw: tokio::sync::oneshot::Sender<()>,
 }
 
 pub struct StatsRebuildSlots(Mutex<Slots>);
@@ -25,9 +73,56 @@ impl StatsRebuildSlots {
         }))
     }
 
+    pub fn set_executor(&self, executor: Option<Arc<StatsScanExecutor>>) {
+        self.0.lock().executor = executor;
+    }
+
+    pub fn bind(&self, owner: &Arc<SpaceOperations>) {
+        let mut slots = self.0.lock();
+        if slots.admission_wake.is_some() || slots.executor.is_none() {
+            return;
+        }
+        let (notify, wake) = flume::bounded(1);
+        slots.admission_wake = Some(notify);
+        drop(slots);
+        let owner = Arc::downgrade(owner);
+        glommio::spawn_local(dispatch(owner, wake).in_current_span()).detach();
+    }
+
+    pub fn changed(&self, identity: SpaceIdentity) {
+        if let Some(entry) = self.0.lock().attempts.get(&identity) {
+            match entry.wake.try_send(()) {
+                Ok(()) | Err(flume::TrySendError::Full(())) => {}
+                Err(flume::TrySendError::Disconnected(())) => {
+                    tracing::debug!(space_id = %identity.space().0, "stats owner stopped");
+                }
+            }
+        }
+    }
+
+    pub async fn stop(&self) {
+        let executor = {
+            let mut slots = self.0.lock();
+            slots.admission_wake = None;
+            slots.pending.clear();
+            slots.attempts.clear();
+            slots.executor.take()
+        };
+        if let Some(executor) = executor {
+            let span = tracing::Span::current();
+            glommio::executor()
+                .spawn_blocking(move || span.in_scope(|| drop(executor)))
+                .await;
+        }
+    }
+
     #[cfg(test)]
     pub fn attempt(&self, identity: SpaceIdentity) -> Option<NonZeroU64> {
-        self.0.lock().attempts.get(&identity).copied()
+        self.0
+            .lock()
+            .attempts
+            .get(&identity)
+            .map(|entry| entry.attempt)
     }
 
     #[cfg(test)]
@@ -36,19 +131,709 @@ impl StatsRebuildSlots {
     }
 }
 
+#[cfg(test)]
 impl<J: LaneWork> GenerationHooks<J> for StatsRebuildSlots {
     fn admitted(&self, _key: SlotKey, identity: ResidentIdentity<J>) {
         let mut slots = self.0.lock();
-        let attempt = slots
-            .last_attempt
-            .checked_add(1)
-            .and_then(NonZeroU64::new)
-            .expect("stats attempt identifiers exhausted");
-        slots.last_attempt = attempt.get();
-        slots.attempts.insert(identity.space(), attempt);
+        slots.add(identity.space());
     }
 
     fn withdrawn(&self, identity: SpaceIdentity) {
-        self.0.lock().attempts.remove(&identity);
+        self.remove(identity);
+    }
+}
+
+pub struct StatsGenerationHooks(Arc<StatsRebuildSlots>);
+
+impl StatsGenerationHooks {
+    pub fn new(slots: Arc<StatsRebuildSlots>) -> Self {
+        Self(slots)
+    }
+}
+
+impl GenerationHooks<LaneJob> for StatsGenerationHooks {
+    fn admitted(&self, key: SlotKey, identity: ResidentIdentity<LaneJob>) {
+        let mut slots = self.0 .0.lock();
+        let space = identity.space();
+        let (wake, withdrawn) = slots.add(space);
+        if slots.admission_wake.is_none() {
+            return;
+        }
+        slots.pending.insert(
+            space,
+            Admission {
+                key,
+                identity,
+                wake,
+                withdrawn,
+                span: tracing::Span::current(),
+            },
+        );
+        if let Some(notify) = &slots.admission_wake {
+            match notify.try_send(()) {
+                Ok(()) | Err(flume::TrySendError::Full(())) => {}
+                Err(flume::TrySendError::Disconnected(())) => {
+                    tracing::debug!("stats admission dispatcher stopped");
+                }
+            }
+        }
+    }
+
+    fn withdrawn(&self, identity: SpaceIdentity) {
+        self.0.remove(identity);
+    }
+}
+
+impl Slots {
+    fn add(
+        &mut self,
+        identity: SpaceIdentity,
+    ) -> (flume::Receiver<()>, tokio::sync::oneshot::Receiver<()>) {
+        let (notify, wake) = flume::bounded(1);
+        let (withdraw, withdrawn) = tokio::sync::oneshot::channel();
+        let attempt = self.next_attempt();
+        self.attempts.insert(
+            identity,
+            Entry {
+                attempt,
+                wake: notify,
+                withdraw,
+            },
+        );
+        (wake, withdrawn)
+    }
+}
+
+impl StatsRebuildSlots {
+    fn remove(&self, identity: SpaceIdentity) {
+        let mut slots = self.0.lock();
+        slots.pending.remove(&identity);
+        if let Some(entry) = slots.attempts.remove(&identity) {
+            if entry.withdraw.send(()).is_err() {
+                tracing::debug!(space_id = %identity.space().0, "stats withdrawal receiver closed");
+            }
+        }
+    }
+}
+
+async fn dispatch(owner: Weak<SpaceOperations>, wake: flume::Receiver<()>) {
+    while wake.recv_async().await.is_ok() {
+        let Some(operations) = owner.upgrade() else {
+            return;
+        };
+        let pending = std::mem::take(&mut operations.stats.0.lock().pending);
+        drop(operations);
+        for admission in pending.into_values() {
+            let owner = owner.clone();
+            glommio::spawn_local(
+                async move {
+                    futures_lite::future::race(
+                        coordinate(owner, admission.key, admission.identity, admission.wake),
+                        async {
+                            if admission.withdrawn.await.is_err() {
+                                tracing::debug!("stats withdrawal sender closed");
+                            }
+                        },
+                    )
+                    .await;
+                }
+                .instrument(admission.span),
+            )
+            .detach();
+        }
+    }
+}
+
+type StepFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>;
+type RunStep = Box<dyn FnOnce(Arc<Slot<LaneJob>>) -> StepFuture + Send>;
+
+pub struct StatsStep(RunStep);
+
+impl StatsStep {
+    pub async fn run(self, slot: Arc<Slot<LaneJob>>) {
+        (self.0)(slot).await;
+    }
+
+    pub fn refuse(self, refusal: OpError) {
+        tracing::debug!(error = %refusal, "stats continuation refused by lane");
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum AttemptError {
+    #[error("space generation withdrawn")]
+    Withdrawn,
+    #[error(transparent)]
+    Admission(#[from] ContinuationRefusal),
+    #[error("stats continuation ended without an answer")]
+    Unanswered,
+    #[error(transparent)]
+    Rebuild(#[from] StatsRebuildError),
+    #[error(transparent)]
+    Records(#[from] brain_planner::executor::ResidentSpaceRecordsError),
+    #[error(transparent)]
+    ScanSubmit(#[from] crate::machine::StatsScanSubmitError),
+    #[error(transparent)]
+    ScanFailed(#[from] crate::machine::StatsScanFailure),
+    #[error(transparent)]
+    Operation(#[from] OpError),
+}
+
+struct Generation {
+    owner: Weak<SpaceOperations>,
+    key: SlotKey,
+    identity: ResidentIdentity<LaneJob>,
+}
+
+impl Generation {
+    async fn step<T: Send + 'static>(
+        &self,
+        step: impl FnOnce(&Arc<super::PublishedRead>) -> Result<T, AttemptError> + Send + 'static,
+    ) -> Result<T, AttemptError> {
+        let owner = self.owner.upgrade().ok_or(AttemptError::Withdrawn)?;
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let identity = self.identity.space();
+        let work = StatsStep(Box::new(move |slot| {
+            Box::pin(async move {
+                let span = tracing::Span::current();
+                let result = glommio::executor()
+                    .spawn_blocking(move || {
+                        span.in_scope(|| match slot.published() {
+                            Some(published) if published.identity() == identity => step(&published),
+                            _ => Err(AttemptError::Withdrawn),
+                        })
+                    })
+                    .await;
+                if reply.send(result).is_err() {
+                    tracing::debug!("stats continuation receiver closed");
+                }
+            })
+        }));
+        let key = self.key;
+        let running = Arc::clone(&owner);
+        owner.registry.continue_resident(
+            key,
+            &self.identity,
+            LaneJob::Stats(work),
+            move |slot, job| Arc::clone(&running).run_lane_job(key, slot, job),
+        )?;
+        drop(owner);
+        answer.await.map_err(|_| AttemptError::Unanswered)?
+    }
+
+    async fn readiness(&self) -> Result<StatsReconcile, AttemptError> {
+        self.step(|published| {
+            Ok(published
+                .read()
+                .map_err(OpError::from)?
+                .records()
+                .stats_readiness()?)
+        })
+        .await
+    }
+
+    async fn rebuild(&self) -> Result<(), AttemptError> {
+        let owner = self.owner.upgrade().ok_or(AttemptError::Withdrawn)?;
+        let attempt = {
+            let mut slots = owner.stats.0.lock();
+            let attempt = slots.next_attempt();
+            slots
+                .attempts
+                .get_mut(&self.identity.space())
+                .ok_or(AttemptError::Withdrawn)?
+                .attempt = attempt;
+            attempt
+        };
+        drop(owner);
+
+        let mut candidate = self
+            .step(move |published| {
+                let writer = published
+                    .records()
+                    .try_write(published.identity())
+                    .map_err(super::use_refusal)?;
+                Ok(writer.begin_stats_rebuild(attempt)?)
+            })
+            .await?;
+        loop {
+            let (next, cleared) = self
+                .step(move |published| {
+                    let writer = published
+                        .records()
+                        .try_write(published.identity())
+                        .map_err(super::use_refusal)?;
+                    let cleared = writer.clear_stats_rebuild_batch(&mut candidate)?;
+                    Ok((candidate, cleared))
+                })
+                .await?;
+            candidate = next;
+            if cleared {
+                break;
+            }
+            glommio::yield_if_needed().await;
+        }
+
+        let reader: SlotRead = self
+            .step(|published| published.read().map_err(OpError::from).map_err(Into::into))
+            .await?;
+        let scan = candidate.start_scan()?;
+        let owner = self.owner.upgrade().ok_or(AttemptError::Withdrawn)?;
+        let executor = owner
+            .stats
+            .0
+            .lock()
+            .executor
+            .clone()
+            .ok_or(AttemptError::Withdrawn)?;
+        #[cfg(test)]
+        let (fault, gate) = {
+            let mut slots = owner.stats.0.lock();
+            (slots.scan_fault.take(), slots.publish_gate.take())
+        };
+        let scratch_root = owner.stores.catalog().shard_root().to_path_buf();
+        let completion = executor.try_submit(move |grant| {
+            #[cfg(test)]
+            if let Some(fault) = fault {
+                fault.send(()).expect("scan fault observer");
+                return Err(StatsRebuildError::InvalidTemporaryFile);
+            }
+            reader
+                .records()
+                .run_stats_rebuild_scan(scan, scratch_file(&scratch_root)?, grant)
+        })?;
+        drop(executor);
+        drop(owner);
+        let completion = std::pin::pin!(completion);
+        #[cfg(test)]
+        let mut completion = completion;
+        #[cfg(test)]
+        let completed = if let Some((paused, resume)) = gate {
+            // The empty fixture streams only the final publication marker.
+            completion.as_mut().await??;
+            paused.send_async(()).await.expect("publish observer");
+            resume.recv_async().await.expect("publish gate");
+            true
+        } else {
+            false
+        };
+        #[cfg(not(test))]
+        let completed = false;
+
+        // The scan streams through a capacity-one channel. Drain it while
+        // the worker runs so a full channel cannot hold up the rebuild.
+        loop {
+            let (next, progress) = self
+                .step(move |published| {
+                    let writer = published
+                        .records()
+                        .try_write(published.identity())
+                        .map_err(super::use_refusal)?;
+                    let progress = writer.advance_stats_rebuild(&mut candidate)?;
+                    Ok((candidate, progress))
+                })
+                .await?;
+            candidate = next;
+            match progress {
+                StatsRebuildProgress::WaitingForScan => glommio::timer::sleep(SCAN_POLL).await,
+                StatsRebuildProgress::More => glommio::yield_if_needed().await,
+                StatsRebuildProgress::Published => break,
+            }
+        }
+        if !completed {
+            completion.await??;
+        }
+        Ok(())
+    }
+}
+
+async fn coordinate(
+    owner: Weak<SpaceOperations>,
+    key: SlotKey,
+    identity: ResidentIdentity<LaneJob>,
+    wake: flume::Receiver<()>,
+) {
+    let generation = Generation {
+        owner,
+        key,
+        identity,
+    };
+    let space = generation.identity.space().space();
+    let mut backoff = FIRST_RETRY;
+    let mut unavailable = false;
+    loop {
+        let result = match generation.readiness().await {
+            Ok(readiness) if readiness != StatsReconcile::NeedsRebuild => {
+                if wake.recv_async().await.is_err() {
+                    return;
+                }
+                continue;
+            }
+            Ok(_) => {
+                if !unavailable {
+                    tracing::debug!(space_id = %space.0, "space stats need a rebuild");
+                    unavailable = true;
+                }
+                generation.rebuild().await
+            }
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(()) => {
+                tracing::warn!(space_id = %space.0, "space stats rebuilt");
+                unavailable = false;
+                backoff = FIRST_RETRY;
+            }
+            Err(AttemptError::Withdrawn | AttemptError::Admission(ContinuationRefusal::Stale)) => {
+                return
+            }
+            Err(error) => {
+                tracing::debug!(space_id = %space.0, error = %error, "space stats rebuild deferred");
+                glommio::timer::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_RETRY);
+            }
+        }
+    }
+}
+
+fn scratch_file(root: &Path) -> Result<File, StatsRebuildError> {
+    let path = root.join(format!("brain-space-stats-{}", uuid::Uuid::new_v4()));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    std::fs::remove_file(path)?;
+    Ok(file)
+}
+
+#[cfg(test)]
+pub fn test_executor() -> Arc<StatsScanExecutor> {
+    use brain_core::{bounds::MachineBounds, MemoryBudget};
+    let bounds = MachineBounds {
+        stats_rebuild_scans_per_shard: 1,
+        stats_rebuild_scan_cache_bytes_per_store: 1024 * 1024,
+        ..MachineBounds::default()
+    };
+    Arc::new(
+        StatsScanExecutor::new(
+            MemoryBudget::from_sensed(Some(bounds.stats_rebuild_scan_cache_bytes_per_store)),
+            &bounds,
+        )
+        .unwrap(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::path::PathBuf;
+
+    use brain_core::{MemoryId, MemoryKind, RequestId, Salience, SessionId, TrustTier};
+    use brain_metadata::space_stats::{RedbSpaceStats, StatsAnswer, StatsDimension, StatsProvider};
+    use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
+    use brain_metadata::tables::scope::RowScope;
+    use brain_metadata::{MetadataDb, SpacePlacements};
+    use brain_ops::write::{Phase, SpaceEncodeIntent, Write, WriteId};
+    use brain_ops::writer::{channel_wal_sink, WalAppendMessage};
+    use brain_ops::{RedbCommittedWatermark, RequestCaller};
+    use brain_planner::executor::context::NamespaceStores;
+    use brain_storage::wal::Lsn;
+    use brain_storage::{ShardPaths, SpaceGenerationPaths};
+    use redb::ReadableTable;
+
+    use super::*;
+    use crate::shard::space_operations::RegistryBounds;
+    use crate::shard::WalReplyDisposition;
+
+    struct Fixture {
+        _root: tempfile::TempDir,
+        owner: Arc<SpaceOperations>,
+        drain: flume::Receiver<WalAppendMessage>,
+        key: SlotKey,
+        identity: SpaceIdentity,
+        caller: RequestCaller,
+        records: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(executor: Arc<StatsScanExecutor>, seed: bool) -> Self {
+            let (root, keys, caller) = crate::shard::space_operations::published_encode_fixture();
+            let shard_root = root.path().join("0");
+            let shared =
+                Arc::new(MetadataDb::open(ShardPaths::at(&shard_root).metadata_db()).unwrap());
+            let txn = shared.read_txn().unwrap();
+            let namespace =
+                brain_metadata::namespace::namespace_lookup_by_name(&txn, &caller.namespace)
+                    .unwrap()
+                    .unwrap();
+            drop(txn);
+            let key = SlotKey::new(namespace, caller.space_id).unwrap();
+            let stores = NamespaceStores::try_new(shared, &shard_root).unwrap();
+            let paths = stores.catalog().lookup(namespace).unwrap();
+            let control = stores.get(namespace).unwrap();
+            let identity = SpacePlacements::new(control.db(), paths.uuid(), NonZeroU64::MIN)
+                .unwrap()
+                .lookup(key.space())
+                .unwrap()
+                .unwrap()
+                .intent()
+                .identity();
+            let records = SpaceGenerationPaths::new(&shard_root, &paths, identity)
+                .unwrap()
+                .records();
+            if seed {
+                let db = MetadataDb::open(&records).unwrap();
+                let transaction = db.write_txn().unwrap();
+                let mut table = transaction.open_table(MEMORIES_TABLE).unwrap();
+                for slot in [1, 2, 65_537] {
+                    let id = MemoryId::pack(namespace.raw(), slot, 1);
+                    let row = MemoryMetadata::new_active(
+                        id,
+                        namespace,
+                        key.space(),
+                        SessionId::DEFAULT,
+                        slot,
+                        1,
+                        None,
+                        TrustTier::Observed,
+                        MemoryKind::Episodic,
+                        [1; 16],
+                        0.5,
+                        0,
+                        100,
+                    );
+                    table.insert(row.memory_id_bytes, &row).unwrap();
+                    memory_scope_index_put(
+                        &transaction,
+                        namespace.raw(),
+                        key.space().into(),
+                        row.memory_id_bytes,
+                    )
+                    .unwrap();
+                }
+                drop(table);
+                transaction.commit().unwrap();
+            }
+            let (wal, drain) = channel_wal_sink();
+            let machine = brain_core::bounds::active();
+            let owner = SpaceOperations::with_bounds(
+                stores,
+                Some(keys),
+                wal,
+                RedbCommittedWatermark::new(),
+                RegistryBounds::for_shard(machine, machine.requests_per_shard),
+                None,
+                executor,
+            )
+            .unwrap();
+            Self {
+                _root: root,
+                owner: Arc::new(owner),
+                drain,
+                key,
+                identity,
+                caller,
+                records,
+            }
+        }
+
+        fn cardinality(records: &Path, key: SlotKey) -> (StatsAnswer<u64>, u64) {
+            let db = MetadataDb::open(records).unwrap();
+            let read = db.read_txn().unwrap();
+            let scope = RowScope::new(key.namespace(), key.space());
+            const EPISODIC: u8 = 0;
+            let count = RedbSpaceStats::new(&read, scope)
+                .cardinality(StatsDimension::Kind(EPISODIC))
+                .unwrap();
+            let rows = read
+                .open_table(MEMORIES_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .map(|row| row.unwrap().1.value())
+                .filter(|row| {
+                    row.namespace_id == scope.namespace_id
+                        && row.space_id_bytes == scope.space_id_bytes
+                        && row.is_active()
+                        && row.kind == EPISODIC
+                })
+                .count();
+            (count, rows as u64)
+        }
+
+        async fn readiness(&self) -> StatsReconcile {
+            let published = self.owner.published(self.key, None).await.unwrap();
+            let read = published.read().unwrap();
+            drop(published);
+            let span = tracing::Span::current();
+            glommio::executor()
+                .spawn_blocking(move || span.in_scope(|| read.records().stats_readiness()))
+                .await
+                .unwrap()
+        }
+
+        async fn wait_exact(&self) {
+            while self.readiness().await != StatsReconcile::Exact {
+                glommio::timer::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        async fn acknowledge(&self) {
+            let message = self.drain.recv_async().await.unwrap();
+            WalReplyDisposition::for_records(&message.records).complete(
+                &self.owner.watermark,
+                message.reply,
+                Ok(vec![Lsn(1)]),
+            );
+        }
+
+        async fn encode(&self) {
+            let request = RequestId(uuid::Uuid::from_bytes([0x62; 16]));
+            let space = self.key.space();
+            let namespace = self.key.namespace();
+            let write = Write::single(
+                WriteId::from_request(request, space),
+                space,
+                Phase::UpsertMemory {
+                    id: MemoryId::pack(namespace.raw(), 42, 1),
+                    text: "stats worker concurrent write".into(),
+                    vector: Box::new([1.0; brain_core::VECTOR_DIM]),
+                    kind: MemoryKind::Episodic,
+                    salience: Salience::default(),
+                    session_id: SessionId::DEFAULT,
+                    subject: None,
+                    tier: self.caller.trust_tier(),
+                    created_at_unix_nanos: 100,
+                    occurred_at_unix_nanos: None,
+                    arena_slot: 42,
+                    embedding_model_fp: [1; 16],
+                    content_hash: None,
+                    deduplicate: false,
+                },
+            )
+            .with_namespace(namespace)
+            .with_request_hash([0x62; 32]);
+            let intent =
+                SpaceEncodeIntent::new(self.identity, self.owner.stores.catalog(), request, write)
+                    .unwrap();
+            let (receipt, ()) = futures_lite::future::zip(
+                self.owner
+                    .clone()
+                    .persist_encode(self.caller.clone(), intent),
+                self.acknowledge(),
+            )
+            .await;
+            receipt.unwrap();
+        }
+
+        async fn close_and_recount(self, expected: u64) {
+            self.owner.close().await;
+            assert_eq!(
+                Self::cardinality(&self.records, self.key),
+                (StatsAnswer::Exact(expected), expected)
+            );
+        }
+    }
+
+    fn run<F: Future<Output = ()> + 'static>(make: impl FnOnce() -> F + Send + 'static) {
+        glommio::LocalExecutorBuilder::default()
+            .spawn(move || async move {
+                glommio::timer::timeout(Duration::from_secs(10), async move {
+                    make().await;
+                    Ok(())
+                })
+                .await
+                .expect("stats owner timed out");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn stats_rebuild_owner_publish_equals_recount() {
+        run(|| async {
+            let fixture = Fixture::new(test_executor(), true);
+            assert_eq!(
+                Fixture::cardinality(&fixture.records, fixture.key),
+                (StatsAnswer::Unindexed, 3)
+            );
+            fixture.wait_exact().await;
+            fixture.close_and_recount(3).await;
+        });
+    }
+
+    #[test]
+    fn stats_rebuild_owner_transient_failure_retries() {
+        run(|| async {
+            let fixture = Fixture::new(test_executor(), true);
+            let (fail, failed) = flume::bounded(1);
+            fixture.owner.stats.0.lock().scan_fault = Some(fail);
+            assert_eq!(fixture.readiness().await, StatsReconcile::NeedsRebuild);
+            failed.recv_async().await.unwrap();
+            fixture.wait_exact().await;
+            fixture.close_and_recount(3).await;
+        });
+    }
+
+    #[test]
+    fn stats_rebuild_owner_executor_refusal_retries() {
+        run(|| async {
+            let executor = test_executor();
+            let (release, blocked) = flume::bounded(1);
+            let occupied = executor
+                .try_submit(move |_grant| blocked.recv().unwrap())
+                .unwrap();
+            let fixture = Fixture::new(executor.clone(), false);
+            assert_eq!(fixture.readiness().await, StatsReconcile::NeedsRebuild);
+            let first = fixture.owner.stats.attempt(fixture.identity).unwrap();
+            while fixture.owner.stats.attempt(fixture.identity).unwrap().get() < first.get() + 2 {
+                glommio::timer::sleep(Duration::from_millis(5)).await;
+            }
+            fixture.encode().await;
+            assert_eq!(fixture.readiness().await, StatsReconcile::NeedsRebuild);
+            release.send_async(()).await.unwrap();
+            occupied.await.unwrap();
+            drop(executor);
+            fixture.wait_exact().await;
+            fixture.close_and_recount(1).await;
+        });
+    }
+
+    #[test]
+    fn stats_rebuild_owner_retired_during_publish() {
+        run(|| async {
+            let fixture = Fixture::new(test_executor(), false);
+            let (pause, paused) = flume::bounded(1);
+            let (resume, gate) = flume::bounded(1);
+            fixture.owner.stats.0.lock().publish_gate = Some((pause, gate));
+            assert_eq!(fixture.readiness().await, StatsReconcile::NeedsRebuild);
+            paused.recv_async().await.unwrap();
+            assert_eq!(fixture.readiness().await, StatsReconcile::NeedsRebuild);
+            let caller = RequestCaller::from_scope(
+                fixture.key.space(),
+                [7; 16],
+                [8; 16],
+                fixture.caller.namespace.clone(),
+                brain_metadata::api_keys::bits::FULL,
+            );
+            let (deleted, ()) = futures_lite::future::zip(
+                fixture.owner.clone().delete_space(
+                    caller,
+                    brain_protocol::SpaceDeleteRequest {
+                        request_id: [0x63; 16],
+                        act_as: None,
+                    },
+                ),
+                fixture.acknowledge(),
+            )
+            .await;
+            assert!(deleted.unwrap().existed);
+            assert_eq!(fixture.owner.stats.attempt(fixture.identity), None);
+            while !resume.is_disconnected() {
+                glommio::timer::sleep(Duration::from_millis(5)).await;
+            }
+            fixture.owner.close().await;
+        });
     }
 }
