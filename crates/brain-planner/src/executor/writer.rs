@@ -174,6 +174,10 @@ pub enum WriterError {
     InvalidRequest(String),
     #[error("memory index pending capacity: requested {requested}, available {available}")]
     PendingIndexFull { requested: usize, available: usize },
+    #[error(transparent)]
+    StoreAdmission(brain_metadata::db::StoreAdmission),
+    #[error("namespace metadata store could not be opened")]
+    MetadataOpen(#[source] Box<brain_metadata::MetadataDbError>),
     #[error("writer internal error: {0}")]
     Internal(String),
     #[error("metadata transaction could not be committed")]

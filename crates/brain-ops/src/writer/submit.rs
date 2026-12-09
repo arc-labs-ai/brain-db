@@ -42,6 +42,7 @@ use brain_core::{EdgeKindRef, MemoryId, MemoryKind, SessionId, SubjectId, VECTOR
 use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_index::{PendingAdmissionError, PendingMutation};
 use brain_metadata::frame_crypto::FrameCrypto;
+use brain_metadata::MetadataDbError;
 use brain_metadata::{memory_vector_pointer_put, SealedUnder, VectorPointer, VectorPointerOpError};
 use brain_planner::executor::writer::WriteRefusal;
 use brain_planner::WriterError;
@@ -61,6 +62,7 @@ use brain_metadata::tables::idempotency::{
     read_entry, response_kind, IdempotencyEntry, ReadEntryError, IDEMPOTENCY_TABLE,
 };
 
+use super::frame_io::FrameIo;
 use super::wal_map::{phase_to_wal_payload, WalMapError};
 use super::{RealWriterHandle, RedbCommittedWatermark};
 use crate::writer::wal_sink::WalSinkError;
@@ -538,6 +540,8 @@ impl RealWriterHandle {
     /// - [`WriterError::NotFound`] for missing rows.
     /// - [`WriterError::Refused`] when a write violates a domain rule.
     /// - [`WriterError::PendingIndexFull`] when publication must free pending slots.
+    /// - [`WriterError::StoreAdmission`] when the store cannot be admitted.
+    /// - [`WriterError::MetadataOpen`] when opening the admitted store fails.
     /// - [`WriterError::InvalidRequest`] for an invalid LINK weight or a memory
     ///   batch that exceeds total capacity.
     /// - [`WriterError::Internal`] for storage / apply failures (the
@@ -551,6 +555,26 @@ impl RealWriterHandle {
     pub async fn submit(&self, write: Write) -> Result<Arc<WriteAck>, WriterError> {
         let start = Instant::now();
         let metrics = self.writer_metrics().clone();
+
+        let store = match self
+            .stores
+            .admit(write.namespace, |open| async move {
+                match self.frame_io {
+                    FrameIo::Glommio => glommio::executor().spawn_blocking(open).await,
+                    FrameIo::Thread => open(),
+                }
+            })
+            .await
+        {
+            Ok(store) => store,
+            Err(error) => {
+                record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
+                return Err(match error {
+                    MetadataDbError::Admission(cause) => WriterError::StoreAdmission(cause),
+                    other => WriterError::MetadataOpen(Box::new(other)),
+                });
+            }
+        };
 
         // 0a. An out-of-range built-in LINK weight refuses the whole write
         //     before WAL append, leaving no record for recovery.
@@ -576,13 +600,6 @@ impl RealWriterHandle {
         //    WriteId is a conflict — the caller re-used a request_id
         //    with different params. Same hash → cached ack.
         let cache = self.write_idempotency_cache();
-        let store = match self.store_for(write.namespace) {
-            Ok(store) => store,
-            Err(e) => {
-                record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
-                return Err(WriterError::Internal(format!("namespace store: {e:?}")));
-            }
-        };
         if let Some(cause) = store.legacy_write_fault() {
             record_phase_outcomes(&metrics, &write, SubmitOutcome::Err, start.elapsed());
             return Err(WriterError::MetadataReopenRequired(cause));
@@ -921,9 +938,11 @@ impl RealWriterHandle {
                 execute_hnsw_side_effects(statement_question_index.as_deref(), &store, &write);
             }
             drop(frame_write);
-            Ok((write, durable_ack, lifecycle))
+            Ok((write, durable_ack, lifecycle, store))
         };
-        let (write, mut durable_ack, _lifecycle) = match purge_admission.zip(purge_phase_tags) {
+        let (write, mut durable_ack, _lifecycle, store) = match purge_admission
+            .zip(purge_phase_tags)
+        {
             Some((admission, phase_tags)) => admission.run(apply).await.map_err(|error| {
                 let duration = start.elapsed();
                 for tag in phase_tags {
@@ -1067,9 +1086,8 @@ impl RealWriterHandle {
         let lexical_changes = crate::index::text_indexer::LexicalChange::of_write(&write);
         if !lexical_changes.is_empty() {
             let started = Instant::now();
-            let records = self.store_for(write.namespace).ok();
             self.lexical
-                .publish_all(lexical_changes, records.as_deref())
+                .publish_all(lexical_changes, Some(&store))
                 .await;
             metrics
                 .stages()
@@ -1864,7 +1882,6 @@ mod tests {
     use crate::write::{
         EvidenceRefPhase, Phase, PhaseAck, SupersedeReplacement, TombstoneTarget, Write, WriteId,
     };
-    use crate::writer::frame_io::FrameIo;
     use crate::writer::RealWriterHandle;
     use brain_core::{
         EdgeKind, EdgeKindRef, EvidenceEntry, ExtractorId, MemoryId, MemoryKind, NodeRef,
@@ -1907,6 +1924,170 @@ mod tests {
             SharedHnsw::new_with_pending_capacity(IndexParams::default_v1(), capacity).unwrap();
         let writer = RealWriterHandle::for_tests(metadata, hnsw_writer);
         (dir, writer, shared)
+    }
+
+    #[test]
+    fn writer_cold_open_runs_off_reactor() {
+        use brain_planner::executor::context::{
+            FixtureKeySources, NamespaceKeyError, NamespaceKeySources, NamespaceKeys,
+            NamespaceStores,
+        };
+        use std::sync::{mpsc, Mutex};
+        use std::thread::{self, ThreadId};
+        use std::time::Duration;
+        use tracing::Instrument;
+
+        struct ObserveOpen {
+            thread: Arc<Mutex<Option<ThreadId>>>,
+            timer_tick: Mutex<mpsc::Receiver<()>>,
+            tick_during_open: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl NamespaceKeySources for ObserveOpen {
+            fn key_sources(
+                &self,
+                paths: &brain_storage::NamespacePaths,
+            ) -> Result<NamespaceKeys, NamespaceKeyError> {
+                *self.thread.lock().unwrap() = Some(thread::current().id());
+                let ticked = self
+                    .timer_tick
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2))
+                    .is_ok();
+                self.tick_during_open
+                    .store(ticked, std::sync::atomic::Ordering::Relaxed);
+                FixtureKeySources.key_sources(paths)
+            }
+        }
+
+        crate::test_support::run_in_glommio(|| async {
+            let dir = TempDir::new().unwrap();
+            let metadata = Arc::new(MetadataDb::open(dir.path().join("meta.redb")).unwrap());
+            let (namespace, _) = crate::test_support::two_namespaces(&metadata);
+            let reactor = thread::current().id();
+            let open_thread = Arc::new(Mutex::new(None));
+            let tick_during_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (tick, timer_tick) = mpsc::channel();
+            let stores = NamespaceStores::new(metadata, dir.path().to_path_buf()).with_key_sources(
+                Arc::new(ObserveOpen {
+                    thread: open_thread.clone(),
+                    timer_tick: Mutex::new(timer_tick),
+                    tick_during_open: tick_during_open.clone(),
+                }),
+            );
+            let (_, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+            let writer = RealWriterHandle::new(stores, hnsw_writer).with_glommio_frame_io();
+
+            let observed = open_thread.clone();
+            let timer = glommio::spawn_local(
+                async move {
+                    loop {
+                        glommio::timer::sleep(Duration::from_millis(1)).await;
+                        if observed.lock().unwrap().is_some() {
+                            break;
+                        }
+                    }
+                    tick.send(()).unwrap();
+                }
+                .in_current_span(),
+            );
+            let write = Write::single(
+                WriteId::new(),
+                SpaceId::new(),
+                Phase::SpaceCreate {
+                    created_at_unix_nanos: 1_700_000_000_000_000_000,
+                    space_string: String::new(),
+                    metadata: None,
+                },
+            )
+            .with_namespace(namespace);
+            let result = writer.submit(write).await;
+            assert!(
+                open_thread.lock().unwrap().is_some(),
+                "key source was never opened"
+            );
+            timer.await;
+            assert_ne!(*open_thread.lock().unwrap(), Some(reactor));
+            assert!(tick_during_open.load(std::sync::atomic::Ordering::Relaxed));
+            assert!(matches!(
+                result.unwrap().single_phase(),
+                PhaseAck::SpaceCreated { created: true }
+            ));
+        });
+    }
+
+    #[test]
+    fn writer_store_admission_refused_before_wal() {
+        use crate::writer::wal_sink::RecordingWalSink;
+        use brain_core::{bounds::MachineBounds, MemoryBudget};
+        use brain_metadata::db::StoreAdmission;
+        use brain_planner::executor::context::{
+            FixtureKeySources, NamespaceStorePartition, NamespaceStores,
+        };
+
+        crate::test_support::run_in_glommio(|| async {
+            let dir = TempDir::new().unwrap();
+            let metadata = Arc::new(MetadataDb::open(dir.path().join("meta.redb")).unwrap());
+            let (namespace, other) = crate::test_support::two_namespaces(&metadata);
+            let bounds = MachineBounds {
+                open_namespace_stores_per_shard: 1,
+                ..MachineBounds::default()
+            };
+            let partition = NamespaceStorePartition::new(MemoryBudget::from_sensed(None), &bounds);
+            let stores = NamespaceStores::new(metadata, dir.path().to_path_buf())
+                .with_admission(partition)
+                .with_key_sources(Arc::new(FixtureKeySources));
+            let occupied = stores.get(other).unwrap();
+            let paths = stores.namespace_paths(namespace).unwrap();
+            brain_storage::ensure_namespace_dirs_at(&paths).unwrap();
+            let blocked = paths.metadata_db();
+            std::fs::create_dir(&blocked).unwrap();
+
+            let (_, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
+            let sink = Arc::new(RecordingWalSink::new());
+            let writer = RealWriterHandle::new(stores, hnsw_writer)
+                .with_glommio_frame_io()
+                .with_wal_sink(sink.clone());
+            let write = Write::single(WriteId::new(), SpaceId::new(), upsert_phase(1))
+                .with_namespace(namespace);
+            let write_key = write.write_id.to_bytes();
+            let wal_count = sink.len();
+            let watermark = writer.redb_committed_watermark().load();
+
+            let error = writer
+                .submit(write.clone())
+                .await
+                .expect_err("namespace store capacity is saturated");
+            assert!(
+                matches!(error, WriterError::StoreAdmission(StoreAdmission::Saturated { capacity }) if capacity.get() == 1),
+                "{error:?}"
+            );
+            assert_eq!(sink.len(), wal_count);
+            assert_eq!(writer.redb_committed_watermark().load(), watermark);
+            drop(occupied);
+
+            let error = writer
+                .submit(write)
+                .await
+                .expect_err("namespace database is blocked");
+            assert!(matches!(error, WriterError::MetadataOpen(_)), "{error:?}");
+            assert_eq!(sink.len(), wal_count);
+            assert_eq!(writer.redb_committed_watermark().load(), watermark);
+
+            std::fs::remove_dir(blocked).unwrap();
+            let store = writer
+                .stores
+                .admit(namespace, |open| async move {
+                    glommio::executor().spawn_blocking(open).await
+                })
+                .await
+                .unwrap();
+            assert!(!memory_row_present(&store, MemoryId::pack(0, 1, 0)));
+            assert!(read_entry(&store.read_txn().unwrap(), write_key)
+                .unwrap()
+                .is_none());
+        });
     }
 
     fn frame_paths(writer: &RealWriterHandle, space: SpaceId) -> SpacePaths {

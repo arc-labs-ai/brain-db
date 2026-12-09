@@ -528,11 +528,13 @@ impl OpError {
                 ExecError::WriterFailed(WriterError::InvalidRequest(_)) => {
                     ErrorCode::InvalidRequest
                 }
-                ExecError::WriterFailed(WriterError::PendingIndexFull { .. }) => {
-                    ErrorCode::Overloaded
-                }
+                ExecError::StoreAdmission(_)
+                | ExecError::WriterFailed(
+                    WriterError::PendingIndexFull { .. } | WriterError::StoreAdmission(_),
+                ) => ErrorCode::Overloaded,
                 ExecError::WriterFailed(
                     WriterError::Internal(_)
+                    | WriterError::MetadataOpen(_)
                     | WriterError::MetadataCommit(_)
                     | WriterError::IdempotencyLookup(_),
                 ) => ErrorCode::InternalError,
@@ -564,6 +566,7 @@ impl OpError {
                 "space write backpressure: cause {}, retry_after_ms {retry_after_ms}",
                 cause.as_str()
             )),
+            Self::ExecError(ExecError::StoreAdmission(cause)) => Some(cause.to_string()),
             Self::ExecError(ExecError::WriterFailed(writer)) => writer_server_detail(writer),
             Self::InvalidRequest(_)
             | Self::SpaceRequired
@@ -606,6 +609,8 @@ impl OpError {
 fn writer_server_detail(error: &WriterError) -> Option<String> {
     match error {
         WriterError::StorageFaulted { detail } => Some(detail.clone()),
+        WriterError::StoreAdmission(cause) => Some(cause.to_string()),
+        WriterError::MetadataOpen(source) => Some(source.to_string()),
         WriterError::MetadataCommit(source) => Some(source.to_string()),
         WriterError::IdempotencyLookup(source) => Some(source.to_string()),
         WriterError::MetadataReopenRequired(source) => Some(source.to_string()),
@@ -756,6 +761,56 @@ mod tests {
 
         assert_eq!(executor_error.error_code(), ErrorCode::Overloaded);
         assert_eq!(handler_error.error_code(), ErrorCode::Overloaded);
+    }
+
+    #[test]
+    fn store_admission_refusal_is_typed_on_the_wire() {
+        use brain_core::{CacheConsumer, MemoryBudget};
+        use brain_metadata::{db::StoreAdmission, MetadataDbError};
+        use std::num::NonZeroUsize;
+
+        type AdmissionCase = (fn() -> StoreAdmission, &'static str);
+        let cases: [AdmissionCase; 2] = [
+            (
+                || StoreAdmission::Saturated {
+                    capacity: NonZeroUsize::new(17).unwrap(),
+                },
+                "namespace store capacity of 17 is saturated",
+            ),
+            (
+                || {
+                    let budget = MemoryBudget::from_sensed(Some(23));
+                    StoreAdmission::Budget(
+                        budget
+                            .reserve(CacheConsumer::AidsPageCaches, 41)
+                            .unwrap_err(),
+                    )
+                },
+                "aids_page_caches asked for 41 bytes and the memory budget has 23 left",
+            ),
+        ];
+        for (cause, detail) in cases {
+            let metadata = || MetadataDbError::Admission(cause());
+            let exec = ExecError::from(metadata());
+            assert!(matches!(exec, ExecError::StoreAdmission(_)));
+            for error in [
+                OpError::from(exec),
+                OpError::from(metadata()),
+                OpError::from(ExecError::WriterFailed(
+                    WriterError::StoreAdmission(cause()),
+                )),
+            ] {
+                assert_eq!(error.error_code(), ErrorCode::Overloaded);
+                assert_eq!(error.retry_after_ms(), Some(1000));
+                assert_eq!(error.server_detail().as_deref(), Some(detail));
+            }
+        }
+        let protocol = brain_protocol::ErrorCode::Overloaded;
+        assert_eq!(
+            protocol.category(),
+            brain_protocol::ErrorCategory::Unavailable
+        );
+        assert!(protocol.category().is_retryable());
     }
 
     /// A full or draining generation answers Overloaded, which the wire
@@ -1271,14 +1326,15 @@ impl From<ExactRecallLoweringError> for OpError {
     }
 }
 
-/// A namespace's store failing to open becomes
-/// [`OpError::NamespaceStorageUnavailable`]. There is deliberately no path that
-/// substitutes another namespace's store, so this is the only way the condition
-/// can reach a caller.
 impl From<brain_metadata::MetadataDbError> for OpError {
     fn from(error: brain_metadata::MetadataDbError) -> Self {
-        Self::NamespaceStorageUnavailable {
-            detail: error.to_string(),
+        match error {
+            admission @ brain_metadata::MetadataDbError::Admission(_) => {
+                Self::from(ExecError::from(admission))
+            }
+            other => Self::NamespaceStorageUnavailable {
+                detail: other.to_string(),
+            },
         }
     }
 }

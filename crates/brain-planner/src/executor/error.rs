@@ -8,6 +8,7 @@
 //! handlers wrap it here.
 
 use brain_embed::EmbedError;
+use brain_metadata::{db::StoreAdmission, MetadataDbError};
 use thiserror::Error;
 
 use super::writer::WriterError;
@@ -30,6 +31,9 @@ pub enum ExecError {
     /// large and we don't yet need to discriminate at the executor.
     #[error("metadata read failed: {0}")]
     MetadataReadFailed(String),
+
+    #[error(transparent)]
+    StoreAdmission(StoreAdmission),
 
     /// HNSW returned a `MemoryId` not present in the metadata store —
     /// indicates a desync between the two. Surfaced loudly so it
@@ -80,12 +84,12 @@ pub enum ExecError {
     WriterFailed(#[from] WriterError),
 }
 
-/// A namespace's store failing to open is a metadata access failure. It is
-/// never answered with another namespace's store, so this is the only way the
-/// condition can reach a caller.
-impl From<brain_metadata::MetadataDbError> for ExecError {
-    fn from(error: brain_metadata::MetadataDbError) -> Self {
-        Self::MetadataReadFailed(error.to_string())
+impl From<MetadataDbError> for ExecError {
+    fn from(error: MetadataDbError) -> Self {
+        match error {
+            MetadataDbError::Admission(cause) => Self::StoreAdmission(cause),
+            other => Self::MetadataReadFailed(other.to_string()),
+        }
     }
 }
 
