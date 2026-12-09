@@ -24,6 +24,15 @@ const FIRST_RETRY: Duration = Duration::from_millis(10);
 const MAX_RETRY: Duration = Duration::from_secs(1);
 const SCAN_POLL: Duration = Duration::from_millis(2);
 
+#[cfg(test)]
+type RebuildGate = (flume::Sender<()>, flume::Receiver<()>);
+
+#[cfg(test)]
+struct ScanGate {
+    pause: RebuildGate,
+    stale: flume::Sender<bool>,
+}
+
 #[derive(Default)]
 struct Slots {
     last_attempt: u64,
@@ -34,7 +43,9 @@ struct Slots {
     #[cfg(test)]
     scan_fault: Option<flume::Sender<()>>,
     #[cfg(test)]
-    publish_gate: Option<(flume::Sender<()>, flume::Receiver<()>)>,
+    scan_gate: Option<ScanGate>,
+    #[cfg(test)]
+    publish_gate: Option<RebuildGate>,
 }
 
 impl Slots {
@@ -386,9 +397,13 @@ impl Generation {
             .clone()
             .ok_or(AttemptError::Withdrawn)?;
         #[cfg(test)]
-        let (fault, gate) = {
+        let (fault, scan_gate, gate) = {
             let mut slots = owner.stats.0.lock();
-            (slots.scan_fault.take(), slots.publish_gate.take())
+            (
+                slots.scan_fault.take(),
+                slots.scan_gate.take(),
+                slots.publish_gate.take(),
+            )
         };
         let scratch_root = owner.stores.catalog().shard_root().to_path_buf();
         let completion = executor.try_submit(move |grant| {
@@ -397,9 +412,23 @@ impl Generation {
                 fault.send(()).expect("scan fault observer");
                 return Err(StatsRebuildError::InvalidTemporaryFile);
             }
-            reader
-                .records()
-                .run_stats_rebuild_scan(scan, scratch_file(&scratch_root)?, grant)
+            let scan = || {
+                reader
+                    .records()
+                    .run_stats_rebuild_scan(scan, scratch_file(&scratch_root)?, grant)
+            };
+            #[cfg(test)]
+            if let Some(gate) = scan_gate {
+                let (paused, resume) = gate.pause;
+                paused.send(()).expect("scan observer");
+                resume.recv().map_err(|_| StatsRebuildError::Disconnected)?;
+                let result = scan();
+                gate.stale
+                    .send(matches!(&result, Err(StatsRebuildError::Stale)))
+                    .expect("scan outcome observer");
+                return result;
+            }
+            scan()
         })?;
         drop(executor);
         drop(owner);
@@ -555,6 +584,12 @@ mod tests {
         records: PathBuf,
     }
 
+    struct ParkedScan {
+        paused: flume::Receiver<()>,
+        resume: flume::Sender<()>,
+        rejected: flume::Receiver<bool>,
+    }
+
     impl Fixture {
         fn new(executor: Arc<StatsScanExecutor>, seed: bool) -> Self {
             let (root, keys, caller) = crate::shard::space_operations::published_encode_fixture();
@@ -641,8 +676,15 @@ mod tests {
             let db = MetadataDb::open(records).unwrap();
             let read = db.read_txn().unwrap();
             let scope = RowScope::new(key.namespace(), key.space());
+            Self::snapshot_cardinality(&read, scope)
+        }
+
+        fn snapshot_cardinality(
+            read: &redb::ReadTransaction,
+            scope: RowScope,
+        ) -> (StatsAnswer<u64>, u64) {
             const EPISODIC: u8 = 0;
-            let count = RedbSpaceStats::new(&read, scope)
+            let count = RedbSpaceStats::new(read, scope)
                 .cardinality(StatsDimension::Kind(EPISODIC))
                 .unwrap();
             let rows = read
@@ -659,6 +701,54 @@ mod tests {
                 })
                 .count();
             (count, rows as u64)
+        }
+
+        async fn reader(&self) -> SlotRead {
+            self.owner
+                .published(self.key, None)
+                .await
+                .unwrap()
+                .read()
+                .unwrap()
+        }
+
+        async fn read_cardinality(reader: Arc<SlotRead>) -> (StatsAnswer<u64>, u64) {
+            let span = tracing::Span::current();
+            glommio::executor()
+                .spawn_blocking(move || {
+                    span.in_scope(|| {
+                        reader
+                            .records()
+                            .with_scoped_snapshot(
+                                |error| error,
+                                |txn, scope| Ok(Self::snapshot_cardinality(txn, scope)),
+                            )
+                            .unwrap()
+                    })
+                })
+                .await
+        }
+
+        fn park_scan(&self) -> ParkedScan {
+            let (pause, paused) = flume::bounded(1);
+            let (resume, gate) = flume::bounded(1);
+            let (stale, rejected) = flume::bounded(1);
+            assert!(self
+                .owner
+                .stats
+                .0
+                .lock()
+                .scan_gate
+                .replace(ScanGate {
+                    pause: (pause, gate),
+                    stale,
+                })
+                .is_none());
+            ParkedScan {
+                paused,
+                resume,
+                rejected,
+            }
         }
 
         async fn readiness(&self) -> StatsReconcile {
@@ -678,24 +768,24 @@ mod tests {
             }
         }
 
-        async fn acknowledge(&self) {
+        async fn acknowledge(&self, lsn: u64) {
             let message = self.drain.recv_async().await.unwrap();
             WalReplyDisposition::for_records(&message.records).complete(
                 &self.owner.watermark,
                 message.reply,
-                Ok(vec![Lsn(1)]),
+                Ok(vec![Lsn(lsn)]),
             );
         }
 
-        async fn encode(&self) {
-            let request = RequestId(uuid::Uuid::from_bytes([0x62; 16]));
+        async fn encode(&self, slot: u64) {
+            let request = RequestId(uuid::Uuid::from_u128(u128::from(slot)));
             let space = self.key.space();
             let namespace = self.key.namespace();
             let write = Write::single(
                 WriteId::from_request(request, space),
                 space,
                 Phase::UpsertMemory {
-                    id: MemoryId::pack(namespace.raw(), 42, 1),
+                    id: MemoryId::pack(namespace.raw(), slot, 1),
                     text: "stats worker concurrent write".into(),
                     vector: Box::new([1.0; brain_core::VECTOR_DIM]),
                     kind: MemoryKind::Episodic,
@@ -705,14 +795,14 @@ mod tests {
                     tier: self.caller.trust_tier(),
                     created_at_unix_nanos: 100,
                     occurred_at_unix_nanos: None,
-                    arena_slot: 42,
+                    arena_slot: slot,
                     embedding_model_fp: [1; 16],
                     content_hash: None,
                     deduplicate: false,
                 },
             )
             .with_namespace(namespace)
-            .with_request_hash([0x62; 32]);
+            .with_request_hash(*blake3::hash(request.0.as_bytes()).as_bytes());
             let intent =
                 SpaceEncodeIntent::new(self.identity, self.owner.stores.catalog(), request, write)
                     .unwrap();
@@ -720,7 +810,7 @@ mod tests {
                 self.owner
                     .clone()
                     .persist_encode(self.caller.clone(), intent),
-                self.acknowledge(),
+                self.acknowledge(slot),
             )
             .await;
             receipt.unwrap();
@@ -736,9 +826,16 @@ mod tests {
     }
 
     fn run<F: Future<Output = ()> + 'static>(make: impl FnOnce() -> F + Send + 'static) {
+        run_with_timeout(Duration::from_secs(10), make);
+    }
+
+    fn run_with_timeout<F: Future<Output = ()> + 'static>(
+        timeout: Duration,
+        make: impl FnOnce() -> F + Send + 'static,
+    ) {
         glommio::LocalExecutorBuilder::default()
             .spawn(move || async move {
-                glommio::timer::timeout(Duration::from_secs(10), async move {
+                glommio::timer::timeout(timeout, async move {
                     make().await;
                     Ok(())
                 })
@@ -790,7 +887,7 @@ mod tests {
             while fixture.owner.stats.attempt(fixture.identity).unwrap().get() < first.get() + 2 {
                 glommio::timer::sleep(Duration::from_millis(5)).await;
             }
-            fixture.encode().await;
+            fixture.encode(42).await;
             assert_eq!(fixture.readiness().await, StatsReconcile::NeedsRebuild);
             release.send_async(()).await.unwrap();
             occupied.await.unwrap();
@@ -801,7 +898,116 @@ mod tests {
     }
 
     #[test]
-    fn stats_rebuild_owner_retired_during_publish() {
+    fn stats_rebuild_progress_paused_scan() {
+        run(|| async {
+            let fixture = Fixture::new(test_executor(), false);
+            let scan = fixture.park_scan();
+            let reader = Arc::new(fixture.reader().await);
+            scan.paused.recv_async().await.unwrap();
+            fixture.encode(1).await;
+            assert_eq!(
+                Fixture::read_cardinality(reader).await,
+                (StatsAnswer::Unindexed, 1)
+            );
+            scan.resume.send_async(()).await.unwrap();
+            assert!(!scan.rejected.recv_async().await.unwrap());
+            fixture.wait_exact().await;
+            fixture.close_and_recount(1).await;
+        });
+    }
+
+    #[test]
+    fn stats_rebuild_progress_overflow_retries() {
+        run_with_timeout(Duration::from_secs(180), || async {
+            const JOURNAL_LIMIT: u64 = 4_096;
+            let fixture = Fixture::new(test_executor(), false);
+            let scan = fixture.park_scan();
+            let reader = Arc::new(fixture.reader().await);
+            scan.paused.recv_async().await.unwrap();
+            let first = fixture.owner.stats.attempt(fixture.identity).unwrap();
+            for slot in 1..=JOURNAL_LIMIT + 2 {
+                fixture.encode(slot).await;
+            }
+            let expected = (StatsAnswer::Unindexed, JOURNAL_LIMIT + 2);
+            assert_eq!(Fixture::read_cardinality(reader.clone()).await, expected);
+
+            let retry = fixture.park_scan();
+            scan.resume.send_async(()).await.unwrap();
+            assert!(scan.rejected.recv_async().await.unwrap());
+            glommio::timer::timeout(Duration::from_secs(10), async {
+                retry.paused.recv_async().await.unwrap();
+                Ok(())
+            })
+            .await
+            .expect("overflowed scan did not retry");
+            assert!(fixture.owner.stats.attempt(fixture.identity).unwrap() > first);
+            assert_eq!(Fixture::read_cardinality(reader).await, expected);
+            retry.resume.send_async(()).await.unwrap();
+            assert!(!retry.rejected.recv_async().await.unwrap());
+            fixture.wait_exact().await;
+            fixture.close_and_recount(JOURNAL_LIMIT + 2).await;
+        });
+    }
+
+    async fn assert_retired(
+        fixture: Fixture,
+        resume: flume::Sender<()>,
+        scan_rejected: Option<flume::Receiver<bool>>,
+    ) {
+        let reader = Arc::new(fixture.reader().await);
+        let caller = RequestCaller::from_scope(
+            fixture.key.space(),
+            [7; 16],
+            [8; 16],
+            fixture.caller.namespace.clone(),
+            brain_metadata::api_keys::bits::FULL,
+        );
+        let (deleted, ()) = futures_lite::future::zip(
+            fixture.owner.clone().delete_space(
+                caller,
+                brain_protocol::SpaceDeleteRequest {
+                    request_id: [0x63; 16],
+                    act_as: None,
+                },
+            ),
+            async {
+                fixture.acknowledge(1).await;
+                while fixture.owner.stats.attempt(fixture.identity).is_some() {
+                    glommio::timer::sleep(Duration::from_millis(5)).await;
+                }
+                if let Some(rejected) = scan_rejected {
+                    resume.send_async(()).await.unwrap();
+                    assert!(rejected.recv_async().await.unwrap());
+                } else {
+                    while !resume.is_disconnected() {
+                        glommio::timer::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+                assert_eq!(
+                    Fixture::read_cardinality(reader).await,
+                    (StatsAnswer::Unindexed, 0)
+                );
+            },
+        )
+        .await;
+        assert!(deleted.unwrap().existed);
+        assert!(!fixture.records.exists());
+        fixture.owner.close().await;
+    }
+
+    #[test]
+    fn stats_rebuild_progress_retired_during_scan() {
+        run(|| async {
+            let fixture = Fixture::new(test_executor(), false);
+            let scan = fixture.park_scan();
+            assert_eq!(fixture.readiness().await, StatsReconcile::NeedsRebuild);
+            scan.paused.recv_async().await.unwrap();
+            assert_retired(fixture, scan.resume, Some(scan.rejected)).await;
+        });
+    }
+
+    #[test]
+    fn stats_rebuild_progress_retired_during_publish() {
         run(|| async {
             let fixture = Fixture::new(test_executor(), false);
             let (pause, paused) = flume::bounded(1);
@@ -809,31 +1015,7 @@ mod tests {
             fixture.owner.stats.0.lock().publish_gate = Some((pause, gate));
             assert_eq!(fixture.readiness().await, StatsReconcile::NeedsRebuild);
             paused.recv_async().await.unwrap();
-            assert_eq!(fixture.readiness().await, StatsReconcile::NeedsRebuild);
-            let caller = RequestCaller::from_scope(
-                fixture.key.space(),
-                [7; 16],
-                [8; 16],
-                fixture.caller.namespace.clone(),
-                brain_metadata::api_keys::bits::FULL,
-            );
-            let (deleted, ()) = futures_lite::future::zip(
-                fixture.owner.clone().delete_space(
-                    caller,
-                    brain_protocol::SpaceDeleteRequest {
-                        request_id: [0x63; 16],
-                        act_as: None,
-                    },
-                ),
-                fixture.acknowledge(),
-            )
-            .await;
-            assert!(deleted.unwrap().existed);
-            assert_eq!(fixture.owner.stats.attempt(fixture.identity), None);
-            while !resume.is_disconnected() {
-                glommio::timer::sleep(Duration::from_millis(5)).await;
-            }
-            fixture.owner.close().await;
+            assert_retired(fixture, resume, None).await;
         });
     }
 }
