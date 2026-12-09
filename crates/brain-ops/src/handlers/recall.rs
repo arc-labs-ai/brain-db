@@ -95,7 +95,7 @@ use brain_planner::resolution::{
 
 use crate::context::OpsContext;
 use crate::error::OpError;
-use crate::handlers::graph_enrichment::fetch_enrichment_for;
+use crate::graph_enrichment::fetch_enrichment_for;
 use crate::handlers::limits;
 use crate::metrics::{QueryOutcome, RetrieverKind};
 use crate::txn::BufferedEncode;
@@ -686,13 +686,16 @@ impl ResidentRecall {
         let plan = planned.plan();
         let identity = plan.scope().identity();
         let req = self.request;
+        let now = crate::clock::now_unix_nanos();
         let mut inputs = ExactRecallInputs::new(
             &req.cue_text,
             self.query_vector
                 .as_ref()
                 .map(|(model, vector)| (*model, vector)),
             req.confidence_threshold,
-        );
+        )
+        .read_at(now)
+        .with_salience_floor(req.salience_floor);
         if let Some(txn) = txn_context {
             crate::state::txn_lens::attach_recall_overlay(
                 &txn.store,
@@ -707,15 +710,13 @@ impl ResidentRecall {
                 deadline.clone(),
                 inputs,
                 |row| {
-                    row.salience >= req.salience_floor
-                        && passes_age_bound(
-                            req.age_bound_unix_nanos,
-                            row.occurred_at_unix_nanos,
-                            row.created_at_unix_nanos,
-                        )
-                        && req
-                            .as_of_record_time_unix_nanos
-                            .is_none_or(|at| row.created_at_unix_nanos <= at)
+                    passes_age_bound(
+                        req.age_bound_unix_nanos,
+                        row.occurred_at_unix_nanos,
+                        row.created_at_unix_nanos,
+                    ) && req
+                        .as_of_record_time_unix_nanos
+                        .is_none_or(|at| row.created_at_unix_nanos <= at)
                         && req
                             .session_filter
                             .as_ref()
@@ -734,6 +735,7 @@ impl ResidentRecall {
         let mut ids = Vec::with_capacity(matches.len());
         let mut memories = Vec::with_capacity(matches.len());
         for hit in matches {
+            let weight = hit.weight();
             let (row, text, ranking, edges) = hit.into_parts();
             let kind = row
                 .kind()
@@ -749,7 +751,7 @@ impl ResidentRecall {
                 text,
                 similarity_score: similarity,
                 confidence: similarity,
-                salience: row.salience,
+                salience: weight.salience_now(),
                 kind: kind.into(),
                 space_id: row.space_id_bytes,
                 session_id: row.session_id,
@@ -776,16 +778,15 @@ impl ResidentRecall {
                 fused_score: ranking.fused_score as f32,
                 rerank_score: None,
                 salience_initial: row.salience_initial,
-                access_count: row.access_count,
+                access_count: weight.usage().recalled,
                 lsn: row.encoded_at_lsn,
-                flags: row.flags,
+                flags: stale_evidence_flag(row.flags, weight.is_stale()),
                 consolidated_at_unix_nanos: row.consolidated_at_unix_nanos,
                 occurred_at_unix_nanos: row.occurred_at_unix_nanos,
                 edges_out_count: row.edges_out_count,
                 edges_in_count: row.edges_in_count,
             });
         }
-        let now = crate::clock::now_unix_nanos();
         let answer = match (&self.claim, &claim_outcome) {
             (Some(claim), Some(outcome)) => {
                 if let Some(lane) = metrics.as_ref().and_then(ExactRecallMetrics::claim) {
@@ -829,6 +830,17 @@ impl ResidentRecall {
         }
         deadline.check().map_err(OpError::RecallInterrupted)?;
         Ok(frame)
+    }
+}
+
+/// The wire flags of a recalled memory: its stored flags, with `STALE` set
+/// exactly when every claim it evidences was withdrawn by an operation.
+fn stale_evidence_flag(stored: u32, stale: bool) -> u32 {
+    use brain_metadata::tables::memory::flags::STALE;
+    if stale {
+        stored | STALE
+    } else {
+        stored & !STALE
     }
 }
 
@@ -2082,7 +2094,7 @@ async fn retrieve_memories(
     // opt-in knob for full per-stage observability, so the caller that asked
     // for a `RecallTrace` at all is the same caller who wants the per-item
     // detail inside it. The fast (untraced) default pays nothing extra.
-    let (result, space_reads) = crate::index::read_trace::capture(
+    let (result, space_reads) = crate::read_capture::capture(
         req.trace,
         retrieval_execute(&plan, &planner_req, true, req.trace, &exec_ctx),
     )
@@ -6666,5 +6678,18 @@ pub mod tests {
         assert!(pending_clears_confidence(0.5, 0.5));
         // Zero threshold admits everything (committed leaves confidence_min unset).
         assert!(pending_clears_confidence(0.0, 0.0));
+    }
+}
+
+#[cfg(test)]
+mod stale_flag_tests {
+    use super::stale_evidence_flag;
+    use brain_metadata::tables::memory::flags::{ACTIVE, STALE};
+
+    #[test]
+    fn the_stale_flag_is_the_read_time_verdict() {
+        assert_eq!(stale_evidence_flag(ACTIVE, true), ACTIVE | STALE);
+        assert_eq!(stale_evidence_flag(ACTIVE | STALE, false), ACTIVE);
+        assert_eq!(stale_evidence_flag(ACTIVE, false), ACTIVE);
     }
 }

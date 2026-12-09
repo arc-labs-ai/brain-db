@@ -19,7 +19,7 @@ use crate::writer::RealWriterHandle;
 /// The failure is an internal invariant break, not a client error: a request
 /// only reaches a unified-path handler when the executor was built with the
 /// real writer, so a stand-in writer here means the process was wired wrong.
-pub(super) fn real_writer_handle(ctx: &OpsContext) -> Result<&RealWriterHandle, OpError> {
+pub fn real_writer_handle(ctx: &OpsContext) -> Result<&RealWriterHandle, OpError> {
     ctx.executor
         .writer
         .as_any()

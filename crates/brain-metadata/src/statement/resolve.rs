@@ -248,6 +248,7 @@ pub fn cell_resettle(
 ) -> Result<Option<CellResettle>, StatementOpError> {
     let pred = predicate_definition(wtxn, predicate)?
         .ok_or(StatementOpError::UnknownPredicate(predicate.raw()))?;
+    let pred = crate::space_schema::space_declared_predicate(wtxn, scope, pred)?;
     let contest_key = contest_index_key(scope, subject, predicate);
     let contest_before: Option<ContradictionAudit> = {
         let t = wtxn.open_table(STATEMENT_CONTRADICTION_AUDIT_TABLE)?;

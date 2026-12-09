@@ -539,8 +539,12 @@ pub enum SpaceEditOutcome {
     /// The edit changed the space at this commit.
     Applied(SpaceEditAnswer),
     /// The receipt already held this request with the same digest; nothing
-    /// changed and the stored answer is returned.
-    ExactRepeat(SpaceEditAnswer),
+    /// changed, and the stored answer is returned with the instant the first
+    /// commit was stamped with.
+    ExactRepeat {
+        answer: SpaceEditAnswer,
+        at_unix_nanos: u64,
+    },
 }
 
 impl SpaceEditOutcome {
@@ -548,7 +552,18 @@ impl SpaceEditOutcome {
     #[must_use]
     pub fn answer(&self) -> &SpaceEditAnswer {
         match self {
-            Self::Applied(answer) | Self::ExactRepeat(answer) => answer,
+            Self::Applied(answer) | Self::ExactRepeat { answer, .. } => answer,
+        }
+    }
+
+    /// The instant the answer is stamped with: `edit`'s own when it applied
+    /// now, the first commit's when it is an exact repeat, so a repeat answers
+    /// exactly what the first commit answered.
+    #[must_use]
+    pub fn at_unix_nanos(&self, edit: &SpaceEdit) -> u64 {
+        match self {
+            Self::Applied(_) => edit.origin.at_unix_nanos,
+            Self::ExactRepeat { at_unix_nanos, .. } => *at_unix_nanos,
         }
     }
 }
@@ -561,8 +576,8 @@ pub fn check_space_edit(
     edit: &SpaceEdit,
     keys: &dyn EntityKeys,
 ) -> Result<SpaceEditAnswer, SpaceEditError> {
-    if let Some(answer) = receipt::repeat_answer(txn, edit)? {
-        return Ok(answer);
+    if let Some(receipt) = receipt::repeat_of(txn, edit)? {
+        return Ok(receipt.answer());
     }
     apply_op(txn, edit, keys)
 }
@@ -579,8 +594,11 @@ pub fn commit_space_edit(
     if lsn.raw() == 0 {
         return Err(SpaceEditError::MissingLsn);
     }
-    let outcome = match receipt::repeat_answer(&txn, edit)? {
-        Some(answer) => SpaceEditOutcome::ExactRepeat(answer),
+    let outcome = match receipt::repeat_of(&txn, edit)? {
+        Some(receipt) => SpaceEditOutcome::ExactRepeat {
+            answer: receipt.answer(),
+            at_unix_nanos: receipt.at_unix_nanos(),
+        },
         None => {
             let answer = apply_op(&txn, edit, keys)?;
             receipt::write(&txn, edit, lsn, &answer)?;

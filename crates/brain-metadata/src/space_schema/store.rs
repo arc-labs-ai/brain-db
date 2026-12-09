@@ -71,23 +71,34 @@ where
         .transpose()
 }
 
+/// One declared predicate as its row in [`PREDICATES`] stores it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PredicateRow {
+    pub cardinality: PredicateCardinality,
+    pub volatile: bool,
+    /// The one kind the predicate's claims must have; `None` admits every kind.
+    pub kind: Option<StatementKind>,
+}
+
 /// The stored predicate row for `qname` in `scope`, decoded.
 pub fn predicate<T>(
     table: &T,
     scope: RowScope,
     qname: &str,
-) -> Result<Option<(PredicateCardinality, bool)>, SpaceSchemaError>
+) -> Result<Option<PredicateRow>, SpaceSchemaError>
 where
     T: ReadableTable<(u32, [u8; 16], &'static str), [u8; 3]>,
 {
     let Some(row) = table.get(&(scope.namespace_id, scope.space_id_bytes, qname))? else {
         return Ok(None);
     };
-    let [cardinality, volatile, _kind] = row.value();
-    let cardinality =
-        cardinality_from_u8(cardinality).ok_or(SpaceSchemaCorruption::SchemaEncoding)?;
-    let volatile = flag_from_u8(volatile).ok_or(SpaceSchemaCorruption::SchemaEncoding)?;
-    Ok(Some((cardinality, volatile)))
+    let [cardinality, volatile, kind] = row.value();
+    let corrupt = || SpaceSchemaCorruption::SchemaEncoding;
+    Ok(Some(PredicateRow {
+        cardinality: cardinality_from_u8(cardinality).ok_or_else(corrupt)?,
+        volatile: flag_from_u8(volatile).ok_or_else(corrupt)?,
+        kind: kind_from_u8(kind).ok_or_else(corrupt)?,
+    }))
 }
 
 /// Replaces `scope`'s active schema with `next` at `version`, replacing its
@@ -157,26 +168,33 @@ fn encode(version: u32, decls: &SpaceSchemaDecls) -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&TAG);
     bytes.extend_from_slice(&version.to_be_bytes());
+    put_decls(&mut bytes, decls);
+    bytes
+}
+
+/// Appends `decls`: each category a `u16` count of entries, a name a `u16`
+/// length and its UTF-8 bytes, a predicate followed by its row bytes and a
+/// relation type by its two endpoints.
+pub fn put_decls(bytes: &mut Vec<u8>, decls: &SpaceSchemaDecls) {
     let count = |n: usize| u16::try_from(n).expect("category bounds fit u16");
     bytes.extend_from_slice(&count(decls.entity_types().count()).to_be_bytes());
     for name in decls.entity_types() {
-        put_name(&mut bytes, name.as_str());
+        put_name(bytes, name.as_str());
     }
     bytes.extend_from_slice(&count(decls.predicates().count()).to_be_bytes());
     for decl in decls.predicates() {
-        put_name(&mut bytes, decl.name().as_str());
+        put_name(bytes, decl.name().as_str());
         bytes.extend_from_slice(&predicate_row(decl));
     }
     bytes.extend_from_slice(&count(decls.relation_types().count()).to_be_bytes());
     for decl in decls.relation_types() {
-        put_name(&mut bytes, decl.name().as_str());
-        put_name(&mut bytes, decl.from().unwrap_or(""));
-        put_name(&mut bytes, decl.to().unwrap_or(""));
+        put_name(bytes, decl.name().as_str());
+        put_name(bytes, decl.from().unwrap_or(""));
+        put_name(bytes, decl.to().unwrap_or(""));
     }
-    bytes
 }
 
-fn put_name(bytes: &mut Vec<u8>, name: &str) {
+pub fn put_name(bytes: &mut Vec<u8>, name: &str) {
     let len = u16::try_from(name.len()).expect("validated names fit u16");
     bytes.extend_from_slice(&len.to_be_bytes());
     bytes.extend_from_slice(name.as_bytes());
@@ -185,11 +203,21 @@ fn put_name(bytes: &mut Vec<u8>, name: &str) {
 /// Decodes a stored schema, re-validating every declaration; `None` when any
 /// byte is out of place.
 fn decode(bytes: &[u8]) -> Option<ActiveSpaceSchema> {
-    let mut reader = Reader(bytes);
+    let mut reader = Reader::new(bytes);
     if reader.take(4)? != TAG {
         return None;
     }
-    let version = u32::from_be_bytes(reader.take(4)?.try_into().ok()?);
+    let version = reader.u32()?;
+    let decls = read_decls(&mut reader)?;
+    if !reader.is_empty() || version == 0 {
+        return None;
+    }
+    Some(ActiveSpaceSchema { version, decls })
+}
+
+/// Reads what [`put_decls`] wrote, re-validating every declaration; `None`
+/// when any byte is out of place.
+pub fn read_decls(reader: &mut Reader<'_>) -> Option<SpaceSchemaDecls> {
     let mut entity_types = Vec::new();
     for _ in 0..reader.u16()? {
         entity_types.push(QualifiedName::new(reader.name()?).ok()?);
@@ -216,17 +244,24 @@ fn decode(bytes: &[u8]) -> Option<ActiveSpaceSchema> {
         let to = endpoint(reader.name()?);
         relation_types.push(RelationTypeDecl::new(name, from.as_deref(), to.as_deref()).ok()?);
     }
-    if !reader.0.is_empty() || version == 0 {
-        return None;
-    }
-    let decls = SpaceSchemaDecls::new(entity_types, predicates, relation_types).ok()?;
-    Some(ActiveSpaceSchema { version, decls })
+    SpaceSchemaDecls::new(entity_types, predicates, relation_types).ok()
 }
 
-struct Reader<'a>(&'a [u8]);
+/// A cursor over encoded schema bytes.
+pub struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+    #[must_use]
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self(bytes)
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         if self.0.len() < n {
             return None;
         }
@@ -235,11 +270,19 @@ impl<'a> Reader<'a> {
         Some(head)
     }
 
-    fn u16(&mut self) -> Option<u16> {
+    pub fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+
+    pub fn u16(&mut self) -> Option<u16> {
         Some(u16::from_be_bytes(self.take(2)?.try_into().ok()?))
     }
 
-    fn name(&mut self) -> Option<&'a str> {
+    pub fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_be_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    pub fn name(&mut self) -> Option<&'a str> {
         let len = usize::from(self.u16()?);
         std::str::from_utf8(self.take(len)?).ok()
     }

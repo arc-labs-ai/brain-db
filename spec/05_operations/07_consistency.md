@@ -7,7 +7,7 @@ The consistency guarantees Brain provides for its operations.
 - **Writes within a shard** are linearizable. Requests overlap on a shard, but their commits do not: the order is the order in which their redb write transactions commit, and a write issued after another's ack sees it.
 - **A write's own memory is in the semantic index the moment its ack returns.** The HNSW insert happens inside the write submission, before the metadata commit and before the ack (`crates/brain-ops/src/writer/submit.rs:339-349`), and the index serves a freshly-inserted vector from a pending buffer at exact cosine until a later flush folds it into the main graph. There is no publication lag to wait out and nothing to opt into.
 - **That is not a promise that the next RECALL returns it.** RECALL fuses three lanes, and the new memory's lexical entry rides a group commit; when it lands it changes how RRF ranks the whole pool. Measured, a fresh memory comes back on the first recall after its ack **47 times out of 57**. Index membership is immediate; *retrieval* of it on the first attempt is not guaranteed.
-- **What is eventual is everything derived from the write**, not the write: the lexical index's group commit, and the four post-ack derivation stages (auto-edge, temporal-edge, extractor, HyPE) — which are the **four** `StageKind`s, the whole set. `CausalEdge` is a worker, not a stage kind, and emits no `StageCompleted`.
+- **What is eventual is everything derived from the write**, not the write: the lexical index's group commit, and the three post-ack derivation stages (auto-edge, temporal-edge, extractor) — which are the **three** `StageKind`s, the whole set. `CausalEdge` is a worker, not a stage kind, and emits no `StageCompleted`.
 
 There is **no `consistency` parameter and no `ReadAfterWrite` mode.** It would have nothing to wait for on the path it was designed for, and it could not deliver what it promised on the paths that really are asynchronous — a flag that blocked until extraction finished would turn every read into a write-latency read.
 
@@ -27,11 +27,10 @@ A tombstone is visible on the same terms: `FORGET` marks the id in the pending t
 | `SimilarTo` auto-edges | the auto-edge worker's next cycle (~100 ms) | `StageCompleted(AutoEdge)` |
 | `FollowedBy` temporal edges | the temporal-edge worker's next cycle (~100 ms) | `StageCompleted(TemporalEdge)` |
 | Entities / statements / relations | the extractor worker's next cycle (~1 s) plus LLM latency | `StageCompleted(Extractor)` |
-| HyPE question vectors | the HyPE stage's completion | `StageCompleted(Hype)` |
 
 Each of these announces itself. A client that needs to act when a derivation lands subscribes to that write's `StageCompleted` events — `ENCODE` with `wait: ack`, then `SUBSCRIBE` scoped to `memory_ids: [the id]` — or sets `wait: derived` on the encode and takes the whole timeline in the response. Both are explicit, bounded, and tell the caller *which* stage it is waiting for; a generic consistency flag could do none of those things.
 
-The four stages do **not** complete in a fixed order — they are independent
+The three stages do **not** complete in a fixed order — they are independent
 background workers — so a client counts down its `pending_stages` checklist
 rather than assuming a sequence. The whole write is eight stations split by the
 WAL-fsync barrier: the four synchronous phases before the ack
@@ -98,8 +97,8 @@ on the first try does not exist — it retries the recall, or it waits for the
 write's stages.
 
 What the second call also does *not* yet see is the memory's **derived** state:
-the entities extracted from it, the `SimilarTo` and `FollowedBy` edges to its
-neighbours, or its HyPE questions. A recall that depends on those follows the
+the entities extracted from it, or the `SimilarTo` and `FollowedBy` edges to
+its neighbours. A recall that depends on those follows the
 write's `StageCompleted` events rather than retrying blindly.
 
 ### link then plan — may not see it yet
@@ -132,7 +131,7 @@ r.trace.stages   # per-stage status, latency and artifacts
 # Or stay non-blocking and watch it land.
 r = brain.encode(text)                      # wait: ack, the default
 brain.subscribe(filter={"memory_ids": [r.memory_id]})
-#   → StageCompleted(AutoEdge) / (TemporalEdge) / (Extractor) / (Hype)
+#   → StageCompleted(AutoEdge) / (TemporalEdge) / (Extractor)
 ```
 
 `wait: derived` is bounded by the shard's trace drain window, so a stalled worker cannot hang the call; a straggler is reported as `Timeout` and still lands in `MEMORY_INSPECT` later.

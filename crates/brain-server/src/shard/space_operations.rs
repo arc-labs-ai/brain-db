@@ -18,7 +18,7 @@ use brain_ops::{OpError, RedbCommittedWatermark, RequestCaller};
 use brain_planner::executor::context::NamespaceStores;
 use brain_planner::executor::ResidentSpaceRead;
 use brain_protocol::envelope::response::TxnAbortResponse;
-use brain_protocol::{TxnBeginRequest, TxnBeginResponse};
+use brain_protocol::{SpaceDeleteRequest, SpaceDeleteResponse, TxnBeginRequest, TxnBeginResponse};
 use brain_storage::wal::Lsn;
 #[cfg(test)]
 use {
@@ -37,16 +37,22 @@ use super::space_recovery::ReconciledSpaceWal;
 mod adapters;
 mod admin;
 mod backlog;
+mod consolidation;
 mod create;
 mod custody;
 mod derivation;
 mod derived_index;
 mod derived_reads;
+mod edit;
 mod encode;
+mod erasure;
 mod errors;
 mod payload_keys;
 mod reads;
 mod registry;
+mod retire;
+mod schema;
+mod session;
 #[cfg(test)]
 mod tests;
 mod transaction;
@@ -58,17 +64,28 @@ pub use tests::published_encode_fixture;
 pub use adapters::SpaceDerivationAdapter;
 pub use admin::{SpaceRequeueOutcome, SpaceRequeueReport};
 pub use backlog::SpaceDerivationBacklog;
+pub use consolidation::{ConsolidatedSummary, ConsolidationCommit};
 pub use custody::{CustodyCache, CustodyError, NamespaceCustody};
-use errors::{owner_faulted, unavailable, use_refusal};
+#[cfg(test)]
+pub use edit::edit_record;
+pub use edit::{edit_of_record, edit_record_header, EditRecordError, EditRecordHeader};
+pub use erasure::{
+    ErasedGeneration, KeyDestruction, SpaceSubjectEraseOutcome, SpaceSubjectErasure,
+    SubjectEraseError, SubjectErasure,
+};
+use errors::{owner_faulted, space_retiring, unavailable, use_refusal};
 pub use payload_keys::PayloadKeys;
 #[cfg(test)]
 use reads::RecallCancellation;
 pub use registry::RegistryBounds;
+pub use registry::RegistrySample;
 pub use registry::SlotKey;
 use registry::{
     JobClass, LaneWork, PublishedRead, Slot, SlotFault, SlotRead, SlotSource, SpaceRegistry,
     SpaceWorkHints,
 };
+use retire::RetireJob;
+pub use schema::serves_space_schema;
 #[cfg(test)]
 use transaction::transaction_authority;
 pub use usage::usage_batch_of_record;
@@ -77,10 +94,11 @@ use writes::{Effect, LaneCtx, LaneReply, PendingWrite, SlotJob, SlotWrite, Stage
 /// The shard's space registry and the services its lanes write through.
 pub struct SpaceOperations {
     stores: NamespaceStores,
-    registry: Arc<SpaceRegistry<SlotWrite>>,
+    registry: Arc<SpaceRegistry<LaneJob>>,
     wal: Arc<ChannelWalSink>,
     watermark: RedbCommittedWatermark,
     lexical: LexicalUpdates,
+    events: Arc<brain_ops::EventBus>,
     hints: SpaceWorkHints,
     derivation_backlog: SpaceDerivationBacklog,
     #[cfg(feature = "wal-crash-test-hooks")]
@@ -158,6 +176,7 @@ impl SpaceOperations {
             wal,
             watermark,
             lexical: LexicalUpdates::default(),
+            events: Arc::new(brain_ops::EventBus::default()),
             hints: SpaceWorkHints::new(),
             derivation_backlog: SpaceDerivationBacklog::default(),
             #[cfg(feature = "wal-crash-test-hooks")]
@@ -175,6 +194,13 @@ impl SpaceOperations {
     /// to them after its records commit and before it is answered.
     pub fn with_lexical_updates(mut self, lexical: LexicalUpdates) -> Self {
         self.lexical = lexical;
+        self
+    }
+
+    /// The shard's subscribe event bus. Every edit a lane applies publishes
+    /// its event on it after its records commit.
+    pub fn with_events(mut self, events: Arc<brain_ops::EventBus>) -> Self {
+        self.events = events;
         self
     }
 
@@ -325,20 +351,32 @@ impl SpaceOperations {
         store.abort_scoped(transaction_id, &authority)
     }
 
+    /// SPACE_DELETE of the caller's exact space: retire its Active generation
+    /// behind every write its lane already holds. An ack means the retirement
+    /// record is synced, the generation's root key destruction is replicated,
+    /// and its placement, repair intent, work hints and files are gone. A
+    /// space that does not exist answers `existed: false`. A legal hold on the
+    /// space refuses the delete with nothing changed; a delete already under
+    /// way, a pending creation or a faulted namespace custody is refused as
+    /// retryable.
+    pub async fn delete_space(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        request: SpaceDeleteRequest,
+    ) -> Result<SpaceDeleteResponse, OpError> {
+        retire::delete_space(self, caller, request).await
+    }
+
     /// Close the registry after dispatch admission drains: finish every
     /// write its lanes hold, log its summary and close every generation.
     pub async fn close(self: Arc<Self>) {
         self.registry.close().await;
     }
 
-    /// Refuse a statement edit addressed to a claim by id. A claim lives in its generation, which
-    /// serves STATEMENT_GET, STATEMENT_LIST, STATEMENT_HISTORY and RECALL; no statement-store edit
-    /// reaches it.
-    #[must_use]
-    pub fn refuse_statement_operation(operation: &'static str) -> OpError {
-        OpError::InvalidRequest(format!(
-            "{operation} is not supported on an exact space: its claims are read through STATEMENT_GET, STATEMENT_LIST, STATEMENT_HISTORY and RECALL"
-        ))
+    /// The registry's slots by state, counters and lane timings, for the
+    /// `/metrics` scrape.
+    pub fn registry_sample(&self) -> RegistrySample {
+        self.registry.sample()
     }
 
     /// Refuse a request whose namespace-store effect would leave the exact
@@ -437,19 +475,36 @@ impl SpaceOperations {
         deadline: Option<Instant>,
     ) -> Result<J::Output, OpError> {
         let (reply, answer) = LaneReply::channel();
-        let write = job.into_write(reply);
-        let operations = Arc::clone(self);
-        let run = move |slot: Arc<Slot<SlotWrite>>, write: SlotWrite| {
-            let operations = Arc::clone(&operations);
-            async move { operations.run_write(key, slot, write).await }
-        };
-        self.registry
-            .submit(key, write, class, self.wait_until(deadline), run)
+        self.enqueue(key, LaneJob::Write(job.into_write(reply)), class, deadline)
             .await?;
         answer
             .recv_async()
             .await
             .unwrap_or_else(|_| Err(OpError::Internal("space write ended unanswered".into())))
+    }
+
+    /// Admit `job` to the lane of the space `key` names, behind every job
+    /// the lane already holds. A refusal drops `job` unanswered.
+    async fn enqueue(
+        self: &Arc<Self>,
+        key: SlotKey,
+        job: LaneJob,
+        class: JobClass,
+        deadline: Option<Instant>,
+    ) -> Result<(), OpError> {
+        let operations = Arc::clone(self);
+        let run = move |slot: Arc<Slot<LaneJob>>, job: LaneJob| {
+            let operations = Arc::clone(&operations);
+            async move {
+                match job {
+                    LaneJob::Write(write) => operations.run_write(key, slot, write).await,
+                    LaneJob::Retire(retire) => operations.run_retire(key, slot, retire).await,
+                }
+            }
+        };
+        self.registry
+            .submit(key, job, class, self.wait_until(deadline), run)
+            .await
     }
 
     /// The space an authenticated caller addresses: its namespace by name and
@@ -467,18 +522,13 @@ impl SpaceOperations {
     /// One job on `slot`'s lane: stage it under the space's writer, append
     /// its record, apply it, publish its effect, then answer it. A faulted
     /// slot refuses the job.
-    async fn run_write(
-        self: Arc<Self>,
-        key: SlotKey,
-        slot: Arc<Slot<SlotWrite>>,
-        write: SlotWrite,
-    ) {
+    async fn run_write(self: Arc<Self>, key: SlotKey, slot: Arc<Slot<LaneJob>>, write: SlotWrite) {
         let Some(published) = slot.published() else {
-            write.refuse(owner_faulted());
+            write.refuse(lane_refusal(&slot));
             return;
         };
         let Some(custody) = slot.with_ready(|ready| ready.custody().clone()) else {
-            write.refuse(owner_faulted());
+            write.refuse(lane_refusal(&slot));
             return;
         };
         let operations = Arc::clone(&self);
@@ -525,7 +575,7 @@ impl SpaceOperations {
     fn stage_write(
         &self,
         key: SlotKey,
-        slot: &Slot<SlotWrite>,
+        slot: &Slot<LaneJob>,
         published: Arc<PublishedRead>,
         custody: custody::NamespaceCustody,
         write: SlotWrite,
@@ -592,6 +642,34 @@ impl SpaceOperations {
         }
         #[cfg(not(feature = "wal-crash-test-hooks"))]
         let _ = outcome;
+    }
+}
+
+/// Every job a space's lane serialises: a staged write, or the SPACE_DELETE
+/// that retires the space's generation. Jobs travel by value: a job is no
+/// larger than the write it carries, and no lane job is allocated.
+#[allow(clippy::large_enum_variant)]
+pub enum LaneJob {
+    Write(SlotWrite),
+    Retire(RetireJob),
+}
+
+impl LaneWork for LaneJob {
+    fn refuse(self, refusal: OpError) {
+        match self {
+            Self::Write(write) => write.refuse(refusal),
+            Self::Retire(retire) => retire.refuse(refusal),
+        }
+    }
+}
+
+/// How a lane answers a job its slot can no longer serve: a space being
+/// deleted is absent, and any other slot waits for replay at restart.
+fn lane_refusal(slot: &Slot<LaneJob>) -> OpError {
+    if slot.retirement().is_some() {
+        space_retiring()
+    } else {
+        owner_faulted()
     }
 }
 

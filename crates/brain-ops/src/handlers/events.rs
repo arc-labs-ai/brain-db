@@ -41,7 +41,7 @@ use crate::subscribe::EventEnvelope;
 /// source of truth for typed-graph state); a crash between commit and
 /// WAL append loses the subscribe event for that op, not the
 /// typed-graph data.
-pub(super) async fn emit_graph_event(
+pub async fn emit_graph_event(
     ctx: &OpsContext,
     event_type: EventType,
     payload: GraphEventPayload,

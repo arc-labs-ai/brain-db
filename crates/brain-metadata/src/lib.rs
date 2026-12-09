@@ -19,10 +19,12 @@ pub mod api_keys;
 pub mod attribution;
 pub mod audit;
 pub mod cascade;
+mod checkpoint_progress;
 pub mod compaction;
 pub mod db;
 pub mod entity;
 pub mod erasure_receipt;
+mod evidence_reclaim;
 pub mod extraction;
 pub mod extractor;
 pub mod frame_crypto;
@@ -33,12 +35,16 @@ pub mod llm_cache;
 pub mod llm_credential;
 pub mod llm_spend;
 pub mod memory_frames;
+mod memory_kind_byte;
 pub mod namespace;
 pub mod page_cache;
+mod reclaim_counts;
 pub mod recovery;
 pub mod registry;
 pub mod relation;
+mod row_aad;
 pub mod schema;
+mod schema_extractor_kind;
 pub mod space;
 mod space_claim;
 mod space_derivation;
@@ -153,7 +159,7 @@ pub use frames::{reclaim_memory_frames, FrameRefusal, ReclaimError, ReclaimRepor
 pub use generation_keys::{
     GenerationCredentialKey, GenerationCredentialRoute, GenerationKeyDestruction,
     GenerationKeyError, GenerationKeyScope, GenerationKeySnapshot, GenerationKeyState,
-    GenerationPayloadKey, GenerationReadKeys, GenerationRootKeys,
+    GenerationPayloadKey, GenerationReadKeys, GenerationRootKeys, GenerationSubjectDestruction,
 };
 pub use llm_cache::scoped::{
     drop_row as llm_cache_drop_row, drop_space as llm_cache_drop_space,
@@ -245,37 +251,43 @@ pub use space_derivation::{
     preview_space_derivation_requeue, read_space_derivation_receipt, DerivationOrigin,
     DerivationRequeue, DerivationRequeueError, DerivationRequeueOutcome, DerivationSettlement,
     DerivedCounts, DerivedEntity, DerivedGraph, DerivedNode, DerivedObject, DerivedRelation,
-    DerivedStatement, QualifiedName, SpaceDerivation, SpaceDerivationApplied,
+    DerivedRetraction, DerivedStatement, QualifiedName, SpaceDerivation, SpaceDerivationApplied,
     SpaceDerivationBatchCheck, SpaceDerivationCorruption, SpaceDerivationError,
     SpaceDerivationInvalid, SpaceDerivationOutcome, SpaceDerivationReceipt, SpaceStatementDocument,
     MAX_DERIVATIONS_PER_RECORD, MAX_DERIVED_ENTITIES, MAX_DERIVED_RELATIONS,
-    MAX_DERIVED_STATEMENTS, MAX_DERIVED_TEXT_BYTES,
+    MAX_DERIVED_RETRACTIONS, MAX_DERIVED_STATEMENTS, MAX_DERIVED_TEXT_BYTES,
 };
+pub use space_derivation::{extraction_entity_verdicts, retraction_matches};
 pub use space_encode_receipt::{
     insert_space_encode_receipt, read_space_encode_receipt, ContentHitRequest, SpaceEncodeReceipt,
     SpaceEncodeReceiptError, SpaceEncodeReceiptInsert,
 };
 pub use space_entity_vectors::{
     apply_space_entity_vectors_in_txn, check_space_entity_vectors, commit_space_entity_vectors,
-    entity_embed_enqueue, entity_embed_queue, entity_embed_queue_len, entity_vector_rows,
-    materialize_space_entity_vector_tables, read_space_entity_vectors_receipt, EmbedCandidate,
-    EmbedRequest, EntityVectorEntry, EntityVectorPage, EntityVectorRow, EntityVectorSettlement,
-    SealedSpaceEntityVectors, SpaceEntityVectors, SpaceEntityVectorsApplied,
-    SpaceEntityVectorsCorruption, SpaceEntityVectorsError, SpaceEntityVectorsInvalid,
-    SpaceEntityVectorsOutcome, SpaceEntityVectorsReceipt, ENTITY_VECTOR_FRAME_CLASS,
-    MAX_ENTITY_VECTORS_PER_RECORD,
+    drop_erased_subject_entity_vectors, entity_embed_enqueue, entity_embed_queue,
+    entity_embed_queue_len, entity_vector_rows, materialize_space_entity_vector_tables,
+    read_space_entity_vectors_receipt, EmbedCandidate, EmbedRequest, EntityVectorEntry,
+    EntityVectorPage, EntityVectorRow, EntityVectorSettlement, SealedSpaceEntityVectors,
+    SpaceEntityVectors, SpaceEntityVectorsApplied, SpaceEntityVectorsCorruption,
+    SpaceEntityVectorsError, SpaceEntityVectorsInvalid, SpaceEntityVectorsOutcome,
+    SpaceEntityVectorsReceipt, ENTITY_VECTOR_FRAME_CLASS, MAX_ENTITY_VECTORS_PER_RECORD,
 };
 pub use space_forget_cascade::{
     apply_space_forget_cascade, revert_space_forget, SpaceForgetCascade, SpaceForgetCascadeError,
     SpaceForgetRevert, SpaceForgetTransition, SpaceMemoryState,
 };
 pub use space_link::{
-    apply_space_link_in_txn, check_space_link, commit_space_link, link_queue, link_queue_enqueue,
-    read_space_link_receipt, AutoEdgePolicy, FollowedLink, LinkFailure, LinkStageOutcome,
-    SimilarLink, SourceLinks, SourceSettlement, SpaceLinkApplied, SpaceLinkBatch,
+    apply_space_link_in_txn, check_consolidation_sources, check_space_link,
+    commit_space_consolidation, commit_space_link, consolidation_applied_through,
+    consolidation_queue, consolidation_queue_remove, link_queue, link_queue_enqueue,
+    read_space_link_receipt, AutoEdgePolicy, ConsolidationCommitted, ConsolidationSources,
+    ConsolidationStep, FollowedLink, LinkFailure, LinkStageOutcome, MemoryWrite, SimilarLink,
+    SourceLinks, SourceSettlement, SpaceConsolidation, SpaceConsolidationError,
+    SpaceConsolidationInvalid, SpaceConsolidationOutcome, SpaceLinkApplied, SpaceLinkBatch,
     SpaceLinkCorruption, SpaceLinkError, SpaceLinkInvalid, SpaceLinkOutcome, SpaceLinkPolicy,
-    SpaceLinkReceipt, TemporalEdgePolicy, MAX_FOLLOWED_BY_OUT, MAX_LINK_SOURCES,
-    MAX_SIMILAR_PER_SOURCE, MAX_SIMILAR_TO_DEGREE,
+    SpaceLinkReceipt, TemporalEdgePolicy, CONSOLIDATION_SIMILARITY_MIN, MAX_CONSOLIDATION_SETTLED,
+    MAX_CONSOLIDATION_SOURCES, MAX_FOLLOWED_BY_OUT, MAX_LINK_SOURCES, MAX_SIMILAR_PER_SOURCE,
+    MAX_SIMILAR_TO_DEGREE, MIN_CONSOLIDATION_SOURCES,
 };
 pub use space_placement::{
     CreatePlacement, PlacementCorruption, PlacementError, PlacementRemoval, PlacementState,

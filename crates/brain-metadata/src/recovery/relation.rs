@@ -96,7 +96,7 @@ impl super::RelationReplay for MetadataDb {
         timestamp_ns: u64,
         p: &RelationLinkPayload,
     ) -> Result<(), MetadataSinkError> {
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             replay_relation_create(&wtxn, lsn, p, timestamp_ns)?;
             self.bump_next_lsn_in_txn(&wtxn, lsn)?;
@@ -111,7 +111,7 @@ impl super::RelationReplay for MetadataDb {
         timestamp_ns: u64,
         p: &RelationSupersedePayload,
     ) -> Result<(), MetadataSinkError> {
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             replay_relation_supersede(&wtxn, lsn, p, timestamp_ns)?;
             self.bump_next_lsn_in_txn(&wtxn, lsn)?;
@@ -136,7 +136,7 @@ impl super::RelationReplay for MetadataDb {
         lsn: u64,
         p: &RelationTombstonePayload,
     ) -> Result<(), MetadataSinkError> {
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             let owner = {
                 let sidecar = wtxn

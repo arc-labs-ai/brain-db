@@ -316,6 +316,7 @@ impl NamespaceGenerationCustody {
 /// the same handles rather than a second writer onto the same files.
 #[derive(Clone)]
 struct OpenNamespace {
+    #[cfg_attr(not(test), expect(dead_code))]
     erasure: Arc<KeystoreEntityKeys<Arc<FileReplica>>>,
     entity: Arc<dyn EntityKeys + Send + Sync>,
     space: Arc<dyn SpaceKeys + Send + Sync>,
@@ -549,6 +550,7 @@ impl KeystoreKeySources {
 
     /// The same entity key tree used by the row store in `namespace`'s own
     /// directory.
+    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn erasure_keys(
         &self,
         namespace: &NamespacePaths,

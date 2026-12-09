@@ -50,7 +50,6 @@ fn stage_kind_name(kind: StageKind) -> &'static str {
         StageKind::AutoEdge => "auto_edge",
         StageKind::TemporalEdge => "temporal_edge",
         StageKind::Extractor => "extractor",
-        StageKind::Hype => "hype",
     }
 }
 
@@ -66,9 +65,9 @@ const DEFAULT_SALIENCE: f32 = 0.5;
 /// Reject the write when this namespace is KNOWN to have no usable LLM
 /// provider credential.
 ///
-/// Brain cannot ground a memory it has no key for: HyPE and the extraction
-/// tier both need one, so a write admitted without a credential lands as text
-/// with no questions, no entities and no statements. It looks stored, and
+/// Brain cannot ground a memory it has no key for: the extraction tier needs
+/// one, so a write admitted without a credential lands as text with no
+/// entities and no statements. It looks stored, and
 /// recall quietly gets worse.
 ///
 /// ## This gate is deterministic
@@ -91,9 +90,9 @@ const DEFAULT_SALIENCE: f32 = 0.5;
 ///
 /// It is not the signal for a write that was admitted and then degraded —
 /// the `Unavailable` case, and a deployment with no credential store at all.
-/// For those, `publish_hype_completed` reports `StageOutcome::Failed` on the
-/// encode trace, which is what separates "could not run" from "this text
-/// warranted no questions". A caller diagnosing an empty graph reads the
+/// For those, the extractor stage reports `StageOutcome::Failed` with its
+/// reason on the encode trace, which is what separates "could not run" from
+/// "this text yielded nothing". A caller diagnosing an empty graph reads the
 /// stage statuses.
 fn reject_if_no_llm_credential(ctx: &OpsContext) -> Result<(), OpError> {
     let Some(resolver) = ctx.llm_credential_resolver.as_ref() else {
@@ -433,14 +432,7 @@ pub async fn handle_encode(
         // extractor → the typed graph this write produced. Attach it to the
         // async `extractor` stage so the trace is per-stage (embed→vector,
         // persist→record, extractor→graph), mirroring the durable bundle the
-        // extractor worker persists for later MEMORY_INSPECT. HyPE's own
-        // `hype` stage is folded into `pending_stages` alongside auto_edge /
-        // temporal_edge / extractor (it runs over every item the extractor
-        // batch processes, so it's enqueued 1:1 with `extractor`) and was
-        // already awaited by `await_stage_completions` above; by the time
-        // that event fires the HyPE questions are already durable
-        // (`HypeGenerator::generate_for` persists before publishing), so
-        // reading the bundle now sees them.
+        // extractor worker persists for later MEMORY_INSPECT.
         let bundle = crate::memory_artifact::read_memory_artifact(
             ctx.executor.tenant_store()?.as_ref(),
             ctx.executor.caller_scope(),
@@ -479,30 +471,6 @@ pub async fn handle_encode(
                 }
             }
         }
-        // hype → the hypothetical questions the write-time HyPE worker
-        // generated, read back from the durable bundle and attached to the
-        // `hype` trace stage `await_stage_completions` already recorded
-        // above (real `Ok`/`Empty`/`Timeout` status from the genuine
-        // `StageCompleted{Hype}` event, not a synthetic one). Absent
-        // entirely when HyPE was never enqueued for this write (extraction
-        // itself didn't enqueue — see the `pending_stages` construction in
-        // `writer::submit`), same as any other stage that never queued.
-        if let Some(hype) = bundle
-            .as_ref()
-            .map(|b| b.hype_questions.clone())
-            .filter(|h| !h.is_empty())
-        {
-            if let Some(stage) = trace_stages
-                .iter_mut()
-                .find(|s| s.name == stage_kind_name(StageKind::Hype))
-            {
-                stage.artifact = Some(EncodeStageArtifact {
-                    hype_questions: hype,
-                    ..Default::default()
-                });
-            }
-        }
-
         Some(EncodeTrace {
             stages: trace_stages,
             artifacts,
@@ -661,7 +629,6 @@ fn stage_detail_from_env(env: &crate::subscribe::EventEnvelope) -> String {
         }
         Some(StagePayload::AutoEdge(p)) => format!("edges={}", p.edges_written),
         Some(StagePayload::TemporalEdge(p)) => format!("edges={}", p.edges_written),
-        Some(StagePayload::Hype(p)) => format!("questions={}", p.questions_written),
         None => String::new(),
     }
 }
@@ -678,14 +645,14 @@ fn stage_detail_from_env(env: &crate::subscribe::EventEnvelope) -> String {
 /// resolve to a node (a subject beyond the enrichment cap, or a relation
 /// endpoint this write did not mention) is skipped rather than rendered
 /// against the all-zero id — a nil endpoint is a dangling edge, mirroring
-/// [`enrichment_to_graph_counted`](crate::memory_artifact::enrichment_to_graph_counted).
+/// the durable bundle's renderer in `memory_artifact`.
 /// The synthetic id comes from the shared
-/// [`literal_node_id`](crate::memory_artifact::literal_node_id), so this live
+/// [`literal_node_id`](crate::graph_literal::literal_node_id), so this live
 /// trace and the durable `MEMORY_INSPECT` bundle agree on one id per fact.
 fn encode_artifacts_to_graph(artifacts: &EncodeTraceArtifacts) -> EncodeStageGraph {
     use brain_protocol::envelope::response::{EncodeGraphEdge, EncodeGraphNode};
 
-    use crate::memory_artifact::literal_node_id;
+    use crate::graph_literal::literal_node_id;
 
     let mut nodes: Vec<EncodeGraphNode> = artifacts
         .entities
@@ -808,7 +775,7 @@ fn build_encode_artifacts(
                 ctx.executor.caller_namespace,
                 ctx.executor.caller_space,
             );
-            match crate::handlers::graph_enrichment::fetch_enrichment_for(
+            match crate::graph_enrichment::fetch_enrichment_for(
                 &[memory_id],
                 scope,
                 None,

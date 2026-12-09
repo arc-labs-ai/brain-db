@@ -926,6 +926,11 @@ fn put_generation_content(
     drop(pin);
 }
 
+/// The weight a fixture recall ranks every row by: salience 0.5 read without
+/// a read time (undecayed), no reported use and no withdrawn evidence, so
+/// each fused score is scaled by `0.5 + 0.5·0.5`.
+const FIXTURE_RECALL_WEIGHT: f64 = 0.75;
+
 type RecallVector = [f32; brain_core::VECTOR_DIM];
 type RecallContribution = (Retriever, u32, f32);
 
@@ -1648,7 +1653,7 @@ fn exact_recall_returns_expected_hits_from_pinned_generation() {
                     .iter()
                     .map(|&(_, rank, _)| 1.0 / (30.0 + f64::from(rank)))
                     .sum();
-                assert_eq!(rank.fused_score, expected_score);
+                assert_eq!(rank.fused_score, expected_score * FIXTURE_RECALL_WEIGHT);
                 assert_eq!(recall_contributions(&rank), expected_contributions);
                 match edges {
                     Some(page) if id == common => {
@@ -1892,6 +1897,9 @@ fn exact_recall_analysis_preserves_results() {
         format!("estimated({frequency})")
     };
     let semantic_estimate = format!("exact({written})");
+    // Limit and hydrate estimate at most a page of the space's rows.
+    let page = 2;
+    let page_estimate = format!("estimated({})", written.min(page));
     let resident = fixture.open(&published);
     let operation = resident.try_read(identity).unwrap();
     let root = TempDir::new().unwrap();
@@ -1904,18 +1912,24 @@ fn exact_recall_analysis_preserves_results() {
         u32::MAX,
     );
 
+    // RECALL reads salience at the request time. The rows were created at the
+    // epoch with salience 0.5, so they have decayed to the salience floor: a
+    // request floor at it admits them, and 0.25 drops them although their
+    // initial salience clears it.
+    let decayed = brain_metadata::space_usage::SALIENCE_FLOOR;
     for (cue, floor, expected_memories) in [
-        ("orchard", 0.25, 2),
+        ("orchard", decayed, 2),
+        ("orchard", 0.25, 0),
         ("orchard", 1.0, 0),
-        ("!!!", 0.25, 2),
-        ("orchard fallback", 0.25, 2),
-        ("", 0.25, 0),
+        ("!!!", decayed, 2),
+        ("orchard fallback", decayed, 2),
+        ("", decayed, 0),
     ] {
         let execute = |trace| {
             let request = RecallRequest {
                 cue_text: cue.into(),
                 subject_name: String::new(),
-                max_results: 2,
+                max_results: page as u32,
                 confidence_threshold: 0.0,
                 session_filter: Some(vec![u64::from(SessionId::DEFAULT)]),
                 age_bound_unix_nanos: None,
@@ -1991,10 +2005,14 @@ fn exact_recall_analysis_preserves_results() {
             assert_eq!(values.len(), 5);
             assert_eq!(
                 (values[0], values[1], values[3], values[4]),
-                (rows, candidates, bytes, 0)
+                (rows, candidates, bytes, 0),
+                "{name}"
             );
         };
-        let accepted = if floor == 1.0 { 0 } else { written };
+        // The salience floor is not a row filter: ranking weighs each fused hit
+        // and drops those whose salience at the read time is below it.
+        let accepted = written;
+        let weighed = if floor > decayed { 0 } else { accepted };
         let lexical = if cue == "!!!" { 0 } else { accepted };
         let lexical_estimate = lexical_estimate(cue);
         if cue == "!!!" {
@@ -2008,16 +2026,22 @@ fn exact_recall_analysis_preserves_results() {
             assert!(!observations.contains_key("semantic-access"));
             assert!(!observations.contains_key("semantic-filter"));
             assert!(!observations.contains_key("fuse"));
-            assert_measurement("single-lane-rrf", "unknown", accepted, lexical, 0);
+            assert_measurement("single-lane-rrf", "unknown", weighed, lexical, 0);
         } else {
             assert_measurement("semantic-access", &semantic_estimate, written, accepted, 0);
             assert_measurement("semantic-filter", "unknown", accepted, written, 0);
-            assert_measurement("fuse", "unknown", accepted, accepted + lexical, 0);
+            assert_measurement("fuse", "unknown", weighed, accepted + lexical, 0);
         }
-        assert_measurement("limit", "unknown", expected_memories as u64, accepted, 0);
+        assert_measurement(
+            "limit",
+            &page_estimate,
+            expected_memories as u64,
+            weighed,
+            0,
+        );
         assert_measurement(
             "hydrate",
-            "unknown",
+            &page_estimate,
             expected_memories as u64,
             expected_memories as u64,
             25 * u64::from(expected_memories != 0),
@@ -3781,7 +3805,7 @@ fn exact_recall_pruned_lanes_follow_physical_ranking() {
         let (row, _, ranking, _) = hit.into_parts();
         assert_eq!(row.memory_id(), expected_id);
         assert_eq!(ranking.id, RankedItemId::Memory(expected_id));
-        assert_eq!(ranking.fused_score, 1.0 / 31.0);
+        assert_eq!(ranking.fused_score, 1.0 / 31.0 * FIXTURE_RECALL_WEIGHT);
         assert_eq!(recall_contributions(&ranking), vec![(survivor, 1, 1.0)]);
         let metrics = metrics.unwrap();
         assert_eq!(metrics.lexical().is_some(), survivor == Retriever::Lexical);
@@ -4096,7 +4120,10 @@ fn exact_recall_interrupts_without_partial_results() {
     for (hit, rank) in hits.into_iter().zip(1..=4) {
         let (row, _, ranking, _) = hit.into_parts();
         assert_eq!(row.memory_id(), recall_id(rank));
-        assert_eq!(ranking.fused_score, 1.0 / (1.0 + rank as f64));
+        assert_eq!(
+            ranking.fused_score,
+            1.0 / (1.0 + rank as f64) * FIXTURE_RECALL_WEIGHT
+        );
     }
 
     cancelled.store(false, Ordering::Relaxed);

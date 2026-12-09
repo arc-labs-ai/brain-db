@@ -88,7 +88,7 @@ pub struct EncodeRequest {
     pub session_id: WireSessionId,
     #[serde(with = "serde_bytes")]
     pub request_id: WireUuid,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Client-supplied event time — when the memory's content actually
     /// happened, distinct from the server's write time (`created_at`).
@@ -107,13 +107,13 @@ pub struct EncodeRequest {
     ///
     /// - [`WaitMode::Ack`] (the default, omitted on the wire): return as soon
     ///   as the WAL record is durable — the synchronous ack. The async
-    ///   derivation stages (auto-edge / temporal-edge / extractor / HyPE) run
+    ///   derivation stages (auto-edge / temporal-edge / extractor) run
     ///   in the background and flow through SUBSCRIBE; the response carries
     ///   `lsn` + `pending_stages` to follow them, and `trace` is `None`.
     /// - [`WaitMode::Derived`]: block until the async derivation completes,
     ///   then return a populated `trace: EncodeTrace` — the full per-stage
     ///   timeline plus every artifact the write produced (vector, record,
-    ///   keyword terms, HyPE questions, entities / statements / relations /
+    ///   keyword terms, entities / statements / relations /
     ///   graph). Bounded by the shard's trace drain window so a stalled worker
     ///   can't hang the call; stragglers are marked `Timeout` and still land
     ///   in `MEMORY_INSPECT` later.
@@ -222,7 +222,7 @@ pub struct EncodeVectorDirectRequest {
     pub edges: Vec<EdgeRequest>,
     #[serde(with = "serde_bytes")]
     pub request_id: WireUuid,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     pub deduplicate: bool,
     /// Effective identity this direct-vector encode runs as, on behalf of the
@@ -278,11 +278,11 @@ pub struct RecallRequest {
     /// text. Costs one batched read against the per-shard `texts`
     /// table. When unset, `MemoryResult.text` is the empty string.
     pub include_text: bool,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub request_id: Option<WireUuid>,
     /// When set, RECALL reads against a snapshot that includes the
     /// txn's pending writes (read-your-writes).
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Opt-in per-stage observability. When `true`, the FINAL response
     /// frame carries a populated `trace: RecallTrace` describing each
@@ -438,9 +438,9 @@ pub struct PlanRequest {
     pub budget: PlanBudget,
     pub strategy_hint: Option<PlanStrategy>,
     pub session_filter: Option<Vec<WireSessionId>>,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub request_id: Option<WireUuid>,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Opt-in per-stage observability. When `true`, the FINAL response
     /// frame carries a populated `trace: PlanTrace` describing every node
@@ -474,9 +474,9 @@ pub struct ReasonRequest {
     pub session_filter: Option<Vec<WireSessionId>>,
     pub max_inferences: u32,
     pub budget_wall_time_ms: u32,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub request_id: Option<WireUuid>,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Opt-in per-stage observability. When `true`, the FINAL response
     /// frame carries a populated `trace: ReasonTrace` describing the full
@@ -501,7 +501,7 @@ pub struct ForgetRequest {
     pub mode: ForgetMode,
     #[serde(with = "serde_bytes")]
     pub request_id: WireUuid,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Effective identity this forget runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
@@ -669,7 +669,7 @@ pub struct MemoryInspectRequest {
 
 /// `MEMORY_INSPECT_RESP` — the durable per-memory artifact bundle: what each
 /// write stage produced (embedding vector, redb record, analyzed keyword terms,
-/// write-time HyPE questions, the extracted knowledge graph), plus the memory
+/// the extracted knowledge graph), plus the memory
 /// text. Reuses [`EncodeStageArtifact`] as the bundle shape so the live ENCODE
 /// trace and the stored inspection view are one type.
 ///
@@ -799,7 +799,7 @@ pub struct MemoryFeedbackItem {
     pub verdict: FeedbackVerdictWire,
     /// The claim the verdict is about, when the caller can name one.
     #[serde(
-        with = "crate::codec::cbor::opt_byte_array16",
+        with = "crate::cbor::opt_byte_array16",
         default,
         skip_serializing_if = "Option::is_none"
     )]
@@ -915,7 +915,7 @@ struct MemoryFeedbackRequestFields {
     #[serde(with = "serde_bytes")]
     request_id: WireUuid,
     #[serde(
-        with = "crate::codec::cbor::opt_byte_array16",
+        with = "crate::cbor::opt_byte_array16",
         default,
         skip_serializing_if = "Option::is_none"
     )]
@@ -1026,7 +1026,7 @@ impl MemoryFeedbackResponse {
 struct MemoryFeedbackResponseFields {
     recorded: u32,
     unknown: Vec<WireMemoryId>,
-    #[serde(with = "crate::codec::cbor::vec_byte_array16")]
+    #[serde(with = "crate::cbor::vec_byte_array16")]
     wrong_claims: Vec<WireUuid>,
     recorded_at_unix_nanos: u64,
 }
@@ -1172,7 +1172,7 @@ pub struct EncodeTraceStage {
     /// audit status, and for a `Timeout`/`Failed` stage the reason.
     pub detail: String,
     /// The concrete data this stage produced — the embedding vector (`embed`),
-    /// the redb metadata row (`persist`), the write-time HyPE questions, the
+    /// the redb metadata row (`persist`), the
     /// analyzed keyword terms (text-index stages), or the extracted knowledge
     /// graph (`extractor`). Present only when the caller set `wait = Derived`
     /// and the stage produced inspectable output; `None` otherwise (and absent
@@ -1186,7 +1186,7 @@ pub struct EncodeTraceStage {
 /// `wait = Derived` callers that want to inspect *what each step built* — not
 /// just its latency. This is a per-stage output bag: every field is optional and
 /// each stage populates only the subset it generated (`embed` → `vector`,
-/// `persist` → `record`, the HyPE step → `hype_questions`, a text-index stage →
+/// `persist` → `record`, a text-index stage →
 /// `keyword_fields`, the extractor → `graph`, an edge stage → `graph.edges`).
 /// Empty/absent fields are omitted from the wire map. Reused by
 /// [`MemoryInspectResponse`] so the live ENCODE trace and the stored inspection
@@ -1200,10 +1200,6 @@ pub struct EncodeStageArtifact {
     /// The metadata row the `persist` stage committed to redb.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<EncodeStageRecord>,
-    /// Hypothetical questions the write-time HyPE step generated for this memory
-    /// (the alternate phrasings it also embeds so recall can match a question).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub hype_questions: Vec<String>,
     /// The analyzed keyword terms a text-index stage derived, per index field —
     /// the actual tokens tantivy will match on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1589,7 +1585,7 @@ pub struct ClaimView {
     /// literal. `object_label` alone cannot answer "is this an entity?",
     /// and guessing from the label invents links for a literal whose text
     /// equals an entity's name.
-    #[serde(default, with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(default, with = "crate::cbor::opt_byte_array16")]
     pub object_entity_id: Option<WireUuid>,
     /// The claim's stored state. `Contested` on every claim of a contested
     /// cell; `Current` on a `SINGULAR` or `SET` member.
@@ -2294,13 +2290,16 @@ pub struct MemoryResult {
     /// never wired a WAL sink. Lets the client say "subscribe from
     /// the moment this memory was written."
     pub lsn: u64,
-    /// Status flags, copied verbatim from the memory row's stored flags
-    /// (`brain_metadata::tables::memory::flags`): `ACTIVE = 0x1`,
-    /// `HARD_FORGOTTEN = 0x2`, `PINNED = 0x4`, `STALE = 0x8`. Bits
-    /// `4..=31` are reserved and always clear.
+    /// Status flags: `ACTIVE = 0x1`, `HARD_FORGOTTEN = 0x2`,
+    /// `PINNED = 0x4`, `STALE = 0x8`. Bits `4..=31` are reserved and always
+    /// clear.
     ///
-    /// Only `ACTIVE` and `HARD_FORGOTTEN` are set by any writer, so a
-    /// client sees `PINNED` and `STALE` clear on every row. Whether a
+    /// `ACTIVE`, `HARD_FORGOTTEN` and `PINNED` are the memory row's stored
+    /// flags; no writer sets `PINNED`. On a recall from a created space,
+    /// `STALE` is decided when the recall runs: it is set when the memory
+    /// evidences at least one claim and every claim it evidences was
+    /// superseded, retracted or voided, and such a memory ranks at half its
+    /// score. A contested claim does not make its evidence stale. Whether a
     /// row is a consolidation summary is carried by
     /// `consolidated_at_unix_nanos`, not by a flag bit.
     pub flags: u32,
@@ -2399,7 +2398,7 @@ pub struct EnrichedStatement {
     ///
     /// Optional on the wire so an older peer that omits it still decodes;
     /// absent means "no entity object", which is the safe reading.
-    #[serde(default, with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(default, with = "crate::cbor::opt_byte_array16")]
     pub object_entity_id: Option<[u8; 16]>,
     pub confidence: f32,
     /// When the statement's EVENT happened, in unix nanos — the reified
@@ -2699,7 +2698,7 @@ pub struct LinkRequest {
     pub weight: f32,
     #[serde(with = "serde_bytes")]
     pub request_id: WireUuid,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Effective identity this link runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
@@ -2718,7 +2717,7 @@ pub struct UnlinkRequest {
     pub kind: EdgeKindWire,
     #[serde(with = "serde_bytes")]
     pub request_id: WireUuid,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Effective identity this unlink runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
@@ -2857,7 +2856,7 @@ mod serde_smoke {
 
     #[test]
     fn recall_space_read_round_trips_through_the_wire_codec() {
-        use crate::codec::cbor::{from_cbor_bytes, to_cbor_bytes};
+        use crate::cbor::{from_cbor_bytes, to_cbor_bytes};
         let read = RecallTraceSpaceRead {
             space: [7; 16],
             tip: Some(RecallTraceSpaceTip {
@@ -2908,7 +2907,7 @@ mod serde_smoke {
             text: "older response".into(),
             artifact: EncodeStageArtifact::default(),
         };
-        let bytes = crate::codec::cbor::to_cbor_bytes(&older);
+        let bytes = crate::cbor::to_cbor_bytes(&older);
         let decoded = ResponseBody::decode(Opcode::MemoryInspectResp, &bytes)
             .expect("a missing edge key must not cost the caller the whole response");
 
@@ -2960,8 +2959,8 @@ mod serde_smoke {
         // what proves the floats are not double-encoded into the map.
         let mut req_other = req.clone();
         req_other.vector = vec![9.0; 32];
-        let cbor_a = crate::codec::cbor::to_cbor_bytes(&req);
-        let cbor_b = crate::codec::cbor::to_cbor_bytes(&req_other);
+        let cbor_a = crate::cbor::to_cbor_bytes(&req);
+        let cbor_b = crate::cbor::to_cbor_bytes(&req_other);
         assert_eq!(
             cbor_a, cbor_b,
             "CBOR prefix must be invariant to vector contents (single-encode)"
@@ -2969,7 +2968,7 @@ mod serde_smoke {
 
         // The raw little-endian f32 trailer bytes must NOT appear inside
         // the CBOR section.
-        let raw = crate::codec::cbor::f32_slice_to_le_bytes(&vector);
+        let raw = crate::cbor::f32_slice_to_le_bytes(&vector);
         assert!(
             !cbor_a.windows(raw.len()).any(|w| w == raw.as_slice()),
             "CBOR section must not contain the raw f32 vector bytes"
@@ -3103,7 +3102,7 @@ mod serde_smoke {
 #[cfg(test)]
 mod feedback_tests {
     use super::*;
-    use crate::codec::cbor::to_cbor_bytes;
+    use crate::cbor::to_cbor_bytes;
     use crate::codec::opcode::Opcode;
     use crate::envelope::request::RequestBody;
     use crate::envelope::response::ResponseBody;

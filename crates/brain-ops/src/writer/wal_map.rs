@@ -67,8 +67,9 @@ use brain_storage::wal::payload::{
     SpaceEncodePayloadError, UnlinkPayload, UpdateKindPayload, UpdateSessionPayload, WalPayload,
 };
 
-use crate::apply::entity::mention_from_upsert_phase;
-use crate::apply::statement::statement_from_upsert_phase;
+use crate::upsert_phase::{
+    mention_from_upsert_phase, statement_from_upsert_phase, NO_CITING_MEMORY,
+};
 use crate::write::{
     Phase, SpaceEncodeIntent, SupersedeReplacement, SupersedeTarget, TombstoneTarget, Write,
 };
@@ -703,7 +704,7 @@ fn non_relation_phase_to_wal_payload(
                         .unwrap_or(brain_core::SubjectId::KNOWLEDGE_BASE)
                         .to_bytes(),
                     session_id: session.raw(),
-                    memory_id: crate::apply::entity::NO_CITING_MEMORY.to_be_bytes(),
+                    memory_id: NO_CITING_MEMORY.to_be_bytes(),
                     recorded_at_unix_nanos: *at_unix_nanos,
                     spelling: spelling.clone(),
                     attributes_blob: attributes_blob.clone(),
@@ -735,7 +736,7 @@ fn non_relation_phase_to_wal_payload(
                         .unwrap_or(brain_core::SubjectId::KNOWLEDGE_BASE)
                         .to_bytes(),
                     session_id: session.raw(),
-                    memory_id: crate::apply::entity::NO_CITING_MEMORY.to_be_bytes(),
+                    memory_id: NO_CITING_MEMORY.to_be_bytes(),
                     recorded_at_unix_nanos: *at_unix_nanos,
                     spelling: new_spelling.clone(),
                     attributes_blob: Vec::new(),

@@ -55,8 +55,9 @@ pub use space_derivation::{
     SpaceDerivationPayloadError, MAX_DERIVATIONS_PER_RECORD, MAX_DERIVATION_RECORD_BYTES,
 };
 pub use space_edit::{
-    SpaceEditPayload, SpaceEditRecord, SpaceRequestPayload, SpaceRequestPayloadError,
-    SpaceRequestRecord, SpaceSchemaPayload, SpaceSchemaRecord, SpaceUsagePayload, SpaceUsageRecord,
+    SpaceConsolidationPayload, SpaceConsolidationRecord, SpaceEditPayload, SpaceEditRecord,
+    SpaceRequestPayload, SpaceRequestPayloadError, SpaceRequestRecord, SpaceSchemaPayload,
+    SpaceSchemaRecord, SpaceUsagePayload, SpaceUsageRecord, MAX_SPACE_CONSOLIDATION_BODY,
     MAX_SPACE_EDIT_BODY, MAX_SPACE_SCHEMA_BODY, MAX_SPACE_USAGE_BODY,
 };
 pub use space_entity_vectors::{
@@ -940,6 +941,7 @@ impl WalPayload {
             WalRecordKind::SpaceUsage => return Err(WalPayloadError::ExactSpaceDispatch),
             WalRecordKind::SpaceRetire => return Err(WalPayloadError::ExactSpaceDispatch),
             WalRecordKind::SpaceSubjectErase => return Err(WalPayloadError::ExactSpaceDispatch),
+            WalRecordKind::SpaceConsolidation => return Err(WalPayloadError::ExactSpaceDispatch),
             WalRecordKind::Forget => Self::Forget(decode_forget(&mut r)?),
             WalRecordKind::Link => Self::Link(decode_link(&mut r)?),
             WalRecordKind::Unlink => Self::Unlink(decode_unlink(&mut r)?),

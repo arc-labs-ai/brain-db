@@ -649,3 +649,79 @@ fn a_request_id_is_scoped_to_its_space() {
         1
     );
 }
+
+#[test]
+fn salience_now_closed_form_and_used_resets_anchor() {
+    const DAY: u64 = 86_400 * 1_000_000_000;
+    let never_used = SpaceMemoryUsage::default();
+    let episodic = |usage: &SpaceMemoryUsage, now: u64| {
+        salience_now(0.8, MemoryKind::Episodic, T0, usage, now)
+    };
+    assert_eq!(episodic(&never_used, T0), 0.8);
+    assert_eq!(episodic(&never_used, T0 - DAY), 0.8);
+    assert!((episodic(&never_used, T0 + 30 * DAY) - 0.4).abs() < 1e-6);
+    assert!((episodic(&never_used, T0 + 60 * DAY) - 0.2).abs() < 1e-6);
+    let semantic = salience_now(0.8, MemoryKind::Semantic, T0, &never_used, T0 + 365 * DAY);
+    assert!((semantic - 0.4).abs() < 1e-6);
+    let consolidated = salience_now(
+        0.8,
+        MemoryKind::Consolidated,
+        T0,
+        &never_used,
+        T0 + 90 * DAY,
+    );
+    assert!((consolidated - 0.4).abs() < 1e-6);
+
+    assert_eq!(episodic(&never_used, T0 + 3650 * DAY), SALIENCE_FLOOR);
+    let below_floor = salience_now(0.01, MemoryKind::Episodic, T0, &never_used, T0 + 3650 * DAY);
+    assert_eq!(below_floor, 0.01);
+
+    let used_last_month = SpaceMemoryUsage {
+        used: 1,
+        last_used_at_unix_nanos: T0 + 30 * DAY,
+        ..SpaceMemoryUsage::default()
+    };
+    assert_eq!(episodic(&used_last_month, T0 + 30 * DAY), 0.8);
+    assert!((episodic(&used_last_month, T0 + 60 * DAY) - 0.4).abs() < 1e-6);
+    let recalled_only = SpaceMemoryUsage {
+        recalled: 9,
+        last_recalled_at_unix_nanos: T0 + 30 * DAY,
+        ..SpaceMemoryUsage::default()
+    };
+    assert!((episodic(&recalled_only, T0 + 30 * DAY) - 0.4).abs() < 1e-6);
+}
+
+#[test]
+fn usage_prior_rewards_use_and_quarters_a_wrong_report() {
+    let usage = |used, not_used, wrong| SpaceMemoryUsage {
+        used,
+        not_used,
+        wrong,
+        ..SpaceMemoryUsage::default()
+    };
+    assert_eq!(usage_prior(&usage(0, 0, 0)), 1.0);
+    assert!((usage_prior(&usage(2, 0, 0)) - 1.5).abs() < 1e-6);
+    assert!((usage_prior(&usage(1, 1, 0)) - 1.0).abs() < 1e-6);
+    assert!((usage_prior(&usage(0, 2, 0)) - 0.5).abs() < 1e-6);
+    assert_eq!(usage_prior(&usage(u32::MAX, 0, 0)), 1.5);
+    assert_eq!(usage_prior(&usage(0, u32::MAX, 0)), 0.5);
+    assert!((usage_prior(&usage(2, 0, 1)) - 0.375).abs() < 1e-6);
+}
+
+#[test]
+fn the_reader_answers_the_empty_row_for_an_uncounted_memory() {
+    let fixture = fixture();
+    let [counted, uncounted] = fixture.seed(&[1, 2])[..] else {
+        unreachable!("two seeded memories")
+    };
+    let batch = fixture.feedback(9, 5, &[(counted, UsageVerdict::Used)]);
+    fixture.commit(&batch, 3).unwrap();
+    let rtxn = fixture.db.read_txn().unwrap();
+    let reader = SpaceUsageReader::open(&rtxn, fixture.scope).unwrap();
+    assert_eq!(reader.usage(counted).unwrap().used, 1);
+    assert_eq!(reader.usage(counted).unwrap().last_used_at_unix_nanos, T0);
+    assert_eq!(
+        reader.usage(uncounted).unwrap(),
+        SpaceMemoryUsage::default()
+    );
+}

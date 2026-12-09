@@ -57,8 +57,7 @@ const SPACE: &str = "prod";
 const AT_MS: u64 = 1_700_000_000_000;
 const NOW: u64 = 1_700_000_000_000_000_000;
 const SECRET_TEXT: &str = "alice banked at northgate credit union until march";
-const SECRET_BUNDLE: &str =
-    r#"{"keyword_fields":[],"hype_questions":[],"graph":{"nodes":[],"edges":[]}}"#;
+const SECRET_BUNDLE: &str = r#"{"keyword_fields":[],"graph":{"nodes":[],"edges":[]}}"#;
 
 type Keys = KeystoreEntityKeys<Arc<MemoryReplica>>;
 

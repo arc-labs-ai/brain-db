@@ -42,6 +42,7 @@ mod residency;
 pub mod schema_migration;
 pub mod slot_reclaim;
 pub mod snapshot;
+pub mod space_consolidation;
 mod space_derivation;
 pub mod space_entity_index;
 pub mod space_graph_warm;
@@ -61,7 +62,7 @@ pub use residency::{
 pub use space_derivation::{
     plan_space_graph, DerivationMemberOutcome, PlannedSpaceGraph, PortFuture,
     SpaceDerivationCommitted, SpaceDerivationInput, SpaceDerivationPort, SpaceDerivationPortError,
-    SpaceDerivationTarget, SPACE_TARGETS_PER_CYCLE,
+    SpaceDerivationTarget, SpaceVocabulary, SPACE_TARGETS_PER_CYCLE,
 };
 
 /// A row's owning tenant scope: `(namespace_id, space_id_bytes)`.

@@ -101,7 +101,7 @@ impl super::EdgeReplay for MetadataDb {
         timestamp_ns: u64,
         p: &LinkPayload,
     ) -> Result<(), MetadataSinkError> {
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             match validate_link(&wtxn, p)? {
                 Err(
@@ -168,7 +168,7 @@ impl super::EdgeReplay for MetadataDb {
         _timestamp_ns: u64,
         p: &UnlinkPayload,
     ) -> Result<(), MetadataSinkError> {
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             let record = RowScope::from_bytes(p.namespace_id.raw(), <[u8; 16]>::from(p.space_id));
             if names_another_tenants_memory(&wtxn, p.source, p.target, record)? {

@@ -49,10 +49,12 @@ use brain_storage::SpaceIdentity;
 use parking_lot::Mutex;
 
 use super::custody::{CustodyCache, NamespaceCustody};
-use super::errors::{owner_faulted, unavailable};
+use super::errors::{owner_faulted, space_retiring, unavailable};
 
 pub use hints::{HintObservation, SpaceWorkHints};
-pub use metrics::{RegistryMetrics, RegistryReport, ReportPhase, SlotCensus};
+pub use metrics::{
+    RegistryMetrics, RegistryReport, RegistrySample, ReportPhase, RetireOutcome, SlotCensus,
+};
 #[cfg(feature = "wal-crash-test-hooks")]
 pub use open::fixtures;
 pub use open::{open_slot, OpenFailure, OpenedSlot, SlotSource};
@@ -133,7 +135,6 @@ pub enum EvictedRecords {
     Draining(brain_planner::executor::DrainingSpaceRecords),
     /// A retired generation whose records its delete already closed: its
     /// charge releases at the next poll.
-    #[cfg_attr(not(test), expect(dead_code))]
     Closed(SpaceIdentity),
 }
 
@@ -161,11 +162,12 @@ impl Drain for EvictedRecords {
 
 /// A retiring slot's generation, handed to its durable SPACE_DELETE: the
 /// records drain their readers and writer before it can be erased.
-#[cfg_attr(not(test), expect(dead_code))]
 pub struct RetiringGeneration {
     retirement: SlotRetirement,
     custody: NamespaceCustody,
     records: EvictedRecords,
+    /// When the delete's record was durable and the generation began draining.
+    durable_at: Instant,
 }
 
 #[cfg_attr(not(test), expect(dead_code))]
@@ -185,23 +187,25 @@ impl RetiringGeneration {
             retirement,
             custody,
             records,
+            durable_at,
         } = self;
         match records.try_close() {
             Ok(()) => RetiringClose::Closed(RetiredGeneration {
                 retirement,
                 custody,
+                durable_at,
             }),
             Err(records) => RetiringClose::Held(Self {
                 retirement,
                 custody,
                 records,
+                durable_at,
             }),
         }
     }
 }
 
 /// How one attempt to close a retiring generation ended.
-#[cfg_attr(not(test), expect(dead_code))]
 pub enum RetiringClose {
     Closed(RetiredGeneration),
     /// A reader or writer still holds the records.
@@ -210,10 +214,10 @@ pub enum RetiringClose {
 
 /// A retiring generation whose records have closed: its files can be erased,
 /// and its slot removed with [`SpaceRegistry::remove_retired`].
-#[cfg_attr(not(test), expect(dead_code))]
 pub struct RetiredGeneration {
     retirement: SlotRetirement,
     custody: NamespaceCustody,
+    durable_at: Instant,
 }
 
 #[cfg_attr(not(test), expect(dead_code))]
@@ -280,6 +284,11 @@ impl<J: LaneWork> SpaceRegistry<J> {
 
     pub fn custody(&self) -> &CustodyCache {
         &self.custody
+    }
+
+    /// Where the registry's slots open their generations from.
+    pub fn source(&self) -> &SlotSource {
+        &self.source
     }
 
     /// The slot's published read, opening it from cold if no caller is. A
@@ -374,7 +383,6 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// generation but could not finish erasing it: the slot refuses every
     /// operation until restart replays the delete, and the closed
     /// generation's charge is released.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn fault_retired(
         &self,
         key: SlotKey,
@@ -389,9 +397,11 @@ impl<J: LaneWork> SpaceRegistry<J> {
         let RetiredGeneration {
             retirement,
             custody,
+            durable_at: _,
         } = retired;
         drop(custody);
         self.release_retired(key, retirement);
+        self.metrics.retirement(RetireOutcome::Faulted, None);
     }
 
     fn log_fault(&self, key: SlotKey, fault: SlotFault) {
@@ -410,7 +420,6 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// callers of the space are answered `space not found`, readers already
     /// admitted keep their permits, and the slot is never evicted. `None`
     /// when the slot is not ready.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn begin_retire(&self, slot: &Slot<J>, request_id: RequestId) -> Option<SlotRetirement> {
         slot.begin_retire(request_id, PublishedRead::identity)
     }
@@ -422,7 +431,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
     pub fn abort_retire(&self, slot: &Slot<J>) -> bool {
         let aborted = slot.abort_retire().is_some();
         if aborted {
-            self.metrics.retire_abort();
+            self.metrics.retirement(RetireOutcome::Aborted, None);
         }
         aborted
     }
@@ -431,7 +440,6 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// drain and erase. The slot stays in the map, refusing every caller,
     /// until [`Self::remove_retired`]. `None` when the slot is not retiring
     /// or its generation was already taken.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn drain_retired(&self, slot: &Slot<J>) -> Option<RetiringGeneration> {
         let (retirement, ready, published) = slot.drain_retiring()?;
         published.withdraw();
@@ -441,13 +449,13 @@ impl<J: LaneWork> SpaceRegistry<J> {
             retirement,
             custody,
             records: EvictedRecords::Held(records),
+            durable_at: Instant::now(),
         })
     }
 
     /// The retired generation of `key` is erased: take its slot out of the
     /// map and release its charge. Refused when `retired` is not the
     /// retirement `slot` holds. Blocking pool only.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn remove_retired(
         &self,
         key: SlotKey,
@@ -463,15 +471,16 @@ impl<J: LaneWork> SpaceRegistry<J> {
         let RetiredGeneration {
             retirement,
             custody,
+            durable_at,
         } = retired;
         drop(custody);
         self.release_retired(key, retirement);
-        self.metrics.retirement();
+        self.metrics
+            .retirement(RetireOutcome::Retired, Some(durable_at.elapsed()));
         Ok(())
     }
 
     /// Whether `key`'s slot is being retired by a SPACE_DELETE.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn is_retiring(&self, key: SlotKey) -> bool {
         self.slots
             .lock()
@@ -480,7 +489,6 @@ impl<J: LaneWork> SpaceRegistry<J> {
     }
 
     /// Release the charge of a retired generation whose records closed.
-    #[cfg_attr(not(test), expect(dead_code))]
     fn release_retired(&self, key: SlotKey, retirement: SlotRetirement) {
         {
             let mut residency = self.residency.lock();
@@ -620,12 +628,22 @@ impl<J: LaneWork> SpaceRegistry<J> {
 
     /// The registry's slots by state and its counters, as they stand.
     pub fn report(&self) -> RegistryReport {
+        self.metrics.report(self.census())
+    }
+
+    /// The registry's slots by state, its counters and its lane timings, for
+    /// the `/metrics` scrape.
+    pub fn sample(&self) -> RegistrySample {
+        self.metrics.sample(self.census())
+    }
+
+    fn census(&self) -> SlotCensus {
         let mut census = SlotCensus::default();
         for slot in self.slots.lock().values() {
             census.count(slot.phase(), slot.lane().load());
         }
         census.reserve(self.residency.lock().reserved().cache_bytes());
-        self.metrics.report(census)
+        census
     }
 
     /// The slot of `key`, created cold when absent, and the caller's next
@@ -941,14 +959,6 @@ impl<J: LaneWork> SpaceRegistry<J> {
     #[cfg(test)]
     fn slot(&self, key: SlotKey) -> Option<Arc<Slot<J>>> {
         self.slots.lock().get(&key).cloned()
-    }
-}
-
-/// A space whose SPACE_DELETE is under way is answered as absent.
-fn space_retiring() -> OpError {
-    OpError::NotFound {
-        what: "space",
-        detail: "this space is being deleted".into(),
     }
 }
 

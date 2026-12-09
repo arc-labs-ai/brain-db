@@ -122,6 +122,9 @@ COPY --from=model --chown=brain:brain /models/gliner2.5-multi-v1 /opt/brain/mode
 USER brain
 WORKDIR /var/lib/brain
 
+# Two glibc malloc arenas: memory freed by any thread is reused, so RSS stays bounded.
+ENV MALLOC_ARENA_MAX=2
+
 # Data plane (binary wire protocol) + public HTTP (/healthz, /readyz, /metrics).
 # `admin_addr` (default 9092 — /v1/* routes) is loopback-only by
 # config and is not EXPOSEd: reach it via `docker exec brain ...`.

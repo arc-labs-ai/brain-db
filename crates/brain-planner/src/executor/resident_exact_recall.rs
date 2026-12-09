@@ -1,12 +1,19 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use brain_core::{EntityId, PredicateId};
+use brain_core::{EntityId, MemoryKind, PredicateId};
 use brain_index::tantivy_shard::tokenizer::lexical_terms;
 use brain_index::{RankedItem, RankedItemId};
+use brain_metadata::space_usage::{
+    salience_now, usage_prior, SpaceMemoryUsage, SpaceUsageError, SpaceUsageReader,
+};
+use brain_metadata::statement::resolve::currency_byte;
 use brain_metadata::tables::edge::{
     derived_by as edge_derived_by, list_memory_edges_from_checked, origin as edge_origin,
     visit_memory_incident_edges, EdgeData, MemoryEdgePage,
+};
+use brain_metadata::tables::statement::{
+    StatementMetadata, STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE,
 };
 use brain_metadata::{predicate_lookup_by_qname, DeclScope, PredicateOpError};
 
@@ -17,7 +24,8 @@ use crate::query::{
 };
 use crate::recall_limits::{
     CANDIDATES, CLAIM_ROWS, GRAPH_DEPTH, GRAPH_EDGE_ENTRIES, GRAPH_FANOUT, GRAPH_SEEDS,
-    LEXICAL_CANDIDATES, RETURNED_EDGES, SCAN_ROWS, TEXT_BYTES, TXN_OVERLAY_ENTRIES,
+    LEXICAL_CANDIDATES, RETURNED_EDGES, SCAN_ROWS, STALE_EVIDENCE_CLAIMS, TEXT_BYTES,
+    TXN_OVERLAY_ENTRIES,
 };
 use crate::resolution::{read_cell, CellClaim, CellReading, DeclaredCell};
 use crate::retrieval::fusion::{fuse_rrf, FusedItem, RetrieverContribution};
@@ -25,6 +33,13 @@ use crate::retrieval::router::{PerRetrieverWeights, Retriever};
 
 use super::postings::{LexicalCounters, LexicalTraversal, PredicateWork};
 use super::*;
+
+#[path = "resident_exact_recall_consolidated.rs"]
+mod consolidated;
+#[path = "resident_exact_recall_weighing.rs"]
+mod weighing;
+use consolidated::DerivedFromReads;
+use weighing::{BoundedWeighing, CandidateReads};
 
 const CHECKPOINT_INTERVAL: usize = 64;
 const TRACE_SAMPLE: usize = 64;
@@ -42,6 +57,8 @@ pub struct ExactRecallInputs<'a> {
     threshold: f32,
     overlay: Option<RecallTxnOverlay>,
     limits: RecallLimits,
+    read_at_unix_nanos: u64,
+    salience_floor: f32,
 }
 
 /// Limits resolved once per recall; a caller may only lower them.
@@ -96,7 +113,25 @@ impl<'a> ExactRecallInputs<'a> {
             threshold,
             overlay: None,
             limits: RecallLimits::default(),
+            read_at_unix_nanos: 0,
+            salience_floor: 0.0,
         }
+    }
+
+    /// Reads salience as of `now_unix_nanos`. Without a read time, each hit's
+    /// salience is read at its anchor, undecayed.
+    #[must_use]
+    pub fn read_at(mut self, now_unix_nanos: u64) -> Self {
+        self.read_at_unix_nanos = now_unix_nanos;
+        self
+    }
+
+    /// Drops every hit whose salience at the read time is below `floor`, a
+    /// value in `[0, 1]`.
+    #[must_use]
+    pub fn with_salience_floor(mut self, floor: f32) -> Self {
+        self.salience_floor = floor;
+        self
     }
 
     /// Lowers the number of edge entries one graph walk may visit; it cannot exceed the plan ceiling.
@@ -483,31 +518,217 @@ fn overlay_refusal() -> QueryExecutionError {
     .into()
 }
 
+/// One returned memory. Its ranking's fused score is the RRF score times the
+/// hit's [`RecallWeight::factor`]; a `Consolidated` hit ranks at the best such
+/// score among itself and the sources it replaced in the page.
 pub struct ResidentMemoryHit {
     row: MemoryMetadata,
     text: String,
     ranking: FusedItem,
     edges: Option<MemoryEdgePage>,
+    weight: RecallWeight,
 }
 
 impl ResidentMemoryHit {
-    pub fn new(
+    fn new(
         row: MemoryMetadata,
         text: String,
         ranking: FusedItem,
         edges: Option<MemoryEdgePage>,
+        weight: RecallWeight,
     ) -> Self {
         Self {
             row,
             text,
             ranking,
             edges,
+            weight,
         }
+    }
+
+    /// What the recall read about this hit beyond its fused rank.
+    pub fn weight(&self) -> RecallWeight {
+        self.weight
     }
 
     pub fn into_parts(self) -> (MemoryMetadata, String, FusedItem, Option<MemoryEdgePage>) {
         (self.row, self.text, self.ranking, self.edges)
     }
+}
+
+/// What a recall reads about one hit beyond its fused rank, at the recall's
+/// read time. Nothing here is stored: salience decays and the stale flag
+/// follows the claims as they stand when the recall runs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RecallWeight {
+    salience_now: f32,
+    usage: SpaceMemoryUsage,
+    stale: bool,
+}
+
+impl RecallWeight {
+    /// The memory's salience at the read time; see
+    /// [`brain_metadata::space_usage::salience_now`].
+    pub fn salience_now(&self) -> f32 {
+        self.salience_now
+    }
+
+    /// The prior the memory's reported use earns; see
+    /// [`brain_metadata::space_usage::usage_prior`].
+    pub fn prior(&self) -> f32 {
+        usage_prior(&self.usage)
+    }
+
+    /// The memory's usage row; the empty row when nothing was counted.
+    pub fn usage(&self) -> SpaceMemoryUsage {
+        self.usage
+    }
+
+    /// Whether the memory evidences at least one claim and every claim it
+    /// evidences was withdrawn by an operation: superseded, retracted or
+    /// voided. A contested claim keeps its evidence current.
+    pub fn is_stale(&self) -> bool {
+        self.stale
+    }
+
+    /// The largest [`factor`](Self::factor) any weight reaches: full
+    /// salience, the highest usage prior, current evidence.
+    pub const MAX_FACTOR: f64 = 1.5;
+
+    /// The multiplier on the hit's RRF score:
+    /// `(0.5 + 0.5·salience_now) · prior`, halved for stale evidence, with
+    /// `salience_now` read within `[0, 1]`. Never above [`Self::MAX_FACTOR`].
+    pub fn factor(&self) -> f64 {
+        let salience = 0.5 + 0.5 * f64::from(self.salience_now.clamp(0.0, 1.0));
+        let stale = if self.stale { 0.5 } else { 1.0 };
+        salience * f64::from(self.prior()) * stale
+    }
+}
+
+/// The hits a recall hydrates, in order, with the weight each was ranked by.
+struct WeighedRanks {
+    items: Vec<FusedItem>,
+    weights: HashMap<MemoryId, RecallWeight>,
+}
+
+/// `(namespace, space, memory, statement)` evidence index key.
+type EvidenceKey = (u32, [u8; 16], [u8; 16], [u8; 16]);
+
+/// Reads hits' weights inside one recall snapshot, each table opened once.
+struct RecallWeigher {
+    usage: SpaceUsageReader,
+    evidence: redb::ReadOnlyTable<EvidenceKey, ()>,
+    statements: redb::ReadOnlyTable<[u8; 16], StatementMetadata>,
+    scope: RowScope,
+    read_at_unix_nanos: u64,
+    salience_floor: f32,
+}
+
+impl RecallWeigher {
+    fn open(
+        txn: &redb::ReadTransaction,
+        scope: RowScope,
+        inputs: &ExactRecallInputs<'_>,
+    ) -> RecallResult<Self> {
+        Ok(Self {
+            usage: SpaceUsageReader::open(txn, scope).map_err(usage_fault)?,
+            evidence: txn
+                .open_table(STATEMENTS_BY_EVIDENCE_TABLE)
+                .map_err(ResidentSpaceRecordsError::from)?,
+            statements: txn
+                .open_table(STATEMENTS_TABLE)
+                .map_err(ResidentSpaceRecordsError::from)?,
+            scope,
+            read_at_unix_nanos: inputs.read_at_unix_nanos,
+            salience_floor: inputs.salience_floor,
+        })
+    }
+
+    /// `row`'s weight before its evidence is read, or `None` when its
+    /// salience at the read time is below the floor. A memory still pending
+    /// in the transaction has no usage row.
+    fn weigh(&self, row: &MemoryMetadata, pending: bool) -> RecallResult<Option<RecallWeight>> {
+        let id = row.memory_id();
+        let kind = row.kind().map_err(|error| {
+            ResidentSpaceRecordsError::SearchIndex(format!("memory {id:?}: {error}"))
+        })?;
+        let usage = if pending {
+            SpaceMemoryUsage::default()
+        } else {
+            self.usage.usage(id).map_err(usage_fault)?
+        };
+        let salience_now = salience_now(
+            row.salience_initial,
+            kind,
+            row.created_at_unix_nanos,
+            &usage,
+            self.read_at_unix_nanos,
+        );
+        if salience_now < self.salience_floor {
+            return Ok(None);
+        }
+        Ok(Some(RecallWeight {
+            salience_now,
+            usage,
+            stale: false,
+        }))
+    }
+
+    /// `weight` with its stale flag read from the claims committed `memory`
+    /// evidences.
+    fn with_evidence(
+        &self,
+        mut weight: RecallWeight,
+        memory: MemoryId,
+    ) -> RecallResult<RecallWeight> {
+        weight.stale = self.evidence_withdrawn(memory)?;
+        Ok(weight)
+    }
+
+    /// Whether `memory` evidences between one and [`STALE_EVIDENCE_CLAIMS`]
+    /// claims and every one was withdrawn by an operation.
+    fn evidence_withdrawn(&self, memory: MemoryId) -> RecallResult<bool> {
+        let memory = memory.to_be_bytes();
+        let (namespace, space) = (self.scope.namespace_id, self.scope.space_id_bytes);
+        let entries = self
+            .evidence
+            .range((namespace, space, memory, [0; 16])..=(namespace, space, memory, [0xFF; 16]))
+            .map_err(ResidentSpaceRecordsError::from)?;
+        let mut claims = 0_usize;
+        for entry in entries {
+            let (key, _) = entry.map_err(ResidentSpaceRecordsError::from)?;
+            let Some(claim) = self
+                .statements
+                .get(&key.value().3)
+                .map_err(ResidentSpaceRecordsError::from)?
+            else {
+                continue;
+            };
+            claims += 1;
+            if claims > STALE_EVIDENCE_CLAIMS || !withdrawn_by_operation(claim.value().currency) {
+                return Ok(false);
+            }
+        }
+        Ok(claims > 0)
+    }
+}
+
+/// Whether a claim in stored state `currency` was withdrawn by an operation
+/// naming it or displacing it.
+fn withdrawn_by_operation(currency: u8) -> bool {
+    matches!(
+        currency,
+        currency_byte::SUPERSEDED | currency_byte::RETRACTED | currency_byte::VOIDED
+    )
+}
+
+fn usage_fault(error: SpaceUsageError) -> QueryExecutionError {
+    match error {
+        SpaceUsageError::Table(error) => ResidentSpaceRecordsError::from(error),
+        SpaceUsageError::Storage(error) => ResidentSpaceRecordsError::from(error),
+        other => ResidentSpaceRecordsError::SearchIndex(format!("space usage: {other}")),
+    }
+    .into()
 }
 
 pub struct ExactRecallOutput {
@@ -1228,10 +1449,13 @@ fn enforce_ceiling(count: u64, ceiling: u64) -> Result<(), QueryBudgetError> {
 }
 
 impl ResidentSpaceUse {
+    /// Walks the graph from `seeds` to the memories it reaches that are not
+    /// `direct` candidates.
     fn expand_graph(
         &self,
         read: RecallRead<'_>,
-        direct: &[FusedItem],
+        seeds: &[MemoryId],
+        direct: &impl Fn(MemoryId) -> bool,
         accepts: &impl Fn(&MemoryMetadata) -> bool,
         limits: GraphWalkLimits,
         overlay: Option<&RecallTxnOverlay>,
@@ -1242,26 +1466,8 @@ impl ResidentSpaceUse {
             table,
         } = read;
         let txn = snapshot.txn;
-        let direct_ids: HashSet<_> = direct
-            .iter()
-            .filter_map(|item| match item.id {
-                RankedItemId::Memory(id) => Some(id),
-                _ => None,
-            })
-            .collect();
         let mut reached = HashMap::<MemoryId, usize>::new();
-        let mut seeds = HashSet::new();
-        let mut frontier = Vec::new();
-        for item in direct {
-            if let RankedItemId::Memory(id) = item.id {
-                if seeds.insert(id) {
-                    frontier.push(id);
-                    if frontier.len() == GRAPH_SEEDS {
-                        break;
-                    }
-                }
-            }
-        }
+        let mut frontier = seeds.to_vec();
         let mut entries = 0usize;
         let mut overlay_edges_seen = HashSet::new();
         for depth in 1..=GRAPH_DEPTH {
@@ -1303,7 +1509,7 @@ impl ResidentSpaceUse {
                         if row.is_active()
                             && !row.is_tombstoned()
                             && accepts(&row)
-                            && !direct_ids.contains(&peer)
+                            && !direct(peer)
                             && !reached.contains_key(&peer)
                         {
                             reached.insert(peer, depth);
@@ -1364,7 +1570,8 @@ impl ResidentSpaceUse {
         ));
         let context = ExecutionContext::new(plan.scope(), self, deadline, budget)?;
         context.check()?;
-        if !(0.0..=1.0).contains(&inputs.threshold) {
+        if !(0.0..=1.0).contains(&inputs.threshold) || !(0.0..=1.0).contains(&inputs.salience_floor)
+        {
             return Err(QueryExecutionError::InvalidRecallPlan);
         }
 
@@ -1496,6 +1703,8 @@ impl ResidentSpaceUse {
                         snapshot,
                         table: &table,
                     };
+                    let scope = RowScope::new(self.records.namespace, self.identity().space());
+                    let weigher = RecallWeigher::open(txn, scope, &inputs)?;
                     let mut payload_keys = RecallKeys::new(&mut keys);
                     let mut semantic = Vec::new();
                     if let Some(lane) = &pipeline.semantic {
@@ -1563,24 +1772,37 @@ impl ResidentSpaceUse {
                     context.check()?;
                     let lanes = fusion_lanes(&pipeline, semantic, lexical);
                     admit_fusion(&context, &lanes, pipeline.fusion.candidates())?;
-                    let mut ranks =
-                        fuse_rrf(&lanes, pipeline.rrf_k, &PerRetrieverWeights::default());
+                    let ranks = fuse_rrf(&lanes, pipeline.rrf_k, &PerRetrieverWeights::default());
                     context.check()?;
+                    let mut reads = SnapshotReads {
+                        space: self,
+                        read,
+                        weigher: &weigher,
+                        overlay: inputs.overlay.as_ref(),
+                        edges: DerivedFromReads::new(txn, inputs.overlay.as_ref()),
+                    };
+                    let seed_count = if pipeline.graph_budget.is_some() {
+                        GRAPH_SEEDS
+                    } else {
+                        0
+                    };
+                    let mut weighing = BoundedWeighing::new(pipeline.limit.get(), seed_count);
+                    weighing.weigh_direct(&mut reads, ranks)?;
                     let mut graph_elapsed = Duration::ZERO;
                     if let Some(graph_budget) = pipeline.graph_budget {
                         let graph_start = metrics.is_some().then(Instant::now);
                         let (graph_items, edge_entries) = self.expand_graph(
                             read,
-                            &ranks,
+                            &weighing.seeds(GRAPH_SEEDS),
+                            &|memory| weighing.is_direct(memory),
                             &accepts,
                             GraphWalkLimits::new(graph_budget, inputs.limits),
                             inputs.overlay.as_ref(),
                         )?;
                         enforce_ceiling(
-                            (ranks.len() + graph_items.len()) as u64,
+                            (weighing.len() + graph_items.len()) as u64,
                             pipeline.fusion.candidates(),
                         )?;
-                        let last_direct_score = ranks.last().map_or(0.0, |item| item.fused_score);
                         // Graph-only raw scores are inverse hop distance; fused scores stay behind direct hits.
                         let mut graph_ranked: Vec<_> = graph_items
                             .iter()
@@ -1612,20 +1834,28 @@ impl ResidentSpaceUse {
                             metrics.graph =
                                 Some(work.finish(graph_budget, &graph_ranked, graph_elapsed));
                         }
-                        for item in graph_ranked {
-                            ranks.push(FusedItem {
-                                id: item.id,
-                                fused_score: last_direct_score * f64::from(item.score),
-                                contributing: vec![RetrieverContribution {
-                                    retriever: Retriever::Graph,
-                                    rank: item.rank,
-                                    raw_score: item.score,
-                                }],
-                                rerank_score: None,
-                            });
-                        }
+                        let graph_ids: Vec<MemoryId> =
+                            graph_items.iter().map(|(id, _)| *id).collect();
+                        // A graph-only score is at most half the lowest weighed direct score
+                        // and a weight at most 1.5, so a weighed graph-only hit stays behind
+                        // every direct hit.
+                        weighing.weigh_graph(&mut reads, &graph_ids, |last_direct_score| {
+                            graph_ranked
+                                .into_iter()
+                                .map(|item| FusedItem {
+                                    id: item.id,
+                                    fused_score: last_direct_score * f64::from(item.score),
+                                    contributing: vec![RetrieverContribution {
+                                        retriever: Retriever::Graph,
+                                        rank: item.rank,
+                                        raw_score: item.score,
+                                    }],
+                                    rerank_score: None,
+                                })
+                                .collect()
+                        })?;
                     }
-                    let fused = ranks.len() as u64;
+                    let fused = weighing.len() as u64;
                     if let (Some(metrics), Some(start)) = (&mut metrics, fusion_start) {
                         let ranked_lanes =
                             lanes.len() + usize::from(pipeline.graph_budget.is_some());
@@ -1653,6 +1883,8 @@ impl ResidentSpaceUse {
                         }
                     }
 
+                    let (mut ranks, weights) = weighing.finish(|| Ok(context.check()?))?;
+                    let limit_inputs = ranks.len() as u64;
                     let limit_start = metrics.is_some().then(Instant::now);
                     let survivors = ranks.len().min(pipeline.limit.get());
                     if let Some(metrics) = &mut metrics {
@@ -1679,7 +1911,7 @@ impl ResidentSpaceUse {
                         let elapsed = start.elapsed();
                         metrics.record(
                             ObservedOperator::Limit,
-                            observation(rows, fused, 0, 0, elapsed),
+                            observation(rows, limit_inputs, 0, 0, elapsed),
                         );
                         metrics.limit = Some(observation(0, rows, 0, 0, elapsed));
                     }
@@ -1687,7 +1919,10 @@ impl ResidentSpaceUse {
                         read,
                         &pipeline,
                         inputs.overlay.as_ref(),
-                        ranks,
+                        WeighedRanks {
+                            items: ranks,
+                            weights,
+                        },
                         &mut payload_keys,
                         metrics.as_mut(),
                     )
@@ -1871,7 +2106,7 @@ impl ResidentSpaceUse {
         read: RecallRead<'_>,
         pipeline: &RecallPipeline<'_>,
         overlay: Option<&RecallTxnOverlay>,
-        ranks: Vec<FusedItem>,
+        ranks: WeighedRanks,
         keys: &mut RecallKeys<'_, K, F>,
         metrics: Option<&mut ExactRecallMetrics>,
     ) -> RecallResult<Vec<ResidentMemoryHit>>
@@ -1886,6 +2121,10 @@ impl ResidentSpaceUse {
         } = read;
         let started = metrics.is_some().then(Instant::now);
         let budget = pipeline.hydration;
+        let WeighedRanks {
+            items: ranks,
+            weights,
+        } = ranks;
         let count = ranks.len() as u64;
         enforce_ceiling(count, budget.rows().min(budget.candidates()))?;
         let mut hits = Vec::with_capacity(ranks.len());
@@ -1990,7 +2229,10 @@ impl ResidentSpaceUse {
             } else {
                 None
             };
-            hits.push(ResidentMemoryHit::new(row, text, ranking, edges));
+            let weight = *weights
+                .get(&id)
+                .ok_or(QueryExecutionError::InvalidRecallPlan)?;
+            hits.push(ResidentMemoryHit::new(row, text, ranking, edges, weight));
         }
         if let (Some(metrics), Some(start)) = (metrics, started) {
             let measured = observation(
@@ -2004,6 +2246,62 @@ impl ResidentSpaceUse {
             metrics.hydration = Some(measured);
         }
         Ok(hits)
+    }
+}
+
+/// The candidate reads of one recall phase: rows from its memory table or
+/// the transaction's pending writes, weights from its weigher, and
+/// `DerivedFrom` edges from its snapshot.
+struct SnapshotReads<'r> {
+    space: &'r ResidentSpaceUse,
+    read: RecallRead<'r>,
+    weigher: &'r RecallWeigher,
+    overlay: Option<&'r RecallTxnOverlay>,
+    edges: DerivedFromReads<'r>,
+}
+
+impl CandidateReads for SnapshotReads<'_> {
+    fn weigh(&mut self, memory: MemoryId) -> RecallResult<Option<(RecallWeight, MemoryKind)>> {
+        let committed;
+        let (row, pending) = match self.overlay.and_then(|overlay| overlay.pending(memory)) {
+            Some((row, _)) => (row, true),
+            None => {
+                committed = self
+                    .space
+                    .read_memory_from(self.read.table, memory)?
+                    .ok_or(ResidentSpaceRecordsError::RankedMemoryMissing)?;
+                (&committed, false)
+            }
+        };
+        let Some(weight) = self.weigher.weigh(row, pending)? else {
+            return Ok(None);
+        };
+        let kind = row.kind().map_err(|error| {
+            ResidentSpaceRecordsError::SearchIndex(format!("memory {memory:?}: {error}"))
+        })?;
+        Ok(Some((weight, kind)))
+    }
+
+    fn evidence(&mut self, memory: MemoryId, weight: RecallWeight) -> RecallResult<RecallWeight> {
+        if self
+            .overlay
+            .is_some_and(|overlay| overlay.pending(memory).is_some())
+        {
+            return Ok(weight);
+        }
+        self.weigher.with_evidence(weight, memory)
+    }
+
+    fn sources(&mut self, summary: MemoryId) -> RecallResult<Option<Vec<MemoryId>>> {
+        self.edges.sources(summary)
+    }
+
+    fn holders(&mut self, memory: MemoryId) -> RecallResult<Vec<MemoryId>> {
+        self.edges.holders(memory)
+    }
+
+    fn check(&mut self) -> RecallResult<()> {
+        Ok(self.read.context.check()?)
     }
 }
 
@@ -2028,6 +2326,12 @@ fn admit_fusion(
     }
     context.check()?;
     Ok(())
+}
+
+/// Orders weighed hits by weighted score, highest first; ties keep their
+/// fused order.
+fn order_weighted(items: &mut [FusedItem]) {
+    items.sort_by(|left, right| right.fused_score.total_cmp(&left.fused_score));
 }
 
 pub fn ranked(id: MemoryId, score: f32) -> RankedItem {
@@ -2775,5 +3079,250 @@ mod observation_tests {
         assert_eq!(lane.frame_opens(), u64::MAX);
         assert_eq!(lane.rows_scored(), u64::MAX);
         assert_eq!(lane.confidence_rejections(), u64::MAX);
+    }
+}
+
+#[cfg(test)]
+mod weight_tests {
+    use super::*;
+    use brain_core::{
+        EvidenceEntry, EvidenceRef, ExtractorId, MemoryKind, NamespaceId, Polarity, PredicateId,
+        RequestId, SessionId, SourceGroup, SpaceId, Statement, StatementId, StatementKind,
+        StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
+    };
+    use brain_metadata::space_usage::{
+        commit_space_usage, SpaceUsageBatch, UsageFeedback, UsageTarget, UsageVerdict,
+    };
+    use brain_metadata::tables::statement::metadata_from_statement;
+    use brain_metadata::MetadataDb;
+    use brain_storage::wal::Lsn;
+    use brain_storage::{NamespaceUuid, SpaceIdentity};
+
+    const T0: u64 = 1_700_000_000_000_000_000;
+    const DAY: u64 = 86_400 * 1_000_000_000;
+
+    struct Space {
+        _dir: tempfile::TempDir,
+        db: MetadataDb,
+        namespace: NamespaceId,
+        space: SpaceId,
+        scope: RowScope,
+    }
+
+    impl Space {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+            let namespace = NamespaceId::from(7);
+            let space = SpaceId::new();
+            Self {
+                _dir: dir,
+                db,
+                namespace,
+                space,
+                scope: RowScope::new(namespace, space),
+            }
+        }
+
+        fn memory(&self, slot: u64, salience: f32) -> MemoryMetadata {
+            let id = MemoryId::pack(self.namespace.raw(), slot, 1);
+            let row = MemoryMetadata::new_active(
+                id,
+                self.namespace,
+                self.space,
+                SessionId::DEFAULT,
+                id.slot(),
+                id.version(),
+                None,
+                TrustTier::Observed,
+                MemoryKind::Episodic,
+                [3; 16],
+                salience,
+                4,
+                T0,
+            );
+            let wtxn = self.db.write_txn().unwrap();
+            wtxn.open_table(MEMORIES_TABLE)
+                .unwrap()
+                .insert(&id.to_be_bytes(), &row)
+                .unwrap();
+            wtxn.commit().unwrap();
+            row
+        }
+
+        fn feedback(&self, at: u64, items: &[(MemoryId, UsageVerdict)], lsn: u64) {
+            let identity =
+                SpaceIdentity::new(NamespaceUuid::allocate(), self.space, uuid::Uuid::now_v7())
+                    .unwrap();
+            let items: Vec<UsageFeedback> = items
+                .iter()
+                .map(|(memory, verdict)| UsageFeedback {
+                    memory: *memory,
+                    verdict: *verdict,
+                })
+                .collect();
+            let batch = SpaceUsageBatch::feedback(
+                UsageTarget {
+                    identity,
+                    namespace: self.namespace,
+                    at_unix_nanos: at,
+                },
+                RequestId::from([lsn as u8; 16]),
+                [lsn as u8; 32],
+                &items,
+            )
+            .unwrap();
+            commit_space_usage(self.db.write_txn().unwrap(), &batch, Lsn(lsn)).unwrap();
+        }
+
+        /// A claim citing `memory` and stored in state `currency`.
+        fn claim(&self, memory: MemoryId, currency: u8) {
+            let id = StatementId::new();
+            let statement = Statement::new_root(
+                id,
+                StatementKind::Attribute,
+                SubjectRef::Memory(memory),
+                PredicateId::from(1),
+                StatementObject::Value(StatementValue::Text("x".into())),
+                Polarity::Affirmed,
+                TrustTier::Asserted,
+                WriterChannel::first_party(1),
+                0.9,
+                EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
+                    memory,
+                    SourceGroup::from_group_id(1),
+                    0.9,
+                    T0,
+                    ExtractorId::from(0),
+                )]),
+                ExtractorId::from(0),
+                T0,
+                1,
+            );
+            let mut row = metadata_from_statement(&statement, self.scope);
+            row.currency = currency;
+            let wtxn = self.db.write_txn().unwrap();
+            wtxn.open_table(STATEMENTS_TABLE)
+                .unwrap()
+                .insert(&id.to_bytes(), &row)
+                .unwrap();
+            wtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE)
+                .unwrap()
+                .insert(
+                    &(
+                        self.scope.namespace_id,
+                        self.scope.space_id_bytes,
+                        memory.to_be_bytes(),
+                        id.to_bytes(),
+                    ),
+                    &(),
+                )
+                .unwrap();
+            wtxn.commit().unwrap();
+        }
+
+        fn weigh(&self, row: &MemoryMetadata, at: u64, floor: f32) -> Option<RecallWeight> {
+            let txn = self.db.read_txn().unwrap();
+            let inputs = ExactRecallInputs::new("cue", None, 0.0)
+                .read_at(at)
+                .with_salience_floor(floor);
+            let weigher = RecallWeigher::open(&txn, self.scope, &inputs).unwrap();
+            weigher
+                .weigh(row, false)
+                .unwrap()
+                .map(|weight| weigher.with_evidence(weight, row.memory_id()).unwrap())
+        }
+    }
+
+    fn fused(id: MemoryId, weight: RecallWeight) -> FusedItem {
+        FusedItem {
+            id: RankedItemId::Memory(id),
+            fused_score: weight.factor() / 60.0,
+            contributing: Vec::new(),
+            rerank_score: None,
+        }
+    }
+
+    #[test]
+    fn used_outranks_not_used_wrong_demoted() {
+        let space = Space::new();
+        let [used, neutral, not_used, wrong] = [1, 2, 3, 4].map(|slot| space.memory(slot, 0.6));
+        space.feedback(
+            T0,
+            &[
+                (used.memory_id(), UsageVerdict::Used),
+                (not_used.memory_id(), UsageVerdict::NotUsed),
+                (wrong.memory_id(), UsageVerdict::Used),
+            ],
+            1,
+        );
+        space.feedback(T0, &[(wrong.memory_id(), UsageVerdict::Wrong)], 2);
+
+        let weights = [&wrong, &not_used, &neutral, &used]
+            .map(|row| (row.memory_id(), space.weigh(row, T0, 0.0).unwrap()));
+        assert_eq!(weights[3].1.prior(), 4.0 / 3.0);
+        assert_eq!(weights[2].1.prior(), 1.0);
+        assert_eq!(weights[1].1.prior(), 2.0 / 3.0);
+        assert_eq!(weights[0].1.prior(), 4.0 / 3.0 * 0.25);
+        assert_eq!(weights[3].1.usage().used, 1);
+
+        let mut items = weights.map(|(id, weight)| fused(id, weight));
+        order_weighted(&mut items);
+        assert_eq!(
+            items.map(|item| item.id),
+            [&used, &neutral, &not_used, &wrong].map(|row| RankedItemId::Memory(row.memory_id()))
+        );
+    }
+
+    #[test]
+    fn salience_floor_reads_salience_at_the_read_time() {
+        let space = Space::new();
+        let [idle, used] = [1, 2].map(|slot| space.memory(slot, 0.8));
+        space.feedback(T0 + 50 * DAY, &[(used.memory_id(), UsageVerdict::Used)], 1);
+        let read_at = T0 + 60 * DAY;
+
+        let idle_weight = space.weigh(&idle, read_at, 0.0).unwrap();
+        assert!((idle_weight.salience_now() - 0.2).abs() < 1e-6);
+        assert!((idle_weight.factor() - 0.6).abs() < 1e-6);
+        assert_eq!(space.weigh(&idle, read_at, 0.3), None);
+        assert_eq!(space.weigh(&idle, T0, 0.3).unwrap().salience_now(), 0.8);
+
+        let used_weight = space.weigh(&used, read_at, 0.3).unwrap();
+        assert!((used_weight.salience_now() - 0.8 * (-10.0_f32 / 30.0).exp2()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stale_evidence_is_flagged_and_demoted() {
+        let space = Space::new();
+        let [retracted, displaced, contested, uncited, unsupported, many] =
+            [1, 2, 3, 4, 5, 6].map(|slot| space.memory(slot, 0.6));
+        space.claim(retracted.memory_id(), currency_byte::RETRACTED);
+        space.claim(displaced.memory_id(), currency_byte::SUPERSEDED);
+        space.claim(displaced.memory_id(), currency_byte::VOIDED);
+        space.claim(contested.memory_id(), currency_byte::RETRACTED);
+        space.claim(contested.memory_id(), currency_byte::CONTESTED);
+        space.claim(unsupported.memory_id(), currency_byte::UNSUPPORTED);
+        for _ in 0..=STALE_EVIDENCE_CLAIMS {
+            space.claim(many.memory_id(), currency_byte::RETRACTED);
+        }
+
+        let stale = |row: &MemoryMetadata| space.weigh(row, T0, 0.0).unwrap();
+        assert!(stale(&retracted).is_stale());
+        assert!(stale(&displaced).is_stale());
+        assert!(!stale(&contested).is_stale());
+        assert!(!stale(&uncited).is_stale());
+        assert!(!stale(&unsupported).is_stale());
+        assert!(!stale(&many).is_stale());
+        assert_eq!(stale(&retracted).factor() * 2.0, stale(&uncited).factor());
+
+        let mut items = [
+            fused(retracted.memory_id(), stale(&retracted)),
+            fused(contested.memory_id(), stale(&contested)),
+        ];
+        order_weighted(&mut items);
+        assert_eq!(
+            items.map(|item| item.id),
+            [contested.memory_id(), retracted.memory_id()].map(RankedItemId::Memory)
+        );
     }
 }

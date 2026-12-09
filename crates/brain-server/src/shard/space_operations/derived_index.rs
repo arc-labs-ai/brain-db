@@ -99,14 +99,15 @@ impl SpaceOperations {
 impl LinkWrite {
     /// Check the batch against the generation in a transaction that is
     /// rolled back, and yield its WAL record. A batch already applied is
-    /// answered without one.
+    /// answered without one. A batch that can queue memories for
+    /// consolidation marks the space's `Consolidation` hint first.
     pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<SpaceLinkApplied, PendingLinks> {
         self.try_stage(ctx).into()
     }
 
     fn try_stage(
         self,
-        ctx: &LaneCtx<'_>,
+        ctx: &mut LaneCtx<'_>,
     ) -> Result<Stage<SpaceLinkApplied, PendingLinks>, StageError> {
         let Self { batch } = self;
         if batch.identity() != ctx.identity() || batch.namespace() != ctx.namespace() {
@@ -129,6 +130,9 @@ impl LinkWrite {
             batch.encode_body(),
         )
         .map_err(|error| OpError::InvalidRequest(format!("link record: {error}")))?;
+        if batch.queues_consolidation() {
+            ctx.mark_consolidation()?;
+        }
         Ok(Stage::Append {
             record: payload.wal_record(),
             pending: PendingLinks { batch },

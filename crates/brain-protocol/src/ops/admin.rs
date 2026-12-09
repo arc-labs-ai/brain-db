@@ -57,7 +57,7 @@ pub struct ContradictionAuditView {
     #[serde(with = "serde_bytes")]
     pub subject_id: WireUuid,
     pub predicate_id: u32,
-    #[serde(with = "crate::codec::cbor::vec_byte_array16")]
+    #[serde(with = "crate::cbor::vec_byte_array16")]
     pub contradicting_statement_ids: Vec<WireUuid>,
     pub detected_at_unix_nanos: u64,
     /// 0 = Pending (the list only ever returns Pending rows).

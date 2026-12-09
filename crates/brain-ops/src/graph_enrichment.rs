@@ -34,7 +34,7 @@ use crate::error::OpError;
 ///   * relations  — top 5 by `created_at_unix_nanos` desc, both
 ///     incoming and outgoing typed edges incident to mentioned
 ///     entities
-pub(crate) fn fetch_enrichment_for(
+pub fn fetch_enrichment_for(
     memory_ids: &[MemoryId],
     scope: brain_metadata::RowScope,
     session_filter: Option<&HashSet<u64>>,

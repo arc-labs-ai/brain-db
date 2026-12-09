@@ -340,7 +340,7 @@ async fn recall_after_schema_upload_uses_retrieval_path() {
             allow_breaking: false,
             request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: None,
-            scope: brain_protocol::SchemaScope::Namespace,
+            scope: brain_protocol::SchemaScope::Space,
         }),
     )
     .await;
@@ -368,7 +368,7 @@ async fn recall_inside_txn_returns_committed_pipeline_hits() {
             allow_breaking: false,
             request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: None,
-            scope: brain_protocol::SchemaScope::Namespace,
+            scope: brain_protocol::SchemaScope::Space,
         }),
     )
     .await;

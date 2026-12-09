@@ -1,37 +1,51 @@
 //! Generation-local derived graph: one record per memory's extraction or per
 //! graph create request, applied deterministically with an idempotency receipt.
+//!
+//! An extraction record also carries what the planner decided against the
+//! slot's snapshot, so replay re-executes it without searching again:
+//!
+//! - each entity's [`FuzzyVerdict`]: attach the spelling to a live entity,
+//!   propose merging the tag-resolved entity with candidates, or neither;
+//! - [`DerivedRetraction`]s: cells whose matching current claims the memory
+//!   withdraws, tombstoned as [`TombstoneReason::ExtractorRetraction`].
 
 use std::collections::HashSet;
 
-use brain_core::truth::{Currency, Polarity, WriterChannel};
+use brain_core::truth::{Currency, Polarity, TrustTier, WriterChannel};
 use brain_core::{
     EdgeKindRef, EntityId, EntityTypeId, ExtractorId, MemoryId, NamespaceId, NodeRef, Relation,
     RelationId, RelationTypeId, RequestId, SessionId, SpaceId, Statement, StatementId,
-    StatementKind, StatementObject, StatementValue, SubjectRef,
+    StatementKind, StatementObject, StatementValue, SubjectRef, TombstoneReason,
 };
 use brain_storage::{wal::Lsn, SpaceIdentity};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
+use crate::entity::duplicates::{
+    entity_fuzzy_candidates, merge_proposal_put, FuzzyBounds, FuzzyVerdict, MergeProposal,
+    MergeProposalError, ProposalPut, ProposalRule, MAX_PROPOSALS_PER_ENTITY, SCORE_SCALE,
+};
 use crate::entity::ops::{
     entity_get_inside_wtxn, entity_identity_get_inside_wtxn, entity_mention_record,
-    entity_resolve_or_create, normalize_name, EntityOpError, MentionWrite,
+    entity_resolve_or_create, name_tag_of, normalize_name, EntityOpError, MentionWrite,
 };
-use crate::entity::types::entity_type_lookup;
+use crate::entity::types::{entity_type_lookup, entity_type_lookup_rtxn};
 use crate::extraction::queue::{extraction_queue_remove, ExtractionQueueError};
 use crate::relation::ops::{relation_create, RelationOpError};
 use crate::relation::types::{
     relation_type_intern_or_get, relation_type_system_declared, RelationTypeOpError,
 };
-use crate::schema::predicate::{predicate_intern_or_get, PredicateOpError};
+use crate::schema::predicate::{predicate_id_by_qname, predicate_intern_or_get, PredicateOpError};
 use crate::space_edit::{EntitySpelling, ENTITY_SPELLINGS_MAX, ENTITY_SPELLING_MAX_BYTES};
 use crate::space_entity_vectors::entity_embed_enqueue;
-use crate::statement::{pack_evidence_ids, statement_create, StatementOpError};
+use crate::statement::{
+    pack_evidence_ids, statement_create, statement_tombstone, StatementOpError,
+};
 use crate::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 use crate::tables::edge::{
     derived_by, link, origin as edge_origin, zero_disambiguator, EdgeData, EdgeOpError,
     EDGES_REVERSE_TABLE, EDGES_TABLE,
 };
-use crate::tables::entity::ENTITIES_TABLE;
+use crate::tables::entity::{ENTITIES_TABLE, ENTITY_BY_NAME_TAG_TABLE};
 use crate::tables::entity_mention::{
     AttributeIntent, EntityKeys, MentionKeyError, MentionPayload, MentionSeal, RowAad,
     SubjectDataKeys, SubjectId,
@@ -39,7 +53,10 @@ use crate::tables::entity_mention::{
 use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::relation::{RelationAttribution, RELATION_METADATA_TABLE};
 use crate::tables::scope::{DeclScope, RowScope, TypeScope};
-use crate::tables::statement::STATEMENTS_TABLE;
+use crate::tables::statement::{
+    cell_index_key, statement_from_metadata, StatementMetadata, STATEMENTS_BY_CELL_TABLE,
+    STATEMENTS_TABLE,
+};
 
 mod batch;
 mod requeue;
@@ -56,15 +73,18 @@ pub const MAX_DERIVED_ENTITIES: usize = 64;
 pub const MAX_DERIVED_STATEMENTS: usize = 64;
 pub const MAX_DERIVED_RELATIONS: usize = 64;
 pub const MAX_DERIVED_TEXT_BYTES: usize = 1024;
+pub const MAX_DERIVED_RETRACTIONS: usize = 16;
+/// Current claims one retraction reads from its cell.
+const RETRACTION_CELL_ROWS: usize = 512;
 
 /// Evidence a request-origin relation may cite.
 const MAX_REQUEST_EVIDENCE: usize = 8;
 const RECEIPTS: TableDefinition<[u8; 17], &[u8]> =
     TableDefinition::new("__space_derivation_receipts");
 const RECEIPT_TAG: [u8; 4] = *b"BDRV";
-const RECEIPT_LEN: usize = 4 + 16 + 16 + 16 + 4 + 17 + 32 + 32 + 8 + 16 + 1;
+const RECEIPT_LEN: usize = 4 + 16 + 16 + 16 + 4 + 17 + 32 + 32 + 8 + 24 + 1;
 const BODY_PURPOSE: &str = "brain:space-derivation:v1";
-const BODY_VERSION: u8 = 2;
+const BODY_VERSION: u8 = 3;
 const DIGEST_DOMAIN: &[u8] = b"brain:space-derivation-digest:v1";
 /// The entity type no declared type uses; it separates receipt digests from
 /// entity name tags under the same tag key.
@@ -138,6 +158,15 @@ pub enum SpaceDerivationInvalid {
     MixedOwners,
     #[error("a derivation batch names one origin more than once")]
     DuplicateOrigin,
+    #[error("{what} are allowed only in an extraction record")]
+    ExtractionOnly { what: &'static str },
+    #[error("a retraction names an entity's cell, never a memory")]
+    MemoryRetraction,
+    #[error(
+        "an entity resolution names a non-nil target, or 1..={MAX_PROPOSALS_PER_ENTITY} \
+         distinct non-nil candidates scored at most {SCORE_SCALE}"
+    )]
+    Resolution,
 }
 
 /// Stored derivation data is corrupt or names another owner.
@@ -254,6 +283,7 @@ pub struct DerivedEntity {
     aliases: Vec<String>,
     attributes: Vec<u8>,
     confidence: f32,
+    resolution: FuzzyVerdict,
 }
 
 impl DerivedEntity {
@@ -274,7 +304,25 @@ impl DerivedEntity {
             aliases: Vec::new(),
             attributes,
             confidence,
+            resolution: FuzzyVerdict::None,
         })
+    }
+
+    /// What the planner's duplicate search decided for this entity; an
+    /// entity without one resolves by its name tag.
+    ///
+    /// [`FuzzyVerdict::Attach`] names a non-nil entity. [`FuzzyVerdict::Propose`]
+    /// names 1..=[`MAX_PROPOSALS_PER_ENTITY`] distinct non-nil candidates, each
+    /// scored at most [`SCORE_SCALE`]. Only an extraction record carries one.
+    pub fn with_resolution(
+        mut self,
+        resolution: FuzzyVerdict,
+    ) -> Result<Self, SpaceDerivationInvalid> {
+        if !valid_resolution(&resolution) {
+            return Err(SpaceDerivationInvalid::Resolution);
+        }
+        self.resolution = resolution;
+        Ok(self)
     }
 
     /// The entity's further spellings: at most [`ENTITY_SPELLINGS_MAX`], each
@@ -317,6 +365,9 @@ impl DerivedEntity {
     }
     pub fn confidence(&self) -> f32 {
         self.confidence
+    }
+    pub fn resolution(&self) -> &FuzzyVerdict {
+        &self.resolution
     }
 }
 
@@ -480,13 +531,70 @@ impl DerivedRelation {
     }
 }
 
-/// Entities, statements and relations of one record. Ordinals name entities of
-/// this graph, and every id in it is distinct.
+/// A claim the extraction memory withdraws: every current claim of the cell
+/// `(subject, predicate)` whose object matches `object` and whose tier is not
+/// above the memory's is tombstoned.
+///
+/// Objects match when they are equal, or when both are text and the word set
+/// of one, normalized like an entity name, holds every word of the other.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DerivedRetraction {
+    subject: DerivedNode,
+    predicate: QualifiedName,
+    object: DerivedObject,
+}
+
+impl DerivedRetraction {
+    pub fn new(
+        subject: DerivedNode,
+        predicate: QualifiedName,
+        object: DerivedObject,
+    ) -> Result<Self, SpaceDerivationInvalid> {
+        if subject == DerivedNode::Memory {
+            return Err(SpaceDerivationInvalid::MemoryRetraction);
+        }
+        require_node(subject)?;
+        match &object {
+            DerivedObject::Text(text) => require_text(text)?,
+            DerivedObject::Node(DerivedNode::Memory) => {
+                return Err(SpaceDerivationInvalid::MemoryObject)
+            }
+            DerivedObject::Node(node) => require_node(*node)?,
+        }
+        Ok(Self {
+            subject,
+            predicate,
+            object,
+        })
+    }
+
+    pub fn subject(&self) -> DerivedNode {
+        self.subject
+    }
+    pub fn predicate(&self) -> &QualifiedName {
+        &self.predicate
+    }
+    pub fn object(&self) -> &DerivedObject {
+        &self.object
+    }
+
+    fn nodes(&self) -> impl Iterator<Item = DerivedNode> + '_ {
+        let object = match &self.object {
+            DerivedObject::Node(node) => Some(*node),
+            DerivedObject::Text(_) => None,
+        };
+        std::iter::once(self.subject).chain(object)
+    }
+}
+
+/// Entities, statements, relations and retractions of one record. Ordinals
+/// name entities of this graph, and every id in it is distinct.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DerivedGraph {
     entities: Vec<DerivedEntity>,
     statements: Vec<DerivedStatement>,
     relations: Vec<DerivedRelation>,
+    retractions: Vec<DerivedRetraction>,
 }
 
 impl DerivedGraph {
@@ -526,11 +634,55 @@ impl DerivedGraph {
             entities,
             statements,
             relations,
+            retractions: Vec::new(),
         })
     }
 
+    /// At most [`MAX_DERIVED_RETRACTIONS`], each naming only ordinals of this
+    /// graph. Only an extraction record carries retractions.
+    pub fn with_retractions(
+        mut self,
+        retractions: Vec<DerivedRetraction>,
+    ) -> Result<Self, SpaceDerivationInvalid> {
+        if retractions.len() > MAX_DERIVED_RETRACTIONS {
+            return Err(SpaceDerivationInvalid::TooMany {
+                what: "retractions",
+                limit: MAX_DERIVED_RETRACTIONS,
+            });
+        }
+        for node in retractions.iter().flat_map(DerivedRetraction::nodes) {
+            if let DerivedNode::Derived(ordinal) = node {
+                if usize::from(ordinal) >= self.entities.len() {
+                    return Err(SpaceDerivationInvalid::NodeOutOfRange { ordinal });
+                }
+            }
+        }
+        self.retractions = retractions;
+        Ok(self)
+    }
+
+    /// Gives each entity, in ordinal order, its verdict from the planner's
+    /// duplicate search: exactly one verdict per entity, each valid for
+    /// [`DerivedEntity::with_resolution`]. A refused set leaves the graph
+    /// unchanged.
+    pub fn resolve_entities(
+        &mut self,
+        verdicts: Vec<FuzzyVerdict>,
+    ) -> Result<(), SpaceDerivationInvalid> {
+        if verdicts.len() != self.entities.len() || !verdicts.iter().all(valid_resolution) {
+            return Err(SpaceDerivationInvalid::Resolution);
+        }
+        for (entity, verdict) in self.entities.iter_mut().zip(verdicts) {
+            entity.resolution = verdict;
+        }
+        Ok(())
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.entities.is_empty() && self.statements.is_empty() && self.relations.is_empty()
+        self.entities.is_empty()
+            && self.statements.is_empty()
+            && self.relations.is_empty()
+            && self.retractions.is_empty()
     }
     pub fn entities(&self) -> &[DerivedEntity] {
         &self.entities
@@ -541,10 +693,14 @@ impl DerivedGraph {
     pub fn relations(&self) -> &[DerivedRelation] {
         &self.relations
     }
+    pub fn retractions(&self) -> &[DerivedRetraction] {
+        &self.retractions
+    }
 
     fn has_entity_nodes(&self) -> bool {
         !self.entities.is_empty()
             || !self.relations.is_empty()
+            || !self.retractions.is_empty()
             || self
                 .statements
                 .iter()
@@ -687,6 +843,21 @@ impl SpaceDerivation {
                 if !extraction && !graph.statements.is_empty() {
                     return Err(SpaceDerivationInvalid::EvidenceCount);
                 }
+                if !extraction && !graph.retractions.is_empty() {
+                    return Err(SpaceDerivationInvalid::ExtractionOnly {
+                        what: "retractions",
+                    });
+                }
+                if !extraction
+                    && graph
+                        .entities
+                        .iter()
+                        .any(|e| e.resolution != FuzzyVerdict::None)
+                {
+                    return Err(SpaceDerivationInvalid::ExtractionOnly {
+                        what: "entity resolutions",
+                    });
+                }
                 for relation in &graph.relations {
                     if extraction != relation.evidence.is_empty() {
                         return Err(SpaceDerivationInvalid::EvidenceCount);
@@ -801,6 +972,10 @@ pub struct DerivedCounts {
     pub mentions: u32,
     pub statements: u32,
     pub relations: u32,
+    /// Current claims the record's retractions tombstoned.
+    pub retracted: u32,
+    /// Merge proposals the record stored.
+    pub proposals: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -870,6 +1045,7 @@ pub struct SpaceDerivationApplied {
     outcome: SpaceDerivationOutcome,
     entities: Vec<EntityId>,
     relations: Vec<RelationId>,
+    retracted: Vec<StatementId>,
     documents: Vec<SpaceStatementDocument>,
 }
 
@@ -885,6 +1061,11 @@ impl SpaceDerivationApplied {
     pub fn relations(&self) -> &[RelationId] {
         &self.relations
     }
+    /// The claims the record's retractions tombstoned; their lexical
+    /// documents leave the space's statement index. Empty unless applied.
+    pub fn retracted(&self) -> &[StatementId] {
+        &self.retracted
+    }
     /// Lexical documents for statements whose subject is a named entity.
     pub fn into_documents(self) -> Vec<SpaceStatementDocument> {
         self.documents
@@ -895,6 +1076,7 @@ impl SpaceDerivationApplied {
             outcome,
             entities: Vec::new(),
             relations: Vec::new(),
+            retracted: Vec::new(),
             documents: Vec::new(),
         }
     }
@@ -1011,6 +1193,7 @@ pub fn apply_space_derivation_in_txn(
         outcome: SpaceDerivationOutcome::Applied(receipt),
         entities: rows.entities,
         relations: rows.relations,
+        retracted: rows.retracted,
         documents: rows.documents,
     })
 }
@@ -1036,6 +1219,7 @@ pub fn read_space_derivation_receipt(
 struct GraphRows {
     entities: Vec<EntityId>,
     relations: Vec<RelationId>,
+    retracted: Vec<StatementId>,
     documents: Vec<SpaceStatementDocument>,
     counts: DerivedCounts,
 }
@@ -1061,9 +1245,23 @@ fn apply_graph(
     let at = derivation.derived_at_unix_nanos;
     let space_bytes: [u8; 16] = derivation.identity.space().into();
     let mut counts = DerivedCounts::default();
+    let source_tier = source
+        .map(|(_, row)| row.tier())
+        .transpose()
+        .map_err(|_| StatementOpError::InvalidArgument("evidence memory tier is unreadable"))?;
+    let untyped = if graph
+        .entities
+        .iter()
+        .any(|e| matches!(e.resolution, FuzzyVerdict::Attach(_)))
+    {
+        untyped_type_id(txn, scope)?
+    } else {
+        None
+    };
 
+    let retraction_only = retraction_only_entities(graph);
     let mut entities = Vec::with_capacity(graph.entities.len());
-    for entity in &graph.entities {
+    for (entity, retraction_only) in graph.entities.iter().zip(retraction_only) {
         let entity_type = entity_type_id(txn, scope, &entity.entity_type, source.is_some())?;
         let payload = if entity.attributes.is_empty() {
             MentionPayload::named(entity.spelling.clone())
@@ -1080,14 +1278,45 @@ fn apply_graph(
             recorded_at_unix_nanos,
             payload,
         };
-        let id = entity_resolve_or_create(
-            txn,
-            keys,
-            scope,
-            entity.id,
-            entity_type,
-            &mention(payload, at),
-        )?;
+        // An attach whose target is no longer a live entity of this type in
+        // this space, or whose type is the untyped one, resolves by tag.
+        let attach_to = match entity.resolution {
+            FuzzyVerdict::Attach(target)
+                if Some(entity_type) != untyped
+                    && live_entity_of_type(txn, scope, entity_type, target)? =>
+            {
+                Some(target)
+            }
+            _ => None,
+        };
+        // An entity only retractions name is resolved, never created: when
+        // the space holds none under its tag it is left out, and the
+        // retractions naming it withdraw nothing.
+        let held = match attach_to {
+            Some(target) => Some(target),
+            None if retraction_only => {
+                held_entity_by_tag(txn, keys, scope, entity_type, &entity.spelling)?
+            }
+            None => None,
+        };
+        let id = match held {
+            Some(target) => {
+                entity_mention_record(txn, keys, target, &mention(payload, at))?;
+                target
+            }
+            None if retraction_only => {
+                entities.push(None);
+                continue;
+            }
+            None => entity_resolve_or_create(
+                txn,
+                keys,
+                scope,
+                entity.id,
+                entity_type,
+                &mention(payload, at),
+            )?,
+        };
         // Each alias is recorded after the name it aliases, so a new entity
         // renders that name as its canonical one.
         for (alias, after) in entity.aliases.iter().zip(1u64..) {
@@ -1104,21 +1333,61 @@ fn apply_graph(
         if let Some((memory_id, _)) = source {
             link_mention(txn, memory_id, id, entity.confidence, at)?;
         }
-        entities.push(id);
+        if let FuzzyVerdict::Propose(candidates) = &entity.resolution {
+            counts.proposals += record_proposals(txn, scope, entity_type, id, candidates, at)?;
+        }
+        entities.push(Some(id));
         counts.entities += 1;
         counts.mentions += 1 + u32::try_from(entity.aliases.len()).unwrap_or(u32::MAX);
     }
-    let node = |node: DerivedNode| match node {
+    let held = |node: DerivedNode| match node {
         DerivedNode::Derived(ordinal) => entities[usize::from(ordinal)],
-        DerivedNode::Existing(id) => id,
+        DerivedNode::Existing(id) => Some(id),
         DerivedNode::Memory => unreachable!("a memory node is not an entity"),
     };
+    let node = |node: DerivedNode| {
+        held(node).expect("a statement or relation endpoint is never retraction-only")
+    };
+
+    // Retractions run before the record's own statements, so a claim the
+    // memory states is never withdrawn by the same memory.
+    let mut retracted = Vec::new();
+    if let Some(tier) = source_tier {
+        for retraction in &graph.retractions {
+            let subject = match retraction.subject {
+                DerivedNode::Existing(id) if !live_entity_in(txn, scope, id)? => continue,
+                other => match held(other) {
+                    Some(id) => id,
+                    None => continue,
+                },
+            };
+            let Some(predicate) = predicate_id_by_qname(
+                txn,
+                DeclScope::space(retraction.predicate.namespace(), space_bytes),
+                retraction.predicate.name(),
+            )?
+            else {
+                continue;
+            };
+            let object = match &retraction.object {
+                DerivedObject::Text(text) => {
+                    StatementObject::Value(StatementValue::Text(text.clone()))
+                }
+                DerivedObject::Node(other) => match held(*other) {
+                    Some(id) => StatementObject::Entity(id),
+                    None => continue,
+                },
+            };
+            for id in matching_current_claims(txn, scope, subject, predicate, &object, tier)? {
+                statement_tombstone(txn, id, TombstoneReason::ExtractorRetraction, at)?;
+                retracted.push(id);
+                counts.retracted += 1;
+            }
+        }
+    }
 
     let mut documents = Vec::new();
-    if let Some((memory_id, row)) = source {
-        let tier = row
-            .tier()
-            .map_err(|_| StatementOpError::InvalidArgument("evidence memory tier is unreadable"))?;
+    if let (Some((memory_id, _)), Some(tier)) = (source, source_tier) {
         let writer = WriterChannel::first_party(0);
         for derived in &graph.statements {
             let predicate = predicate_intern_or_get(
@@ -1236,11 +1505,229 @@ fn apply_graph(
     }
 
     Ok(GraphRows {
-        entities,
+        entities: entities.into_iter().flatten().collect(),
         relations,
+        retracted,
         documents,
         counts,
     })
+}
+
+/// Per derived entity, whether retractions name it and no statement or
+/// relation does.
+fn retraction_only_entities(graph: &DerivedGraph) -> Vec<bool> {
+    let mut only = vec![false; graph.entities.len()];
+    for node in graph.retractions.iter().flat_map(DerivedRetraction::nodes) {
+        if let DerivedNode::Derived(ordinal) = node {
+            only[usize::from(ordinal)] = true;
+        }
+    }
+    let stated = graph
+        .statements
+        .iter()
+        .flat_map(DerivedStatement::nodes)
+        .chain(graph.relations.iter().flat_map(|r| [r.from, r.to]));
+    for node in stated {
+        if let DerivedNode::Derived(ordinal) = node {
+            only[usize::from(ordinal)] = false;
+        }
+    }
+    only
+}
+
+/// The live entity of `entity_type` in `scope` that `spelling`'s name tag
+/// names, if the space holds one.
+fn held_entity_by_tag(
+    txn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    entity_type: EntityTypeId,
+    spelling: &str,
+) -> Result<Option<EntityId>, SpaceDerivationError> {
+    let tag = name_tag_of(keys, entity_type, spelling)?;
+    let found = txn
+        .open_table(ENTITY_BY_NAME_TAG_TABLE)?
+        .get(&(
+            scope.namespace_id,
+            scope.space_id_bytes,
+            entity_type.raw(),
+            tag,
+        ))?
+        .map(|g| EntityId::from(g.value()));
+    match found {
+        Some(id) if live_entity_of_type(txn, scope, entity_type, id)? => Ok(Some(id)),
+        _ => Ok(None),
+    }
+}
+
+/// Whether `id` is a live, unmerged entity of `scope`.
+fn live_entity_in(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    id: EntityId,
+) -> Result<bool, SpaceDerivationError> {
+    Ok(
+        entity_identity_get_inside_wtxn(txn, id)?.is_some_and(|row| {
+            row.scope() == scope && !row.is_tombstoned() && row.merged_into().is_none()
+        }),
+    )
+}
+
+/// Whether `id` is a live, unmerged entity of `entity_type` in `scope`.
+fn live_entity_of_type(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    entity_type: EntityTypeId,
+    id: EntityId,
+) -> Result<bool, SpaceDerivationError> {
+    Ok(
+        entity_identity_get_inside_wtxn(txn, id)?.is_some_and(|row| {
+            row.scope() == scope
+                && row.entity_type() == entity_type
+                && !row.is_tombstoned()
+                && row.merged_into().is_none()
+        }),
+    )
+}
+
+/// The space's untyped entity type, which never takes an attach.
+fn untyped_type_id(
+    txn: &WriteTransaction,
+    scope: RowScope,
+) -> Result<Option<EntityTypeId>, SpaceDerivationError> {
+    let types = TypeScope::space(scope.namespace_id, scope.space_id_bytes);
+    entity_type_lookup(txn, types, FALLBACK_ENTITY_TYPE)
+        .map(|found| found.map(|def| def.id()))
+        .map_err(|e| SpaceDerivationError::Entity(EntityOpError::Table(table_error(e))))
+}
+
+/// Stores a proposal from `entity` to each candidate that is still a live
+/// entity of the same type in this space and is not `entity` itself. Returns
+/// how many were stored.
+fn record_proposals(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    entity_type: EntityTypeId,
+    entity: EntityId,
+    candidates: &[(EntityId, u16)],
+    at: u64,
+) -> Result<u32, SpaceDerivationError> {
+    let mut stored = 0;
+    for &(candidate, score) in candidates {
+        if candidate == entity || !live_entity_of_type(txn, scope, entity_type, candidate)? {
+            continue;
+        }
+        let proposal = MergeProposal {
+            candidate,
+            score,
+            rule: ProposalRule::Extraction,
+            at_unix_nanos: at,
+        };
+        if merge_proposal_put(txn, entity, proposal).map_err(proposal_error)?
+            != ProposalPut::Declined
+        {
+            stored += 1;
+        }
+    }
+    Ok(stored)
+}
+
+fn proposal_error(error: MergeProposalError) -> SpaceDerivationError {
+    match error {
+        MergeProposalError::Storage(e) => SpaceDerivationError::Storage(e),
+        MergeProposalError::Table(e) => SpaceDerivationError::Table(e),
+        MergeProposalError::UnknownRule(_) => SpaceDerivationError::Table(
+            redb::TableError::Storage(redb::StorageError::Corrupted("merge proposal".into())),
+        ),
+    }
+}
+
+/// The current claims of the cell `(subject, predicate)`, at most
+/// [`RETRACTION_CELL_ROWS`] read, whose object matches `object` and whose tier
+/// is at most `tier`.
+fn matching_current_claims(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    subject: EntityId,
+    predicate: brain_core::PredicateId,
+    object: &StatementObject,
+    tier: TrustTier,
+) -> Result<Vec<StatementId>, SpaceDerivationError> {
+    let subject_bytes = subject.to_bytes();
+    let lo = cell_index_key(scope, subject_bytes, predicate.raw(), 1, [0; 16]);
+    let hi = cell_index_key(scope, subject_bytes, predicate.raw(), 1, [0xff; 16]);
+    let ids = {
+        let by_cell = txn.open_table(STATEMENTS_BY_CELL_TABLE)?;
+        let mut ids = Vec::new();
+        for entry in by_cell.range(lo..=hi)?.take(RETRACTION_CELL_ROWS) {
+            ids.push(entry?.1.value());
+        }
+        ids
+    };
+    let statements = txn.open_table(STATEMENTS_TABLE)?;
+    let mut matched = Vec::new();
+    for id in ids {
+        let Some(row): Option<StatementMetadata> = statements.get(&id)?.map(|g| g.value()) else {
+            continue;
+        };
+        if row.scope() != scope
+            || row.subject_entity_bytes != subject_bytes
+            || row.predicate_id != predicate.raw()
+            || !row.is_current()
+            || row.is_tombstoned()
+        {
+            continue;
+        }
+        let claim = statement_from_metadata(&row).ok_or(StatementOpError::DecodeFailed)?;
+        if claim.tier <= tier && retraction_matches(&claim.object, object) {
+            matched.push(claim.id);
+        }
+    }
+    Ok(matched)
+}
+
+/// An attach names a non-nil entity; a proposal names
+/// 1..=[`MAX_PROPOSALS_PER_ENTITY`] distinct non-nil candidates, each scored
+/// at most [`SCORE_SCALE`].
+fn valid_resolution(resolution: &FuzzyVerdict) -> bool {
+    match resolution {
+        FuzzyVerdict::None => true,
+        FuzzyVerdict::Attach(target) => target.to_bytes() != [0; 16],
+        FuzzyVerdict::Propose(candidates) => {
+            let mut seen = HashSet::with_capacity(candidates.len());
+            (1..=MAX_PROPOSALS_PER_ENTITY).contains(&candidates.len())
+                && candidates.iter().all(|(candidate, score)| {
+                    candidate.to_bytes() != [0; 16]
+                        && *score <= SCORE_SCALE
+                        && seen.insert(*candidate)
+                })
+        }
+    }
+}
+
+/// Whether a retraction's object names a stored claim's object: equal
+/// objects match, and two texts match when the normalized word set of one
+/// holds every word of the other. Entity objects match only the same entity.
+pub fn retraction_matches(stored: &StatementObject, retracted: &StatementObject) -> bool {
+    if stored == retracted {
+        return true;
+    }
+    let text = |o: &StatementObject| match o {
+        StatementObject::Value(StatementValue::Text(t)) => Some(words(t)),
+        _ => None,
+    };
+    let (Some(a), Some(b)) = (text(stored), text(retracted)) else {
+        return false;
+    };
+    !a.is_empty() && !b.is_empty() && (a.is_subset(&b) || b.is_subset(&a))
+}
+
+fn words(text: &str) -> HashSet<String> {
+    normalize_name(text)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// An active memory row of this scope, or `None` when it is absent, inactive
@@ -1330,6 +1817,46 @@ fn entity_type_id(
     }
     lookup(FALLBACK_ENTITY_TYPE)?
         .ok_or_else(|| SpaceDerivationInvalid::UnknownEntityType(qname.as_str().to_owned()).into())
+}
+
+/// What the duplicate search decides for each `(type, surface)` an
+/// extraction by `subject` is about to record, read from one snapshot of the
+/// space, one verdict per lookup in order.
+///
+/// Each surface is searched under the type apply gives its entity: the
+/// space's type of that name, else the fallback type. A lookup whose type
+/// resolves to neither is [`FuzzyVerdict::None`].
+pub fn extraction_entity_verdicts(
+    rtxn: &ReadTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    subject: Option<SubjectId>,
+    lookups: &[(QualifiedName, String)],
+) -> Result<Vec<FuzzyVerdict>, EntityOpError> {
+    let types = TypeScope::space(scope.namespace_id, scope.space_id_bytes);
+    let lookup = |name: &str| {
+        entity_type_lookup_rtxn(rtxn, types, name)
+            .map(|found| found.map(|def| def.id()))
+            .map_err(|e| EntityOpError::Table(table_error(e)))
+    };
+    let fallback = lookup(FALLBACK_ENTITY_TYPE)?;
+    lookups
+        .iter()
+        .map(
+            |(entity_type, surface)| match lookup(entity_type.name())?.or(fallback) {
+                Some(type_id) => entity_fuzzy_candidates(
+                    rtxn,
+                    keys,
+                    scope,
+                    type_id,
+                    surface,
+                    subject,
+                    FuzzyBounds::DEFAULT,
+                ),
+                None => Ok(FuzzyVerdict::None),
+            },
+        )
+        .collect()
 }
 
 /// The relation type a qname names in this space. A reserved `brain:` type
@@ -1482,6 +2009,8 @@ fn encode_receipt(receipt: SpaceDerivationReceipt) -> Vec<u8> {
         receipt.counts.mentions,
         receipt.counts.statements,
         receipt.counts.relations,
+        receipt.counts.retracted,
+        receipt.counts.proposals,
     ] {
         bytes.extend_from_slice(&count.to_be_bytes());
     }
@@ -1524,6 +2053,8 @@ fn decode_receipt(
         mentions: count()?,
         statements: count()?,
         relations: count()?,
+        retracted: count()?,
+        proposals: count()?,
     };
     let stale = match reader.u8() {
         Some(0) => false,
@@ -1551,6 +2082,9 @@ const SETTLE_GRAPH: u8 = 0;
 const SETTLE_ABANDONED: u8 = 1;
 const OBJECT_TEXT: u8 = 0;
 const OBJECT_NODE: u8 = 1;
+const RESOLVE_BY_TAG: u8 = 0;
+const RESOLVE_ATTACH: u8 = 1;
+const RESOLVE_PROPOSE: u8 = 2;
 
 fn encode_body(session: SessionId, settlement: &DerivationSettlement) -> Vec<u8> {
     let mut out = Vec::with_capacity(256);
@@ -1574,6 +2108,7 @@ fn encode_body(session: SessionId, settlement: &DerivationSettlement) -> Vec<u8>
                 }
                 put_bytes(&mut out, &e.attributes);
                 out.extend_from_slice(&e.confidence.to_bits().to_be_bytes());
+                put_resolution(&mut out, &e.resolution);
             }
             put_len(&mut out, graph.statements.len());
             for s in &graph.statements {
@@ -1581,16 +2116,7 @@ fn encode_body(session: SessionId, settlement: &DerivationSettlement) -> Vec<u8>
                 out.push(s.kind.as_u8());
                 put_node(&mut out, s.subject);
                 put_bytes(&mut out, s.predicate.as_str().as_bytes());
-                match &s.object {
-                    DerivedObject::Text(text) => {
-                        out.push(OBJECT_TEXT);
-                        put_bytes(&mut out, text.as_bytes());
-                    }
-                    DerivedObject::Node(node) => {
-                        out.push(OBJECT_NODE);
-                        put_node(&mut out, *node);
-                    }
-                }
+                put_object(&mut out, &s.object);
                 out.extend_from_slice(&s.confidence.to_bits().to_be_bytes());
                 out.extend_from_slice(&s.extractor_id.raw().to_be_bytes());
                 out.push(u8::from(s.is_stateful));
@@ -1611,9 +2137,46 @@ fn encode_body(session: SessionId, settlement: &DerivationSettlement) -> Vec<u8>
                 put_opt(&mut out, r.valid_from_unix_nanos);
                 put_opt(&mut out, r.valid_to_unix_nanos);
             }
+            put_len(&mut out, graph.retractions.len());
+            for r in &graph.retractions {
+                put_node(&mut out, r.subject);
+                put_bytes(&mut out, r.predicate.as_str().as_bytes());
+                put_object(&mut out, &r.object);
+            }
         }
     }
     out
+}
+
+fn put_object(out: &mut Vec<u8>, object: &DerivedObject) {
+    match object {
+        DerivedObject::Text(text) => {
+            out.push(OBJECT_TEXT);
+            put_bytes(out, text.as_bytes());
+        }
+        DerivedObject::Node(node) => {
+            out.push(OBJECT_NODE);
+            put_node(out, *node);
+        }
+    }
+}
+
+fn put_resolution(out: &mut Vec<u8>, resolution: &FuzzyVerdict) {
+    match resolution {
+        FuzzyVerdict::None => out.push(RESOLVE_BY_TAG),
+        FuzzyVerdict::Attach(target) => {
+            out.push(RESOLVE_ATTACH);
+            out.extend_from_slice(&target.to_bytes());
+        }
+        FuzzyVerdict::Propose(candidates) => {
+            out.push(RESOLVE_PROPOSE);
+            put_len(out, candidates.len());
+            for (candidate, score) in candidates {
+                out.extend_from_slice(&candidate.to_bytes());
+                out.extend_from_slice(&score.to_be_bytes());
+            }
+        }
+    }
 }
 
 fn put_len(out: &mut Vec<u8>, len: usize) {
@@ -1672,9 +2235,11 @@ fn decode_body(bytes: &[u8]) -> Result<(SessionId, DerivationSettlement), SpaceD
                 }
                 let attributes = r.bytes().ok_or_else(corrupt)?.to_vec();
                 let confidence = r.f32().ok_or_else(corrupt)?;
+                let resolution = r.resolution().ok_or_else(corrupt)?;
                 entities.push(
                     DerivedEntity::new(id, entity_type, spelling, attributes, confidence)?
-                        .with_aliases(aliases)?,
+                        .with_aliases(aliases)?
+                        .with_resolution(resolution)?,
                 );
             }
             let mut statements = Vec::new();
@@ -1683,11 +2248,7 @@ fn decode_body(bytes: &[u8]) -> Result<(SessionId, DerivationSettlement), SpaceD
                 let kind = StatementKind::from_u8(r.u8().ok_or_else(corrupt)?);
                 let subject = r.node().ok_or_else(corrupt)?;
                 let predicate = QualifiedName::parse(&r.string().ok_or_else(corrupt)?)?;
-                let object = match r.u8().ok_or_else(corrupt)? {
-                    OBJECT_TEXT => DerivedObject::Text(r.string().ok_or_else(corrupt)?),
-                    OBJECT_NODE => DerivedObject::Node(r.node().ok_or_else(corrupt)?),
-                    _ => return Err(corrupt()),
-                };
+                let object = r.object().ok_or_else(corrupt)?;
                 let confidence = r.f32().ok_or_else(corrupt)?;
                 let extractor_id = ExtractorId::from(r.u32().ok_or_else(corrupt)?);
                 let is_stateful = match r.u8() {
@@ -1734,7 +2295,17 @@ fn decode_body(bytes: &[u8]) -> Result<(SessionId, DerivationSettlement), SpaceD
                     valid_to,
                 )?);
             }
-            DerivationSettlement::Graph(DerivedGraph::new(entities, statements, relations)?)
+            let mut retractions = Vec::new();
+            for _ in 0..r.len().ok_or_else(corrupt)? {
+                let subject = r.node().ok_or_else(corrupt)?;
+                let predicate = QualifiedName::parse(&r.string().ok_or_else(corrupt)?)?;
+                let object = r.object().ok_or_else(corrupt)?;
+                retractions.push(DerivedRetraction::new(subject, predicate, object)?);
+            }
+            DerivationSettlement::Graph(
+                DerivedGraph::new(entities, statements, relations)?
+                    .with_retractions(retractions)?,
+            )
         }
         _ => return Err(corrupt()),
     };
@@ -1808,6 +2379,34 @@ impl<'a> Reader<'a> {
             NODE_DERIVED => Some(DerivedNode::Derived(u16::from_be_bytes(self.array()?))),
             NODE_EXISTING => Some(DerivedNode::Existing(EntityId::from_bytes(self.array()?))),
             NODE_MEMORY => Some(DerivedNode::Memory),
+            _ => None,
+        }
+    }
+
+    fn object(&mut self) -> Option<DerivedObject> {
+        match self.u8()? {
+            OBJECT_TEXT => Some(DerivedObject::Text(self.string()?)),
+            OBJECT_NODE => Some(DerivedObject::Node(self.node()?)),
+            _ => None,
+        }
+    }
+
+    fn resolution(&mut self) -> Option<FuzzyVerdict> {
+        match self.u8()? {
+            RESOLVE_BY_TAG => Some(FuzzyVerdict::None),
+            RESOLVE_ATTACH => Some(FuzzyVerdict::Attach(EntityId::from_bytes(self.array()?))),
+            RESOLVE_PROPOSE => {
+                let len = self.len()?;
+                if len > MAX_PROPOSALS_PER_ENTITY {
+                    return None;
+                }
+                let mut candidates = Vec::with_capacity(len);
+                for _ in 0..len {
+                    let candidate = EntityId::from_bytes(self.array()?);
+                    candidates.push((candidate, u16::from_be_bytes(self.array()?)));
+                }
+                Some(FuzzyVerdict::Propose(candidates))
+            }
             _ => None,
         }
     }
@@ -2465,7 +3064,9 @@ mod tests {
                 entities: 2,
                 mentions: 2,
                 statements: 2,
-                relations: 1
+                relations: 1,
+                retracted: 0,
+                proposals: 0,
             }
         );
         assert_eq!(receipt.lsn(), Lsn(9));
@@ -4227,4 +4828,5 @@ mod tests {
     }
 
     mod batch;
+    mod corrections;
 }

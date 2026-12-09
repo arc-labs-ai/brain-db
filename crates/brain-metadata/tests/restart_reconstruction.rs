@@ -913,14 +913,13 @@ fn a_replayed_memorys_bundle_is_readable_after_restart() {
 }
 
 /// The bundle replay rebuilds is the RECORD stage and nothing else: no
-/// analyzed terms, no extracted graph, no HyPE question text.
+/// analyzed terms, no extracted graph.
 ///
 /// Deliberate, and each half has a different reason. The analyzed terms come
 /// from the tantivy analyzer, which `brain-index` owns and recovery cannot
 /// call. The graph comes from the extractor, which is an async stage behind a
 /// queue — and replay re-enqueues the memory for it rather than inventing its
-/// output. The question text comes from an LLM, and **I2** forbids a recovery
-/// that needs a network.
+/// output.
 ///
 /// So a memory inspected straight after a crash shows a THINNER write story
 /// than the same memory inspected after its async stages settled, and the
@@ -928,7 +927,7 @@ fn a_replayed_memorys_bundle_is_readable_after_restart() {
 /// fields by making replay call the analyzer, which would put a plaintext term
 /// list back on the recovery path.
 #[test]
-fn a_replayed_bundle_deliberately_carries_no_terms_graph_or_question_text() {
+fn a_replayed_bundle_deliberately_carries_no_terms_or_graph() {
     let (env, id) = replayed(Some(fixture_subject()));
     let db = env.open();
     let bundle = open_bundle(&db, id).expect("bundle");
@@ -942,11 +941,6 @@ fn a_replayed_bundle_deliberately_carries_no_terms_graph_or_question_text() {
         bundle.graph.is_none(),
         "the extracted graph is an async stage's output; replay re-enqueues \
          the memory for extraction instead of inventing it",
-    );
-    assert!(
-        bundle.hype_questions.is_empty(),
-        "the aid question text is an LLM derivation, and I2 forbids a recovery \
-         that needs a network",
     );
 }
 

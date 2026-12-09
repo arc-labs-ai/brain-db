@@ -1405,8 +1405,10 @@ async fn subscribe_over_stream_cap_returns_stream_limit_exceeded() {
 // ---------------------------------------------------------------------------
 
 /// Most subscription events `encode_once` skips while waiting for its
-/// response.
-const MAX_INTERLEAVED_EVENTS: usize = 64;
+/// response. A history subscription replays two link-stage completions
+/// (`AutoEdge`, `TemporalEdge`) for every memory written before it, and the
+/// longest history here is 128 memories.
+const MAX_INTERLEAVED_EVENTS: usize = 512;
 
 /// Send one ENCODE frame and return its memory id, or the ERROR it was
 /// answered with. Subscription events for other streams on the same

@@ -23,11 +23,12 @@ use std::sync::Arc;
 
 use brain_core::{Entity, EntityAttributes, EntityId, EntityTypeId, RequestId};
 use brain_index::EntityVectorIndex;
+use brain_metadata::entity::duplicates::merge_proposal_counterparts;
 use brain_metadata::entity::merge::MergeActor;
 use brain_metadata::entity::ops::{
-    entity_answers_to, entity_get, entity_get_resolved_with_chain, entity_list_by_type_page,
-    entity_lookup_by_alias, entity_lookup_by_name_tag, entity_spelling_count, resolve_survivor,
-    EntityListFilter, EntityOpError, MAX_ENTITY_MENTIONS,
+    entity_answers_to, entity_get, entity_get_resolved_with_chain, entity_identity_get,
+    entity_list_by_type_page, entity_lookup_by_alias, entity_lookup_by_name_tag,
+    entity_spelling_count, resolve_survivor, EntityListFilter, EntityOpError, MAX_ENTITY_MENTIONS,
 };
 use brain_metadata::entity::trigram::{
     candidates_for_query, extract_trigrams, jaccard, trigrams_of_entity,
@@ -44,7 +45,8 @@ use brain_protocol::{
     EntityTombstoneRequest, EntityTombstoneResponse, EntityTombstonedEvent, EntityTypeListItem,
     EntityTypeListRequest, EntityTypeListResponseFrame, EntityUnmergeRequest,
     EntityUnmergeResponse, EntityUnmergedEvent, EntityUpdateRequest, EntityUpdateResponse,
-    EntityUpdatedEvent, EntityView, GraphEventPayload, ResolutionOutcomeWire,
+    EntityUpdatedEvent, EntityView, GraphEventPayload, ResolutionOutcomeWire, WireUuid,
+    MAX_DUPLICATE_CANDIDATES,
 };
 
 use crate::context::OpsContext;
@@ -345,7 +347,8 @@ pub async fn handle_entity_get(
 /// A merged entity's id answers with the surviving entity (multi-hop chains
 /// collapsed), plus the redirect hops walked to reach it. The name comes from
 /// the surviving entity's earliest readable mention; an entity with none is
-/// returned unnamed.
+/// returned unnamed. The surviving entity's merge proposals answer as
+/// `duplicate_candidates` ([`duplicate_candidates_of`]).
 ///
 /// # Errors
 /// NotFound for an absent id and for an id whose row belongs to another
@@ -367,10 +370,38 @@ pub fn entity_get_in(
     if !entity_id_in_scope(rtxn, scope, id) {
         return Err(not_found());
     }
+    let duplicate_candidates = duplicate_candidates_of(rtxn, scope, entity.id)?;
     Ok(EntityGetResponse {
         entity: entity_to_view(&entity),
         resolved_from: chain.into_iter().map(|e| e.to_bytes()).collect(),
+        duplicate_candidates,
     })
+}
+
+/// The entities a merge proposal pairs with `entity`, on either side, that
+/// are live and in `scope`; at most [`MAX_DUPLICATE_CANDIDATES`]. Reads at
+/// most that many proposal rows per side and one identity row per id,
+/// whatever the size of the space.
+fn duplicate_candidates_of(
+    rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
+    entity: EntityId,
+) -> Result<Vec<WireUuid>, OpError> {
+    let paired = merge_proposal_counterparts(rtxn, entity, MAX_DUPLICATE_CANDIDATES)
+        .map_err(|e| OpError::Internal(format!("merge proposals: {e}")))?;
+    let mut out = Vec::with_capacity(paired.len());
+    for id in paired {
+        if id == entity {
+            continue;
+        }
+        let Some(row) = entity_identity_get(rtxn, id)? else {
+            continue;
+        };
+        if row.scope() == scope && row.merged_into().is_none() && !row.is_tombstoned() {
+            out.push(id.to_bytes());
+        }
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -2135,5 +2166,93 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, OpError::InvalidRequest(_)), "{error:?}");
+    }
+
+    #[test]
+    fn get_reports_live_in_scope_duplicate_candidates_from_both_sides() {
+        use brain_metadata::entity::duplicates::{merge_proposal_put, MergeProposal, ProposalRule};
+        use brain_metadata::entity::ops::entity_tombstone;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        let keys = fixture_entity_keys();
+        let scope = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xAB; 16]);
+        let other_space = RowScope::from_bytes(NamespaceId::SYSTEM.raw(), [0xCD; 16]);
+        let wtxn = db.write_txn().unwrap();
+        let put = |scope, name: &str| {
+            let id = EntityId::new();
+            entity_put(
+                &wtxn,
+                &keys,
+                scope,
+                id,
+                EntityType::PERSON_ID,
+                &MentionWrite::named(
+                    FIXTURE_SUBJECT,
+                    SessionId::DEFAULT,
+                    MemoryId::from_raw(1),
+                    1,
+                    name,
+                ),
+            )
+            .unwrap();
+            id
+        };
+        let propose = |new_entity, candidate| {
+            let proposal = MergeProposal {
+                candidate,
+                score: 6_000,
+                rule: ProposalRule::Extraction,
+                at_unix_nanos: 1,
+            };
+            merge_proposal_put(&wtxn, new_entity, proposal).unwrap();
+        };
+        let nair = put(scope, "Priya Nair");
+        let priya = put(scope, "Priya");
+        let gone = put(scope, "P. Nair");
+        let foreign = put(other_space, "Priya N.");
+        let solo = put(scope, "Priya S.");
+        propose(priya, nair);
+        propose(priya, solo);
+        propose(priya, gone);
+        propose(priya, foreign);
+        entity_tombstone(&wtxn, &keys, gone).unwrap();
+        let proposers: Vec<EntityId> = (0..MAX_DUPLICATE_CANDIDATES)
+            .map(|i| put(scope, &format!("Nair {i}")))
+            .collect();
+        for proposer in &proposers {
+            propose(*proposer, nair);
+        }
+        wtxn.commit().unwrap();
+
+        let rtxn = db.read_txn().unwrap();
+        let get = |id: EntityId| {
+            let req = EntityGetRequest {
+                entity_id: id.to_bytes(),
+                act_as: None,
+            };
+            entity_get_in(&rtxn, scope, &keys, req)
+                .unwrap()
+                .duplicate_candidates
+        };
+        let mut of_priya = get(priya);
+        of_priya.sort_unstable();
+        let mut expected = vec![nair.to_bytes(), solo.to_bytes()];
+        expected.sort_unstable();
+        assert_eq!(
+            of_priya, expected,
+            "a tombstoned or out-of-space candidate is never reported"
+        );
+        assert_eq!(
+            get(solo),
+            vec![priya.to_bytes()],
+            "the proposing side is reported for the candidate"
+        );
+        let of_nair = get(nair);
+        assert_eq!(of_nair.len(), MAX_DUPLICATE_CANDIDATES, "capped");
+        assert!(of_nair.iter().all(|id| {
+            *id == priya.to_bytes() || proposers.iter().any(|p| p.to_bytes() == *id)
+        }));
+        assert_eq!(get(proposers[0]), vec![nair.to_bytes()]);
     }
 }

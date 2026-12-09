@@ -267,13 +267,33 @@ fn supersede_chains_and_repeat_is_exact() {
     let rows_before = (f.row(c1), f.row(c2));
     assert_eq!(
         f.commit(&edit, 9).unwrap(),
-        SpaceEditOutcome::ExactRepeat(answer)
+        SpaceEditOutcome::ExactRepeat {
+            answer,
+            at_unix_nanos: edit.origin().at_unix_nanos
+        }
     );
     assert_eq!(f.check(&edit).unwrap(), answer);
     assert_eq!(f.statement_count(), 2);
     assert_eq!((f.row(c1), f.row(c2)), rows_before);
     assert_eq!(f.receipt(request).unwrap().lsn(), Lsn(5));
     assert_eq!(f.next_lsn(), 10);
+
+    let later = f.edit(request, 1, T0 + 3 * DAY, edit.op().clone());
+    let repeat = f.commit(&later, 10).unwrap();
+    assert_eq!(
+        repeat,
+        SpaceEditOutcome::ExactRepeat {
+            answer,
+            at_unix_nanos: T0 + DAY
+        },
+        "a repeat staged later answers the first commit's instant"
+    );
+    assert_eq!(repeat.at_unix_nanos(&later), T0 + DAY);
+    assert_eq!(f.receipt(request).unwrap().at_unix_nanos(), T0 + DAY);
+    assert_eq!(
+        SpaceEditOutcome::Applied(answer).at_unix_nanos(&later),
+        T0 + 3 * DAY
+    );
 }
 
 #[test]
@@ -295,7 +315,10 @@ fn retract_then_repeat() {
 
     assert_eq!(
         f.commit(&edit, 3).unwrap(),
-        SpaceEditOutcome::ExactRepeat(*answer.answer())
+        SpaceEditOutcome::ExactRepeat {
+            answer: *answer.answer(),
+            at_unix_nanos: T0 + DAY
+        }
     );
     let again = f.edit(
         RequestId::new(),
@@ -363,7 +386,10 @@ fn void_restores_displaced_once() {
 
     assert_eq!(
         f.commit(&edit, 4).unwrap(),
-        SpaceEditOutcome::ExactRepeat(answer)
+        SpaceEditOutcome::ExactRepeat {
+            answer,
+            at_unix_nanos: edit.origin().at_unix_nanos
+        }
     );
     let later = f.edit(RequestId::new(), 3, T0 + 3 * DAY, void);
     assert_eq!(
@@ -947,7 +973,10 @@ fn entity_merge_then_repeat_is_exact() {
     );
     assert_eq!(
         f.commit(&edit, 3).unwrap(),
-        SpaceEditOutcome::ExactRepeat(answer)
+        SpaceEditOutcome::ExactRepeat {
+            answer,
+            at_unix_nanos: edit.origin().at_unix_nanos
+        }
     );
     assert_eq!(f.check(&edit).unwrap(), answer);
     assert_eq!(
@@ -1024,7 +1053,10 @@ fn entity_unmerge_restores() {
 
     assert_eq!(
         f.commit(&edit, 4).unwrap(),
-        SpaceEditOutcome::ExactRepeat(answer)
+        SpaceEditOutcome::ExactRepeat {
+            answer,
+            at_unix_nanos: edit.origin().at_unix_nanos
+        }
     );
     let again = f.edit(
         RequestId::new(),
@@ -1076,7 +1108,10 @@ fn entity_tombstone_clears_proposals() {
 
     assert_eq!(
         f.commit(&edit, 3).unwrap(),
-        SpaceEditOutcome::ExactRepeat(answer)
+        SpaceEditOutcome::ExactRepeat {
+            answer,
+            at_unix_nanos: edit.origin().at_unix_nanos
+        }
     );
     let row = f.entity_row(duplicate);
     let again = f.edit(
@@ -1129,7 +1164,10 @@ fn entity_rename_keeps_identity() {
     }
     assert_eq!(
         f.commit(&edit, 3).unwrap(),
-        SpaceEditOutcome::ExactRepeat(answer)
+        SpaceEditOutcome::ExactRepeat {
+            answer,
+            at_unix_nanos: edit.origin().at_unix_nanos
+        }
     );
     assert_eq!(f.entity_row(f.subject), after);
 }
@@ -1237,7 +1275,10 @@ fn relation_supersede_chains() {
     let rows_before = (f.relation_row(r1), f.relation_row(r2));
     assert_eq!(
         f.commit(&first, 4).unwrap(),
-        SpaceEditOutcome::ExactRepeat(first_answer)
+        SpaceEditOutcome::ExactRepeat {
+            answer: first_answer,
+            at_unix_nanos: first.origin().at_unix_nanos
+        }
     );
     assert_eq!((f.relation_row(r1), f.relation_row(r2)), rows_before);
     let stale = f.edit(
@@ -1279,7 +1320,10 @@ fn relation_tombstone_then_repeat() {
 
     assert_eq!(
         f.commit(&edit, 3).unwrap(),
-        SpaceEditOutcome::ExactRepeat(answer)
+        SpaceEditOutcome::ExactRepeat {
+            answer,
+            at_unix_nanos: edit.origin().at_unix_nanos
+        }
     );
     let again = f.edit(
         RequestId::new(),

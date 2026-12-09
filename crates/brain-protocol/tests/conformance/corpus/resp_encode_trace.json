@@ -100,10 +100,6 @@
         "latency_us": 42000,
         "detail": "entities=2 statements=1 relations=0 audit=Succeeded",
         "artifact": {
-          "hype_questions": [
-            "Who works on brain?",
-            "What does niraj work on?"
-          ],
           "keyword_fields": [
             {
               "field": "memory_text",

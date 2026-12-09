@@ -1,6 +1,10 @@
 //! Cold open of one space slot, on the blocking pool.
 //!
-//! An open selects the space's active placement under its namespace custody,
+//! An open first returns a delete's claim on the space's placement to
+//! `Active`: a claim found at open time belongs to a delete that was never
+//! logged before a restart, because a live delete keeps its slot retiring
+//! until it finishes and every logged delete completes in the startup replay.
+//! An open then selects the space's active placement under its namespace custody,
 //! has the caller charge the generation against the shard's budget, then
 //! opens the generation's records with this slot's store bounds and read lane.
 //! A generation the WAL reconciliation left unresolved is repaired through
@@ -15,7 +19,7 @@ use brain_core::bounds::SlotStoreBounds;
 use brain_crypto::GenerationBindingId;
 use brain_metadata::{
     select_active_space, PlacementState, PublishedSpaceRecords, SpacePlacement, SpaceRecordsError,
-    SpaceRepairJournalError, SpaceRepairTarget,
+    SpaceRepairJournal, SpaceRepairJournalError, SpaceRepairTarget,
 };
 use brain_ops::{OpError, RedbCommittedWatermark};
 use brain_planner::executor::context::NamespaceStores;
@@ -28,7 +32,7 @@ use super::super::errors::{custody_refusal, selection_failure, unavailable};
 use super::residency::RegistryBounds;
 use super::slot::{PublishedRead, ReadySlot};
 use super::SlotKey;
-use crate::shard::space_recovery::ReconciledSpaceWal;
+use crate::shard::space_recovery::{revert_unlogged_retirement, ReconciledSpaceWal};
 
 /// Where slots open their generations from: the shard's namespace stores, its
 /// committed WAL frontier, and the startup reconciliation proof when replay
@@ -58,6 +62,17 @@ impl SlotSource {
     pub fn with_reconciled_wal(mut self, proof: ReconciledSpaceWal) -> Self {
         self.reconciled = Some(proof);
         self
+    }
+
+    /// The shard's repair journal. `None` when no startup reconciliation
+    /// produced one, so no repair intent can exist.
+    pub fn repair_journal(
+        &self,
+    ) -> Result<Option<SpaceRepairJournal<'_>>, SpaceRepairJournalError> {
+        self.reconciled
+            .as_ref()
+            .map(|proof| proof.journal(&self.stores))
+            .transpose()
     }
 }
 
@@ -129,6 +144,8 @@ pub fn open_slot(
     let custody = custody.existing(&paths)?;
     #[cfg(feature = "wal-crash-test-hooks")]
     fixtures::retire_marked_root(source, &custody, &signer, key)?;
+    let control = source.stores.get(namespace).map_err(unavailable)?;
+    revert_unlogged_retirement(&control, paths.uuid(), key.space()).map_err(unavailable)?;
     let selected = select(source, &custody, key)?;
     let identity = selected.pin.identity();
     let (placement, binding) = (selected.placement, selected.binding);

@@ -31,14 +31,12 @@
 //! - **Write-transaction timeout** — writer-task concern; `MetadataDb`
 //!   doesn't auto-abort.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
-use parking_lot::Mutex;
 use redb::{Database, ReadTransaction, ReadableDatabase, TransactionError, WriteTransaction};
 
+use crate::checkpoint_progress::{CheckpointProgress, CheckpointState};
 use crate::entity::ops::EntityOpError;
 use crate::registry::keys::{RefuseSpaceKeys, SpaceKeys};
 use crate::storage_version::{open_or_init_schema, SchemaError};
@@ -94,31 +92,16 @@ pub enum MetadataReopenCause {
 /// enforced architecturally — one dedicated writer task per shard
 /// drives `write_txn` — not by the borrow checker.
 pub struct MetadataDb {
-    pub(crate) db: Database,
+    db: Database,
     schema_version: u32,
     path: PathBuf,
     legacy_write_fault: std::sync::OnceLock<MetadataReopenCause>,
 
-    /// Cached recovery target. Loaded at [`MetadataDb::open`] from the
-    /// `checkpoints` table's most-recent row; advanced by
-    /// [`crate::sink::MetadataSink::apply`] on `CheckpointEnd`.
-    ///
-    /// Stored atomically so reader callers (snapshot durability lookups,
-    /// retention workers) can observe the watermark through
-    /// `Arc<MetadataDb>` without taking a mutex.
-    pub(crate) durable_lsn: AtomicU64,
-
-    /// In-flight checkpoints seen but not yet `CheckpointEnd`-paired.
-    /// Maps `checkpoint_id → started_at_unix_nanos`. Transient: any
-    /// entry surviving across a restart is implicitly discarded
-    /// (incomplete checkpoint is ignored).
-    ///
-    /// Mutated only by the per-shard recovery / checkpoint apply path,
-    /// which runs single-threaded inside the writer task. The mutex is
-    /// here purely so the field is reachable through `&self` for the
-    /// trait-required `MetadataSink::apply(&mut self)` impl while
-    /// production code holds the DB through `Arc<MetadataDb>`.
-    pub(crate) pending_checkpoints: Mutex<HashMap<u64, u64>>,
+    /// The recovery target and the checkpoints still awaiting their
+    /// `CheckpointEnd`. The recovery target is loaded at
+    /// [`MetadataDb::open`] from the `checkpoints` table and advanced on
+    /// `CheckpointEnd`.
+    checkpoints: CheckpointProgress,
 
     /// The key source the entity graph reads: the MAC key its name tags
     /// are computed under, and the per-subject data keys its mentions
@@ -252,8 +235,7 @@ impl MetadataDb {
             schema_version,
             path,
             legacy_write_fault: std::sync::OnceLock::new(),
-            durable_lsn: AtomicU64::new(durable_lsn),
-            pending_checkpoints: Mutex::new(HashMap::new()),
+            checkpoints: CheckpointProgress::new(durable_lsn),
             entity_keys: None,
             space_keys: None,
             aids: None,
@@ -435,6 +417,12 @@ impl MetadataDb {
     #[must_use]
     pub fn db(&self) -> &Database {
         &self.db
+    }
+}
+
+impl CheckpointState for MetadataDb {
+    fn checkpoints(&self) -> &CheckpointProgress {
+        &self.checkpoints
     }
 }
 

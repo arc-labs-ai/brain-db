@@ -3,6 +3,7 @@ use brain_core::{SpaceId, StatementKind};
 use brain_storage::NamespaceUuid;
 
 use crate::schema::predicate::predicate_intern_or_get;
+use crate::tables::schema_version::VALIDATOR_VERSION;
 use crate::tables::scope::DeclScope;
 
 const T0: u64 = 1_700_000_000_000_000_000;
@@ -103,8 +104,30 @@ impl Fixture {
         id
     }
 
-    fn facts(&self, predicate: PredicateId) -> PredicateFacts {
-        space_predicate_facts(&self.db.read_txn().unwrap(), self.scope, predicate).unwrap()
+    /// `predicate` as the truth ladder weighs it in `scope`.
+    fn declared_in(&self, scope: RowScope, predicate: PredicateId) -> Predicate {
+        let wtxn = self.db.write_txn().unwrap();
+        let row = wtxn
+            .open_table(PREDICATES_TABLE)
+            .unwrap()
+            .get(&predicate.raw())
+            .unwrap()
+            .unwrap()
+            .value()
+            .to_predicate();
+        space_declared_predicate(&wtxn, scope, row).unwrap()
+    }
+
+    fn declared(&self, predicate: PredicateId) -> Predicate {
+        self.declared_in(self.scope, predicate)
+    }
+
+    fn rule_in(&self, scope: RowScope, qname: &str) -> SpacePredicateRule {
+        space_predicate_rule(&self.db.write_txn().unwrap(), scope, qname).unwrap()
+    }
+
+    fn admits_in(&self, scope: RowScope, qname: &str) -> bool {
+        self.rule_in(scope, qname) != SpacePredicateRule::Undeclared
     }
 }
 
@@ -323,7 +346,7 @@ fn bounds_refuse() {
 }
 
 #[test]
-fn predicate_facts_come_from_the_overlay() {
+fn declared_predicates_take_the_overlay() {
     let fx = fixture();
     let role = fx.intern("org:role");
     let born = fx.intern("org:born_in");
@@ -343,68 +366,114 @@ fn predicate_facts_come_from_the_overlay() {
     fx.commit(&fx.request(1, SpaceSchemaMode::Merge(declared), 1), 10)
         .unwrap();
 
-    let role_facts = fx.facts(role);
-    assert_eq!(role_facts.cardinality, Cardinality::ManyToOne);
-    assert!(role_facts.volatile);
-    assert!(role_facts.single_valued());
-    let born_facts = fx.facts(born);
-    assert!(born_facts.single_valued());
-    assert!(!born_facts.volatile);
-
-    let wtxn = fx.db.write_txn().unwrap();
-    assert_eq!(
-        space_predicate_facts_in(&wtxn, fx.scope, role).unwrap(),
-        role_facts
-    );
-    drop(wtxn);
+    let role_row = fx.declared(role);
+    assert!(role_row.is_stateful);
+    assert!(role_row.volatile);
+    let born_row = fx.declared(born);
+    assert!(born_row.is_stateful);
+    assert!(!born_row.volatile);
 
     let other_space = RowScope::new(fx.namespace, SpaceId::new());
-    let rtxn = fx.db.read_txn().unwrap();
-    assert!(!space_predicate_facts(&rtxn, other_space, role)
-        .unwrap()
-        .single_valued());
-    drop(rtxn);
+    assert!(!fx.declared_in(other_space, role).is_stateful);
+    let base = RowScope::new(fx.namespace, SpaceId::NIL);
+    assert!(!fx.declared_in(base, role).is_stateful);
 
     let drop = SpaceSchemaMode::Drop {
         qualified_names: vec![name("org:role")],
     };
     fx.commit(&fx.request(2, drop, 2), 11).unwrap();
-    assert!(!fx.facts(role).single_valued());
-    assert!(fx.facts(born).single_valued());
+    let role_row = fx.declared(role);
+    assert!(!role_row.is_stateful);
+    assert!(!role_row.volatile);
+    assert!(fx.declared(born).is_stateful);
 }
 
 #[test]
 fn undeclared_predicates_stay_multi_valued() {
     let fx = fixture();
     let hobby = fx.intern("org:hobby");
-    assert_eq!(
-        fx.facts(hobby),
-        PredicateFacts {
-            cardinality: Cardinality::OneToMany,
-            volatile: false
-        }
-    );
+    let row = fx.declared(hobby);
+    assert!(!row.is_stateful);
+    assert!(!row.volatile);
     let declared = decls(
         &[],
         vec![predicate("org:role", PredicateCardinality::Single, true)],
     );
     fx.commit(&fx.request(1, SpaceSchemaMode::Merge(declared), 1), 10)
         .unwrap();
-    let facts = fx.facts(hobby);
-    assert!(!facts.single_valued());
-    assert!(!facts.volatile);
-    assert!(matches!(
-        space_predicate_facts(
-            &fx.db.read_txn().unwrap(),
-            fx.scope,
-            PredicateId::from(u32::MAX)
-        ),
-        Err(SpaceSchemaError::UnknownPredicate(_))
-    ));
+    let row = fx.declared(hobby);
+    assert!(!row.is_stateful);
+    assert!(!row.volatile);
+}
+
+/// A space without a schema, and a namespace base, admit every predicate; a
+/// space with one admits only what it declares, even once every declaration
+/// is dropped.
+#[test]
+fn a_space_schema_admits_only_declared_predicates() {
+    let fx = fixture();
+    let base = RowScope::new(fx.namespace, SpaceId::NIL);
+    assert!(fx.admits_in(fx.scope, "org:hobby"));
+    let declared = decls(
+        &[],
+        vec![predicate("org:role", PredicateCardinality::Single, true)],
+    );
+    fx.commit(&fx.request(1, SpaceSchemaMode::Merge(declared), 1), 10)
+        .unwrap();
+    assert!(fx.admits_in(fx.scope, "org:role"));
+    assert!(!fx.admits_in(fx.scope, "org:hobby"));
+    assert!(fx.admits_in(base, "org:hobby"));
+    assert!(fx.admits_in(RowScope::new(fx.namespace, SpaceId::new()), "org:hobby"));
+
+    let drop = SpaceSchemaMode::Drop {
+        qualified_names: vec![name("org:role")],
+    };
+    fx.commit(&fx.request(2, drop, 2), 11).unwrap();
+    assert!(!fx.admits_in(fx.scope, "org:role"));
+}
+
+/// A declared predicate's rule carries the kind it declares, and a space
+/// without a schema and a namespace base are open.
+#[test]
+fn a_space_schema_rule_carries_the_declared_kind() {
+    let fx = fixture();
+    let base = RowScope::new(fx.namespace, SpaceId::NIL);
+    assert_eq!(fx.rule_in(fx.scope, "org:role"), SpacePredicateRule::Open);
+    let role = PredicateDecl::new(
+        name("org:role"),
+        PredicateCardinality::Single,
+        false,
+        Some(StatementKind::Attribute),
+    )
+    .unwrap();
+    let declared = decls(
+        &[],
+        vec![
+            role,
+            predicate("org:hobby", PredicateCardinality::Multi, false),
+        ],
+    );
+    fx.commit(&fx.request(1, SpaceSchemaMode::Merge(declared), 1), 10)
+        .unwrap();
+    assert_eq!(
+        fx.rule_in(fx.scope, "org:role"),
+        SpacePredicateRule::Declared {
+            kind: Some(StatementKind::Attribute)
+        }
+    );
+    assert_eq!(
+        fx.rule_in(fx.scope, "org:hobby"),
+        SpacePredicateRule::Declared { kind: None }
+    );
+    assert_eq!(
+        fx.rule_in(fx.scope, "org:title"),
+        SpacePredicateRule::Undeclared
+    );
+    assert_eq!(fx.rule_in(base, "org:title"), SpacePredicateRule::Open);
 }
 
 /// A store no schema request has reached reads no schema, no receipt, and
-/// the registry's facts for every predicate.
+/// the registry's row for every predicate, and admits every predicate.
 #[test]
 fn a_fresh_store_reads_no_schema() {
     let dir = tempfile::tempdir().unwrap();
@@ -432,9 +501,25 @@ fn a_fresh_store_reads_no_schema() {
             .unwrap()
             .is_none()
     );
-    assert!(!space_predicate_facts(&rtxn, scope, role)
+    drop(rtxn);
+    let wtxn = db.write_txn().unwrap();
+    let row = wtxn
+        .open_table(PREDICATES_TABLE)
         .unwrap()
-        .single_valued());
+        .get(&role.raw())
+        .unwrap()
+        .unwrap()
+        .value()
+        .to_predicate();
+    assert!(
+        !space_declared_predicate(&wtxn, scope, row)
+            .unwrap()
+            .is_stateful
+    );
+    assert_eq!(
+        space_predicate_rule(&wtxn, scope, "org:role").unwrap(),
+        SpacePredicateRule::Open
+    );
 }
 
 impl Fixture {
@@ -497,4 +582,194 @@ fn a_request_id_is_scoped_to_its_space() {
         .unwrap();
     assert_eq!(other.mode(), SpaceSchemaModeKind::Replace);
     assert_eq!(other.lsn(), Lsn(11));
+}
+
+/// A request travels through its WAL record unchanged, and replaying the
+/// record of a committed request is an exact repeat.
+#[test]
+fn replay_repeat_exact() {
+    use brain_storage::wal::payload::SpaceSchemaPayload;
+
+    let fx = fixture();
+    let relation = RelationTypeDecl::new(name("org:reports_to"), Some("org:person"), None).unwrap();
+    let declared = SpaceSchemaDecls::new(
+        vec![name("org:person")],
+        vec![
+            PredicateDecl::new(
+                name("org:role"),
+                PredicateCardinality::Single,
+                true,
+                Some(StatementKind::Attribute),
+            )
+            .unwrap(),
+            predicate("org:skill", PredicateCardinality::Multi, false),
+        ],
+        vec![relation],
+    )
+    .unwrap();
+    let requests = [
+        fx.request(1, SpaceSchemaMode::Merge(declared.clone()), 1),
+        fx.request(2, SpaceSchemaMode::Replace(declared), 2),
+        fx.request(
+            3,
+            SpaceSchemaMode::Drop {
+                qualified_names: vec![name("org:skill"), name("org:role")],
+            },
+            3,
+        ),
+    ];
+    for (lsn, request) in (10..).zip(&requests) {
+        let record = request.to_record().unwrap();
+        let replayed =
+            SpaceSchemaRequest::from_record(&SpaceSchemaPayload::decode(&record.encode()).unwrap())
+                .unwrap();
+        assert_eq!(&replayed, request);
+        let applied = fx.commit(request, lsn).unwrap();
+        assert_eq!(
+            fx.commit(&replayed, lsn).unwrap(),
+            SpaceSchemaOutcome::ExactRepeat {
+                version: match applied {
+                    SpaceSchemaOutcome::Applied { version } => version,
+                    SpaceSchemaOutcome::ExactRepeat { .. } => unreachable!(),
+                }
+            }
+        );
+    }
+    assert_eq!(fx.active().unwrap().version(), 3);
+
+    let record = requests[0].to_record().unwrap();
+    let rebuilt = |body: Vec<u8>| {
+        SpaceSchemaPayload::new(
+            record.identity(),
+            record.local_namespace(),
+            record.request_id(),
+            record.at_unix_nanos(),
+            body,
+        )
+        .unwrap()
+    };
+    let mut newer = record.body().to_vec();
+    newer[33..37].copy_from_slice(&(VALIDATOR_VERSION + 1).to_be_bytes());
+    assert!(matches!(
+        SpaceSchemaRequest::from_record(&rebuilt(newer)),
+        Err(SpaceSchemaBodyError::Validator(v)) if v == VALIDATOR_VERSION + 1
+    ));
+    let mut trailing = record.body().to_vec();
+    trailing.push(0);
+    assert!(matches!(
+        SpaceSchemaRequest::from_record(&rebuilt(trailing)),
+        Err(SpaceSchemaBodyError::Malformed)
+    ));
+    let mut zero_version = record.body().to_vec();
+    zero_version[37..41].copy_from_slice(&0u32.to_be_bytes());
+    assert!(matches!(
+        SpaceSchemaRequest::from_record(&rebuilt(zero_version)),
+        Err(SpaceSchemaBodyError::Invalid(
+            SpaceSchemaInvalid::ZeroVersion
+        ))
+    ));
+}
+
+impl Fixture {
+    /// Stores one statement of `scope` under `predicate` with the indexes the
+    /// schema sweep walks, and returns its id.
+    fn seed_statement(&self, scope: RowScope, predicate: PredicateId) -> [u8; 16] {
+        use brain_core::{
+            EntityId, EvidenceRef, ExtractorId, Polarity, Statement, StatementId, StatementObject,
+            StatementValue, SubjectRef, TrustTier, WriterChannel,
+        };
+        let statement = Statement::new_root(
+            StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Entity(EntityId::new()),
+            predicate,
+            StatementObject::Value(StatementValue::Text("x".into())),
+            Polarity::Affirmed,
+            TrustTier::Observed,
+            WriterChannel::first_party(1),
+            0.9,
+            EvidenceRef::Inline(Box::default()),
+            ExtractorId::from(0),
+            T0,
+            1,
+        );
+        let row = crate::tables::statement::metadata_from_statement(&statement, scope);
+        let id = row.statement_id_bytes;
+        let wtxn = self.db.write_txn().unwrap();
+        wtxn.open_table(STATEMENTS_TABLE)
+            .unwrap()
+            .insert(&id, &row)
+            .unwrap();
+        wtxn.open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)
+            .unwrap()
+            .insert(
+                &(
+                    scope.namespace_id,
+                    scope.space_id_bytes,
+                    row.predicate_id,
+                    id,
+                ),
+                &(),
+            )
+            .unwrap();
+        wtxn.commit().unwrap();
+        id
+    }
+
+    fn outside(&self, id: [u8; 16]) -> bool {
+        let rtxn = self.db.read_txn().unwrap();
+        let row = rtxn
+            .open_table(STATEMENTS_TABLE)
+            .unwrap()
+            .get(&id)
+            .unwrap()
+            .unwrap()
+            .value();
+        row.has_flag(statement_flags::OUTSIDE_ACTIVE_SCHEMA)
+    }
+}
+
+/// A schema change marks the space's statements under its namespaces'
+/// undeclared predicates, clears the mark once their predicate is declared,
+/// and leaves other namespaces and other spaces alone.
+#[test]
+fn drop_flags_outside_statements() {
+    let fx = fixture();
+    let role = fx.intern("org:role");
+    let hobby = fx.intern("org:hobby");
+    let other = fx.intern("misc:note");
+    let role_row = fx.seed_statement(fx.scope, role);
+    let hobby_row = fx.seed_statement(fx.scope, hobby);
+    let other_row = fx.seed_statement(fx.scope, other);
+    let sibling_scope = RowScope::new(fx.namespace, fx.sibling().space());
+    let sibling_row = fx.seed_statement(sibling_scope, hobby);
+
+    let declared = decls(
+        &[],
+        vec![predicate("org:role", PredicateCardinality::Single, true)],
+    );
+    fx.commit(&fx.request(1, SpaceSchemaMode::Merge(declared), 1), 10)
+        .unwrap();
+    assert!(!fx.outside(role_row));
+    assert!(fx.outside(hobby_row));
+    assert!(!fx.outside(other_row));
+    assert!(!fx.outside(sibling_row));
+
+    let drop = SpaceSchemaMode::Drop {
+        qualified_names: vec![name("org:role")],
+    };
+    fx.commit(&fx.request(2, drop, 2), 11).unwrap();
+    assert!(fx.outside(role_row));
+    assert!(fx.outside(hobby_row));
+
+    let adopt = decls(
+        &[],
+        vec![predicate("org:hobby", PredicateCardinality::Multi, false)],
+    );
+    fx.commit(&fx.request(3, SpaceSchemaMode::Merge(adopt), 3), 12)
+        .unwrap();
+    assert!(fx.outside(role_row));
+    assert!(!fx.outside(hobby_row));
+    assert!(!fx.outside(other_row));
+    assert!(!fx.outside(sibling_row));
 }

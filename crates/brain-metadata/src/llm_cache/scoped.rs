@@ -84,8 +84,9 @@ use redb::{
     WriteTransaction,
 };
 
+use crate::row_aad::push_hex;
 use crate::tables::entity_mention::{
-    push_hex, MentionKeyError, RowAad, SubjectDataKeys, SubjectId, SUBJECT_DIGEST_LEN,
+    MentionKeyError, RowAad, SubjectDataKeys, SubjectId, SUBJECT_DIGEST_LEN,
 };
 use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::scope::RowScope;
@@ -898,6 +899,7 @@ pub fn holds_sealed_rows(db: &redb::Database) -> Result<bool, ScopedCacheError> 
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use crate::row_aad::RowBinding;
     use brain_crypto::KeyRing;
     use redb::Database;
     use zeroize::Zeroizing;

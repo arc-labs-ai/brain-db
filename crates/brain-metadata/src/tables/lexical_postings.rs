@@ -37,8 +37,9 @@ use redb::{
 };
 use zeroize::Zeroizing;
 
-use super::entity_mention::{push_hex, MentionKeyError, RowAad, SubjectDataKeys, SPACE_KEYED};
+use super::entity_mention::{MentionKeyError, RowAad, SubjectDataKeys};
 use super::memory_payload::MemoryPayload;
+use crate::row_aad::{push_hex, SPACE_KEYED};
 
 /// Term digest to the memories containing the term.
 pub const LEXICAL_POSTINGS_TABLE: MultimapTableDefinition<'static, [u8; 32], [u8; 16]> =

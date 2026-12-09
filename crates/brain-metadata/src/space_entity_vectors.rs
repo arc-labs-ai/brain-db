@@ -864,6 +864,70 @@ pub fn entity_embed_queue(
     Ok(out)
 }
 
+/// Drops the vector rows a subject erasure left behind in `txn`: every row
+/// and queue entry of an `orphaned` entity, and the row of a `renamed`
+/// entity sealed under `subject`'s destroyed key, which is queued again at
+/// `at_unix_nanos` for the name it kept. A renamed entity's row sealed under
+/// another key stays. Returns the entities whose rows were dropped, in the
+/// order given; a repeat drops nothing.
+///
+/// # Errors
+/// A pointer row or placement that disagrees with its encoding, or storage.
+pub fn drop_erased_subject_entity_vectors(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    subject: SubjectId,
+    orphaned: &[EntityId],
+    renamed: &[EntityId],
+    at_unix_nanos: u64,
+) -> Result<Vec<EntityId>, SpaceEntityVectorsError> {
+    let mut dropped = Vec::new();
+    {
+        let mut queue = txn.open_table(QUEUE)?;
+        for entity in orphaned {
+            queue.remove(entity.to_bytes())?;
+        }
+    }
+    for entity in orphaned {
+        if drop_pointer(txn, scope, *entity, |_| true)? {
+            dropped.push(*entity);
+        }
+    }
+    for entity in renamed {
+        if drop_pointer(txn, scope, *entity, |row| row.subject == Some(subject))? {
+            entity_embed_enqueue(txn, *entity, at_unix_nanos)?;
+            dropped.push(*entity);
+        }
+    }
+    if !dropped.is_empty() {
+        mark_reclaim_identity_changed(txn, scope)?;
+    }
+    Ok(dropped)
+}
+
+/// Removes `entity`'s pointer row and its placement when `doomed` accepts
+/// the row. Returns whether a row was removed.
+fn drop_pointer(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    entity: EntityId,
+    doomed: impl FnOnce(&EntityVectorPointer) -> bool,
+) -> Result<bool, SpaceEntityVectorsError> {
+    let key = entity.to_bytes();
+    let mut pointers = txn.open_table(POINTERS)?;
+    let row = pointers
+        .get(key)?
+        .map(|row| EntityVectorPointer::decode(row.value()))
+        .transpose()?;
+    let Some(row) = row.filter(doomed) else {
+        return Ok(false);
+    };
+    pointers.remove(key)?;
+    drop(pointers);
+    unplace(txn, scope, entity, row.pointer)?;
+    Ok(true)
+}
+
 // ---------------------------------------------------------------------------
 // Apply.
 // ---------------------------------------------------------------------------
@@ -2091,6 +2155,59 @@ mod tests {
             .unwrap()
             .value();
         assert_eq!(next, 21);
+    }
+
+    #[test]
+    fn space_entity_vectors_erased_subject_drops_orphaned_and_its_own_sealed_rows() {
+        let f = fixture();
+        create(&f, 0x41, "Alice Johnson", Some(ALICE), 2);
+        create(&f, 0x42, "Acme Corporation", None, 3);
+        create(&f, 0x43, "Priya Patel", Some(ALICE), 4);
+        let entries: Vec<_> = queue(&f, &keys())
+            .into_iter()
+            .zip([0.1, 0.2, 0.3])
+            .map(|(c, seed)| request(c).into_entry(MODEL, &vector(seed)).unwrap())
+            .collect();
+        commit(&f, &record(1, entries).seal(&keys()).unwrap(), &keys(), 20).unwrap();
+        create(&f, 0x44, "Zed", Some(ALICE), 5);
+        assert_eq!(queued_ids(&f), [entity_id(0x44)]);
+
+        let drop = |orphaned: &[EntityId], renamed: &[EntityId]| {
+            let txn = f.db.write_txn().unwrap();
+            let dropped =
+                drop_erased_subject_entity_vectors(&txn, scope(), ALICE, orphaned, renamed, AT)
+                    .unwrap();
+            txn.commit().unwrap();
+            dropped
+        };
+        let orphaned = [entity_id(0x43), entity_id(0x44)];
+        let renamed = [entity_id(0x41), entity_id(0x42)];
+        assert_eq!(
+            drop(&orphaned, &renamed),
+            [entity_id(0x43), entity_id(0x41)]
+        );
+        assert_eq!(pointer(&f, entity_id(0x41)), None);
+        assert_eq!(pointer(&f, entity_id(0x43)), None);
+        assert_eq!(pointer(&f, entity_id(0x42)).unwrap().subject, None);
+        assert_eq!(queued_ids(&f), [entity_id(0x41)]);
+        let rows = rows(&f, &keys());
+        assert_eq!(
+            rows.iter().map(|row| row.entity).collect::<Vec<_>>(),
+            [entity_id(0x42)]
+        );
+        let placed: Vec<[u8; 16]> = {
+            let rtxn = f.db.read_txn().unwrap();
+            let table = rtxn.open_table(PLACEMENTS).unwrap();
+            let placed = table
+                .iter()
+                .unwrap()
+                .map(|entry| entry.unwrap().0.value().4)
+                .collect();
+            placed
+        };
+        assert_eq!(placed, [entity_id(0x42).to_bytes()]);
+        assert!(drop(&orphaned, &renamed).is_empty());
+        assert_eq!(queued_ids(&f), [entity_id(0x41)]);
     }
 
     #[test]

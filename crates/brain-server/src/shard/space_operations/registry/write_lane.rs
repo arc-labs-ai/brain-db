@@ -220,6 +220,7 @@ impl<J: LaneWork> WriteLane<J> {
     /// runner on the lane's driver.
     pub fn record_append(&self, append: Duration) {
         self.append.record(append);
+        self.metrics.write_appended(append);
     }
 
     /// The retry hint for a job at `position` in the queue: the measured
@@ -512,6 +513,7 @@ mod tests {
         assert!(load.service_ewma_us >= 2_000, "{load:?}");
         assert_eq!(load.append_ewma_us, 1_500);
         assert_eq!(metrics.write_jobs(), 1);
+        assert_eq!(metrics.write_appends(), 1, "the append reaches the scrape");
     }
 
     #[test]

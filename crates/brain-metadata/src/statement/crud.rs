@@ -205,6 +205,7 @@ pub fn statement_create_resolved(
     }
 
     let kind_single = crate::schema::kind::kind_supersedes_w(wtxn, s.kind)?;
+    let pred = crate::space_schema::space_declared_predicate(wtxn, scope, pred)?;
     super::cell::resolve_cell(
         wtxn,
         scope,

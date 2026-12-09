@@ -559,7 +559,7 @@ fn natural_date_nanos(year_s: &str, month: Month, day: u8) -> Option<u64> {
 /// a person or product, and the guard's contract is to reject only
 /// unambiguous dates.
 #[must_use]
-pub(crate) fn is_full_date_surface(surface: &str) -> bool {
+pub fn is_full_date_surface(surface: &str) -> bool {
     let s = surface.trim();
     if s.is_empty() {
         return false;
@@ -591,7 +591,7 @@ fn matches_whole(re: &regex::Regex, s: &str) -> bool {
 /// `YYYY-MM-DD` date or a bare `YYYY` year. Shared with the LLM tier, which
 /// asks the model for an ISO date (models are reliable at dates, not at raw
 /// epoch-nanos) and resolves it here. `None` on any unparseable input.
-pub(crate) fn parse_event_date(s: &str) -> Option<u64> {
+pub fn parse_event_date(s: &str) -> Option<u64> {
     let s = s.trim();
     parse_iso(s).or_else(|| parse_year(s))
 }

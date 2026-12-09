@@ -1,5 +1,6 @@
 //! Reads served from the caller's exact generation: MEMORY_INSPECT, the
-//! native space reads, QUERY_EXPLAIN and RECALL. Each read takes the space's
+//! native space reads, the schema namespaces GET_CAPABILITIES reports,
+//! QUERY_EXPLAIN and RECALL. Each read takes the space's
 //! published read, admits one reader, and runs on the blocking pool on its
 //! own snapshot of the generation, with the generation's read keys.
 
@@ -9,6 +10,7 @@ use std::sync::Arc;
 use brain_core::{MemoryId, SubjectId};
 use brain_crypto::SealedSecret;
 use brain_metadata::{GenerationPayloadKey, MentionKeyError, RowAad, SubjectDataKeys};
+use brain_ops::handlers::capabilities::space_schema_namespaces;
 use brain_ops::{OpError, OpsContext, RequestCaller};
 use brain_protocol::ops::memory::{RecallRequest, RecallResponseFrame};
 use brain_protocol::{
@@ -107,6 +109,44 @@ impl SpaceOperations {
                     read.records(),
                     |subject| read.keys().payload_key(subject).map(ReadPayloadKey),
                 )
+            })
+            .await
+    }
+
+    /// The namespaces the caller's space schema declares names under: none
+    /// for a space without a schema or one that was never created. Any other
+    /// failure is logged and also answers none, so capability discovery never
+    /// fails a session.
+    pub async fn schema_namespaces(self: Arc<Self>, caller: RequestCaller) -> Vec<String> {
+        match self.read_schema_namespaces(caller).await {
+            Ok(namespaces) => namespaces,
+            Err(OpError::NotFound { what: "space", .. }) => Vec::new(),
+            Err(error) => {
+                tracing::warn!(
+                    target: "brain_server::space_operations",
+                    error = %error,
+                    "space schema read failed; reporting no schema namespaces",
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    async fn read_schema_namespaces(
+        self: Arc<Self>,
+        caller: RequestCaller,
+    ) -> Result<Vec<String>, OpError> {
+        let key = self.slot_key(&caller).await?;
+        let published = self.published(key, None).await?;
+        glommio::executor()
+            .spawn_blocking(move || {
+                let read = published.read()?;
+                read.records()
+                    .with_scoped_snapshot(unavailable, |txn, scope| {
+                        brain_metadata::space_schema::read_space_schema(txn, scope)
+                            .map(|schema| space_schema_namespaces(schema.as_ref()))
+                            .map_err(unavailable)
+                    })
             })
             .await
     }

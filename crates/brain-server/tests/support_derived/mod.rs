@@ -1,0 +1,696 @@
+//! Shared wire client and on-disk readers for the derived-index tests of
+//! created spaces: links between memories and the entity vectors behind the
+//! embedding tier of ENTITY_RESOLVE.
+//!
+//! A service principal drives every space through `act_as` with a named
+//! subject, as the hosted gateway does. The on-disk readers open a stopped
+//! server's files, or a copy of a running server's, and never write.
+
+#![cfg(target_os = "linux")]
+// Compiled into each derived-index test binary, and no binary uses every
+// helper in it.
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use brain_metadata::api_keys::bits;
+use brain_protocol::codec::opcode::Opcode;
+use brain_protocol::connection::handshake::{
+    AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
+};
+use brain_protocol::envelope::request::{
+    EncodeRequest, ForgetMode, ForgetRequest, RequestBody, SpaceCreateRequest, SubscribeRequest,
+    SubscriptionFilter,
+};
+use brain_protocol::envelope::response::ResponseBody;
+use brain_protocol::{
+    ActAs, EncodeResponse, EntityCreateRequest, EntityGetRequest, EntityResolveRequest,
+    EntityResolveResponse, ErrorCodeWire, EventType, Frame, GraphFetchRequest,
+    GraphFetchResponseFrame, StageKind, StageOutcome, StagePayload,
+};
+use brain_storage::wal::WalRecordKind;
+use redb::ReadableTableMetadata;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use crate::support_harness::Server;
+
+pub const FLAG_EOS: u8 = 1 << 7;
+pub const POLL_DEADLINE: Duration = Duration::from_secs(30);
+pub const POLL_INTERVAL: Duration = Duration::from_millis(100);
+pub const PERSON: u32 = 1;
+pub const ORGANIZATION: u32 = 2;
+
+/// One created space of one namespace, as a service principal names it.
+#[derive(Clone, Copy, Debug)]
+pub struct Space {
+    pub namespace: &'static str,
+    pub name: &'static str,
+}
+
+impl Space {
+    pub const fn new(namespace: &'static str, name: &'static str) -> Self {
+        Self { namespace, name }
+    }
+
+    pub fn id(self) -> [u8; 16] {
+        *brain_core::SpaceId::derive_from_string(self.namespace, self.name)
+            .0
+            .as_bytes()
+    }
+
+    /// Acting for `subject` in this space with the standard space grant.
+    pub fn act_as(self, subject: &str) -> Option<ActAs> {
+        Some(ActAs {
+            namespace: self.namespace.to_owned(),
+            space: self.name.to_owned(),
+            subject: subject.to_owned(),
+            grant: bits::STANDARD_SPACE,
+        })
+    }
+}
+
+pub fn memory_bytes(memory: u128) -> [u8; 16] {
+    brain_core::MemoryId::from_raw(memory).to_be_bytes()
+}
+
+pub async fn read_one_frame(stream: &mut TcpStream) -> Frame {
+    let mut header = [0u8; brain_protocol::HEADER_SIZE];
+    stream.read_exact(&mut header).await.expect("header read");
+    let payload_len = u32::from_be_bytes([0, header[16], header[17], header[18]]) as usize;
+    let mut buf = Vec::with_capacity(brain_protocol::HEADER_SIZE + payload_len);
+    buf.extend_from_slice(&header);
+    if payload_len > 0 {
+        buf.resize(brain_protocol::HEADER_SIZE + payload_len, 0);
+        stream
+            .read_exact(&mut buf[brain_protocol::HEADER_SIZE..])
+            .await
+            .expect("payload read");
+    }
+    let (frame, _) =
+        Frame::decode_with_max(&buf, brain_protocol::MAX_PAYLOAD_BYTES as u32).expect("decode");
+    frame
+}
+
+async fn send_frame(stream: &mut TcpStream, frame: Frame) {
+    stream.write_all(&frame.encode()).await.expect("send");
+    stream.flush().await.expect("flush");
+}
+
+async fn handshake(stream: &mut TcpStream, token: &[u8]) {
+    let hello = HelloPayload {
+        client_id: "space-derived-tester".into(),
+        supported_versions: vec![brain_protocol::VERSION],
+        capabilities: HelloCapabilities {
+            streaming: true,
+            compression_zstd: false,
+            server_push: false,
+        },
+        client_connection_token: None,
+    };
+    send_frame(
+        stream,
+        Frame::new(
+            Opcode::Hello.as_u16(),
+            FLAG_EOS,
+            0,
+            RequestBody::Hello(hello).encode(),
+        ),
+    )
+    .await;
+    let welcome = read_one_frame(stream).await;
+    assert_eq!(welcome.header.opcode_u16(), Opcode::Welcome.as_u16());
+    let auth = AuthPayload {
+        method: AuthMethod::Token,
+        credentials: AuthCredentials::Token(token.to_vec()),
+    };
+    send_frame(
+        stream,
+        Frame::new(
+            Opcode::Auth.as_u16(),
+            FLAG_EOS,
+            0,
+            RequestBody::Auth(auth).encode(),
+        ),
+    )
+    .await;
+    let auth_ok = read_one_frame(stream).await;
+    assert_eq!(auth_ok.header.opcode_u16(), Opcode::AuthOk.as_u16());
+}
+
+/// A service-principal key that may act for `namespaces`.
+fn service_token(server: &Server, namespaces: &[&str]) -> Vec<u8> {
+    server.mint_with_may_act(
+        "svc",
+        *uuid::Uuid::now_v7().as_bytes(),
+        bits::ACT_AS | bits::STANDARD_SPACE,
+        namespaces.iter().map(|ns| (*ns).to_owned()).collect(),
+    )
+}
+
+/// A service-principal connection that numbers its own streams.
+pub struct Client {
+    stream: TcpStream,
+    next_stream: u32,
+}
+
+impl Client {
+    pub async fn connect(server: &Server, namespaces: &[&str]) -> Self {
+        let mut stream = TcpStream::connect(server.data_plane_addr)
+            .await
+            .expect("connect service principal");
+        handshake(&mut stream, &service_token(server, namespaces)).await;
+        Self {
+            stream,
+            next_stream: 1,
+        }
+    }
+
+    /// One request and its answer. Background derivation never holds a
+    /// request back, so no answer is Overloaded.
+    pub async fn call(&mut self, req: RequestBody) -> (u16, ResponseBody) {
+        let stream_id = self.next_stream;
+        self.next_stream += 2;
+        let opcode = req.opcode().as_u16();
+        send_frame(
+            &mut self.stream,
+            Frame::new(opcode, FLAG_EOS, stream_id, req.encode()),
+        )
+        .await;
+        let resp = read_one_frame(&mut self.stream).await;
+        let resp_opcode = resp.header.opcode_u16();
+        let body = ResponseBody::decode(
+            Opcode::from_u16(resp_opcode).expect("known opcode"),
+            &resp.payload,
+        )
+        .expect("decode resp");
+        if let ResponseBody::Error(error) = &body {
+            assert_ne!(
+                error.code,
+                ErrorCodeWire::Overloaded as u16,
+                "opcode {opcode} answered Overloaded: {error:?}"
+            );
+        }
+        (resp_opcode, body)
+    }
+
+    pub async fn create_space(&mut self, space: Space, subject: &str) {
+        let request = RequestBody::SpaceCreate(SpaceCreateRequest {
+            metadata: None,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: space.act_as(subject),
+        });
+        match self.call(request).await {
+            (_, ResponseBody::SpaceCreate(response)) => {
+                assert!(response.created, "SPACE_CREATE publishes {space:?}");
+            }
+            (opcode, other) => panic!("SPACE_CREATE {space:?} failed: opcode={opcode} {other:?}"),
+        }
+    }
+
+    pub async fn encode(&mut self, space: Space, subject: &str, text: &str) -> EncodeResponse {
+        let request = RequestBody::Encode(EncodeRequest {
+            text: text.into(),
+            session_id: 0,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            txn_id: None,
+            occurred_at_unix_nanos: None,
+            act_as: space.act_as(subject),
+            wait: brain_protocol::WaitMode::Ack,
+            allow_duplicates: false,
+        });
+        match self.call(request).await {
+            (_, ResponseBody::Encode(response)) => response,
+            (opcode, body) => panic!("ENCODE into {space:?} failed: opcode={opcode} {body:?}"),
+        }
+    }
+
+    pub async fn create_entity(
+        &mut self,
+        space: Space,
+        subject: &str,
+        entity_type_id: u32,
+        name: &str,
+    ) -> [u8; 16] {
+        let request = RequestBody::EntityCreate(EntityCreateRequest {
+            entity_type_id,
+            canonical_name: name.into(),
+            aliases: Vec::new(),
+            attributes_blob: Vec::new(),
+            session_id: 0,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: space.act_as(subject),
+        });
+        match self.call(request).await {
+            (_, ResponseBody::EntityCreate(created)) => created.entity_id,
+            (opcode, body) => panic!("ENTITY_CREATE {name} failed: opcode={opcode:#06x} {body:?}"),
+        }
+    }
+
+    /// FORGET (soft) one memory of the subject.
+    pub async fn forget(&mut self, space: Space, subject: &str, memory: u128) {
+        let request = RequestBody::Forget(ForgetRequest {
+            memory_id: memory,
+            mode: ForgetMode::Soft,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            txn_id: None,
+            act_as: space.act_as(subject),
+        });
+        match self.call(request).await {
+            (_, ResponseBody::Forget(_)) => {}
+            (opcode, body) => panic!("FORGET failed: opcode={opcode:#06x} {body:?}"),
+        }
+    }
+
+    /// A lookup-only ENTITY_RESOLVE of `candidate` with `type_hint`.
+    pub async fn resolve(
+        &mut self,
+        space: Space,
+        candidate: &str,
+        type_hint: u32,
+    ) -> EntityResolveResponse {
+        let request = RequestBody::EntityResolve(EntityResolveRequest {
+            candidate_name: candidate.into(),
+            resolution_context: String::new(),
+            entity_type_hint: type_hint,
+            allow_create: false,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: space.act_as("resolver"),
+        });
+        match self.call(request).await {
+            (_, ResponseBody::EntityResolve(answer)) => answer,
+            (opcode, body) => panic!("ENTITY_RESOLVE {candidate} failed: opcode={opcode} {body:?}"),
+        }
+    }
+
+    /// Poll until extraction has named `name` in the space, and answer the
+    /// entity's id and type.
+    pub async fn wait_extracted(&mut self, space: Space, name: &str) -> ([u8; 16], u32) {
+        let started = Instant::now();
+        let entity = loop {
+            let answer = self.resolve(space, name, 0).await;
+            if answer.outcome == brain_protocol::ResolutionOutcomeWire::Resolved {
+                break answer.resolved_entity;
+            }
+            assert!(
+                started.elapsed() < POLL_DEADLINE,
+                "{name} was never extracted in {space:?}"
+            );
+            tokio::time::sleep(POLL_INTERVAL).await;
+        };
+        let request = RequestBody::EntityGet(EntityGetRequest {
+            entity_id: entity,
+            act_as: space.act_as("reader"),
+        });
+        match self.call(request).await {
+            (_, ResponseBody::EntityGet(got)) => (entity, got.entity.entity_type_id),
+            (opcode, body) => panic!("ENTITY_GET {name} failed: opcode={opcode} {body:?}"),
+        }
+    }
+
+    /// Poll until `candidate` resolves to an entity at tier 3.
+    pub async fn wait_resolved_by_vector(
+        &mut self,
+        space: Space,
+        candidate: &str,
+        type_hint: u32,
+    ) -> EntityResolveResponse {
+        let started = Instant::now();
+        loop {
+            let answer = self.resolve(space, candidate, type_hint).await;
+            if answer.outcome == brain_protocol::ResolutionOutcomeWire::Resolved {
+                assert_eq!(answer.tier, 3, "{candidate} resolves by vector: {answer:?}");
+                return answer;
+            }
+            assert_eq!(
+                answer.outcome,
+                brain_protocol::ResolutionOutcomeWire::NotFound,
+                "{answer:?}"
+            );
+            assert!(
+                started.elapsed() < POLL_DEADLINE,
+                "{candidate} never resolved by vector in {space:?}"
+            );
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    /// The space's graph page with its memories and the links between them.
+    pub async fn memory_graph(&mut self, space: Space) -> GraphFetchResponseFrame {
+        let request = RequestBody::GraphFetch(GraphFetchRequest {
+            limit: 500,
+            cursor: Vec::new(),
+            include_statements: false,
+            include_memories: true,
+            include_memory_edges: true,
+            include_tombstoned: false,
+            act_as: space.act_as("reader"),
+        });
+        match self.call(request).await {
+            (_, ResponseBody::GraphFetch(frame)) => frame,
+            (opcode, body) => panic!("GRAPH_FETCH {space:?} failed: opcode={opcode} {body:?}"),
+        }
+    }
+}
+
+/// One `StageCompleted` event a subscription delivered.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StageEvent {
+    pub memory: u128,
+    pub kind: StageKind,
+    pub outcome: StageOutcome,
+    pub edges_written: Option<u32>,
+}
+
+/// A SUBSCRIBE stream over one space.
+pub struct Subscription {
+    stream: TcpStream,
+}
+
+impl Subscription {
+    pub async fn open(server: &Server, space: Space) -> Self {
+        let mut stream = TcpStream::connect(server.data_plane_addr)
+            .await
+            .expect("connect subscriber");
+        handshake(&mut stream, &service_token(server, &[space.namespace])).await;
+        let request = SubscribeRequest {
+            filter: SubscriptionFilter {
+                session_filter: None,
+                kinds: None,
+                similar_to: None,
+                spaces: Some(vec![space.id()]),
+                memory_ids: None,
+            },
+            include_history: false,
+            from_lsn: None,
+            max_inflight: 1000,
+            act_as: space.act_as("subscriber"),
+        };
+        send_frame(
+            &mut stream,
+            Frame::new(
+                Opcode::SubscribeReq.as_u16(),
+                FLAG_EOS,
+                1,
+                RequestBody::Subscribe(request).encode(),
+            ),
+        )
+        .await;
+        // A subscription sends no opener frame; it is registered once the
+        // dispatcher has read the request.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        Self { stream }
+    }
+
+    /// The next `StageCompleted` event, or `None` when none arrives within
+    /// `within`. Any other event is skipped; an error frame fails the test.
+    pub async fn next_stage(&mut self, within: Duration) -> Option<StageEvent> {
+        let until = Instant::now() + within;
+        loop {
+            let left = until.checked_duration_since(Instant::now())?;
+            let frame = tokio::time::timeout(left, read_one_frame(&mut self.stream))
+                .await
+                .ok()?;
+            let opcode = frame.header.opcode_u16();
+            if opcode == Opcode::Error.as_u16() {
+                let body = ResponseBody::decode(Opcode::Error, &frame.payload);
+                panic!("subscription answered an error: {body:?}");
+            }
+            if opcode != Opcode::SubscribeEvent.as_u16() {
+                continue;
+            }
+            let Ok(ResponseBody::SubscribeEvent(event)) =
+                ResponseBody::decode(Opcode::SubscribeEvent, &frame.payload)
+            else {
+                panic!("undecodable subscription event");
+            };
+            if event.event_type != EventType::StageCompleted {
+                continue;
+            }
+            let (Some(kind), Some(outcome)) = (event.stage_kind, event.stage_outcome) else {
+                panic!("a StageCompleted event carries its stage: {event:?}");
+            };
+            let edges_written = match event.stage_payload {
+                Some(StagePayload::AutoEdge(payload)) => Some(payload.edges_written),
+                Some(StagePayload::TemporalEdge(payload)) => Some(payload.edges_written),
+                _ => None,
+            };
+            return Some(StageEvent {
+                memory: event.memory_id,
+                kind,
+                outcome,
+                edges_written,
+            });
+        }
+    }
+
+    /// The link-stage events of every memory in `memories`, collected until
+    /// each has its AutoEdge and TemporalEdge event. Every link-stage event
+    /// delivered meanwhile is returned, those of other memories included.
+    pub async fn link_events(&mut self, memories: &[u128]) -> Vec<StageEvent> {
+        let started = Instant::now();
+        let mut seen = Vec::new();
+        loop {
+            let complete = memories.iter().all(|memory| {
+                [StageKind::AutoEdge, StageKind::TemporalEdge]
+                    .iter()
+                    .all(|kind| {
+                        seen.iter()
+                            .any(|e: &StageEvent| e.memory == *memory && e.kind == *kind)
+                    })
+            });
+            if complete {
+                return seen;
+            }
+            let left = POLL_DEADLINE
+                .checked_sub(started.elapsed())
+                .unwrap_or_default();
+            let Some(event) = self.next_stage(left).await else {
+                panic!("link stages of {memories:?} never all completed; saw {seen:?}");
+            };
+            if matches!(event.kind, StageKind::AutoEdge | StageKind::TemporalEdge) {
+                seen.push(event);
+            }
+        }
+    }
+}
+
+/// The one event of `kind` for `memory` among `events`.
+pub fn only_event(events: &[StageEvent], memory: u128, kind: StageKind) -> StageEvent {
+    let matching: Vec<&StageEvent> = events
+        .iter()
+        .filter(|e| e.memory == memory && e.kind == kind)
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "one {kind:?} event for {memory}: {events:?}"
+    );
+    matching[0].clone()
+}
+
+// ---------------------------------------------------------------------------
+// On-disk readers
+// ---------------------------------------------------------------------------
+
+/// Opens a store file in place, or, when `live` names a scratch directory
+/// because a server holds the file, a byte copy of it there.
+fn open_store(path: &Path, live: Option<&Path>) -> brain_metadata::MetadataDb {
+    match live {
+        None => brain_metadata::MetadataDb::open(path).expect("open store file"),
+        Some(scratch) => open_copy(path, scratch).expect("a copy of an idle store opens"),
+    }
+}
+
+/// The namespace's storage paths on shard 0. `live` is a scratch directory
+/// when a server is running over `data_dir`.
+pub fn namespace_paths(
+    data_dir: &Path,
+    namespace: &str,
+    live: Option<&Path>,
+) -> brain_storage::NamespacePaths {
+    let shard_root = data_dir.join("0");
+    let shard_db = open_store(&shard_root.join("metadata.redb"), live);
+    let id = {
+        let rtxn = shard_db.read_txn().expect("read namespace registry");
+        brain_metadata::namespace::namespace_lookup_by_name(&rtxn, namespace)
+            .expect("lookup namespace")
+            .expect("namespace exists")
+    };
+    drop(shard_db);
+    let entry = brain_storage::load_catalog(&shard_root)
+        .expect("load namespace catalog")
+        .into_iter()
+        .find(|entry| entry.id == id.raw())
+        .expect("namespace has a durable address");
+    brain_storage::NamespacePaths::at(&shard_root, entry.uuid)
+}
+
+/// The space's active generation and its records file. `live` is a scratch
+/// directory when a server is running over `data_dir`.
+pub fn active_records(
+    data_dir: &Path,
+    space: Space,
+    live: Option<&Path>,
+) -> (brain_storage::SpaceIdentity, PathBuf) {
+    let paths = namespace_paths(data_dir, space.namespace, live);
+    let control = open_store(&paths.metadata_db(), live);
+    let placements =
+        brain_metadata::SpacePlacements::new(control.db(), paths.uuid(), std::num::NonZeroU64::MIN)
+            .expect("open space placements");
+    let placement = placements
+        .lookup(brain_core::SpaceId::from(space.id()))
+        .expect("read placement")
+        .expect("the space has a placement");
+    let identity = placement.intent().identity();
+    let generation =
+        brain_storage::SpaceGenerationPaths::new(&data_dir.join("0"), &paths, identity)
+            .expect("derive generation paths");
+    let records = generation.records();
+    assert!(records.is_file(), "generation records exist: {records:?}");
+    (identity, records)
+}
+
+/// The namespace's control store, which holds its spaces' work hints.
+pub fn control_store(data_dir: &Path, namespace: &str, live: Option<&Path>) -> PathBuf {
+    namespace_paths(data_dir, namespace, live).metadata_db()
+}
+
+/// A store file opened from a byte copy under `scratch`, so a running
+/// server's file is read without contending for it. `None` when the copy
+/// caught a commit midway and does not open.
+pub fn open_copy(path: &Path, scratch: &Path) -> Option<brain_metadata::MetadataDb> {
+    let copy = scratch.join(format!("copy-{}.redb", uuid::Uuid::now_v7().as_simple()));
+    std::fs::copy(path, &copy).expect("copy store file");
+    brain_metadata::MetadataDb::open(&copy).ok()
+}
+
+/// The other memories `memory` has a stored `kind` edge to.
+pub fn edges_from(
+    db: &brain_metadata::MetadataDb,
+    memory: u128,
+    kind: brain_core::EdgeKind,
+) -> Vec<u128> {
+    let txn = db.read_txn().expect("read generation records");
+    let page = brain_metadata::tables::edge::list_memory_edges_from(
+        &txn,
+        brain_core::MemoryId::from_raw(memory),
+        Some(kind),
+        0,
+    )
+    .expect("list memory edges");
+    let mut to: Vec<u128> = page.rows.iter().map(|(_, to, _)| to.raw()).collect();
+    to.sort_unstable();
+    to
+}
+
+/// Every stored memory edge of the generation: `(from, kind, to)`.
+pub fn all_memory_edges(
+    db: &brain_metadata::MetadataDb,
+    memories: &[u128],
+) -> Vec<(u128, u8, u128)> {
+    let txn = db.read_txn().expect("read generation records");
+    let mut out = Vec::new();
+    for memory in memories {
+        let page = brain_metadata::tables::edge::list_memory_edges_from(
+            &txn,
+            brain_core::MemoryId::from_raw(*memory),
+            None,
+            0,
+        )
+        .expect("list memory edges");
+        out.extend(
+            page.rows
+                .iter()
+                .map(|(kind, to, _)| (*memory, *kind as u8, to.raw())),
+        );
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Rows of the generation table named `name`, zero when it was never made.
+pub fn table_rows(db: &brain_metadata::MetadataDb, name: &str) -> u64 {
+    let txn = db.read_txn().expect("read generation records");
+    let Some(handle) = txn
+        .list_tables()
+        .expect("list tables")
+        .find(|handle| redb::TableHandle::name(handle) == name)
+    else {
+        return 0;
+    };
+    txn.open_untyped_table(handle)
+        .expect("open table")
+        .len()
+        .expect("count rows")
+}
+
+/// Memories queued for links.
+pub fn link_queue_len(db: &brain_metadata::MetadataDb) -> u64 {
+    table_rows(db, "__space_link_queue")
+}
+
+/// Memories queued for extraction.
+pub fn extraction_queue_len(db: &brain_metadata::MetadataDb) -> u64 {
+    let txn = db.read_txn().expect("read generation records");
+    match txn.open_table(brain_metadata::tables::extraction_queue::EXTRACTION_QUEUE_TABLE) {
+        Ok(table) => table.len().expect("count queue rows"),
+        Err(redb::TableError::TableDoesNotExist(_)) => 0,
+        Err(error) => panic!("open extraction queue: {error}"),
+    }
+}
+
+/// Entities queued for a vector.
+pub fn embed_queue_len(db: &brain_metadata::MetadataDb) -> u64 {
+    table_rows(db, "__space_entity_embed_queue")
+}
+
+/// Entities holding a stored vector.
+pub fn entity_vectors(db: &brain_metadata::MetadataDb) -> u64 {
+    table_rows(db, "__space_entity_vectors")
+}
+
+/// Whether `space`'s `kind` work hint is set in a namespace control store.
+pub fn hint_pending(
+    control: &brain_metadata::MetadataDb,
+    space: Space,
+    kind: brain_metadata::SpaceWork,
+) -> bool {
+    let txn = control.read_txn().expect("read control store");
+    brain_metadata::work_pending_get(&txn, brain_core::SpaceId::from(space.id()))
+        .expect("read work hint")
+        .is_some_and(|hint| hint.is_pending(kind))
+}
+
+/// The shard's WAL records of `kind`, by the batch id their payload names.
+pub fn wal_batches(data_dir: &Path, kind: WalRecordKind) -> BTreeMap<[u8; 16], usize> {
+    let shard = data_dir.join("0");
+    let shard_uuid = std::fs::read(shard.join("shard.uuid"))
+        .expect("read shard identity")
+        .try_into()
+        .expect("shard identity is sixteen bytes");
+    let mut batches = BTreeMap::new();
+    for record in brain_storage::wal::WalReader::open(shard.join("wal"), shard_uuid)
+        .expect("open WAL")
+        .map(|record| record.expect("decode WAL record"))
+        .filter(|record| record.kind == kind)
+    {
+        let batch = match kind {
+            WalRecordKind::SpaceLink => {
+                brain_storage::wal::payload::SpaceLinkPayload::decode(&record.payload)
+                    .expect("decode link payload")
+                    .batch()
+            }
+            WalRecordKind::SpaceEntityVectors => {
+                brain_storage::wal::payload::SpaceEntityVectorsPayload::decode(&record.payload)
+                    .expect("decode entity vectors payload")
+                    .batch()
+            }
+            other => panic!("no batch id in {other:?} records"),
+        };
+        *batches.entry(batch).or_insert(0) += 1;
+    }
+    batches
+}

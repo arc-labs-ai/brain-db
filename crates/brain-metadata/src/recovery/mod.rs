@@ -34,16 +34,16 @@
 //!   maintained on Link/Unlink. The CounterReconcileWorker recomputes
 //!   them against the edge tables.
 
-use std::sync::atomic::Ordering;
-
 use brain_core::EdgeKind;
 use brain_storage::recovery::{MetadataSink, MetadataSinkError};
 use brain_storage::wal::payload::{
-    EdgePayload, LinkPayload, PhaseBodyRecord, RelationLinkPayload, RelationSupersedePayload,
-    RelationTombstonePayload, UnlinkPayload, WalPayload,
+    EdgePayload, EncodePayload, ForgetPayload, LinkPayload, PhaseBodyRecord, RelationLinkPayload,
+    RelationSupersedePayload, RelationTombstonePayload, RestorePayload, UnlinkPayload,
+    UpdateKindPayload, UpdateSessionPayload, WalPayload,
 };
 use redb::{ReadableTable, WriteTransaction};
 
+use crate::checkpoint_progress::CheckpointState;
 use crate::db::MetadataDb;
 use crate::tables::edge::{derived_by, EdgeData, EdgeKey};
 use crate::tables::next_lsn::NEXT_LSN_TABLE;
@@ -64,7 +64,7 @@ pub mod relation;
 
 impl MetadataSink for MetadataDb {
     fn durable_lsn(&self) -> u64 {
-        self.durable_lsn.load(Ordering::Acquire)
+        self.checkpoints().durable_lsn()
     }
 
     fn apply(
@@ -114,6 +114,45 @@ impl MetadataSink for MetadataDb {
 // Family replay contracts. Each is implemented for `MetadataDb` in its
 // family module and is reachable only through the sink dispatch above.
 // ---------------------------------------------------------------------------
+
+/// Replay of the memory records (`Encode`, `Forget`, `RestoreMemory`,
+/// `UpdateKind`, `UpdateSession`), implemented in [`memory`].
+trait MemoryReplay {
+    fn apply_encode(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        p: &EncodePayload,
+    ) -> Result<(), MetadataSinkError>;
+
+    fn apply_forget(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        p: &ForgetPayload,
+    ) -> Result<(), MetadataSinkError>;
+
+    fn apply_restore_memory(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        p: &RestorePayload,
+    ) -> Result<(), MetadataSinkError>;
+
+    fn apply_update_kind(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        p: &UpdateKindPayload,
+    ) -> Result<(), MetadataSinkError>;
+
+    fn apply_update_session(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        p: &UpdateSessionPayload,
+    ) -> Result<(), MetadataSinkError>;
+}
 
 /// Replay of the opaque-body `PhaseBody` records (entity, statement, schema,
 /// space and session phases), implemented in [`phases`].
@@ -193,7 +232,7 @@ impl MetadataDb {
     /// CheckpointBegin, and any `PhaseBody` record kind the dispatch
     /// does not decode.
     fn bump_next_lsn(&self, lsn: u64) -> Result<(), MetadataSinkError> {
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         self.bump_next_lsn_in_txn(&wtxn, lsn)?;
         wtxn.commit().map_err(transient)?;
         Ok(())
@@ -601,13 +640,13 @@ mod relation_prereqs {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use crate::memory_kind_byte::memory_kind_to_u8;
     use crate::storage_version::CURRENT_SCHEMA_VERSION;
     use crate::tables::checkpoint::CHECKPOINTS_TABLE;
     use crate::tables::edge::{EDGES_REVERSE_TABLE, EDGES_TABLE};
     use crate::tables::idempotency::{response_kind, IDEMPOTENCY_TABLE};
     use crate::tables::memory::{
-        flags, memory_kind_to_u8, MEMORIES_BY_SCOPE_TABLE, MEMORIES_BY_SPACE_TIMELINE_TABLE,
-        MEMORIES_TABLE,
+        flags, MEMORIES_BY_SCOPE_TABLE, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
     };
     use crate::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
     use crate::tables::relation::{RELATION_BY_EVIDENCE_TABLE, RELATION_METADATA_TABLE};
@@ -2742,7 +2781,8 @@ mod tests {
     fn checkpoint_end_without_begin_uses_zero_started_at() {
         // E.g. recovery restarts after a crash that landed between
         // BEGIN and END; the BEGIN was applied before the crash, but
-        // pending_checkpoints is in-memory only and didn't survive.
+        // in-flight checkpoint start time is in-memory only and didn't
+        // survive.
         let dir = tempfile::tempdir().unwrap();
         let db = MetadataDb::open(db_path(&dir))
             .unwrap()

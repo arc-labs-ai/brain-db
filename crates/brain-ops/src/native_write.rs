@@ -37,6 +37,11 @@ pub enum NativeMemoryWrite {
     /// ENTITY_CREATE or RELATION_CREATE: the exact space owner commits it as a
     /// request-origin derivation of the caller's generation.
     Graph,
+    /// STATEMENT_SUPERSEDE, TOMBSTONE, RETRACT, VOID, RESOLVE_CONFLICT or
+    /// RETIER, ENTITY_UPDATE, RENAME, MERGE, UNMERGE or TOMBSTONE, or
+    /// RELATION_SUPERSEDE or TOMBSTONE: the exact space owner commits it as
+    /// one edit of the caller's generation.
+    Edit,
     /// A graph edit no exact generation records: it is refused, never
     /// committed to the namespace store.
     Unsupported,
@@ -73,15 +78,21 @@ impl NativeMemoryWrite {
             RequestBody::Link(request) => single(request.txn_id),
             RequestBody::Unlink(request) => single(request.txn_id),
             RequestBody::StatementCreate(_) => Self::Claim,
-            RequestBody::EntityCreate(_) | RequestBody::RelationCreate(_) => Self::Graph,
-            RequestBody::EntityUpdate(_)
+            RequestBody::StatementSupersede(_)
+            | RequestBody::StatementTombstone(_)
+            | RequestBody::StatementRetract(_)
+            | RequestBody::StatementResolveConflict(_)
+            | RequestBody::StatementVoid(_)
+            | RequestBody::StatementRetier(_)
+            | RequestBody::EntityUpdate(_)
             | RequestBody::EntityRename(_)
             | RequestBody::EntityMerge(_)
             | RequestBody::EntityUnmerge(_)
             | RequestBody::EntityTombstone(_)
             | RequestBody::RelationSupersede(_)
-            | RequestBody::RelationTombstone(_)
-            | RequestBody::MemoryFeedback(_) => Self::Unsupported,
+            | RequestBody::RelationTombstone(_) => Self::Edit,
+            RequestBody::EntityCreate(_) | RequestBody::RelationCreate(_) => Self::Graph,
+            RequestBody::MemoryFeedback(_) => Self::Unsupported,
             RequestBody::EntityResolve(request) => {
                 if request.allow_create {
                     Self::Unsupported
@@ -118,14 +129,8 @@ impl NativeMemoryWrite {
             | RequestBody::EntityList(_)
             | RequestBody::EntityTypeList(_)
             | RequestBody::StatementGet(_)
-            | RequestBody::StatementSupersede(_)
-            | RequestBody::StatementTombstone(_)
-            | RequestBody::StatementRetract(_)
             | RequestBody::StatementHistory(_)
             | RequestBody::StatementList(_)
-            | RequestBody::StatementResolveConflict(_)
-            | RequestBody::StatementVoid(_)
-            | RequestBody::StatementRetier(_)
             | RequestBody::RelationGet(_)
             | RequestBody::RelationListFrom(_)
             | RequestBody::RelationListTo(_)

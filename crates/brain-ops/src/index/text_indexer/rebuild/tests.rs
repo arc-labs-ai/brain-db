@@ -278,16 +278,16 @@ fn rebuild_memory_text_round_trip() {
 }
 
 #[test]
-fn rebuild_memory_text_includes_persisted_hype_questions() {
+fn rebuild_memory_text_indexes_the_memory_text_alone() {
     let dir = TempDir::new().expect("tempdir");
     let mut metadata = fresh_metadata(dir.path());
-    let with_questions = put_memory(
+    let with_bundle = put_memory(
         &mut metadata,
         3,
         "ordinary memory prose",
         MemoryKind::Semantic,
     );
-    let _without_questions = put_memory(
+    let _without_bundle = put_memory(
         &mut metadata,
         4,
         "distinctive original wording",
@@ -295,14 +295,19 @@ fn rebuild_memory_text_includes_persisted_hype_questions() {
     );
 
     let artifact = EncodeStageArtifact {
-        hype_questions: vec!["quasar-only-rebuild-term".into()],
+        keyword_fields: vec![
+            brain_protocol::envelope::response::EncodeStageKeywordField {
+                field: "memory_text".into(),
+                terms: vec!["quasar-only-bundle-term".into()],
+            },
+        ],
         ..EncodeStageArtifact::default()
     };
     let wtxn = metadata.write_txn().expect("wtxn");
     brain_metadata::tables::memory_payload::put_artifacts_self_scoped(
         &wtxn,
         Some(&brain_metadata::tables::entity_mention::fixture_entity_keys()),
-        with_questions,
+        with_bundle,
         &serde_json::to_vec(&artifact).expect("serialize artifact"),
     )
     .expect("insert artifact");
@@ -319,9 +324,10 @@ fn rebuild_memory_text_includes_persisted_hype_questions() {
         .tokenizers()
         .register(BRAIN_TOKENIZER_NAME, build_analyzer());
     assert_eq!(
-        count_text_hits(&index, "text", "quasar-only-rebuild-term"),
-        1
+        count_text_hits(&index, "text", "quasar-only-bundle-term"),
+        0
     );
+    assert_eq!(count_text_hits(&index, "text", "prose"), 1);
     assert_eq!(count_text_hits(&index, "text", "distinctive"), 1);
 }
 

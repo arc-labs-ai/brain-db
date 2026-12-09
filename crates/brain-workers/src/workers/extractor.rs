@@ -60,11 +60,12 @@ use super::hype_refresh::{
     RefreshBudget, RefreshCycle, RefreshSchedule, RefreshTurn, TurnEnd, TurnReport,
 };
 use super::space_derivation::{
-    plan_space_graph, DerivationMemberOutcome, SpaceDerivationCommitted, SpaceDerivationInput,
-    SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationTarget, SPACE_TARGETS_PER_CYCLE,
+    plan_space_graph, resolve_planned_entities, DerivationMemberOutcome, SpaceDerivationCommitted,
+    SpaceDerivationInput, SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationTarget,
+    SpaceVocabulary, SPACE_TARGETS_PER_CYCLE,
 };
 use super::space_entity_index::{SpaceEntityIndexPort, SpaceEntityPhase};
-use crate::workers::hype::{HypeCallBudget, HypeGenOutcome, HypeGenerator, HypeInterruption};
+use crate::workers::hype::{HypeCallBudget, HypeGenerator, HypeInterruption};
 use brain_core::{
     AuditId, EntityId, ExtractorId, Memory as CoreMemory, MemoryId, MemoryKind, Salience,
     SessionId, SpaceId,
@@ -101,7 +102,7 @@ use brain_metadata::tables::predicate::{PREDICATES_TABLE, PREDICATE_EMBEDDINGS_T
 use brain_metadata::tables::relation::RELATION_TYPE_EMBEDDINGS_TABLE;
 use brain_metadata::{
     entity_get_inside_wtxn, hype_has_vectors, pipeline_has_extracted, resolution_audit_write,
-    MAX_DERIVATIONS_PER_RECORD,
+    retraction_matches, MAX_DERIVATIONS_PER_RECORD,
 };
 use brain_metadata::{llm_spend_add, tables::llm_spend::llm_spend_stage};
 use brain_ops::apply::encode_helpers::{
@@ -118,8 +119,7 @@ use brain_ops::{
     ExtractorMetrics, ResolverOutcome, TierKind as MetricTierKind, TierStatus as MetricTierStatus,
 };
 use brain_protocol::shared::enums::{
-    EventType, StageAuditStatus, StageExtractorPayload, StageHypePayload, StageKind, StageOutcome,
-    StagePayload,
+    EventType, StageAuditStatus, StageExtractorPayload, StageKind, StageOutcome, StagePayload,
 };
 use futures_lite::FutureExt;
 use glommio::timer::sleep;
@@ -1193,6 +1193,16 @@ async fn drain_space(
             .forget_space(target.namespace(), target.space());
         return Ok(0);
     }
+    let vocabulary = match port.vocabulary(target).await {
+        Ok(vocabulary) => vocabulary,
+        Err(SpaceDerivationPortError::QueueFull { retry_after_ms }) => {
+            return Err(SpaceQueueFull { retry_after_ms })
+        }
+        Err(error) => {
+            report.note_port_error(&error, Some(target));
+            return Ok(0);
+        }
+    };
     let now = now_unix_nanos();
     let mut waiting = 0usize;
     let due: Vec<SpaceDerivationInput> = {
@@ -1216,17 +1226,24 @@ async fn drain_space(
             report.deferred += chunk.len();
             continue;
         }
-        let verdicts = derive_space_chunk(worker, ctx, target, chunk, deadline).await;
+        let verdicts = derive_space_chunk(worker, ctx, target, &vocabulary, chunk, deadline).await;
         let mut settles: Vec<SpaceSettle<'_>> = Vec::with_capacity(chunk.len());
         for (input, verdict) in chunk.iter().zip(verdicts) {
             match verdict {
                 SpaceVerdict::Deferred => report.deferred += 1,
                 SpaceVerdict::BackingOff => report.backing_off += 1,
                 SpaceVerdict::Settle {
-                    settlement,
+                    mut settlement,
                     dropped,
                 } => {
                     report.dropped_items = report.dropped_items.saturating_add(dropped);
+                    if let brain_metadata::DerivationSettlement::Graph(graph) = &mut settlement {
+                        let resolved =
+                            resolve_planned_entities(port, target, input.subject(), graph).await;
+                        if let Err(error) = resolved {
+                            note_unresolved(target, input.memory_id(), &error);
+                        }
+                    }
                     settles.push((input, settlement));
                 }
             }
@@ -1243,12 +1260,43 @@ async fn drain_space(
     Ok(due.len())
 }
 
+/// Report a memory whose entities commit without a duplicate-search verdict
+/// and so resolve by name tag.
+fn note_unresolved(
+    target: SpaceDerivationTarget,
+    memory_id: MemoryId,
+    error: &SpaceDerivationPortError,
+) {
+    match error {
+        SpaceDerivationPortError::QueueFull { .. } | SpaceDerivationPortError::SpaceGone => {
+            debug!(
+                target: "brain_workers::extractor",
+                memory_id = %format_args!("{:032x}", u128::from(memory_id)),
+                space = %target.space().0,
+                %error,
+                "entity duplicate search skipped; entities resolve by name tag",
+            );
+        }
+        SpaceDerivationPortError::Refused(_) | SpaceDerivationPortError::Unavailable(_) => {
+            warn!(
+                target: "brain_workers::extractor",
+                namespace = target.namespace().raw(),
+                memory_id = %format_args!("{:032x}", u128::from(memory_id)),
+                space = %target.space().0,
+                %error,
+                "entity duplicate search failed; entities resolve by name tag",
+            );
+        }
+    }
+}
+
 /// Run the extraction pipeline over one micro-batch of a space's memories
 /// and decide each memory's settlement. The owner is not reached here.
 async fn derive_space_chunk(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
     target: SpaceDerivationTarget,
+    vocabulary: &SpaceVocabulary,
     chunk: &[SpaceDerivationInput],
     deadline: CycleDeadline,
 ) -> Vec<SpaceVerdict> {
@@ -1324,34 +1372,19 @@ async fn derive_space_chunk(
         .map(|input| input.namespace_name().to_owned())
         .collect();
 
-    // The schema vocabulary is the namespace's. A space's rows stay in its
+    // The vocabulary is the space's own. A space's rows stay in its
     // generation, so no neighbour context, candidate-predicate recall or
     // namespace-keyed response cache reads them.
-    let llm_tiers = llm_exts_count(&extractors) > 0;
-    let vocabulary = ctx
-        .ops
-        .executor
-        .stores
-        .get(target.namespace())
-        .ok()
-        .and_then(|store| store.read_txn().ok())
-        .map(|rtxn| {
-            let mut candidates = None;
-            if llm_tiers {
-                let blocks = declared_vocab_blocks(&rtxn, &mem_namespaces);
-                if !blocks.is_empty() {
-                    let map = candidates.get_or_insert_with(HashMap::new);
-                    merge_declared_vocab_blocks(map, &mems, &mem_namespaces, &blocks);
-                }
-            }
-            (
-                entity_vocab_by_namespace(&rtxn, &mem_namespaces),
-                declared_kinds_blocks(&rtxn, &mem_namespaces),
-                candidates,
-            )
-        });
-    let (entity_vocab, declared_kinds, candidate_predicates) =
-        vocabulary.unwrap_or_else(|| (HashMap::new(), HashMap::new(), None));
+    let SpacePipelineVocabulary {
+        entity: entity_vocab,
+        kinds: declared_kinds,
+        candidates: candidate_predicates,
+    } = space_vocabulary_inputs(
+        vocabulary,
+        &mems,
+        &mem_namespaces,
+        llm_exts_count(&extractors) > 0,
+    );
 
     let classifier_budget =
         ClassifyBudget::new(Instant::now() + deadline.remaining(), ctx.shutdown.clone());
@@ -1407,7 +1440,7 @@ async fn derive_space_chunk(
 
     let now = now_unix_nanos();
     for ((&index, input), outcome) in admitted.iter().zip(&live).zip(outcomes) {
-        verdicts[index] = space_verdict(worker, input, outcome, now);
+        verdicts[index] = space_verdict(worker, input, vocabulary, outcome, now);
     }
     verdicts
 }
@@ -1419,6 +1452,7 @@ async fn derive_space_chunk(
 fn space_verdict(
     worker: &ExtractorWorker,
     input: &SpaceDerivationInput,
+    vocabulary: &SpaceVocabulary,
     outcome: PipelineOutcome,
     now: u64,
 ) -> SpaceVerdict {
@@ -1446,10 +1480,63 @@ fn space_verdict(
             dropped: 0,
         };
     }
-    let planned = plan_space_graph(input, &outcome.items);
+    let planned = plan_space_graph(input, &outcome.items, vocabulary);
     SpaceVerdict::Settle {
         dropped: planned.dropped(),
         settlement: brain_metadata::DerivationSettlement::Graph(planned.into_graph()),
+    }
+}
+
+/// The pipeline's per-namespace inputs for one space's memories, all of one
+/// namespace.
+struct SpacePipelineVocabulary {
+    /// The namespace's entity-type labels and their prompt block.
+    entity: HashMap<String, NamespaceEntityVocab>,
+    /// The namespace's kind taxonomy block.
+    kinds: HashMap<String, String>,
+    /// Each memory's declared-vocabulary block, when an LLM tier runs and the
+    /// space declares a schema.
+    candidates: Option<HashMap<MemoryId, String>>,
+}
+
+fn space_vocabulary_inputs(
+    vocabulary: &SpaceVocabulary,
+    mems: &[CoreMemory],
+    mem_namespaces: &[String],
+    llm_tiers: bool,
+) -> SpacePipelineVocabulary {
+    let labels = vocabulary.entity_labels().to_vec();
+    let entity = NamespaceEntityVocab {
+        block: brain_metadata::render_entity_type_labels_block(&labels),
+        labels,
+    };
+    let mut entity_vocab = HashMap::new();
+    let mut kinds = HashMap::new();
+    let mut blocks = HashMap::new();
+    let declared = if llm_tiers {
+        vocabulary.declared_block()
+    } else {
+        String::new()
+    };
+    for namespace in mem_namespaces {
+        if entity_vocab.contains_key(namespace) {
+            continue;
+        }
+        entity_vocab.insert(namespace.clone(), entity.clone());
+        kinds.insert(namespace.clone(), vocabulary.kinds_block().to_owned());
+        if !declared.is_empty() {
+            blocks.insert(namespace.clone(), declared.clone());
+        }
+    }
+    let candidates = (!blocks.is_empty()).then(|| {
+        let mut map = HashMap::new();
+        merge_declared_vocab_blocks(&mut map, mems, mem_namespaces, &blocks);
+        map
+    });
+    SpacePipelineVocabulary {
+        entity: entity_vocab,
+        kinds,
+        candidates,
     }
 }
 
@@ -1772,20 +1859,7 @@ async fn process_chunk(
     {
         let hype_settled = match hype_settlement {
             HypeSettlement::Settled => true,
-            HypeSettlement::Abandoned => {
-                let space_id = memory_scope_and_session(store, *memory_id).0.space();
-                publish_hype_completed(
-                    ctx,
-                    *memory_id,
-                    space_id,
-                    HypeGenOutcome {
-                        failure: Some(HYPE_TIMEOUT_REASON.into()),
-                        ..HypeGenOutcome::default()
-                    },
-                )
-                .await;
-                true
-            }
+            HypeSettlement::Abandoned => true,
             HypeSettlement::Deferred | HypeSettlement::TimedOut => false,
         };
         if matches!(decision, StageDecision::ClassifierDeferred) {
@@ -3139,43 +3213,19 @@ async fn run_hype_pass(
                     Some(Err(_)) | None => false,
                 };
                 if already {
-                    // A completed stage that wrote nothing, not a failure and
-                    // not an absence: the questions are already there.
-                    publish_hype_completed(
-                        ctx,
-                        *memory_id,
-                        scope.space(),
-                        HypeGenOutcome::default(),
-                    )
-                    .await;
                     return HypeSettlement::Settled;
                 }
                 // HyPE runs under the memory's own namespace and bills that
                 // tenant's provider credential. A memory whose owning namespace
-                // carries no registry row is refused and reported as a failed
-                // stage: generating under the system namespace would spend the
-                // system credential on a tenant's text.
+                // carries no registry row is refused: generating under the
+                // system namespace would spend the system credential on a
+                // tenant's text.
                 let Some(namespace) = namespace.as_deref() else {
                     tracing::warn!(
                         target: "brain_workers::hype",
                         memory_id = ?memory_id,
                         "memory's owning namespace carries no registry row; HyPE refused",
                     );
-                    publish_hype_completed(
-                        ctx,
-                        *memory_id,
-                        scope.space(),
-                        HypeGenOutcome {
-                            questions_written: 0,
-                            cost_micro_usd: 0,
-                            failure: Some(
-                                "hype: owning namespace carries no registry row; refusing to \
-                                 run under the system namespace"
-                                    .to_string(),
-                            ),
-                        },
-                    )
-                    .await;
                     return HypeSettlement::Settled;
                 };
                 // Render the typed-graph facts already known about the entities this
@@ -3223,11 +3273,6 @@ async fn run_hype_pass(
                         outcome.questions_written as u64,
                     );
                 }
-                // Publish a `StageCompleted{Hype}` event so a `--wait`/SUBSCRIBE
-                // caller watching this memory's derivation can tick HyPE off its
-                // pending-stage checklist — mirrors `publish_extracted_graph`'s
-                // per-memory publish below.
-                publish_hype_completed(ctx, *memory_id, scope.space(), outcome).await;
                 HypeSettlement::Settled
             });
     settle_hype_items(futs).await
@@ -4846,35 +4891,6 @@ fn mention_is_better(
     candidate.confidence > current.confidence
 }
 
-/// Whether a retraction's object names the stored object it should retire.
-/// Entity objects must be the same entity. Text values match when one side's
-/// normalized word set contains the other's: the model restating a stored
-/// "the OAuth login flow" as "OAuth login flow" must still retire it — exact
-/// equality silently matched nothing. Word containment (not an article or
-/// stopword list) keeps this language-neutral; the caller has already scoped
-/// candidates to the same subject and predicate, which keeps it narrow.
-fn retraction_matches(stored: &StatementObject, retracted: &StatementObject) -> bool {
-    if stored == retracted {
-        return true;
-    }
-    let text = |o: &StatementObject| match o {
-        StatementObject::Value(brain_core::StatementValue::Text(t)) => Some(t.clone()),
-        _ => None,
-    };
-    let (Some(a), Some(b)) = (text(stored), text(retracted)) else {
-        return false;
-    };
-    let words = |t: &str| -> HashSet<String> {
-        brain_metadata::normalize_name(t)
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .map(str::to_owned)
-            .collect()
-    };
-    let (wa, wb) = (words(&a), words(&b));
-    !wa.is_empty() && !wb.is_empty() && (wa.is_subset(&wb) || wb.is_subset(&wa))
-}
-
 /// The generic fallback entity type (a noun no schema type fits).
 const GENERIC_ENTITY_TYPE: &str = "brain:Concept";
 
@@ -4988,7 +5004,7 @@ struct ApplyBody {
 /// real fact. The subject/predicate/object triple must still match an
 /// existing current statement, so this floor is the second gate on top of
 /// that exact-match requirement.
-const RETRACT_MIN_CONFIDENCE: f32 = 0.7;
+pub const RETRACT_MIN_CONFIDENCE: f32 = 0.7;
 
 /// Nanoseconds per day. Resolved temporal dates land at midnight UTC while a
 /// memory's anchor carries a wall-clock time-of-day, so the anchor-vs-event
@@ -7008,61 +7024,6 @@ async fn publish_extracted_graph(
         edge_payload: None,
         stage_kind: Some(StageKind::Extractor),
         stage_outcome: Some(outcome),
-        stage_payload: Some(payload),
-        space_id,
-        vector: None,
-    };
-    ctx.ops.publish_stage_event(envelope).await;
-}
-
-/// Publish a `StageCompleted{Hype}` event so subscribers waiting via
-/// `--wait` can decrement their pending-stage checklist for this memory.
-/// Called once per memory that actually ran [`HypeGenerator::generate_for`].
-///
-/// `generate_for` stays best-effort: an internal LLM/embed/persist failure is
-/// logged and folded into a zero-question outcome rather than failing the
-/// surrounding write. What it is not is INDISTINGUISHABLE. Publishing
-/// `StageOutcome::Empty` for every zero outcome would be: the encode trace
-/// maps `Empty` to `Ok`, so a namespace with no LLM provider key reports a
-/// `hype` stage of `status: 0, questions=0`, identical to text that simply
-/// warranted no questions. The write looks healthy, the graph comes back
-/// empty, and nothing connects the two.
-///
-/// So the three cases separate: `failed` → `Failed` (could not run),
-/// zero questions → `Empty` (ran, found nothing), questions → `Ok`.
-async fn publish_hype_completed(
-    ctx: &WorkerContext,
-    memory_id: MemoryId,
-    space_id: SpaceId,
-    outcome: HypeGenOutcome,
-) {
-    let stage_outcome = if outcome.failed() {
-        StageOutcome::Failed
-    } else if outcome.questions_written > 0 {
-        StageOutcome::Ok
-    } else {
-        StageOutcome::Empty
-    };
-    let payload = StagePayload::Hype(StageHypePayload {
-        questions_written: outcome.questions_written as u32,
-        cost_micro_usd: outcome.cost_micro_usd,
-        // Carried only on `Failed`, so the two agree by construction: the
-        // outcome is `Failed` exactly when a reason exists.
-        error_message: outcome.failure.clone().unwrap_or_default(),
-    });
-    let envelope = EventEnvelope {
-        lsn: 0,
-        event_type: EventType::StageCompleted,
-        memory_id,
-        session_id: SessionId::default(),
-        kind: MemoryKind::Episodic,
-        salience: 0.0,
-        timestamp_unix_nanos: now_unix_nanos(),
-        text: None,
-        graph_payload: None,
-        edge_payload: None,
-        stage_kind: Some(StageKind::Hype),
-        stage_outcome: Some(stage_outcome),
         stage_payload: Some(payload),
         space_id,
         vector: None,
@@ -15969,6 +15930,7 @@ define kind audit_entry {
                 self.timeout_nanos
                     .store(request.timeout.as_nanos() as u64, Ordering::Relaxed);
                 let target = request.messages[0].content.contains("Alice likes coffee");
+                let sibling = request.messages[0].content.contains("A sibling memory");
                 if target && self.block.load(Ordering::Relaxed) {
                     self.pending.store(true, Ordering::Relaxed);
                     let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -15983,6 +15945,8 @@ define kind audit_entry {
                 Ok(brain_llm::LlmResponse {
                     content: if target {
                         "What does Alice like?".into()
+                    } else if sibling {
+                        "What is the sibling about?".into()
                     } else {
                         String::new()
                     },
@@ -16120,18 +16084,12 @@ define kind audit_entry {
             hype_has_vectors(&rtxn, id).unwrap()
         };
         let mut events = ctx.ops.events.receiver();
-        let mut sibling_events = ctx.ops.events.receiver();
         glommio::LocalExecutor::default().run(async {
             let trigger_shutdown = async {
                 let deadline = Instant::now() + Duration::from_secs(5);
-                let mut sibling_hype_settled = false;
                 loop {
-                    while let Ok(event) = sibling_events.try_recv() {
-                        sibling_hype_settled |=
-                            event.memory_id == sibling && event.stage_kind == Some(StageKind::Hype);
-                    }
                     if client.pending.load(Ordering::Relaxed)
-                        && sibling_hype_settled
+                        && has_questions(sibling)
                         && audit(target).is_some()
                         && audit(sibling).is_some()
                     {
@@ -16838,13 +16796,17 @@ define kind audit_entry {
         use std::sync::Arc;
         use std::time::{Duration, Instant};
 
-        use brain_core::{ExtractorId, MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId};
+        use brain_core::{
+            EntityId, ExtractorId, MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId,
+        };
         use brain_extractors::{
             EntityMention, ExtractedItem, ExtractionContext, ExtractionFailureClass,
             ExtractionResult, Extractor, ExtractorRegistry,
         };
+        use brain_metadata::entity::FuzzyVerdict;
         use brain_metadata::{
-            DerivationSettlement, DerivedCounts, SubjectId, MAX_DERIVATIONS_PER_RECORD,
+            DerivationSettlement, DerivedCounts, QualifiedName, SubjectId,
+            MAX_DERIVATIONS_PER_RECORD,
         };
 
         use super::super::{
@@ -16855,7 +16817,7 @@ define kind audit_entry {
         use crate::worker::Worker;
         use crate::workers::space_derivation::{
             DerivationMemberOutcome, PortFuture, SpaceDerivationCommitted, SpaceDerivationInput,
-            SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationTarget,
+            SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationTarget, SpaceVocabulary,
         };
 
         fn target() -> SpaceDerivationTarget {
@@ -16889,6 +16851,8 @@ define kind audit_entry {
             memory_id: MemoryId,
             abandoned: Option<String>,
             entities: usize,
+            /// Entities whose duplicate-search verdict attaches them.
+            attached: usize,
         }
 
         fn graph_member(slot: u64) -> Member {
@@ -16896,6 +16860,7 @@ define kind audit_entry {
                 memory_id: MemoryId::pack(7, slot, 1),
                 abandoned: None,
                 entities: 2,
+                attached: 0,
             }
         }
 
@@ -16922,6 +16887,14 @@ define kind audit_entry {
             calls: RefCell<Vec<Call>>,
             pipeline_running: Arc<AtomicBool>,
             calls_during_pipeline: Cell<usize>,
+            /// The entity every duplicate search attaches to; none when unset.
+            attach_to: Cell<Option<EntityId>>,
+            /// Each duplicate search: its subject and the spellings looked up.
+            searches: RefCell<Vec<(SubjectId, Vec<String>)>>,
+            /// What `vocabulary` answers for every target.
+            vocabulary: RefCell<SpaceVocabulary>,
+            /// The predicate of every committed statement, in commit order.
+            predicates: RefCell<Vec<String>>,
         }
 
         impl FakePort {
@@ -16940,6 +16913,10 @@ define kind audit_entry {
                     calls: RefCell::new(Vec::new()),
                     pipeline_running,
                     calls_during_pipeline: Cell::new(0),
+                    attach_to: Cell::new(None),
+                    searches: RefCell::new(Vec::new()),
+                    vocabulary: RefCell::new(SpaceVocabulary::default()),
+                    predicates: RefCell::new(Vec::new()),
                 })
             }
 
@@ -17021,27 +16998,75 @@ define kind audit_entry {
                 })
             }
 
+            fn vocabulary(
+                &self,
+                _target: SpaceDerivationTarget,
+            ) -> PortFuture<'_, SpaceVocabulary> {
+                Box::pin(std::future::ready(Ok(self.vocabulary.borrow().clone())))
+            }
+
+            fn candidates(
+                &self,
+                _target: SpaceDerivationTarget,
+                subject: SubjectId,
+                lookups: Vec<(QualifiedName, String)>,
+            ) -> PortFuture<'_, Vec<FuzzyVerdict>> {
+                Box::pin(async move {
+                    if self.pipeline_running.load(Ordering::SeqCst) {
+                        self.calls_during_pipeline
+                            .set(self.calls_during_pipeline.get() + 1);
+                    }
+                    let verdict = self
+                        .attach_to
+                        .get()
+                        .map_or(FuzzyVerdict::None, FuzzyVerdict::Attach);
+                    let verdicts = vec![verdict; lookups.len()];
+                    let spellings = lookups.into_iter().map(|(_, spelling)| spelling).collect();
+                    self.searches.borrow_mut().push((subject, spellings));
+                    Ok(verdicts)
+                })
+            }
+
             fn commit_batch(
                 &self,
                 target: SpaceDerivationTarget,
                 settlements: Vec<(MemoryId, DerivationSettlement)>,
             ) -> PortFuture<'_, Vec<DerivationMemberOutcome>> {
                 Box::pin(async move {
+                    for (_, settlement) in &settlements {
+                        if let DerivationSettlement::Graph(graph) = settlement {
+                            self.predicates.borrow_mut().extend(
+                                graph
+                                    .statements()
+                                    .iter()
+                                    .map(|s| s.predicate().as_str().to_owned()),
+                            );
+                        }
+                    }
                     let members: Vec<Member> = settlements
                         .iter()
                         .map(|(memory_id, settlement)| {
-                            let (abandoned, entities) = match settlement {
+                            let (abandoned, entities, attached) = match settlement {
                                 DerivationSettlement::Abandoned { reason } => {
-                                    (Some(reason.clone()), 0)
+                                    (Some(reason.clone()), 0, 0)
                                 }
-                                DerivationSettlement::Graph(graph) => {
-                                    (None, graph.entities().len())
-                                }
+                                DerivationSettlement::Graph(graph) => (
+                                    None,
+                                    graph.entities().len(),
+                                    graph
+                                        .entities()
+                                        .iter()
+                                        .filter(|entity| {
+                                            matches!(entity.resolution(), FuzzyVerdict::Attach(_))
+                                        })
+                                        .count(),
+                                ),
                             };
                             Member {
                                 memory_id: *memory_id,
                                 abandoned,
                                 entities,
+                                attached,
                             }
                         })
                         .collect();
@@ -17203,6 +17228,155 @@ define kind audit_entry {
                 .iter()
                 .all(|(_, abandoned, entities)| abandoned.is_none() && *entities == 2));
             assert_eq!(env.runs.load(Ordering::SeqCst), 3);
+        }
+
+        /// What a tier saw of the space's vocabulary for one memory: its
+        /// entity-type block, its kind taxonomy and its declared block.
+        type SeenVocabulary = Arc<std::sync::Mutex<Vec<(String, String, String)>>>;
+
+        /// An LLM tier that records the vocabulary it was handed and claims
+        /// `brain:role` and `brain:hobby` of Alice.
+        struct VocabularyTier {
+            seen: SeenVocabulary,
+        }
+
+        impl Extractor for VocabularyTier {
+            fn id(&self) -> ExtractorId {
+                ExtractorId::from(62)
+            }
+            fn kind(&self) -> brain_core::ExtractorKind {
+                brain_core::ExtractorKind::Llm
+            }
+            fn name(&self) -> &str {
+                "brain:vocabulary"
+            }
+            fn extractor_version(&self) -> u32 {
+                1
+            }
+            fn run<'a>(
+                &'a self,
+                ctx: &'a ExtractionContext<'a>,
+                mem: &'a super::super::CoreMemory,
+            ) -> brain_extractors::ExtractionFuture<'a> {
+                self.seen.lock().unwrap().push((
+                    ctx.declared_entity_types.unwrap_or_default().to_owned(),
+                    ctx.declared_kinds.unwrap_or_default().to_owned(),
+                    ctx.candidate_predicates
+                        .and_then(|blocks| blocks.get(&mem.id))
+                        .cloned()
+                        .unwrap_or_default(),
+                ));
+                let claim = |predicate: &str, object: &str| {
+                    ExtractedItem::StatementMention(brain_extractors::StatementMention {
+                        kind: 1,
+                        subject_text: Some("Alice Johnson".into()),
+                        predicate_qname: predicate.into(),
+                        object_text: Some(object.into()),
+                        confidence: 0.9,
+                        extractor_id: 62,
+                        extractor_version: 1,
+                        is_stateful: false,
+                        subject_is_memory: false,
+                        object_is_entity: false,
+                        event_at_unix_nanos: None,
+                        subject_is_self: false,
+                        retract: false,
+                    })
+                };
+                let items = vec![
+                    claim("brain:role", "engineer"),
+                    claim("brain:hobby", "chess"),
+                ];
+                Box::pin(async move { ExtractionResult::success(items, 0, 0) })
+            }
+        }
+
+        /// Extraction in a space reads the space's own vocabulary from its
+        /// owner: the tier sees the space's types, kinds and declarations,
+        /// and a claim named by a declared local name commits under the
+        /// space's declaration while an undeclared one keeps its name.
+        #[test]
+        fn space_drain_extracts_with_the_space_vocabulary() {
+            use brain_metadata::space_schema::{
+                PredicateCardinality, PredicateDecl, QualifiedName as SchemaName, SpaceSchemaDecls,
+            };
+            let (worker, ctx, _metadata) = super::__join_env();
+            let seen = SeenVocabulary::default();
+            let mut registry = ExtractorRegistry::new();
+            registry
+                .register(Arc::new(VocabularyTier { seen: seen.clone() }) as Arc<dyn Extractor>);
+            *ctx.ops.extractor_registry.write() = registry;
+            let env = Env {
+                worker,
+                ctx,
+                running: Arc::new(AtomicBool::new(false)),
+                runs: Arc::new(AtomicUsize::new(0)),
+            };
+            let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
+            let role = PredicateDecl::new(
+                SchemaName::new("acme:role").unwrap(),
+                PredicateCardinality::Single,
+                true,
+                None,
+            )
+            .unwrap();
+            let schema = SpaceSchemaDecls::new(Vec::new(), vec![role], Vec::new()).unwrap();
+            *port.vocabulary.borrow_mut() = SpaceVocabulary::new(
+                vec!["brain:Person".into()],
+                "- Fact (set, atemporal)\n".into(),
+                Some(schema),
+            );
+            let report = phase(&env, &port, 4, 1);
+            assert_eq!(report.settled, 1);
+            let seen = seen.lock().unwrap();
+            let [(types, kinds, declared)] = seen.as_slice() else {
+                panic!("one memory extracted once: {seen:?}");
+            };
+            assert_eq!(types, "- brain:Person\n");
+            assert_eq!(kinds, "- Fact (set, atemporal)\n");
+            assert!(
+                declared.contains("- acme:role (Any, single-valued"),
+                "{declared}"
+            );
+            assert_eq!(
+                port.predicates.borrow().as_slice(),
+                ["acme:role".to_owned(), "brain:hobby".to_owned()],
+            );
+        }
+
+        /// Each memory's planned entities are searched for duplicates in its
+        /// space before the commit, and the record carries the verdicts.
+        #[test]
+        fn space_drain_commits_the_duplicate_search_verdicts() {
+            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
+            port.attach_to.set(Some(EntityId::new()));
+            let report = phase(&env, &port, 4, 1);
+            assert_eq!(report.settled, 1);
+            assert_eq!(
+                port.searches.borrow().as_slice(),
+                [(
+                    SubjectId::from_bytes([0x5B; 16]),
+                    vec!["Alice Johnson".to_owned(), "Bob Smith".to_owned()],
+                )],
+            );
+            let committed: Vec<Member> = port
+                .calls
+                .borrow()
+                .iter()
+                .filter_map(|call| match call {
+                    Call::CommitBatch(_, members) => Some(members.clone()),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            assert_eq!(
+                committed,
+                [Member {
+                    attached: 2,
+                    ..graph_member(1)
+                }],
+            );
         }
 
         /// The owner is reached only between pipeline runs: no port call is
@@ -17518,6 +17692,7 @@ define kind audit_entry {
                         memory_id: MemoryId::pack(7, 2, 1),
                         abandoned: Some("space derivation refused: entity type".into()),
                         entities: 0,
+                        attached: 0,
                     }],
                 ],
             );

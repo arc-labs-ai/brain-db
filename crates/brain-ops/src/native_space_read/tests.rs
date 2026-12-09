@@ -688,3 +688,5 @@ fn an_entity_whose_name_does_not_open_is_not_a_tier_3_answer() {
     );
     assert_eq!(answer.outcome, ResolutionOutcomeWire::Resolved);
 }
+
+mod schema;

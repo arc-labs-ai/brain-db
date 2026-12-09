@@ -344,7 +344,7 @@ impl ErasureReceipt {
     }
 
     /// The domain-separated bytes signed by the engine. Every variable-length field is length-prefixed, so no two different receipts share an encoding.
-    pub(crate) fn signing_preimage(&self) -> Vec<u8> {
+    fn signing_preimage(&self) -> Vec<u8> {
         self.preimage()
     }
 

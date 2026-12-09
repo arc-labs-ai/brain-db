@@ -1,11 +1,10 @@
 //! Entity merge / unmerge / resolve / list / tombstone wire integration
 //! tests.
 //!
-//! Every entity lives in a created space. A space's graph is written by
-//! extraction, ENTITY_CREATE and RELATION_CREATE alone, so ENTITY_MERGE,
-//! ENTITY_UNMERGE, ENTITY_TOMBSTONE and the alias-recording ENTITY_UPDATE are
-//! refused there and leave the graph unchanged; ENTITY_RESOLVE without
-//! `allow_create` and ENTITY_LIST are reads of the space.
+//! Every entity lives in a created space. ENTITY_MERGE, ENTITY_UNMERGE,
+//! ENTITY_TOMBSTONE and the alias-recording ENTITY_UPDATE commit there as
+//! edits of the space; ENTITY_RESOLVE without `allow_create` and ENTITY_LIST
+//! are reads of the space.
 //!
 //! Mirrors `entity_wire.rs`'s pattern (Linux-only via zigbuild).
 
@@ -201,7 +200,7 @@ async fn create_person(client: &mut TcpStream, stream_id: u32, name: &str) -> [u
     create_typed(client, stream_id, PERSON_TYPE_ID, name).await
 }
 
-/// A space records no merge, so every ENTITY_GET is a direct hit.
+/// An ENTITY_GET of a live entity that was never merged away: a direct hit.
 async fn get_entity(client: &mut TcpStream, stream_id: u32, entity_id: [u8; 16]) -> EntityView {
     let (_, body) = round_trip(
         client,
@@ -249,24 +248,18 @@ async fn resolve(
     }
 }
 
-/// A graph edit an exact space does not record: InvalidArgument naming the
-/// operation.
-fn assert_refused_on_space((opcode, body): (u16, ResponseBody), operation: &str) {
-    assert_eq!(opcode, Opcode::Error.as_u16(), "{operation}: {body:?}");
+/// An invalid request whose message names `needle`.
+fn assert_invalid((opcode, body): (u16, ResponseBody), needle: &str) {
+    assert_eq!(opcode, Opcode::Error.as_u16(), "{needle}: {body:?}");
     let ResponseBody::Error(error) = body else {
-        panic!("{operation}: expected Error, got {body:?}");
+        panic!("{needle}: expected Error, got {body:?}");
     };
     assert_eq!(
         error.code,
         ErrorCodeWire::InvalidArgument as u16,
-        "{operation}: {error:?}"
+        "{needle}: {error:?}"
     );
-    assert!(
-        error
-            .message
-            .contains(&format!("{operation} is not supported on an exact space")),
-        "the refusal names {operation}: {error:?}"
-    );
+    assert!(error.message.contains(needle), "{needle}: {error:?}");
 }
 
 fn merge(survivor: [u8; 16], merged: [u8; 16], confidence: f32) -> RequestBody {
@@ -289,7 +282,7 @@ fn tombstone(entity_id: [u8; 16]) -> RequestBody {
     })
 }
 
-/// The ENTITY_UPDATE that would record `alias` as a further spelling.
+/// The ENTITY_UPDATE that records `alias` as a further spelling.
 fn record_alias(entity_id: [u8; 16], alias: &str) -> RequestBody {
     RequestBody::EntityUpdate(EntityUpdateRequest {
         entity_id,
@@ -318,78 +311,71 @@ fn list_request(name_prefix: &str, cursor: Vec<u8>) -> RequestBody {
 // Tests.
 // ---------------------------------------------------------------------------
 
-/// A merge is refused, so each name still resolves to its own entity and
-/// each entity still reads as itself.
+/// A merge redirects the merged entity to its survivor: a read of the
+/// merged id walks to the survivor.
 #[tokio::test(flavor = "current_thread")]
-async fn merge_is_refused_and_each_name_still_resolves_to_its_own_entity() {
+async fn merge_redirects_the_merged_entity_to_its_survivor() {
     let (server, mut client) = start_in_space().await;
 
     let source = create_person(&mut client, 1, "Acme Corp").await;
     let survivor = create_person(&mut client, 3, "Acme").await;
-    assert_refused_on_space(
-        round_trip(&mut client, 5, merge(survivor, source, 0.92)).await,
-        "ENTITY_MERGE",
-    );
+    let (opcode, body) = round_trip(&mut client, 5, merge(survivor, source, 0.92)).await;
+    let ResponseBody::EntityMerge(merged) = body else {
+        panic!("expected EntityMerge, got {opcode:#06x} {body:?}");
+    };
+    assert_ne!(merged.audit_id, [0; 16]);
 
-    for (stream_id, entity_type_hint, candidate_name, expected) in [
-        (7, PERSON_TYPE_ID, "Acme Corp", source),
-        (9, 0, "Acme Corp", source),
-        (11, PERSON_TYPE_ID, "Acme", survivor),
-        (13, 0, "Acme", survivor),
-    ] {
-        let response = resolve(&mut client, stream_id, candidate_name, entity_type_hint).await;
-        assert_eq!(response.outcome, ResolutionOutcomeWire::Resolved);
-        assert_eq!(response.tier, 1);
-        assert_eq!(
-            response.resolved_entity, expected,
-            "{candidate_name:?} with type hint {entity_type_hint}"
-        );
-    }
-
-    for (stream_id, entity_id, name) in [(15, source, "Acme Corp"), (17, survivor, "Acme")] {
-        let entity = get_entity(&mut client, stream_id, entity_id).await;
-        assert_eq!(entity.canonical_name.as_deref(), Some(name));
-        assert_eq!(entity.merged_into, [0; 16]);
-    }
+    let (_, body) = round_trip(
+        &mut client,
+        7,
+        RequestBody::EntityGet(EntityGetRequest {
+            entity_id: source,
+            act_as: None,
+        }),
+    )
+    .await;
+    let ResponseBody::EntityGet(redirected) = body else {
+        panic!("expected EntityGet, got {body:?}");
+    };
+    assert_eq!(redirected.entity.entity_id, survivor);
+    assert_eq!(redirected.resolved_from, vec![source]);
+    let read = get_entity(&mut client, 9, survivor).await;
+    assert_eq!(read.canonical_name.as_deref(), Some("Acme"));
+    assert_eq!(read.merged_into, [0; 16]);
 
     server.stop().await;
 }
 
-/// ENTITY_MERGE and ENTITY_UNMERGE are both refused and change neither
-/// entity.
+/// An ENTITY_UNMERGE within the grace period restores the merged entity on
+/// its own; the survivor gained no alias.
 #[tokio::test(flavor = "current_thread")]
-async fn merge_and_unmerge_are_refused_and_change_nothing() {
+async fn merge_then_unmerge_restores_both_entities() {
     let (server, mut client) = start_in_space().await;
 
     let alice = create_person(&mut client, 1, "Alice").await;
     let alyss = create_person(&mut client, 3, "Alyss").await;
-    let alice_before = get_entity(&mut client, 5, alice).await;
-    let alyss_before = get_entity(&mut client, 7, alyss).await;
-
-    assert_refused_on_space(
-        round_trip(&mut client, 9, merge(alice, alyss, 0.92)).await,
-        "ENTITY_MERGE",
-    );
-    assert_refused_on_space(
-        round_trip(
-            &mut client,
-            11,
-            RequestBody::EntityUnmerge(EntityUnmergeRequest {
-                merged_entity: alyss,
-                request_id: rid(),
-                act_as: None,
-            }),
-        )
-        .await,
-        "ENTITY_UNMERGE",
-    );
+    let (_, body) = round_trip(&mut client, 9, merge(alice, alyss, 0.92)).await;
+    assert!(matches!(body, ResponseBody::EntityMerge(_)), "{body:?}");
+    let (_, body) = round_trip(
+        &mut client,
+        11,
+        RequestBody::EntityUnmerge(EntityUnmergeRequest {
+            merged_entity: alyss,
+            request_id: rid(),
+            act_as: None,
+        }),
+    )
+    .await;
+    let ResponseBody::EntityUnmerge(unmerged) = body else {
+        panic!("expected EntityUnmerge, got {body:?}");
+    };
+    assert_eq!(unmerged.restored_entity_id, alyss);
 
     let alyss_after = get_entity(&mut client, 13, alyss).await;
-    assert_eq!(alyss_after, alyss_before, "a refused merge writes nothing");
+    assert_eq!(alyss_after.canonical_name.as_deref(), Some("Alyss"));
     assert_eq!(alyss_after.merged_into, [0u8; 16]);
     assert_eq!(alyss_after.flags & 2, 0, "no MERGED flag");
     let alice_after = get_entity(&mut client, 15, alice).await;
-    assert_eq!(alice_after, alice_before);
     assert!(
         !alice_after.aliases.iter().any(|a| a == "Alyss"),
         "the survivor gained no alias: {:?}",
@@ -399,58 +385,58 @@ async fn merge_and_unmerge_are_refused_and_change_nothing() {
     server.stop().await;
 }
 
-/// A self-merge is refused like every merge on a space.
+/// A self-merge is an invalid request.
 #[tokio::test(flavor = "current_thread")]
 async fn merge_self_returns_error() {
     let (server, mut client) = start_in_space().await;
 
     let alice = create_person(&mut client, 1, "Alice").await;
-    assert_refused_on_space(
+    assert_invalid(
         round_trip(&mut client, 3, merge(alice, alice, 0.9)).await,
-        "ENTITY_MERGE",
+        "itself",
     );
 
     server.stop().await;
 }
 
-/// A low-confidence merge is refused like every merge on a space.
+/// A merge below the merge threshold is an invalid request.
 #[tokio::test(flavor = "current_thread")]
 async fn merge_low_confidence_returns_error() {
     let (server, mut client) = start_in_space().await;
 
     let alice = create_person(&mut client, 1, "Alice").await;
     let bob = create_person(&mut client, 3, "Bob").await;
-    assert_refused_on_space(
+    assert_invalid(
         round_trip(&mut client, 5, merge(alice, bob, 0.5)).await,
-        "ENTITY_MERGE",
+        "confidence",
     );
 
     server.stop().await;
 }
 
-/// ENTITY_TOMBSTONE is refused: the entity stays live, listed and
-/// resolvable.
+/// ENTITY_TOMBSTONE retires the entity: it no longer resolves or lists.
 #[tokio::test(flavor = "current_thread")]
-async fn tombstone_is_refused_and_the_entity_stays_live() {
+async fn tombstone_retires_the_entity_from_resolution_and_listing() {
     let (server, mut client) = start_in_space().await;
 
     let alice = create_person(&mut client, 1, "Alice").await;
-    assert_refused_on_space(
-        round_trip(&mut client, 3, tombstone(alice)).await,
-        "ENTITY_TOMBSTONE",
-    );
+    let (_, body) = round_trip(&mut client, 3, tombstone(alice)).await;
+    let ResponseBody::EntityTombstone(tombstoned) = body else {
+        panic!("expected EntityTombstone, got {body:?}");
+    };
+    assert_ne!(tombstoned.tombstoned_at_unix_nanos, 0);
 
-    let entity = get_entity(&mut client, 5, alice).await;
-    assert_eq!(entity.flags & 1, 0, "no TOMBSTONED flag");
     let response = resolve(&mut client, 7, "Alice", PERSON_TYPE_ID).await;
-    assert_eq!(response.outcome, ResolutionOutcomeWire::Resolved);
-    assert_eq!(response.resolved_entity, alice);
+    assert_eq!(
+        response.outcome,
+        ResolutionOutcomeWire::NotFound,
+        "{response:?}"
+    );
     let (_, body) = round_trip(&mut client, 9, list_request("", Vec::new())).await;
     let ResponseBody::EntityList(frame) = body else {
         panic!("expected EntityList, got {body:?}");
     };
-    assert_eq!(frame.items.len(), 1);
-    assert_eq!(frame.items[0].entity.entity_id, alice);
+    assert!(frame.items.is_empty(), "{frame:?}");
 
     server.stop().await;
 }
@@ -470,30 +456,25 @@ async fn resolve_exact_match_via_canonical_name() {
     server.stop().await;
 }
 
-/// Recording an alias through ENTITY_UPDATE is refused, so the spelling
-/// never becomes an alias: the canonical name resolves with no type hint and
-/// the would-be alias does not.
+/// Recording an alias through ENTITY_UPDATE makes the spelling an alias:
+/// the canonical name and the alias both resolve to the entity.
 #[tokio::test(flavor = "current_thread")]
-async fn alias_recording_is_refused_and_only_the_canonical_name_resolves() {
+async fn alias_recording_makes_the_spelling_resolve() {
     let (server, mut client) = start_in_space().await;
 
     let fola = create_person(&mut client, 1, "Folake Adebayo").await;
-    assert_refused_on_space(
-        round_trip(&mut client, 3, record_alias(fola, "Fola")).await,
-        "ENTITY_UPDATE",
-    );
-    assert!(get_entity(&mut client, 5, fola).await.aliases.is_empty());
+    let (_, body) = round_trip(&mut client, 3, record_alias(fola, "Fola")).await;
+    assert!(matches!(body, ResponseBody::EntityUpdate(_)), "{body:?}");
+    let aliases = get_entity(&mut client, 5, fola).await.aliases;
+    assert!(aliases.iter().any(|alias| alias == "Fola"), "{aliases:?}");
 
     let r = resolve(&mut client, 7, "Folake Adebayo", 0).await;
     assert_eq!(r.outcome, ResolutionOutcomeWire::Resolved);
     assert_eq!(r.tier, 1);
     assert_eq!(r.resolved_entity, fola);
-    let r = resolve(&mut client, 9, "Fola", 0).await;
-    assert_eq!(
-        r.outcome,
-        ResolutionOutcomeWire::NotFound,
-        "a refused alias resolves nothing: {r:?}"
-    );
+    let r = resolve(&mut client, 9, "Fola", PERSON_TYPE_ID).await;
+    assert_eq!(r.outcome, ResolutionOutcomeWire::Resolved, "{r:?}");
+    assert_eq!(r.resolved_entity, fola);
 
     server.stop().await;
 }

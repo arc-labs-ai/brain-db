@@ -23,13 +23,16 @@ pub enum SpaceWork {
     Links,
     /// Entities waiting for an embedding of their canonical name.
     EntityVectors,
+    /// Memories with a strong similarity edge, waiting for consolidation.
+    Consolidation,
 }
 
 impl SpaceWork {
-    pub const ALL: [SpaceWork; 3] = [
+    pub const ALL: [SpaceWork; 4] = [
         SpaceWork::Derivation,
         SpaceWork::Links,
         SpaceWork::EntityVectors,
+        SpaceWork::Consolidation,
     ];
 
     const fn bit(self) -> u8 {
@@ -37,6 +40,7 @@ impl SpaceWork {
             SpaceWork::Derivation => 1 << 0,
             SpaceWork::Links => 1 << 1,
             SpaceWork::EntityVectors => 1 << 2,
+            SpaceWork::Consolidation => 1 << 3,
         }
     }
 
@@ -45,12 +49,15 @@ impl SpaceWork {
             SpaceWork::Derivation => 0,
             SpaceWork::Links => 1,
             SpaceWork::EntityVectors => 2,
+            SpaceWork::Consolidation => 3,
         }
     }
 }
 
-const KNOWN_BITS: u8 =
-    SpaceWork::Derivation.bit() | SpaceWork::Links.bit() | SpaceWork::EntityVectors.bit();
+const KNOWN_BITS: u8 = SpaceWork::Derivation.bit()
+    | SpaceWork::Links.bit()
+    | SpaceWork::EntityVectors.bit()
+    | SpaceWork::Consolidation.bit();
 const BACKLOG_AT: usize = 1 + 8 * KINDS;
 
 #[derive(Debug, thiserror::Error)]
@@ -465,7 +472,14 @@ mod tests {
         assert_eq!(hint.pending_since(SpaceWork::Links), Some(4));
         assert_eq!(hint.pending_since(SpaceWork::EntityVectors), Some(5));
         assert_eq!(hint.derivation_backlog(), 2);
-        assert_eq!(hint.kinds().collect::<Vec<_>>(), SpaceWork::ALL.to_vec());
+        assert_eq!(
+            hint.kinds().collect::<Vec<_>>(),
+            vec![
+                SpaceWork::Derivation,
+                SpaceWork::Links,
+                SpaceWork::EntityVectors
+            ]
+        );
         assert_eq!(list(&db, Some(SpaceWork::EntityVectors)), vec![s]);
 
         // Clearing the entity-vector bit keeps the others and their backlog.
@@ -495,6 +509,43 @@ mod tests {
         );
         assert_eq!(hint.pending_since(SpaceWork::EntityVectors), Some(8));
         assert_eq!(hint.derivation_backlog(), 0);
+    }
+
+    #[test]
+    fn space_work_hint_consolidation_bit_has_its_own_slot_and_round_trips() {
+        let (_dir, db) = db();
+        let (s, other) = (space(10), space(11));
+        write(&db, |txn| {
+            work_pending_mark(txn, s, SpaceWork::EntityVectors, 4).unwrap();
+            assert!(work_pending_mark(txn, s, SpaceWork::Consolidation, 6).unwrap());
+            assert!(!work_pending_mark(txn, s, SpaceWork::Consolidation, 7).unwrap());
+            work_pending_mark(txn, other, SpaceWork::Links, 8).unwrap();
+        });
+        let hint = get(&db, s).unwrap();
+        assert_eq!(hint.pending_since(SpaceWork::Consolidation), Some(6));
+        assert_eq!(hint.pending_since(SpaceWork::EntityVectors), Some(4));
+        assert_eq!(
+            hint.kinds().collect::<Vec<_>>(),
+            vec![SpaceWork::EntityVectors, SpaceWork::Consolidation]
+        );
+        assert_eq!(list(&db, Some(SpaceWork::Consolidation)), vec![s]);
+        let encoded = hint.encode();
+        assert_eq!(encoded.len(), 1 + 8 * 4 + 8);
+        assert_eq!(encoded[0], (1 << 2) | (1 << 3));
+        assert_eq!(&encoded[1 + 8 * 3..1 + 8 * 4], &6u64.to_be_bytes());
+        assert_eq!(SpaceWorkHint::decode(s, encoded).unwrap(), hint);
+
+        // Clearing the consolidation bit keeps the entity-vector bit.
+        assert!(write(&db, |txn| work_pending_clear(
+            txn,
+            s,
+            SpaceWork::Consolidation
+        )
+        .unwrap()));
+        let hint = get(&db, s).unwrap();
+        assert_eq!(hint.pending_since(SpaceWork::Consolidation), None);
+        assert_eq!(hint.pending_since(SpaceWork::EntityVectors), Some(4));
+        assert!(list(&db, Some(SpaceWork::Consolidation)).is_empty());
     }
 
     #[test]
@@ -587,7 +638,7 @@ mod tests {
         let (_dir, db) = db();
         let valid = SpaceWorkHint {
             pending: SpaceWork::Derivation.bit(),
-            since: [5, 0, 0],
+            since: [5, 0, 0, 0],
             derivation_backlog: 2,
         };
         let mut rows = vec![
@@ -596,21 +647,21 @@ mod tests {
             // A backlog without the derivation bit.
             SpaceWorkHint {
                 pending: SpaceWork::Links.bit(),
-                since: [0, 5, 0],
+                since: [0, 5, 0, 0],
                 derivation_backlog: 1,
             }
             .encode(),
             // A set bit with no instant.
             SpaceWorkHint {
                 pending: SpaceWork::Links.bit(),
-                since: [0, 0, 0],
+                since: [0, 0, 0, 0],
                 derivation_backlog: 0,
             }
             .encode(),
             // An instant for a clear bit.
             SpaceWorkHint {
                 pending: SpaceWork::Links.bit(),
-                since: [3, 5, 0],
+                since: [3, 5, 0, 0],
                 derivation_backlog: 0,
             }
             .encode(),
@@ -619,7 +670,7 @@ mod tests {
         rows.push(
             SpaceWorkHint {
                 pending: SpaceWork::Links.bit(),
-                since: [0, 5, 9],
+                since: [0, 5, 9, 0],
                 derivation_backlog: 0,
             }
             .encode(),
@@ -628,7 +679,25 @@ mod tests {
         rows.push(
             SpaceWorkHint {
                 pending: SpaceWork::EntityVectors.bit(),
-                since: [0, 0, 0],
+                since: [0, 0, 0, 0],
+                derivation_backlog: 0,
+            }
+            .encode(),
+        );
+        // A consolidation instant without its bit.
+        rows.push(
+            SpaceWorkHint {
+                pending: SpaceWork::Links.bit(),
+                since: [0, 5, 0, 9],
+                derivation_backlog: 0,
+            }
+            .encode(),
+        );
+        // The consolidation bit with no instant.
+        rows.push(
+            SpaceWorkHint {
+                pending: SpaceWork::Consolidation.bit(),
+                since: [0, 0, 0, 0],
                 derivation_backlog: 0,
             }
             .encode(),

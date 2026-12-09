@@ -3,11 +3,12 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use brain_core::MemoryId;
-use brain_metadata::DerivationSettlement;
+use brain_core::{MemoryId, SubjectId};
+use brain_metadata::entity::FuzzyVerdict;
+use brain_metadata::{DerivationSettlement, QualifiedName};
 use brain_workers::workers::{
     DerivationMemberOutcome, PortFuture, SpaceDerivationInput, SpaceDerivationPort,
-    SpaceDerivationTarget,
+    SpaceDerivationTarget, SpaceVocabulary,
 };
 
 use super::SpaceOperations;
@@ -36,6 +37,23 @@ impl SpaceDerivationPort for SpaceDerivationAdapter {
         limit: NonZeroUsize,
     ) -> PortFuture<'_, Vec<SpaceDerivationInput>> {
         Box::pin(Arc::clone(&self.owner).derivation_inputs(target, limit))
+    }
+
+    /// Reads the target's labels, kinds and schema from its published
+    /// generation, off its write lane.
+    fn vocabulary(&self, target: SpaceDerivationTarget) -> PortFuture<'_, SpaceVocabulary> {
+        Box::pin(Arc::clone(&self.owner).derivation_vocabulary(target))
+    }
+
+    /// Searches the target's published generation for duplicates of the
+    /// lookups, off its write lane.
+    fn candidates(
+        &self,
+        target: SpaceDerivationTarget,
+        subject: SubjectId,
+        lookups: Vec<(QualifiedName, String)>,
+    ) -> PortFuture<'_, Vec<FuzzyVerdict>> {
+        Box::pin(Arc::clone(&self.owner).derivation_candidates(target, subject, lookups))
     }
 
     /// Commits the members as one derivation record of the target's

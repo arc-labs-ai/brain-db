@@ -275,8 +275,7 @@ pub fn tombstone(
     if row_in_scope(txn, cx.scope, id)?.is_tombstoned() {
         return Ok(SpaceEditAnswer::EntityAlreadyTombstoned { id });
     }
-    entity_tombstone(txn, cx.keys, id)?;
-    let proposals_removed = merge_proposals_remove_entity(txn, id)?;
+    let proposals_removed = entity_tombstone(txn, cx.keys, id)?;
     Ok(SpaceEditAnswer::EntityTombstoned {
         id,
         proposals_removed: u32::try_from(proposals_removed).unwrap_or(u32::MAX),

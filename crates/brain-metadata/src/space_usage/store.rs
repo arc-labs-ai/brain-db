@@ -14,10 +14,10 @@ use crate::tables::scope::RowScope;
 pub const ROWS: TableDefinition<RowKey, Row> = TableDefinition::new("__space_memory_usage");
 
 /// `(namespace, space, memory)`, big-endian ids.
-type RowKey = (u32, [u8; 16], [u8; 16]);
+pub type RowKey = (u32, [u8; 16], [u8; 16]);
 
 /// One encoded usage row.
-type Row = [u8; ROW_LEN];
+pub type Row = [u8; ROW_LEN];
 
 /// The writable usage table inside one write transaction.
 type RowTable<'txn> = Table<'txn, RowKey, Row>;

@@ -6,9 +6,8 @@
 //!
 //! - Each request opcode produces the matching response opcode.
 //! - An entity is created in, and read back from, a created space.
-//! - ENTITY_UPDATE and ENTITY_RENAME are refused on a space and change
-//!   nothing: a space's graph is written by extraction, ENTITY_CREATE and
-//!   RELATION_CREATE alone.
+//! - ENTITY_UPDATE and ENTITY_RENAME commit in the space and answer the
+//!   entity as it then reads.
 //! - Negative paths return ERROR with the expected category.
 //!
 //! Mirrors the e2e.rs wire-smoke pattern (Linux-only via zigbuild).
@@ -20,7 +19,7 @@ use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
 use brain_protocol::envelope::request::RequestBody;
-use brain_protocol::envelope::response::{ErrorCodeWire, ResponseBody};
+use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::Frame;
 use brain_protocol::{
     EntityCreateRequest, EntityGetRequest, EntityRenameRequest, EntityUpdateRequest, EntityView,
@@ -251,24 +250,17 @@ fn rename(entity_id: [u8; 16], new_canonical_name: &str) -> RequestBody {
     })
 }
 
-/// A graph edit an exact space does not record: InvalidArgument naming the
-/// operation.
-fn assert_refused_on_space((opcode, body): (u16, ResponseBody), operation: &str) {
-    assert_eq!(opcode, Opcode::Error.as_u16(), "{operation}: {body:?}");
-    let ResponseBody::Error(error) = body else {
-        panic!("{operation}: expected Error, got {body:?}");
-    };
-    assert_eq!(
-        error.code,
-        ErrorCodeWire::InvalidArgument as u16,
-        "{operation}: {error:?}"
-    );
-    assert!(
-        error
-            .message
-            .contains(&format!("{operation} is not supported on an exact space")),
-        "the refusal names {operation}: {error:?}"
-    );
+/// The entity an ENTITY_UPDATE or ENTITY_RENAME answered.
+fn edited((opcode, body): (u16, ResponseBody), operation: &str) -> EntityView {
+    match body {
+        ResponseBody::EntityUpdate(answer) if opcode == Opcode::EntityUpdateResp.as_u16() => {
+            answer.entity
+        }
+        ResponseBody::EntityRename(answer) if opcode == Opcode::EntityRenameResp.as_u16() => {
+            answer.entity
+        }
+        other => panic!("{operation}: expected its answer, got {opcode:#06x} {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -276,9 +268,10 @@ fn assert_refused_on_space((opcode, body): (u16, ResponseBody), operation: &str)
 // ---------------------------------------------------------------------------
 
 /// An entity is created and read back from its space; ENTITY_UPDATE and
-/// ENTITY_RENAME are refused there and the entity reads the same after each.
+/// ENTITY_RENAME record further spellings there, and each answers what a
+/// read then returns.
 #[tokio::test(flavor = "current_thread")]
-async fn entity_create_get_round_trips_and_update_rename_are_refused() {
+async fn entity_create_get_round_trips_and_update_rename_apply() {
     let (server, mut client) = start_in_space().await;
 
     let entity_id = create_entity(&mut client, 1, "Alice", &[]).await;
@@ -322,11 +315,19 @@ async fn entity_create_get_round_trips_and_update_rename_are_refused() {
         ),
         (15, rename(entity_id, "Alice Cooper"), "ENTITY_RENAME"),
     ] {
-        assert_refused_on_space(round_trip(&mut client, stream_id, request).await, operation);
+        let answered = edited(round_trip(&mut client, stream_id, request).await, operation);
         assert_eq!(
             get_entity(&mut client, stream_id + 2, entity_id).await,
-            created,
-            "a refused {operation} writes nothing"
+            answered,
+            "{operation} answers what a read returns"
+        );
+    }
+    let edited = get_entity(&mut client, 19, entity_id).await;
+    assert_eq!(edited.canonical_name.as_deref(), Some("Alice"));
+    for spelling in ["A.", "Alice Cooper"] {
+        assert!(
+            edited.aliases.iter().any(|alias| alias == spelling),
+            "{spelling} is an alias: {edited:?}"
         );
     }
 
@@ -405,11 +406,10 @@ async fn entity_create_unknown_type_returns_error() {
     server.stop().await;
 }
 
-/// The attributes an entity is created with are what it reads back, and
-/// neither a clearing ENTITY_UPDATE, an ENTITY_RENAME nor a replacing
-/// ENTITY_UPDATE changes them: each is refused on a space.
+/// The attributes an entity is created with are what it reads back; an
+/// ENTITY_UPDATE replaces them and an ENTITY_RENAME keeps them.
 #[tokio::test(flavor = "current_thread")]
-async fn entity_attributes_are_set_at_create_and_update_rename_cannot_change_them() {
+async fn entity_attributes_are_set_at_create_replaced_by_update_and_kept_by_rename() {
     let (server, mut client) = start_in_space().await;
 
     let initial = br#"{"role":"engineer"}"#;
@@ -418,38 +418,30 @@ async fn entity_attributes_are_set_at_create_and_update_rename_cannot_change_the
     let before = get_entity(&mut client, 3, entity_id).await;
     assert_eq!(before.attributes_blob.as_slice(), initial);
 
-    let changes = [
-        (update(entity_id, "Alice", &[]), "ENTITY_UPDATE"),
-        (rename(entity_id, "Alice Cooper"), "ENTITY_RENAME"),
-        (
-            update(entity_id, "Alice Cooper", replacement),
-            "ENTITY_UPDATE",
-        ),
-    ];
-    for ((request, operation), stream_id) in changes.into_iter().zip([5, 9, 13]) {
-        assert_refused_on_space(round_trip(&mut client, stream_id, request).await, operation);
-        let read = get_entity(&mut client, stream_id + 2, entity_id).await;
-        assert_eq!(
-            read.attributes_blob.as_slice(),
-            initial,
-            "attributes after a refused {operation} on stream {stream_id}"
-        );
-        assert_eq!(read, before);
-    }
+    let replaced = edited(
+        round_trip(&mut client, 5, update(entity_id, "Alice", replacement)).await,
+        "ENTITY_UPDATE",
+    );
+    assert_eq!(replaced.attributes_blob.as_slice(), replacement);
+    let renamed = edited(
+        round_trip(&mut client, 9, rename(entity_id, "Alice Cooper")).await,
+        "ENTITY_RENAME",
+    );
+    assert_eq!(renamed.attributes_blob.as_slice(), replacement);
+    assert_eq!(get_entity(&mut client, 11, entity_id).await, renamed);
 
     server.stop().await;
 }
 
-/// ENTITY_UPDATE is refused for every subject of the space, the entity's
-/// creator and another end user alike, and leaves the entity unchanged.
+/// ENTITY_UPDATE records a spelling for every subject of the space, the
+/// entity's creator and another end user alike.
 #[tokio::test(flavor = "current_thread")]
-async fn entity_update_is_refused_for_every_subject_and_writes_nothing() {
+async fn entity_update_records_a_spelling_for_every_subject() {
     let (server, mut client) = start_in_space().await;
 
     let entity_id = create_entity(&mut client, 1, "Alice", &[]).await;
-    let before = get_entity(&mut client, 3, entity_id).await;
 
-    assert_refused_on_space(
+    edited(
         round_trip(&mut client, 5, update(entity_id, "Alias 1", &[])).await,
         "ENTITY_UPDATE",
     );
@@ -470,17 +462,18 @@ async fn entity_update_is_refused_for_every_subject_and_writes_nothing() {
         .await
         .expect("connect");
     complete_handshake(&mut second_client, &second_key.secret_bytes).await;
-    assert_refused_on_space(
-        round_trip(
-            &mut second_client,
-            1,
-            update(entity_id, "Alias 1", b"refused attributes"),
-        )
-        .await,
+    edited(
+        round_trip(&mut second_client, 1, update(entity_id, "Alias 2", &[])).await,
         "ENTITY_UPDATE",
     );
 
-    assert_eq!(get_entity(&mut client, 7, entity_id).await, before);
+    let after = get_entity(&mut client, 7, entity_id).await;
+    for spelling in ["Alias 1", "Alias 2"] {
+        assert!(
+            after.aliases.iter().any(|alias| alias == spelling),
+            "{spelling} is an alias: {after:?}"
+        );
+    }
 
     drop(second_client);
     server.stop().await;

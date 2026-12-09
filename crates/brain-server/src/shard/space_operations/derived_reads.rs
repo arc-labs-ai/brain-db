@@ -1,6 +1,7 @@
 //! The read side of a space's derived indexes: which spaces hold queued
-//! link or entity-vector work, the queued work of one space, link plans over
-//! its warm memory index, and entity resolution by vector over its warm
+//! link, entity-vector or consolidation work, the queued work of one space,
+//! link plans over its warm memory index, the similarity neighbourhood its
+//! consolidation plans read, and entity resolution by vector over its warm
 //! entity index.
 //!
 //! Every call names one (namespace, space) and reads only that space's
@@ -11,8 +12,9 @@ use std::sync::Arc;
 
 use brain_core::{MemoryId, VECTOR_DIM};
 use brain_metadata::{
-    entity_embed_queue, entity_vector_rows, link_queue, EmbedCandidate, EmbedRequest,
-    EntityVectorEntry, EntityVectorSettlement, SpaceLinkPolicy, SpaceWork, MAX_LINK_SOURCES,
+    consolidation_queue, entity_embed_queue, entity_vector_rows, link_queue, EmbedCandidate,
+    EmbedRequest, EntityVectorEntry, EntityVectorSettlement, SpaceLinkPolicy, SpaceWork,
+    MAX_LINK_SOURCES,
 };
 use brain_ops::handlers::entity::{EntityVectorResolve, ENTITY_RESOLVE_VECTOR_HITS};
 use brain_ops::{OpError, RequestCaller};
@@ -21,6 +23,9 @@ use brain_planner::executor::{
 };
 use brain_protocol::EntityResolveResponse;
 use brain_storage::SpaceIdentity;
+use brain_workers::workers::space_consolidation::{
+    ConsolidationGraph, ConsolidationReader, MAX_CONSOLIDATION_LOAD,
+};
 use brain_workers::workers::space_entity_index::{
     EntityEmbedCandidate, EntityEmbedLoad, EntityVector,
 };
@@ -77,6 +82,92 @@ impl SpaceOperations {
         limit: NonZeroUsize,
     ) -> Result<Vec<SpaceDerivationTarget>, SpaceDerivationPortError> {
         self.hinted_targets(SpaceWork::EntityVectors, limit).await
+    }
+
+    /// The spaces with memories queued for consolidation, resident spaces
+    /// first.
+    pub async fn consolidation_targets(
+        self: Arc<Self>,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<SpaceDerivationTarget>, SpaceDerivationPortError> {
+        self.hinted_targets(SpaceWork::Consolidation, limit).await
+    }
+
+    /// At most `limit` (and at most [`MAX_CONSOLIDATION_LOAD`]) memories
+    /// queued for consolidation in the target's published generation, in
+    /// memory-id order, with their similarity neighbourhood, all read from
+    /// one snapshot without the space's write lane.
+    pub async fn consolidation_graph(
+        self: Arc<Self>,
+        target: SpaceDerivationTarget,
+        limit: NonZeroUsize,
+    ) -> Result<ConsolidationGraph, SpaceDerivationPortError> {
+        let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
+        let published = match self.published(key, None).await {
+            Ok(published) => published,
+            Err(error) => return Err(self.port_refusal(target, error).await),
+        };
+        let identity = published.identity();
+        let limit = limit.get().min(MAX_CONSOLIDATION_LOAD);
+        glommio::executor()
+            .spawn_blocking(move || {
+                let read = published.read().map_err(|error| port_error(error.into()))?;
+                read.records()
+                    .with_scoped_snapshot(port_unavailable, |txn, scope| {
+                        let loaded = consolidation_queue(txn, limit)
+                            .map_err(port_unavailable)?
+                            .into_iter()
+                            .map(|(memory, _)| memory)
+                            .collect();
+                        let reader =
+                            ConsolidationReader::open(txn, scope).map_err(port_unavailable)?;
+                        ConsolidationGraph::read(identity, loaded, |memory| reader.facts(memory))
+                            .map_err(port_unavailable)
+                    })
+            })
+            .await
+    }
+
+    /// The namespace's name and the plaintext of each of `sources`, in
+    /// order, read from one published generation of the target without its
+    /// write lane. The texts are `None` when a source is no longer an active
+    /// memory with text.
+    pub async fn consolidation_texts(
+        self: Arc<Self>,
+        target: SpaceDerivationTarget,
+        sources: Vec<MemoryId>,
+    ) -> Result<(String, Option<Vec<String>>), SpaceDerivationPortError> {
+        let read = self.target_read(target).await?;
+        let operations = Arc::clone(&self);
+        glommio::executor()
+            .spawn_blocking(move || {
+                let namespace = operations
+                    .namespace_name(target.namespace())
+                    .map_err(port_error)?;
+                let mut texts = Vec::with_capacity(sources.len());
+                for source in sources {
+                    let content = read
+                        .records()
+                        .memory_content_get(source, read.keys())
+                        .map_err(port_unavailable)?;
+                    match content.and_then(|(_, text, _)| text) {
+                        Some(text) => texts.push(text),
+                        None => return Ok((namespace, None)),
+                    }
+                }
+                Ok((namespace, Some(texts)))
+            })
+            .await
+    }
+
+    /// Clear the target's `Consolidation` hint when its queue, read on its
+    /// write lane, is still empty. Answers whether it was cleared.
+    pub async fn clear_consolidation_hint(
+        self: Arc<Self>,
+        target: SpaceDerivationTarget,
+    ) -> Result<bool, SpaceDerivationPortError> {
+        self.clear_target_hint(target, SpaceWork::Consolidation)
+            .await
     }
 
     /// At most `limit` (and at most [`MAX_LINK_SOURCES`]) memories of the

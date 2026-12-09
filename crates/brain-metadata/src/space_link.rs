@@ -7,6 +7,10 @@
 //! memories of the record's space with the same subject and every degree cap
 //! still holds, so the rows a record leaves are a function of the state it is
 //! applied to and the record alone.
+//!
+//! A written `SimilarTo` edge of weight at least
+//! [`CONSOLIDATION_SIMILARITY_MIN`] queues both endpoints for consolidation in
+//! the same transaction.
 
 use std::collections::HashSet;
 
@@ -31,9 +35,23 @@ pub const MAX_SIMILAR_TO_DEGREE: usize = 16;
 /// The most outgoing `FollowedBy` edges any memory holds; apply enforces it on
 /// the predecessor.
 pub const MAX_FOLLOWED_BY_OUT: usize = 4;
+/// The least `SimilarTo` weight that queues both endpoints for consolidation.
+pub const CONSOLIDATION_SIMILARITY_MIN: f32 = 0.86;
+
+mod consolidation;
+
+pub use consolidation::{
+    check_consolidation_sources, commit_space_consolidation, consolidation_applied_through,
+    ConsolidationCommitted, ConsolidationSources, ConsolidationStep, MemoryWrite,
+    SpaceConsolidation, SpaceConsolidationError, SpaceConsolidationInvalid,
+    SpaceConsolidationOutcome, MAX_CONSOLIDATION_SETTLED, MAX_CONSOLIDATION_SOURCES,
+    MIN_CONSOLIDATION_SOURCES,
+};
 
 const QUEUE: TableDefinition<[u8; 16], u64> = TableDefinition::new("__space_link_queue");
 const RECEIPTS: TableDefinition<[u8; 16], &[u8]> = TableDefinition::new("__space_link_receipts");
+const CONSOLIDATION_QUEUE: TableDefinition<[u8; 16], u64> =
+    TableDefinition::new("__space_consolidation_queue");
 const RECEIPT_TAG: [u8; 4] = *b"BLNK";
 const RECEIPT_LEN: usize = 4 + 48 + 4 + 16 + 32 + 8 + 2 + 4 + 4;
 const DIGEST_DOMAIN: &[u8] = b"brain:space-link:v1";
@@ -494,6 +512,17 @@ impl SpaceLinkBatch {
         &self.sources
     }
 
+    /// Whether applying this record can queue a memory for consolidation:
+    /// some planned peer has weight at least [`CONSOLIDATION_SIMILARITY_MIN`].
+    pub fn queues_consolidation(&self) -> bool {
+        self.sources.iter().any(|source| {
+            source
+                .similar
+                .iter()
+                .any(|link| link.weight >= CONSOLIDATION_SIMILARITY_MIN)
+        })
+    }
+
     /// The canonical plaintext body: version, then each source with its
     /// outcomes, peers and predecessor, big-endian, in record order.
     pub fn encode_body(&self) -> Vec<u8> {
@@ -688,6 +717,7 @@ impl SpaceLinkOutcome {
 pub struct SpaceLinkApplied {
     outcome: SpaceLinkOutcome,
     settlements: Vec<SourceSettlement>,
+    consolidation_queued: u32,
 }
 
 impl SpaceLinkApplied {
@@ -701,17 +731,23 @@ impl SpaceLinkApplied {
     pub fn into_settlements(self) -> Vec<SourceSettlement> {
         self.settlements
     }
+    /// Memories this record newly queued for consolidation; zero for an
+    /// exact repeat.
+    pub fn consolidation_queued(&self) -> u32 {
+        self.consolidation_queued
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Queue.
 // ---------------------------------------------------------------------------
 
-/// Creates the link queue and receipt tables in `wtxn`, so a read
-/// transaction finds them on a fresh generation.
+/// Creates the link queue, consolidation queue and receipt tables in `wtxn`,
+/// so a read transaction finds them on a fresh generation.
 pub fn materialize_space_link_tables(wtxn: &WriteTransaction) -> Result<(), redb::TableError> {
     wtxn.open_table(QUEUE)?;
     wtxn.open_table(RECEIPTS)?;
+    wtxn.open_table(CONSOLIDATION_QUEUE)?;
     Ok(())
 }
 
@@ -748,6 +784,58 @@ pub fn link_queue(txn: &ReadTransaction, limit: usize) -> Result<Vec<MemoryId>, 
     Ok(out)
 }
 
+/// At most `limit` memories queued for consolidation, in memory-id order,
+/// each with the instant it was first queued.
+pub fn consolidation_queue(
+    txn: &ReadTransaction,
+    limit: usize,
+) -> Result<Vec<(MemoryId, u64)>, SpaceLinkError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let queue = txn.open_table(CONSOLIDATION_QUEUE)?;
+    let mut out = Vec::with_capacity(limit.min(MAX_LINK_SOURCES));
+    for entry in queue.iter()? {
+        let (key, at) = entry?;
+        out.push((MemoryId::from_be_bytes(key.value()), at.value()));
+        if out.len() == limit {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Removes `memories` from the consolidation queue. Returns how many were
+/// queued.
+pub fn consolidation_queue_remove(
+    txn: &WriteTransaction,
+    memories: &[MemoryId],
+) -> Result<usize, SpaceLinkError> {
+    let mut queue = txn.open_table(CONSOLIDATION_QUEUE)?;
+    let mut removed = 0usize;
+    for memory in memories {
+        if queue.remove(memory.to_be_bytes())?.is_some() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Queues `memory` for consolidation unless it is already queued, keeping the
+/// original instant. Returns `true` only when the row is new.
+fn consolidation_enqueue(
+    queue: &mut Table<'_, [u8; 16], u64>,
+    memory: MemoryId,
+    at_unix_nanos: u64,
+) -> Result<bool, SpaceLinkError> {
+    let key = memory.to_be_bytes();
+    if queue.get(key)?.is_some() {
+        return Ok(false);
+    }
+    queue.insert(key, at_unix_nanos)?;
+    Ok(true)
+}
+
 // ---------------------------------------------------------------------------
 // Apply.
 // ---------------------------------------------------------------------------
@@ -775,8 +863,10 @@ pub fn commit_space_link(
     Ok(applied)
 }
 
-/// Writes the record's surviving edges, removes every source's queue row and
-/// writes the receipt in `txn`, settling sources in record order and each
+/// Writes the record's surviving edges, removes every source's queue row,
+/// queues both endpoints of every written `SimilarTo` edge of weight at least
+/// [`CONSOLIDATION_SIMILARITY_MIN`] for consolidation at the record's
+/// derivation instant, and writes the receipt in `txn`, settling sources in record order and each
 /// source's peers in record order. A refusal leaves the caller's transaction
 /// unusable for commit: the caller drops it. Repeating a recorded batch with
 /// the same content writes nothing; with different content it is corruption.
@@ -805,6 +895,7 @@ pub fn apply_space_link_in_txn(
             return Ok(SpaceLinkApplied {
                 outcome: SpaceLinkOutcome::ExactRepeat(receipt),
                 settlements: Vec::new(),
+                consolidation_queued: 0,
             });
         }
         return Err(SpaceLinkCorruption::ConflictingRepeat.into());
@@ -815,6 +906,8 @@ pub fn apply_space_link_in_txn(
     let mut queue = txn.open_table(QUEUE)?;
     let mut edges = txn.open_table(EDGES_TABLE)?;
     let mut reverse = txn.open_table(EDGES_REVERSE_TABLE)?;
+    let mut consolidation = txn.open_table(CONSOLIDATION_QUEUE)?;
+    let mut consolidation_queued = 0u32;
     let mut settlements = Vec::with_capacity(batch.sources.len());
     let (mut similar_total, mut followed_total) = (0u32, 0u32);
     for planned in &batch.sources {
@@ -869,6 +962,17 @@ pub fn apply_space_link_in_txn(
                 &data,
             )?;
             similar_written += 1;
+            if similar.weight >= CONSOLIDATION_SIMILARITY_MIN {
+                for endpoint in [planned.source, similar.peer] {
+                    if consolidation_enqueue(
+                        &mut consolidation,
+                        endpoint,
+                        batch.derived_at_unix_nanos,
+                    )? {
+                        consolidation_queued += 1;
+                    }
+                }
+            }
         }
         let mut followed_written = 0u32;
         if let Some(followed) = planned.followed {
@@ -922,7 +1026,7 @@ pub fn apply_space_link_in_txn(
             stale: false,
         });
     }
-    drop((memories, queue, edges, reverse));
+    drop((memories, queue, edges, reverse, consolidation));
 
     let receipt = SpaceLinkReceipt {
         identity: batch.identity,
@@ -939,6 +1043,7 @@ pub fn apply_space_link_in_txn(
     Ok(SpaceLinkApplied {
         outcome: SpaceLinkOutcome::Applied(receipt),
         settlements,
+        consolidation_queued,
     })
 }
 
@@ -1046,7 +1151,8 @@ impl DerivedUnlink {
 
 /// Removes every derived memory-to-memory edge with an endpoint in
 /// `memories`, from the forward and the reverse index, and withdraws each
-/// memory from the link queue so no later record links it. Explicit edges and
+/// memory from the link and consolidation queues so no later record links or
+/// consolidates it. Explicit edges and
 /// edges to entities stay. The work is the set's incident edges; a repeat
 /// removes nothing.
 pub fn unlink_derived_memory_edges(
@@ -1087,6 +1193,8 @@ pub fn unlink_derived_memory_edges(
             removed.dequeued += 1;
         }
     }
+    drop(queue);
+    consolidation_queue_remove(txn, memories)?;
     Ok(removed)
 }
 
@@ -2061,5 +2169,105 @@ mod tests {
         let rtxn = db.read_txn().unwrap();
         assert_eq!(rows(&rtxn, EDGES_TABLE), 0);
         assert_eq!(rows(&rtxn, EDGES_REVERSE_TABLE), 0);
+    }
+    fn consolidation_queued_rows(db: &crate::MetadataDb) -> Vec<(MemoryId, u64)> {
+        consolidation_queue(&db.read_txn().unwrap(), usize::MAX).unwrap()
+    }
+
+    #[test]
+    fn space_link_strong_similar_edge_queues_both_endpoints_for_consolidation() {
+        let bob = Seed {
+            subject: Some(BOB),
+            ..seed(5)
+        };
+        let (_dir, db) = fixture(&[seed(1), seed(2), seed(3), seed(4), bob, seed(6)]);
+        let weak = batch(0xD0, vec![source(6, &[(4, 0.85)], None)]);
+        assert!(!weak.queues_consolidation());
+        assert_eq!(commit(&db, &weak, 39).consolidation_queued(), 0);
+        assert!(edge(&db, 6, EdgeKind::SimilarTo, 4).is_some());
+        assert!(consolidation_queued_rows(&db).is_empty());
+
+        let b = batch(
+            0xD1,
+            vec![source(
+                2,
+                &[(1, 0.9), (3, 0.86), (4, 0.85), (5, 0.95)],
+                None,
+            )],
+        );
+        assert!(b.queues_consolidation());
+        let applied = commit(&db, &b, 40);
+        assert_eq!(applied.settlements()[0].similar_written(), 3);
+        assert_eq!(applied.consolidation_queued(), 3);
+        // The 0.85 peer is linked but not queued; the other subject's peer is
+        // neither.
+        assert!(edge(&db, 2, EdgeKind::SimilarTo, 4).is_some());
+        assert!(edge(&db, 2, EdgeKind::SimilarTo, 5).is_none());
+        assert_eq!(
+            consolidation_queued_rows(&db),
+            vec![
+                (mem(1), DERIVED_AT),
+                (mem(2), DERIVED_AT),
+                (mem(3), DERIVED_AT)
+            ]
+        );
+
+        // An exact repeat queues nothing.
+        assert_eq!(commit(&db, &b, 41).consolidation_queued(), 0);
+
+        // A later strong edge between queued memories keeps their instants.
+        let later = SpaceLinkBatch::new(
+            identity(),
+            NAMESPACE,
+            [0xD2; 16],
+            DERIVED_AT + 9,
+            vec![source(1, &[(3, 0.97)], None)],
+        )
+        .unwrap();
+        let applied = commit(&db, &later, 42);
+        assert_eq!(applied.settlements()[0].similar_written(), 1);
+        assert_eq!(applied.consolidation_queued(), 0);
+        assert_eq!(
+            consolidation_queued_rows(&db),
+            vec![
+                (mem(1), DERIVED_AT),
+                (mem(2), DERIVED_AT),
+                (mem(3), DERIVED_AT)
+            ]
+        );
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            consolidation_queue(&rtxn, 1).unwrap(),
+            vec![(mem(1), DERIVED_AT)]
+        );
+        assert!(consolidation_queue(&rtxn, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn space_link_consolidation_queue_settles_by_removal_and_by_unlink() {
+        let (_dir, db) = fixture(&[seed(1), seed(2), seed(3), seed(4)]);
+        commit(
+            &db,
+            &batch(
+                0xD3,
+                vec![source(2, &[(1, 0.9)], None), source(4, &[(3, 0.9)], None)],
+            ),
+            40,
+        );
+        assert_eq!(consolidation_queued_rows(&db).len(), 4);
+
+        let txn = db.write_txn().unwrap();
+        assert_eq!(
+            consolidation_queue_remove(&txn, &[mem(3), mem(3), mem(9)]).unwrap(),
+            1
+        );
+        txn.commit().unwrap();
+
+        unlink(&db, &[1, 3]);
+        assert_eq!(
+            consolidation_queued_rows(&db),
+            vec![(mem(2), DERIVED_AT), (mem(4), DERIVED_AT)]
+        );
+        assert_eq!(unlink(&db, &[1, 3]), DerivedUnlink::default());
     }
 }

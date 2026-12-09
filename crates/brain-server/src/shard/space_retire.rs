@@ -10,7 +10,6 @@
 //! idempotent and touches nothing but G, so a rerun after a crash at any step
 //! converges on the same end state, and a sibling space or a later generation
 //! of the same space is never touched.
-#![cfg_attr(not(test), expect(dead_code))]
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -124,11 +123,20 @@ impl RetireError {
         }
     }
 
+    /// The shard's repair journal could not be opened, so the generation
+    /// could not be resolved.
+    #[must_use]
+    pub fn journal(error: SpaceRepairJournalError) -> Self {
+        Self::at(RetireStep::Resolve)(RetireCause::Repair(error))
+    }
+
+    #[cfg(test)]
     #[must_use]
     pub fn step(&self) -> RetireStep {
         self.step
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn cause(&self) -> &RetireCause {
         &self.cause
@@ -176,34 +184,42 @@ impl RetireReport {
         self
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn generation(&self) -> Uuid {
         self.generation
     }
+    #[cfg(test)]
     #[must_use]
     pub fn memories(&self) -> Option<u64> {
         self.memories
     }
+    #[cfg(test)]
     #[must_use]
     pub fn root_was_live(&self) -> bool {
         self.root_was_live
     }
+    #[cfg(test)]
     #[must_use]
     pub fn intent_removed(&self) -> bool {
         self.intent_removed
     }
+    #[cfg(test)]
     #[must_use]
     pub fn placement_removed(&self) -> bool {
         self.placement_removed
     }
+    #[cfg(test)]
     #[must_use]
     pub fn files(&self) -> u64 {
         self.files
     }
+    #[cfg(test)]
     #[must_use]
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
+    #[cfg(test)]
     #[must_use]
     pub fn keys_collected(&self) -> u64 {
         self.keys_collected
@@ -315,6 +331,8 @@ impl<'a> GenerationRetirement<'a> {
             if step == RetireStep::DestroyRoot {
                 drop(keys.take());
             }
+            #[cfg(feature = "wal-crash-test-hooks")]
+            crash::stop_if_requested(self.stores, target.identity, step.as_str());
         }
         Ok(report)
     }
@@ -421,6 +439,43 @@ impl<'a> GenerationRetirement<'a> {
         };
         journal.complete(intent)?;
         Ok(true)
+    }
+}
+
+/// Crash-test markers for a space's retirement. A request file in the
+/// namespace root names one point of the delete; the shard that reaches that
+/// point consumes the request, records the point beside it and stops the
+/// delete there forever, as if the process died at that point.
+#[cfg(feature = "wal-crash-test-hooks")]
+pub mod crash {
+    use brain_planner::executor::context::NamespaceStores;
+    use brain_storage::{NamespacePaths, SpaceIdentity};
+
+    /// The point after the placement and the slot are marked `Retiring` and
+    /// before the delete's record is appended.
+    pub const MARKED: &str = "marked";
+    /// The point after the delete's record is synced and before its erase.
+    pub const SYNCED: &str = "synced";
+
+    /// Stop here when the request file for `identity`'s space names `point`.
+    pub fn stop_if_requested(stores: &NamespaceStores, identity: SpaceIdentity, point: &str) {
+        let root = NamespacePaths::at(stores.catalog().shard_root(), identity.namespace())
+            .root()
+            .to_path_buf();
+        let space = identity.space().0;
+        let request = root.join(format!("retire-crash-{space}"));
+        match std::fs::read_to_string(&request) {
+            Ok(requested) if requested == point => {}
+            Ok(_) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => panic!("read retirement crash request: {error}"),
+        }
+        std::fs::remove_file(&request).expect("consume retirement crash request");
+        std::fs::write(root.join(format!("retire-crashed-{space}")), point)
+            .expect("record retirement crash point");
+        loop {
+            std::thread::park();
+        }
     }
 }
 

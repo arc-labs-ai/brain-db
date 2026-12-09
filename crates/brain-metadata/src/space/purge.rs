@@ -178,6 +178,8 @@ pub enum SpacePurgeError {
     /// leave every backup of them decryptable.
     #[error("space key: {0}")]
     SpaceKey(#[from] crate::registry::keys::SpaceKeyError),
+    #[error("merge proposals: {0}")]
+    MergeProposal(#[from] crate::entity::duplicates::MergeProposalError),
 }
 
 /// Erases every row the `(namespace, space)` scope owns, in the caller's write
@@ -704,7 +706,8 @@ fn purge_relations(
     Ok(erased)
 }
 
-/// Erase each entity's primary row, its stored vector, and every edge at it.
+/// Erase each entity's primary row, its stored vector, every edge at it, and
+/// every merge proposal naming it on either side.
 fn purge_entities(
     wtxn: &WriteTransaction,
     space_id: [u8; 16],
@@ -725,7 +728,9 @@ fn purge_entities(
         }
         wtxn.open_table(ENTITIES_TABLE)?.remove(id)?;
         wtxn.open_table(ENTITY_VECTORS_TABLE)?.remove(id)?;
-        purge_node_edges(wtxn, NodeRef::Entity(EntityId::from_bytes(*id)))?;
+        let entity = EntityId::from_bytes(*id);
+        purge_node_edges(wtxn, NodeRef::Entity(entity))?;
+        crate::entity::duplicates::merge_proposals_remove_entity(wtxn, entity)?;
         erased += 1;
     }
     Ok(erased)
@@ -3040,6 +3045,48 @@ mod tests {
     /// A merge proposal names the pair of entities it would merge, both of
     /// which the erase deletes. The proposals go with them, under every
     /// status, so nothing is left to dereference a deleted entity.
+    /// A duplicate proposal between two of the erased space's entities goes
+    /// with them; a sibling space's proposal stays.
+    #[test]
+    fn an_erased_space_leaves_no_duplicate_proposal() {
+        use crate::entity::duplicates::{
+            merge_proposal_put, merge_proposals_of, MergeProposal, ProposalRule,
+        };
+        let (_dir, db) = open_db();
+        let doomed = seed(&db, "acme", "u:1");
+        let sibling = seed(&db, "acme", "u:2");
+        let pair = |seeded: &Seeded| {
+            (
+                EntityId::from(seeded.entities[0]),
+                EntityId::from(seeded.entities[1]),
+            )
+        };
+        {
+            let wtxn = db.write_txn().expect("write txn");
+            for (new_entity, candidate) in [pair(&doomed), pair(&sibling)] {
+                let proposal = MergeProposal {
+                    candidate,
+                    score: 700,
+                    rule: ProposalRule::Extraction,
+                    at_unix_nanos: T0,
+                };
+                merge_proposal_put(&wtxn, new_entity, proposal).expect("proposal");
+            }
+            wtxn.commit().expect("commit proposals");
+        }
+        purge(&db, doomed.namespace_id, doomed.space);
+        let rtxn = db.read_txn().expect("read txn");
+        assert!(
+            merge_proposals_of(&rtxn, pair(&doomed).0)
+                .expect("proposals")
+                .is_empty(),
+            "a duplicate proposal of the erased space survived"
+        );
+        let kept = merge_proposals_of(&rtxn, pair(&sibling).0).expect("proposals");
+        assert_eq!(kept.len(), 1, "the sibling space's proposal was erased");
+        assert_eq!(kept[0].candidate, pair(&sibling).1);
+    }
+
     #[test]
     fn an_erased_space_leaves_no_merge_proposal() {
         let (_dir, db) = open_db();

@@ -38,7 +38,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use brain_core::edges::edge::EdgeWeight;
-use brain_core::{EdgeKindRef, MemoryId, MemoryKind, NodeRef, SessionId, SubjectId, VECTOR_DIM};
+use brain_core::{EdgeKindRef, MemoryId, MemoryKind, SessionId, SubjectId, VECTOR_DIM};
 use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_index::{PendingAdmissionError, PendingMutation};
 use brain_metadata::frame_crypto::FrameCrypto;
@@ -52,7 +52,8 @@ use brain_storage::wal::payload::WalPayload;
 use brain_storage::wal::record::{Lsn, WalRecord};
 
 use crate::apply::{dispatch, ApplyError, RedbFault, StorageFault};
-use crate::handlers::subscribe::{edge_payload_to_event, EventEnvelope};
+use crate::event_payload::{edge_payload_to_event, memory_id_from_node_ref};
+use crate::handlers::subscribe::EventEnvelope;
 use crate::metrics::{IdempotencyOutcome, SubmitOutcome, WriteStage, WriterMetrics};
 use crate::state::ack_codec;
 use crate::write::{Phase, PhaseAck, SupersedeTarget, TombstoneTarget, Write, WriteAck, WriteId};
@@ -981,17 +982,6 @@ impl RealWriterHandle {
                         memory_id: *id,
                         stage_kind: brain_protocol::StageKind::Extractor,
                     });
-                    // HyPE runs over every item the extractor batch
-                    // processes (idempotent on the memory's own question
-                    // vectors, independent of the extraction-audit gate —
-                    // see `run_hype_pass` in brain-workers), so it's
-                    // enqueued 1:1 with `Extractor`: whenever this memory
-                    // reaches the extractor pipeline, HyPE will eventually
-                    // publish its own `StageCompleted{Hype}` for it too.
-                    pending_stages.push(crate::write::PendingStage {
-                        memory_id: *id,
-                        stage_kind: brain_protocol::StageKind::Hype,
-                    });
                 }
             }
             // Tombstone(Memory) fans out to the FORGET cascade. Both
@@ -1604,17 +1594,6 @@ fn phase_to_envelope(
         | Phase::ResolveConflict { .. }
         | Phase::VoidStatement { .. }
         | Phase::RetierStatement { .. } => None,
-    }
-}
-
-pub(crate) fn memory_id_from_node_ref(n: NodeRef) -> MemoryId {
-    match n {
-        NodeRef::Memory(m) => m,
-        // For edges between non-memory nodes (entity↔entity, etc.)
-        // the envelope's `memory_id` field is informational — the
-        // edge_payload carries the real source/target. Substrate
-        // events historically zero this field for non-memory edges.
-        _ => MemoryId::NULL,
     }
 }
 

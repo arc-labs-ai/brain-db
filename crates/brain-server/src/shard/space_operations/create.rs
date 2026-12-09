@@ -22,12 +22,25 @@ impl SpaceOperations {
     /// space's slot, which opens the published generation as every later
     /// request does. Scope is validated before any control or custody file is
     /// opened or initialized. No resident generation is closed: a space
-    /// already published answers from its slot as it stands.
+    /// already published answers from its slot as it stands. A space whose
+    /// SPACE_DELETE is under way is refused as retryable until the delete
+    /// finishes; the space can then be created again as a new generation.
     pub async fn create(
         self: Arc<Self>,
         caller: RequestCaller,
         request: SpaceCreateRequest,
     ) -> Result<SpaceCreateResponse, OpError> {
+        let (key, active) = self.publish(caller, request).await?;
+        self.answer_created(key, active).await
+    }
+
+    /// Publish the space a SPACE_CREATE names, or find its Active
+    /// generation, under its namespace custody.
+    pub async fn publish(
+        self: &Arc<Self>,
+        caller: RequestCaller,
+        request: SpaceCreateRequest,
+    ) -> Result<(SlotKey, ActiveSpaceProvision), OpError> {
         let prepared = brain_ops::dispatch::prepare_native_space_create(caller.clone(), request)?;
         let (namespace_name, space, label, request) = prepared.into_parts();
         let now_unix_nanos = std::time::SystemTime::now()
@@ -36,8 +49,8 @@ impl SpaceOperations {
             .as_nanos();
         let now_unix_nanos = u64::try_from(now_unix_nanos)
             .map_err(|_| OpError::PermanentFault("space creation clock exceeds u64".into()))?;
-        let operations = Arc::clone(&self);
-        let (key, active) = glommio::executor()
+        let operations = Arc::clone(self);
+        glommio::executor()
             .spawn_blocking(move || {
                 operations.publish_blocking(
                     caller,
@@ -48,8 +61,21 @@ impl SpaceOperations {
                     now_unix_nanos,
                 )
             })
-            .await?;
-        let published = self.published(key, None).await?;
+            .await
+    }
+
+    /// Answer a SPACE_CREATE from the slot of the space `active` published.
+    /// A published space the slot no longer finds was deleted since its
+    /// publication, and the create is refused as retryable.
+    pub async fn answer_created(
+        self: Arc<Self>,
+        key: SlotKey,
+        active: ActiveSpaceProvision,
+    ) -> Result<SpaceCreateResponse, OpError> {
+        let published = match self.published(key, None).await {
+            Err(OpError::NotFound { what: "space", .. }) => return Err(space_being_deleted()),
+            published => published?,
+        };
         if published.placement() != active.placement()
             || published.identity() != active.placement().intent().identity()
         {
@@ -93,6 +119,9 @@ impl SpaceOperations {
         // into existence; every other operation refuses an unknown namespace.
         let namespace = self.stores.admit_namespace(&caller.namespace)?;
         let key = SlotKey::new(namespace, space)?;
+        if self.registry.is_retiring(key) {
+            return Err(space_being_deleted());
+        }
         let custody_cache = self.registry.custody();
         custody_cache
             .sources()
@@ -158,4 +187,9 @@ impl SpaceOperations {
             .map_err(custody_refusal)??;
         Ok((key, active))
     }
+}
+
+/// A SPACE_CREATE that meets the space's SPACE_DELETE waits for it to finish.
+fn space_being_deleted() -> OpError {
+    unavailable("this space is being deleted; retry once the delete finishes")
 }

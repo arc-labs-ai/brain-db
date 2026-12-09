@@ -136,7 +136,7 @@ impl MetadataDb {
         let keys = self
             .entity_keys()
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_create keys: {e}")))?;
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             // `entity_put` refuses a duplicate name tag, so a naive
             // re-apply of an already-recovered create would error. On a
@@ -196,7 +196,7 @@ impl MetadataDb {
         let b = decode_entity_tombstone(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_tombstone decode: {e}")))?;
         let id = EntityId::from(b.id);
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             let owner = entity_row_owner(&wtxn, id)?;
             if names_another_tenants_row(owner, b.scope()) {
@@ -213,7 +213,7 @@ impl MetadataDb {
                     MetadataSinkError::Corruption(format!("entity_tombstone keys: {e}"))
                 })?;
                 match entity_tombstone(&wtxn, keys, id) {
-                    Ok(()) => {}
+                    Ok(_) => {}
                     Err(e) if entity_rejection_is_replayable(&e) => {
                         tracing::warn!(
                             target: "brain_metadata::recovery",
@@ -256,7 +256,7 @@ impl MetadataDb {
         let keys = self
             .entity_keys()
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_update keys: {e}")))?;
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             let owner = entity_row_owner(&wtxn, id)?;
             if names_another_tenants_row(owner, b.scope()) || owner.is_none() {
@@ -321,7 +321,7 @@ impl MetadataDb {
             return self.bump_next_lsn(lsn);
         }
 
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         if let Err(error) = replay_schema_update(&wtxn, &b) {
             drop(wtxn);
             if schema_rejection_is_replayable(&error) {
@@ -395,7 +395,7 @@ impl MetadataDb {
         } else {
             MergeActor::Space(b.actor_space)
         };
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             // Both endpoints are the record's to merge, or neither is: the
             // survivor adopts the merged row's edges, statements and the
@@ -467,7 +467,7 @@ impl MetadataDb {
         } else {
             MergeActor::Space(b.actor_space)
         };
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             // The merged row's survivor shares its scope (a merge never
             // crosses tenants), so the merged row's owner settles both.
@@ -526,7 +526,7 @@ impl MetadataDb {
         let keys = self
             .entity_keys()
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_rename keys: {e}")))?;
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             let owner = entity_row_owner(&wtxn, id)?;
             if names_another_tenants_row(owner, b.scope()) || owner.is_none() {
@@ -588,7 +588,7 @@ impl MetadataDb {
         // The WAL body's `meta` is the full StatementMetadata, so it
         // carries the owning scope verbatim.
         let scope = b.meta.scope();
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             // The overflow row goes in BEFORE the create and OUTSIDE the
             // already-present guard. Before, because `statement_create`
@@ -716,7 +716,7 @@ impl MetadataDb {
             )
         })?;
         let old_id = StatementId::from(b.old_id);
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             // The replacement's overflow evidence, on the same terms as a
             // create's: `statement_supersede` inserts the new row through
@@ -787,7 +787,7 @@ impl MetadataDb {
         })?;
         let id = StatementId::from(b.id);
         let reason = TombstoneReason::from_u8(b.reason).unwrap_or(TombstoneReason::UserRequest);
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             let owner = {
                 let t = wtxn.open_table(STATEMENTS_TABLE).map_err(transient)?;
@@ -874,7 +874,7 @@ impl MetadataDb {
         let subject = EntityId::from(b.subject);
         let predicate = brain_core::PredicateId(b.predicate_id);
         let survivor = StatementId::from(b.survivor);
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             let outcome = {
                 let t = wtxn
@@ -949,7 +949,7 @@ impl MetadataDb {
         let b = decode_statement_void(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("statement_void decode: {e}")))?;
         let id = StatementId::from(b.id);
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             match void_statement(
                 &wtxn,
@@ -1002,7 +1002,7 @@ impl MetadataDb {
                 b.new_tier
             ))
         })?;
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             match retier_statement(&wtxn, b.scope(), id, new_tier, b.at_unix_nanos) {
                 Ok(RetierOutcome::Retiered { .. }) | Ok(RetierOutcome::AlreadyAtTier(_)) => {}
@@ -1116,6 +1116,7 @@ fn entity_rejection_is_replayable(e: &EntityOpError) -> bool {
         | EntityOpError::Storage(_)
         | EntityOpError::Table(_)
         | EntityOpError::TrigramOp(_)
+        | EntityOpError::MergeProposal(_)
         | EntityOpError::MergeRedirectCycle(_) => false,
     }
 }
@@ -1217,7 +1218,7 @@ impl MetadataDb {
     fn apply_space_create(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
         let b = decode_space_create(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("space_create decode: {e}")))?;
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             match crate::registry::space_create(
                 &wtxn,
@@ -1264,7 +1265,7 @@ impl MetadataDb {
     ) -> Result<(), MetadataSinkError> {
         let b = decode_space_delete(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("space_delete decode: {e}")))?;
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             crate::registry::space_delete_registry(
                 &wtxn,
@@ -1304,7 +1305,7 @@ impl MetadataDb {
     fn apply_session_create(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
         let b = decode_session_create(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("session_create decode: {e}")))?;
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             match crate::registry::session_create(
                 &wtxn,
@@ -1348,7 +1349,7 @@ impl MetadataDb {
     fn apply_session_delete(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
         let b = decode_session_delete(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("session_delete decode: {e}")))?;
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             crate::registry::session_delete_registry(
                 &wtxn,

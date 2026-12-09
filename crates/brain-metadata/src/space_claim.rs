@@ -23,9 +23,11 @@ use brain_storage::{
 };
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
+use crate::entity::ops::require_live;
 use crate::schema::predicate::{
     predicate_intern_or_get, predicate_system_declared, PredicateOpError,
 };
+use crate::space_schema::{space_predicate_rule, SpacePredicateRule};
 use crate::statement::{
     statement_create_resolved, statement_schema_version, CellEnding, StatementOpError,
 };
@@ -73,8 +75,17 @@ pub enum SpaceClaimInvalid {
     ForeignEvidence(MemoryId),
     #[error("claim validity interval is empty")]
     Validity,
+    /// A reserved predicate the system schema does not declare, or a predicate
+    /// the space's active schema does not declare.
     #[error("predicate {0:?} is not declared")]
     UnknownPredicate(String),
+    /// The space's active schema constrains the predicate's claims to one kind.
+    #[error("predicate {predicate:?} admits only {declared:?} claims, not {claimed:?}")]
+    KindConstraint {
+        predicate: String,
+        declared: StatementKind,
+        claimed: StatementKind,
+    },
 }
 
 /// Stored claim data is corrupt when a receipt or statement identity is inconsistent.
@@ -230,7 +241,9 @@ impl SpaceClaim {
 
 impl SpaceClaim {
     /// Rebuilds the claim a WAL record carries for the generation that owns `identity`.
-    /// An absent validity start is the epoch.
+    /// A claim that names no validity start holds from the record's operation time, so one
+    /// writer's successive open-ended claims on a cell are ordered by when they were made; a
+    /// `valid_to` at or before that time is an empty interval and is refused.
     pub fn from_wal(
         identity: SpaceIdentity,
         namespace: NamespaceId,
@@ -254,7 +267,9 @@ impl SpaceClaim {
             claim.object().clone(),
             claim.confidence(),
             claim.evidence().to_vec(),
-            claim.valid_from_unix_nanos().unwrap_or(0),
+            claim
+                .valid_from_unix_nanos()
+                .unwrap_or(payload.created_at_unix_nanos()),
             claim.valid_to_unix_nanos(),
             ExtractorId::from(claim.extractor_id()),
             SessionId(claim.session_id()),
@@ -359,8 +374,10 @@ pub fn commit_space_claim(
 ///
 /// Refused: an LSN of 0; a recorded request id with different content (corruption); a
 /// statement id already in use (corruption); evidence that is not an active memory of this
-/// space; a subject entity that does not reside in this space; an undeclared reserved
-/// predicate; and a claim that breaks the predicate's declared kind, object or entity-type
+/// space; a subject entity that does not reside in this space, is tombstoned, or was merged
+/// into another (the caller names the survivor instead); an undeclared reserved predicate;
+/// a predicate the space's active schema does not declare, or of another kind than the one
+/// it declares, when the space has one; and a claim that breaks the predicate's declared kind, object or entity-type
 /// constraints or names an object outside this space. Every refusal but the last is decided
 /// before anything is written; the caller drops `txn` on any error.
 ///
@@ -413,11 +430,32 @@ pub fn apply_space_claim_in_txn(
     }
     {
         let entities = txn.open_table(ENTITIES_TABLE)?;
-        let resident = entities
+        let row = entities
             .get(&claim.subject.to_bytes())?
-            .is_some_and(|row| row.value().scope() == scope);
-        if !resident {
-            return Err(StatementOpError::UnknownSubject(claim.subject).into());
+            .map(|row| row.value())
+            .filter(|row| row.scope() == scope)
+            .ok_or(StatementOpError::UnknownSubject(claim.subject))?;
+        require_live(&row).map_err(StatementOpError::EntityOp)?;
+    }
+    if claim.predicate_namespace != SYSTEM_SCHEMA_NAMESPACE {
+        let qname = format!("{}:{}", claim.predicate_namespace, claim.predicate_name);
+        match space_predicate_rule(txn, scope, &qname)? {
+            SpacePredicateRule::Open | SpacePredicateRule::Declared { kind: None } => {}
+            SpacePredicateRule::Declared {
+                kind: Some(declared),
+            } => {
+                if declared != claim.kind {
+                    return Err(SpaceClaimInvalid::KindConstraint {
+                        predicate: qname,
+                        declared,
+                        claimed: claim.kind,
+                    }
+                    .into());
+                }
+            }
+            SpacePredicateRule::Undeclared => {
+                return Err(SpaceClaimInvalid::UnknownPredicate(qname).into());
+            }
         }
     }
 
@@ -1866,8 +1904,7 @@ mod tests {
     }
 
     /// Equal world times carry no ordering, so even one writer's update
-    /// contests. A request without `valid_from` is stored at 0, so two such
-    /// requests always contest.
+    /// contests.
     #[test]
     fn same_writer_equal_valid_from_contests() {
         let (_dir, db, identity, namespace, _scope, evidence) = fixture();
@@ -1886,6 +1923,7 @@ mod tests {
     /// naming one object in such a cell.
     #[test]
     fn undeclared_fact_cell_stays_multi_valued() {
+        use brain_core::Currency;
         let (_dir, db, identity, namespace, _scope, evidence) = fixture();
         let tea = claim_of_kind(
             identity,
@@ -1903,7 +1941,7 @@ mod tests {
             StatementKind::Fact,
             "coffee",
             20,
-            writer_of(1, 8),
+            writer_of(2, 8),
         );
         assert_eq!(
             inserted(apply(&db, &tea, 2)).ending(),
@@ -1913,10 +1951,96 @@ mod tests {
             inserted(apply(&db, &coffee, 3)).ending(),
             &CellEnding::Admitted
         );
+        assert_eq!(currency(&db, tea.statement_id), Currency::Current);
+        assert_eq!(currency(&db, coffee.statement_id), Currency::Current);
+    }
+
+    /// The claim a WAL record carries for `SUBJECT`'s single-valued
+    /// `facts:home_city` cell, naming no validity start, recorded at `at`.
+    fn undated_wal_claim(
+        identity: SpaceIdentity,
+        namespace: NamespaceId,
+        evidence: MemoryId,
+        city: &str,
+        at: u64,
+    ) -> SpaceClaim {
+        use brain_storage::wal::payload::SpaceClaim as WalClaim;
+        let wal = WalClaim::new(
+            StatementId::new(),
+            StatementKind::Attribute,
+            SUBJECT.to_bytes(),
+            "facts:home_city".to_owned(),
+            StatementObject::Value(brain_core::StatementValue::Text(city.to_owned())),
+            0.8,
+            0,
+            1,
+            4,
+            None,
+            None,
+            None,
+            vec![evidence],
+            writer_of(2, 7),
+        )
+        .unwrap();
+        let payload = SpaceClaimPayload::new(identity, RequestId::new(), [9; 32], at, wal).unwrap();
+        SpaceClaim::from_wal(identity, namespace, &payload).unwrap()
+    }
+
+    /// A claim naming no validity start holds from its operation time, so one
+    /// writer's later undated update supersedes its earlier one instead of
+    /// contesting it.
+    #[test]
+    fn undated_claims_from_one_writer_are_ordered_by_operation_time() {
+        use brain_core::Currency;
+        let (_dir, db, identity, namespace, _scope, evidence) = fixture();
+        let first = undated_wal_claim(identity, namespace, evidence, "lisbon", 50);
+        assert_eq!(first.valid_from_unix_nanos, 50);
+        inserted(apply(&db, &first, 2));
+        let second = undated_wal_claim(identity, namespace, evidence, "berlin", 60);
+        let won = inserted(apply(&db, &second, 3));
         assert_eq!(
-            currency(&db, tea.statement_id),
-            brain_core::Currency::Current
+            won.ending(),
+            &CellEnding::Won {
+                superseded: vec![first.statement_id],
+                chain_root: first.statement_id,
+            }
         );
+        assert_eq!(currency(&db, first.statement_id), Currency::Superseded);
+        let rtxn = db.read_txn().unwrap();
+        let row = crate::statement::statement_get(&rtxn, second.statement_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.valid_from_unix_nanos, Some(60));
+    }
+
+    /// An undated claim starts at its operation time, so a `valid_to` at or
+    /// before that time leaves it an empty interval.
+    #[test]
+    fn undated_claim_ending_before_its_operation_time_is_refused() {
+        use brain_storage::wal::payload::SpaceClaim as WalClaim;
+        let (_dir, _db, identity, namespace, _scope, evidence) = fixture();
+        let wal = WalClaim::new(
+            StatementId::new(),
+            StatementKind::Attribute,
+            SUBJECT.to_bytes(),
+            "facts:home_city".to_owned(),
+            StatementObject::Value(brain_core::StatementValue::Text("lisbon".to_owned())),
+            0.8,
+            0,
+            1,
+            4,
+            None,
+            Some(40),
+            None,
+            vec![evidence],
+            writer_of(2, 7),
+        )
+        .unwrap();
+        let payload = SpaceClaimPayload::new(identity, RequestId::new(), [9; 32], 50, wal).unwrap();
+        assert!(matches!(
+            SpaceClaim::from_wal(identity, namespace, &payload),
+            Err(SpaceClaimError::InvalidClaim(SpaceClaimInvalid::Validity))
+        ));
     }
 
     #[test]
@@ -2022,6 +2146,292 @@ mod tests {
             read_space_claim_receipt(&rtxn, identity, NamespaceId::from(7), RequestId::new())
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    /// Commits `mode` as `identity`'s space schema at `version`.
+    fn commit_schema(
+        db: &crate::MetadataDb,
+        identity: SpaceIdentity,
+        namespace: NamespaceId,
+        mode: crate::space_schema::SpaceSchemaMode,
+        version: u32,
+    ) {
+        use crate::space_schema::{commit_space_schema, SpaceSchemaOrigin, SpaceSchemaRequest};
+        let origin = SpaceSchemaOrigin {
+            identity,
+            namespace,
+            request_id: RequestId::new(),
+            request_digest: [version as u8; 32],
+            at_unix_nanos: 5,
+        };
+        let request = SpaceSchemaRequest::new(origin, mode, version).unwrap();
+        commit_space_schema(db.write_txn().unwrap(), &request, Lsn(1)).unwrap();
+    }
+
+    fn refused_as_undeclared(db: &crate::MetadataDb, claim: &SpaceClaim, qname: &str) {
+        let before = {
+            let rtxn = db.read_txn().unwrap();
+            (
+                table_len(&rtxn, PREDICATES_TABLE),
+                table_len(&rtxn, STATEMENTS_TABLE),
+            )
+        };
+        let wtxn = db.write_txn().unwrap();
+        assert!(matches!(
+            apply_space_claim_in_txn(&wtxn, claim, Lsn(9)),
+            Err(SpaceClaimError::InvalidClaim(SpaceClaimInvalid::UnknownPredicate(name)))
+                if name == qname
+        ));
+        drop(wtxn);
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            (
+                table_len(&rtxn, PREDICATES_TABLE),
+                table_len(&rtxn, STATEMENTS_TABLE),
+            ),
+            before
+        );
+    }
+
+    /// A space with an active schema admits a claim only on a predicate that
+    /// schema declares, and every declared `brain:` predicate; a schema whose
+    /// declarations were all dropped still refuses undeclared predicates.
+    #[test]
+    fn a_space_schema_refuses_undeclared_claim_predicates() {
+        use crate::space_schema::{
+            PredicateCardinality, PredicateDecl, QualifiedName, SpaceSchemaDecls, SpaceSchemaMode,
+        };
+        let (_dir, db, identity, namespace, _scope, evidence) = fixture();
+        let home_city = QualifiedName::new("facts:home_city").unwrap();
+        let declared = SpaceSchemaDecls::new(
+            Vec::new(),
+            vec![
+                PredicateDecl::new(home_city.clone(), PredicateCardinality::Single, true, None)
+                    .unwrap(),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        commit_schema(
+            &db,
+            identity,
+            namespace,
+            SpaceSchemaMode::Merge(declared),
+            1,
+        );
+
+        let likes = claim_with(
+            identity,
+            namespace,
+            evidence,
+            StatementObject::Value(brain_core::StatementValue::Text("tea".to_owned())),
+            writer(),
+        );
+        refused_as_undeclared(&db, &likes, "facts:likes");
+
+        let lisbon = attribute(identity, namespace, evidence, "lisbon", 10, writer_of(2, 7));
+        assert_eq!(
+            inserted(apply(&db, &lisbon, 2)).ending(),
+            &CellEnding::Admitted
+        );
+        let tone = reserved_claim(identity, namespace, evidence, "behavior_tone");
+        assert_eq!(
+            inserted(apply(&db, &tone, 3)).ending(),
+            &CellEnding::Admitted
+        );
+
+        let drop = SpaceSchemaMode::Drop {
+            qualified_names: vec![home_city],
+        };
+        commit_schema(&db, identity, namespace, drop, 2);
+        let berlin = attribute(identity, namespace, evidence, "berlin", 20, writer_of(2, 7));
+        refused_as_undeclared(&db, &berlin, "facts:home_city");
+    }
+
+    /// Applies `claim` and expects it refused with nothing written: no row,
+    /// no receipt and no predicate interned.
+    fn refused_untouched(
+        db: &crate::MetadataDb,
+        claim: &SpaceClaim,
+        expected: impl FnOnce(&SpaceClaimError) -> bool,
+    ) {
+        let before = {
+            let rtxn = db.read_txn().unwrap();
+            (
+                table_len(&rtxn, PREDICATES_TABLE),
+                table_len(&rtxn, STATEMENTS_TABLE),
+            )
+        };
+        let wtxn = db.write_txn().unwrap();
+        let Err(error) = apply_space_claim_in_txn(&wtxn, claim, Lsn(9)) else {
+            panic!("the claim was admitted");
+        };
+        assert!(expected(&error), "{error:?}");
+        drop(wtxn);
+        let rtxn = db.read_txn().unwrap();
+        assert_eq!(
+            (
+                table_len(&rtxn, PREDICATES_TABLE),
+                table_len(&rtxn, STATEMENTS_TABLE),
+            ),
+            before
+        );
+        assert!(
+            read_space_claim_receipt(&rtxn, claim.identity, claim.namespace, claim.request_id)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A claim on a tombstoned subject is refused as tombstoned, and one on a
+    /// merged subject as merged, naming the survivor, which still takes the
+    /// claim.
+    #[test]
+    fn a_tombstoned_or_merged_subject_is_refused() {
+        use crate::entity::merge::{merge_entity, MergeActor};
+        use crate::entity::ops::{entity_tombstone, EntityOpError};
+        let (_dir, db, identity, namespace, scope, evidence) = fixture();
+        let wtxn = db.write_txn().unwrap();
+        merge_entity(
+            &wtxn,
+            OBJECT,
+            SUBJECT,
+            0.9,
+            "the same person".to_owned(),
+            MergeActor::Space(scope.space_id_bytes),
+            60,
+            5,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        let likes = claim(
+            identity,
+            namespace,
+            vec![evidence],
+            RequestId::new(),
+            [7; 32],
+            StatementId::new(),
+        );
+        refused_untouched(&db, &likes, |error| {
+            matches!(
+                error,
+                SpaceClaimError::Statement(StatementOpError::EntityOp(EntityOpError::Merged {
+                    id,
+                    into,
+                })) if *id == SUBJECT && *into == OBJECT
+            )
+        });
+
+        let retired = EntityId::from_bytes([0x66; 16]);
+        let wtxn = db.write_txn().unwrap();
+        put_entity(&wtxn, scope, retired, "omar");
+        entity_tombstone(
+            &wtxn,
+            &crate::tables::entity_mention::fixture_entity_keys(),
+            retired,
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+        let on = |subject| {
+            SpaceClaim::new(
+                identity,
+                namespace,
+                RequestId::new(),
+                [8; 32],
+                StatementId::new(),
+                subject,
+                "facts".to_owned(),
+                "likes".to_owned(),
+                StatementKind::Fact,
+                StatementObject::Value(brain_core::StatementValue::Text("tea".to_owned())),
+                0.8,
+                vec![evidence],
+                10,
+                None,
+                ExtractorId::default(),
+                SessionId(4),
+                11,
+                1,
+                writer(),
+            )
+            .unwrap()
+        };
+        refused_untouched(&db, &on(retired), |error| {
+            matches!(
+                error,
+                SpaceClaimError::Statement(StatementOpError::EntityOp(
+                    EntityOpError::Tombstoned(id)
+                )) if *id == retired
+            )
+        });
+        assert_eq!(
+            inserted(apply(&db, &on(OBJECT), 2)).ending(),
+            &CellEnding::Admitted
+        );
+    }
+
+    /// A predicate the space schema declares with a kind admits claims of that
+    /// kind only; one declared without a kind admits every kind; dropping the
+    /// constraint by redeclaring the predicate admits the other kind.
+    #[test]
+    fn a_declared_kind_constrains_claims() {
+        use crate::space_schema::{
+            PredicateCardinality, PredicateDecl, QualifiedName, SpaceSchemaDecls, SpaceSchemaMode,
+        };
+        let (_dir, db, identity, namespace, _scope, evidence) = fixture();
+        let declare = |kind| {
+            SpaceSchemaMode::Merge(
+                SpaceSchemaDecls::new(
+                    Vec::new(),
+                    vec![PredicateDecl::new(
+                        QualifiedName::new("facts:home_city").unwrap(),
+                        PredicateCardinality::Multi,
+                        false,
+                        kind,
+                    )
+                    .unwrap()],
+                    Vec::new(),
+                )
+                .unwrap(),
+            )
+        };
+        commit_schema(
+            &db,
+            identity,
+            namespace,
+            declare(Some(StatementKind::Attribute)),
+            1,
+        );
+        let fact = claim_of_kind(
+            identity,
+            namespace,
+            evidence,
+            StatementKind::Fact,
+            "lisbon",
+            10,
+            writer_of(2, 7),
+        );
+        refused_untouched(&db, &fact, |error| {
+            matches!(
+                error,
+                SpaceClaimError::InvalidClaim(SpaceClaimInvalid::KindConstraint {
+                    predicate,
+                    declared: StatementKind::Attribute,
+                    claimed: StatementKind::Fact,
+                }) if predicate == "facts:home_city"
+            )
+        });
+        let attribute = attribute(identity, namespace, evidence, "porto", 10, writer_of(2, 7));
+        assert_eq!(
+            inserted(apply(&db, &attribute, 2)).ending(),
+            &CellEnding::Admitted
+        );
+
+        commit_schema(&db, identity, namespace, declare(None), 2);
+        assert_eq!(
+            inserted(apply(&db, &fact, 3)).ending(),
+            &CellEnding::Admitted
         );
     }
 }

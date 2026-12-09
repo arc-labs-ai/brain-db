@@ -288,7 +288,7 @@ Notes:
 - `from_lsn` resumes a previously-disconnected subscription (per-shard LSN).
 - `max_inflight` is per-subscription rate control. The server stops sending events after this many unacked.
 - `spaces` is also an authorization boundary, not just a filter dimension: the server requires it to resolve to exactly the caller's own effective space (the connection principal's space, or — with `act_as` present — the effective identity's space named by `act_as`). Subscribing across spaces is not supported.
-- `memory_ids` scopes the stream to specific memories — e.g. watching one write's async derivation as it happens. This is the mechanism behind the live write-progress pattern: `ENCODE` with `wait: ack`, then `SUBSCRIBE` with `filter.memory_ids: [that memory_id]`, to receive that write's `StageCompleted` events (§43.2) as `auto_edge`/`temporal_edge`/`extractor`/`hype` each complete. See [05. Operations](../05_operations/02_write_pipeline.md) §17e.
+- `memory_ids` scopes the stream to specific memories — e.g. watching one write's async derivation as it happens. This is the mechanism behind the live write-progress pattern: `ENCODE` with `wait: ack`, then `SUBSCRIBE` with `filter.memory_ids: [that memory_id]`, to receive that write's `StageCompleted` events (§43.2) as `auto_edge`/`temporal_edge`/`extractor` each complete. See [05. Operations](../05_operations/02_write_pipeline.md) §17e.
 - `act_as` follows the standard mechanism (§10a of [`04_handshake.md`](04_handshake.md)), with one structural note: `SUBSCRIBE`/`UNSUBSCRIBE`/`CANCEL_STREAM` dispatch through a code path separate from the normal `act_as`-aware dispatch, so the effective identity is resolved explicitly in that branch rather than inherited from the shared mechanism. With `act_as` absent, the subscription observes the connection's own identity.
 
 ### 8. UNSUBSCRIBE_REQ (0x31)
@@ -747,7 +747,6 @@ enum EncodeTraceStageStatus {
 struct EncodeStageArtifact {
     vector: Vec<f32>,
     record: Option<EncodeStageRecord>,
-    hype_questions: Vec<String>,
     keyword_fields: Vec<EncodeStageKeywordField>,
     graph: Option<EncodeStageGraph>,
 }
@@ -1067,7 +1066,6 @@ enum StageKind {
     AutoEdge = 0,      // `SimilarTo` edges derived from HNSW k-NN of the new memory
     TemporalEdge = 1,  // `FollowedBy` edges derived from session adjacency
     Extractor = 2,     // entities/statements/relations extracted via the three-tier pipeline
-    Hype = 3,          // write-time hypothetical questions generated, embedded, and indexed
 }
 
 #[repr(u8)]
@@ -1081,17 +1079,10 @@ enum StagePayload {
     AutoEdge(StageAutoEdgePayload),
     TemporalEdge(StageTemporalEdgePayload),
     Extractor(StageExtractorPayload),
-    Hype(StageHypePayload),
 }
 
 struct StageAutoEdgePayload { edges_written: u32 }
 struct StageTemporalEdgePayload { edges_written: u32 }
-
-struct StageHypePayload {
-    questions_written: u32,
-    cost_micro_usd: u64,                     // LLM cost; 0 on a cache hit
-    error_message: String,                   // why the stage failed; empty unless outcome = Failed
-}
 
 struct StageExtractorPayload {
     entity_count: u32,
@@ -1102,9 +1093,9 @@ struct StageExtractorPayload {
 }
 ```
 
-**`Empty` and `Failed` are different answers and MUST NOT be collapsed.** A stage that ran and found nothing to write (`Empty`, zero counts) and a stage that could not run at all (`Failed`, also zero counts) produce identical counters, and the difference is the whole story: the first is a property of the memory's content, the second is a broken or unconfigured deployment. `stage_outcome` carries the distinction and `error_message` carries the reason — this is how a client sees that HyPE was skipped because the namespace has no registered LLM credential (see [`07_error_handling.md`](07_error_handling.md) §3.9) rather than because the text yielded no questions.
+**`Empty` and `Failed` are different answers and MUST NOT be collapsed.** A stage that ran and found nothing to write (`Empty`, zero counts) and a stage that could not run at all (`Failed`, also zero counts) produce identical counters, and the difference is the whole story: the first is a property of the memory's content, the second is a broken or unconfigured deployment. `stage_outcome` carries the distinction and `error_message` carries the reason — this is how a client sees that extraction was skipped because the namespace's LLM credential could not be resolved (see [`07_error_handling.md`](07_error_handling.md) §3.9) rather than because the text yielded nothing.
 
-A write triggers at most one `StageCompleted` event per `StageKind` — up to four per `ENCODE` (`AutoEdge`, `TemporalEdge`, `Extractor`, `Hype`), matching the `pending_stages` list on the `ENCODE_RESP` — published by the background worker that owns that stage as soon as it commits, in whatever order the workers actually finish (they are independent; a subscriber MUST NOT assume a fixed sequence). This is the live counterpart to the `EncodeTrace` returned by `ENCODE(wait: derived)` (see [05. Operations](../05_operations/02_write_pipeline.md) §17): `wait: derived` blocks for the same events and returns one populated snapshot afterward, while a `memory_ids`-scoped SUBSCRIBE (§7) surfaces each one live as it happens, without blocking the write. See §17e there for the recommended pattern combining `wait: ack` with a scoped SUBSCRIBE.
+A write triggers at most one `StageCompleted` event per `StageKind` — up to three per `ENCODE` (`AutoEdge`, `TemporalEdge`, `Extractor`), matching the `pending_stages` list on the `ENCODE_RESP` — published by the background worker that owns that stage as soon as it commits, in whatever order the workers actually finish (they are independent; a subscriber MUST NOT assume a fixed sequence). This is the live counterpart to the `EncodeTrace` returned by `ENCODE(wait: derived)` (see [05. Operations](../05_operations/02_write_pipeline.md) §17): `wait: derived` blocks for the same events and returns one populated snapshot afterward, while a `memory_ids`-scoped SUBSCRIBE (§7) surfaces each one live as it happens, without blocking the write. See §17e there for the recommended pattern combining `wait: ack` with a scoped SUBSCRIBE.
 
 #### 43.3 Edge-change events
 

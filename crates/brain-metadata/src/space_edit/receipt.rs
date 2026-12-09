@@ -3,7 +3,8 @@
 //! Key: `namespace u32 | space id (16) | request id (16)`, so a space's
 //! receipts are one contiguous range.
 //! Value: `TAG | identity (48) | namespace u32 |
-//! request id (16) | digest (32) | lsn u64 | operation u8 | answer`.
+//! request id (16) | digest (32) | lsn u64 | at_unix_nanos u64 |
+//! operation u8 | answer`.
 
 use brain_core::{NamespaceId, RequestId, SpaceId};
 use brain_storage::wal::Lsn;
@@ -17,7 +18,7 @@ const RECEIPTS: TableDefinition<[u8; KEY_LEN], &[u8]> =
     TableDefinition::new("__space_edit_receipts");
 const KEY_LEN: usize = 4 + 16 + 16;
 const TAG: [u8; 4] = *b"BEDT";
-const HEADER_LEN: usize = 4 + 48 + 4 + 16 + 32 + 8 + 1;
+const HEADER_LEN: usize = 4 + 48 + 4 + 16 + 32 + 8 + 8 + 1;
 /// The longest stored answer: an entity merge.
 const ANSWER_MAX_LEN: usize = 1 + 3 * 16 + 3 * 4;
 
@@ -29,6 +30,7 @@ pub struct SpaceEditReceipt {
     request_id: RequestId,
     request_digest: [u8; 32],
     lsn: Lsn,
+    at_unix_nanos: u64,
     kind: SpaceEditKind,
     answer: SpaceEditAnswer,
 }
@@ -54,6 +56,11 @@ impl SpaceEditReceipt {
     #[must_use]
     pub fn lsn(&self) -> Lsn {
         self.lsn
+    }
+    /// The instant the edit that first committed was stamped with.
+    #[must_use]
+    pub fn at_unix_nanos(&self) -> u64 {
+        self.at_unix_nanos
     }
     #[must_use]
     pub fn kind(&self) -> SpaceEditKind {
@@ -86,12 +93,12 @@ pub fn materialize_space_edit_receipts(txn: &WriteTransaction) -> Result<(), red
     Ok(())
 }
 
-/// The stored answer when `edit`'s request id is already on record with the
+/// The stored receipt when `edit`'s request id is already on record with the
 /// same digest and operation; any other content under that id is corruption.
-pub fn repeat_answer(
+pub fn repeat_of(
     txn: &WriteTransaction,
     edit: &SpaceEdit,
-) -> Result<Option<SpaceEditAnswer>, SpaceEditError> {
+) -> Result<Option<SpaceEditReceipt>, SpaceEditError> {
     let origin = &edit.origin;
     let table = txn.open_table(RECEIPTS)?;
     let Some(row) = table.get(key(
@@ -111,10 +118,11 @@ pub fn repeat_answer(
     if receipt.request_digest != origin.request_digest || receipt.kind != edit.op.kind() {
         return Err(SpaceEditCorruption::ConflictingRepeat.into());
     }
-    Ok(Some(receipt.answer))
+    Ok(Some(receipt))
 }
 
-/// Records that `edit` committed at `lsn` with `answer`.
+/// Records that `edit` committed at `lsn` with `answer`, stamped with the
+/// edit's own instant.
 pub fn write(
     txn: &WriteTransaction,
     edit: &SpaceEdit,
@@ -131,6 +139,7 @@ pub fn write(
     bytes.extend_from_slice(&<[u8; 16]>::from(origin.request_id));
     bytes.extend_from_slice(&origin.request_digest);
     bytes.extend_from_slice(&lsn.raw().to_be_bytes());
+    bytes.extend_from_slice(&origin.at_unix_nanos.to_be_bytes());
     bytes.push(edit.op.kind().as_u8());
     answer::encode(answer, &mut bytes);
     let mut table = txn.open_table(RECEIPTS)?;
@@ -186,7 +195,9 @@ fn decode(
     let lsn = Lsn(u64::from_be_bytes(
         field(104..112).try_into().expect("fixed receipt range"),
     ));
-    let kind = SpaceEditKind::from_u8(header[112]).ok_or(encoding)?;
+    let at_unix_nanos =
+        u64::from_be_bytes(field(112..120).try_into().expect("fixed receipt range"));
+    let kind = SpaceEditKind::from_u8(header[120]).ok_or(encoding)?;
     let answer = answer::decode(body).ok_or(encoding)?;
     if lsn.raw() == 0 || request_digest == [0; 32] || !answers(kind, &answer) {
         return Err(encoding.into());
@@ -197,6 +208,7 @@ fn decode(
         request_id,
         request_digest,
         lsn,
+        at_unix_nanos,
         kind,
         answer,
     })

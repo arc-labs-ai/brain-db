@@ -28,22 +28,28 @@ use brain_protocol::StatementCreateResponse;
 use brain_storage::layout::SpacePaths;
 use brain_storage::wal::{Lsn, WalRecord};
 use brain_storage::{SpaceGenerationPaths, SpaceIdentity};
+use brain_workers::workers::space_consolidation::ConsolidationApplied;
 use brain_workers::workers::SpaceDerivationTarget;
 
 use super::admin::{PendingRequeue, PendingRestore, RequeueWrite, RestoreWrite};
 use super::backlog::SpaceDerivationBacklog;
+use super::consolidation::{ConsolidationWrite, PendingConsolidation};
 use super::custody::NamespaceCustody;
 use super::derivation::{
     BatchAnswer, ClaimWrite, DerivationBatch, GraphWrite, HintClear, PendingClaim,
     PendingDerivations, PendingGraph,
 };
 use super::derived_index::{EntityVectorsWrite, LinkWrite, PendingEntityVectors, PendingLinks};
+use super::edit::{EditWrite, PendingEdit};
 use super::encode::{ContentHitWrite, EncodeWrite, PendingEncode};
+use super::erasure::{PendingSubjectErase, SpaceSubjectErasure, SubjectEraseWrite};
 use super::errors::{owner_faulted, unavailable};
 use super::now_unix_nanos;
 use super::registry::{
     HintObservation, LaneWork, PublishedRead, SlotKey, SlotRead, SpaceWorkHints,
 };
+use super::schema::{PendingSchema, SchemaWrite};
+use super::session::{PendingSessionForget, SessionForgetBatch, SessionForgetWrite};
 use super::transaction::{PendingTransaction, SettledTransaction, SingleWrite, TransactionWrite};
 use super::usage::{PendingUsage, UsageWrite};
 use super::SpaceRequeueOutcome;
@@ -86,6 +92,8 @@ pub enum SlotWrite {
     Claim(ClaimWrite, LaneReply<StatementCreateResponse>),
     /// ENTITY_CREATE or RELATION_CREATE: a one-member derivation record.
     Graph(GraphWrite, LaneReply<ResponseBody>),
+    /// A claim correction: one edit record.
+    Edit(EditWrite, LaneReply<ResponseBody>),
     /// An extractor batch: one derivation record of up to 16 members.
     Derivations(DerivationBatch, LaneReply<BatchAnswer>),
     /// The derivation hint's clear, decided on the queue as the writer sees
@@ -93,14 +101,24 @@ pub enum SlotWrite {
     ClearHint(HintClear, LaneReply<bool>),
     /// MEMORY_FEEDBACK: one usage record counting the caller's verdicts.
     Usage(UsageWrite, LaneReply<MemoryFeedbackResponse>),
+    /// SCHEMA_UPLOAD, SCHEMA_REPLACE or SCHEMA_DROP at `scope = space`: one
+    /// schema record creating the space's next schema version.
+    Schema(SchemaWrite, LaneReply<ResponseBody>),
     /// An operator restore of a soft-forgotten memory.
     Restore(RestoreWrite, LaneReply<AdminRestoreOutcome>),
+    /// An erasure of one subject from the generation.
+    SubjectErase(SubjectEraseWrite, LaneReply<SpaceSubjectErasure>),
     /// An operator requeue of memories for derivation.
     Requeue(RequeueWrite, LaneReply<SpaceRequeueOutcome>),
+    /// One batch of a SESSION_DELETE: a session FORGET of up to 1000 memories.
+    SessionForget(SessionForgetWrite, LaneReply<SessionForgetBatch>),
     /// A planned link batch: one record of similarity and temporal edges.
     Links(LinkWrite, LaneReply<SpaceLinkApplied>),
     /// A batch of entity vectors: one record of sealed vectors.
     EntityVectors(EntityVectorsWrite, LaneReply<SpaceEntityVectorsApplied>),
+    /// One consolidation step: one record of at most one consolidated memory
+    /// and the memories that leave the consolidation queue.
+    Consolidation(ConsolidationWrite, LaneReply<ConsolidationApplied>),
 }
 
 impl SlotJob for EncodeWrite {
@@ -151,6 +169,14 @@ impl SlotJob for GraphWrite {
     }
 }
 
+impl SlotJob for EditWrite {
+    type Output = ResponseBody;
+
+    fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
+        SlotWrite::Edit(self, reply)
+    }
+}
+
 impl SlotJob for DerivationBatch {
     type Output = BatchAnswer;
 
@@ -175,6 +201,14 @@ impl SlotJob for UsageWrite {
     }
 }
 
+impl SlotJob for SchemaWrite {
+    type Output = ResponseBody;
+
+    fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
+        SlotWrite::Schema(self, reply)
+    }
+}
+
 impl SlotJob for RestoreWrite {
     type Output = AdminRestoreOutcome;
 
@@ -188,6 +222,14 @@ impl SlotJob for RequeueWrite {
 
     fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
         SlotWrite::Requeue(self, reply)
+    }
+}
+
+impl SlotJob for SessionForgetWrite {
+    type Output = SessionForgetBatch;
+
+    fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
+        SlotWrite::SessionForget(self, reply)
     }
 }
 
@@ -217,13 +259,18 @@ impl LaneWork for SlotWrite {
             Self::Single(_, reply) => reply.send(Err(refusal)),
             Self::Claim(_, reply) => reply.send(Err(refusal)),
             Self::Graph(_, reply) => reply.send(Err(refusal)),
+            Self::Edit(_, reply) => reply.send(Err(refusal)),
             Self::Derivations(_, reply) => reply.send(Err(refusal)),
             Self::ClearHint(_, reply) => reply.send(Err(refusal)),
             Self::Usage(_, reply) => reply.send(Err(refusal)),
+            Self::Schema(_, reply) => reply.send(Err(refusal)),
             Self::Restore(_, reply) => reply.send(Err(refusal)),
+            Self::SubjectErase(_, reply) => reply.send(Err(refusal)),
             Self::Requeue(_, reply) => reply.send(Err(refusal)),
+            Self::SessionForget(_, reply) => reply.send(Err(refusal)),
             Self::Links(_, reply) => reply.send(Err(refusal)),
             Self::EntityVectors(_, reply) => reply.send(Err(refusal)),
+            Self::Consolidation(_, reply) => reply.send(Err(refusal)),
         }
     }
 }
@@ -363,6 +410,12 @@ impl<'s> LaneCtx<'s> {
     /// the derivation that queues them reaches the WAL.
     pub fn mark_entity_vectors(&mut self) -> Result<(), OpError> {
         self.mark(SpaceWork::EntityVectors)
+    }
+
+    /// Mark this space as holding memories queued for consolidation,
+    /// durably, before the link record that can queue them reaches the WAL.
+    pub fn mark_consolidation(&mut self) -> Result<(), OpError> {
+        self.mark(SpaceWork::Consolidation)
     }
 
     fn mark(&mut self, kind: SpaceWork) -> Result<(), OpError> {
@@ -522,19 +575,29 @@ enum Reply {
         Result<StatementCreateResponse, OpError>,
     ),
     Graph(LaneReply<ResponseBody>, Result<Box<ResponseBody>, OpError>),
+    Edit(LaneReply<ResponseBody>, Result<Box<ResponseBody>, OpError>),
     Derivations(LaneReply<BatchAnswer>, Result<BatchAnswer, OpError>),
     ClearHint(LaneReply<bool>, Result<bool, OpError>),
     Usage(
         LaneReply<MemoryFeedbackResponse>,
         Result<MemoryFeedbackResponse, OpError>,
     ),
+    Schema(LaneReply<ResponseBody>, Result<Box<ResponseBody>, OpError>),
     Restore(
         LaneReply<AdminRestoreOutcome>,
         Result<AdminRestoreOutcome, OpError>,
     ),
+    SubjectErase(
+        LaneReply<SpaceSubjectErasure>,
+        Result<SpaceSubjectErasure, OpError>,
+    ),
     Requeue(
         LaneReply<SpaceRequeueOutcome>,
         Result<SpaceRequeueOutcome, OpError>,
+    ),
+    SessionForget(
+        LaneReply<SessionForgetBatch>,
+        Result<SessionForgetBatch, OpError>,
     ),
     Links(
         LaneReply<SpaceLinkApplied>,
@@ -543,6 +606,10 @@ enum Reply {
     EntityVectors(
         LaneReply<SpaceEntityVectorsApplied>,
         Result<SpaceEntityVectorsApplied, OpError>,
+    ),
+    Consolidation(
+        LaneReply<ConsolidationApplied>,
+        Result<ConsolidationApplied, OpError>,
     ),
 }
 
@@ -555,13 +622,18 @@ impl Answer {
             Reply::Single(reply, result) => reply.send(result.map(|body| *body)),
             Reply::Claim(reply, result) => reply.send(result),
             Reply::Graph(reply, result) => reply.send(result.map(|body| *body)),
+            Reply::Edit(reply, result) => reply.send(result.map(|body| *body)),
             Reply::Derivations(reply, result) => reply.send(result),
             Reply::ClearHint(reply, result) => reply.send(result),
             Reply::Usage(reply, result) => reply.send(result),
+            Reply::Schema(reply, result) => reply.send(result.map(|body| *body)),
             Reply::Restore(reply, result) => reply.send(result),
+            Reply::SubjectErase(reply, result) => reply.send(result),
             Reply::Requeue(reply, result) => reply.send(result),
+            Reply::SessionForget(reply, result) => reply.send(result),
             Reply::Links(reply, result) => reply.send(result),
             Reply::EntityVectors(reply, result) => reply.send(result),
+            Reply::Consolidation(reply, result) => reply.send(result),
         }
     }
 }
@@ -587,15 +659,20 @@ pub enum PendingWrite {
     Single(Box<PendingTransaction>, LaneReply<ResponseBody>),
     Claim(Box<PendingClaim>, LaneReply<StatementCreateResponse>),
     Graph(PendingGraph, LaneReply<ResponseBody>),
+    Edit(Box<PendingEdit>, LaneReply<ResponseBody>),
     Derivations(PendingDerivations, LaneReply<BatchAnswer>),
     Usage(Box<PendingUsage>, LaneReply<MemoryFeedbackResponse>),
+    Schema(Box<PendingSchema>, LaneReply<ResponseBody>),
     Restore(Box<PendingRestore>, LaneReply<AdminRestoreOutcome>),
+    SubjectErase(Box<PendingSubjectErase>, LaneReply<SpaceSubjectErasure>),
     Requeue(Box<PendingRequeue>, LaneReply<SpaceRequeueOutcome>),
+    SessionForget(Box<PendingSessionForget>, LaneReply<SessionForgetBatch>),
     Links(Box<PendingLinks>, LaneReply<SpaceLinkApplied>),
     EntityVectors(
         Box<PendingEntityVectors>,
         LaneReply<SpaceEntityVectorsApplied>,
     ),
+    Consolidation(Box<PendingConsolidation>, LaneReply<ConsolidationApplied>),
 }
 
 /// A finished write: its effect on the space and its caller's answer.
@@ -647,6 +724,12 @@ pub fn stage(ctx: &mut LaneCtx<'_>, write: SlotWrite) -> Staged {
             |reply, result| Reply::Graph(reply, result.map(Box::new)),
             PendingWrite::Graph,
         ),
+        SlotWrite::Edit(job, reply) => attach(
+            job.stage(ctx),
+            reply,
+            |reply, result| Reply::Edit(reply, result.map(Box::new)),
+            |pending, reply| PendingWrite::Edit(Box::new(pending), reply),
+        ),
         SlotWrite::Derivations(job, reply) => attach(
             job.stage(ctx),
             reply,
@@ -664,16 +747,34 @@ pub fn stage(ctx: &mut LaneCtx<'_>, write: SlotWrite) -> Staged {
                 PendingWrite::Usage(Box::new(pending), reply)
             })
         }
+        SlotWrite::Schema(job, reply) => attach(
+            job.stage(ctx),
+            reply,
+            |reply, result| Reply::Schema(reply, result.map(Box::new)),
+            |pending, reply| PendingWrite::Schema(Box::new(pending), reply),
+        ),
         SlotWrite::Restore(job, reply) => {
             attach(job.stage(ctx), reply, Reply::Restore, |pending, reply| {
                 PendingWrite::Restore(Box::new(pending), reply)
             })
         }
+        SlotWrite::SubjectErase(job, reply) => attach(
+            job.stage(ctx),
+            reply,
+            Reply::SubjectErase,
+            |pending, reply| PendingWrite::SubjectErase(Box::new(pending), reply),
+        ),
         SlotWrite::Requeue(job, reply) => {
             attach(job.stage(ctx), reply, Reply::Requeue, |pending, reply| {
                 PendingWrite::Requeue(Box::new(pending), reply)
             })
         }
+        SlotWrite::SessionForget(job, reply) => attach(
+            job.stage(ctx),
+            reply,
+            Reply::SessionForget,
+            |pending, reply| PendingWrite::SessionForget(Box::new(pending), reply),
+        ),
         SlotWrite::Links(job, reply) => {
             attach(job.stage(ctx), reply, Reply::Links, |pending, reply| {
                 PendingWrite::Links(Box::new(pending), reply)
@@ -684,6 +785,12 @@ pub fn stage(ctx: &mut LaneCtx<'_>, write: SlotWrite) -> Staged {
             reply,
             Reply::EntityVectors,
             |pending, reply| PendingWrite::EntityVectors(Box::new(pending), reply),
+        ),
+        SlotWrite::Consolidation(job, reply) => attach(
+            job.stage(ctx),
+            reply,
+            Reply::Consolidation,
+            |pending, reply| PendingWrite::Consolidation(Box::new(pending), reply),
         ),
     }
 }
@@ -742,6 +849,13 @@ pub fn finish(
                 answer: Answer(Reply::Graph(reply, result.map(Box::new))),
             }
         }
+        PendingWrite::Edit(pending, reply) => {
+            let (effect, result) = pending.finish(ctx, outcome);
+            Finished {
+                effect,
+                answer: Answer(Reply::Edit(reply, result.map(Box::new))),
+            }
+        }
         PendingWrite::Derivations(pending, reply) => {
             let (effect, result) = pending.finish(ctx, outcome);
             Finished {
@@ -756,6 +870,13 @@ pub fn finish(
                 answer: Answer(Reply::Usage(reply, result)),
             }
         }
+        PendingWrite::Schema(pending, reply) => {
+            let (effect, result) = pending.finish(ctx, outcome);
+            Finished {
+                effect,
+                answer: Answer(Reply::Schema(reply, result.map(Box::new))),
+            }
+        }
         PendingWrite::Restore(pending, reply) => {
             let (effect, result) = pending.finish(ctx, outcome);
             Finished {
@@ -763,11 +884,25 @@ pub fn finish(
                 answer: Answer(Reply::Restore(reply, result)),
             }
         }
+        PendingWrite::SubjectErase(pending, reply) => {
+            let (effect, result) = pending.finish(ctx, outcome);
+            Finished {
+                effect,
+                answer: Answer(Reply::SubjectErase(reply, result)),
+            }
+        }
         PendingWrite::Requeue(pending, reply) => {
             let (effect, result) = pending.finish(ctx, outcome);
             Finished {
                 effect,
                 answer: Answer(Reply::Requeue(reply, result)),
+            }
+        }
+        PendingWrite::SessionForget(pending, reply) => {
+            let (effect, result) = pending.finish(ctx, outcome);
+            Finished {
+                effect,
+                answer: Answer(Reply::SessionForget(reply, result)),
             }
         }
         PendingWrite::Links(pending, reply) => {
@@ -782,6 +917,13 @@ pub fn finish(
             Finished {
                 effect,
                 answer: Answer(Reply::EntityVectors(reply, result)),
+            }
+        }
+        PendingWrite::Consolidation(pending, reply) => {
+            let (effect, result) = pending.finish(ctx, outcome);
+            Finished {
+                effect,
+                answer: Answer(Reply::Consolidation(reply, result)),
             }
         }
     }

@@ -3,15 +3,13 @@
 //! A memory's write produces derived artifacts across several stages — the
 //! embedding vector (sync), the stored metadata row (sync), the typed-graph
 //! rows (async extractor), the derived `SimilarTo` / `FollowedBy` edges
-//! (async auto_edge / temporal_edge), the analyzed lexical terms (async
-//! text-indexer), and the hypothetical questions (async HyPE). Only the
-//! vector's *embedding* and the graph/edge *rows* survive in their native
-//! tables; the analyzed terms and the HyPE question text are otherwise
-//! discarded once indexed/embedded. This module keeps a friendly,
-//! denormalized copy of that set in one redb table (`MEMORY_ARTIFACTS`,
-//! value = JSON of [`EncodeStageArtifact`]) so `MEMORY_INSPECT` can show any
-//! memory's full write story later, not just the one just written via the
-//! live ENCODE trace.
+//! (async auto_edge / temporal_edge), and the analyzed lexical terms (async
+//! text-indexer). Only the vector's *embedding* and the graph/edge *rows*
+//! survive in their native tables; the analyzed terms are otherwise discarded
+//! once indexed. This module keeps a friendly, denormalized copy of that set
+//! in one redb table (`MEMORY_ARTIFACTS`, value = JSON of
+//! [`EncodeStageArtifact`]) so `MEMORY_INSPECT` can show any memory's full
+//! write story later, not just the one just written via the live ENCODE trace.
 //!
 //! ## The embedding is not in the bundle
 //!
@@ -26,8 +24,7 @@
 //!   piggybacked on the memory-row write so it costs no extra transaction on
 //!   the ack path.
 //! - **async** (background workers, off the ack path): the extractor merges
-//!   the graph, `auto_edge` / `temporal_edge` merge the derived edges, HyPE
-//!   merges the generated questions.
+//!   the graph, `auto_edge` / `temporal_edge` merge the derived edges.
 //!
 //! Every async producer uses [`merge_memory_artifact`] — a read-modify-write
 //! inside a single redb write txn. redb's exclusive write lock serializes
@@ -125,7 +122,7 @@ impl RedbFault for ArtifactError {
 
 /// Edge kinds the extractor stage owns. It always recomputes the *full*
 /// current committed entity/statement/relation graph on every call (via
-/// [`crate::handlers::graph_enrichment::fetch_enrichment_for`]), so its merge fully
+/// [`crate::graph_enrichment::fetch_enrichment_for`]), so its merge fully
 /// replaces edges of these kinds — but must leave edges of every other kind
 /// (the `auto_edge` / `temporal_edge` derived edges, which share the same
 /// bundle field) untouched.
@@ -193,7 +190,7 @@ pub fn delete_memory_artifact(
 }
 
 /// Store the record and analyzed keyword terms in the memory's artifact bundle.
-/// Commits with its memory row; background producers merge graph and HyPE later.
+/// Commits with its memory row; background producers merge the graph later.
 pub fn put_sync_artifact(
     wtxn: &WriteTransaction,
     keys: Option<&dyn SubjectDataKeys>,
@@ -254,34 +251,6 @@ pub fn analyze_memory_keywords(text: &str) -> Vec<EncodeStageKeywordField> {
     }]
 }
 
-/// Merge the generated hypothetical questions produced by the HyPE worker.
-/// Opens its own write txn (HyPE runs off the ack path).
-pub fn merge_hype_questions(
-    metadata: &MetadataDb,
-    memory_id: MemoryId,
-    questions: Vec<String>,
-) -> Result<(), ArtifactError> {
-    let wtxn = metadata
-        .write_txn()
-        .map_err(|source| ArtifactError::Transaction {
-            context: "hype merge write_txn",
-            source,
-        })?;
-    merge_memory_artifact(
-        &wtxn,
-        metadata.subject_keys(),
-        memory_id.to_be_bytes(),
-        |bundle| {
-            bundle.hype_questions = questions;
-        },
-    )?;
-    wtxn.commit().map_err(|source| ArtifactError::Commit {
-        context: "hype merge commit",
-        source,
-    })?;
-    Ok(())
-}
-
 /// Assemble the typed-graph portion of the bundle by reading back the
 /// committed graph for `memory_id`, then merge it in. Called by the extractor
 /// worker **after** its graph commit, so the read sees the entities /
@@ -315,14 +284,9 @@ pub fn merge_graph_from_committed(
         let keys = metadata
             .entity_keys()
             .map_err(|e| ArtifactError::Enrichment(e.to_string()))?;
-        let enr = crate::handlers::graph_enrichment::fetch_enrichment_for(
-            &[memory_id],
-            scope,
-            None,
-            &rtxn,
-            keys,
-        )
-        .map_err(|e| ArtifactError::Enrichment(e.to_string()))?;
+        let enr =
+            crate::graph_enrichment::fetch_enrichment_for(&[memory_id], scope, None, &rtxn, keys)
+                .map_err(|e| ArtifactError::Enrichment(e.to_string()))?;
         enrichment_to_graph_counted(enr.into_iter().next())
     };
 
@@ -527,7 +491,7 @@ fn memory_text_preview(text: &str) -> String {
 }
 
 /// Read a memory's durable write-artifact bundle, if one exists. Used by the
-/// traced ENCODE path to fold the durable keyword terms + HyPE questions + the
+/// traced ENCODE path to fold the durable keyword terms + the
 /// settled graph back into the live trace, so `trace = true` returns the same
 /// complete picture `MEMORY_INSPECT` would (at the cost of waiting for the
 /// async producers — the caller polls this until the bundle is complete).
@@ -613,32 +577,6 @@ fn memory_scope(
             brain_metadata::RowScope::from_bytes(m.namespace_id, m.space_id_bytes)
         });
     Ok(scope)
-}
-
-/// Deterministic synthetic node id for a literal-object statement edge:
-/// `blake3("encode_graph_literal:" || source_entity_id || predicate ||
-/// literal_text)` truncated to the leading 16 bytes. The same fact —
-/// same subject, predicate, and literal text — always hashes to the same
-/// id, so inspecting the same write's graph twice (or the same literal
-/// value appearing on more than one statement in one write) converges on
-/// one node rather than minting a fresh one each time.
-///
-/// Shared by both graph renderers — the live ENCODE trace
-/// (`encode_artifacts_to_graph`) and the durable bundle
-/// ([`enrichment_to_graph`]) — so one fact carries one literal node id no
-/// matter which path surfaced it.
-pub(crate) fn literal_node_id(source: &[u8; 16], predicate: &str, literal_text: &str) -> [u8; 16] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"encode_graph_literal:");
-    hasher.update(source);
-    hasher.update(b"\0");
-    hasher.update(predicate.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(literal_text.as_bytes());
-    let digest = hasher.finalize();
-    let mut id = [0u8; 16];
-    id.copy_from_slice(&digest.as_bytes()[..16]);
-    id
 }
 
 /// Convert one memory's [`GraphEnrichment`](brain_protocol::envelope::response::GraphEnrichment)
@@ -767,7 +705,7 @@ fn enrichment_to_graph_counted(
                     unresolved += 1;
                     continue;
                 };
-                let lit_id = literal_node_id(&source, &s.predicate, label);
+                let lit_id = crate::graph_literal::literal_node_id(&source, &s.predicate, label);
                 if seen_literals.insert(lit_id) {
                     nodes.push(EncodeGraphNode {
                         id: lit_id,
@@ -966,7 +904,10 @@ mod tests {
         };
         let wtxn = db.write_txn().unwrap();
         let err = merge_memory_artifact(&wtxn, Some(&erased_keys), id, |b| {
-            b.hype_questions = vec!["this must not land".into()];
+            b.keyword_fields = vec![EncodeStageKeywordField {
+                field: "memory_text".into(),
+                terms: vec!["this must not land".into()],
+            }];
         })
         .expect_err("a bundle that will not open must refuse the merge");
         assert!(
@@ -1083,14 +1024,17 @@ mod tests {
 
         let wtxn = db.write_txn().unwrap();
         merge_memory_artifact(&wtxn, Some(&fixture_keys()), id, |bundle| {
-            bundle.hype_questions = vec!["who?".to_string()];
+            bundle.keyword_fields = vec![EncodeStageKeywordField {
+                field: "memory_text".into(),
+                terms: vec!["who".into()],
+            }];
         })
         .unwrap();
         wtxn.commit().unwrap();
 
         let b = read_bundle(&db, id).expect("bundle present");
         assert!(b.record.is_some(), "sync record survived the merge");
-        assert_eq!(b.hype_questions, vec!["who?".to_string()]);
+        assert_eq!(b.keyword_fields[0].terms, vec!["who".to_string()]);
     }
 
     #[test]
@@ -1804,17 +1748,20 @@ mod tests {
         wtxn.commit().unwrap();
         assert_eq!(read_bundle(&db, id).unwrap().graph.unwrap().edges.len(), 1);
 
-        // Any later write — here one that only sets HyPE — repairs it.
+        // Any later write — here one that only sets keyword terms — repairs it.
         let wtxn = db.write_txn().unwrap();
         merge_memory_artifact(&wtxn, Some(&fixture_keys()), id, |b| {
-            b.hype_questions = vec!["what does A do?".into()];
+            b.keyword_fields = vec![EncodeStageKeywordField {
+                field: "memory_text".into(),
+                terms: vec!["a".into()],
+            }];
         })
         .unwrap();
         wtxn.commit().unwrap();
 
         let after = read_bundle(&db, id).unwrap();
         assert!(after.graph.unwrap().edges.is_empty(), "stale edge pruned");
-        assert_eq!(after.hype_questions.len(), 1, "the actual write landed");
+        assert_eq!(after.keyword_fields.len(), 1, "the actual write landed");
     }
 
     #[test]
@@ -1824,7 +1771,10 @@ mod tests {
         let wtxn = db.write_txn().unwrap();
         seed_sealed_row(&wtxn, id);
         merge_memory_artifact(&wtxn, Some(&fixture_keys()), id, |b| {
-            b.hype_questions = vec!["q".into()];
+            b.keyword_fields = vec![EncodeStageKeywordField {
+                field: "memory_text".into(),
+                terms: vec!["q".into()],
+            }];
         })
         .unwrap();
         wtxn.commit().unwrap();

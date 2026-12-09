@@ -93,7 +93,7 @@ mod tests_req {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MaterializeProceduralResponse {
     pub system_block: String,
-    #[serde(with = "crate::codec::cbor::vec_byte_array16")]
+    #[serde(with = "crate::cbor::vec_byte_array16")]
     pub statement_ids: Vec<WireUuid>,
     pub total_candidates: u32,
     pub trimmed_by_budget: bool,

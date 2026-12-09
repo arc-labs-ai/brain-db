@@ -14,7 +14,6 @@ use brain_ops::write::Phase;
 use brain_ops::write::SpaceEncodeIntent;
 use brain_ops::writer::{wal_map::space_encode_to_wal_payload, WalSinkError};
 use brain_ops::{OpError, OpsContext, RealWriterHandle, RequestCaller};
-use brain_planner::executor::context::NamespaceStores;
 use brain_planner::executor::ResidentSpaceRead;
 use brain_planner::executor::ResidentSpaceUse;
 use brain_protocol::{EncodeRequest, EncodeResponse, WaitMode};
@@ -249,19 +248,12 @@ impl SpaceOperations {
         let authenticated_namespace = key.namespace();
         require_encode_actor(&caller, authenticated_namespace, namespace, subject, tier)?;
         let read = self.transaction_encode_read(key, identity).await?;
-        let schema_name = caller.namespace.clone();
         let authority_for_preflight = authority.clone();
         let store = Arc::clone(&ctx.txn_store);
-        let stores = self.stores.clone();
         let preflight_read = read.clone();
         let (replay, has_active_schema) = glommio::executor()
             .spawn_blocking(move || {
-                let has_active_schema = schema_presence(
-                    &stores,
-                    preflight_read.records(),
-                    authenticated_namespace,
-                    &schema_name,
-                );
+                let has_active_schema = schema_presence(preflight_read.records());
                 let replay = store.scoped_encode_replay(
                     txn_id,
                     &authority_for_preflight,
@@ -531,8 +523,7 @@ fn probe(
     {
         return Ok(Probe::Receipt(receipt));
     }
-    let has_active_schema =
-        schema_presence(ctx.stores(), ctx.reader(), namespace, &caller.namespace);
+    let has_active_schema = schema_presence(ctx.reader());
     if let Some(query) = facts.query {
         if let Some(receipt) = bind_content(ctx, &query.with_schema(has_active_schema))? {
             return Ok(Probe::Receipt(receipt));
@@ -650,38 +641,21 @@ fn stage_intent(
     })
 }
 
-/// Whether the namespace declares a schema for `name`: the generation's own
-/// declaration first, then the namespace control store's. An unresolved
-/// lookup reads as no schema.
-fn schema_presence(
-    stores: &NamespaceStores,
-    operation: &ResidentSpaceRead,
-    namespace: NamespaceId,
-    name: &str,
-) -> bool {
-    let lookup = || -> Result<bool, String> {
-        if let Some(present) = operation
-            .declared_schema(name)
-            .map_err(|error| error.to_string())?
-        {
-            return Ok(present);
-        }
-        let control = stores.get(namespace).map_err(|error| error.to_string())?;
-        let txn = control.read_txn().map_err(|error| error.to_string())?;
-        Ok(brain_metadata::schema::declared::declared_vocabulary_exact(
-            &txn,
-            brain_metadata::DeclScope::base(name),
-        )
-        .map_err(|error| error.to_string())?
-        .is_some_and(|schema| !schema.is_empty()))
-    };
-    match lookup() {
-        Ok(present) => present,
-        Err(error) => {
-            tracing::warn!(namespace_id = namespace.raw(), error = %error, "schema presence unresolved for space ENCODE");
-            false
-        }
-    }
+/// Whether the space declares a schema with at least one declaration. An
+/// unresolved read counts as no schema.
+fn schema_presence(operation: &ResidentSpaceRead) -> bool {
+    let presence = operation.with_scoped_snapshot(
+        |error| error.to_string(),
+        |txn, scope| {
+            brain_metadata::space_schema::read_space_schema(txn, scope)
+                .map(|schema| schema.is_some_and(|schema| !schema.decls().is_empty()))
+                .map_err(|error| error.to_string())
+        },
+    );
+    presence.unwrap_or_else(|error| {
+        tracing::warn!(%error, "space schema presence unresolved for ENCODE");
+        false
+    })
 }
 
 fn repeated_encode(

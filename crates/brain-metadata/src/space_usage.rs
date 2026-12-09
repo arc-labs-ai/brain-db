@@ -31,10 +31,10 @@ mod tests;
 
 use std::collections::HashSet;
 
-use brain_core::{MemoryId, NamespaceId, RequestId};
+use brain_core::{MemoryId, MemoryKind, NamespaceId, RequestId};
 use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
-use redb::{ReadTransaction, ReadableTable, WriteTransaction};
+use redb::{ReadOnlyTable, ReadTransaction, ReadableTable, WriteTransaction};
 
 use crate::tables::memory::MEMORIES_TABLE;
 use crate::tables::scope::RowScope;
@@ -49,6 +49,18 @@ pub const MAX_RECALL_HIT_MEMORIES: usize = 256;
 pub const MAX_RECALLS_PER_MEMORY: u32 = 4096;
 /// The most rows one [`usage_rows`] page returns.
 pub const MAX_USAGE_ROWS_PAGE: usize = 1024;
+
+/// Read-time salience never decays below this, and a memory created below
+/// it is never raised to it.
+pub const SALIENCE_FLOOR: f32 = 0.05;
+/// Days for an episodic memory's salience to halve.
+pub const EPISODIC_HALF_LIFE_DAYS: f64 = 30.0;
+/// Days for a semantic memory's salience to halve.
+pub const SEMANTIC_HALF_LIFE_DAYS: f64 = 365.0;
+/// Days for a consolidated memory's salience to halve.
+pub const CONSOLIDATED_HALF_LIFE_DAYS: f64 = 90.0;
+
+const NANOS_PER_DAY: f64 = 86_400.0 * 1_000_000_000.0;
 
 const IMPLICIT_REQUEST_DOMAIN: &[u8] = b"brain:space-usage-implicit:v1";
 const IMPLICIT_DIGEST_DOMAIN: &[u8] = b"brain:space-usage-implicit-digest:v1";
@@ -89,6 +101,72 @@ impl SpaceMemoryUsage {
         }
         self.applied_lsn = lsn.raw();
         self
+    }
+}
+
+/// The ranking prior a memory's usage row earns:
+/// `clamp(2·(used + 1) / (used + not_used + 2), 0.5, 1.5)`, quartered when
+/// any caller reported the memory wrong. A memory with no reported use has
+/// prior `1`.
+#[must_use]
+pub fn usage_prior(usage: &SpaceMemoryUsage) -> f32 {
+    let used = f64::from(usage.used);
+    let not_used = f64::from(usage.not_used);
+    let prior = (2.0 * (used + 1.0) / (used + not_used + 2.0)).clamp(0.5, 1.5);
+    let wrong = if usage.wrong > 0 { 0.25 } else { 1.0 };
+    (prior * wrong) as f32
+}
+
+/// A memory's salience at `now_unix_nanos`:
+/// `max(floor, s0 · 2^(−(now − anchor) / h(kind)))`, where `s0` is its
+/// salience at creation, `anchor` the later of its creation and its last
+/// reported use, and `h` its kind's half-life. `floor` is
+/// [`SALIENCE_FLOOR`], or `s0` when that is lower. A read time before the
+/// anchor reads `s0`.
+#[must_use]
+pub fn salience_now(
+    salience_initial: f32,
+    kind: MemoryKind,
+    created_at_unix_nanos: u64,
+    usage: &SpaceMemoryUsage,
+    now_unix_nanos: u64,
+) -> f32 {
+    let anchor = created_at_unix_nanos.max(usage.last_used_at_unix_nanos);
+    let age_days = now_unix_nanos.saturating_sub(anchor) as f64 / NANOS_PER_DAY;
+    let initial = f64::from(salience_initial);
+    let floor = f64::from(SALIENCE_FLOOR).min(initial);
+    (initial * (-age_days / half_life_days(kind)).exp2()).max(floor) as f32
+}
+
+/// Days for a memory of `kind` to lose half its salience.
+#[must_use]
+pub const fn half_life_days(kind: MemoryKind) -> f64 {
+    match kind {
+        MemoryKind::Episodic => EPISODIC_HALF_LIFE_DAYS,
+        MemoryKind::Semantic => SEMANTIC_HALF_LIFE_DAYS,
+        MemoryKind::Consolidated => CONSOLIDATED_HALF_LIFE_DAYS,
+    }
+}
+
+/// One space's usage rows, read inside one read transaction with the table
+/// opened once.
+pub struct SpaceUsageReader {
+    rows: ReadOnlyTable<store::RowKey, store::Row>,
+    scope: RowScope,
+}
+
+impl SpaceUsageReader {
+    /// Opens `scope`'s usage rows in `rtxn`.
+    pub fn open(rtxn: &ReadTransaction, scope: RowScope) -> Result<Self, SpaceUsageError> {
+        Ok(Self {
+            rows: rtxn.open_table(store::ROWS)?,
+            scope,
+        })
+    }
+
+    /// `memory`'s usage row; the empty row when nothing was counted for it.
+    pub fn usage(&self, memory: MemoryId) -> Result<SpaceMemoryUsage, SpaceUsageError> {
+        Ok(store::read(&self.rows, self.scope, memory)?.unwrap_or_default())
     }
 }
 

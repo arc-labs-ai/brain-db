@@ -36,6 +36,7 @@ use brain_crypto::{
 use parking_lot::RwLock;
 use zeroize::Zeroizing;
 
+use crate::row_aad::RowBinding;
 use crate::tables::entity_mention::{
     name_tag_with, subject_keyed_digest_with, MentionKeyError, NameTag, NameTagKey, RowAad,
     SubjectDataKeys, SubjectId, SubjectKeyState, KEY_LEN, SUBJECT_DIGEST_LEN,

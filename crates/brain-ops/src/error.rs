@@ -1048,6 +1048,11 @@ impl From<brain_metadata::statement::StatementOpError> for OpError {
             E::EntityOp(brain_metadata::entity::ops::EntityOpError::MentionIndexCorrupt) => {
                 OpError::PermanentFault("entity mention citation index is corrupt".into())
             }
+            E::EntityOp(
+                e @ (brain_metadata::entity::ops::EntityOpError::NotFound(_)
+                | brain_metadata::entity::ops::EntityOpError::Tombstoned(_)
+                | brain_metadata::entity::ops::EntityOpError::Merged { .. }),
+            ) => OpError::from(e),
             E::EntityOp(e) => {
                 OpError::Internal(format!("entity op forwarded from statement_ops: {e}"))
             }
@@ -1061,6 +1066,7 @@ pub fn mention_cap_reason(max: usize) -> String {
 
 impl From<brain_metadata::entity::ops::EntityOpError> for OpError {
     fn from(err: brain_metadata::entity::ops::EntityOpError) -> Self {
+        use brain_metadata::entity::duplicates::MergeProposalError;
         use brain_metadata::entity::ops::EntityOpError as E;
         match err {
             E::NotFound(id) | E::Tombstoned(id) => OpError::NotFound {
@@ -1102,6 +1108,15 @@ impl From<brain_metadata::entity::ops::EntityOpError> for OpError {
             E::Storage(e) => storage_op_error(&e, format!("redb storage: {e}")),
             E::Table(e) => storage_op_error(&e, format!("redb table: {e}")),
             E::TrigramOp(e) => OpError::Internal(format!("trigram op: {e}")),
+            E::MergeProposal(MergeProposalError::Storage(e)) => {
+                storage_op_error(&e, format!("merge proposal storage: {e}"))
+            }
+            E::MergeProposal(MergeProposalError::Table(e)) => {
+                storage_op_error(&e, format!("merge proposal table: {e}"))
+            }
+            E::MergeProposal(e @ MergeProposalError::UnknownRule(_)) => {
+                OpError::PermanentFault(format!("merge proposal: {e}"))
+            }
             E::MergeRedirectCycle(id) => {
                 OpError::PermanentFault(format!("entity {id:?} merge-redirect chain is a cycle"))
             }

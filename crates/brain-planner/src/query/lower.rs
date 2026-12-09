@@ -197,7 +197,9 @@ impl PhysicalPlan {
     }
 
     /// Lowers exact recall against the space's statistics and estimates its cost once.
-    /// With known statistics, scan leaves carry exact row estimates, and before any
+    /// With known statistics, scan leaves carry exact row estimates, Limit and Hydrate
+    /// carry an estimated `min(limit, rows)` that bounds the rows returned from above,
+    /// since deleted, filtered and below-floor rows return fewer, and before any
     /// snapshot opens the plan is refused when a vector lane would scan more vector
     /// rows than one exact scan reads, or when its estimated cost exceeds the
     /// configured cost budget.
@@ -286,6 +288,9 @@ fn lower_ranked(
         return Ok(None);
     };
     let candidates = limit.limit().get() as u64;
+    let returned = stats.rows().map_or(Estimate::Unknown, |rows| {
+        Estimate::Estimated(candidates.min(rows))
+    });
     let ranked = if overlay {
         PhysicalPlan::unary(
             ranked,
@@ -300,7 +305,7 @@ fn lower_ranked(
         ranked,
         UnaryOperator::Limit(limit.limit()),
         OperatorBudget::new(0, candidates, 0, 0),
-        Estimate::Unknown,
+        returned,
     );
     Ok(Some(PhysicalPlan::unary(
         limited,
@@ -308,7 +313,7 @@ fn lower_ranked(
             include_edges: hydrate.include_edges(),
         },
         OperatorBudget::new(candidates, candidates, TEXT_BYTES, RETURNED_EDGES),
-        Estimate::Unknown,
+        returned,
     )))
 }
 

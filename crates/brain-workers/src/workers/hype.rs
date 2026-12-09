@@ -166,8 +166,8 @@ pub struct HypeGenerator {
     embedder: Arc<dyn Dispatcher>,
     index: Arc<RwLock<HypeHnswIndex>>,
     /// The namespace-store resolver. Every row HyPE writes — the question
-    /// vectors, the neighborhood hash, the write-artifact bundle, the
-    /// lexical reindex and the spend ledger — is a tenant row in the owning
+    /// vectors, the neighborhood hash, the lexical reindex and the spend
+    /// ledger — is a tenant row in the owning
     /// namespace's own database under `ns/<id>/`, never in the shard-level
     /// store. A generator handed a single `Arc<MetadataDb>` was handed the
     /// shard store by its wiring, so its vectors landed where no read and no
@@ -409,21 +409,6 @@ impl HypeGenerator {
             }
         }
 
-        // Capture the generated question TEXT into this memory's durable
-        // write-artifact bundle (MEMORY_INSPECT). The vectors are the
-        // retrieval artifact; the question strings are otherwise discarded
-        // here, so the bundle is the only place they survive for inspection.
-        // Best-effort — a failure never fails HyPE generation itself.
-        if let Err(e) =
-            brain_ops::memory_artifact::merge_hype_questions(&store, memory_id, questions.clone())
-        {
-            tracing::warn!(
-                target: "brain_workers::hype",
-                memory_id = ?memory_id,
-                error = %e,
-                "artifact hype-question merge failed (vectors persisted; bundle questions deferred)",
-            );
-        }
         let mut failure = None;
         match brain_ops::index::text_indexer::reindex_with_questions(
             &store,
@@ -646,16 +631,6 @@ impl HypeGenerator {
             }
         };
 
-        if let Err(error) =
-            brain_ops::memory_artifact::merge_hype_questions(&store, memory_id, questions.clone())
-        {
-            tracing::warn!(
-                target: "brain_workers::hype",
-                memory_id = ?memory_id,
-                error = %error,
-                "HyPE refresh artifact merge failed",
-            );
-        }
         let mut failure = None;
         match brain_ops::index::text_indexer::reindex_with_questions(
             &store,

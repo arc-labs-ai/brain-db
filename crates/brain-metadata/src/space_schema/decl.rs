@@ -4,7 +4,7 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use brain_core::{Cardinality, PredicateFacts, StatementKind};
+use brain_core::StatementKind;
 use brain_protocol::schema::validator::{validate_predicate_name, validate_relation_type_name};
 
 use super::SpaceSchemaInvalid;
@@ -80,17 +80,6 @@ pub enum PredicateCardinality {
     Multi,
 }
 
-impl PredicateCardinality {
-    /// The cardinality the truth ladder reads for a cell of this predicate.
-    #[must_use]
-    pub const fn ladder(self) -> Cardinality {
-        match self {
-            Self::Single => Cardinality::ManyToOne,
-            Self::Multi => Cardinality::OneToMany,
-        }
-    }
-}
-
 /// A predicate a space declares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PredicateDecl {
@@ -144,16 +133,6 @@ impl PredicateDecl {
     #[must_use]
     pub fn kind(&self) -> Option<StatementKind> {
         self.kind
-    }
-
-    /// What the truth ladder is told about this predicate, before the claim
-    /// kind's own cardinality is added.
-    #[must_use]
-    pub fn facts(&self) -> PredicateFacts {
-        PredicateFacts {
-            cardinality: self.cardinality.ladder(),
-            volatile: self.volatile,
-        }
     }
 }
 

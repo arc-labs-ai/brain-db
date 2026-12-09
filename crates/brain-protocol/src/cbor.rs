@@ -20,7 +20,7 @@ use crate::error::ProtocolError;
 /// Serialize a value into a freshly allocated CBOR byte vector. The only
 /// failure mode for an owned in-memory value is allocation, so the
 /// unreachable error path is unwrapped with a descriptive message.
-pub(crate) fn to_cbor_bytes<T: Serialize>(value: &T) -> Vec<u8> {
+pub fn to_cbor_bytes<T: Serialize>(value: &T) -> Vec<u8> {
     let mut buf = Vec::new();
     ciborium::into_writer(value, &mut buf)
         .expect("invariant: CBOR encode of an owned value is infallible");
@@ -31,7 +31,7 @@ pub(crate) fn to_cbor_bytes<T: Serialize>(value: &T) -> Vec<u8> {
 /// consumed. Trailing bytes after a complete CBOR item mean a malformed
 /// frame (non-vector payloads have no trailing section). Any decode
 /// error maps to [`ProtocolError::MalformedPayload`].
-pub(crate) fn from_cbor_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ProtocolError> {
+pub fn from_cbor_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ProtocolError> {
     let mut cursor = std::io::Cursor::new(bytes);
     let value: T = ciborium::from_reader(&mut cursor)
         .map_err(|e| ProtocolError::MalformedPayload(format!("CBOR decode failed: {e}")))?;
@@ -46,9 +46,7 @@ pub(crate) fn from_cbor_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Pr
 /// Decode a CBOR `T` from the front of `bytes` and return how many bytes
 /// the CBOR section consumed, so the caller can read a trailing raw
 /// section (e.g. an embedding vector) from `bytes[consumed..]`.
-pub(crate) fn from_cbor_prefix<T: DeserializeOwned>(
-    bytes: &[u8],
-) -> Result<(T, usize), ProtocolError> {
+pub fn from_cbor_prefix<T: DeserializeOwned>(bytes: &[u8]) -> Result<(T, usize), ProtocolError> {
     let mut cursor = std::io::Cursor::new(bytes);
     let value: T = ciborium::from_reader(&mut cursor)
         .map_err(|e| ProtocolError::MalformedPayload(format!("CBOR decode failed: {e}")))?;
@@ -57,7 +55,7 @@ pub(crate) fn from_cbor_prefix<T: DeserializeOwned>(
 
 /// Pack an `f32` slice into a contiguous little-endian byte vector for
 /// the trailing raw-vector section.
-pub(crate) fn f32_slice_to_le_bytes(v: &[f32]) -> Vec<u8> {
+pub fn f32_slice_to_le_bytes(v: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(v.len() * 4);
     for f in v {
         out.extend_from_slice(&f.to_le_bytes());
@@ -68,7 +66,7 @@ pub(crate) fn f32_slice_to_le_bytes(v: &[f32]) -> Vec<u8> {
 /// Read a little-endian `f32` vector out of the trailing raw section.
 /// The length must be a whole number of 4-byte floats. Alignment-safe:
 /// reads 4-byte chunks rather than casting the socket buffer.
-pub(crate) fn le_bytes_to_f32_vec(bytes: &[u8]) -> Result<Vec<f32>, ProtocolError> {
+pub fn le_bytes_to_f32_vec(bytes: &[u8]) -> Result<Vec<f32>, ProtocolError> {
     if !bytes.len().is_multiple_of(4) {
         return Err(ProtocolError::MalformedPayload(format!(
             "trailing vector section is {} bytes, not a multiple of 4",
@@ -89,12 +87,12 @@ pub(crate) fn le_bytes_to_f32_vec(bytes: &[u8]) -> Result<Vec<f32>, ProtocolErro
 /// `serde_bytes` only flattens a single contiguous buffer; a vector of
 /// distinct 16-byte ids must stay an array-of-byte-strings so each id
 /// keeps its own framing. Use via `#[serde(with = "vec_byte_array16")]`.
-pub(crate) mod vec_byte_array16 {
+pub mod vec_byte_array16 {
     use serde::de::{Deserializer, SeqAccess, Visitor};
     use serde::ser::SerializeSeq;
     use std::fmt;
 
-    pub(crate) fn serialize<S>(v: &[[u8; 16]], serializer: S) -> Result<S::Ok, S::Error>
+    pub fn serialize<S>(v: &[[u8; 16]], serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::ser::Serializer,
     {
@@ -105,7 +103,7 @@ pub(crate) mod vec_byte_array16 {
         seq.end()
     }
 
-    pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<Vec<[u8; 16]>, D::Error>
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<[u8; 16]>, D::Error>
     where
         D: Deserializer<'de>,
     {
@@ -144,10 +142,10 @@ pub(crate) mod vec_byte_array16 {
 /// Serde adapter for `Option<Vec<[u8; 16]>>`, deferring to
 /// [`vec_byte_array16`] for the `Some` case. Use via
 /// `#[serde(with = "opt_vec_byte_array16")]`.
-pub(crate) mod opt_vec_byte_array16 {
+pub mod opt_vec_byte_array16 {
     use serde::de::Deserializer;
 
-    pub(crate) fn serialize<S>(v: &Option<Vec<[u8; 16]>>, serializer: S) -> Result<S::Ok, S::Error>
+    pub fn serialize<S>(v: &Option<Vec<[u8; 16]>>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::ser::Serializer,
     {
@@ -162,7 +160,7 @@ pub(crate) mod opt_vec_byte_array16 {
         }
     }
 
-    pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<Option<Vec<[u8; 16]>>, D::Error>
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Vec<[u8; 16]>>, D::Error>
     where
         D: Deserializer<'de>,
     {
@@ -183,10 +181,10 @@ pub(crate) mod opt_vec_byte_array16 {
 /// `serde_bytes::Bytes` keeps a present id a single 16-byte byte string,
 /// so every wire id has one encoding regardless of how it is wrapped. Use
 /// via `#[serde(with = "opt_byte_array16")]`.
-pub(crate) mod opt_byte_array16 {
+pub mod opt_byte_array16 {
     use serde::de::Deserializer;
 
-    pub(crate) fn serialize<S>(v: &Option<[u8; 16]>, serializer: S) -> Result<S::Ok, S::Error>
+    pub fn serialize<S>(v: &Option<[u8; 16]>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::ser::Serializer,
     {
@@ -196,7 +194,7 @@ pub(crate) mod opt_byte_array16 {
         }
     }
 
-    pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<Option<[u8; 16]>, D::Error>
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<[u8; 16]>, D::Error>
     where
         D: Deserializer<'de>,
     {

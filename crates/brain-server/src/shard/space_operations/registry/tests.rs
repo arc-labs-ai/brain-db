@@ -740,3 +740,35 @@ fn retire_fault_after_close_releases_the_charge() {
             .is_err());
     });
 }
+
+#[test]
+fn unlogged_retiring_reverts() {
+    let fixture = Fixture::new(2);
+    let (target, sibling) = (fixture.spaces[0], fixture.spaces[1]);
+    let control = fixture.stores.get(fixture.namespace).unwrap();
+    let placements = || {
+        let paths = fixture.stores.catalog().lookup(fixture.namespace).unwrap();
+        let placements = SpacePlacements::new(control.db(), paths.uuid(), PENDING_LIMIT).unwrap();
+        (
+            placements.lookup(target.space()).unwrap().unwrap(),
+            placements.lookup(sibling.space()).unwrap().unwrap(),
+        )
+    };
+    let (active, sibling_before) = placements();
+    brain_metadata::begin_space_retirement(
+        control.db(),
+        target,
+        fixture.namespace,
+        *delete_request().0.as_bytes(),
+    )
+    .unwrap();
+    assert!(matches!(
+        placements().0.state(),
+        brain_metadata::PlacementState::Retiring { .. }
+    ));
+
+    let (_ready, published) = open(&fixture, 1);
+
+    assert_eq!(published.identity(), target);
+    assert_eq!(placements(), (active, sibling_before));
+}

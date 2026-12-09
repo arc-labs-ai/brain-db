@@ -230,9 +230,14 @@ const PERSON: u32 = 1;
 
 /// Creates the claim subject in the connection's space and returns its id.
 async fn create_subject(client: &mut TcpStream, stream_id: u32) -> [u8; 16] {
+    create_named_subject(client, stream_id, "priya").await
+}
+
+/// Creates a Person named `name` in the connection's space and returns its id.
+async fn create_named_subject(client: &mut TcpStream, stream_id: u32, name: &str) -> [u8; 16] {
     let request = RequestBody::EntityCreate(brain_protocol::EntityCreateRequest {
         entity_type_id: PERSON,
-        canonical_name: "priya".into(),
+        canonical_name: name.into(),
         aliases: Vec::new(),
         attributes_blob: Vec::new(),
         session_id: 0,
@@ -404,6 +409,60 @@ async fn claim_write_over_native_statement_create() {
         wal[0].claim().statement_id().to_bytes(),
         created.statement_id
     );
+}
+
+/// A claim on a tombstoned subject is refused as a missing entity and one on
+/// a merged subject as a merge conflict; neither writes a record, and the
+/// survivor still takes claims.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claim_write_refuses_tombstoned_and_merged_subjects() {
+    let fixture = Fixture::start().await;
+    let space = [0xAAu8; 16];
+    let mut client = fixture.client(space, true).await;
+    let memory = encode(&mut client, 3, "the user drinks tea every morning").await;
+    let survivor = create_named_subject(&mut client, 5, "priya").await;
+    let merged = create_named_subject(&mut client, 7, "priya sharma").await;
+    let retired = create_named_subject(&mut client, 9, "omar").await;
+    let merge = RequestBody::EntityMerge(brain_protocol::EntityMergeRequest {
+        survivor,
+        merged,
+        confidence: 0.9,
+        reason: "the same person".into(),
+        request_id: *uuid::Uuid::now_v7().as_bytes(),
+        act_as: None,
+    });
+    match round_trip(&mut client, 11, merge).await {
+        (_, ResponseBody::EntityMerge(_)) => {}
+        other => panic!("ENTITY_MERGE failed: {other:?}"),
+    }
+    let tombstone = RequestBody::EntityTombstone(brain_protocol::EntityTombstoneRequest {
+        entity_id: retired,
+        reason: "no longer relevant".into(),
+        request_id: *uuid::Uuid::now_v7().as_bytes(),
+        act_as: None,
+    });
+    match round_trip(&mut client, 13, tombstone).await {
+        (_, ResponseBody::EntityTombstone(_)) => {}
+        other => panic!("ENTITY_TOMBSTONE failed: {other:?}"),
+    }
+
+    let request = |subject| claim_request(subject, memory, *uuid::Uuid::now_v7().as_bytes());
+    let gone = error_of(create_claim(&mut client, 15, request(retired)).await);
+    assert_eq!(gone.code, ErrorCodeWire::EntityNotFound as u16, "{gone:?}");
+    let moved = error_of(create_claim(&mut client, 17, request(merged)).await);
+    assert_eq!(
+        moved.code,
+        ErrorCodeWire::EntityMergeConflict as u16,
+        "{moved:?}"
+    );
+    let stored = created(create_claim(&mut client, 19, request(survivor)).await);
+
+    drop(client);
+    let data_dir = fixture.data_dir;
+    fixture.server.stop().await;
+    let wal = claim_records(&data_dir.path().join("0"));
+    assert_eq!(wal.len(), 1, "only the survivor's claim wrote a record");
+    assert_eq!(wal[0].claim().statement_id().to_bytes(), stored);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -731,56 +790,6 @@ async fn claim_write_stores_the_authenticated_writer() {
         claim_records(&data_dir.path().join("0")).len(),
         2,
         "the conflicting repeat wrote no record"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn statement_edits_refused_on_exact_space() {
-    let fixture = Fixture::start().await;
-    let space = [0xB0u8; 16];
-    let mut client = fixture.client(space, true).await;
-    let memory = encode(&mut client, 3, "the user drinks tea every morning").await;
-    let subject = create_subject(&mut client, 101).await;
-    let request_id = *uuid::Uuid::now_v7().as_bytes();
-    let id =
-        created(create_claim(&mut client, 5, claim_request(subject, memory, request_id)).await);
-
-    let supersede = RequestBody::StatementSupersede(brain_protocol::StatementSupersedeRequest {
-        old_statement_id: id,
-        new_statement: claim_request(subject, memory, *uuid::Uuid::now_v7().as_bytes()),
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
-        act_as: None,
-    });
-    let tombstone = RequestBody::StatementTombstone(brain_protocol::StatementTombstoneRequest {
-        statement_id: id,
-        reason: 0,
-        reason_message: String::new(),
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
-        act_as: None,
-    });
-    for (stream_id, operation, body) in [
-        (9, "STATEMENT_SUPERSEDE", supersede),
-        (11, "STATEMENT_TOMBSTONE", tombstone),
-    ] {
-        let error = error_of(round_trip(&mut client, stream_id, body).await);
-        assert_eq!(
-            error.code,
-            ErrorCodeWire::InvalidArgument as u16,
-            "{error:?}"
-        );
-        assert!(error.message.contains(operation), "{error:?}");
-        assert!(error.message.contains("RECALL"), "{error:?}");
-    }
-
-    drop(client);
-    let data_dir = fixture.data_dir;
-    fixture.server.stop().await;
-    let (_, records) = generation_records(data_dir.path(), space);
-    assert_eq!(claim_rows(&records), vec![id], "the refusals wrote no row");
-    assert_eq!(
-        claim_records(&data_dir.path().join("0")).len(),
-        1,
-        "the refusals wrote no record"
     );
 }
 

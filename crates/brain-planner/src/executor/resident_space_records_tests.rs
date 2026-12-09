@@ -761,3 +761,6 @@ mod frame_handles {
         assert_eq!(healthy.unwrap(), Some(fixture.rows[1].1));
     }
 }
+
+#[path = "resident_space_records_corrections_tests.rs"]
+mod corrections;

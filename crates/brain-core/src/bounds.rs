@@ -1010,9 +1010,6 @@ const SPACE_COLD_OPENS: usize = 2;
 /// Faulted spaces one shard remembers before it refuses to open more.
 const MAX_FAULTED_SPACES: usize = 16;
 
-/// Most spaces one shard replays at once during recovery.
-const MAX_REPLAY_SPACES: usize = 8;
-
 /// Read payload keys one resident space caches.
 const SPACE_READ_KEYS_PER_SLOT: usize = 64;
 
@@ -1091,7 +1088,6 @@ pub struct SpaceRegistryBounds {
     cold_opens: usize,
     open_waiters: usize,
     max_faulted: usize,
-    replay_slots: usize,
     read_keys_per_slot: usize,
     write_keys_per_slot: usize,
     segment_handles_per_slot: usize,
@@ -1179,13 +1175,6 @@ impl SpaceRegistryBounds {
     #[must_use]
     pub fn max_faulted(&self) -> usize {
         self.max_faulted
-    }
-
-    /// Spaces one shard replays at once during recovery. Never more than it
-    /// may keep resident.
-    #[must_use]
-    pub fn replay_slots(&self) -> usize {
-        self.replay_slots
     }
 
     /// Read payload keys one resident space caches.
@@ -1402,7 +1391,6 @@ pub fn space_registry_bounds(
         cold_opens: SPACE_COLD_OPENS,
         open_waiters: lane_depth,
         max_faulted: MAX_FAULTED_SPACES,
-        replay_slots: MAX_REPLAY_SPACES.min(max_resident),
         read_keys_per_slot: SPACE_READ_KEYS_PER_SLOT,
         write_keys_per_slot: SPACE_WRITE_KEYS_PER_SLOT,
         segment_handles_per_slot: slot.segment_handles_per_slot,
@@ -2412,7 +2400,6 @@ mod tests {
         let b = space_registry_bounds(&machine, machine.requests_per_shard);
         assert_eq!(b.slot_cache_bytes(), MIN_SPACE_SLOT_CACHE_BYTES);
         assert_eq!(b.max_resident(), MIN_RESIDENT_SPACES);
-        assert_eq!(b.replay_slots(), MIN_RESIDENT_SPACES);
     }
 
     #[test]
@@ -2462,12 +2449,10 @@ mod tests {
         assert_eq!(b.slot_charge_bytes(), 16 * MIB + 4 * MIB + 256 * 1024);
         assert_eq!(b.max_resident(), 50);
         assert!(b.max_resident() as u64 * b.slot_charge_bytes() <= GIB);
-        assert_eq!(b.replay_slots(), 8);
 
         // A share too small for two spaces still keeps two resident.
         let tiny = space_registry_at(MIB, 15);
         assert_eq!(tiny.max_resident(), 2);
-        assert_eq!(tiny.replay_slots(), 2);
 
         // At the 64 MiB cache ceiling one shard's descriptor slice binds: the
         // default limit less a 140-descriptor reserve, quartered, is 221
@@ -2477,15 +2462,6 @@ mod tests {
         assert_eq!(huge.max_resident(), 110);
         assert_eq!(huge.segment_handles_per_slot(), 1);
         assert_eq!(space_registry_at(u64::MAX, 15).max_resident(), 110);
-    }
-
-    #[test]
-    fn space_registry_replay_never_exceeds_residency() {
-        for share in [0, MIB, 3 * MIB, 8 * MIB, 64 * MIB, GIB, u64::MAX] {
-            let b = space_registry_at(share, 15);
-            assert!(b.replay_slots() <= b.max_resident(), "share {share}");
-            assert!(b.replay_slots() >= 1, "share {share}");
-        }
     }
 
     #[test]
@@ -2506,7 +2482,6 @@ mod tests {
             "cold_opens",
             "open_waiters",
             "max_faulted",
-            "replay_slots",
             "read_keys_per_slot",
             "write_keys_per_slot",
             "segment_handles_per_slot",
@@ -2516,7 +2491,7 @@ mod tests {
         }
         assert_eq!(
             json.as_object().expect("an object").len(),
-            13,
+            12,
             "a field added to the registry bounds must be added to the report"
         );
     }
@@ -2755,7 +2730,6 @@ mod tests {
             assert!(b.segment_handles_per_slot() >= 1, "{at}");
             assert!(b.segment_index_bytes_per_slot() > 0, "{at}");
             assert!(b.slot_cache_bytes() > 0, "{at}");
-            assert!(b.replay_slots() >= 1, "{at}");
             assert!(b.lane_depth() >= 1, "{at}");
             assert!(b.read_capacity() >= 1, "{at}");
         }

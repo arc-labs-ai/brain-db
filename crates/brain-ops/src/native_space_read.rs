@@ -8,6 +8,10 @@
 //! every RELATION_GET, _LIST_FROM, _LIST_TO and _TRAVERSE, in that
 //! generation's own `(namespace, space)`.
 //!
+//! SCHEMA_GET and SCHEMA_LIST answer from the same generation: the caller's
+//! own namespace with the space's active schema, the `brain` namespace with
+//! the system schema seeded into it.
+//!
 //! A space's ENTITY_RESOLVE answers from the exact, alias and trigram tiers.
 //! When none of them match a candidate under a type hint, the read's
 //! [`EntityVectorResolve`] decides from the space's own entity vectors;
@@ -20,8 +24,8 @@ use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::{
     EntityGetRequest, EntityListRequest, EntityResolveRequest, EntityTypeListRequest,
     GraphFetchRequest, MemoryListRequest, RelationGetRequest, RelationListFromRequest,
-    RelationListToRequest, RelationTraverseRequest, StatementGetRequest, StatementHistoryRequest,
-    StatementListRequest,
+    RelationListToRequest, RelationTraverseRequest, SchemaGetRequest, SchemaListRequest,
+    StatementGetRequest, StatementHistoryRequest, StatementListRequest,
 };
 
 use crate::dispatch::{authorize_native_request, RequestCaller};
@@ -34,9 +38,10 @@ use crate::handlers::memory_list::memory_list_in;
 use crate::handlers::relation::{
     relation_get_in, relation_list_from_in, relation_list_to_in, relation_traverse_in,
 };
+use crate::handlers::schema::{schema_get_in, schema_list_in};
 use crate::handlers::statement::{statement_get_in, statement_history_in, statement_list_in};
 
-/// An authorized read of the caller's memories, claims or typed graph.
+/// An authorized read of the caller's memories, claims, typed graph or schema.
 #[derive(Clone, Debug)]
 pub struct NativeSpaceRead(SpaceRead);
 
@@ -57,6 +62,9 @@ enum SpaceRead {
     RelationListFrom(RelationListFromRequest),
     RelationListTo(RelationListToRequest),
     RelationTraverse(RelationTraverseRequest),
+    /// The caller's namespace name decides which namespaces are readable.
+    SchemaGet(SchemaGetRequest, String),
+    SchemaList(SchemaListRequest, String),
 }
 
 impl NativeSpaceRead {
@@ -76,7 +84,9 @@ impl NativeSpaceRead {
             | RequestBody::RelationGet(_)
             | RequestBody::RelationListFrom(_)
             | RequestBody::RelationListTo(_)
-            | RequestBody::RelationTraverse(_) => true,
+            | RequestBody::RelationTraverse(_)
+            | RequestBody::SchemaGet(_)
+            | RequestBody::SchemaList(_) => true,
             RequestBody::EntityResolve(request) => !request.allow_create,
             RequestBody::Hello(_)
             | RequestBody::Auth(_)
@@ -121,8 +131,6 @@ impl NativeSpaceRead {
             | RequestBody::RelationSupersede(_)
             | RequestBody::RelationTombstone(_)
             | RequestBody::SchemaUpload(_)
-            | RequestBody::SchemaGet(_)
-            | RequestBody::SchemaList(_)
             | RequestBody::SchemaValidate(_)
             | RequestBody::SchemaReplace(_)
             | RequestBody::SchemaDrop(_)
@@ -172,12 +180,18 @@ impl NativeSpaceRead {
             RequestBody::RelationListFrom(request) => SpaceRead::RelationListFrom(request),
             RequestBody::RelationListTo(request) => SpaceRead::RelationListTo(request),
             RequestBody::RelationTraverse(request) => SpaceRead::RelationTraverse(request),
+            RequestBody::SchemaGet(request) => {
+                SpaceRead::SchemaGet(request, caller.namespace.clone())
+            }
+            RequestBody::SchemaList(request) => {
+                SpaceRead::SchemaList(request, caller.namespace.clone())
+            }
             _ => {
                 return Err(OpError::InvalidRequest(
                     "a space read is a MEMORY_LIST, a STATEMENT_GET, _HISTORY or _LIST, an \
                      ENTITY_GET, _LIST or ENTITY_TYPE_LIST, an ENTITY_RESOLVE without \
-                     allow_create, a GRAPH_FETCH, or a RELATION_GET, _LIST_FROM, _LIST_TO or \
-                     _TRAVERSE"
+                     allow_create, a GRAPH_FETCH, a RELATION_GET, _LIST_FROM, _LIST_TO or \
+                     _TRAVERSE, or a SCHEMA_GET or _LIST"
                         .into(),
                 ))
             }
@@ -201,7 +215,7 @@ impl NativeSpaceRead {
     ///
     /// # Errors
     /// The read's refusal: NotFound for an absent or foreign statement,
-    /// entity or relation, InvalidRequest for a bad limit, cursor, filter,
+    /// entity, relation or schema, InvalidRequest for a bad limit, cursor, filter,
     /// predicate or candidate name, and Internal for a listed memory whose text does not open.
     pub fn read(
         self,
@@ -256,6 +270,12 @@ impl NativeSpaceRead {
             }
             SpaceRead::RelationTraverse(request) => {
                 ResponseBody::RelationTraverse(relation_traverse_in(txn, scope, keys, request)?)
+            }
+            SpaceRead::SchemaGet(request, namespace) => {
+                ResponseBody::SchemaGet(schema_get_in(txn, scope, &namespace, request)?)
+            }
+            SpaceRead::SchemaList(request, namespace) => {
+                ResponseBody::SchemaList(schema_list_in(txn, scope, &namespace, request)?)
             }
         })
     }

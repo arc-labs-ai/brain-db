@@ -459,8 +459,7 @@ async fn do_temporal_edge_cycle(
     // Merge the real per-edge detail (predecessor memory id + real decay
     // weight, not just the count) into the successor's durable
     // write-artifact bundle, so `MEMORY_INSPECT` can show it later —
-    // mirroring `extractor`'s `merge_graph_from_committed` and `hype`'s
-    // `merge_hype_questions`. Keyed by successor (`new_memory_id`, the
+    // mirroring `extractor`'s `merge_graph_from_committed`. Keyed by successor (`new_memory_id`, the
     // second tuple element) to match `per_source_edges`'s / the
     // `StageCompleted` publish's grouping below. Best-effort: a merge
     // failure is logged and never blocks the cycle — the edges themselves

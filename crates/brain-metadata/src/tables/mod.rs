@@ -297,7 +297,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
 }
 
 #[cfg(all(test, not(miri)))]
-pub(crate) fn fresh_db(dir: &tempfile::TempDir) -> redb::Database {
+pub fn fresh_db(dir: &tempfile::TempDir) -> redb::Database {
     let db = redb::Database::create(dir.path().join("test.redb")).expect("create redb");
     // Materialize the listed tables once on creation so read-only tests
     // (counting rows on empty tables, missing-key lookups, etc.)

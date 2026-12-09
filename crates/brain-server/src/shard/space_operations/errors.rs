@@ -62,6 +62,14 @@ pub fn selection_failure(error: brain_metadata::ActiveSpaceSelectionError) -> Op
     }
 }
 
+/// A space whose SPACE_DELETE is under way is answered as absent.
+pub fn space_retiring() -> OpError {
+    OpError::NotFound {
+        what: "space",
+        detail: "this space is being deleted".into(),
+    }
+}
+
 pub fn space_not_created() -> OpError {
     OpError::NotFound {
         what: "space",

@@ -22,7 +22,7 @@
 //! unfamiliar value does not destroy the rest of the frame; the `*Wire`
 //! enums provide the known construction vocabulary and boundary conversions.
 
-use crate::codec::cbor::{from_cbor_bytes, to_cbor_bytes};
+use crate::cbor::{from_cbor_bytes, to_cbor_bytes};
 use crate::codec::opcode::Opcode;
 use crate::connection::handshake::{AuthOkPayload, WelcomePayload};
 use crate::error::ProtocolError;

@@ -16,8 +16,11 @@
 //! names outside the reserved `brain` namespace, each category within its
 //! bound. A declared predicate's cardinality and volatility override the
 //! predicate registry's for that space; an undeclared predicate keeps the
-//! registry's, which leaves an open-vocabulary predicate multi-valued.
+//! registry's, which leaves an open-vocabulary predicate multi-valued. A
+//! claim in a space with an active schema must name a predicate that schema
+//! declares, with the kind it declares when it declares one.
 
+mod body;
 mod decl;
 mod receipt;
 mod store;
@@ -25,14 +28,21 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-use brain_core::{Cardinality, NamespaceId, PredicateFacts, PredicateId, RequestId};
+use std::collections::BTreeSet;
+
+use brain_core::{NamespaceId, Predicate, PredicateId, RequestId, StatementKind};
 use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
-use crate::tables::predicate::{PredicateDefinition, PREDICATES_TABLE};
-use crate::tables::scope::RowScope;
+use crate::statement::StatementOpError;
+use crate::tables::predicate::PREDICATES_TABLE;
+use crate::tables::scope::{RowScope, SPACE_BASE};
+use crate::tables::statement::{
+    statement_flags, STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_TABLE,
+};
 
+pub use body::SpaceSchemaBodyError;
 pub use decl::{
     PredicateCardinality, PredicateDecl, QualifiedName, RelationTypeDecl, SpaceSchemaDecls,
     MAX_SPACE_DROP_NAMES, MAX_SPACE_ENTITY_TYPES, MAX_SPACE_PREDICATES, MAX_SPACE_RELATION_TYPES,
@@ -92,6 +102,8 @@ pub enum SpaceSchemaCorruption {
     RequestKeyMismatch,
     #[error("stored space schema encoding is invalid")]
     SchemaEncoding,
+    #[error("statement index names a statement with no row")]
+    StatementIndex,
 }
 
 /// A schema request was refused or met a storage fault.
@@ -331,7 +343,74 @@ fn apply(txn: &WriteTransaction, request: &SpaceSchemaRequest) -> Result<u32, Sp
         return Err(SpaceSchemaRefusal::UndeclaredEndpoint { relation, endpoint }.into());
     }
     store::write(txn, scope, prior, next_version, &next)?;
+    flag_statements_outside(txn, scope, prior, &next)?;
     Ok(next_version)
+}
+
+/// Sets [`statement_flags::OUTSIDE_ACTIVE_SCHEMA`] on each of `scope`'s
+/// statements whose predicate is in a namespace `prior` or `next` declares
+/// predicates in and that `next` does not declare, and clears it on each
+/// whose predicate `next` declares. The work is one seek per predicate the
+/// space's statements use plus one row per statement under those namespaces.
+fn flag_statements_outside(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    prior: Option<&SpaceSchemaDecls>,
+    next: &SpaceSchemaDecls,
+) -> Result<(), SpaceSchemaError> {
+    let namespaces: BTreeSet<&str> = prior
+        .into_iter()
+        .flat_map(SpaceSchemaDecls::predicates)
+        .chain(next.predicates())
+        .filter_map(|decl| decl.name().as_str().split_once(':'))
+        .map(|(namespace, _)| namespace)
+        .collect();
+    if namespaces.is_empty() {
+        return Ok(());
+    }
+    let (namespace, space) = (scope.namespace_id, scope.space_id_bytes);
+    let registry = txn.open_table(PREDICATES_TABLE)?;
+    let by_predicate = txn.open_table(STATEMENTS_BY_PREDICATE_ID_TABLE)?;
+    let mut statements = txn.open_table(STATEMENTS_TABLE)?;
+    let mut from = 0u32;
+    loop {
+        let Some(first) = by_predicate
+            .range((namespace, space, from, [0u8; 16])..=(namespace, space, u32::MAX, [0xFF; 16]))?
+            .next()
+        else {
+            return Ok(());
+        };
+        let predicate = first?.0.value().2;
+        let row = registry.get(&predicate)?.map(|row| row.value()).ok_or(
+            SpaceSchemaError::UnknownPredicate(PredicateId::from(predicate)),
+        )?;
+        if namespaces.contains(row.namespace.as_str()) {
+            let outside = next
+                .predicate(&format!("{}:{}", row.namespace, row.name))
+                .is_none();
+            let cell = (namespace, space, predicate, [0u8; 16])
+                ..=(namespace, space, predicate, [0xFF; 16]);
+            for entry in by_predicate.range(cell)? {
+                let id = entry?.0.value().3;
+                let mut statement = statements
+                    .get(&id)?
+                    .map(|row| row.value())
+                    .ok_or(SpaceSchemaCorruption::StatementIndex)?;
+                if statement.has_flag(statement_flags::OUTSIDE_ACTIVE_SCHEMA) != outside {
+                    if outside {
+                        statement.set_flag(statement_flags::OUTSIDE_ACTIVE_SCHEMA);
+                    } else {
+                        statement.clear_flag(statement_flags::OUTSIDE_ACTIVE_SCHEMA);
+                    }
+                    statements.insert(&id, &statement)?;
+                }
+            }
+        }
+        let Some(after) = predicate.checked_add(1) else {
+            return Ok(());
+        };
+        from = after;
+    }
 }
 
 /// `scope`'s active schema, or `None` when the space declared none.
@@ -342,62 +421,70 @@ pub fn read_space_schema(
     store::read(&rtxn.open_table(store::SCHEMAS)?, scope)
 }
 
-/// What the truth ladder is told about `predicate` in `scope`, before the
-/// claim kind's own cardinality is added. A predicate the space schema
-/// declares takes its cardinality and volatility from that declaration; any
-/// other takes the registry row's, so an open-vocabulary predicate is
-/// multi-valued and not volatile.
-pub fn space_predicate_facts(
-    rtxn: &ReadTransaction,
-    scope: RowScope,
-    predicate: PredicateId,
-) -> Result<PredicateFacts, SpaceSchemaError> {
-    let registry = rtxn.open_table(PREDICATES_TABLE)?;
-    let overlay = rtxn.open_table(store::PREDICATES)?;
-    facts(&registry, &overlay, scope, predicate)
-}
-
-/// [`space_predicate_facts`] inside a write transaction, which sees the
-/// transaction's own schema writes.
-pub fn space_predicate_facts_in(
+/// `predicate` as the truth ladder weighs it in `scope`: a predicate the
+/// space's schema declares is single-valued and volatile exactly as declared;
+/// any other, and every predicate at a namespace base, is the registry row.
+/// A stored declaration that does not decode fails the read.
+pub fn space_declared_predicate(
     wtxn: &WriteTransaction,
     scope: RowScope,
-    predicate: PredicateId,
-) -> Result<PredicateFacts, SpaceSchemaError> {
-    let registry = wtxn.open_table(PREDICATES_TABLE)?;
+    mut predicate: Predicate,
+) -> Result<Predicate, StatementOpError> {
+    if scope.space_id_bytes == SPACE_BASE {
+        return Ok(predicate);
+    }
     let overlay = wtxn.open_table(store::PREDICATES)?;
-    facts(&registry, &overlay, scope, predicate)
+    let qname = format!("{}:{}", predicate.namespace, predicate.name);
+    let declared = store::predicate(&overlay, scope, &qname).map_err(statement_error)?;
+    if let Some(row) = declared {
+        predicate.is_stateful = row.cardinality == PredicateCardinality::Single;
+        predicate.volatile = row.volatile;
+    }
+    Ok(predicate)
 }
 
-fn facts<R, O>(
-    registry: &R,
-    overlay: &O,
+/// What a space's active schema says about a claim's predicate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpacePredicateRule {
+    /// A space without an active schema, and a namespace base, admit every
+    /// predicate with every kind.
+    Open,
+    /// The active schema declares the predicate. `Some(kind)` admits only
+    /// claims of that kind; `None` admits every kind.
+    Declared { kind: Option<StatementKind> },
+    /// The active schema does not declare the predicate, so a claim naming
+    /// it is refused.
+    Undeclared,
+}
+
+/// The rule `scope`'s active schema sets for a claim naming `qname`. A
+/// stored declaration that does not decode fails the read.
+pub fn space_predicate_rule(
+    wtxn: &WriteTransaction,
     scope: RowScope,
-    predicate: PredicateId,
-) -> Result<PredicateFacts, SpaceSchemaError>
-where
-    R: ReadableTable<u32, PredicateDefinition>,
-    O: ReadableTable<(u32, [u8; 16], &'static str), [u8; 3]>,
-{
-    let row = registry
-        .get(&predicate.raw())?
-        .map(|row| row.value())
-        .ok_or(SpaceSchemaError::UnknownPredicate(predicate))?;
-    let qname = format!("{}:{}", row.namespace, row.name);
-    if let Some((cardinality, volatile)) = store::predicate(overlay, scope, &qname)? {
-        return Ok(PredicateFacts {
-            cardinality: cardinality.ladder(),
-            volatile,
-        });
+    qname: &str,
+) -> Result<SpacePredicateRule, StatementOpError> {
+    if scope.space_id_bytes == SPACE_BASE {
+        return Ok(SpacePredicateRule::Open);
     }
-    Ok(PredicateFacts {
-        cardinality: if row.is_stateful {
-            Cardinality::ManyToOne
-        } else {
-            Cardinality::OneToMany
-        },
-        volatile: row.is_volatile,
-    })
+    let (namespace, space) = (scope.namespace_id, scope.space_id_bytes);
+    let schemas = wtxn.open_table(store::SCHEMAS)?;
+    if schemas.get(&(namespace, space))?.is_none() {
+        return Ok(SpacePredicateRule::Open);
+    }
+    let overlay = wtxn.open_table(store::PREDICATES)?;
+    let declared = store::predicate(&overlay, scope, qname).map_err(statement_error)?;
+    Ok(declared.map_or(SpacePredicateRule::Undeclared, |row| {
+        SpacePredicateRule::Declared { kind: row.kind }
+    }))
+}
+
+fn statement_error(error: SpaceSchemaError) -> StatementOpError {
+    match error {
+        SpaceSchemaError::Storage(error) => StatementOpError::Storage(error),
+        SpaceSchemaError::Table(error) => StatementOpError::Table(error),
+        _ => StatementOpError::DecodeFailed,
+    }
 }
 
 /// Creates the space schema tables in `wtxn`, so a read transaction finds

@@ -1050,7 +1050,7 @@ async fn schema_upload_as(
             allow_breaking: false,
             request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as,
-            scope: brain_protocol::SchemaScope::Namespace,
+            scope: brain_protocol::SchemaScope::Space,
         }),
     )
     .await
@@ -1080,16 +1080,16 @@ async fn capabilities_as(
 
 /// The shared-pool gateway runs schema ops and capability discovery AS the
 /// tenant: a delegated SCHEMA_UPLOAD (with an explicit `SCHEMA_UPLOAD`
-/// grant) lands in the tenant's namespace, SCHEMA_GET binds to the effective
+/// grant) lands in the tenant's space, SCHEMA_GET binds to the effective
 /// namespace (a foreign one is refused), a delegated upload that does not
 /// name `SCHEMA_UPLOAD` is refused, and GET_CAPABILITIES lists only the
-/// effective caller's own namespace.
+/// effective caller's own space schema namespace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn act_as_schema_ops_and_capabilities_run_as_tenant() {
     use brain_metadata::api_keys::bits;
     use brain_protocol::SchemaGetRequest;
 
-    let server = start(1).await;
+    let (server, _data_dir) = start_real().await;
     let svc_space = *uuid::Uuid::now_v7().as_bytes();
     let svc_token = server.mint_with_may_act(
         "svc",
@@ -1129,7 +1129,9 @@ async fn act_as_schema_ops_and_capabilities_run_as_tenant() {
         expect_error(op, &body, ErrorCodeWire::PermissionDenied, what);
     }
 
-    // Granted: each tenant's upload lands in its own namespace.
+    // Granted: each tenant's upload lands in its own space.
+    create_space_as(&mut svc, 21, "tenant_a", "space-a").await;
+    create_space_as(&mut svc, 25, "tenant_b", "space-b").await;
     for (i, (ns, space, doc)) in [
         ("tenant_a", "space-a", doc_a),
         ("tenant_b", "space-b", doc_b),
@@ -1148,7 +1150,7 @@ async fn act_as_schema_ops_and_capabilities_run_as_tenant() {
             ResponseBody::SchemaUpload(r) if op == Opcode::SchemaUploadResp.as_u16() => {
                 assert!(r.validation_errors.is_empty(), "{:?}", r.validation_errors);
                 assert_eq!(r.namespace, ns);
-                assert!(r.schema_version >= 1);
+                assert_eq!(r.schema_version, 1);
             }
             other => panic!("granted upload for {ns} failed: 0x{op:04x} {other:?}"),
         }
@@ -1169,7 +1171,8 @@ async fn act_as_schema_ops_and_capabilities_run_as_tenant() {
         "cross-tenant upload",
     );
 
-    // SCHEMA_GET binds to the effective namespace.
+    // SCHEMA_GET binds to the effective namespace and answers the effective
+    // space's own schema.
     let get = |namespace: &str| {
         RequestBody::SchemaGet(SchemaGetRequest {
             namespace: namespace.into(),
@@ -1181,6 +1184,12 @@ async fn act_as_schema_ops_and_capabilities_run_as_tenant() {
     match body {
         ResponseBody::SchemaGet(r) if op == Opcode::SchemaGetResp.as_u16() => {
             assert_eq!(r.namespace, "tenant_a");
+            assert_eq!(r.schema_version, 1);
+            assert!(
+                r.schema_document.contains("prefers"),
+                "{}",
+                r.schema_document
+            );
         }
         other => panic!("own-namespace get failed: 0x{op:04x} {other:?}"),
     }
@@ -1192,8 +1201,10 @@ async fn act_as_schema_ops_and_capabilities_run_as_tenant() {
         "cross-tenant get",
     );
 
-    // Capabilities: each effective caller sees only its own namespace; the
-    // gateway's own identity ("svc", no schema) sees none of the tenants.
+    // Capabilities: each effective caller sees only its own space's schema
+    // namespace, a sibling space without a schema sees none, and the
+    // gateway's own identity ("svc", no space created) sees none of the
+    // tenants.
     assert_eq!(
         capabilities_as(&mut svc, 13, Some(act_as("tenant_a", "space-a"))).await,
         ["tenant_a"]
@@ -1201,6 +1212,12 @@ async fn act_as_schema_ops_and_capabilities_run_as_tenant() {
     assert_eq!(
         capabilities_as(&mut svc, 15, Some(act_as("tenant_b", "space-b"))).await,
         ["tenant_b"]
+    );
+    create_space_as(&mut svc, 27, "tenant_a", "space-c").await;
+    assert!(
+        capabilities_as(&mut svc, 29, Some(act_as("tenant_a", "space-c")))
+            .await
+            .is_empty()
     );
     assert!(capabilities_as(&mut svc, 17, None).await.is_empty());
 
@@ -1301,7 +1318,7 @@ async fn admin_never_survives_a_delegation_hop() {
     use brain_metadata::api_keys::bits;
     use brain_protocol::SchemaReplaceRequest;
 
-    let server = start(1).await;
+    let (server, _data_dir) = start_real().await;
     let svc_space = *uuid::Uuid::now_v7().as_bytes();
     // The service principal holds ADMIN itself — the exploitable shape.
     let svc_token = server.mint_with_may_act(
@@ -1314,6 +1331,7 @@ async fn admin_never_survives_a_delegation_hop() {
         .await
         .expect("connect svc");
     handshake_as(&mut svc, &svc_token).await;
+    create_space_as(&mut svc, 101, "tenant_a", "space-a").await;
 
     // Naming ADMIN is refused outright: it is not delegable.
     let replace = |selector: ActAs| {
@@ -1325,7 +1343,7 @@ define predicate prefers { kind: Preference object: Value<text> }
             force_drop_existing: true,
             request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: Some(selector),
-            scope: brain_protocol::SchemaScope::Namespace,
+            scope: brain_protocol::SchemaScope::Space,
         })
     };
     let (op, body) = round_trip(
@@ -1407,7 +1425,7 @@ async fn act_as_grant_beyond_delegator_is_denied() {
         force_drop_existing: true,
         request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: Some(act_as_granting("tenant_a", "space-a", bits::ADMIN)),
-        scope: brain_protocol::SchemaScope::Namespace,
+        scope: brain_protocol::SchemaScope::Space,
     });
     let (op, body) = round_trip(&mut svc, 1, replace).await;
     expect_error(

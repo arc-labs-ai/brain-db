@@ -65,6 +65,7 @@ use {
 };
 
 use crate::db::MetadataDb;
+use crate::memory_kind_byte::memory_kind_to_u8;
 use crate::tables::edge::{self, zero_disambiguator, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::entity_mention::{SubjectDataKeys, SubjectId};
 use crate::tables::fingerprint::{
@@ -72,8 +73,8 @@ use crate::tables::fingerprint::{
 };
 use crate::tables::idempotency::{response_kind, IdempotencyEntry, IDEMPOTENCY_TABLE};
 use crate::tables::memory::{
-    flags, memory_kind_to_u8, memory_scope_index_put, space_timeline_key, MemoryMetadata,
-    MEMORIES_BY_SCOPE_TABLE, MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
+    flags, memory_scope_index_put, space_timeline_key, MemoryMetadata, MEMORIES_BY_SCOPE_TABLE,
+    MEMORIES_BY_SPACE_TIMELINE_TABLE, MEMORIES_TABLE,
 };
 use crate::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
 use crate::tables::memory_payload::{
@@ -85,7 +86,7 @@ use crate::tables::text::TEXTS_TABLE;
 use crate::tables::vector_pointer::memory_vector_pointer_remove;
 use crate::SpaceMemoryState;
 
-use super::{edge_payload_to_data, names_another_tenants_row, transient};
+use super::{edge_payload_to_data, names_another_tenants_row, transient, MemoryReplay};
 
 #[cfg(target_os = "linux")]
 impl PublishedSpaceRecords {
@@ -1752,6 +1753,28 @@ impl PublishedSpaceRecords {
         keys: &dyn SubjectDataKeys,
         lexical: Option<&LexicalIndexing<'_>>,
     ) -> Result<SpaceEncodeReceipt, MetadataSinkError> {
+        let txn = db.write_txn().map_err(transient)?;
+        self.require_encode_owner(db, &txn, namespace, active)?;
+        let receipt = self.write_space_encode(db, &txn, namespace, lsn, record, keys, lexical)?;
+        txn.commit().map_err(transient)?;
+        Ok(receipt)
+    }
+
+    /// Writes a synced ENCODE in `txn`, which the caller has proven this
+    /// generation owns and commits, and advances the generation's next LSN
+    /// past `lsn`. The memory's text is filed under `lexical` with its row. A
+    /// repeat of an already-written ENCODE writes nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_space_encode(
+        &self,
+        db: &MetadataDb,
+        txn: &redb::WriteTransaction,
+        namespace: NamespaceId,
+        lsn: Lsn,
+        record: &SpaceEncodePayload,
+        keys: &dyn SubjectDataKeys,
+        lexical: Option<&LexicalIndexing<'_>>,
+    ) -> Result<SpaceEncodeReceipt, MetadataSinkError> {
         let identity = self.identity();
         let body = record
             .body_for(identity, namespace)
@@ -1766,9 +1789,7 @@ impl PublishedSpaceRecords {
         }
         let receipt = SpaceEncodeReceipt::from_payload(namespace, lsn, record)
             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
-        let txn = db.write_txn().map_err(transient)?;
-        self.require_encode_owner(db, &txn, namespace, active)?;
-        let status = insert_space_encode_receipt(&txn, identity, namespace, &receipt)
+        let status = insert_space_encode_receipt(txn, identity, namespace, &receipt)
             .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
         let row_exists = {
             let rows = txn.open_table(MEMORIES_TABLE).map_err(transient)?;
@@ -1800,15 +1821,14 @@ impl PublishedSpaceRecords {
             }
         }
         db.apply_new_encode(
-            &txn,
+            txn,
             lsn.raw(),
             body.created_at_unix_nanos,
             body,
             EncodeTarget::Published(self.generation(), keys, lexical),
         )?;
-        refile_session_memory(&txn, body.memory_id).map_err(transient)?;
-        db.bump_next_lsn_in_txn(&txn, lsn.raw())?;
-        txn.commit().map_err(transient)?;
+        refile_session_memory(txn, body.memory_id).map_err(transient)?;
+        db.bump_next_lsn_in_txn(txn, lsn.raw())?;
         Ok(receipt)
     }
 
@@ -2125,8 +2145,8 @@ pub fn cascade_space_forget(
     Ok(())
 }
 
-impl MetadataDb {
-    pub(super) fn apply_encode(
+impl MemoryReplay for MetadataDb {
+    fn apply_encode(
         &self,
         lsn: u64,
         timestamp_ns: u64,
@@ -2139,6 +2159,120 @@ impl MetadataDb {
         self.apply_encode_with_frames(lsn, timestamp_ns, p, &paths)
     }
 
+    /// Tombstone a memory owned by the record's scope and purge its payloads in hard mode.
+    ///
+    /// Hard mode removes the vector pointer; an absent pointer is a no-op. This does
+    /// not reclaim frame bytes: the frame retains the row's sealed vector until
+    /// compaction rewrites it. Erasure relies on destroying the sealing key, not
+    /// overwriting the frame.
+    fn apply_forget(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        p: &ForgetPayload,
+    ) -> Result<(), MetadataSinkError> {
+        let wtxn = self.db().begin_write().map_err(transient)?;
+        self.apply_forget_in_txn(&wtxn, lsn, timestamp_ns, p)?;
+        self.bump_next_lsn_in_txn(&wtxn, lsn)?;
+        wtxn.commit().map_err(transient)?;
+        Ok(())
+    }
+
+    fn apply_restore_memory(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        p: &RestorePayload,
+    ) -> Result<(), MetadataSinkError> {
+        let wtxn = self.db().begin_write().map_err(transient)?;
+        Self::apply_restore_in_txn(&wtxn, lsn, timestamp_ns, p)?;
+        self.bump_next_lsn_in_txn(&wtxn, lsn)?;
+        wtxn.commit().map_err(transient)?;
+        Ok(())
+    }
+
+    fn apply_update_kind(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        p: &UpdateKindPayload,
+    ) -> Result<(), MetadataSinkError> {
+        let wtxn = self.db().begin_write().map_err(transient)?;
+        {
+            let key = p.memory_id.to_be_bytes();
+            {
+                let mut t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
+                let existing = t.get(&key).map_err(transient)?.map(|a| a.value());
+                if let Some(mut mem) = existing {
+                    mem.kind = memory_kind_to_u8(p.new_kind);
+                    t.insert(&key, &mem).map_err(transient)?;
+                }
+            }
+            // No RequestId in UpdateKindPayload — skip idempotency table.
+            let _ = timestamp_ns; // currently unused; reserved for future audit
+            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
+        }
+        wtxn.commit().map_err(transient)?;
+        Ok(())
+    }
+
+    fn apply_update_session(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        p: &UpdateSessionPayload,
+    ) -> Result<(), MetadataSinkError> {
+        let wtxn = self.db().begin_write().map_err(transient)?;
+        {
+            let key = p.memory_id.to_be_bytes();
+            // The timeline index files a memory under its session, so moving
+            // the session refiles it: the memory holds exactly one timeline
+            // entry, under its current session. That keeps the entry on the
+            // key a later forget derives from the row, so a forgotten memory
+            // leaves the timeline and never surfaces as a temporal
+            // predecessor.
+            let refile = {
+                let mut t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
+                let existing = t.get(&key).map_err(transient)?.map(|a| a.value());
+                match existing {
+                    Some(mut mem) => {
+                        let old_key = space_timeline_key(
+                            mem.namespace_id,
+                            mem.space_id_bytes,
+                            mem.created_at_unix_nanos,
+                            mem.session_id,
+                            mem.memory_id_bytes,
+                        );
+                        mem.session_id = p.new_session_id.raw();
+                        let new_key = space_timeline_key(
+                            mem.namespace_id,
+                            mem.space_id_bytes,
+                            mem.created_at_unix_nanos,
+                            mem.session_id,
+                            mem.memory_id_bytes,
+                        );
+                        t.insert(&key, &mem).map_err(transient)?;
+                        Some((old_key, new_key))
+                    }
+                    None => None,
+                }
+            };
+            if let Some((old_key, new_key)) = refile {
+                let mut t = wtxn
+                    .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
+                    .map_err(transient)?;
+                let _ = t.remove(old_key.as_slice()).map_err(transient)?;
+                t.insert(new_key.as_slice(), ()).map_err(transient)?;
+            }
+            let _ = timestamp_ns;
+            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
+        }
+        wtxn.commit().map_err(transient)?;
+        Ok(())
+    }
+}
+
+impl MetadataDb {
     /// Replay an ENCODE into its row store and its space's vector frames.
     ///
     /// An existing memory row skips both the metadata writes and the frame append.
@@ -2186,7 +2320,7 @@ impl MetadataDb {
         p: &EncodePayload,
         frame_paths: &brain_storage::layout::SpacePaths,
     ) -> Result<(), MetadataSinkError> {
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         let already_applied = {
             let table = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
             let existing = table.get(&p.memory_id.to_be_bytes()).map_err(transient)?;
@@ -2634,25 +2768,6 @@ impl MetadataDb {
         Ok(())
     }
 
-    /// Tombstone a memory owned by the record's scope and purge its payloads in hard mode.
-    ///
-    /// Hard mode removes the vector pointer; an absent pointer is a no-op. This does
-    /// not reclaim frame bytes: the frame retains the row's sealed vector until
-    /// compaction rewrites it. Erasure relies on destroying the sealing key, not
-    /// overwriting the frame.
-    pub(super) fn apply_forget(
-        &self,
-        lsn: u64,
-        timestamp_ns: u64,
-        p: &ForgetPayload,
-    ) -> Result<(), MetadataSinkError> {
-        let wtxn = self.db.begin_write().map_err(transient)?;
-        self.apply_forget_in_txn(&wtxn, lsn, timestamp_ns, p)?;
-        self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        wtxn.commit().map_err(transient)?;
-        Ok(())
-    }
-
     /// Tombstones `p`'s memory and records `p`'s request as answered.
     fn apply_forget_in_txn(
         &self,
@@ -2927,19 +3042,6 @@ impl MetadataDb {
         Ok(false)
     }
 
-    pub(super) fn apply_restore_memory(
-        &self,
-        lsn: u64,
-        timestamp_ns: u64,
-        p: &RestorePayload,
-    ) -> Result<(), MetadataSinkError> {
-        let wtxn = self.db.begin_write().map_err(transient)?;
-        Self::apply_restore_in_txn(&wtxn, lsn, timestamp_ns, p)?;
-        self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        wtxn.commit().map_err(transient)?;
-        Ok(())
-    }
-
     /// Re-activate a soft-forgotten memory owned by the record's scope.
     /// Returns `true` only when the row went from soft-forgotten to active.
     fn apply_restore_in_txn(
@@ -3094,86 +3196,6 @@ impl MetadataDb {
             }
         }
         Ok(restored)
-    }
-
-    pub(super) fn apply_update_kind(
-        &self,
-        lsn: u64,
-        timestamp_ns: u64,
-        p: &UpdateKindPayload,
-    ) -> Result<(), MetadataSinkError> {
-        let wtxn = self.db.begin_write().map_err(transient)?;
-        {
-            let key = p.memory_id.to_be_bytes();
-            {
-                let mut t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
-                let existing = t.get(&key).map_err(transient)?.map(|a| a.value());
-                if let Some(mut mem) = existing {
-                    mem.kind = memory_kind_to_u8(p.new_kind);
-                    t.insert(&key, &mem).map_err(transient)?;
-                }
-            }
-            // No RequestId in UpdateKindPayload — skip idempotency table.
-            let _ = timestamp_ns; // currently unused; reserved for future audit
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        }
-        wtxn.commit().map_err(transient)?;
-        Ok(())
-    }
-
-    pub(super) fn apply_update_session(
-        &self,
-        lsn: u64,
-        timestamp_ns: u64,
-        p: &UpdateSessionPayload,
-    ) -> Result<(), MetadataSinkError> {
-        let wtxn = self.db.begin_write().map_err(transient)?;
-        {
-            let key = p.memory_id.to_be_bytes();
-            // The timeline index files a memory under its session, so moving
-            // the session refiles it: the memory holds exactly one timeline
-            // entry, under its current session. That keeps the entry on the
-            // key a later forget derives from the row, so a forgotten memory
-            // leaves the timeline and never surfaces as a temporal
-            // predecessor.
-            let refile = {
-                let mut t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
-                let existing = t.get(&key).map_err(transient)?.map(|a| a.value());
-                match existing {
-                    Some(mut mem) => {
-                        let old_key = space_timeline_key(
-                            mem.namespace_id,
-                            mem.space_id_bytes,
-                            mem.created_at_unix_nanos,
-                            mem.session_id,
-                            mem.memory_id_bytes,
-                        );
-                        mem.session_id = p.new_session_id.raw();
-                        let new_key = space_timeline_key(
-                            mem.namespace_id,
-                            mem.space_id_bytes,
-                            mem.created_at_unix_nanos,
-                            mem.session_id,
-                            mem.memory_id_bytes,
-                        );
-                        t.insert(&key, &mem).map_err(transient)?;
-                        Some((old_key, new_key))
-                    }
-                    None => None,
-                }
-            };
-            if let Some((old_key, new_key)) = refile {
-                let mut t = wtxn
-                    .open_table(MEMORIES_BY_SPACE_TIMELINE_TABLE)
-                    .map_err(transient)?;
-                let _ = t.remove(old_key.as_slice()).map_err(transient)?;
-                t.insert(new_key.as_slice(), ()).map_err(transient)?;
-            }
-            let _ = timestamp_ns;
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        }
-        wtxn.commit().map_err(transient)?;
-        Ok(())
     }
 }
 

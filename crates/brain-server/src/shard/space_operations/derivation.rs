@@ -8,13 +8,16 @@ use brain_core::{
     EntityId, EntityTypeId, ExtractorId, MemoryId, MemoryKind, NamespaceId, RelationId, RequestId,
     SessionId, StatementId, StatementKind, SubjectId,
 };
+use brain_metadata::entity::FuzzyVerdict;
 use brain_metadata::{
-    read_space_derivation_receipt, DerivationOrigin, DerivationSettlement, DerivedEntity,
-    DerivedGraph, DerivedNode, DerivedRelation, EntityKeys, QualifiedName, SpaceDerivation,
-    SpaceDerivationApplied, SpaceWork, MAX_DERIVATIONS_PER_RECORD,
+    extraction_entity_verdicts, read_space_derivation_receipt, DerivationOrigin,
+    DerivationSettlement, DerivedEntity, DerivedGraph, DerivedNode, DerivedRelation, EntityKeys,
+    QualifiedName, SpaceDerivation, SpaceDerivationApplied, SpaceWork, MAX_DERIVATIONS_PER_RECORD,
+    MAX_DERIVED_ENTITIES,
 };
 use brain_metadata::{GenerationRootKeys, SpaceClaim as GenerationClaim};
 use brain_ops::handlers::statement::validate_statement_create_request;
+use brain_ops::index::text_indexer::LexicalChange;
 use brain_ops::writer::WalSinkError;
 use brain_ops::{OpError, RequestCaller};
 use brain_planner::executor::ResidentSpaceRead;
@@ -35,7 +38,7 @@ use brain_storage::wal::{
 use brain_storage::SpaceIdentity;
 use brain_workers::workers::{
     DerivationMemberOutcome, SpaceDerivationCommitted, SpaceDerivationInput,
-    SpaceDerivationPortError, SpaceDerivationTarget,
+    SpaceDerivationPortError, SpaceDerivationTarget, SpaceVocabulary,
 };
 
 use super::custody::CustodyError;
@@ -239,6 +242,79 @@ impl SpaceOperations {
             Ok(_) => Ok(Vec::new()),
             Err(error) => Err(self.port_refusal(target, error).await),
         }
+    }
+
+    /// What extraction in the target reads from its published generation:
+    /// the entity-type labels its namespace sees there, the kind taxonomy and
+    /// the space's own schema, from one snapshot without its writer.
+    pub async fn derivation_vocabulary(
+        self: Arc<Self>,
+        target: SpaceDerivationTarget,
+    ) -> Result<SpaceVocabulary, SpaceDerivationPortError> {
+        let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
+        let published = match self.published(key, None).await {
+            Ok(published) => published,
+            Err(error) => return Err(self.port_refusal(target, error).await),
+        };
+        let read = published.read().map_err(|error| port_error(error.into()))?;
+        drop(published);
+        glommio::executor()
+            .spawn_blocking(move || {
+                let namespace = self
+                    .namespace_name(target.namespace())
+                    .map_err(port_error)?;
+                read.records()
+                    .with_scoped_snapshot(port_unavailable, |txn, scope| {
+                        let labels = brain_metadata::entity_type_labels_for_namespaces(
+                            txn,
+                            &[namespace.as_str()],
+                        )
+                        .map_err(port_unavailable)?
+                        .remove(&namespace)
+                        .unwrap_or_default();
+                        let kinds = brain_metadata::render_declared_kinds_block(txn, &namespace)
+                            .map_err(port_unavailable)?;
+                        let schema = brain_metadata::space_schema::read_space_schema(txn, scope)
+                            .map_err(port_unavailable)?
+                            .map(|active| active.decls().clone());
+                        Ok(SpaceVocabulary::new(labels, kinds, schema))
+                    })
+            })
+            .await
+    }
+
+    /// The duplicate-search verdict of each `(type, spelling)` an extraction
+    /// by `subject` is about to record in the target, in lookup order, read
+    /// from one snapshot of its published generation without its writer.
+    /// Takes 1..=[`MAX_DERIVED_ENTITIES`] lookups.
+    pub async fn derivation_candidates(
+        self: Arc<Self>,
+        target: SpaceDerivationTarget,
+        subject: SubjectId,
+        lookups: Vec<(QualifiedName, String)>,
+    ) -> Result<Vec<FuzzyVerdict>, SpaceDerivationPortError> {
+        if lookups.is_empty() || lookups.len() > MAX_DERIVED_ENTITIES {
+            return Err(SpaceDerivationPortError::Refused(format!(
+                "a duplicate search holds 1..={MAX_DERIVED_ENTITIES} lookups, not {}",
+                lookups.len()
+            )));
+        }
+        let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
+        let published = match self.published(key, None).await {
+            Ok(published) => published,
+            Err(error) => return Err(self.port_refusal(target, error).await),
+        };
+        let read = published.read().map_err(|error| port_error(error.into()))?;
+        drop(published);
+        glommio::executor()
+            .spawn_blocking(move || {
+                read.records()
+                    .with_scoped_snapshot(port_unavailable, |txn, scope| {
+                        extraction_entity_verdicts(txn, read.keys(), scope, Some(subject), &lookups)
+                            .map_err(port_unavailable)
+                    })
+            })
+            .await
     }
 
     /// Commit 1..=[`MAX_DERIVATIONS_PER_RECORD`] memories' derivations to the
@@ -731,6 +807,11 @@ fn queue_empty(records: &ResidentSpaceUse, kind: SpaceWork) -> Result<bool, OpEr
                 .map(|queued| queued == 0)
                 .map_err(unavailable)
         }),
+        SpaceWork::Consolidation => records.with_scoped_snapshot(unavailable, |txn, _| {
+            brain_metadata::consolidation_queue(txn, 1)
+                .map(|queued| queued.is_empty())
+                .map_err(unavailable)
+        }),
     }
 }
 
@@ -745,7 +826,8 @@ fn queues_entities(members: &[SpaceDerivation]) -> bool {
 impl PendingRecord {
     /// Commit the members to their generation in one transaction at the
     /// record's synced LSN, in record order, then re-measure the space's
-    /// derivation queue. An unresolved append or a failed apply faults the
+    /// derivation queue. The statements a member retracted leave the space's
+    /// lexical index. An unresolved append or a failed apply faults the
     /// space.
     fn finish(
         self,
@@ -768,13 +850,17 @@ impl PendingRecord {
         match committed {
             Ok(applied) => {
                 ctx.measure_backlog();
-                (
-                    Effect::Applied {
-                        lsn,
-                        lexical: Vec::new(),
-                    },
-                    Ok(applied),
-                )
+                let (namespace, space) = (ctx.namespace(), ctx.identity().space());
+                let lexical = applied
+                    .iter()
+                    .flat_map(SpaceDerivationApplied::retracted)
+                    .map(|&id| LexicalChange::StatementRemoved {
+                        namespace,
+                        space,
+                        id,
+                    })
+                    .collect();
+                (Effect::Applied { lsn, lexical }, Ok(applied))
             }
             Err(error) => {
                 tracing::error!(wal_lsn = lsn.raw(), error = %error, "synced space derivation needs replay reconciliation");
@@ -800,7 +886,7 @@ fn refused_only(answers: Vec<MemberAnswer>) -> Vec<DerivationMemberOutcome> {
 /// Admit the payload key of `subject` (`None` is the space payload key)
 /// before its record is sealed. An admission whose publication is uncertain
 /// faults the space under `request_id`.
-fn admit_payload_key(
+pub fn admit_payload_key(
     ctx: &LaneCtx<'_>,
     subject: Option<Option<SubjectId>>,
     request_id: RequestId,

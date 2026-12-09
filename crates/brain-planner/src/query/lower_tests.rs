@@ -796,8 +796,46 @@ fn unknown_stats_lower_exactly_as_without_stats() {
         let known_text = known
             .explain(bound.limit(), None, &no_stats)
             .replace("estimate=exact(7)", "estimate=unknown")
-            .replace("estimate=estimated(10)", "estimate=unknown");
+            .replace("estimate=estimated(10)", "estimate=unknown")
+            .replace("estimate=estimated(3)", "estimate=unknown");
         assert_eq!(known_text, before.explain(bound.limit(), None, &no_stats));
+    }
+}
+
+#[test]
+fn planned_limit_and_hydrate_estimate_the_rows_returned() {
+    let bound = bound(3, Some(384));
+    let limit = bound.limit().get() as u64;
+    for (rows, returned) in [(0, 0), (limit - 1, limit - 1), (limit, limit), (10, limit)] {
+        let plan = planned(
+            &bound,
+            &recall(&bound, true),
+            None,
+            observed(rows, rows, LexicalState::Ready),
+        )
+        .unwrap();
+        let hydrate = plan.pipeline().unwrap();
+        let PhysicalPlan::Unary(hydrate_node) = hydrate else {
+            panic!("exact recall is rooted at Hydrate");
+        };
+        assert!(matches!(
+            hydrate_node.operator(),
+            UnaryOperator::Hydrate { .. }
+        ));
+        let PhysicalPlan::Unary(limit_node) = hydrate_node.input() else {
+            panic!("Hydrate consumes Limit");
+        };
+        assert!(matches!(limit_node.operator(), UnaryOperator::Limit(_)));
+        assert_eq!(
+            hydrate.estimate(),
+            Estimate::Estimated(returned),
+            "rows={rows}"
+        );
+        assert_eq!(
+            hydrate_node.input().estimate(),
+            Estimate::Estimated(returned),
+            "rows={rows}"
+        );
     }
 }
 

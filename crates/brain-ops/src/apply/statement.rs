@@ -4,8 +4,10 @@
 //! Supersede(Statement). Each ports to a brain-metadata
 //! helper that runs inside the wtxn.
 
-use brain_core::{EvidenceRef, Statement, StatementId, TombstoneReason};
-use brain_metadata::entity::{ops::EntityOpError, trigram::TrigramOpError};
+use brain_core::{StatementId, TombstoneReason};
+use brain_metadata::entity::{
+    duplicates::MergeProposalError, ops::EntityOpError, trigram::TrigramOpError,
+};
 use brain_metadata::schema::kind::KindOpError;
 use brain_metadata::schema::predicate::{predicate_intern_or_get, PredicateOpError};
 use brain_metadata::statement::{
@@ -16,13 +18,12 @@ use brain_metadata::tables::statement::{statement_flags, StatementMetadata, STAT
 use brain_metadata::DeclScope;
 use brain_planner::executor::writer::WriteRefusal;
 use redb::{ReadableTable, WriteTransaction};
-use smallvec::SmallVec;
 
 use super::{ApplyError, RedbFault};
 use crate::error::mention_cap_reason;
+use crate::upsert_phase::statement_from_upsert_phase;
 use crate::write::{
-    EvidenceRefPhase, Phase, PhaseAck, SupersedeReplacement, SupersedeTarget, TombstoneTarget,
-    Write,
+    Phase, PhaseAck, SupersedeReplacement, SupersedeTarget, TombstoneTarget, Write,
 };
 
 pub fn apply_upsert_statement(
@@ -301,7 +302,8 @@ fn statement_op_err(ctx: &'static str, e: StatementOpError) -> ApplyError {
         | E::EntityOp(
             EntityOpError::Storage(ref e)
             | EntityOpError::TrigramOp(TrigramOpError::Storage(ref e))
-            | EntityOpError::MentionStorage(MentionStorageError::Storage(ref e)),
+            | EntityOpError::MentionStorage(MentionStorageError::Storage(ref e))
+            | EntityOpError::MergeProposal(MergeProposalError::Storage(ref e)),
         ) => ApplyError::Storage {
             fault: e.storage_fault(),
             detail,
@@ -311,7 +313,8 @@ fn statement_op_err(ctx: &'static str, e: StatementOpError) -> ApplyError {
         | E::EntityOp(
             EntityOpError::Table(ref e)
             | EntityOpError::TrigramOp(TrigramOpError::Table(ref e))
-            | EntityOpError::MentionStorage(MentionStorageError::Table(ref e)),
+            | EntityOpError::MentionStorage(MentionStorageError::Table(ref e))
+            | EntityOpError::MergeProposal(MergeProposalError::Table(ref e)),
         ) => ApplyError::Storage {
             fault: e.storage_fault(),
             detail,
@@ -347,81 +350,9 @@ fn statement_op_err(ctx: &'static str, e: StatementOpError) -> ApplyError {
             EntityOpError::Key(_)
             | EntityOpError::MergeRedirectCycle(_)
             | EntityOpError::MentionStorage(_)
-            | EntityOpError::MentionIndexCorrupt,
+            | EntityOpError::MentionIndexCorrupt
+            | EntityOpError::MergeProposal(MergeProposalError::UnknownRule(_)),
         ) => ApplyError::Invariant(detail),
-    }
-}
-
-/// Build the [`Statement`] a [`Phase::UpsertStatement`] describes, given
-/// the resolved predicate. Shared by the apply path (which interns the
-/// predicate inside its wtxn, then persists) and the WAL-mapping path
-/// (which passes the phase's placeholder predicate and carries the intern
-/// hint for recovery to re-resolve) — so both agree on every
-/// non-predicate field. Returns `None` for any other phase shape.
-pub(crate) fn statement_from_upsert_phase(
-    phase: &Phase,
-    predicate: brain_core::PredicateId,
-) -> Option<Statement> {
-    let Phase::UpsertStatement {
-        id,
-        kind,
-        subject,
-        object,
-        polarity,
-        tier,
-        writer,
-        asserted_by,
-        confidence,
-        evidence,
-        valid_from_unix_nanos,
-        valid_to_unix_nanos,
-        extractor,
-        extracted_at_unix_nanos,
-        schema_version,
-        ..
-    } = phase
-    else {
-        return None;
-    };
-    let evidence_ref = build_evidence_ref(evidence);
-    let mut s = Statement::new_root(
-        *id,
-        *kind,
-        *subject,
-        predicate,
-        object.clone(),
-        *polarity,
-        *tier,
-        *writer,
-        *confidence,
-        evidence_ref,
-        *extractor,
-        *extracted_at_unix_nanos,
-        *schema_version,
-    );
-    s.valid_from_unix_nanos = *valid_from_unix_nanos;
-    s.valid_to_unix_nanos = *valid_to_unix_nanos;
-    s.asserted_by = *asserted_by;
-    Some(s)
-}
-
-fn build_evidence_ref(phase_ref: &EvidenceRefPhase) -> EvidenceRef {
-    match phase_ref {
-        EvidenceRefPhase::Inline(entries) => {
-            let mut sv: SmallVec<[brain_core::EvidenceEntry; brain_core::INLINE_EVIDENCE_CAP]> =
-                SmallVec::new();
-            for &e in entries {
-                if sv.len() == brain_core::INLINE_EVIDENCE_CAP {
-                    break;
-                }
-                sv.push(e);
-            }
-            EvidenceRef::inline(sv)
-        }
-        // The entries ride the phase so the WAL record can carry them; the
-        // row itself is allocated before this apply, so what the statement
-        // stores is the citation.
-        EvidenceRefPhase::Overflow { id, .. } => EvidenceRef::Overflow(*id),
     }
 }
 

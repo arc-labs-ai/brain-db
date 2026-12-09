@@ -459,6 +459,35 @@ pub fn merge_proposals_of(
     Ok(out)
 }
 
+/// The entities paired with `entity` by a merge proposal, on either side:
+/// first the candidates proposed for it, by candidate id, then the entities
+/// proposed as duplicates of it, by their id. Distinct, at most `limit`, and
+/// at most `limit` rows are read from each side.
+pub fn merge_proposal_counterparts(
+    rtxn: &ReadTransaction,
+    entity: EntityId,
+    limit: usize,
+) -> Result<Vec<EntityId>, MergeProposalError> {
+    let bytes = entity.to_bytes();
+    let range = (bytes, [0u8; 16])..=(bytes, [0xFF; 16]);
+    let mut out: Vec<EntityId> = Vec::with_capacity(limit);
+    let table = rtxn.open_table(PROPOSALS)?;
+    for entry in table.range(range.clone())?.take(limit) {
+        out.push(EntityId::from(entry?.0.value().1));
+    }
+    let reverse = rtxn.open_table(PROPOSALS_BY_CANDIDATE)?;
+    for entry in reverse.range(range)?.take(limit) {
+        if out.len() == limit {
+            break;
+        }
+        let other = EntityId::from(entry?.0.value().1);
+        if !out.contains(&other) {
+            out.push(other);
+        }
+    }
+    Ok(out)
+}
+
 /// Remove one proposal. Returns whether it was stored.
 pub fn merge_proposal_remove(
     wtxn: &WriteTransaction,

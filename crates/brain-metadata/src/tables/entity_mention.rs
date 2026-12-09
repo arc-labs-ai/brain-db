@@ -78,6 +78,7 @@ use redb::{ReadableTable, TableDefinition, WriteTransaction};
 use zeroize::Zeroizing;
 
 use crate::impl_redb_rkyv_value;
+use crate::row_aad::{push_hex, RowBinding, SPACE_KEYED};
 use crate::tables::scope::RowScope;
 
 // ---------------------------------------------------------------------------
@@ -1049,24 +1050,13 @@ impl RowAad {
     pub fn namespace(&self) -> &str {
         &self.namespace
     }
+}
 
-    /// The row binding: the payload is authenticated against the
-    /// scope-qualified row id and the row class, so it opens on no other
-    /// row, subject, space, instant or class.
-    pub(crate) fn binding(&self) -> Binding<'_> {
+impl RowBinding for RowAad {
+    fn binding(&self) -> Binding<'_> {
         Binding::row(&self.namespace, &self.row, self.purpose)
     }
 }
-
-/// What the associated data's subject component renders as for a row that
-/// names no subject.
-///
-/// Not 32 hex digits, and a subject always renders as exactly that, so no
-/// subject id can produce this string. That is what stops a space-sealed
-/// payload from being presentable as some subject's own, and a
-/// reassignment that moved only the column leaves a payload that opens
-/// under neither key.
-pub(crate) const SPACE_KEYED: &str = "space";
 
 /// Associated data for stable mention spelling or per-memory citation payloads.
 pub struct MentionAad(RowAad);
@@ -1150,13 +1140,6 @@ impl MentionAad {
     #[must_use]
     pub fn as_row_aad(&self) -> &RowAad {
         &self.0
-    }
-}
-
-pub(crate) fn push_hex(out: &mut String, bytes: &[u8]) {
-    use std::fmt::Write;
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
     }
 }
 

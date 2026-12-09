@@ -28,6 +28,7 @@ use crate::handlers::limits::{
 use crate::handlers::writer_handle::real_writer_handle;
 use crate::index::text_indexer::LexicalChange;
 use crate::metrics::read_degrade::{global as read_degrade_metrics, ReadDegradeReason};
+use crate::question_bridge::RetireQuestionPoints;
 use crate::write::{
     EvidenceRefPhase, Phase, PhaseAck, SupersedeReplacement, SupersedeReplacementId,
     SupersedeTarget, TombstoneTarget, Write, WriteId,
@@ -60,9 +61,9 @@ use redb::ReadableTable;
 
 use super::currency::{load_contest, require_currency_move};
 
-// 30 days. Used by STATEMENT_RETRACT for the
-// will_zero_at hint.
-const RETRACT_GRACE_NANOS: u64 = 30 * 24 * 60 * 60 * 1_000_000_000;
+/// How long a retracted claim stays on record before it is reclaimed: 30
+/// days, answered as STATEMENT_RETRACT's `will_zero_at_unix_nanos`.
+pub const RETRACT_GRACE_NANOS: u64 = 30 * 24 * 60 * 60 * 1_000_000_000;
 const LIST_LIMIT_MAX: u32 = 1000;
 
 /// Whether statement `id`'s row belongs to the caller's `(namespace,
@@ -2582,6 +2583,7 @@ mod supersession_walk_tests {
 
 #[cfg(test)]
 mod auto_supersede_question_bridge_tests {
+    use crate::question_bridge::RetireQuestionPoints;
     use crate::write::{EvidenceRefPhase, Phase, PhaseAck, Write, WriteId};
     use crate::writer::RealWriterHandle;
     use brain_core::{
@@ -2633,7 +2635,7 @@ mod auto_supersede_question_bridge_tests {
         // path never reads, and `statement_create` then refuses for want of a
         // registered subject.
         let metadata = writer
-            .store_for(brain_core::NamespaceId::SYSTEM)
+            .store_for_tests(brain_core::NamespaceId::SYSTEM)
             .expect("caller namespace store must open");
         let _ = &metadata;
         Fixture {

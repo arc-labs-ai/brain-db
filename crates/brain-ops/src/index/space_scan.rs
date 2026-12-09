@@ -12,7 +12,7 @@ use brain_metadata::tables::vector_pointer::{group_by_frame, SealedUnder, Vector
 use brain_storage::frames::writer::FrameKey;
 use brain_storage::frames::{row_ids, FrameError, BODY_PREFIX_BYTES, ROW_ID_BYTES, VECTOR_BYTES};
 
-use super::semantic_retriever::cosine_prenorm;
+use super::similarity::cosine_prenorm;
 
 /// A failed frame read, invalid body, or inconsistent row placement or key.
 #[derive(Debug, thiserror::Error)]

@@ -191,6 +191,7 @@ pub struct SpaceWorkHints {
     derivation: KindHints,
     links: KindHints,
     entity_vectors: KindHints,
+    consolidation: KindHints,
 }
 
 impl SpaceWorkHints {
@@ -204,6 +205,7 @@ impl SpaceWorkHints {
             derivation: KindHints::new(),
             links: KindHints::new(),
             entity_vectors: KindHints::new(),
+            consolidation: KindHints::new(),
         }
     }
 
@@ -212,6 +214,7 @@ impl SpaceWorkHints {
             SpaceWork::Derivation => &self.derivation,
             SpaceWork::Links => &self.links,
             SpaceWork::EntityVectors => &self.entity_vectors,
+            SpaceWork::Consolidation => &self.consolidation,
         }
     }
 

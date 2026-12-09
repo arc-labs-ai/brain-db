@@ -233,6 +233,17 @@ pub trait RecoverySinks {
         ))
     }
 
+    /// Commit one consolidation step of a space through its exact generation owner.
+    fn apply_space_consolidation(
+        &self,
+        _lsn: crate::wal::record::Lsn,
+        _record: &crate::wal::payload::SpaceConsolidationPayload,
+    ) -> Result<(), MetadataSinkError> {
+        Err(MetadataSinkError::ScopeMismatch(
+            "exact space consolidation recovery owner is unavailable".into(),
+        ))
+    }
+
     /// Retire one space generation through its exact owner. The retirement must run to
     /// completion: every step names only that generation and repeats as a no-op.
     fn apply_space_retire(
@@ -1255,7 +1266,8 @@ pub fn recover(
     ))
 }
 
-/// Applies a space edit, schema, usage, retirement or subject erasure record through its exact generation owner,
+/// Applies a space edit, schema, usage, consolidation, retirement or subject erasure record through
+/// its exact generation owner,
 /// and answers `false` for any other kind. A record inside a legacy transaction, a flagged record
 /// and a frame whose space differs from its payload are refused before any sink is called.
 fn replay_space_request(
@@ -1273,6 +1285,8 @@ fn replay_space_request(
         WalRecordKind::SpaceUsage => {
             sinks.apply_space_usage(record.lsn, &exact_space_request(record, in_legacy_txn)?)
         }
+        WalRecordKind::SpaceConsolidation => sinks
+            .apply_space_consolidation(record.lsn, &exact_space_request(record, in_legacy_txn)?),
         WalRecordKind::SpaceRetire => {
             sinks.apply_space_retire(record.lsn, &exact_space_retire(record, in_legacy_txn)?)
         }
@@ -1971,6 +1985,19 @@ mod tests {
             Ok(())
         }
 
+        fn apply_space_consolidation(
+            &self,
+            lsn: Lsn,
+            record: &crate::wal::payload::SpaceConsolidationPayload,
+        ) -> Result<(), MetadataSinkError> {
+            self.exact_requests.borrow_mut().push((
+                lsn.raw(),
+                WalRecordKind::SpaceConsolidation,
+                record.request_id(),
+            ));
+            Ok(())
+        }
+
         fn apply_space_link(
             &self,
             lsn: Lsn,
@@ -2262,10 +2289,11 @@ mod tests {
         assert!(sinks.applied().is_empty());
     }
 
-    const SPACE_REQUEST_KINDS: [WalRecordKind; 5] = [
+    const SPACE_REQUEST_KINDS: [WalRecordKind; 6] = [
         WalRecordKind::SpaceEdit,
         WalRecordKind::SpaceSchema,
         WalRecordKind::SpaceUsage,
+        WalRecordKind::SpaceConsolidation,
         WalRecordKind::SpaceRetire,
         WalRecordKind::SpaceSubjectErase,
     ];
@@ -2273,8 +2301,8 @@ mod tests {
     /// One space request record of `kind`, request id `rid(request)`.
     fn space_request_record(kind: WalRecordKind, request: u8) -> WalRecord {
         use crate::wal::payload::{
-            SpaceEditPayload, SpaceRetirePayload, SpaceSchemaPayload, SpaceSubjectErasePayload,
-            SpaceUsagePayload,
+            SpaceConsolidationPayload, SpaceEditPayload, SpaceRetirePayload, SpaceSchemaPayload,
+            SpaceSubjectErasePayload, SpaceUsagePayload,
         };
         let identity = crate::SpaceIdentity::new(
             crate::NamespaceUuid::from_bytes(uuid(1)),
@@ -2297,6 +2325,11 @@ mod tests {
             }
             WalRecordKind::SpaceUsage => {
                 SpaceUsagePayload::new(identity, namespace, rid(request), 10, body)
+                    .unwrap()
+                    .wal_record()
+            }
+            WalRecordKind::SpaceConsolidation => {
+                SpaceConsolidationPayload::new(identity, namespace, rid(request), 10, body)
                     .unwrap()
                     .wal_record()
             }
@@ -2341,6 +2374,7 @@ mod tests {
                 space_request_record(WalRecordKind::SpaceUsage, 23),
                 space_request_record(WalRecordKind::SpaceRetire, 24),
                 space_request_record(WalRecordKind::SpaceSubjectErase, 25),
+                space_request_record(WalRecordKind::SpaceConsolidation, 26),
             ],
         );
         let sinks = Sinks::new();
@@ -2353,13 +2387,14 @@ mod tests {
                 (3, WalRecordKind::SpaceUsage, rid(23)),
                 (4, WalRecordKind::SpaceRetire, rid(24)),
                 (5, WalRecordKind::SpaceSubjectErase, rid(25)),
+                (6, WalRecordKind::SpaceConsolidation, rid(26)),
             ]
         );
         assert!(sinks.exact_derivations.borrow().is_empty());
         assert!(sinks.exact_claims.borrow().is_empty());
         assert!(sinks.exact.borrow().is_empty());
         assert!(sinks.applied().is_empty());
-        assert_eq!(report.records_replayed, 5);
+        assert_eq!(report.records_replayed, 6);
     }
 
     #[test]

@@ -23,6 +23,15 @@ use brain_core::{
     EdgeKind, EdgeKindRef, MemoryId, NamespaceId, NodeRef, RequestId, SlotIndex, SpaceId, TxnId,
     MAX_SLOT_INDEX, VECTOR_DIM,
 };
+use brain_metadata::space_edit::{
+    check_space_edit, commit_space_edit, SpaceEdit, SpaceEditAnswer, SpaceEditCorruption,
+    SpaceEditError, SpaceEditOutcome,
+};
+use brain_metadata::space_schema::{
+    check_space_schema, commit_space_schema, SpaceSchemaCorruption, SpaceSchemaError,
+    SpaceSchemaOutcome, SpaceSchemaRequest,
+};
+use brain_metadata::space_usage::{SpaceMemoryUsage, SpaceUsageError};
 use brain_metadata::{
     commit_space_claim,
     memory_frames::GenerationFrameReader,
@@ -45,6 +54,7 @@ use brain_metadata::{
     SpaceRecordsError, SpaceRegistrationError, SpaceTxnReceipt, SpaceTxnReceiptError,
     SubjectDataKeys, SubjectId, TextReader,
 };
+use brain_metadata::{ConsolidationCommitted, SpaceConsolidation};
 use brain_storage::frames::SegmentHandles;
 use brain_storage::layout::SpacePaths;
 use brain_storage::recovery::MetadataSinkError;
@@ -105,7 +115,11 @@ pub enum ResidentSpaceRecordsError {
     #[error(transparent)]
     Derivation(#[from] SpaceDerivationError),
     #[error(transparent)]
-    Schema(#[from] brain_metadata::schema::declared::ExactSchemaReadError),
+    Edit(#[from] SpaceEditError),
+    #[error(transparent)]
+    SpaceSchema(#[from] SpaceSchemaError),
+    #[error(transparent)]
+    Usage(#[from] SpaceUsageError),
     #[error("slot {slot} is outside the 48-bit memory identifier range")]
     SlotOutOfRange { slot: SlotIndex },
     #[error("slot {slot} has a zero version in the resident records")]
@@ -910,6 +924,110 @@ impl ResidentSpaceUse {
         commit(owned.map_err(map_error)?)
     }
 
+    /// Hands `commit` the generation's records and a write transaction of
+    /// them, once the generation is proven to still own `active`. `commit`
+    /// commits it; dropping it writes nothing.
+    pub fn commit_with_records<T, E>(
+        &self,
+        active: SpacePlacement,
+        map_error: impl FnOnce(ResidentSpaceRecordsError) -> E,
+        commit: impl FnOnce(&MetadataDb, redb::WriteTransaction) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.commit_usage(active, map_error, |txn| commit(&self.records.db, txn))
+    }
+
+    /// Answers what committing `edit` would answer, and writes nothing. An
+    /// edit naming another generation or namespace is refused.
+    pub fn check_edit(
+        &self,
+        edit: &SpaceEdit,
+        keys: &dyn EntityKeys,
+    ) -> Result<SpaceEditAnswer, ResidentSpaceRecordsError> {
+        check_edit_in(
+            &self.records.db,
+            self.identity(),
+            self.records.namespace,
+            edit,
+            keys,
+        )
+    }
+
+    /// Applies a synced edit and its receipt at `lsn` in one write
+    /// transaction of the held generation, once the generation is proven to
+    /// still own `active`. A refusal commits nothing. The caller retains
+    /// lifecycle custody through the commit.
+    pub fn commit_edit(
+        &self,
+        active: SpacePlacement,
+        lsn: Lsn,
+        edit: &SpaceEdit,
+        keys: &dyn EntityKeys,
+    ) -> Result<SpaceEditOutcome, ResidentSpaceRecordsError> {
+        let txn = self.owned_write_txn(active)?;
+        commit_edit_in(
+            txn,
+            self.identity(),
+            self.records.namespace,
+            edit,
+            keys,
+            lsn,
+        )
+    }
+
+    /// Answers what committing `request` would answer, and writes nothing. A
+    /// request naming another generation or namespace is refused.
+    pub fn check_schema(
+        &self,
+        request: &SpaceSchemaRequest,
+    ) -> Result<SpaceSchemaOutcome, ResidentSpaceRecordsError> {
+        check_schema_in(
+            &self.records.db,
+            self.identity(),
+            self.records.namespace,
+            request,
+        )
+    }
+
+    /// Applies a synced schema change and its receipt at `lsn` in one write
+    /// transaction of the held generation, once the generation is proven to
+    /// still own `active`. A refusal commits nothing. The caller retains
+    /// lifecycle custody through the commit.
+    pub fn commit_schema(
+        &self,
+        active: SpacePlacement,
+        lsn: Lsn,
+        request: &SpaceSchemaRequest,
+    ) -> Result<SpaceSchemaOutcome, ResidentSpaceRecordsError> {
+        let txn = self.owned_write_txn(active)?;
+        commit_schema_in(txn, self.identity(), self.records.namespace, request, lsn)
+    }
+
+    /// Up to `limit` usage rows of this space in ascending memory order,
+    /// starting after `after`. A page shorter than `limit` is the last one.
+    /// Reads at most `limit` rows; a limit outside the page bounds is refused.
+    pub fn usage_rows(
+        &self,
+        after: Option<MemoryId>,
+        limit: usize,
+    ) -> Result<Vec<(MemoryId, SpaceMemoryUsage)>, ResidentSpaceRecordsError> {
+        let scope = RowScope::new(self.records.namespace, self.identity().space());
+        usage_rows_in(&self.records.db, scope, after, limit)
+    }
+
+    fn owned_write_txn(
+        &self,
+        active: SpacePlacement,
+    ) -> Result<redb::WriteTransaction, ResidentSpaceRecordsError> {
+        let txn = self.records.db.write_txn().map_err(MetadataDbError::from)?;
+        self.records.pin.require_encode_owner(
+            &self.records.db,
+            &txn,
+            self.records.namespace,
+            active,
+        )?;
+        Ok(txn)
+    }
+
     /// Refuses a derivation its generation would refuse at commit, and writes
     /// nothing; the returned rows describe what the commit would write.
     pub fn check_derivation(
@@ -1008,19 +1126,6 @@ impl ResidentSpaceUse {
         )?)
     }
 
-    /// A scoped empty declaration takes precedence over namespace inheritance.
-    pub fn declared_schema(
-        &self,
-        namespace_name: &str,
-    ) -> Result<Option<bool>, ResidentSpaceRecordsError> {
-        let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
-        Ok(brain_metadata::schema::declared::declared_vocabulary_exact(
-            &txn,
-            brain_metadata::DeclScope::space(namespace_name, self.identity().space().into()),
-        )?
-        .map(|schema| !schema.is_empty()))
-    }
-
     /// Observe one stored MAC slot without loading or creating key material.
     pub fn content_hit_mac_present(
         &self,
@@ -1076,6 +1181,32 @@ impl ResidentSpaceUse {
             payload,
             keys,
             Some(&lexical),
+        )?)
+    }
+
+    /// Apply a synced consolidation step in the held generation. Its memory,
+    /// when its sources are still fresh, is written under `keys` with its text
+    /// filed in the generation's postings; `keys` is `None` only when the
+    /// memory's subject is erased from the generation, and the memory is then
+    /// left out. The caller retains lifecycle and exact key custody through
+    /// the commit.
+    pub fn commit_consolidation(
+        &self,
+        active: SpacePlacement,
+        lsn: Lsn,
+        step: &SpaceConsolidation,
+        keys: Option<&dyn SubjectDataKeys>,
+    ) -> Result<ConsolidationCommitted, ResidentSpaceRecordsError> {
+        let analyzer = postings::ProcessLexicalAnalyzer;
+        let lexical = keys.map(|keys| LexicalIndexing::new(&analyzer, keys));
+        Ok(self.records.pin.commit_space_consolidation(
+            &self.records.db,
+            self.records.namespace,
+            active,
+            lsn,
+            step,
+            keys,
+            lexical.as_ref(),
         )?)
     }
 
@@ -1590,13 +1721,6 @@ impl ResidentSpaceRead {
         self.resident.transaction_receipt(transaction_id)
     }
 
-    pub fn declared_schema(
-        &self,
-        namespace_name: &str,
-    ) -> Result<Option<bool>, ResidentSpaceRecordsError> {
-        self.resident.declared_schema(namespace_name)
-    }
-
     pub fn content_hit_mac_present(
         &self,
         subject: Option<SubjectId>,
@@ -1729,6 +1853,92 @@ fn commit_derivations_in(
         derivations,
         keys,
         lsn,
+    )?)
+}
+
+fn require_edit_owner(
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    edit: &SpaceEdit,
+) -> Result<(), ResidentSpaceRecordsError> {
+    let origin = edit.origin();
+    if origin.identity != identity || origin.namespace != namespace {
+        return Err(SpaceEditError::from(SpaceEditCorruption::WrongOwner).into());
+    }
+    Ok(())
+}
+
+fn check_edit_in(
+    db: &MetadataDb,
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    edit: &SpaceEdit,
+    keys: &dyn EntityKeys,
+) -> Result<SpaceEditAnswer, ResidentSpaceRecordsError> {
+    require_edit_owner(identity, namespace, edit)?;
+    let txn = db.write_txn().map_err(MetadataDbError::from)?;
+    let answer = check_space_edit(&txn, edit, keys)?;
+    drop(txn);
+    Ok(answer)
+}
+
+fn commit_edit_in(
+    txn: redb::WriteTransaction,
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    edit: &SpaceEdit,
+    keys: &dyn EntityKeys,
+    lsn: Lsn,
+) -> Result<SpaceEditOutcome, ResidentSpaceRecordsError> {
+    require_edit_owner(identity, namespace, edit)?;
+    Ok(commit_space_edit(txn, edit, keys, lsn)?)
+}
+
+fn require_schema_owner(
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    request: &SpaceSchemaRequest,
+) -> Result<(), ResidentSpaceRecordsError> {
+    let origin = request.origin();
+    if origin.identity != identity || origin.namespace != namespace {
+        return Err(SpaceSchemaError::from(SpaceSchemaCorruption::WrongOwner).into());
+    }
+    Ok(())
+}
+
+fn check_schema_in(
+    db: &MetadataDb,
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    request: &SpaceSchemaRequest,
+) -> Result<SpaceSchemaOutcome, ResidentSpaceRecordsError> {
+    require_schema_owner(identity, namespace, request)?;
+    let txn = db.write_txn().map_err(MetadataDbError::from)?;
+    let outcome = check_space_schema(&txn, request)?;
+    drop(txn);
+    Ok(outcome)
+}
+
+fn commit_schema_in(
+    txn: redb::WriteTransaction,
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    request: &SpaceSchemaRequest,
+    lsn: Lsn,
+) -> Result<SpaceSchemaOutcome, ResidentSpaceRecordsError> {
+    require_schema_owner(identity, namespace, request)?;
+    Ok(commit_space_schema(txn, request, lsn)?)
+}
+
+fn usage_rows_in(
+    db: &MetadataDb,
+    scope: RowScope,
+    after: Option<MemoryId>,
+    limit: usize,
+) -> Result<Vec<(MemoryId, SpaceMemoryUsage)>, ResidentSpaceRecordsError> {
+    let txn = db.read_txn().map_err(MetadataDbError::from)?;
+    Ok(brain_metadata::space_usage::usage_rows(
+        &txn, scope, after, limit,
     )?)
 }
 

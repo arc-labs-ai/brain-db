@@ -47,7 +47,7 @@ pub mod framework;
 pub mod idempotency;
 pub mod llm;
 pub mod materialize;
-pub mod pattern;
+mod pattern;
 pub mod resolver;
 pub mod supersede_source;
 

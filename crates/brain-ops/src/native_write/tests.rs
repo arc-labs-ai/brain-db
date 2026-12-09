@@ -175,7 +175,7 @@ fn a_member_carries_the_request_identity_and_its_stamp() {
 }
 
 #[test]
-fn graph_creates_are_graph_writes_and_graph_edits_are_unsupported() {
+fn graph_creates_are_graph_writes_and_graph_edits_are_edits() {
     let entity = RequestBody::EntityCreate(brain_protocol::EntityCreateRequest {
         entity_type_id: 1,
         canonical_name: "Acme".into(),
@@ -217,11 +217,11 @@ fn graph_creates_are_graph_writes_and_graph_edits_are_unsupported() {
         });
     assert_eq!(
         NativeMemoryWrite::of(&entity_tombstone),
-        NativeMemoryWrite::Unsupported
+        NativeMemoryWrite::Edit
     );
     assert_eq!(
         NativeMemoryWrite::of(&relation_tombstone),
-        NativeMemoryWrite::Unsupported
+        NativeMemoryWrite::Edit
     );
     let resolve = |allow_create: bool| {
         RequestBody::EntityResolve(brain_protocol::EntityResolveRequest {

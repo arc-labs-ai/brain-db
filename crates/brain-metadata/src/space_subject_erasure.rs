@@ -2,43 +2,51 @@
 //!
 //! The subject's payload key in the generation is destroyed first, and a
 //! [`GenerationSubjectErased`] carries that destruction record: it is the only
-//! licence a step accepts. Each step hard-forgets up to its limit of the
+//! licence a step accepts, and a step runs only while custody also cites the
+//! destruction of that key. Each step hard-forgets up to its limit of the
 //! subject's memories, at the time the destruction was recorded: each memory
 //! leaves the active set, the timeline, the session index, the dedup
 //! fingerprints and the lexical postings, loses its text, artifacts and
 //! vector pointer, and takes its FORGET cascade, which journals no undo and
 //! discards the undo a soft FORGET left. Its derived edges and link-queue row
 //! are removed, and the row's subject and content hash are overwritten, as
-//! subject erasure phase 1 overwrites them. A step that finds more of the
-//! subject's memories than its limit answers [`SubjectSweep::More`]. The step
-//! that finds no more runs the live-store half of phase 1 over the generation
-//! (mentions, relation attributions, statements, dedup and citation records)
-//! and answers [`SubjectSweep::Done`]; a step after that changes nothing.
+//! subject erasure phase 1 overwrites them.
+//!
+//! Once no memory names the subject, a step spends what is left of its limit
+//! on the live-store half of phase 1 over the generation (relation
+//! attributions, mentions, dedup entries, memory rows and statements, with
+//! citation records and retrieval aids), and drops the entity vectors the
+//! erasure left unreadable: every vector of an orphaned entity, and the
+//! vector of a renamed entity sealed under the subject's key, which is
+//! queued again for the name it kept. A step that leaves any of the subject's
+//! rows answers [`SubjectSweep::More`]; the step that leaves none answers
+//! [`SubjectSweep::Done`], and a step after that changes nothing.
 //!
 //! A step selects from the state it runs against, so a replayed step selects
-//! the same memories as the live one and writes the same rows. A memory row
-//! keeps its place and its session.
+//! the same rows as the live one and writes the same rows. A memory row keeps
+//! its place and its session.
 //!
 //! The generation's tenant rows, sealed under the space payload key, name no
 //! subject: no step selects them, and the knowledge-base subject is refused.
 
-use brain_core::{MemoryId, NamespaceId, RequestId};
-use brain_crypto::{Destroyed, GenerationBindingId, KeyId, WriteOnceReplica};
+use std::num::NonZeroUsize;
+
+use brain_core::{EntityId, MemoryId, NamespaceId, RequestId};
+use brain_crypto::{Destroyed, GenerationBindingId, WriteOnceReplica};
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::payload::{ForgetMode, ForgetPayload, ForgetReason};
 use brain_storage::SpaceIdentity;
 use redb::{ReadableTable, WriteTransaction};
-use zeroize::Zeroizing;
 
 use crate::db::MetadataDb;
-use crate::entity::erasure::{subject_erase_phase1_live_store, LiveStoreReport, Phase1Error};
+use crate::entity::erasure::{
+    subject_erase_live_store_step, LiveStoreReport, LiveStoreSweep, Phase1Error,
+};
 use crate::generation_keys::{GenerationKeyError, GenerationKeyScope, GenerationRootKeys};
 use crate::recovery::memory::cascade_space_forget;
+use crate::space_entity_vectors::{drop_erased_subject_entity_vectors, SpaceEntityVectorsError};
 use crate::space_link::{unlink_derived_memory_edges, SpaceLinkError};
-use crate::tables::entity_mention::{
-    MentionAad, MentionKeyError, MentionSeal, NameTag, NameTagKey, RowAad, SubjectDataKeys,
-    SubjectId, SubjectKeyState, SUBJECT_DIGEST_LEN,
-};
+use crate::tables::entity_mention::{SubjectDataKeys, SubjectId, SubjectKeyState};
 use crate::tables::memory::{MEMORIES_BY_SCOPE_TABLE, MEMORIES_TABLE};
 use crate::tables::scope::RowScope;
 use crate::tables::vector_pointer::{mark_reclaim_identity_changed, VectorPointerOpError};
@@ -58,6 +66,8 @@ pub enum SpaceSubjectErasureError {
     ForeignGeneration,
     #[error("the subject's payload key in this generation still opens")]
     KeyStillLive,
+    #[error("custody cites no destruction of the subject's payload key in this generation")]
+    NoDestructionRecord,
     #[error("generation keys: {0}")]
     Keys(#[from] GenerationKeyError),
     #[error("derived edges: {0}")]
@@ -70,9 +80,12 @@ pub enum SpaceSubjectErasureError {
     Store(#[from] redb::Error),
     #[error("vector reclaim watch: {0}")]
     Reclaim(#[from] VectorPointerOpError),
+    #[error("entity vectors: {0}")]
+    EntityVectors(#[from] SpaceEntityVectorsError),
 }
 
-/// How many memories one step withdraws, 1 to [`MAX_SUBJECT_SWEEP_MEMORIES`].
+/// How many memories one step withdraws, 1 to [`MAX_SUBJECT_SWEEP_MEMORIES`];
+/// a step changes at most as many memories and live-store rows together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SubjectSweepLimit(usize);
 
@@ -111,11 +124,7 @@ impl GenerationSubjectErased {
         if subject.is_knowledge_base() {
             return Err(SpaceSubjectErasureError::KnowledgeBaseSubject);
         }
-        let scope = GenerationKeyScope::new(identity)?;
-        let names = scope.names();
-        let expected =
-            KeyId::subject_data_key(names.namespace(), names.space(), &subject_key_name(subject));
-        if data_key.key_id != expected {
+        if data_key.key_id != GenerationKeyScope::new(identity)?.subject_data_key(subject) {
             return Err(SpaceSubjectErasureError::ForeignDestruction);
         }
         Ok(Self {
@@ -153,6 +162,7 @@ pub struct SubjectSweepStep {
     edges_unlinked: usize,
     dequeued: usize,
     live_store: Option<LiveStoreReport>,
+    entity_vectors_dropped: Vec<EntityId>,
 }
 
 impl SubjectSweepStep {
@@ -171,16 +181,23 @@ impl SubjectSweepStep {
     pub fn dequeued(&self) -> usize {
         self.dequeued
     }
-    /// The live-store half of phase 1, present on the final step only.
+    /// What this step's part of the live-store half of phase 1 did, present
+    /// on each step that found no more of the subject's memories.
     #[must_use]
     pub fn live_store(&self) -> Option<&LiveStoreReport> {
         self.live_store.as_ref()
+    }
+    /// Entities whose stored vector this step dropped; a warm entity index
+    /// of the generation drops them too.
+    #[must_use]
+    pub fn entity_vectors_dropped(&self) -> &[EntityId] {
+        &self.entity_vectors_dropped
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SubjectSweep {
-    /// More of the subject's memories remain for another step.
+    /// More of the subject's rows remain for another step.
     More(SubjectSweepStep),
     /// The subject is gone from the generation's live store.
     Done(SubjectSweepStep),
@@ -213,8 +230,10 @@ pub fn space_subject_sweep<R: WriteOnceReplica>(
         return Err(SpaceSubjectErasureError::ForeignGeneration);
     }
     let keys = root.entity_keys(binding)?;
-    if keys.holds_subject(erased.subject) {
-        return Err(SpaceSubjectErasureError::KeyStillLive);
+    match keys.subject_key_state(erased.subject) {
+        SubjectKeyState::Erased => {}
+        SubjectKeyState::Live => return Err(SpaceSubjectErasureError::KeyStillLive),
+        SubjectKeyState::Unknown => return Err(SpaceSubjectErasureError::NoDestructionRecord),
     }
     let scope = RowScope::new(namespace, erased.identity.space());
     let mut named = named_memories(txn, scope, erased.subject, limit.get() + 1)?;
@@ -224,38 +243,37 @@ pub fn space_subject_sweep<R: WriteOnceReplica>(
     let unlinked = unlink_derived_memory_edges(txn, &named)?;
     hard_forget(records, txn, erased, namespace, &named)?;
     unname(txn, scope, &named)?;
+    let left = NonZeroUsize::new(limit.get() - named.len());
     let mut step = SubjectSweepStep {
         memories: named,
         edges_unlinked: unlinked.edges(),
         dequeued: unlinked.dequeued(),
         live_store: None,
+        entity_vectors_dropped: Vec::new(),
     };
-    if more {
+    let Some(left) = left.filter(|_| !more) else {
         return Ok(SubjectSweep::More(step));
-    }
-    let keys = ErasedSubjectKeys {
-        inner: &keys,
-        subject: erased.subject,
     };
-    step.live_store = Some(subject_erase_phase1_live_store(
+    let live = subject_erase_live_store_step(txn, None, &keys, scope, erased.subject, left)?;
+    let report = live.report();
+    step.entity_vectors_dropped = drop_erased_subject_entity_vectors(
         txn,
-        None,
-        &keys,
         scope,
         erased.subject,
-    )?);
-    Ok(SubjectSweep::Done(step))
-}
-
-/// The custody name of a subject's payload key in a generation.
-fn subject_key_name(subject: SubjectId) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut name = String::with_capacity(32);
-    for byte in subject.to_bytes() {
-        name.push(char::from(HEX[usize::from(byte >> 4)]));
-        name.push(char::from(HEX[usize::from(byte & 0x0F)]));
-    }
-    name
+        &report.entity.orphaned,
+        &report.entity.renamed,
+        erased.erased_at_unix_nanos,
+    )?;
+    Ok(match live {
+        LiveStoreSweep::More(report) => {
+            step.live_store = Some(report);
+            SubjectSweep::More(step)
+        }
+        LiveStoreSweep::Done(report) => {
+            step.live_store = Some(report);
+            SubjectSweep::Done(step)
+        }
+    })
 }
 
 /// Up to `take` memories of `scope` still filed under `subject`, in memory-id
@@ -342,104 +360,6 @@ fn unname(
     Ok(())
 }
 
-/// A generation's entity keys that cite the destruction of one subject's
-/// payload key. Every other answer is the inner source's.
-struct ErasedSubjectKeys<'k, K: ?Sized> {
-    inner: &'k K,
-    subject: SubjectId,
-}
-
-impl<K: NameTagKey + ?Sized> NameTagKey for ErasedSubjectKeys<'_, K> {
-    fn name_tag(
-        &self,
-        entity_type: brain_core::EntityTypeId,
-        normalized_name: &str,
-    ) -> Result<NameTag, MentionKeyError> {
-        self.inner.name_tag(entity_type, normalized_name)
-    }
-}
-
-impl<K: SubjectDataKeys + ?Sized> SubjectDataKeys for ErasedSubjectKeys<'_, K> {
-    fn holds_subject(&self, subject: SubjectId) -> bool {
-        self.inner.holds_subject(subject)
-    }
-
-    fn subject_key_state(&self, subject: SubjectId) -> SubjectKeyState {
-        if subject == self.subject && !self.inner.holds_subject(subject) {
-            SubjectKeyState::Erased
-        } else {
-            self.inner.subject_key_state(subject)
-        }
-    }
-
-    fn seal_subject_payload(
-        &self,
-        subject: SubjectId,
-        aad: &RowAad,
-        plaintext: &[u8],
-    ) -> Result<brain_crypto::SealedSecret, MentionKeyError> {
-        self.inner.seal_subject_payload(subject, aad, plaintext)
-    }
-
-    fn open_subject_payload(
-        &self,
-        subject: SubjectId,
-        aad: &RowAad,
-        sealed: &brain_crypto::SealedSecret,
-    ) -> Result<Zeroizing<Vec<u8>>, MentionKeyError> {
-        self.inner.open_subject_payload(subject, aad, sealed)
-    }
-
-    fn subject_keyed_digest(
-        &self,
-        subject: SubjectId,
-        aad: &RowAad,
-        domain: &str,
-        preimage: &[u8],
-    ) -> Result<[u8; SUBJECT_DIGEST_LEN], MentionKeyError> {
-        self.inner
-            .subject_keyed_digest(subject, aad, domain, preimage)
-    }
-
-    fn holds_space_payload_key(&self) -> bool {
-        self.inner.holds_space_payload_key()
-    }
-
-    fn seal_space_payload(
-        &self,
-        aad: &RowAad,
-        plaintext: &[u8],
-    ) -> Result<brain_crypto::SealedSecret, MentionKeyError> {
-        self.inner.seal_space_payload(aad, plaintext)
-    }
-
-    fn open_space_payload(
-        &self,
-        aad: &RowAad,
-        sealed: &brain_crypto::SealedSecret,
-    ) -> Result<Zeroizing<Vec<u8>>, MentionKeyError> {
-        self.inner.open_space_payload(aad, sealed)
-    }
-
-    fn seal_mention(
-        &self,
-        subject: Option<SubjectId>,
-        aad: &MentionAad,
-        plaintext: &[u8],
-    ) -> Result<MentionSeal, MentionKeyError> {
-        self.inner.seal_mention(subject, aad, plaintext)
-    }
-
-    fn open_mention(
-        &self,
-        subject: Option<SubjectId>,
-        aad: &MentionAad,
-        sealed: &MentionSeal,
-    ) -> Result<Zeroizing<Vec<u8>>, MentionKeyError> {
-        self.inner.open_mention(subject, aad, sealed)
-    }
-}
-
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
@@ -464,8 +384,9 @@ mod tests {
     };
     use crate::test_support::write_memory;
     use crate::{
-        entity_get, entity_identity_get, entity_resolve_or_create, link_queue, link_queue_enqueue,
-        session_memories_first_n, EntityKeys, MentionWrite,
+        entity_embed_enqueue, entity_embed_queue_len, entity_get, entity_identity_get,
+        entity_resolve_or_create, link_queue, link_queue_enqueue, session_memories_first_n,
+        EntityKeys, MentionWrite,
     };
 
     type Custody = GenerationKeystore<Arc<MemoryReplica>>;
@@ -544,17 +465,9 @@ mod tests {
         }
 
         fn destroy(&mut self, subject: SubjectId) -> Destroyed {
-            let scope = GenerationKeyScope::new(identity()).unwrap();
-            *self
-                .custody
-                .destroy_subject_payload(
-                    &self.ring,
-                    &self.signer,
-                    scope.names(),
-                    self.binding,
-                    &subject_key_name(subject),
-                    DESTROYED_AT_MS,
-                )
+            *GenerationRootKeys::new(identity(), &mut self.custody, &self.ring)
+                .unwrap()
+                .destroy_subject_payload(&self.signer, self.binding, subject, DESTROYED_AT_MS)
                 .unwrap()
                 .data_key()
         }
@@ -879,6 +792,13 @@ mod tests {
     fn space_subject_erasure_sweeps_in_bounded_steps_and_leaves_bob_and_the_tenant() {
         let mut g = Generation::new();
         let seeded = seed(&mut g, 5);
+        {
+            let txn = g.db.write_txn().unwrap();
+            for entity in [seeded.alice, seeded.bob] {
+                assert!(entity_embed_enqueue(&txn, entity, AT).unwrap());
+            }
+            txn.commit().unwrap();
+        }
         let destroyed = g.destroy(ALICE);
         let erased = GenerationSubjectErased::new(identity(), ALICE, &destroyed).unwrap();
         assert_eq!(erased.erased_at_unix_nanos(), DESTROYED_AT_MS * 1_000_000);
@@ -910,6 +830,9 @@ mod tests {
         let live = step.live_store().unwrap();
         assert_eq!(live.entity.mentions_removed, 1);
         assert_eq!(live.entity.orphaned, vec![seeded.alice]);
+        assert!(step.entity_vectors_dropped().is_empty());
+        let queued = entity_embed_queue_len(&g.db.read_txn().unwrap()).unwrap();
+        assert_eq!(queued, 1, "the orphaned entity leaves the embed queue");
         assert_session_index_exact(&g.db);
 
         let state = records(&g.db);
@@ -965,7 +888,8 @@ mod tests {
 
         let destroyed = g.destroy(ALICE);
         let erased = GenerationSubjectErased::new(identity(), ALICE, &destroyed).unwrap();
-        let out = g.sweep(&erased, 3).unwrap();
+        // Three memories and Alice's one mention.
+        let out = g.sweep(&erased, 4).unwrap();
         assert!(matches!(&out, SubjectSweep::Done(s) if s.memories() == [mem(1), mem(2), mem(3)]));
 
         let state = records(&g.db);

@@ -35,6 +35,7 @@ pub mod handlers;
 pub mod index;
 pub mod memory_artifact;
 pub mod metrics;
+mod native_edit;
 mod native_feedback;
 mod native_space_read;
 mod native_write;
@@ -44,6 +45,15 @@ pub mod state;
 pub mod test_support;
 pub mod write;
 pub mod writer;
+
+// Shared ground for callers in more than one public module; none of it is
+// part of the crate's surface.
+mod event_payload;
+mod graph_enrichment;
+mod graph_literal;
+mod question_bridge;
+mod read_capture;
+mod upsert_phase;
 
 // Module-level re-exports so external callers (brain-server, brain-planner)
 // can write `brain_ops::encode::*` rather than `brain_ops::handlers::encode::*`.
@@ -81,6 +91,7 @@ pub use metrics::{
     ITEM_KIND_LABELS, QUERY_OUTCOME_LABELS, RESOLVER_OUTCOME_LABELS, RETRIEVER_LABELS, TIER_LABELS,
     TIER_STATUS_LABELS, WRITE_STAGE_LABELS,
 };
+pub use native_edit::{edit_refusal, EditTarget, EditView, NativeSpaceEdit};
 pub use native_feedback::{check_feedback, commit_feedback, FeedbackCommit, NativeFeedback};
 pub use native_space_read::NativeSpaceRead;
 pub use native_write::{

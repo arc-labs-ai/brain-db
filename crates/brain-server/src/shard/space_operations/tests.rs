@@ -1709,40 +1709,22 @@ async fn exact_space_refuses_namespace_writes_that_skip_its_generation() {
         panic!("expected exact ENCODE acknowledgment");
     };
 
-    let refused = [
-        (
-            "SPACE_DELETE",
-            RequestBody::SpaceDelete(brain_protocol::SpaceDeleteRequest {
-                request_id: [51; 16],
-                act_as: None,
-            }),
-        ),
-        (
-            "SESSION_DELETE",
-            RequestBody::SessionDelete(brain_protocol::SessionDeleteRequest {
-                session_id: 9,
-                hard: true,
-                request_id: [52; 16],
-                act_as: None,
-            }),
-        ),
-        (
-            "ENCODE_VECTOR_DIRECT",
-            RequestBody::EncodeVectorDirect(brain_protocol::EncodeVectorDirectRequest {
-                text: "a vector written beside the generation".into(),
-                vector: vec![0.5; brain_core::VECTOR_DIM],
-                model_fingerprint: embedder.fingerprint(),
-                session_id: 9,
-                kind: brain_protocol::MemoryKindWire::Semantic,
-                salience_hint: 0.5,
-                edges: Vec::new(),
-                request_id: [53; 16],
-                txn_id: None,
-                deduplicate: false,
-                act_as: None,
-            }),
-        ),
-    ];
+    let refused = [(
+        "ENCODE_VECTOR_DIRECT",
+        RequestBody::EncodeVectorDirect(brain_protocol::EncodeVectorDirectRequest {
+            text: "a vector written beside the generation".into(),
+            vector: vec![0.5; brain_core::VECTOR_DIM],
+            model_fingerprint: embedder.fingerprint(),
+            session_id: 9,
+            kind: brain_protocol::MemoryKindWire::Semantic,
+            salience_hint: 0.5,
+            edges: Vec::new(),
+            request_id: [53; 16],
+            txn_id: None,
+            deduplicate: false,
+            act_as: None,
+        }),
+    )];
     for (name, request) in refused {
         let outcome = handle
             .dispatch_op(request, caller.clone(), tracing::Span::none())
@@ -1754,6 +1736,37 @@ async fn exact_space_refuses_namespace_writes_that_skip_its_generation() {
                     if message.starts_with(name)
             ),
             "{name}: {outcome:?}"
+        );
+    }
+    let generation_deletes = [
+        (
+            "SESSION_DELETE",
+            RequestBody::SessionDelete(brain_protocol::SessionDeleteRequest {
+                session_id: 9,
+                hard: true,
+                request_id: [52; 16],
+                act_as: None,
+            }),
+        ),
+        (
+            "SPACE_DELETE",
+            RequestBody::SpaceDelete(brain_protocol::SpaceDeleteRequest {
+                request_id: [51; 16],
+                act_as: None,
+            }),
+        ),
+    ];
+    for (name, request) in generation_deletes {
+        let outcome = handle
+            .dispatch_op(request, caller.clone(), tracing::Span::none())
+            .await;
+        assert!(
+            matches!(
+                &outcome,
+                Err(DispatchError::Op(OpError::Unauthorized(message)))
+                    if message.ends_with(name)
+            ),
+            "{name} reaches the generation and needs FORGET: {outcome:?}"
         );
     }
     let DispatchOutcome::Single(ResponseBody::MemoryInspect(visible)) = handle
@@ -1820,15 +1833,6 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
         sibling,
         ..
     } = fixture;
-    let control = stores.get(namespace).unwrap();
-    let document =
-        format!("namespace {NAMESPACE}\ndefine entity_type LogbookEntry {{ attributes {{}} }}\n");
-    let schema = brain_protocol::schema::parse_schema(&document).unwrap();
-    let schema = brain_protocol::schema::validate(&schema).unwrap();
-    let txn = control.write_txn().unwrap();
-    brain_metadata::schema::store::schema_upload(&txn, &schema, [0; 16], 1).unwrap();
-    txn.commit().unwrap();
-    drop(control);
     drop(stores);
 
     let embedder = Arc::new(NativeFixtureEmbedder::default());
@@ -1839,6 +1843,28 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
     config.rerank.enabled = false;
     let (handle, joiner) = spawn_shard(0, config).unwrap();
     let embeds_at_boot = embedder.calls.load(Ordering::Relaxed);
+    let mut schema_admin = caller.clone();
+    schema_admin.permissions |= brain_metadata::api_keys::bits::SCHEMA_UPLOAD;
+    let declared = handle
+        .dispatch_op(
+            RequestBody::SchemaUpload(brain_protocol::SchemaUploadRequest {
+                schema_document: format!(
+                    "namespace {NAMESPACE}\ndefine entity_type LogbookEntry {{}}\n"
+                ),
+                dry_run: false,
+                allow_breaking: false,
+                request_id: [39; 16],
+                act_as: None,
+                scope: brain_protocol::SchemaScope::Space,
+            }),
+            schema_admin,
+            tracing::Span::none(),
+        )
+        .await;
+    assert!(
+        matches!(declared, Ok(DispatchOutcome::Single(ResponseBody::SchemaUpload(ref r))) if r.schema_version == 1),
+        "{declared:?}"
+    );
     let request = EncodeRequest {
         text: TEXT.into(),
         session_id: 9,
@@ -2555,8 +2581,15 @@ async fn assert_space_faulted(fixture: &Fixture, owner: &Arc<SpaceOperations>, r
     ));
 }
 
+mod consolidation;
+mod consolidation_hint;
+mod consolidation_reads;
+mod derivation_corrections;
 mod derived_reads;
 mod isolation;
+mod retire;
+mod session_delete;
+mod subject_erase;
 
 mod derivation {
     use super::*;

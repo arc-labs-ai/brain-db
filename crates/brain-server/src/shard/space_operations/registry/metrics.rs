@@ -1,34 +1,105 @@
-//! The space registry's counters for one shard, and the one summary that
-//! renders them.
+//! The space registry's counters and lane timings for one shard, and the
+//! values that render them: one summary log line, and one scrape sample.
 //!
-//! Counters are plain atomics and carry no per-space label. A
-//! [`RegistryReport`] joins them with a census of the slots taken at the same
-//! moment; its `log` method alone decides the level and the fields of the
-//! registry's summary line.
+//! Every counter and histogram is a fixed set of atomics carrying no
+//! per-space label, so recording one costs no allocation. A
+//! [`RegistryReport`] joins the counters with a census of the slots taken at
+//! the same moment; its `log` method alone decides the level and the fields
+//! of the registry's summary line. A [`RegistrySample`] adds the timing
+//! histograms for the `/metrics` scrape.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use brain_ops::BackpressureCause;
+use brain_ops::metrics::DEFAULT_CYCLE_BUCKETS_SECONDS;
+use brain_ops::{BackpressureCause, WorkerHistogram, WorkerHistogramSnapshot};
 
 use super::slot::SlotPhase;
 use super::write_lane::LaneLoad;
 
-/// One shard's registry counters. Every count only grows.
-#[derive(Debug, Default)]
+/// Bucket bounds, in seconds, of a lane's wait, service and WAL append
+/// times: 100 µs to 5 s, the lane's longest wait.
+pub const LANE_BUCKETS_SECONDS: &[f64] = &[
+    0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
+];
+
+/// Every backpressure cause, in the order the scrape renders them.
+const BACKPRESSURE_CAUSES: [BackpressureCause; 4] = [
+    BackpressureCause::QueueFull,
+    BackpressureCause::QueueDeadline,
+    BackpressureCause::ResidencyFull,
+    BackpressureCause::Busy,
+];
+
+/// How a SPACE_DELETE's retirement of its slot ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetireOutcome {
+    /// The generation was erased and the slot left the registry.
+    Retired,
+    /// The delete never became durable; the slot serves again.
+    Aborted,
+    /// The erase stopped part way; the slot waits for replay at restart.
+    Faulted,
+}
+
+impl RetireOutcome {
+    const ALL: [Self; 3] = [Self::Retired, Self::Aborted, Self::Faulted];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Retired => "retired",
+            Self::Aborted => "aborted",
+            Self::Faulted => "faulted",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Retired => 0,
+            Self::Aborted => 1,
+            Self::Faulted => 2,
+        }
+    }
+}
+
+/// One shard's registry counters and lane timings. Every count only grows.
+#[derive(Debug)]
 pub struct RegistryMetrics {
     cold_opens: AtomicU64,
     evictions: AtomicU64,
     slot_faults: AtomicU64,
-    retirements: AtomicU64,
-    retire_aborts: AtomicU64,
-    queue_full: AtomicU64,
-    queue_deadline: AtomicU64,
-    residency_full: AtomicU64,
-    busy: AtomicU64,
+    retirements: [AtomicU64; 3],
+    backpressure: [AtomicU64; 4],
     write_jobs: AtomicU64,
     write_wait_us: AtomicU64,
     write_service_us: AtomicU64,
+    /// From a job's admission to its start on the lane.
+    write_wait: WorkerHistogram,
+    /// From a job's start to its answer.
+    write_service: WorkerHistogram,
+    /// One WAL append, fsync included.
+    write_append: WorkerHistogram,
+    /// From a SPACE_DELETE's durable record to its slot leaving the registry.
+    retire: WorkerHistogram,
+}
+
+impl Default for RegistryMetrics {
+    fn default() -> Self {
+        Self {
+            cold_opens: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+            slot_faults: AtomicU64::new(0),
+            retirements: Default::default(),
+            backpressure: Default::default(),
+            write_jobs: AtomicU64::new(0),
+            write_wait_us: AtomicU64::new(0),
+            write_service_us: AtomicU64::new(0),
+            write_wait: WorkerHistogram::new(LANE_BUCKETS_SECONDS),
+            write_service: WorkerHistogram::new(LANE_BUCKETS_SECONDS),
+            write_append: WorkerHistogram::new(LANE_BUCKETS_SECONDS),
+            retire: WorkerHistogram::new(DEFAULT_CYCLE_BUCKETS_SECONDS),
+        }
+    }
 }
 
 impl RegistryMetrics {
@@ -44,16 +115,13 @@ impl RegistryMetrics {
         self.slot_faults.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// A space's generation was erased and its slot left the registry.
-    #[cfg_attr(not(test), expect(dead_code))]
-    pub fn retirement(&self) {
-        self.retirements.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// A SPACE_DELETE that never became durable returned its slot to ready.
-    #[cfg_attr(not(test), expect(dead_code))]
-    pub fn retire_abort(&self) {
-        self.retire_aborts.fetch_add(1, Ordering::Relaxed);
+    /// A retirement ended with `outcome`; a retired slot also records how
+    /// long it took from its delete's durable record.
+    pub fn retirement(&self, outcome: RetireOutcome, took: Option<Duration>) {
+        self.retirements[outcome.index()].fetch_add(1, Ordering::Relaxed);
+        if let Some(took) = took {
+            self.retire.observe(took.as_secs_f64());
+        }
     }
 
     pub fn backpressure(&self, cause: BackpressureCause) {
@@ -69,6 +137,13 @@ impl RegistryMetrics {
             .fetch_add(micros(wait), Ordering::Relaxed);
         self.write_service_us
             .fetch_add(micros(service), Ordering::Relaxed);
+        self.write_wait.observe(wait.as_secs_f64());
+        self.write_service.observe(service.as_secs_f64());
+    }
+
+    /// One WAL append on a lane, fsync included.
+    pub fn write_appended(&self, append: Duration) {
+        self.write_append.observe(append.as_secs_f64());
     }
 
     #[cfg(test)]
@@ -81,6 +156,11 @@ impl RegistryMetrics {
         self.write_jobs.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
+    pub fn write_appends(&self) -> u64 {
+        self.write_append.snapshot().count
+    }
+
     /// The counters as they stand, joined with `census`.
     pub fn report(&self, census: SlotCensus) -> RegistryReport {
         RegistryReport {
@@ -88,25 +168,41 @@ impl RegistryMetrics {
             cold_opens: self.cold_opens.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),
             slot_faults: self.slot_faults.load(Ordering::Relaxed),
-            retirements: self.retirements.load(Ordering::Relaxed),
-            retire_aborts: self.retire_aborts.load(Ordering::Relaxed),
-            queue_full: self.queue_full.load(Ordering::Relaxed),
-            queue_deadline: self.queue_deadline.load(Ordering::Relaxed),
-            residency_full: self.residency_full.load(Ordering::Relaxed),
-            busy: self.busy.load(Ordering::Relaxed),
+            retirements: self.retirements_by_outcome(),
+            backpressure: self.backpressure_by_cause(),
             write_jobs: self.write_jobs.load(Ordering::Relaxed),
             write_wait_us: self.write_wait_us.load(Ordering::Relaxed),
             write_service_us: self.write_service_us.load(Ordering::Relaxed),
         }
     }
 
-    fn backpressure_counter(&self, cause: BackpressureCause) -> &AtomicU64 {
-        match cause {
-            BackpressureCause::QueueFull => &self.queue_full,
-            BackpressureCause::QueueDeadline => &self.queue_deadline,
-            BackpressureCause::ResidencyFull => &self.residency_full,
-            BackpressureCause::Busy => &self.busy,
+    /// The counters and lane timings as they stand, joined with `census`.
+    pub fn sample(&self, census: SlotCensus) -> RegistrySample {
+        RegistrySample {
+            report: self.report(census),
+            write_wait: self.write_wait.snapshot(),
+            write_service: self.write_service.snapshot(),
+            write_append: self.write_append.snapshot(),
+            retire: self.retire.snapshot(),
         }
+    }
+
+    fn retirements_by_outcome(&self) -> [u64; 3] {
+        RetireOutcome::ALL.map(|outcome| self.retirements[outcome.index()].load(Ordering::Relaxed))
+    }
+
+    fn backpressure_by_cause(&self) -> [u64; 4] {
+        BACKPRESSURE_CAUSES.map(|cause| self.backpressure_counter(cause).load(Ordering::Relaxed))
+    }
+
+    fn backpressure_counter(&self, cause: BackpressureCause) -> &AtomicU64 {
+        let index = match cause {
+            BackpressureCause::QueueFull => 0,
+            BackpressureCause::QueueDeadline => 1,
+            BackpressureCause::ResidencyFull => 2,
+            BackpressureCause::Busy => 3,
+        };
+        &self.backpressure[index]
     }
 }
 
@@ -159,6 +255,88 @@ impl SlotCensus {
     pub fn faulted(&self) -> u64 {
         self.faulted + self.repair_faulted
     }
+
+    /// Slots by state, each with its scrape label.
+    fn by_state(&self) -> [(&'static str, u64); 7] {
+        [
+            ("cold", self.cold),
+            ("opening", self.opening),
+            ("ready", self.ready),
+            ("faulted", self.faulted),
+            ("repair_faulted", self.repair_faulted),
+            ("closing", self.closing),
+            ("retiring", self.retiring),
+        ]
+    }
+}
+
+/// One shard's registry as the `/metrics` scrape renders it. The only label
+/// any of its values carries is a slot state, a backpressure cause or a
+/// retire outcome; never a space.
+#[derive(Clone, Debug)]
+pub struct RegistrySample {
+    report: RegistryReport,
+    write_wait: WorkerHistogramSnapshot,
+    write_service: WorkerHistogramSnapshot,
+    write_append: WorkerHistogramSnapshot,
+    retire: WorkerHistogramSnapshot,
+}
+
+impl RegistrySample {
+    /// Slots by state, each with its `state` label.
+    pub fn slots(&self) -> [(&'static str, u64); 7] {
+        self.report.census.by_state()
+    }
+
+    /// Bytes the residency ledger holds for resident and draining slots.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.report.census.reserved_bytes
+    }
+
+    /// The deepest write lane's admitted, unanswered jobs.
+    pub fn max_lane_depth(&self) -> u64 {
+        self.report.census.max_lane_depth
+    }
+
+    pub fn cold_opens(&self) -> u64 {
+        self.report.cold_opens
+    }
+
+    pub fn evictions(&self) -> u64 {
+        self.report.evictions
+    }
+
+    pub fn slot_faults(&self) -> u64 {
+        self.report.slot_faults
+    }
+
+    /// Refused admissions by cause, each with its `cause` label.
+    pub fn backpressure(&self) -> [(&'static str, u64); 4] {
+        let counts = self.report.backpressure;
+        [0, 1, 2, 3].map(|index| (BACKPRESSURE_CAUSES[index].as_str(), counts[index]))
+    }
+
+    /// Ended retirements by outcome, each with its `outcome` label.
+    pub fn retirements(&self) -> [(&'static str, u64); 3] {
+        let counts = self.report.retirements;
+        [0, 1, 2].map(|index| (RetireOutcome::ALL[index].as_str(), counts[index]))
+    }
+
+    pub fn write_wait(&self) -> &WorkerHistogramSnapshot {
+        &self.write_wait
+    }
+
+    pub fn write_service(&self) -> &WorkerHistogramSnapshot {
+        &self.write_service
+    }
+
+    pub fn write_append(&self) -> &WorkerHistogramSnapshot {
+        &self.write_append
+    }
+
+    pub fn retire(&self) -> &WorkerHistogramSnapshot {
+        &self.retire
+    }
 }
 
 /// When a [`RegistryReport`] is rendered.
@@ -177,12 +355,10 @@ pub struct RegistryReport {
     cold_opens: u64,
     evictions: u64,
     slot_faults: u64,
-    retirements: u64,
-    retire_aborts: u64,
-    queue_full: u64,
-    queue_deadline: u64,
-    residency_full: u64,
-    busy: u64,
+    /// By [`RetireOutcome::ALL`].
+    retirements: [u64; 3],
+    /// By [`BACKPRESSURE_CAUSES`].
+    backpressure: [u64; 4],
     write_jobs: u64,
     write_wait_us: u64,
     write_service_us: u64,
@@ -209,12 +385,13 @@ macro_rules! registry_event {
             cold_opens = report.cold_opens,
             evictions = report.evictions,
             slot_faults = report.slot_faults,
-            retirements = report.retirements,
-            retire_aborts = report.retire_aborts,
-            backpressure_queue_full = report.queue_full,
-            backpressure_queue_deadline = report.queue_deadline,
-            backpressure_residency_full = report.residency_full,
-            backpressure_busy = report.busy,
+            retirements = report.retirements[0],
+            retire_aborts = report.retirements[1],
+            retire_faults = report.retirements[2],
+            backpressure_queue_full = report.backpressure[0],
+            backpressure_queue_deadline = report.backpressure[1],
+            backpressure_residency_full = report.backpressure[2],
+            backpressure_busy = report.backpressure[3],
             write_jobs = report.write_jobs,
             write_wait_us = report.write_wait_us,
             write_service_us = report.write_service_us,
@@ -298,15 +475,17 @@ mod tests {
         metrics.cold_open();
         metrics.eviction();
         metrics.slot_fault();
-        metrics.retirement();
-        metrics.retire_abort();
-        metrics.retire_abort();
+        metrics.retirement(RetireOutcome::Retired, Some(Duration::from_millis(40)));
+        metrics.retirement(RetireOutcome::Aborted, None);
+        metrics.retirement(RetireOutcome::Aborted, None);
+        metrics.retirement(RetireOutcome::Faulted, None);
         metrics.backpressure(BackpressureCause::QueueFull);
         metrics.backpressure(BackpressureCause::QueueFull);
         metrics.backpressure(BackpressureCause::QueueDeadline);
         metrics.backpressure(BackpressureCause::ResidencyFull);
         metrics.write_served(Duration::from_micros(300), Duration::from_micros(1_200));
         metrics.write_served(Duration::from_micros(100), Duration::from_micros(800));
+        metrics.write_appended(Duration::from_micros(700));
         metrics
     }
 
@@ -318,12 +497,8 @@ mod tests {
         assert_eq!(report.cold_opens, 2);
         assert_eq!(report.evictions, 1);
         assert_eq!(report.slot_faults, 1);
-        assert_eq!(report.retirements, 1);
-        assert_eq!(report.retire_aborts, 2);
-        assert_eq!(report.queue_full, 2);
-        assert_eq!(report.queue_deadline, 1);
-        assert_eq!(report.residency_full, 1);
-        assert_eq!(report.busy, 0);
+        assert_eq!(report.retirements, [1, 2, 1]);
+        assert_eq!(report.backpressure, [2, 1, 1, 0]);
         assert_eq!(report.write_jobs, 2);
         assert_eq!(report.write_wait_us, 400);
         assert_eq!(report.write_service_us, 2_000);
@@ -372,6 +547,7 @@ mod tests {
         assert_eq!(fields["retiring"], 1);
         assert_eq!(fields["retirements"], 1);
         assert_eq!(fields["retire_aborts"], 2);
+        assert_eq!(fields["retire_faults"], 1);
         assert_eq!(fields["reserved_bytes"], 8_192);
         assert_eq!(fields["max_lane_depth"], 2);
         assert_eq!(fields["service_ewma_us"], 750);
@@ -403,6 +579,86 @@ mod tests {
                 "space registry closed with faulted slots"
             );
         }
+    }
+
+    /// The `le` bucket of `snapshot` with upper bound `bound`.
+    fn cumulative_at(snapshot: &WorkerHistogramSnapshot, bound: f64) -> u64 {
+        snapshot
+            .buckets
+            .iter()
+            .find(|bucket| bucket.le == Some(bound))
+            .unwrap()
+            .cumulative_count
+    }
+
+    #[test]
+    fn sample_buckets_lane_times_in_seconds() {
+        let sample = busy_registry().sample(SlotCensus::default());
+
+        let wait = sample.write_wait();
+        assert_eq!(wait.count, 2);
+        assert!((wait.sum - 0.000_4).abs() < 3e-6, "wait sum {}", wait.sum);
+        assert_eq!(cumulative_at(wait, 0.0001), 1, "100 µs lands at le=0.0001");
+        assert_eq!(cumulative_at(wait, 0.0005), 2, "300 µs lands at le=0.0005");
+
+        let service = sample.write_service();
+        assert_eq!(service.count, 2);
+        assert_eq!(cumulative_at(service, 0.001), 1, "800 µs lands at le=0.001");
+        assert_eq!(
+            cumulative_at(service, 0.0025),
+            2,
+            "1.2 ms lands at le=0.0025"
+        );
+
+        let append = sample.write_append();
+        assert_eq!(append.count, 1);
+        assert_eq!(cumulative_at(append, 0.0005), 0);
+        assert_eq!(cumulative_at(append, 0.001), 1, "700 µs lands at le=0.001");
+
+        let retire = sample.retire();
+        assert_eq!(retire.count, 1, "only a retired slot is timed");
+        assert_eq!(cumulative_at(retire, 0.025), 0);
+        assert_eq!(cumulative_at(retire, 0.05), 1, "40 ms lands at le=0.05");
+    }
+
+    #[test]
+    fn sample_labels_every_state_cause_and_outcome() {
+        let mut census = SlotCensus::default();
+        census.count(SlotPhase::Ready, load(5, 0, 0));
+        census.count(SlotPhase::Closing, load(0, 0, 0));
+        census.reserve(2_048);
+        let sample = busy_registry().sample(census);
+
+        assert_eq!(
+            sample.slots(),
+            [
+                ("cold", 0),
+                ("opening", 0),
+                ("ready", 1),
+                ("faulted", 0),
+                ("repair_faulted", 0),
+                ("closing", 1),
+                ("retiring", 0),
+            ]
+        );
+        assert_eq!(
+            sample.backpressure(),
+            [
+                ("queue_full", 2),
+                ("queue_deadline", 1),
+                ("residency_full", 1),
+                ("busy", 0),
+            ]
+        );
+        assert_eq!(
+            sample.retirements(),
+            [("retired", 1), ("aborted", 2), ("faulted", 1)]
+        );
+        assert_eq!(sample.reserved_bytes(), 2_048);
+        assert_eq!(sample.max_lane_depth(), 5);
+        assert_eq!(sample.cold_opens(), 2);
+        assert_eq!(sample.evictions(), 1);
+        assert_eq!(sample.slot_faults(), 1);
     }
 
     #[test]

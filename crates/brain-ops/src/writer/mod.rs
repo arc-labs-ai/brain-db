@@ -1010,9 +1010,9 @@ impl RealWriterHandle {
     ///
     /// Every apply phase opens its transaction here, which is what makes a
     /// cross-tenant write unrepresentable rather than merely unlikely. Outside
-    /// brain-ops, code goes through the writer's submit methods
+    /// the writer, code goes through the writer's submit methods
     /// rather than reaching a store directly.
-    pub(crate) fn store_for(
+    fn store_for(
         &self,
         namespace: brain_core::NamespaceId,
     ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
@@ -1328,12 +1328,10 @@ impl RealWriterHandle {
     pub fn set_statement_question_index(&mut self, index: Arc<RwLock<StatementQuestionHnswIndex>>) {
         self.statement_question_index = Some(index);
     }
+}
 
-    /// Retire every question-bridge point owned by `statement_id`. A statement
-    /// that stops being current stops being a probe target. A statement that
-    /// owns no question points, and a writer with no question-bridge pool
-    /// behind it, are both no-ops.
-    pub(crate) fn retire_statement_question_points(&self, statement_id: brain_core::StatementId) {
+impl crate::question_bridge::RetireQuestionPoints for RealWriterHandle {
+    fn retire_statement_question_points(&self, statement_id: brain_core::StatementId) {
         if let Some(index) = &self.statement_question_index {
             index.write().mark_statement_tombstoned(statement_id);
         }

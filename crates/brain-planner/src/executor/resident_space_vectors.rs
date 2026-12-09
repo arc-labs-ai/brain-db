@@ -629,6 +629,29 @@ impl ResidentSpaceVectors {
         Ok(self.entities.lock().admit(self.capacity, rows))
     }
 
+    /// Drop entity vectors whose stored rows generation `identity` dropped.
+    /// A warming read that began before the drop may insert a dropped row
+    /// again; callers re-check every hit.
+    ///
+    /// # Errors
+    /// [`SpaceVectorsError::ForeignGeneration`] for another generation's
+    /// entities.
+    pub fn forget_entities(
+        &self,
+        identity: SpaceIdentity,
+        ids: &[EntityId],
+    ) -> Result<(), SpaceVectorsError> {
+        if identity != self.identity {
+            return Err(SpaceVectorsError::ForeignGeneration);
+        }
+        if let Some(index) = self.entities.lock().index_mut() {
+            for id in ids {
+                index.remove(*id);
+            }
+        }
+        Ok(())
+    }
+
     /// The `k` nearest entity vectors to `query` among vectors of embedding
     /// model `model` alone, warming the index first for at most as many
     /// steps as a full index takes.
@@ -1278,6 +1301,37 @@ mod tests {
             hits.iter().map(|(e, _)| *e).collect::<Vec<_>>(),
             [entity(0x41), entity(0x44)]
         );
+    }
+
+    #[test]
+    fn resident_space_vectors_forget_entities_drops_them_from_the_warm_index() {
+        let g = Generation::new(1);
+        g.add_entities(
+            MODEL,
+            &[
+                (0x41, "Acme Corporation", None, axis(0)),
+                (0x42, "Alice Johnson", Some(ALICE), toward(0, 1, 0.9)),
+            ],
+        );
+        let v = vectors(&g);
+        assert!(matches!(
+            g.snapshot(|s| v.entity_hits(s, MODEL, &axis(0), 5)).unwrap(),
+            EntityHits::Hits(hits) if hits.len() == 2
+        ));
+        assert!(matches!(
+            v.forget_entities(identity(2), &[entity(0x42)]),
+            Err(SpaceVectorsError::ForeignGeneration)
+        ));
+        v.forget_entities(g.identity, &[entity(0x42)]).unwrap();
+        assert_eq!(v.entity_state(), WarmState::Warm { rows: 1 });
+        let hits = g
+            .snapshot(|s| v.entity_hits(s, MODEL, &axis(0), 5))
+            .unwrap();
+        assert_eq!(hits, EntityHits::Hits(vec![(entity(0x41), 1.0)]));
+
+        let cold = vectors(&g);
+        cold.forget_entities(g.identity, &[entity(0x42)]).unwrap();
+        assert_eq!(cold.entity_state(), WarmState::Cold);
     }
 
     #[test]

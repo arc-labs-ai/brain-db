@@ -22,6 +22,7 @@ use std::ops::Bound;
 use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
+use crate::memory_kind_byte::{memory_kind_from_u8, memory_kind_to_u8};
 use crate::tables::entity_mention::SubjectId;
 use crate::tables::scope::RowScope;
 
@@ -385,30 +386,6 @@ pub mod flags {
     pub const STALE: u32 = 1 << 3;
     /// Bits 4..=31 are reserved.
     pub const RESERVED_MASK: u32 = !(ACTIVE | HARD_FORGOTTEN | PINNED | STALE);
-}
-
-// ---------------------------------------------------------------------------
-// MemoryKind ↔ u8 mapping.
-// ---------------------------------------------------------------------------
-//
-// Duplicates `brain_storage::wal::payload::memory_kind_to_u8` (kept
-// private there). If a third caller appears, promote to brain-core.
-
-pub(crate) fn memory_kind_to_u8(k: MemoryKind) -> u8 {
-    match k {
-        MemoryKind::Episodic => 0,
-        MemoryKind::Semantic => 1,
-        MemoryKind::Consolidated => 2,
-    }
-}
-
-fn memory_kind_from_u8(b: u8) -> Result<MemoryKind, BadMemoryKind> {
-    Ok(match b {
-        0 => MemoryKind::Episodic,
-        1 => MemoryKind::Semantic,
-        2 => MemoryKind::Consolidated,
-        other => return Err(BadMemoryKind::Invalid(other)),
-    })
 }
 
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]

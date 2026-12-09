@@ -67,7 +67,6 @@ pub enum SlotState<K: SlotKind> {
     /// close.
     Closing,
     /// A SPACE_DELETE holds the slot: no reader or job is admitted.
-    #[cfg_attr(not(test), expect(dead_code))]
     Retiring {
         retirement: SlotRetirement,
         hold: RetiringHold<K>,
@@ -75,7 +74,6 @@ pub enum SlotState<K: SlotKind> {
 }
 
 /// What a retiring slot still holds.
-#[cfg_attr(not(test), expect(dead_code))]
 pub enum RetiringHold<K: SlotKind> {
     /// The delete is not yet durable; aborting it republishes `published`.
     Staged {
@@ -121,7 +119,6 @@ pub struct SlotRetirement {
     request_id: RequestId,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl SlotRetirement {
     pub fn identity(&self) -> SpaceIdentity {
         self.identity
@@ -310,7 +307,6 @@ impl<K: SlotKind> SpaceSlot<K> {
     /// Fault a slot whose durable retirement could not finish erasing its
     /// generation; only replay at restart completes it. `false` when the
     /// slot's generation was not handed out to retire.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn fault_retired(&self, fault: SlotFault) -> bool {
         let mut state = self.state.lock();
         if !matches!(
@@ -346,7 +342,6 @@ impl<K: SlotKind> SpaceSlot<K> {
     /// from new callers and keep the contents until the delete is durable or
     /// aborted. A retiring slot is never evicted. `None` when the slot is not
     /// ready.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn begin_retire(
         &self,
         request_id: RequestId,
@@ -414,7 +409,6 @@ impl<K: SlotKind> SpaceSlot<K> {
     /// read it withdrew, to drain and erase. The slot stays retiring and can
     /// no longer be aborted. `None` when it is not retiring or was already
     /// drained.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn drain_retiring(&self) -> Option<(SlotRetirement, K::Ready, Arc<K::Published>)> {
         let mut state = self.state.lock();
         let SlotState::Retiring {
@@ -441,7 +435,6 @@ impl<K: SlotKind> SpaceSlot<K> {
     }
 
     /// The SPACE_DELETE retiring the slot, if one is.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn retirement(&self) -> Option<SlotRetirement> {
         match &*self.state.lock() {
             SlotState::Retiring { retirement, .. } => Some(*retirement),
@@ -527,7 +520,6 @@ impl ReadySlot {
     }
 
     /// The records and the namespace custody, for a retiring generation.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn into_parts(self) -> (Arc<ResidentSpaceRecords>, NamespaceCustody) {
         (self.records, self.custody)
     }

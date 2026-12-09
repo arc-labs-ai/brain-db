@@ -1,6 +1,7 @@
 //! Space request records belong to one physical generation. Each carries one authorised request
 //! against that generation: an edit of its claims or graph (`SpaceEdit`), a change to its schema
-//! (`SpaceSchema`), or a batch of usage feedback (`SpaceUsage`). Every record is the same
+//! (`SpaceSchema`), a batch of usage feedback (`SpaceUsage`), or one consolidation step
+//! (`SpaceConsolidation`). Every record is the same
 //! envelope (the space identity, the shard-local namespace, the request id, the time the request
 //! was staged at) around a body this layer never interprets; the metadata layer owns the body's
 //! encoding. Each kind has its own marker, so the bytes of one kind never decode as another.
@@ -27,6 +28,8 @@ pub const MAX_SPACE_EDIT_BODY: usize = 64 * 1024;
 pub const MAX_SPACE_SCHEMA_BODY: usize = 1024 * 1024;
 /// The largest body one space usage record carries.
 pub const MAX_SPACE_USAGE_BODY: usize = 64 * 1024;
+/// The largest body one space consolidation record carries.
+pub const MAX_SPACE_CONSOLIDATION_BODY: usize = 1024 * 1024;
 
 mod sealed {
     pub trait Sealed {}
@@ -71,12 +74,25 @@ impl SpaceRequestRecord for SpaceUsageRecord {
     const MAX_BODY: usize = MAX_SPACE_USAGE_BODY;
 }
 
+/// One consolidation step of a space: at most one consolidated memory and the memories that leave
+/// the consolidation queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpaceConsolidationRecord {}
+impl sealed::Sealed for SpaceConsolidationRecord {}
+impl SpaceRequestRecord for SpaceConsolidationRecord {
+    const KIND: WalRecordKind = WalRecordKind::SpaceConsolidation;
+    const MARKER: &'static [u8] = b"space-native-consolidation\0";
+    const MAX_BODY: usize = MAX_SPACE_CONSOLIDATION_BODY;
+}
+
 /// The 0x6B record.
 pub type SpaceEditPayload = SpaceRequestPayload<SpaceEditRecord>;
 /// The 0x6C record.
 pub type SpaceSchemaPayload = SpaceRequestPayload<SpaceSchemaRecord>;
 /// The 0x6D record.
 pub type SpaceUsagePayload = SpaceRequestPayload<SpaceUsageRecord>;
+/// The 0x70 record.
+pub type SpaceConsolidationPayload = SpaceRequestPayload<SpaceConsolidationRecord>;
 
 /// A payload guarantees a tenant namespace, a non-nil request id, a non-zero time and a body of
 /// 1..=`R::MAX_BODY` bytes.
@@ -346,6 +362,7 @@ mod tests {
             $check::<SpaceEditRecord>();
             $check::<SpaceSchemaRecord>();
             $check::<SpaceUsageRecord>();
+            $check::<SpaceConsolidationRecord>();
         };
     }
 
@@ -354,13 +371,19 @@ mod tests {
         assert_eq!(SpaceEditRecord::KIND, WalRecordKind::SpaceEdit);
         assert_eq!(SpaceSchemaRecord::KIND, WalRecordKind::SpaceSchema);
         assert_eq!(SpaceUsageRecord::KIND, WalRecordKind::SpaceUsage);
+        assert_eq!(
+            SpaceConsolidationRecord::KIND,
+            WalRecordKind::SpaceConsolidation
+        );
         assert_eq!(SpaceEditRecord::MAX_BODY, 64 * 1024);
         assert_eq!(SpaceSchemaRecord::MAX_BODY, 1024 * 1024);
         assert_eq!(SpaceUsageRecord::MAX_BODY, 64 * 1024);
+        assert_eq!(SpaceConsolidationRecord::MAX_BODY, 1024 * 1024);
         let markers = [
             SpaceEditRecord::MARKER,
             SpaceSchemaRecord::MARKER,
             SpaceUsageRecord::MARKER,
+            SpaceConsolidationRecord::MARKER,
         ];
         for (i, a) in markers.iter().enumerate() {
             for b in &markers[i + 1..] {
