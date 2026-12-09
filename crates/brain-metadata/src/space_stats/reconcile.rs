@@ -28,8 +28,6 @@ const IMPORT_BYTES: usize = 64 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatsReconcile {
     Exact,
-    /// A maintenance caller published rebuilt statistics.
-    Rebuilt,
     NeedsRebuild,
 }
 

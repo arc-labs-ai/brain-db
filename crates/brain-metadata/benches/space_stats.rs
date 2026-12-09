@@ -9,16 +9,26 @@
 //!
 //! Run: `cargo bench -p brain-metadata --bench space_stats`.
 
+use std::fs;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::Arc;
 use std::time::Duration;
 
-use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
+use brain_core::{
+    CacheConsumer, MemoryBudget, MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier,
+};
+use brain_crypto::{generate_kek, GenerationKeystore, KeyRing, LogSigner, MemoryReplica};
 use brain_metadata::space_stats::{
-    reconcile_space_stats, record_transition, RedbSpaceStats, StatsBudget, StatsDimension,
-    StatsImage, StatsProvider, StatsReconcile,
+    record_transition, RedbSpaceStats, StatsBudget, StatsDimension, StatsImage, StatsProvider,
+    StatsRebuildProgress, StatsReconcile,
 };
 use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
-use brain_metadata::{MetadataDb, RowScope};
+use brain_metadata::{
+    GenerationKeyState, GenerationRootKeys, MetadataDb, PublishedSpaceRecords, RowScope,
+    SpacePlacements, SpaceProvisionOutcome, SpacePublicationContinuation, StagedSpaceRegistration,
+};
+use brain_storage::{NamespaceCatalog, SpaceGenerationPaths};
 use criterion::{black_box, criterion_group, BenchmarkId, Criterion};
 use tempfile::TempDir;
 
@@ -47,9 +57,106 @@ fn row(slot: u64) -> MemoryMetadata {
     row
 }
 
+fn published_records(dir: &TempDir) -> (MetadataDb, PublishedSpaceRecords) {
+    let namespace = NamespaceId::from(NAMESPACE);
+    let catalog = NamespaceCatalog::reconcile(dir.path(), &[(NAMESPACE, "bench".into())])
+        .expect("namespace catalog");
+    let paths = catalog.lookup(namespace).expect("namespace paths");
+    fs::create_dir_all(paths.root()).expect("namespace directory");
+    let control = MetadataDb::open(paths.metadata_db()).expect("namespace metadata");
+    let limit = NonZeroU64::MIN;
+    SpacePlacements::new(control.db(), paths.uuid(), limit)
+        .expect("placements")
+        .initialize()
+        .expect("initialize placements");
+    let ring = KeyRing::new(1, generate_kek().expect("kek").as_ref()).expect("key ring");
+    let signer = LogSigner::generate().expect("signer");
+    let mut custody = GenerationKeystore::create(
+        &dir.path().join("custody"),
+        Arc::new(MemoryReplica::new()),
+        signer.verifier(),
+    )
+    .expect("keystore");
+    let cache = NonZeroUsize::new(1024 * 1024).expect("records cache size");
+    let mut publication = SpacePublicationContinuation::new(
+        &control,
+        &catalog,
+        namespace,
+        &mut custody,
+        &ring,
+        cache,
+        limit,
+    )
+    .expect("publication");
+    let registration = StagedSpaceRegistration::new(
+        paths.uuid(),
+        SpaceId::from(SPACE),
+        [4; 16],
+        19,
+        "bench".into(),
+        None,
+    )
+    .expect("registration");
+    let SpaceProvisionOutcome::Published(receipt) = publication
+        .provision_first(registration)
+        .expect("publish records")
+    else {
+        panic!("fresh benchmark space must publish its generation");
+    };
+    let active = publication
+        .active_after_publication(receipt)
+        .expect("active generation")
+        .placement();
+    let identity = active.intent().identity();
+    let generation = SpaceGenerationPaths::new(dir.path(), &paths, identity).expect("generation");
+    let GenerationKeyState::Live(snapshot) = GenerationRootKeys::new(identity, &mut custody, &ring)
+        .expect("root key owner")
+        .lookup_existing()
+        .expect("read root key")
+    else {
+        panic!("published benchmark generation must have a live root key");
+    };
+    PublishedSpaceRecords::pin(&generation, active, snapshot)
+        .expect("pin records")
+        .open_clean_pinned(cache)
+        .expect("open records")
+}
+
+fn rebuild_stats(dir: &TempDir, db: &MetadataDb, pin: &PublishedSpaceRecords) {
+    let namespace = NamespaceId::from(NAMESPACE);
+    let mut rebuild = pin
+        .begin_stats_rebuild(db, namespace, NonZeroU64::MIN)
+        .expect("begin stats rebuild");
+    while !rebuild.clear_batch(pin, db).expect("clear inactive bank") {}
+    let scan = rebuild.start_scan().expect("start scan");
+    let file = tempfile::tempfile_in(dir.path()).expect("scan scratch file");
+    let cache_bytes = 1024 * 1024;
+    let grant = MemoryBudget::from_sensed(Some(cache_bytes))
+        .reserve(CacheConsumer::StatsRebuildScans, cache_bytes)
+        .expect("scan cache grant");
+    let span = tracing::Span::current();
+    std::thread::scope(|scope| {
+        let mut rebuild = rebuild;
+        let worker = scope.spawn(|| span.in_scope(|| scan.run(pin, db, file, grant)));
+        loop {
+            match rebuild.advance(pin, db).expect("advance stats rebuild") {
+                StatsRebuildProgress::WaitingForScan => std::thread::yield_now(),
+                StatsRebuildProgress::More => {}
+                StatsRebuildProgress::Published => break,
+            }
+        }
+        worker.join().expect("scan worker").expect("scan records");
+    });
+    assert_eq!(
+        pin.reconcile_space_stats(db, namespace)
+            .expect("stats readiness"),
+        StatsReconcile::Exact
+    );
+}
+
 fn seeded(memories: u64) -> (TempDir, MetadataDb) {
     let dir = TempDir::new().expect("tmp");
-    let db = MetadataDb::open(dir.path().join("stats.redb")).expect("open");
+    let (db, pin) = published_records(&dir);
     let wtxn = db.write_txn().expect("wtxn");
     {
         let mut rows = wtxn.open_table(MEMORIES_TABLE).expect("memories");
@@ -60,15 +167,6 @@ fn seeded(memories: u64) -> (TempDir, MetadataDb) {
                 .expect("membership");
         }
     }
-    assert_eq!(
-        reconcile_space_stats(
-            &wtxn,
-            &StatsBudget::PER_SPACE,
-            RowScope::from_bytes(NAMESPACE, SPACE),
-        )
-        .expect("build stats"),
-        StatsReconcile::Rebuilt
-    );
     let mut space = SpaceMetadata::new(0, "bench".into(), None);
     space.memory_count = memories;
     space.session_count = SESSIONS as u32;
@@ -77,6 +175,7 @@ fn seeded(memories: u64) -> (TempDir, MetadataDb) {
         .insert(&space_key(NAMESPACE, SPACE), &space)
         .expect("space");
     wtxn.commit().expect("commit seed");
+    rebuild_stats(&dir, &db, &pin);
     (dir, db)
 }
 

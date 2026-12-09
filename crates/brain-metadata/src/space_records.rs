@@ -1586,62 +1586,33 @@ mod space_encode_commit {
 
     fn stats_enabled_fixture() -> Fixture {
         let fixture = Fixture::new();
-        use crate::space_stats::{
-            reconcile_space_stats, record_transition, StatsBudget, StatsImage,
-        };
-        use crate::tables::memory::{
-            memory_scope_index_put, memory_scope_index_remove, MemoryMetadata,
-        };
+        use crate::space_stats::StatsRebuildProgress;
+        use brain_core::{CacheConsumer, MemoryBudget};
 
-        let scope = RowScope::new(NAMESPACE, fixture.pin.identity().space());
-        // Build the index with one row, then remove it so the first test write sees a ready, empty index.
-        let row = MemoryMetadata::new_active(
-            MemoryId::pack(scope.namespace_id, 0, 1),
-            brain_core::NamespaceId::from(scope.namespace_id),
-            SpaceId::from(scope.space_id_bytes),
-            SessionId(0),
-            0,
-            1,
-            None,
-            brain_core::TrustTier::Observed,
-            MemoryKind::Episodic,
-            [0; 16],
-            0.5,
-            0,
-            0,
-        );
-        let txn = fixture.db.write_txn().unwrap();
-        txn.open_table(MEMORIES_TABLE)
-            .unwrap()
-            .insert(&row.memory_id_bytes, &row)
+        let mut rebuild = fixture
+            .pin
+            .begin_stats_rebuild(&fixture.db, NAMESPACE, NonZeroU64::MIN)
             .unwrap();
-        memory_scope_index_put(
-            &txn,
-            scope.namespace_id,
-            scope.space_id_bytes,
-            row.memory_id_bytes,
-        )
-        .unwrap();
-        reconcile_space_stats(&txn, &StatsBudget::PER_SPACE, scope).unwrap();
-        record_transition(
-            &txn,
-            &StatsBudget::PER_SPACE,
-            Some(StatsImage::of(&row)),
-            None,
-        )
-        .unwrap();
-        memory_scope_index_remove(
-            &txn,
-            scope.namespace_id,
-            scope.space_id_bytes,
-            row.memory_id_bytes,
-        )
-        .unwrap();
-        txn.open_table(MEMORIES_TABLE)
-            .unwrap()
-            .remove(&row.memory_id_bytes)
+        while !rebuild.clear_batch(&fixture.pin, &fixture.db).unwrap() {}
+        let scan = rebuild.start_scan().unwrap();
+        let file = tempfile::tempfile_in(fixture._root.path()).unwrap();
+        let grant = MemoryBudget::from_sensed(Some(CACHE.get() as u64))
+            .reserve(CacheConsumer::StatsRebuildScans, CACHE.get() as u64)
             .unwrap();
-        txn.commit().unwrap();
+        let span = tracing::Span::current();
+        std::thread::scope(|scope| {
+            let mut rebuild = rebuild;
+            let worker =
+                scope.spawn(|| span.in_scope(|| scan.run(&fixture.pin, &fixture.db, file, grant)));
+            loop {
+                match rebuild.advance(&fixture.pin, &fixture.db).unwrap() {
+                    StatsRebuildProgress::WaitingForScan => std::thread::yield_now(),
+                    StatsRebuildProgress::More => {}
+                    StatsRebuildProgress::Published => break,
+                }
+            }
+            worker.join().unwrap().unwrap();
+        });
         fixture
     }
 
@@ -1751,7 +1722,7 @@ mod space_encode_commit {
     }
 
     #[test]
-    fn stats_published_reconcile_rebuilds_lost_rows() {
+    fn stats_reconcile_reports_lost_rows_need_rebuild() {
         use crate::space_stats::StatsReconcile;
         let (fixture, first, _, _) = stats_fixture();
         let forget = stats_group(
@@ -1765,7 +1736,6 @@ mod space_encode_commit {
             )],
         );
         fixture.commit_transaction(Lsn(43), &forget).unwrap();
-        let maintained = stats_rows(&fixture);
         assert_eq!(
             fixture
                 .pin
@@ -1787,16 +1757,16 @@ mod space_encode_commit {
                 .pin
                 .reconcile_space_stats(&fixture.db, NAMESPACE)
                 .unwrap(),
-            StatsReconcile::Rebuilt
+            StatsReconcile::NeedsRebuild
         );
-        assert_eq!(stats_rows(&fixture), maintained);
         assert_eq!(
             fixture
                 .pin
                 .reconcile_space_stats(&fixture.db, NAMESPACE)
                 .unwrap(),
-            StatsReconcile::Exact
+            StatsReconcile::NeedsRebuild
         );
+        assert!(stats_rows(&fixture).is_empty());
     }
 
     #[test]
