@@ -518,9 +518,69 @@ impl std::fmt::Debug for ResolutionAuditView {
 // Spawn config
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
+struct ShardRuntimeMemory {
+    envelopes: Vec<(brain_core::CacheConsumer, brain_core::MemoryBudget)>,
+}
+
+impl ShardRuntimeMemory {
+    fn from_boot(memory: &crate::machine::BootMemory, shard: usize) -> Self {
+        Self {
+            envelopes: brain_core::CacheConsumer::ALL
+                .into_iter()
+                .filter_map(|consumer| {
+                    memory
+                        .runtime_envelope(shard, consumer)
+                        .map(|envelope| (consumer, envelope.clone()))
+                })
+                .collect(),
+        }
+    }
+
+    fn runtime_envelope(
+        &self,
+        consumer: brain_core::CacheConsumer,
+    ) -> Option<&brain_core::MemoryBudget> {
+        self.envelopes
+            .iter()
+            .find_map(|(class, budget)| (*class == consumer).then_some(budget))
+    }
+}
+
+#[derive(Clone)]
+pub struct PublicationCache {
+    budget: brain_core::MemoryBudget,
+    bytes: std::num::NonZeroUsize,
+}
+
+impl PublicationCache {
+    fn new(budget: brain_core::MemoryBudget) -> Self {
+        let bytes =
+            usize::try_from(brain_core::bounds::active().space_publication_cache_bytes_per_store)
+                .expect("resolved publication cache size fits usize");
+        Self {
+            budget,
+            bytes: std::num::NonZeroUsize::new(bytes)
+                .expect("resolved publication cache size is positive"),
+        }
+    }
+
+    #[cfg(test)]
+    fn fixture() -> Self {
+        let bytes = std::num::NonZeroU64::new(
+            brain_core::bounds::active().space_publication_cache_bytes_per_store,
+        )
+        .expect("resolved publication cache size is positive");
+        Self::new(brain_core::MemoryBudget::new(brain_core::Ceiling::Sensed(
+            bytes,
+        )))
+    }
+}
+
 /// Validated settings and shared dependencies for shard startup.
 #[derive(Clone)]
 pub struct ShardSpawnConfig {
+    runtime_memory: Option<ShardRuntimeMemory>,
     channel_capacity: usize,
     /// How many shards this deployment runs in total (`[storage]
     /// shard_count`). A shard only ever reads its own data, so handlers
@@ -1029,6 +1089,16 @@ pub enum ShardSpawnConfigError {
 const SHARD_CHANNEL_CAPACITY: usize = 1024;
 
 impl ShardSpawnConfig {
+    #[must_use]
+    pub fn with_runtime_memory(
+        mut self,
+        memory: &crate::machine::BootMemory,
+        shard: usize,
+    ) -> Self {
+        self.runtime_memory = Some(ShardRuntimeMemory::from_boot(memory, shard));
+        self
+    }
+
     /// Construct with arena under `data_dir`, every other knob
     /// defaulted. The caller supplies the embedding `dispatcher` because a
     /// real one is an endpoint, a credential and a measured vector space
@@ -1038,6 +1108,7 @@ impl ShardSpawnConfig {
     #[must_use]
     pub fn new(data_dir: impl Into<PathBuf>, dispatcher: Arc<dyn Dispatcher>) -> Self {
         Self {
+            runtime_memory: None,
             channel_capacity: SHARD_CHANNEL_CAPACITY,
             total_shards: 1,
             data_dir: data_dir.into(),
@@ -1109,6 +1180,7 @@ impl ShardSpawnConfig {
             .collect();
 
         Ok(Self {
+            runtime_memory: None,
             channel_capacity: SHARD_CHANNEL_CAPACITY,
             total_shards: cfg.storage.shards(),
             data_dir: cfg.storage.data_dir.clone(),
@@ -2414,6 +2486,7 @@ struct Shard {
     /// Constructed inside the executor.
     ops: Rc<OpsContext>,
     space_operations: Arc<space_operations::SpaceOperations>,
+    publication_cache: PublicationCache,
     writer: Arc<RealWriterHandle>,
     /// Per-shard worker scheduler. `Option` so shutdown can `.take()`.
     scheduler: Option<WorkerScheduler>,
@@ -4177,6 +4250,25 @@ pub fn spawn_shard(
     let _entered = span.enter();
     let executor_span = span.clone();
     let mut summary = ShardBootSummary::default();
+    let publication_consumer = brain_core::CacheConsumer::SpacePublicationPageCaches;
+    let runtime_memory = match cfg.runtime_memory.clone() {
+        Some(memory) => memory,
+        None => {
+            let bounds = brain_core::bounds::MachineBounds {
+                shards: 1,
+                ..*brain_core::bounds::active()
+            };
+            let memory = crate::machine::reserve_boot_memory(None, &bounds)
+                .map_err(|error| ShardError::Spawn(error.to_string()))?;
+            ShardRuntimeMemory::from_boot(&memory, 0)
+        }
+    };
+    let publication_cache = PublicationCache::new(
+        runtime_memory
+            .runtime_envelope(publication_consumer)
+            .ok_or_else(|| ShardError::Spawn(format!("missing {publication_consumer} envelope")))?
+            .clone(),
+    );
     let hype_cleanup = Arc::new(brain_ops::handlers::HypeCleanup::new());
     hype_cleanup
         .ready()
@@ -5940,6 +6032,7 @@ pub fn spawn_shard(
                 wal: wal_cell,
                 ops,
                 space_operations,
+                publication_cache,
                 writer: real_writer,
                 scheduler: Some(scheduler),
                 classifier_offload,
@@ -6492,6 +6585,7 @@ async fn shard_main_loop(
                 // by `stream_id`, so the shard imposes no ordering here.
                 let ops = shard.ops.clone();
                 let space_operations = shard.space_operations.clone();
+                let publication_cache = shard.publication_cache.clone();
                 let writer = shard.writer.clone();
                 // Parking this receive also parks Ping, AllocSlot, and the
                 // other cheap requests. In-order service of a saturated shard
@@ -6668,7 +6762,7 @@ async fn shard_main_loop(
                                         brain_protocol::envelope::response::ResponseBody::Recall(response),
                                     )),
                                 brain_ops::OwnerRequest::SpaceCreate(request) => space_operations
-                                    .create(caller, request)
+                                    .create_admitted(caller, request, publication_cache)
                                     .await
                                     .map(|response| brain_ops::DispatchOutcome::single(
                                         brain_protocol::envelope::response::ResponseBody::SpaceCreate(response),
@@ -8020,6 +8114,97 @@ mod tests {
     #[test]
     fn default_pending_capacity_admits_a_maximum_size_transaction() {
         assert!(ShardSpawnConfig::validate_pending_capacity(PendingCapacity::default()).is_ok());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn publication_cache_admission() {
+        use brain_core::CacheConsumer;
+        use brain_metadata::SpacePlacements;
+        use brain_protocol::SpaceCreateRequest;
+        use brain_storage::SpaceGenerationPaths;
+
+        let (root, keys, caller) = space_operations::published_encode_fixture();
+        let shard_root = root.path().join("0");
+        let new_space = brain_core::SpaceId::from([47; 16]);
+        let inspect = || {
+            let shared =
+                Arc::new(MetadataDb::open(ShardPaths::at(&shard_root).metadata_db()).unwrap());
+            let namespace = brain_metadata::namespace::namespace_lookup_by_name(
+                &shared.read_txn().unwrap(),
+                &caller.namespace,
+            )
+            .unwrap()
+            .unwrap();
+            let stores = NamespaceStores::try_new(shared, &shard_root).unwrap();
+            let paths = stores.catalog().lookup(namespace).unwrap();
+            let control = stores.get(namespace).unwrap();
+            let placements =
+                SpacePlacements::new(control.db(), paths.uuid(), std::num::NonZeroU64::MIN)
+                    .unwrap();
+            let active = placements.lookup(caller.space_id).unwrap().unwrap();
+            let generation =
+                SpaceGenerationPaths::new(&shard_root, &paths, active.intent().identity()).unwrap();
+            let manifest = std::fs::read(generation.publication_record()).unwrap();
+            let records = std::fs::metadata(generation.records()).unwrap();
+            use std::os::unix::fs::MetadataExt;
+            (
+                active,
+                manifest,
+                records.dev(),
+                records.ino(),
+                placements.lookup(new_space).unwrap(),
+            )
+        };
+        let before = inspect();
+        assert!(before.4.is_none());
+
+        let consumer = CacheConsumer::SpacePublicationPageCaches;
+        let bounds = brain_core::bounds::active();
+        let bytes = bounds.space_publication_cache_bytes_per_store;
+        let boot = crate::machine::reserve_boot_memory(None, bounds).unwrap();
+        let budget = boot.runtime_envelope(0, consumer).unwrap();
+        let occupied = budget.reserve(consumer, bytes).unwrap();
+        let config = stub_spawn_config(root.path())
+            .with_generation_custody(Some(keys))
+            .with_runtime_memory(&boot, 0);
+        let (handle, joiner) = spawn_shard(0, config).unwrap();
+        let new_caller = brain_ops::RequestCaller::from_scope(
+            new_space,
+            [7; 16],
+            [8; 16],
+            caller.namespace.clone(),
+            brain_metadata::api_keys::bits::ENCODE,
+        )
+        .with_space_string("publication-admission".into());
+        let refused = handle
+            .dispatch_op(
+                RequestBody::SpaceCreate(SpaceCreateRequest {
+                    metadata: None,
+                    request_id: [47; 16],
+                    act_as: None,
+                }),
+                new_caller,
+                tracing::Span::none(),
+            )
+            .await;
+        drop(handle);
+        tokio::task::spawn_blocking(move || joiner.join())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                refused,
+                Err(DispatchError::Op(ref error))
+                    if error.error_code() == brain_ops::ErrorCode::Overloaded
+            ),
+            "expected typed admission refusal, got {:?}",
+            refused.err()
+        );
+        assert_eq!(inspect(), before);
+        assert_eq!(budget.reserved_by(consumer), bytes);
+        drop(occupied);
+        assert_eq!(budget.reserved_by(consumer), 0);
     }
 
     async fn encode_with_model_and_stop(

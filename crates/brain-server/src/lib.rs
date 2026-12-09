@@ -411,10 +411,7 @@ pub fn run() -> ExitCode {
         // The cue cache holds one vector per namespace, credential and cued
         // text for the whole process, so it is sized by the memory budget's
         // embedding-cache grant undivided rather than a slice per shard.
-        let embed_cache = boot_memory.granted(brain_core::CacheConsumer::EmbeddingCache);
-        let exit = linux_main::run(cfg, embed_cache, log_handle, config_path, boot_started);
-        drop(boot_memory);
-        exit
+        linux_main::run(cfg, &boot_memory, log_handle, config_path, boot_started)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -750,7 +747,7 @@ mod linux_main {
 
     pub fn run(
         cfg: Config,
-        embed_cache: u64,
+        boot_memory: &crate::machine::BootMemory,
         log_handle: crate::logging::LoggingHandle,
         config_path: std::path::PathBuf,
         boot_started: std::time::Instant,
@@ -769,6 +766,7 @@ mod linux_main {
         }
         // One cue cache for the whole process, striped so the shards cueing
         // at once mostly take different locks.
+        let embed_cache = boot_memory.granted(brain_core::CacheConsumer::EmbeddingCache);
         let cue_cache = match brain_embed::CueCache::for_shards(embed_cache, cfg.storage.shards()) {
             Ok(cache) => Arc::new(cache),
             Err(error) => {
@@ -939,6 +937,7 @@ mod linux_main {
             deps,
             key_sources.clone(),
             live_config.worker_intervals(),
+            boot_memory,
         ) {
             Ok(pair) => pair,
             Err(rc) => return rc,
@@ -1335,6 +1334,7 @@ mod linux_main {
         deps: ShardDeps,
         key_sources: Option<Arc<crate::shard::keys::KeystoreKeySources>>,
         worker_intervals: LiveWorkerIntervalPublisher,
+        boot_memory: &crate::machine::BootMemory,
     ) -> Result<(Vec<ShardHandle>, Vec<ShardJoiner>), ExitCode> {
         let shard_count = cfg.storage.shards();
         let spawn_cfg = ShardSpawnConfig::from_config(cfg, deps)
@@ -1351,6 +1351,7 @@ mod linux_main {
                 .into_iter()
                 .enumerate()
                 .map(|(shard_id, spawn_cfg)| {
+                    let spawn_cfg = spawn_cfg.with_runtime_memory(boot_memory, shard_id);
                     std::thread::Builder::new()
                         .name(format!("brain-shard-init-{shard_id}"))
                         .spawn_scoped(scope, move || spawn_shard(shard_id as u16, spawn_cfg))

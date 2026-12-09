@@ -4,20 +4,41 @@
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
-use brain_core::SpaceId;
+use brain_core::{CacheConsumer, SpaceId};
 use brain_crypto::{FileReplica, GenerationKeystore, KeyRing};
 use brain_metadata::{
-    ActiveSpaceProvision, SpacePlacements, SpaceProvisionOutcome, SpacePublicationContinuation,
-    StagedSpaceRegistration,
+    db::StoreAdmission, ActiveSpaceProvision, MetadataDbError, SpacePlacements,
+    SpaceProvisionOutcome, SpacePublicationContinuation, StagedSpaceRegistration,
 };
 use brain_ops::{OpError, RequestCaller};
 use brain_protocol::{SpaceCreateRequest, SpaceCreateResponse};
 
+use super::super::PublicationCache;
 use super::errors::{custody_refusal, unavailable};
 use super::registry::SlotKey;
 use super::SpaceOperations;
 
 impl SpaceOperations {
+    #[cfg(test)]
+    pub async fn create(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        request: SpaceCreateRequest,
+    ) -> Result<SpaceCreateResponse, OpError> {
+        self.create_admitted(caller, request, PublicationCache::fixture())
+            .await
+    }
+
+    #[cfg(test)]
+    pub async fn publish(
+        self: &Arc<Self>,
+        caller: RequestCaller,
+        request: SpaceCreateRequest,
+    ) -> Result<(SlotKey, ActiveSpaceProvision), OpError> {
+        self.publish_admitted(caller, request, PublicationCache::fixture())
+            .await
+    }
+
     /// Publish a space under its namespace custody, then answer from the
     /// space's slot, which opens the published generation as every later
     /// request does. Scope is validated before any control or custody file is
@@ -25,24 +46,25 @@ impl SpaceOperations {
     /// already published answers from its slot as it stands. A space whose
     /// SPACE_DELETE is under way is refused as retryable until the delete
     /// finishes; the space can then be created again as a new generation.
-    pub async fn create(
+    pub async fn create_admitted(
         self: Arc<Self>,
         caller: RequestCaller,
         request: SpaceCreateRequest,
+        cache: PublicationCache,
     ) -> Result<SpaceCreateResponse, OpError> {
-        let (key, active) = self.publish(caller, request).await?;
+        let (key, active) = self.publish_admitted(caller, request, cache).await?;
         self.answer_created(key, active).await
     }
 
     /// Publish the space a SPACE_CREATE names, or find its Active
     /// generation, under its namespace custody.
-    pub async fn publish(
+    async fn publish_admitted(
         self: &Arc<Self>,
         caller: RequestCaller,
         request: SpaceCreateRequest,
+        cache: PublicationCache,
     ) -> Result<(SlotKey, ActiveSpaceProvision), OpError> {
         let prepared = brain_ops::dispatch::prepare_native_space_create(caller.clone(), request)?;
-        let (namespace_name, space, label, request) = prepared.into_parts();
         let now_unix_nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(unavailable)?
@@ -50,16 +72,17 @@ impl SpaceOperations {
         let now_unix_nanos = u64::try_from(now_unix_nanos)
             .map_err(|_| OpError::PermanentFault("space creation clock exceeds u64".into()))?;
         let operations = Arc::clone(self);
+        let span = tracing::Span::current();
         glommio::executor()
             .spawn_blocking(move || {
-                operations.publish_blocking(
-                    caller,
-                    namespace_name,
-                    space,
-                    label,
-                    request,
-                    now_unix_nanos,
-                )
+                span.in_scope(|| {
+                    operations.publish_blocking(
+                        caller,
+                        prepared.into_parts(),
+                        now_unix_nanos,
+                        cache,
+                    )
+                })
             })
             .await
     }
@@ -104,17 +127,23 @@ impl SpaceOperations {
     fn publish_blocking(
         &self,
         caller: RequestCaller,
-        namespace_name: String,
-        space: SpaceId,
-        label: String,
-        request: SpaceCreateRequest,
+        (namespace_name, space, label, request): (String, SpaceId, String, SpaceCreateRequest),
         now_unix_nanos: u64,
+        cache: PublicationCache,
     ) -> Result<(SlotKey, ActiveSpaceProvision), OpError> {
         if caller.namespace != namespace_name || caller.space_id != space {
             return Err(OpError::Unauthorized(
                 "SPACE_CREATE effective scope changed after validation".into(),
             ));
         }
+        let _publication_grant = cache
+            .budget
+            .reserve(
+                CacheConsumer::SpacePublicationPageCaches,
+                cache.bytes.get() as u64,
+            )
+            .map_err(StoreAdmission::from)
+            .map_err(MetadataDbError::from)?;
         // SPACE_CREATE is the one operation that brings the caller's namespace
         // into existence; every other operation refuses an unknown namespace.
         let namespace = self.stores.admit_namespace(&caller.namespace)?;
@@ -130,7 +159,7 @@ impl SpaceOperations {
         let paths = catalog
             .lookup(namespace)
             .ok_or_else(|| unavailable("namespace address is unavailable"))?;
-        let control = self.stores.get(namespace).map_err(unavailable)?;
+        let control = self.stores.get(namespace).map_err(OpError::from)?;
 
         // This is the explicit namespace-space creation boundary. A partial
         // pair is corruption and remains a refusal in SpacePlacements.
@@ -164,8 +193,7 @@ impl SpaceOperations {
                 namespace,
                 keystore,
                 ring,
-                NonZeroUsize::new(brain_metadata::page_cache::metadata_bytes())
-                    .unwrap_or(NonZeroUsize::MIN),
+                cache.bytes,
                 NonZeroU64::MIN,
             )
             .map_err(unavailable)?;
