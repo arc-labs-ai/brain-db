@@ -1043,12 +1043,12 @@ mod tests {
     }
 
     /// Each request resolves its embedder anew, as ENCODE does. Through a
-    /// live cue cache every resolution for one namespace and provider is one
-    /// scoped provider, so their texts still share one window and one pass
-    /// bound.
+    /// live cue cache, resolutions for the same namespace, space and provider
+    /// share one scoped provider, one batching window and one pass bound.
     #[test]
     fn per_request_scoped_providers_share_one_window() {
         const REQUESTS: usize = 8;
+        let space = [1; 16];
         let (batcher, release) = PausedBatcher::new(1, 100.0);
         let inner: Arc<dyn Dispatcher> = batcher.clone();
         let cache = brain_embed::CueCache::new(
@@ -1061,11 +1061,13 @@ mod tests {
             .collect();
 
         block_on(async {
-            let first_embedder = cache.scoped("acme", &inner);
+            let first_embedder = cache.scoped("acme", space, &inner);
             let mut first = Box::pin(embed_batched_reactor_safe(&first_embedder, "passage 99"));
             assert!(futures_lite::future::poll_once(&mut first).await.is_none());
-            let embedders: Vec<Arc<dyn Dispatcher>> =
-                texts.iter().map(|_| cache.scoped("acme", &inner)).collect();
+            let embedders: Vec<Arc<dyn Dispatcher>> = texts
+                .iter()
+                .map(|_| cache.scoped("acme", space, &inner))
+                .collect();
             let mut requests: Vec<_> = texts
                 .iter()
                 .zip(&embedders)

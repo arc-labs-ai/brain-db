@@ -2643,7 +2643,7 @@ fn dropped_id_wire(id: RankedItemId) -> RecallTraceDroppedId {
 /// lanes admitted, and the text of none but its own sessions'. An absent
 /// `session_filter` asks for every session in the caller's scope.
 fn candidate_from_ranked(
-    typed_rtxn: Option<&redb::ReadTransaction>,
+    typed_rtxn: Option<&brain_metadata::db::StoreRead>,
     typed_keys: Option<&dyn brain_metadata::tables::entity_mention::EntityKeys>,
     caller_scope: brain_metadata::RowScope,
     session_filter: Option<&[u64]>,

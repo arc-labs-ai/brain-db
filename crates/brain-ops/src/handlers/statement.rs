@@ -106,7 +106,7 @@ fn caller_scope(ctx: &OpsContext) -> brain_metadata::RowScope {
 }
 
 /// One read transaction of the namespace store.
-fn tenant_read_txn(ctx: &OpsContext) -> Result<redb::ReadTransaction, OpError> {
+fn tenant_read_txn(ctx: &OpsContext) -> Result<brain_metadata::db::StoreRead, OpError> {
     ctx.executor
         .tenant_store()?
         .read_txn()
@@ -336,7 +336,8 @@ pub async fn handle_statement_get(
     req: StatementGetRequest,
     ctx: &OpsContext,
 ) -> Result<StatementGetResponse, OpError> {
-    statement_get_in(&tenant_read_txn(ctx)?, caller_scope(ctx), req)
+    let rtxn = tenant_read_txn(ctx)?;
+    statement_get_in(&rtxn, caller_scope(ctx), req)
 }
 
 /// STATEMENT_GET answered from `rtxn` for a caller in `scope`. A statement
@@ -953,7 +954,8 @@ pub async fn handle_statement_history(
     req: StatementHistoryRequest,
     ctx: &OpsContext,
 ) -> Result<StatementHistoryResponseFrame, OpError> {
-    statement_history_in(&tenant_read_txn(ctx)?, caller_scope(ctx), req)
+    let rtxn = tenant_read_txn(ctx)?;
+    statement_history_in(&rtxn, caller_scope(ctx), req)
 }
 
 /// STATEMENT_HISTORY answered from `rtxn` for a caller in `scope`: one page
@@ -1099,7 +1101,8 @@ pub async fn handle_statement_list(
     req: StatementListRequest,
     ctx: &OpsContext,
 ) -> Result<StatementListResponseFrame, OpError> {
-    statement_list_in(&tenant_read_txn(ctx)?, caller_scope(ctx), req)
+    let rtxn = tenant_read_txn(ctx)?;
+    statement_list_in(&rtxn, caller_scope(ctx), req)
 }
 
 /// STATEMENT_LIST answered from `rtxn` for a caller in `scope`: one page of
