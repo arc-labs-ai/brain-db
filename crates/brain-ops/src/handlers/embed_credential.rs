@@ -32,10 +32,10 @@
 //! so an embedding credential's dialect is fixed and is not something a
 //! tenant selects.
 //!
-//! # Every embedder handed out is scoped to its namespace
+//! # Every embedder handed out is scoped to its namespace and space
 //!
 //! The embedders this module selects answer single embeds from the process's
-//! cue cache, keyed on the namespace and on the credential the embedder bills
+//! cue cache, keyed on the namespace, space and credential the embedder bills
 //! to. Registering or revoking a credential purges every cached cue of the
 //! namespace, so no vector embedded under the previous credential is served
 //! after the change.
@@ -378,7 +378,7 @@ pub fn embed_billing_for_write(
 }
 
 /// Select the embedder for a read on behalf of `(namespace, space)`, scoped
-/// to `namespace` in the cue cache.
+/// to `(namespace, space)` in the cue cache.
 ///
 /// Reads can use the shard embedder when tenant resolution is absent or
 /// unavailable. The write credential policy applies to write selection.
@@ -416,7 +416,7 @@ fn read_embedder(
 ) -> std::sync::Arc<dyn brain_embed::Dispatcher> {
     if let Some(resolver) = ctx.tenant_embedder_resolver.as_deref() {
         match resolver.embedder_for(namespace, space) {
-            Ok(Some(dispatcher)) => return scoped(ctx, cue_scope, &dispatcher),
+            Ok(Some(dispatcher)) => return scoped(ctx, cue_scope, space, &dispatcher),
             Ok(None) => {}
             Err(error) => tracing::warn!(
                 target: "brain_ops::embed_credential",
@@ -426,11 +426,11 @@ fn read_embedder(
             ),
         }
     }
-    scoped(ctx, cue_scope, &ctx.executor.embedder)
+    scoped(ctx, cue_scope, space, &ctx.executor.embedder)
 }
 
 /// The operator's embedder, scoped in the cue cache to the namespace `id`
-/// names on this shard. Serves the embeds that run on the operator's key
+/// names on this shard and to the caller's space. Serves the embeds that run on the operator's key
 /// whatever the tenant registered: PATH and REASON cues and the extractor's
 /// neighbour lookup. An id the registry cannot name is served uncached.
 #[must_use]
@@ -439,7 +439,12 @@ pub fn operator_embedder_in(
     id: brain_core::NamespaceId,
 ) -> std::sync::Arc<dyn brain_embed::Dispatcher> {
     let name = namespace_name_for(ctx, id);
-    scoped(ctx, name.as_deref(), &ctx.executor.embedder)
+    scoped(
+        ctx,
+        name.as_deref(),
+        ctx.executor.caller_space.into(),
+        &ctx.executor.embedder,
+    )
 }
 
 /// `dispatcher` answering from the cue cache under `cue_scope`, or
@@ -447,16 +452,17 @@ pub fn operator_embedder_in(
 fn scoped(
     ctx: &OpsContext,
     cue_scope: Option<&str>,
+    space: [u8; 16],
     dispatcher: &std::sync::Arc<dyn brain_embed::Dispatcher>,
 ) -> std::sync::Arc<dyn brain_embed::Dispatcher> {
     match cue_scope {
-        Some(namespace) => ctx.cue_cache.scoped(namespace, dispatcher),
+        Some(namespace) => ctx.cue_cache.scoped(namespace, space, dispatcher),
         None => std::sync::Arc::clone(dispatcher),
     }
 }
 
 /// Resolve the write dispatcher outside the shard reactor and retain its
-/// identity, scoped to `namespace` in the cue cache.
+/// identity, scoped to `(namespace, space)` in the cue cache.
 /// Only an absent credential may use the configured operator fallback.
 ///
 /// # Errors
@@ -519,9 +525,9 @@ async fn write_embedder(
         None
     };
     match (resolved, ctx.no_embed_credential_policy) {
-        (Some(dispatcher), _) => Ok(scoped(ctx, cue_scope, &dispatcher)),
+        (Some(dispatcher), _) => Ok(scoped(ctx, cue_scope, space, &dispatcher)),
         (None, NoEmbedCredentialPolicy::FallbackToOperator) => {
-            Ok(scoped(ctx, cue_scope, &ctx.executor.embedder))
+            Ok(scoped(ctx, cue_scope, space, &ctx.executor.embedder))
         }
         (None, NoEmbedCredentialPolicy::RefuseWrite) => Err(missing_embed_credential(namespace)),
     }

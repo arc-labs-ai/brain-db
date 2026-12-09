@@ -1,10 +1,10 @@
 //! The cue cache: one process-wide, byte-bounded LRU of single-text vectors,
-//! scoped per namespace and per credential.
+//! scoped per namespace, space and credential.
 //!
 //! - A row's key is a BLAKE3 hash keyed by a secret drawn when the cache is
-//!   built and never exposed, over the namespace, the credential identity the
+//!   built and never exposed, over the namespace, space, the credential identity the
 //!   vector was billed to, the model fingerprint, the retrieval role and the
-//!   text. A row is only ever served to a caller in the same namespace, on
+//!   text. A row is only ever served to a caller in the same namespace and space, on
 //!   the same credential, against the same model, for the same side of
 //!   retrieval and the same text. Neither the text nor the namespace name is
 //!   stored, and a key computed in one process means nothing in another.
@@ -17,7 +17,7 @@
 //!   rounded up to a power of two ([`stripes_for_shards`]), so shards cueing
 //!   at once mostly take different locks.
 //! - A provider error leaves no row: the next call reaches the provider again.
-//! - [`CueCache::scoped`] answers one scoped provider per namespace and
+//! - [`CueCache::scoped`] answers one scoped provider per namespace, space and
 //!   provider allocation, the same `Arc` on every call, so callers that batch
 //!   or bound concurrency by the provider's allocation see one provider. The
 //!   scoped providers are bounded ([`SCOPED_PROVIDERS_PER_STRIPE`] per
@@ -125,13 +125,14 @@ impl CueKeyer {
         *hasher.finalize().as_bytes()
     }
 
-    /// The key of the vector for `text` on `role`, embedded in `namespace` on
+    /// The key of the vector for `text` on `role`, embedded in `(namespace, space)` on
     /// `credential` by the model `fingerprint` names. Every field is fixed
     /// width, tagged or length-prefixed, so no two distinct tuples share an
     /// input.
     fn key(
         &self,
         namespace: &NamespaceTag,
+        space: [u8; 16],
         credential: Option<[u8; 16]>,
         fingerprint: [u8; 16],
         role: EmbedRole,
@@ -140,6 +141,7 @@ impl CueKeyer {
         let mut hasher = blake3::Hasher::new_keyed(&self.secret);
         hasher.update(b"cue");
         hasher.update(namespace);
+        hasher.update(&space);
         match credential {
             None => hasher.update(&[0]),
             Some(identity) => hasher.update(&[1]).update(&identity),
@@ -392,16 +394,16 @@ pub const SCOPED_PROVIDERS_PER_STRIPE: NonZeroUsize = match NonZeroUsize::new(25
     None => unreachable!(),
 };
 
-/// A scoped provider's name: the namespace tag and the address of the
+/// A scoped provider's key includes the namespace tag, space and address of the
 /// provider it wraps. The entry holding the scoped provider holds the
 /// provider too, so no other provider can occupy that address while the
 /// entry exists.
-type ViewKey = (NamespaceTag, usize);
+type ViewKey = (NamespaceTag, [u8; 16], usize);
 
 /// One stripe of scoped providers, the least recently handed out first to go.
 type ViewStripe = Mutex<LruCache<ViewKey, Arc<ScopedCues>>>;
 
-/// The scoped providers handed out, one per namespace and provider
+/// The scoped providers handed out, one per namespace, space and provider
 /// allocation. A namespace's providers all live in one stripe.
 struct ScopedViews {
     /// Never empty: one per cue stripe.
@@ -421,15 +423,16 @@ impl ScopedViews {
         &self.stripes[stripe_of(namespace, self.stripes.len())]
     }
 
-    /// The scoped provider for `inner` in `namespace`, built and kept on
+    /// The scoped provider for `inner` in `(namespace, space)`, built and kept on
     /// first use.
     fn get_or_build(
         &self,
         store: &Arc<CueStore>,
         namespace: NamespaceTag,
+        space: [u8; 16],
         inner: &Arc<dyn Dispatcher>,
     ) -> Arc<ScopedCues> {
-        let key = (namespace, Arc::as_ptr(inner).cast::<()>().addr());
+        let key = (namespace, space, Arc::as_ptr(inner).cast::<()>().addr());
         let mut views = self.stripe(&namespace).lock();
         if let Some(view) = views.get(&key) {
             return Arc::clone(view);
@@ -437,6 +440,7 @@ impl ScopedViews {
         let view = Arc::new(ScopedCues {
             store: Arc::clone(store),
             namespace,
+            space,
             inner: Arc::clone(inner),
         });
         let displaced = views.push(key, Arc::clone(&view));
@@ -453,7 +457,7 @@ impl ScopedViews {
             let mut views = self.stripe(namespace).lock();
             let keys: Vec<ViewKey> = views
                 .iter()
-                .filter(|((tag, _), _)| tag == namespace)
+                .filter(|((tag, _, _), _)| tag == namespace)
                 .map(|(key, _)| *key)
                 .collect();
             keys.iter().filter_map(|key| views.pop(key)).collect()
@@ -612,29 +616,35 @@ impl CueCache {
         usize::try_from(purged).unwrap_or(usize::MAX)
     }
 
-    /// `inner`, answering single embeds and query batches for `namespace`
+    /// `inner`, answering single embeds and query batches for `(namespace, space)`
     /// from this cache.
     ///
-    /// A row is keyed on `namespace`, on `inner`'s credential identity and
+    /// A row is keyed on `(namespace, space)`, on `inner`'s credential identity and
     /// model fingerprint as they stand at each call, on the role and on the
-    /// text. Every call for one namespace and one `inner` allocation answers
+    /// text. Every call for one namespace, space and `inner` allocation answers
     /// the same `Arc` while it is held, so batching and concurrency bounds
     /// keyed on the provider's allocation treat those calls as one provider;
     /// a hit allocates nothing. A disabled cache returns `inner` itself.
     #[must_use]
-    pub fn scoped(&self, namespace: &str, inner: &Arc<dyn Dispatcher>) -> Arc<dyn Dispatcher> {
+    pub fn scoped(
+        &self,
+        namespace: &str,
+        space: [u8; 16],
+        inner: &Arc<dyn Dispatcher>,
+    ) -> Arc<dyn Dispatcher> {
         let Some(Enabled { store, views }) = &self.enabled else {
             return Arc::clone(inner);
         };
-        views.get_or_build(store, store.keyer.namespace_tag(namespace), inner)
+        views.get_or_build(store, store.keyer.namespace_tag(namespace), space, inner)
     }
 }
 
-/// A provider whose single embeds and query batches for one namespace go
+/// A provider whose single embeds and query batches for one namespace and space go
 /// through the cue cache.
 struct ScopedCues {
     store: Arc<CueStore>,
     namespace: NamespaceTag,
+    space: [u8; 16],
     inner: Arc<dyn Dispatcher>,
 }
 
@@ -657,7 +667,7 @@ impl ScopedCues {
         }
     }
 
-    /// Answer `text` on the side `role` names from this namespace's row on
+    /// Answer `text` on the side `role` names from this namespace and space's row on
     /// the provider's current credential and model, or from the provider. The
     /// lock is never held across the provider call.
     fn cached<'a>(&'a self, role: EmbedRole, text: &'a str) -> EmbedFuture<'a> {
@@ -668,6 +678,7 @@ impl ScopedCues {
                 let billing = CueBilling::of(credential);
                 let key = self.store.keyer.key(
                     &self.namespace,
+                    self.space,
                     credential,
                     self.inner.fingerprint(),
                     role,
@@ -718,9 +729,14 @@ impl Dispatcher for ScopedCues {
                 let keys: Vec<CueKey> = texts
                     .iter()
                     .map(|text| {
-                        self.store
-                            .keyer
-                            .key(&self.namespace, credential, fingerprint, role, text)
+                        self.store.keyer.key(
+                            &self.namespace,
+                            self.space,
+                            credential,
+                            fingerprint,
+                            role,
+                            text,
+                        )
                     })
                     .collect();
                 let mut vectors: Vec<Option<[f32; VECTOR_DIM]>> = keys
@@ -801,6 +817,8 @@ mod tests {
     use futures_lite::future::block_on;
 
     const NS: &str = "acme";
+    const SPACE: [u8; 16] = [1; 16];
+    const OTHER_SPACE: [u8; 16] = [2; 16];
     const OTHER_NS: &str = "globex";
 
     /// Counts its calls and answers a vector that encodes the text and its
@@ -882,7 +900,11 @@ mod tests {
         namespace: &str,
         inner: &Arc<D>,
     ) -> Arc<dyn Dispatcher> {
-        cache.scoped(namespace, &(Arc::clone(inner) as Arc<dyn Dispatcher>))
+        cache.scoped(
+            namespace,
+            SPACE,
+            &(Arc::clone(inner) as Arc<dyn Dispatcher>),
+        )
     }
 
     /// A shard holds the scoped provider, not the provider behind it, and
@@ -952,13 +974,14 @@ mod tests {
     /// two rows, each filled by its own call. A shared row would let one
     /// tenant observe, by latency, which texts another tenant embedded.
     #[test]
-    fn two_namespaces_never_share_a_row() {
+    fn cache_never_shares_across_namespaces() {
         let cache = cache(10);
         let mock = CountingMock::operator(fp(0x12));
         let acme = scoped(&cache, NS, &mock);
         let globex = scoped(&cache, OTHER_NS, &mock);
 
         block_on(acme.embed_query("who owns billing")).unwrap();
+        assert_eq!(mock.calls(), 1);
         block_on(globex.embed_query("who owns billing")).unwrap();
         let counts = cache.stats().of(CueBilling::Operator);
         assert_eq!(counts.misses, 2, "the second namespace must miss");
@@ -968,9 +991,59 @@ mod tests {
 
         // Each namespace now hits its own row only.
         block_on(acme.embed_query("who owns billing")).unwrap();
+        assert_eq!(mock.calls(), 2);
         block_on(globex.embed_query("who owns billing")).unwrap();
         assert_eq!(cache.stats().of(CueBilling::Operator).hits, 2);
         assert_eq!(mock.calls(), 2);
+    }
+
+    #[test]
+    fn cue_scope_each_dimension_misses() {
+        let original = CountingMock::tenant(fp(1), fp(10));
+        let rotated = CountingMock::tenant(fp(1), fp(11));
+        let new_model = CountingMock::tenant(fp(2), fp(10));
+
+        for (dimension, space, provider, role, text) in [
+            ("space", OTHER_SPACE, &original, EmbedRole::Query, "cue"),
+            ("credential", SPACE, &rotated, EmbedRole::Query, "cue"),
+            ("model", SPACE, &new_model, EmbedRole::Query, "cue"),
+            ("role", SPACE, &original, EmbedRole::Passage, "cue"),
+            ("text", SPACE, &original, EmbedRole::Query, "other"),
+        ] {
+            let cache = cache(4);
+            let base = scoped(&cache, NS, &original);
+            let before = original.calls();
+            block_on(base.embed_query("cue")).unwrap();
+            assert_eq!(original.calls(), before + 1, "prime for {dimension}");
+
+            let view = cache.scoped(NS, space, &(Arc::clone(provider) as Arc<dyn Dispatcher>));
+            let embed = || match role {
+                EmbedRole::Query => view.embed_query(text),
+                EmbedRole::Passage => view.embed(text),
+            };
+            let before = provider.calls();
+            block_on(embed()).unwrap();
+            assert_eq!(provider.calls(), before + 1, "{dimension} must miss");
+            block_on(embed()).unwrap();
+            assert_eq!(provider.calls(), before + 1, "{dimension} must then hit");
+        }
+    }
+
+    #[test]
+    fn cue_scope_batch_uses_the_same_space_key_as_single() {
+        let cache = cache(8);
+        let mock = CountingMock::operator(fp(1));
+        let first = scoped(&cache, NS, &mock);
+        let second = cache.scoped(NS, OTHER_SPACE, &(Arc::clone(&mock) as Arc<dyn Dispatcher>));
+
+        block_on(first.embed_query("cue")).unwrap();
+        assert_eq!(mock.calls(), 1);
+        block_on(first.embed_query_batch(&["cue"])).unwrap();
+        assert_eq!(mock.calls(), 1, "the batch must hit in the first space");
+        block_on(second.embed_query_batch(&["cue"])).unwrap();
+        assert_eq!(mock.calls(), 2, "the batch must miss in the second space");
+        block_on(second.embed_query("cue")).unwrap();
+        assert_eq!(mock.calls(), 2, "the single must hit in the second space");
     }
 
     /// A namespace that replaced its credential, or moved from the operator's
@@ -1076,13 +1149,20 @@ mod tests {
         let tag_two = two.namespace_tag(NS);
         assert_ne!(tag_one, tag_two);
         assert_ne!(
-            one.key(&tag_one, None, fp(1), EmbedRole::Query, "cue"),
-            two.key(&tag_one, None, fp(1), EmbedRole::Query, "cue"),
+            one.key(&tag_one, SPACE, None, fp(1), EmbedRole::Query, "cue"),
+            two.key(&tag_one, SPACE, None, fp(1), EmbedRole::Query, "cue"),
         );
         // Under one secret the key is stable.
         assert_eq!(
-            one.key(&tag_one, None, fp(1), EmbedRole::Query, "cue"),
-            one.key(&one.namespace_tag(NS), None, fp(1), EmbedRole::Query, "cue"),
+            one.key(&tag_one, SPACE, None, fp(1), EmbedRole::Query, "cue"),
+            one.key(
+                &one.namespace_tag(NS),
+                SPACE,
+                None,
+                fp(1),
+                EmbedRole::Query,
+                "cue"
+            ),
         );
     }
 
@@ -1092,20 +1172,21 @@ mod tests {
     fn every_field_moves_the_key() {
         let keyer = CueKeyer::generate().unwrap();
         let ns = keyer.namespace_tag(NS);
-        let base = keyer.key(&ns, None, fp(1), EmbedRole::Query, "cue");
+        let base = keyer.key(&ns, SPACE, None, fp(1), EmbedRole::Query, "cue");
         let variants = [
             keyer.key(
                 &keyer.namespace_tag(OTHER_NS),
+                SPACE,
                 None,
                 fp(1),
                 EmbedRole::Query,
                 "cue",
             ),
-            keyer.key(&ns, Some([0; 16]), fp(1), EmbedRole::Query, "cue"),
-            keyer.key(&ns, None, fp(2), EmbedRole::Query, "cue"),
-            keyer.key(&ns, None, fp(1), EmbedRole::Passage, "cue"),
-            keyer.key(&ns, None, fp(1), EmbedRole::Query, "cuE"),
-            keyer.key(&ns, None, fp(1), EmbedRole::Query, ""),
+            keyer.key(&ns, SPACE, Some([0; 16]), fp(1), EmbedRole::Query, "cue"),
+            keyer.key(&ns, SPACE, None, fp(2), EmbedRole::Query, "cue"),
+            keyer.key(&ns, SPACE, None, fp(1), EmbedRole::Passage, "cue"),
+            keyer.key(&ns, SPACE, None, fp(1), EmbedRole::Query, "cuE"),
+            keyer.key(&ns, SPACE, None, fp(1), EmbedRole::Query, ""),
         ];
         for variant in variants {
             assert_ne!(base, variant);
@@ -1202,7 +1283,7 @@ mod tests {
         assert_eq!(cache.capacity_entries(), 0);
         let mock = CountingMock::operator(fp(0x44));
         let inner = Arc::clone(&mock) as Arc<dyn Dispatcher>;
-        let d = cache.scoped(NS, &inner);
+        let d = cache.scoped(NS, SPACE, &inner);
         assert!(Arc::ptr_eq(&d, &inner), "a disabled cache wraps nothing");
         for _ in 0..3 {
             block_on(d.embed("x")).unwrap();
@@ -1377,7 +1458,7 @@ mod tests {
     #[test]
     fn a_short_query_batch_fails_and_fills_nothing() {
         let cache = cache(10);
-        let d = cache.scoped(NS, &(Arc::new(ShortBatch) as Arc<dyn Dispatcher>));
+        let d = cache.scoped(NS, SPACE, &(Arc::new(ShortBatch) as Arc<dyn Dispatcher>));
         let err = block_on(d.embed_query_batch(&["a", "b"])).unwrap_err();
         assert!(
             matches!(
@@ -1571,11 +1652,14 @@ mod tests {
         let operator = CountingMock::operator(fp(0x61)) as Arc<dyn Dispatcher>;
         let tenant = CountingMock::tenant(fp(0x61), [8; 16]) as Arc<dyn Dispatcher>;
 
-        let first = cache.scoped(NS, &operator);
-        let second = cache.scoped(NS, &Arc::clone(&operator));
+        let first = cache.scoped(NS, SPACE, &operator);
+        let second = cache.scoped(NS, SPACE, &Arc::clone(&operator));
         assert!(Arc::ptr_eq(&first, &second), "one namespace, one provider");
-        assert!(!Arc::ptr_eq(&first, &cache.scoped(OTHER_NS, &operator)));
-        assert!(!Arc::ptr_eq(&first, &cache.scoped(NS, &tenant)));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &cache.scoped(OTHER_NS, SPACE, &operator)
+        ));
+        assert!(!Arc::ptr_eq(&first, &cache.scoped(NS, SPACE, &tenant)));
         assert!(!Arc::ptr_eq(&first, &operator), "the provider is wrapped");
         assert_eq!(cache.scoped_providers(), 3);
     }
@@ -1586,12 +1670,15 @@ mod tests {
     fn a_purge_drops_the_namespaces_scoped_providers() {
         let cache = cache(16);
         let operator = CountingMock::operator(fp(0x62)) as Arc<dyn Dispatcher>;
-        let before = cache.scoped(NS, &operator);
-        let other = cache.scoped(OTHER_NS, &operator);
+        let before = cache.scoped(NS, SPACE, &operator);
+        let other = cache.scoped(OTHER_NS, SPACE, &operator);
         cache.purge_namespace(NS);
         assert_eq!(cache.scoped_providers(), 1);
-        assert!(!Arc::ptr_eq(&before, &cache.scoped(NS, &operator)));
-        assert!(Arc::ptr_eq(&other, &cache.scoped(OTHER_NS, &operator)));
+        assert!(!Arc::ptr_eq(&before, &cache.scoped(NS, SPACE, &operator)));
+        assert!(Arc::ptr_eq(
+            &other,
+            &cache.scoped(OTHER_NS, SPACE, &operator)
+        ));
     }
 
     /// The scoped providers kept are bounded per stripe, the least recently
@@ -1603,7 +1690,7 @@ mod tests {
         let mut providers = Vec::new();
         for i in 0..=bound {
             let inner = CountingMock::operator(fp(0x63)) as Arc<dyn Dispatcher>;
-            drop(cache.scoped(&format!("ns-{i}"), &inner));
+            drop(cache.scoped(&format!("ns-{i}"), SPACE, &inner));
             providers.push(inner);
         }
         assert_eq!(cache.scoped_providers(), bound);
