@@ -35,6 +35,88 @@ use tracing::Instrument;
 
 mod published_space {
     include!("support/published_space.rs");
+
+    struct AlignmentRetriever {
+        generation: Arc<GenerationRetriever>,
+        base: [MemoryId; 2],
+    }
+
+    impl SemanticRetriever for AlignmentRetriever {
+        fn retrieve(
+            &self,
+            query: &SemanticQuery,
+            scope: SemanticScope,
+            config: &SemanticRetrieverConfig,
+            vectors: Option<&dyn SpaceVectorSource>,
+        ) -> Result<Vec<RankedItem>, SemanticError> {
+            self.generation.retrieve(query, scope, config, vectors)?;
+            Ok(self
+                .base
+                .into_iter()
+                .map(|id| RankedItem {
+                    id: brain_index::RankedItemId::Memory(id),
+                    rank: 1,
+                    score: 1.0,
+                    snippet: None,
+                })
+                .collect())
+        }
+
+        fn vector_for(&self, id: MemoryId) -> Result<Option<[f32; VECTOR_DIM]>, SemanticError> {
+            self.generation.vector_for(id)
+        }
+    }
+
+    pub fn alignment_executor(
+        published: &PublishedSpace,
+        space: SpaceId,
+        evidence: MemoryId,
+        cue: &str,
+        vector: &[f32; VECTOR_DIM],
+    ) -> brain_planner::executor::ExecutorContext {
+        let seed = MemorySeed {
+            text: cue,
+            kind: MemoryKind::Episodic,
+            session: SessionId(1),
+            vector: Some(vector),
+            subject_keyed: false,
+            file_text: true,
+        };
+        let base = std::array::from_fn(|_| published.seed_record(space, MemorySeed { ..seed }));
+        let executor = &published.context_for(space).executor;
+        // REASON reads stance and graph data from the planner metadata store.
+        // Alignment vectors come from the published generation.
+        let tenant = executor.tenant_store().unwrap();
+        let txn = tenant.write_txn().unwrap();
+        let scope = RowScope::new(published.namespace(), space);
+        let model = executor.embedder.fingerprint();
+        for id in [base[0], base[1], evidence] {
+            let memory = row(id, published.namespace(), space, None, model, &seed);
+            txn.open_table(MEMORIES_TABLE)
+                .unwrap()
+                .insert(id.to_be_bytes(), &memory)
+                .unwrap();
+            file_cue(&txn, scope, &memory, tenant.subject_keys().unwrap(), cue);
+        }
+        link(
+            &mut txn.open_table(EDGES_TABLE).unwrap(),
+            &mut txn.open_table(EDGES_REVERSE_TABLE).unwrap(),
+            NodeRef::Memory(base[0]),
+            EdgeKindRef::Builtin(EdgeKind::Supports),
+            NodeRef::Memory(evidence),
+            zero_disambiguator(),
+            &client_edge_data(1.0, 0, 1),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+
+        executor
+            .clone()
+            .with_semantic_retriever(Arc::new(AlignmentRetriever {
+                generation: published.semantic(space),
+                base,
+            }))
+    }
 }
 
 mod plan_reason_space {
@@ -864,5 +946,45 @@ fn path_and_reason_use_namespace_credentials() {
                 None
             );
         }
+    });
+}
+
+#[test]
+fn reason_refuses_erased_alignment_evidence() {
+    run_in_glommio(|| async {
+        let fixture = PlanReasonSpace::new(Arc::new(CountingDispatcher::new(1)));
+        let published = fixture.space();
+        let evidence = fixture.evidence();
+        let executor = published_space::alignment_executor(
+            published,
+            published.space("reasoning"),
+            evidence,
+            REASON_CUE,
+            &VECTOR,
+        );
+        let mut ctx = fixture.context().clone();
+        ctx.executor = executor;
+        let request = || text_reason(ROOMY_WALL_MS);
+
+        let frames = handle_reason(request(), &ctx).await.unwrap();
+        assert!(frames
+            .iter()
+            .flat_map(|frame| &frame.inferences)
+            .any(|inference| inference.supporting_memories.contains(&evidence.raw())));
+        assert_eq!(reason_status(frames), Some(WireReasonStatus::Complete));
+
+        fixture.erase_evidence_key();
+        let error = handle_reason(request(), &ctx)
+            .await
+            .expect_err("REASON must refuse erased alignment evidence without returning frames");
+        assert!(
+            matches!(
+                &error,
+                OpError::ExecError(ExecError::MetadataReadFailed(cause))
+                    if cause == &SemanticError::PayloadUnreadable.to_string()
+            ),
+            "{error:?}"
+        );
+        assert_eq!(error.error_code(), brain_ops::ErrorCode::InternalError);
     });
 }

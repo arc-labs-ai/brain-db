@@ -924,6 +924,7 @@ fn walk_outward(
                 }
                 continue;
             }
+            let alignment = topic_alignment_factor(next, base_centroid, ctx)?;
             let new_depth = crumb.depth + 1;
             visited.insert(
                 next,
@@ -957,7 +958,6 @@ fn walk_outward(
                 .map(|w| w.abs())
                 .product::<f32>()
                 .max(0.0);
-            let alignment = topic_alignment_factor(next, base_centroid, ctx)?;
             let score = crumb.base_similarity * decay * weight_product * alignment;
             if trace {
                 scoring_trace.push(ReasonTraceScoreBreakdown {
@@ -1183,7 +1183,8 @@ fn build_base_centroid(
 /// Multiplicative factor in `[0, 1]` that quiets evidence whose
 /// stored vector drifts away from the base set's consensus direction.
 /// Missing centroids, retrievers, and vectors give a neutral factor of
-/// `1.0`. An unreadable evidence vector fails the scoring operation.
+/// `1.0`. An unreadable evidence vector fails the walk even when no
+/// centroid is available.
 ///
 /// The cosine is remapped from `[-1, 1]` to `[0, 1]` so an opposing
 /// vector zeros the contribution rather than flipping its sign.
@@ -1192,9 +1193,6 @@ fn topic_alignment_factor(
     base_centroid: Option<&[f32; VECTOR_DIM]>,
     ctx: &ExecutorContext,
 ) -> Result<f32, ExecError> {
-    let Some(centroid) = base_centroid else {
-        return Ok(1.0);
-    };
     let Ok(retriever) = ctx.semantic_retriever() else {
         return Ok(1.0);
     };
@@ -1202,6 +1200,9 @@ fn topic_alignment_factor(
         .vector_for(memory_id)
         .map_err(|error| ExecError::MetadataReadFailed(error.to_string()))?
     else {
+        return Ok(1.0);
+    };
+    let Some(centroid) = base_centroid else {
         return Ok(1.0);
     };
     let cos = cosine_to_centroid(&vector, centroid);
