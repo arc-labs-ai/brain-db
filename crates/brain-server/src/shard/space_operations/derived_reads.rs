@@ -237,7 +237,7 @@ impl SpaceOperations {
             .await?;
         Ok(match plan {
             SpaceLinkPlan::Warming { rows } => SpaceLinkProposal::Warming { rows },
-            SpaceLinkPlan::Planned(batch) => SpaceLinkProposal::Planned(batch),
+            SpaceLinkPlan::Planned(planned) => SpaceLinkProposal::Planned(planned),
         })
     }
 
