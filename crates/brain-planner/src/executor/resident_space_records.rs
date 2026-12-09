@@ -15,13 +15,14 @@ pub use postings::ProcessLexicalAnalyzer;
 #[path = "resident_space_records_tests.rs"]
 mod tests;
 
-use std::num::NonZeroUsize;
+use std::fs::File;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
 use brain_core::bounds::SlotStoreBounds;
 use brain_core::{
-    EdgeKind, EdgeKindRef, MemoryId, NamespaceId, NodeRef, RequestId, SlotIndex, SpaceId, TxnId,
-    MAX_SLOT_INDEX, VECTOR_DIM,
+    CacheGrant, EdgeKind, EdgeKindRef, MemoryId, NamespaceId, NodeRef, RequestId, SlotIndex,
+    SpaceId, TxnId, MAX_SLOT_INDEX, VECTOR_DIM,
 };
 use brain_metadata::space_edit::{
     check_space_edit, commit_space_edit, SpaceEdit, SpaceEditAnswer, SpaceEditCorruption,
@@ -30,6 +31,9 @@ use brain_metadata::space_edit::{
 use brain_metadata::space_schema::{
     check_space_schema, commit_space_schema, SpaceSchemaCorruption, SpaceSchemaError,
     SpaceSchemaOutcome, SpaceSchemaRequest,
+};
+use brain_metadata::space_stats::{
+    StatsRebuildError, StatsRebuildProgress, StatsRebuildScan, StatsRebuildWriter, StatsReconcile,
 };
 use brain_metadata::space_usage::{SpaceMemoryUsage, SpaceUsageError};
 use brain_metadata::{
@@ -71,8 +75,8 @@ use redb::{ReadableTable, ReadableTableMetadata};
 use crate::query::{LexicalState, SpaceCounts, SpaceStats, SpaceStatsError, VectorResidency};
 
 use super::{
-    SpaceAccessDrain, SpaceAccessError, SpaceAccessGate, SpaceReadCapacity, SpaceReadPermit,
-    SpaceWritePermit,
+    SpaceAccessAdmission, SpaceAccessDrain, SpaceAccessError, SpaceAccessGate, SpaceAccessState,
+    SpaceReadCapacity, SpaceReadPermit, SpaceWritePermit,
 };
 
 /// Owned metadata, optional text, and optional vector from one resident snapshot.
@@ -110,6 +114,10 @@ pub enum ResidentSpaceRecordsError {
     TransactionReceipt(#[from] SpaceTxnReceiptError),
     #[error(transparent)]
     EncodeCommit(#[from] MetadataSinkError),
+    #[error("cannot read stats readiness: {0}")]
+    StatsReadiness(#[source] MetadataSinkError),
+    #[error(transparent)]
+    StatsRebuild(#[from] StatsRebuildError),
     #[error(transparent)]
     Claim(#[from] SpaceClaimError),
     #[error(transparent)]
@@ -292,6 +300,14 @@ struct Records {
     frames: FrameHandles,
     pin: PublishedSpaceRecords,
     namespace: NamespaceId,
+    admission: SpaceAccessAdmission,
+}
+
+fn require_stats_generation(admission: &SpaceAccessAdmission) -> Result<(), StatsRebuildError> {
+    match admission.state() {
+        SpaceAccessState::Accepting { .. } => Ok(()),
+        SpaceAccessState::Draining { .. } => Err(StatsRebuildError::Stale),
+    }
 }
 
 /// The shard owner's store bounds: its own page cache over the installed
@@ -405,6 +421,7 @@ impl ResidentSpaceRecords {
                 frames,
                 pin,
                 namespace,
+                admission: access.admission(),
             }),
             access,
         })
@@ -1589,6 +1606,28 @@ impl ResidentSpaceRead {
         self.resident.identity()
     }
 
+    /// Read the control row on a blocking worker under this generation's read permit.
+    pub fn stats_readiness(&self) -> Result<StatsReconcile, ResidentSpaceRecordsError> {
+        let records = &self.resident.records;
+        require_stats_generation(&records.admission)?;
+        records
+            .pin
+            .reconcile_space_stats(&records.db, records.namespace)
+            .map_err(ResidentSpaceRecordsError::StatsReadiness)
+    }
+
+    /// Run the snapshot scan on a blocking worker holding this counted reader.
+    pub fn run_stats_rebuild_scan(
+        &self,
+        scan: StatsRebuildScan,
+        file: File,
+        grant: CacheGrant,
+    ) -> Result<(), StatsRebuildError> {
+        let records = &self.resident.records;
+        require_stats_generation(&records.admission)?;
+        scan.run(&records.pin, &records.db, file, grant)
+    }
+
     /// Statistics with the lexical estimate of `cue`; see [`ResidentSpaceUse::stats_for`].
     pub fn stats_for<K: SubjectDataKeys>(
         &self,
@@ -1783,6 +1822,38 @@ impl ResidentSpaceWrite {
     #[must_use]
     pub fn identity(&self) -> SpaceIdentity {
         self.resident.identity()
+    }
+
+    /// Start an attempt under the counted writer on a blocking worker.
+    pub fn begin_stats_rebuild(
+        &self,
+        attempt: NonZeroU64,
+    ) -> Result<StatsRebuildWriter, StatsRebuildError> {
+        let records = &self.resident.records;
+        require_stats_generation(&records.admission)?;
+        records
+            .pin
+            .begin_stats_rebuild(&records.db, records.namespace, attempt)
+    }
+
+    /// Clear one batch. When this returns true, the candidate can start scanning.
+    pub fn clear_stats_rebuild_batch(
+        &self,
+        candidate: &mut StatsRebuildWriter,
+    ) -> Result<bool, StatsRebuildError> {
+        let records = &self.resident.records;
+        require_stats_generation(&records.admission)?;
+        candidate.clear_batch(&records.pin, &records.db)
+    }
+
+    /// Import, catch up, or publish in one bounded continuation.
+    pub fn advance_stats_rebuild(
+        &self,
+        candidate: &mut StatsRebuildWriter,
+    ) -> Result<StatsRebuildProgress, StatsRebuildError> {
+        let records = &self.resident.records;
+        require_stats_generation(&records.admission)?;
+        candidate.advance(&records.pin, &records.db)
     }
 
     /// The writer's full resident operations, held under its write permit.
@@ -2037,6 +2108,25 @@ mod access_tests {
     }
 
     fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn stats_lease_refuses_retired_generation() {
+        let access = access(1);
+        let admission = access.admission();
+        let reader = admission.try_read(identity()).unwrap();
+        let writer = admission.try_write(identity()).unwrap();
+        require_stats_generation(&admission).unwrap();
+
+        let drain = access.begin_drain();
+        assert_eq!(drain.active(), 2);
+        assert!(matches!(
+            require_stats_generation(&admission),
+            Err(StatsRebuildError::Stale)
+        ));
+        drop(writer);
+        drop(reader);
+        assert_eq!(drain.active(), 0);
+    }
 
     #[test]
     fn resident_space_records_read_and_write_handles_are_shareable() {
