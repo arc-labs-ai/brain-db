@@ -17,12 +17,15 @@ use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
 use brain_protocol::envelope::request::RequestBody;
-use brain_protocol::envelope::response::ResponseBody;
+use brain_protocol::envelope::response::{GetCapabilitiesRequest, ResponseBody};
 use brain_protocol::Frame;
 use brain_protocol::{
-    ActAs, EncodeRequest, ErrorCodeWire, ErrorResponse, QueryExplainRequest, QueryRequest,
-    QueryTraceRequest, RecallRequest, RetrieverSelectionWire, RetrieverWire, SpaceCreateRequest,
-    SpaceListRequest, WaitMode,
+    ActAs, AdminListMergeProposalsRequest, EncodeRequest, EncodeVectorDirectRequest,
+    EntityGetRequest, ErrorCodeWire, ErrorResponse, MemoryKindWire, ObservationInput, PlanBudget,
+    PlanRequest, PlanState, QueryExplainRequest, QueryRequest, QueryTraceRequest, ReasonRequest,
+    RecallRequest, RetrieverSelectionWire, RetrieverWire, SchemaGetRequest, SessionListRequest,
+    SpaceCreateRequest, SpaceListRequest, SubscribeRequest, SubscriptionFilter, TxnBeginRequest,
+    UnsubscribeRequest, WaitMode,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -32,9 +35,7 @@ use brain_server::config;
 mod support_derived;
 mod support_harness;
 
-use support_harness::{
-    start, start_with_real_keystore, start_with_real_keystore_drain_disabled, Server,
-};
+use support_harness::{start_with_real_keystore, start_with_real_keystore_drain_disabled, Server};
 
 const FLAG_EOS: u8 = 1 << 7;
 
@@ -69,7 +70,7 @@ async fn send_frame(client: &mut TcpStream, frame: Frame) {
     client.flush().await.expect("flush");
 }
 
-async fn complete_handshake(client: &mut TcpStream, token: &[u8]) {
+async fn exchange_hello(client: &mut TcpStream) {
     let hello = HelloPayload {
         client_id: "query-tester".into(),
         supported_versions: vec![brain_protocol::VERSION],
@@ -92,7 +93,10 @@ async fn complete_handshake(client: &mut TcpStream, token: &[u8]) {
     .await;
     let welcome = read_one_frame(client).await;
     assert_eq!(welcome.header.opcode_u16(), Opcode::Welcome.as_u16());
+}
 
+async fn complete_handshake(client: &mut TcpStream, token: &[u8]) {
+    exchange_hello(client).await;
     let auth = AuthPayload {
         method: AuthMethod::Token,
         credentials: AuthCredentials::Token(token.to_vec()),
@@ -695,33 +699,205 @@ async fn query_explain_enforces_effective_scope() {
     server.stop().await;
 }
 
+fn refusal_reason() -> RequestBody {
+    RequestBody::Reason(ReasonRequest {
+        observation: ObservationInput::ByText("deployment failed".into()),
+        depth: 1,
+        confidence_threshold: 0.5,
+        session_filter: None,
+        max_inferences: 5,
+        budget_wall_time_ms: 1_000,
+        request_id: Some(sample_request_id()),
+        txn_id: None,
+        trace: false,
+        act_as: None,
+    })
+}
+
+async fn assert_refusal_codes(
+    client: &mut TcpStream,
+    requests: impl IntoIterator<Item = RequestBody>,
+    code: u16,
+) {
+    for (stream_id, request) in (3..).step_by(2).zip(requests) {
+        let request_opcode = request.opcode();
+        let (opcode, body) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            round_trip(client, stream_id, request),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{request_opcode:?}: response deadline exceeded"));
+        assert_eq!(
+            opcode,
+            Opcode::Error.as_u16(),
+            "{request_opcode:?}: {body:?}"
+        );
+        let ResponseBody::Error(error) = body else {
+            panic!("{request_opcode:?}: expected ERROR, got {body:?}");
+        };
+        assert_eq!(error.code, code, "{request_opcode:?}: {error:?}");
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
-async fn query_trace_is_refused_on_an_exact_space() {
-    let server = start(1).await;
+async fn space_refusal_missing_space_families() {
+    let data = tempfile::tempdir().expect("test data directory");
+    prepare_namespace(data.path());
+    let server = start_with_real_keystore(data.path()).await;
+    let nil = SpaceId::NIL.0.into_bytes();
+    let token = server.mint("test", nil, bits::FULL);
+    let mut client = connect(&server, &token).await;
+    let stores = data.path().join("0").join(brain_storage::NS_DIR);
+    let snapshot = || match stores
+        .try_exists()
+        .expect("check namespace store directory")
+    {
+        true => file_contents(&stores),
+        false => Default::default(),
+    };
+    let before = snapshot();
+
+    let requests = [
+        RequestBody::Encode(EncodeRequest {
+            text: "rejected record".into(),
+            session_id: 0,
+            request_id: sample_request_id(),
+            txn_id: None,
+            occurred_at_unix_nanos: None,
+            act_as: None,
+            wait: WaitMode::Ack,
+            allow_duplicates: false,
+        }),
+        RequestBody::EntityGet(EntityGetRequest {
+            entity_id: sample_request_id(),
+            act_as: None,
+        }),
+        RequestBody::SchemaGet(SchemaGetRequest {
+            namespace: "test".into(),
+            version: 1,
+            act_as: None,
+        }),
+        RequestBody::SessionList(SessionListRequest {
+            limit: 10,
+            act_as: None,
+        }),
+        explain(text_only_query("deployment failed"), None),
+        refusal_reason(),
+        RequestBody::TxnBegin(TxnBeginRequest {
+            txn_id: sample_request_id(),
+            timeout_seconds: 30,
+            act_as: None,
+        }),
+        RequestBody::GetCapabilities(GetCapabilitiesRequest::default()),
+        RequestBody::AdminListMergeProposals(AdminListMergeProposalsRequest { limit: 10 }),
+        RequestBody::Subscribe(SubscribeRequest {
+            filter: SubscriptionFilter {
+                session_filter: None,
+                kinds: None,
+                similar_to: None,
+                spaces: Some(vec![nil]),
+                memory_ids: None,
+            },
+            include_history: false,
+            from_lsn: None,
+            max_inflight: 16,
+            act_as: None,
+        }),
+        RequestBody::Unsubscribe(UnsubscribeRequest {
+            target_stream_id: 21,
+        }),
+    ];
+    assert_refusal_codes(&mut client, requests, 0x004D).await;
+    assert!(
+        snapshot() == before,
+        "refused operations changed namespace store files"
+    );
+
+    drop(client);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn space_refusal_unsupported_exact_space() {
+    let data = tempfile::tempdir().expect("test data directory");
+    let (server, mut client) = start_active_space(data.path()).await;
+    let mut vector = vec![0.0; brain_embed::VECTOR_DIM];
+    vector[0] = 1.0;
+    let requests = [
+        RequestBody::Plan(PlanRequest {
+            start: PlanState::ByText("deployment failed".into()),
+            goal: PlanState::ByText("deployment healthy".into()),
+            budget: PlanBudget {
+                max_steps: 10,
+                max_wall_time_ms: 1_000,
+                max_branches_explored: 100,
+            },
+            strategy_hint: None,
+            session_filter: None,
+            request_id: Some(sample_request_id()),
+            txn_id: None,
+            trace: false,
+            act_as: None,
+        }),
+        refusal_reason(),
+        RequestBody::QueryTrace(QueryTraceRequest {
+            query: text_only_query("deployment failed"),
+            act_as: None,
+        }),
+        RequestBody::EncodeVectorDirect(EncodeVectorDirectRequest {
+            text: "deployment failed".into(),
+            vector,
+            model_fingerprint: [0; 16],
+            session_id: 0,
+            kind: MemoryKindWire::Episodic,
+            salience_hint: 0.5,
+            edges: vec![],
+            request_id: sample_request_id(),
+            txn_id: None,
+            deduplicate: false,
+            act_as: None,
+        }),
+    ];
+    assert_refusal_codes(&mut client, requests, 0x004E).await;
+
+    drop(client);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn space_refusal_auth_precedes_missing_space() {
+    let data = tempfile::tempdir().expect("test data directory");
+    prepare_namespace(data.path());
+    let server = start_with_real_keystore(data.path()).await;
     let mut client = TcpStream::connect(server.data_plane_addr)
         .await
         .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    exchange_hello(&mut client).await;
 
-    let error = expect_error(
+    assert_refusal_codes(
+        &mut client,
+        [explain(text_only_query("deployment failed"), None)],
+        ErrorCodeWire::NotAuthenticated as u16,
+    )
+    .await;
+
+    let mut token = server.mint("test", SpaceId::NIL.0.into_bytes(), bits::FULL);
+    let last = token.last_mut().expect("minted token is nonempty");
+    *last ^= 1;
+    expect_error(
         round_trip(
             &mut client,
-            1,
-            RequestBody::QueryTrace(QueryTraceRequest {
-                query: text_only_query("budget pushback"),
-                act_as: None,
+            0,
+            RequestBody::Auth(AuthPayload {
+                method: AuthMethod::Token,
+                credentials: AuthCredentials::Token(token),
             }),
         )
         .await,
-        ErrorCodeWire::InvalidArgument,
-    );
-    assert!(
-        error
-            .message
-            .contains("QUERY_TRACE is not supported on an exact space"),
-        "{error:?}"
+        ErrorCodeWire::Unauthenticated,
     );
 
+    drop(client);
     server.stop().await;
 }
 
