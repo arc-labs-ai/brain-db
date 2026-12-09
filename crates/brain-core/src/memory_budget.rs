@@ -48,11 +48,13 @@ pub enum CacheConsumer {
     SpacePublicationPageCaches,
     /// Every shard’s space graph cache.
     SpaceGraphs,
+    /// Scratch page caches held by dedicated space stats rebuild scans.
+    StatsRebuildScans,
 }
 
 impl CacheConsumer {
     /// Every consumer, in ledger order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::DerivationInFlight,
         Self::MetadataPageCaches,
         Self::LlmResponsePageCaches,
@@ -66,6 +68,7 @@ impl CacheConsumer {
         Self::NamespaceMetadataPageCaches,
         Self::SpacePublicationPageCaches,
         Self::SpaceGraphs,
+        Self::StatsRebuildScans,
     ];
 
     /// The consumer's stable snake-case name, as logs and errors spell it.
@@ -85,6 +88,7 @@ impl CacheConsumer {
             Self::NamespaceMetadataPageCaches => "namespace_metadata_page_caches",
             Self::SpacePublicationPageCaches => "space_publication_page_caches",
             Self::SpaceGraphs => "space_graphs",
+            Self::StatsRebuildScans => "stats_rebuild_scans",
         }
     }
 
@@ -103,6 +107,7 @@ impl CacheConsumer {
             Self::NamespaceMetadataPageCaches => 10,
             Self::SpacePublicationPageCaches => 11,
             Self::SpaceGraphs => 12,
+            Self::StatsRebuildScans => 13,
         }
     }
 }

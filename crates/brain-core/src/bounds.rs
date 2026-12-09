@@ -192,6 +192,10 @@ pub const MIN_METADATA_PAGE_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 /// than paid in a read a caller is waiting on.
 pub const MIN_LLM_PAGE_CACHE_BYTES: u64 = 1024 * 1024;
 
+const STATS_REBUILD_SCAN_CACHE_SHARE_DIVISOR: u64 = 64;
+const MIN_STATS_REBUILD_SCAN_CACHE_BYTES: u64 = 1024 * 1024;
+const MAX_STATS_REBUILD_SCANS_PER_SHARD: usize = 2;
+
 const AIDS_CACHE_BYTES: u64 = 2 * 1024 * 1024;
 const CREDENTIALS_CACHE_BYTES: u64 = 256 * 1024;
 const API_KEYS_CACHE_BYTES: u64 = 8 * 1024 * 1024;
@@ -525,6 +529,10 @@ pub struct MachineBounds {
     pub space_graph_cache_bytes_per_store: u64,
     /// Cache limit in bytes for one temporary space publication database.
     pub space_publication_cache_bytes_per_store: u64,
+    /// Dedicated stats rebuild scan slots per shard, at least one.
+    pub stats_rebuild_scans_per_shard: usize,
+    /// Scratch database page cache bytes per active stats rebuild scan.
+    pub stats_rebuild_scan_cache_bytes_per_store: u64,
     /// Cache limit in bytes for one resident namespace aid database.
     pub aids_cache_bytes_per_store: u64,
     /// Cache limit in bytes for one resident namespace LLM credential database.
@@ -584,6 +592,23 @@ pub struct MachineBounds {
     /// [`MachineBounds::embed_passes_per_shard`], which is held to the pool's
     /// own width.
     pub blocking_threads_total: usize,
+}
+
+impl MachineBounds {
+    /// Size the shard's stats scan envelope.
+    ///
+    /// # Errors
+    /// Refuses a zero or overflowing layout as a stats scan cache refusal.
+    pub fn stats_rebuild_scan_cache_capacity(
+        &self,
+        budget: &crate::MemoryBudget,
+    ) -> Result<std::num::NonZeroU64, crate::CacheRefusal> {
+        budget.instance_capacity(
+            crate::CacheConsumer::StatsRebuildScans,
+            self.stats_rebuild_scan_cache_bytes_per_store,
+            self.stats_rebuild_scans_per_shard as u64,
+        )
+    }
 }
 
 impl Default for MachineBounds {
@@ -843,11 +868,25 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
         segment_handle_fd_share,
     );
     let shard_count = shards as u64;
+    let scan_share = probe.metadata_cache_share_bytes.unwrap_or(0)
+        / shard_count
+        / STATS_REBUILD_SCAN_CACHE_SHARE_DIVISOR;
+    let stats_rebuild_scans_per_shard = (scan_share / MIN_STATS_REBUILD_SCAN_CACHE_BYTES)
+        .clamp(1, MAX_STATS_REBUILD_SCANS_PER_SHARD as u64)
+        as usize;
+    let stats_rebuild_scan_cache_bytes_per_store =
+        (scan_share / stats_rebuild_scans_per_shard as u64).clamp(
+            MIN_STATS_REBUILD_SCAN_CACHE_BYTES,
+            MIN_METADATA_PAGE_CACHE_BYTES,
+        );
+    let scan_cache_bytes =
+        stats_rebuild_scan_cache_bytes_per_store.checked_mul(stats_rebuild_scans_per_shard as u64);
     let slot_records = slot.slot_cache_bytes.checked_mul(slot.max_resident as u64);
     let fixed_metadata = slot_records.and_then(|bytes| {
         bytes
             .checked_add(MIN_METADATA_PAGE_CACHE_BYTES)?
-            .checked_add(slot.slot_cache_bytes)
+            .checked_add(slot.slot_cache_bytes)?
+            .checked_add(scan_cache_bytes?)
     });
     let process_store_bytes = API_KEYS_CACHE_BYTES.checked_add(ERASURE_RECEIPTS_CACHE_BYTES);
     let metadata_for_namespaces = probe
@@ -884,6 +923,7 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
                 [
                     (MIN_METADATA_PAGE_CACHE_BYTES, 1),
                     (slot.slot_cache_bytes, 1),
+                    (scan_cache_bytes?, 1),
                     (resident_space_bytes, slot.max_resident as u64),
                     (space_graph_cache_bytes_per_store, 1),
                     (llm_page_cache_bytes, 1),
@@ -951,6 +991,8 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
         space_records_cache_bytes_per_store: slot.slot_cache_bytes,
         space_graph_cache_bytes_per_store,
         space_publication_cache_bytes_per_store: slot.slot_cache_bytes,
+        stats_rebuild_scans_per_shard,
+        stats_rebuild_scan_cache_bytes_per_store,
         aids_cache_bytes_per_store: AIDS_CACHE_BYTES,
         credentials_cache_bytes_per_store: CREDENTIALS_CACHE_BYTES,
         llm_response_cache_bytes_per_store: llm_page_cache_bytes,
@@ -1941,7 +1983,7 @@ mod tests {
 
     /// The fixed shard database receives the metadata share left by the other stores.
     #[test]
-    fn one_shard_takes_the_remaining_metadata_share() {
+    fn stats_rebuild_scan_bounds_leave_the_remaining_metadata_share() {
         let memory = 24 * GIB;
         let bounds = resolve(&probe(memory, 10, 1), &Overrides::default());
         let slot = space_registry_bounds(&bounds, bounds.requests_per_shard);
@@ -1953,10 +1995,42 @@ mod tests {
                 + bounds.api_keys_cache_bytes_per_store
                 + bounds.erasure_receipts_cache_bytes_per_store
                 + bounds.space_publication_cache_bytes_per_store
+                + bounds.stats_rebuild_scan_cache_bytes_per_store
+                    * bounds.stats_rebuild_scans_per_shard as u64
                 + bounds.space_records_cache_bytes_per_store * slot.max_resident() as u64
                 + namespace_bytes * bounds.open_namespace_stores_per_shard as u64,
             memory / 100 * 15
         );
+    }
+
+    #[test]
+    fn stats_rebuild_scan_bounds_scale_with_metadata_share() {
+        let small = resolve(&probe(512 * MIB, 10, 16), &Overrides::default());
+        assert_eq!(small.stats_rebuild_scans_per_shard, 1);
+        assert_eq!(small.stats_rebuild_scan_cache_bytes_per_store, MIB);
+
+        let large = resolve(&probe(24 * GIB, 10, 1), &Overrides::default());
+        assert_eq!(large.stats_rebuild_scans_per_shard, 2);
+        assert_eq!(large.stats_rebuild_scan_cache_bytes_per_store, 4 * MIB);
+    }
+
+    #[test]
+    fn stats_rebuild_scan_bounds_refuse_overflow() {
+        let mut bounds = resolve(&probe(24 * GIB, 10, 1), &Overrides::default());
+        let budget = crate::MemoryBudget::from_sensed(None);
+        bounds.stats_rebuild_scan_cache_bytes_per_store = u64::MAX;
+        let refusal = bounds
+            .stats_rebuild_scan_cache_capacity(&budget)
+            .unwrap_err();
+        assert_eq!(refusal.consumer(), crate::CacheConsumer::StatsRebuildScans);
+        assert_eq!(refusal.requested(), u64::MAX);
+
+        bounds.stats_rebuild_scans_per_shard = 0;
+        let refusal = bounds
+            .stats_rebuild_scan_cache_capacity(&budget)
+            .unwrap_err();
+        assert_eq!(refusal.consumer(), crate::CacheConsumer::StatsRebuildScans);
+        assert_eq!(refusal.requested(), 0);
     }
 
     /// The writer clamp stays within the range tantivy accepts on every
@@ -2318,12 +2392,20 @@ mod tests {
     // -----------------------------------------------------------------
 
     #[test]
-    fn every_resolved_field_is_reported() {
+    fn stats_rebuild_scan_bounds_report_every_resolved_field() {
         // A sizing value that is not reported is one nobody can tell is
         // wrong, which is how all four of this module's predecessors
         // survived. The admin surface serves this serialization.
         let b = resolve(&probe(8 * GIB, 4, 1), &Overrides::default());
         let json = serde_json::to_value(b).expect("bounds serialize");
+        assert_eq!(
+            json["stats_rebuild_scans_per_shard"].as_u64(),
+            Some(b.stats_rebuild_scans_per_shard as u64)
+        );
+        assert_eq!(
+            json["stats_rebuild_scan_cache_bytes_per_store"].as_u64(),
+            Some(b.stats_rebuild_scan_cache_bytes_per_store)
+        );
         for field in [
             "cores",
             "available_memory_bytes",
@@ -2350,6 +2432,8 @@ mod tests {
             "space_records_cache_bytes_per_store",
             "space_graph_cache_bytes_per_store",
             "space_publication_cache_bytes_per_store",
+            "stats_rebuild_scans_per_shard",
+            "stats_rebuild_scan_cache_bytes_per_store",
             "aids_cache_bytes_per_store",
             "credentials_cache_bytes_per_store",
             "llm_response_cache_bytes_per_store",
@@ -2372,7 +2456,7 @@ mod tests {
         }
         assert_eq!(
             json.as_object().expect("an object").len(),
-            42,
+            44,
             "a field added to the table must be added to the report"
         );
     }

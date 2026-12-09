@@ -23,6 +23,12 @@
 //! and 7 vectors of 1024 f32s, ~28 KB resident) and is already bounded by the
 //! arena and the index configuration.
 
+mod stats_scans;
+
+pub use stats_scans::{
+    StatsScanExecutor, StatsScanFailure, StatsScanStartError, StatsScanSubmitError,
+};
+
 /// The share of the sensed ceiling that derivation may hold in flight.
 ///
 /// One tenth. The process is not an LLM client with a database attached: the
@@ -262,7 +268,7 @@ fn share_for(available_bytes: Option<u64>, percent: u64) -> Option<u64> {
 /// Bytes the metadata page caches may occupy, summed over every shard.
 ///
 /// Covers process stores and every shard’s fixed metadata, resident records,
-/// publication overlap and resident namespace stores.
+/// publication overlap, stats rebuild scans and resident namespace stores.
 #[must_use]
 pub fn metadata_cache_share_for(available_bytes: Option<u64>) -> Option<u64> {
     redb_cache_share_for(available_bytes).map(|share| share / 4 * 3)
@@ -313,7 +319,7 @@ pub fn space_graph_share_for(available_bytes: Option<u64>) -> Option<u64> {
 pub struct BootMemory {
     budget: brain_core::MemoryBudget,
     _fixed_grants: Vec<brain_core::CacheGrant>,
-    runtime: Vec<[(brain_core::CacheConsumer, brain_core::MemoryBudget); 4]>,
+    runtime: Vec<[(brain_core::CacheConsumer, brain_core::MemoryBudget); 5]>,
     bounds: brain_core::bounds::MachineBounds,
 }
 
@@ -366,6 +372,10 @@ impl BootMemory {
             namespace_metadata_page_caches_bytes =
                 budget.reserved_by(C::NamespaceMetadataPageCaches),
             space_publication_page_caches_bytes = budget.reserved_by(C::SpacePublicationPageCaches),
+            stats_rebuild_scans_bytes = budget.reserved_by(C::StatsRebuildScans),
+            stats_rebuild_scans_per_shard = self.bounds.stats_rebuild_scans_per_shard,
+            stats_rebuild_scan_cache_bytes_per_store =
+                self.bounds.stats_rebuild_scan_cache_bytes_per_store,
             aids_page_caches_bytes = budget.reserved_by(C::AidsPageCaches),
             llm_credentials_page_caches_bytes = budget.reserved_by(C::LlmCredentialsPageCaches),
             namespace_metadata_cache_bytes_per_store =
@@ -415,6 +425,10 @@ pub fn reserve_boot_memory(
             .instance_capacity(consumer, per_store, slots)
             .map(|bytes| (consumer, bytes))
     };
+    let scans = (
+        C::StatsRebuildScans,
+        bounds.stats_rebuild_scan_cache_capacity(&metadata)?,
+    );
     let publication = size(
         C::SpacePublicationPageCaches,
         bounds.space_publication_cache_bytes_per_store,
@@ -451,6 +465,7 @@ pub fn reserve_boot_memory(
         metadata.reserve_instances(namespace.0, namespace.1.get(), shards)?,
         metadata.reserve_instances(aids.0, aids.1.get(), shards)?,
         metadata.reserve_instances(credentials.0, credentials.1.get(), shards)?,
+        metadata.reserve_instances(scans.0, scans.1.get(), shards)?,
     ];
     let responses = brain_core::MemoryBudget::from_sensed(llm_cache_share_for(available_bytes));
     let _response_grant = responses.reserve_instances(
@@ -512,6 +527,7 @@ pub fn reserve_boot_memory(
                 reserve(namespace)?,
                 reserve(aids)?,
                 reserve(credentials)?,
+                reserve(scans)?,
             ])
         })
         .collect::<Result<Vec<_>, brain_core::CacheRefusal>>()?;
@@ -1375,7 +1391,7 @@ mod tests {
     }
 
     #[test]
-    fn one_shard_holds_the_remaining_metadata_share() {
+    fn stats_scan_resources_shard_holds_the_remaining_metadata_share() {
         use brain_core::CacheConsumer as C;
         let available = Some(8 * GIB);
         let bounds = resolved(available, 1);
@@ -1386,6 +1402,7 @@ mod tests {
             C::ApiKeysPageCache,
             C::ErasureReceiptsPageCache,
             C::SpacePublicationPageCaches,
+            C::StatsRebuildScans,
             C::NamespaceMetadataPageCaches,
             C::AidsPageCaches,
             C::LlmCredentialsPageCaches,
@@ -1586,6 +1603,27 @@ mod tests {
     }
 
     #[test]
+    fn stats_scan_resources_each_shard_has_a_charged_envelope() {
+        use brain_core::CacheConsumer::StatsRebuildScans;
+
+        for shards in [1, 16] {
+            let available = Some(8 * GIB);
+            let bounds = resolved(available, shards);
+            let boot = reserve_boot_memory(available, &bounds).expect("layout fits");
+            let per_shard = bounds.stats_rebuild_scan_cache_bytes_per_store
+                * bounds.stats_rebuild_scans_per_shard as u64;
+            assert_eq!(boot.granted(StatsRebuildScans), per_shard * shards as u64);
+            for shard in 0..shards {
+                let envelope = boot
+                    .runtime_envelope(shard, StatsRebuildScans)
+                    .expect("shard has a scan envelope");
+                assert_eq!(envelope.ceiling().bytes(), Some(per_shard));
+                assert_eq!(envelope.reserved_bytes(), 0);
+            }
+        }
+    }
+
+    #[test]
     fn redb_caches_sum_within_budget() {
         use brain_core::CacheConsumer as C;
 
@@ -1612,6 +1650,8 @@ mod tests {
                 bounds.api_keys_cache_bytes_per_store,
                 bounds.erasure_receipts_cache_bytes_per_store,
                 bounds.open_namespace_stores_per_shard as u64,
+                bounds.stats_rebuild_scans_per_shard as u64,
+                bounds.stats_rebuild_scan_cache_bytes_per_store,
             ];
             assert!(fields.into_iter().all(|value| value > 0));
             assert_eq!(
@@ -1651,6 +1691,7 @@ mod tests {
                         C::NamespaceMetadataPageCaches
                             | C::AidsPageCaches
                             | C::LlmCredentialsPageCaches
+                            | C::StatsRebuildScans
                     ),
                     "{refusal}"
                 );
@@ -1662,8 +1703,13 @@ mod tests {
                         "the next namespace exceeds the share even at the metadata floor",
                     );
                     more.space_publication_cache_bytes_per_store = 1;
-                    reserve_boot_memory(available, &more)
-                        .expect("the next namespace fits without the full publication overlap");
+                    let refusal = reserve_boot_memory(available, &more)
+                        .expect_err("scan caches still prevent the extra namespace");
+                    assert_eq!(refusal.consumer(), C::StatsRebuildScans);
+                    more.stats_rebuild_scan_cache_bytes_per_store = 1;
+                    reserve_boot_memory(available, &more).expect(
+                        "the extra namespace fits with both temporary cache charges reduced",
+                    );
                 }
             }
 
@@ -1671,12 +1717,15 @@ mod tests {
             let count = shards as u64;
             let records =
                 bounds.space_records_cache_bytes_per_store * registry.max_resident() as u64;
+            let scan_bytes = bounds.stats_rebuild_scan_cache_bytes_per_store
+                * bounds.stats_rebuild_scans_per_shard as u64;
             let metadata = bounds.api_keys_cache_bytes_per_store
                 + bounds.erasure_receipts_cache_bytes_per_store
                 + count
                     * (records
                         + bounds.shard_metadata_cache_bytes_per_store
                         + bounds.space_publication_cache_bytes_per_store
+                        + scan_bytes
                         + capacity
                             * (bounds.namespace_metadata_cache_bytes_per_store
                                 + bounds.aids_cache_bytes_per_store
@@ -1695,6 +1744,8 @@ mod tests {
                 boot.granted(C::SpacePublicationPageCaches),
                 bounds.space_publication_cache_bytes_per_store * count
             );
+
+            assert_eq!(boot.granted(C::StatsRebuildScans), scan_bytes * count);
 
             let global = boot.reserved_bytes();
             assert_eq!(
@@ -1727,6 +1778,11 @@ mod tests {
                     C::SpacePublicationPageCaches,
                     bounds.space_publication_cache_bytes_per_store,
                     1,
+                ),
+                (
+                    C::StatsRebuildScans,
+                    bounds.stats_rebuild_scan_cache_bytes_per_store,
+                    bounds.stats_rebuild_scans_per_shard as u64,
                 ),
             ] {
                 let envelope = boot.runtime_envelope(0, consumer).expect("shard envelope");
@@ -1787,6 +1843,14 @@ mod tests {
         let refusal =
             reserve_boot_memory(available, &invalid).expect_err("zero publication envelope");
         assert_eq!(refusal.consumer(), C::SpacePublicationPageCaches);
+
+        invalid = resolved(available, 1);
+        invalid.stats_rebuild_scan_cache_bytes_per_store = metadata_cache_share_for(available)
+            .expect("sensed")
+            / invalid.stats_rebuild_scans_per_shard as u64;
+        let refusal =
+            reserve_boot_memory(available, &invalid).expect_err("scan caches exceed share");
+        assert_eq!(refusal.consumer(), C::StatsRebuildScans);
 
         let small = Some(64 * MIB);
         let bounds = resolved(small, 1);
