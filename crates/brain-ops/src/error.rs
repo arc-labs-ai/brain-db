@@ -75,6 +75,10 @@ pub enum OpError {
     #[error("invalid request: {0}")]
     InvalidRequest(String),
 
+    /// The request has no effective space.
+    #[error("request requires a space")]
+    SpaceRequired,
+
     /// — a request no exact generation answers, refused before any store is
     /// read or written. The client fixes it by not sending it for an exact
     /// space.
@@ -332,6 +336,8 @@ pub enum OpError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorCode {
     InvalidRequest,
+    SpaceRequired,
+    ExactSpaceUnsupported,
     NotFound,
     MemoryNotFound,
     EntityNotFound,
@@ -460,10 +466,11 @@ impl OpError {
     pub fn error_code(&self) -> ErrorCode {
         match self {
             Self::InvalidRequest(_)
-            | Self::ExactSpaceUnsupported(_)
             | Self::InvalidField { .. }
             | Self::TooManyMemories
             | Self::SchemaConflict { .. } => ErrorCode::InvalidRequest,
+            Self::SpaceRequired => ErrorCode::SpaceRequired,
+            Self::ExactSpaceUnsupported(_) => ErrorCode::ExactSpaceUnsupported,
             Self::NotFound { what, .. } => not_found_code(what),
             Self::Refused(refusal) => refusal_code(refusal),
             Self::Conflict(_) => ErrorCode::Conflict,
@@ -559,6 +566,7 @@ impl OpError {
             )),
             Self::ExecError(ExecError::WriterFailed(writer)) => writer_server_detail(writer),
             Self::InvalidRequest(_)
+            | Self::SpaceRequired
             | Self::ExactSpaceUnsupported(_)
             | Self::InvalidField { .. }
             | Self::NotFound { .. }
@@ -862,9 +870,9 @@ mod tests {
     #[test]
     fn exec_error_query_cue_variants_map_to_codes() {
         let variants = [
-            ExecError::QueryCueMissing { text: "q".into() },
+            ExecError::QueryCueMissing { text_bytes: 1 },
             ExecError::QueryCueModelMismatch {
-                text: "q".into(),
+                text_bytes: 1,
                 cue: [1; 16],
                 space: [2; 16],
             },

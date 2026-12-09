@@ -581,6 +581,13 @@ pub fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Topology) 
                 }
                 None => (scope.space_id, scope.namespace.clone(), bound_shard),
             };
+            if effective_space == SpaceId::NIL {
+                return Action::Inline(error_frame_from_op_error(
+                    opcode,
+                    stream_id,
+                    &OpError::SpaceRequired,
+                ));
+            }
             // Under scoped API-key auth, a subscriber may only receive its
             // own (effective) space's events. `filter.spaces == None`/empty
             // means "all spaces" (a cross-tenant leak on a shared shard),
@@ -606,6 +613,13 @@ pub fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Topology) 
             });
         }
         RequestBody::Unsubscribe(un_req) => {
+            if scope.space_id == SpaceId::NIL {
+                return Action::Inline(error_frame_from_op_error(
+                    opcode,
+                    stream_id,
+                    &OpError::SpaceRequired,
+                ));
+            }
             return Action::CancelSubscribe(CancelSubscribe::Unsubscribe {
                 request_stream_id: stream_id,
                 req: un_req,
@@ -1373,6 +1387,8 @@ fn error_frame_from_op_error(opcode: Opcode, stream_id: u32, e: &OpError) -> Fra
     let op_code = e.error_code();
     let (code, retry_after_ms) = match op_code {
         OpCode::InvalidRequest => (ErrorCode::InvalidArgument, None),
+        OpCode::SpaceRequired => (ErrorCode::SpaceRequired, None),
+        OpCode::ExactSpaceUnsupported => (ErrorCode::ExactSpaceUnsupported, None),
         // A not-found with no code of its own (a schema, relation or predicate)
         // carries the generic `MemoryNotFound` in the NotFound category; the
         // message names what was missing.
@@ -1738,6 +1754,64 @@ mod tests {
                 assert_eq!(reply.header.opcode_u16(), Opcode::Error.as_u16());
             }
             _ => panic!("expected Inline(ERROR) on stream_id=0 op"),
+        }
+    }
+
+    #[test]
+    fn subscription_space_refusal_nil_and_delegation_precedence() {
+        use brain_protocol::ops::subscribe::{
+            SubscribeRequest, SubscriptionFilter, UnsubscribeRequest,
+        };
+
+        let topology = test_topology();
+        let mut state = ConnState::new(true);
+        state.phase = ConnPhase::Established {
+            bound_shard: 0,
+            scope: test_scope(),
+        };
+
+        let subscribe = SubscribeRequest {
+            filter: SubscriptionFilter {
+                session_filter: None,
+                kinds: None,
+                similar_to: None,
+                spaces: Some(vec![[0; 16]]),
+                memory_ids: None,
+            },
+            include_history: false,
+            from_lsn: None,
+            max_inflight: 1,
+            act_as: None,
+        };
+        let mut denied = subscribe.clone();
+        denied.act_as = Some(brain_protocol::ActAs {
+            namespace: "acme".into(),
+            space: String::new(),
+            subject: String::new(),
+            grant: 0,
+        });
+
+        for (request, expected) in [
+            (RequestBody::Subscribe(subscribe), 0x004D),
+            (
+                RequestBody::Unsubscribe(UnsubscribeRequest {
+                    target_stream_id: 3,
+                }),
+                0x004D,
+            ),
+            (
+                RequestBody::Subscribe(denied),
+                ErrorCodeWire::from(ErrorCode::ActAsDenied) as u16,
+            ),
+        ] {
+            let opcode = request.opcode();
+            let frame = Frame::new(opcode.as_u16(), FLAG_EOS, 5, request.encode());
+            // Only Subscribe and CancelSubscribe can change the registry.
+            let Action::Inline(response) = dispatch_frame(frame, &mut state, &topology) else {
+                panic!("{opcode:?} should return an inline refusal");
+            };
+            assert_eq!(response.header.stream_id_u32(), 5);
+            assert_eq!(error_code_of(&response), expected, "{opcode:?}");
         }
     }
 
