@@ -299,15 +299,11 @@ pub fn text_writer_heap_share_for(available_bytes: Option<u64>) -> Option<u64> {
     share_for(available_bytes, TEXT_WRITER_HEAP_MEMORY_PERCENT)
 }
 
-/// Bytes the per-space HNSW graphs may occupy, summed over every space on
-/// one shard.
-///
-/// Takes no shard count: each shard holds its own graphs and reads this whole
-/// share, because a shard admits a space only while its own resident nodes
-/// clear the ceiling this implies.
+/// Bytes the per-space HNSW graphs may occupy across all spaces on one shard.
 #[must_use]
-pub fn space_graph_share_for(available_bytes: Option<u64>) -> Option<u64> {
-    share_for(available_bytes, SPACE_GRAPH_MEMORY_PERCENT)
+pub fn space_graph_budget(bounds: &brain_core::bounds::MachineBounds) -> usize {
+    usize::try_from(bounds.space_graph_cache_bytes_per_store)
+        .unwrap_or(brain_ops::index::semantic_retriever::SPACE_HNSW_BUDGET_FALLBACK_BYTES)
 }
 
 /// Every machine-derived consumer's reservation against the process's
@@ -504,11 +500,7 @@ pub fn reserve_boot_memory(
             resident_space_bytes_per_shard(bounds),
             shards,
         )?,
-        budget.reserve_instances(
-            C::SpaceGraphs,
-            bounds.space_graph_cache_bytes_per_store,
-            shards,
-        )?,
+        budget.reserve_instances(C::SpaceGraphs, space_graph_budget(bounds) as u64, shards)?,
     ];
 
     let reserve = |(consumer, bytes)| {
@@ -574,7 +566,8 @@ pub fn probe(
         llm_cache_share_bytes: llm_cache_share_for(available_bytes),
         text_writer_heap_share_bytes: text_writer_heap_share_for(available_bytes),
         space_records_cache_share_bytes: None,
-        space_graph_cache_share_bytes: space_graph_share_for(available_bytes).unwrap_or(0),
+        space_graph_cache_share_bytes: share_for(available_bytes, SPACE_GRAPH_MEMORY_PERCENT)
+            .unwrap_or(0),
         // One graph at the exact-scan boundary.
         space_graph_cache_floor_bytes: (brain_ops::index::semantic_retriever::SPACE_BRUTEFORCE_MAX
             + 1)
@@ -1624,6 +1617,37 @@ mod tests {
     }
 
     #[test]
+    fn space_graph_budget_matches_the_reserved_per_shard_bytes() {
+        use brain_core::CacheConsumer::SpaceGraphs;
+
+        for gib in [32, 48, 64] {
+            let available = Some(gib * GIB);
+            let share = share_for(available, SPACE_GRAPH_MEMORY_PERCENT).expect("sensed");
+            for shards in [1, 8, 16] {
+                let bounds = resolved(available, shards);
+                let boot = reserve_boot_memory(available, &bounds).expect("layout fits");
+                let installed = crate::space_graph_budget_for_startup(&bounds) as u64;
+                assert_eq!(
+                    installed,
+                    boot.granted(SpaceGraphs) / shards as u64,
+                    "{gib} GiB with {shards} shards"
+                );
+                assert!(installed * shards as u64 <= share);
+            }
+        }
+
+        let available = Some(8 * GIB);
+        let bounds = resolved(available, 16);
+        let boot = reserve_boot_memory(available, &bounds).expect("graph floor fits");
+        let installed = crate::space_graph_budget_for_startup(&bounds) as u64;
+        assert_eq!(
+            installed,
+            probe(available, None, 16).space_graph_cache_floor_bytes
+        );
+        assert_eq!(boot.granted(SpaceGraphs), installed * 16);
+    }
+
+    #[test]
     fn redb_caches_sum_within_budget() {
         use brain_core::CacheConsumer as C;
 
@@ -1738,7 +1762,7 @@ mod tests {
             );
             assert!(
                 boot.granted(C::SpaceGraphs)
-                    >= space_graph_share_for(available).expect("sensed") - count
+                    >= share_for(available, SPACE_GRAPH_MEMORY_PERCENT).expect("sensed") - count
             );
             assert_eq!(
                 boot.granted(C::SpacePublicationPageCaches),

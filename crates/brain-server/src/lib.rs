@@ -63,6 +63,10 @@ pub fn resolve_config_path(cli: Option<PathBuf>, env: Option<String>) -> (PathBu
     }
 }
 
+fn space_graph_budget_for_startup(bounds: &brain_core::bounds::MachineBounds) -> usize {
+    machine::space_graph_budget(bounds)
+}
+
 /// Start the server: parse arguments, load configuration, settle the storage
 /// layout, and run until shutdown.
 ///
@@ -348,7 +352,8 @@ pub fn run() -> ExitCode {
     // Every consumer this boot sizes reserves its bytes against one budget
     // over the sensed ceiling, and a ceiling that cannot hold them refuses the
     // boot naming the consumer. The grants are held until the process exits.
-    let boot_memory = match machine::reserve_boot_memory(available, brain_core::bounds::active()) {
+    let bounds = brain_core::bounds::active();
+    let boot_memory = match machine::reserve_boot_memory(available, bounds) {
         Ok(memory) => memory,
         Err(refusal) => {
             tracing::error!(
@@ -363,15 +368,11 @@ pub fn run() -> ExitCode {
     };
     boot_memory.log_summary();
 
-    // The per-space graphs divide one budget per shard. A machine that would
-    // not say what it has runs on the fallback, and the retriever raises any
-    // budget too small to hold a single graph-bearing space.
-    let space_graph_budget = machine::space_graph_share_for(available)
-        .and_then(|bytes| usize::try_from(bytes).ok())
-        .unwrap_or(brain_ops::index::semantic_retriever::SPACE_HNSW_BUDGET_FALLBACK_BYTES);
+    let space_graph_budget = space_graph_budget_for_startup(bounds);
     if brain_ops::index::semantic_retriever::install_space_graph_budget(space_graph_budget) {
         tracing::info!(
             space_graph_budget_bytes = space_graph_budget,
+            shards = bounds.shards,
             "per-space graph budget installed"
         );
     }
