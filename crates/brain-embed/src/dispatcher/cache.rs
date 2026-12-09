@@ -13,7 +13,10 @@
 //!   [`CueCache::scoped`] then hands back the provider untouched.
 //! - The store is striped: each stripe is its own LRU behind its own lock, a
 //!   key always lands in the same stripe, and the stripes' capacities sum to
-//!   at most the budget. LRU order is kept per stripe. One stripe per shard,
+//!   at most the budget. Admission checks at most eight of the oldest rows
+//!   in the target stripe and evicts only above a namespace’s one-row floor.
+//!   A miss that cannot be admitted still returns the provider result.
+//!   One stripe per shard,
 //!   rounded up to a power of two ([`stripes_for_shards`]), so shards cueing
 //!   at once mostly take different locks.
 //! - A provider error leaves no row: the next call reaches the provider again.
@@ -33,9 +36,9 @@
 //! QUERY, PLAN, REASON cues, entity names, worker single embeds — and a
 //! batched call neither reads nor fills it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use lru::LruCache;
@@ -162,11 +165,11 @@ impl std::fmt::Debug for CueKeyer {
 }
 
 /// One cached vector.
-#[derive(Clone, Copy)]
 struct CueRow {
     vector: [f32; VECTOR_DIM],
     namespace: NamespaceTag,
     billing: CueBilling,
+    residency: Arc<AtomicUsize>,
 }
 
 /// Bytes the LRU spends on one entry beyond the key and the value.
@@ -186,14 +189,24 @@ type IndexKey = (NamespaceTag, CueKey);
 /// leaf, and the inner nodes above add less than another fifth.
 const ENTRY_INDEX_BYTES: usize = std::mem::size_of::<IndexKey>() * 12 / 5;
 
+/// Maximum number of oldest rows examined for one admission.
+const MAX_VICTIM_PROBES: usize = 8;
+
+/// Space for one residency record per row slot. Reserve four hash buckets per
+/// record for table growth, plus the counter and the Arc's strong and weak reference counts.
+const ENTRY_RESIDENCY_BYTES: usize = 4
+    * (std::mem::size_of::<(NamespaceTag, Arc<AtomicUsize>)>() + 1)
+    + 3 * std::mem::size_of::<AtomicUsize>();
+
 /// Bytes one cached vector costs this process: the 32-byte key, the vector,
 /// its namespace tag and billing kind, the LRU's per-entry bookkeeping and
-/// its namespace index slot. Published so a caller that needs an exact
+/// its namespace index slot and tenant residency record. Published so a caller that needs an exact
 /// number of entries can ask for exactly that many bytes.
 pub const ENTRY_BYTES: usize = std::mem::size_of::<CueKey>()
     + std::mem::size_of::<CueRow>()
     + ENTRY_OVERHEAD_BYTES
-    + ENTRY_INDEX_BYTES;
+    + ENTRY_INDEX_BYTES
+    + ENTRY_RESIDENCY_BYTES;
 
 /// Entries a byte budget buys.
 ///
@@ -277,12 +290,69 @@ struct BillingCounters {
     entries: AtomicU64,
 }
 
+/// Namespace counters shared by all digest stripes.
+struct Residency {
+    tenants: Mutex<HashMap<NamespaceTag, Arc<AtomicUsize>>>,
+    capacity: usize,
+}
+
+impl Residency {
+    fn new(capacity: usize) -> Self {
+        Self {
+            tenants: Mutex::new(HashMap::new()),
+            capacity,
+        }
+    }
+
+    fn acquire(&self, namespace: NamespaceTag) -> Option<Admission<'_>> {
+        let mut tenants = self.tenants.lock();
+        if tenants.len() == self.capacity && !tenants.contains_key(&namespace) {
+            return None;
+        }
+        let count = Arc::clone(tenants.entry(namespace).or_default());
+        Some(Admission {
+            residency: self,
+            namespace,
+            count: Some(count),
+        })
+    }
+
+    fn prune(&self, namespace: &NamespaceTag) {
+        let mut tenants = self.tenants.lock();
+        // Only the map owns a counter when it has neither rows nor admissions.
+        if tenants
+            .get(namespace)
+            .is_some_and(|count| Arc::strong_count(count) == 1)
+        {
+            tenants.remove(namespace);
+        }
+    }
+}
+
+/// Keeps the namespace counter live until the admission aborts or owns a row.
+struct Admission<'a> {
+    residency: &'a Residency,
+    namespace: NamespaceTag,
+    count: Option<Arc<AtomicUsize>>,
+}
+
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        if let Some(count) = self.count.take() {
+            drop(count);
+            self.residency.prune(&self.namespace);
+        }
+    }
+}
+
 /// One stripe: its rows in LRU order, and every row's key under its
 /// namespace, so a purge visits only the purged namespace's rows.
 struct Stripe {
     rows: LruCache<CueKey, CueRow>,
     /// Exactly the resident rows, as `(namespace, key)`.
     by_namespace: BTreeSet<IndexKey>,
+    #[cfg(test)]
+    victim_probes: usize,
 }
 
 impl Stripe {
@@ -290,19 +360,41 @@ impl Stripe {
         Self {
             rows: LruCache::new(capacity),
             by_namespace: BTreeSet::new(),
+            #[cfg(test)]
+            victim_probes: 0,
         }
     }
 
-    /// Hold `row` under `key` as the most recently used, answering the row
-    /// it displaced: the one held under `key`, or the least recently used.
-    fn push(&mut self, key: CueKey, row: CueRow) -> Option<(CueKey, CueRow)> {
-        let displaced = self.rows.push(key, row);
-        if let Some((displaced_key, displaced_row)) = &displaced {
-            self.by_namespace
-                .remove(&(displaced_row.namespace, *displaced_key));
+    fn evict_above_floor(&mut self) -> Option<CueRow> {
+        #[cfg(test)]
+        {
+            self.victim_probes = 0;
         }
-        self.by_namespace.insert((row.namespace, key));
-        displaced
+        let (namespace, key) =
+            self.rows
+                .iter()
+                .rev()
+                .take(MAX_VICTIM_PROBES)
+                .find_map(|(key, row)| {
+                    #[cfg(test)]
+                    {
+                        self.victim_probes += 1;
+                    }
+                    let count = row.residency.load(Ordering::Relaxed);
+                    (count > 1
+                        && row
+                            .residency
+                            .compare_exchange(
+                                count,
+                                count - 1,
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            )
+                            .is_ok())
+                    .then_some((row.namespace, *key))
+                })?;
+        self.by_namespace.remove(&(namespace, key));
+        self.rows.pop(&key)
     }
 
     /// Drop every row of `namespace`, answering how many were dropped by
@@ -319,6 +411,7 @@ impl Stripe {
         for key in &doomed {
             self.by_namespace.remove(&(*namespace, *key));
             if let Some(row) = self.rows.pop(key) {
+                row.residency.fetch_sub(1, Ordering::Relaxed);
                 dropped[row.billing.slot()] += 1;
             }
         }
@@ -333,6 +426,7 @@ struct CueStore {
     stripes: Box<[Mutex<Stripe>]>,
     /// The entries the stripes hold between them at most.
     capacity: usize,
+    residency: Residency,
     counters: [BillingCounters; 2],
 }
 
@@ -360,27 +454,52 @@ impl CueStore {
         found
     }
 
-    /// Store `row` under `key`, counting the row it displaced, if any.
-    ///
-    /// A row's resident count moves under its stripe's lock, as a purge's
-    /// does, so a row is counted in before it can be counted out and the
-    /// count never falls below zero. The displaced row is counted out before
-    /// the new one is counted in, so the count never exceeds the capacity.
-    fn insert(&self, key: CueKey, row: CueRow) {
-        let mut rows = self.stripe(&key).lock();
-        if let Some((displaced_key, displaced_row)) = rows.push(key, row) {
-            let counters = self.counters(displaced_row.billing);
-            counters.entries.fetch_sub(1, Ordering::Relaxed);
-            // Two callers that missed on one key at once both insert it; the
-            // second replaces the first, which is not a capacity eviction.
-            if displaced_key != key {
-                counters.evictions.fetch_add(1, Ordering::Relaxed);
-            }
+    /// Admit a provider result without displacing a tenant's last row.
+    fn insert(
+        &self,
+        key: CueKey,
+        namespace: NamespaceTag,
+        billing: CueBilling,
+        vector: [f32; VECTOR_DIM],
+    ) {
+        let Some(mut admission) = self.residency.acquire(namespace) else {
+            return;
+        };
+        let mut stripe = self.stripe(&key).lock();
+        if let Some(row) = stripe.rows.get_mut(&key) {
+            row.vector = vector;
+            return;
         }
-        self.counters(row.billing)
+        let evicted_namespace = if stripe.rows.len() == stripe.rows.cap().get() {
+            let Some(displaced) = stripe.evict_above_floor() else {
+                return;
+            };
+            let counters = self.counters(displaced.billing);
+            counters.entries.fetch_sub(1, Ordering::Relaxed);
+            counters.evictions.fetch_add(1, Ordering::Relaxed);
+            Some(displaced.namespace)
+        } else {
+            None
+        };
+        let residency = admission.count.take().expect("admission owns a counter");
+        residency.fetch_add(1, Ordering::Relaxed);
+        stripe.rows.put(
+            key,
+            CueRow {
+                vector,
+                namespace,
+                billing,
+                residency,
+            },
+        );
+        stripe.by_namespace.insert((namespace, key));
+        self.counters(billing)
             .entries
             .fetch_add(1, Ordering::Relaxed);
-        drop(rows);
+        drop(stripe);
+        if let Some(namespace) = evicted_namespace {
+            self.residency.prune(&namespace);
+        }
     }
 }
 
@@ -520,6 +639,7 @@ impl CueCache {
                         .map(|_| Mutex::new(Stripe::new(per_stripe)))
                         .collect(),
                     capacity: per_stripe.get() * count,
+                    residency: Residency::new(per_stripe.get() * count),
                     counters: Default::default(),
                 }),
                 views: ScopedViews::new(count),
@@ -613,6 +733,7 @@ impl CueCache {
             }
             drop(rows);
         }
+        store.residency.prune(&tag);
         usize::try_from(purged).unwrap_or(usize::MAX)
     }
 
@@ -688,14 +809,7 @@ impl ScopedCues {
                     return Ok(vector);
                 }
                 let vector = self.dispatch(role, text).await?;
-                self.store.insert(
-                    key,
-                    CueRow {
-                        vector,
-                        namespace: self.namespace,
-                        billing,
-                    },
-                );
+                self.store.insert(key, self.namespace, billing, vector);
                 Ok(vector)
             }
             .instrument(span),
@@ -757,14 +871,8 @@ impl Dispatcher for ScopedCues {
                         });
                     }
                     for (index, vector) in missing.into_iter().zip(fresh) {
-                        self.store.insert(
-                            keys[index],
-                            CueRow {
-                                vector,
-                                namespace: self.namespace,
-                                billing,
-                            },
-                        );
+                        self.store
+                            .insert(keys[index], self.namespace, billing, vector);
                         vectors[index] = Some(vector);
                     }
                 }
@@ -1093,18 +1201,18 @@ mod tests {
     }
 
     #[test]
-    fn byo_and_operator_rows_count_apart() {
+    fn tenant_floor_byo_and_operator_rows_count_apart() {
         let cache = cache(2);
         let operator = CountingMock::operator(fp(0x15));
         let tenant = CountingMock::tenant(fp(0x15), [5; 16]);
         block_on(scoped(&cache, NS, &operator).embed("a")).unwrap();
         block_on(scoped(&cache, OTHER_NS, &tenant).embed("b")).unwrap();
-        // A third row evicts the least recently used: the operator's.
+        // Both namespaces are at their floor when the third row arrives.
         block_on(scoped(&cache, OTHER_NS, &tenant).embed("c")).unwrap();
         let stats = cache.stats();
-        assert_eq!(stats.of(CueBilling::Operator).entries, 0);
-        assert_eq!(stats.of(CueBilling::Operator).evictions, 1);
-        assert_eq!(stats.of(CueBilling::Byo).entries, 2);
+        assert_eq!(stats.of(CueBilling::Operator).entries, 1);
+        assert_eq!(stats.of(CueBilling::Operator).evictions, 0);
+        assert_eq!(stats.of(CueBilling::Byo).entries, 1);
         assert_eq!(stats.of(CueBilling::Byo).evictions, 0);
         assert_eq!(stats.entries(), 2);
     }
@@ -1556,20 +1664,112 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_costs_the_key_the_vector_the_tags_and_the_links() {
-        // 1024 f32s, a 32-byte namespace tag and a billing byte (padded to
-        // the vector's alignment) is what a row stores; the 32-byte key, the
-        // LRU's own bookkeeping and the namespace index slot are what holding
-        // it costs on top.
-        assert_eq!(
-            std::mem::size_of::<CueRow>(),
-            VECTOR_DIM * 4 + 32 + 4,
-            "a row is the vector, the namespace tag and the billing kind"
-        );
+    fn tenant_floor_entry_budget_includes_residency() {
+        let word = std::mem::size_of::<usize>();
+        let row_bytes = (VECTOR_DIM * 4 + 32 + 1).next_multiple_of(word) + word;
+        assert_eq!(std::mem::size_of::<CueRow>(), row_bytes);
+        let map_bytes = 4 * (32 + word + 1) + 3 * word;
         assert_eq!(
             ENTRY_BYTES,
-            32 + VECTOR_DIM * 4 + 32 + 4 + ENTRY_OVERHEAD_BYTES + 64 * 12 / 5
+            32 + row_bytes + ENTRY_OVERHEAD_BYTES + 64 * 12 / 5 + map_bytes
         );
+    }
+
+    #[test]
+    fn tenant_floor_survives_neighbour_flood() {
+        let cache = CueCache::new(room_for(4), NonZeroUsize::new(2).unwrap()).unwrap();
+        let store = cache.store().unwrap();
+        let mock = CountingMock::operator(fp(0x31));
+        let quiet = scoped(&cache, NS, &mock);
+        let busy = scoped(&cache, OTHER_NS, &mock);
+        let quiet_tag = store.keyer.namespace_tag(NS);
+        let busy_tag = store.keyer.namespace_tag(OTHER_NS);
+        let texts_for = |tag: &NamespaceTag, stripe| {
+            (0..)
+                .map(|i| format!("cue {i}"))
+                .filter(|text| {
+                    let key = store
+                        .keyer
+                        .key(tag, SPACE, None, mock.fp, EmbedRole::Passage, text);
+                    stripe_of(&key, 2) == stripe
+                })
+                .take(65)
+                .collect::<Vec<_>>()
+        };
+        let quiet_texts = [texts_for(&quiet_tag, 0), texts_for(&quiet_tag, 1)];
+        let busy_texts = [texts_for(&busy_tag, 0), texts_for(&busy_tag, 1)];
+        for (quiet_texts, busy_texts) in quiet_texts.iter().zip(&busy_texts) {
+            block_on(quiet.embed(&quiet_texts[0])).unwrap();
+            block_on(busy.embed(&busy_texts[0])).unwrap();
+        }
+
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|threads| {
+            let start = &start;
+            let busy = &busy;
+            for texts in &busy_texts {
+                threads.spawn(move || {
+                    start.wait();
+                    for text in &texts[1..] {
+                        block_on(busy.embed(text)).unwrap();
+                    }
+                });
+            }
+        });
+
+        let residents = |tag: &NamespaceTag| {
+            store
+                .stripes
+                .iter()
+                .map(|stripe| {
+                    stripe
+                        .lock()
+                        .rows
+                        .iter()
+                        .filter(|(_, row)| row.namespace == *tag)
+                        .count()
+                })
+                .sum::<usize>()
+        };
+        assert_eq!(residents(&quiet_tag), 1);
+        assert_eq!(residents(&busy_tag), 3);
+        assert!(cache.stats().of(CueBilling::Operator).evictions > 1);
+        let counters = store.residency.tenants.lock();
+        assert_eq!(counters[&quiet_tag].load(Ordering::Relaxed), 1);
+        assert_eq!(counters[&busy_tag].load(Ordering::Relaxed), 3);
+        drop(counters);
+        assert_eq!(cache.purge_namespace(NS), 1);
+        assert!(!store.residency.tenants.lock().contains_key(&quiet_tag));
+    }
+
+    #[test]
+    fn tenant_floor_probe_bound() {
+        for capacity in [16, 1_024] {
+            let cache = cache(capacity);
+            let mock = CountingMock::operator(fp(0x31));
+            for i in 0..9 {
+                let view = scoped(&cache, &format!("quiet {i}"), &mock);
+                block_on(view.embed("resident")).unwrap();
+            }
+            let busy = scoped(&cache, NS, &mock);
+            for i in 9..capacity {
+                block_on(busy.embed(&format!("resident {i}"))).unwrap();
+            }
+
+            let contender = scoped(&cache, OTHER_NS, &mock);
+            let calls = mock.calls();
+            for _ in 0..2 {
+                assert_eq!(
+                    block_on(contender.embed("uncached")).unwrap(),
+                    mock.vector_for("uncached")
+                );
+                assert_eq!(cache.store().unwrap().stripes[0].lock().victim_probes, 8);
+            }
+            assert_eq!(mock.calls(), calls + 2);
+            assert_eq!(cache.stats().entries(), capacity);
+            assert_eq!(cache.stats().of(CueBilling::Operator).evictions, 0);
+            assert_eq!(cache.store().unwrap().residency.tenants.lock().len(), 10);
+        }
     }
 
     /// The byte budget bounds the whole cache, every namespace and every
