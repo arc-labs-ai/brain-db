@@ -2947,7 +2947,7 @@ mod derivation {
     use super::*;
     use brain_metadata::{DerivedStatement, QualifiedName};
     use brain_protocol::envelope::request::RequestBody;
-    use brain_workers::workers::DerivationMemberOutcome;
+    use brain_workers::workers::{DerivationMemberOutcome, SpaceDerivationPortError};
 
     const SUBJECT: [u8; 16] = [9; 16];
 
@@ -3133,6 +3133,50 @@ mod derivation {
                 .unwrap()
                 .is_empty());
             assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+            owner.close().await;
+        });
+    }
+
+    #[test]
+    fn derivation_tracked_inputs_keep_nonempty_hint() {
+        let fixture = Fixture::new();
+        run_on_shard(move || async move {
+            let (owner, drain) = fixture.owner();
+            encode(&fixture, &owner, &drain, 1, 1).await;
+            let first = target(&fixture, fixture.first);
+            let limit = NonZeroUsize::new(4).unwrap();
+
+            assert!(owner
+                .clone()
+                .derivation_tracked_inputs(first, vec![fixture.memory(2)])
+                .await
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                owner.clone().derivation_targets(limit).await.unwrap(),
+                [first]
+            );
+
+            let inputs = owner
+                .clone()
+                .derivation_tracked_inputs(first, vec![fixture.memory(2), fixture.memory(1)])
+                .await
+                .unwrap();
+            let [input] = inputs.as_slice() else {
+                panic!("one queued memory, got {}", inputs.len());
+            };
+            assert_eq!(input.memory_id(), fixture.memory(1));
+            assert_eq!(&**input.text(), TEXT);
+            assert_eq!(input.subject(), Some(SubjectId::from_bytes(SUBJECT)));
+
+            let oversized = owner
+                .clone()
+                .derivation_tracked_inputs(first, vec![fixture.memory(1); 1_025])
+                .await;
+            assert!(matches!(
+                oversized,
+                Err(SpaceDerivationPortError::Refused(_))
+            ));
             owner.close().await;
         });
     }
