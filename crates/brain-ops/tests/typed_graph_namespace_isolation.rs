@@ -1,54 +1,37 @@
-//! Cross-namespace + cross-space isolation for the TYPED-GRAPH layer
-//! (entities, statements, relations) — the sibling of the memory-layer
-//! proof in `namespace_isolation.rs`.
-//!
-//! The typed-graph scope key is `(namespace_id, space_id)`: namespace is
-//! the outer (tenant/company) wall, space the inner (app) wall. Every
-//! typed-graph row carries that scope and every secondary index is
-//! prefixed by it, so a read as one `(namespace, space)` must never
-//! surface another scope's entity, statement, or relation — on ANY
-//! typed-graph read path (`ENTITY_RESOLVE` / `ENTITY_GET` /
-//! `STATEMENT_LIST` / `RELATION_LIST_FROM` / `QUERY`).
-//!
-//! Like the memory proof, this drives the *real* `dispatch` → handler
-//! path (the same code the wire layer calls), constructing strict-mode
-//! `RequestCaller`s with distinct interned namespaces + spaces directly,
-//! because the shared wire harness can't mint namespaced keys into a
-//! running shard. The assertions are pure membership (which ids appear),
-//! never score ordering.
-//!
-//! Three walls are proven:
-//!  1. A statement / relation created under `acme` is invisible to
-//!     `globex` (STATEMENT_LIST / RELATION_LIST_FROM / QUERY).
-//!  2. The same entity NAME ("John Smith") created under `acme/chatbot`
-//!     and `globex` resolves to DISTINCT entity ids, and `globex`
-//!     ENTITY_RESOLVE / ENTITY_GET never returns acme's entity.
-//!  3. Within `acme`, spaces `chatbot` and `research` are isolated too
-//!     (the inner space wall) for the typed graph.
+//! Exact-space graph reads isolate foreign row scopes and sibling generations.
 
 #![cfg(target_os = "linux")]
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
+use brain_core::{
+    Cardinality, Entity, EntityId, EntityType, EvidenceRef, ExtractorId, MemoryId, Polarity,
+    Relation, RelationId, SessionId, SpaceId, Statement, StatementId, StatementKind,
+    StatementObject, StatementValue, SubjectRef, TrustTier, WriterChannel,
+};
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
-use brain_metadata::MetadataDb;
-use brain_ops::test_support::{run_in_glommio, single_body};
-use brain_ops::{dispatch, OpsContext, RequestCaller};
-use brain_planner::SharedMetadataDb;
+use brain_metadata::api_keys::bits::FULL;
+use brain_metadata::entity::ops::{entity_put_named, normalize_name};
+use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
+use brain_metadata::{InMemoryEntityKeys, RowScope, SpacePlacements};
+use brain_ops::{NativeSpaceRead, OpError};
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::envelope::response::ResponseBody;
-use brain_protocol::{
-    EntityCreateRequest, EntityCreateResponse, EntityGetRequest, EntityResolveRequest,
-    EntityResolveResponse, EvidenceRefWire, RelationCreateRequest, RelationCreateResponse,
-    RelationListFromRequest, RelationListFromResponseFrame, ResolutionOutcomeWire,
-    StatementCreateRequest, StatementCreateResponse, StatementKindWire, StatementListRequest,
-    StatementListResponseFrame, StatementObjectWire, StatementValueWire,
-};
+use brain_storage::SpaceGenerationPaths;
 
-// ---------------------------------------------------------------------------
-// Mock dispatcher (text-driven deterministic vectors; same as the memory proof).
-// ---------------------------------------------------------------------------
+#[allow(dead_code)]
+mod published_space {
+    include!("support/published_space.rs");
+}
+
+use published_space::PublishedSpace;
+
+use brain_protocol::{
+    EntityGetRequest, EntityResolveRequest, EntityResolveResponse, RelationListFromRequest,
+    RelationListFromResponseFrame, ResolutionOutcomeWire, StatementListRequest,
+    StatementListResponseFrame,
+};
 
 struct MockDispatcher;
 
@@ -79,161 +62,143 @@ impl Dispatcher for MockDispatcher {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Fixture.
-// ---------------------------------------------------------------------------
-
-struct Fixture {
-    ctx: OpsContext,
-    metadata: SharedMetadataDb,
+fn records(fixture: &PublishedSpace, space: SpaceId) -> redb::Database {
+    let stores = &fixture.context_for(space).executor.stores;
+    let catalog = stores.catalog();
+    let locator = catalog.lookup(fixture.namespace()).unwrap();
+    let tenant = stores.get(fixture.namespace()).unwrap();
+    let placement = SpacePlacements::new(tenant.db(), locator.uuid(), NonZeroU64::MIN)
+        .unwrap()
+        .lookup(space)
+        .unwrap()
+        .unwrap();
+    let paths = SpaceGenerationPaths::new(
+        catalog.shard_root(),
+        &locator,
+        placement.intent().identity(),
+    )
+    .unwrap();
+    redb::Database::open(paths.records()).unwrap()
 }
 
-impl Fixture {
-    fn intern_namespace(&self, name: &str) -> brain_core::NamespaceId {
-        let wtxn = self.metadata.write_txn().expect("write txn");
-        let id = brain_metadata::namespace::namespace_intern_or_get(&wtxn, name, 0)
-            .expect("intern namespace");
-        wtxn.commit().expect("commit");
-        id
-    }
-}
-
-fn build_fixture() -> Fixture {
-    let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let embedder: Arc<dyn Dispatcher> = Arc::new(MockDispatcher);
-    let executor = brain_ops::test_support::keyed_executor_for_tests(
-        embedder,
-        shared,
-        hnsw_writer,
-        metadata.clone(),
-        tempdir.path(),
+fn seed_entity(
+    txn: &redb::WriteTransaction,
+    keys: &InMemoryEntityKeys,
+    scope: RowScope,
+    id: EntityId,
+    name: &str,
+) {
+    let entity = Entity::new_active(
+        id,
+        EntityType::PERSON_ID,
+        name.to_owned(),
+        normalize_name(name),
+        1,
     );
-
-    // tempdir is moved into the OpsContext builder; keep the handle alive by
-    // leaking it into the context (the memory proof keeps it on the Fixture,
-    // but the typed-graph proof doesn't reindex lexically, so we don't need
-    // the path afterwards — the builder retains what it needs).
-    let ctx = brain_ops::test_support::ops_context_for_tests(executor, tempdir.path());
-    // Keep the tempdir alive for the lifetime of the test process.
-    std::mem::forget(tempdir);
-    Fixture { ctx, metadata }
+    entity_put_named(
+        txn,
+        keys,
+        scope,
+        &entity,
+        Some(FIXTURE_SUBJECT),
+        SessionId::DEFAULT,
+        MemoryId::from_raw(1),
+        1,
+    )
+    .unwrap();
 }
 
-/// The two spaces inside `acme`, plus globex's space. Distinct so the
-/// space inner wall can be exercised independently of the namespace wall.
-const ACME_CHATBOT: [u8; 16] = [0xC1; 16];
-const ACME_RESEARCH: [u8; 16] = [0xC2; 16];
-const GLOBEX_BOT: [u8; 16] = [0x6B; 16];
+fn seed_statement(
+    txn: &redb::WriteTransaction,
+    scope: RowScope,
+    subject: EntityId,
+    text: &str,
+) -> StatementId {
+    let predicate = brain_metadata::schema::predicate::predicate_intern_or_get(
+        txn,
+        brain_metadata::tables::scope::DeclScope::base(published_space::NAMESPACE_NAME),
+        "role",
+        1,
+        1,
+    )
+    .unwrap();
+    brain_metadata::statement::crud::statement_create(
+        txn,
+        scope,
+        SessionId::DEFAULT,
+        &Statement::new_root(
+            StatementId::new(),
+            StatementKind::Fact,
+            SubjectRef::Entity(subject),
+            predicate,
+            StatementObject::Value(StatementValue::Text(text.into())),
+            Polarity::Affirmed,
+            TrustTier::Observed,
+            WriterChannel::first_party(1),
+            0.95,
+            EvidenceRef::default(),
+            ExtractorId::from(0),
+            1,
+            1,
+        ),
+        1,
+    )
+    .unwrap()
+}
 
-fn caller(namespace: &str, space_bytes: [u8; 16]) -> RequestCaller {
-    let space = brain_core::SpaceId(uuid::Uuid::from_bytes(space_bytes));
-    RequestCaller::from_scope(
-        space,
-        [0u8; 16],
-        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
-        namespace.to_string(),
-        brain_metadata::api_keys::bits::FULL,
+fn read(
+    fixture: &PublishedSpace,
+    space: SpaceId,
+    body: RequestBody,
+) -> Result<ResponseBody, OpError> {
+    let request = NativeSpaceRead::prepare(&fixture.caller(space, FULL), body)?;
+    fixture.read(space).with_scoped_snapshot(
+        |error| OpError::Internal(error.to_string()),
+        |txn, scope| request.read(txn, scope, &fixture_entity_keys()),
     )
 }
 
-// ---------------------------------------------------------------------------
-// Wire op drivers.
-// ---------------------------------------------------------------------------
-
-async fn create_entity(
-    fix: &Fixture,
-    c: RequestCaller,
-    request_id: [u8; 16],
-    canonical: &str,
-) -> [u8; 16] {
-    let req = EntityCreateRequest {
-        // brain:Person is seeded by the system schema at id = 1.
-        entity_type_id: 1,
-        canonical_name: canonical.to_string(),
-        aliases: Vec::new(),
-        attributes_blob: Vec::new(),
-        session_id: 0,
-        request_id,
-        act_as: None,
-    };
-    let outcome = dispatch(RequestBody::EntityCreate(req), c, &fix.ctx)
-        .await
-        .expect("entity_create dispatch");
-    match single_body(outcome) {
-        ResponseBody::EntityCreate(EntityCreateResponse { entity_id }) => entity_id,
-        other => panic!("expected EntityCreate response, got {other:?}"),
-    }
+fn seed_relation(
+    txn: &redb::WriteTransaction,
+    scope: RowScope,
+    from: EntityId,
+    to: EntityId,
+) -> RelationId {
+    let ty = brain_metadata::relation::types::relation_type_intern(
+        txn,
+        brain_metadata::tables::scope::DeclScope::base(published_space::NAMESPACE_NAME),
+        "knows",
+        None,
+        None,
+        Cardinality::ManyToMany,
+        false,
+        1,
+        "",
+        0,
+    )
+    .unwrap();
+    brain_metadata::relation::ops::relation_create(
+        txn,
+        scope,
+        &brain_metadata::tables::relation::RelationAttribution::Unattributed,
+        SessionId::DEFAULT,
+        &Relation::new_root(
+            RelationId::new(),
+            ty,
+            from,
+            to,
+            0.9,
+            vec![],
+            ExtractorId::from(0),
+            1,
+            false,
+        ),
+        1,
+    )
+    .unwrap()
 }
 
-async fn create_statement(
-    fix: &Fixture,
-    c: RequestCaller,
-    request_id: [u8; 16],
-    subject: [u8; 16],
-    predicate: &str,
-    value: &str,
-) -> [u8; 16] {
-    let req = StatementCreateRequest {
-        kind: StatementKindWire::Fact,
-        subject,
-        predicate: predicate.to_string(),
-        object: StatementObjectWire::Value(StatementValueWire::Text(value.to_string())),
-        confidence: 0.95,
-        evidence: EvidenceRefWire::Inline(Vec::new()),
-        extractor_id: 0,
-        valid_from_unix_nanos: 0,
-        valid_to_unix_nanos: 0,
-        event_at_unix_nanos: 0,
-        schema_version: 0,
-        session_id: 0,
-        request_id,
-        act_as: None,
-    };
-    let outcome = dispatch(RequestBody::StatementCreate(req), c, &fix.ctx)
-        .await
-        .expect("statement_create dispatch");
-    match single_body(outcome) {
-        ResponseBody::StatementCreate(StatementCreateResponse { statement_id, .. }) => statement_id,
-        other => panic!("expected StatementCreate response, got {other:?}"),
-    }
-}
-
-async fn create_relation(
-    fix: &Fixture,
-    c: RequestCaller,
-    request_id: [u8; 16],
-    from: [u8; 16],
-    to: [u8; 16],
-    relation_type: &str,
-) -> [u8; 16] {
-    let req = RelationCreateRequest {
-        relation_type: relation_type.to_string(),
-        from_entity: from,
-        to_entity: to,
-        properties_blob: Vec::new(),
-        evidence: EvidenceRefWire::Inline(Vec::new()),
-        extractor_id: 0,
-        confidence: 0.95,
-        valid_from_unix_nanos: 0,
-        valid_to_unix_nanos: 0,
-        session_id: 0,
-        request_id,
-        act_as: None,
-    };
-    let outcome = dispatch(RequestBody::RelationCreate(req), c, &fix.ctx)
-        .await
-        .expect("relation_create dispatch");
-    match single_body(outcome) {
-        ResponseBody::RelationCreate(RelationCreateResponse { relation_id }) => relation_id,
-        other => panic!("expected RelationCreate response, got {other:?}"),
-    }
-}
-
-async fn resolve_entity(fix: &Fixture, c: RequestCaller, name: &str) -> EntityResolveResponse {
+fn resolve_entity(fix: &PublishedSpace, space: SpaceId, name: &str) -> EntityResolveResponse {
     let req = EntityResolveRequest {
         candidate_name: name.to_string(),
         resolution_context: String::new(),
@@ -242,10 +207,9 @@ async fn resolve_entity(fix: &Fixture, c: RequestCaller, name: &str) -> EntityRe
         request_id: [0u8; 16],
         act_as: None,
     };
-    let outcome = dispatch(RequestBody::EntityResolve(req), c, &fix.ctx)
-        .await
-        .expect("entity_resolve dispatch");
-    match single_body(outcome) {
+    let outcome =
+        read(fix, space, RequestBody::EntityResolve(req)).expect("entity_resolve dispatch");
+    match outcome {
         ResponseBody::EntityResolve(r) => r,
         other => panic!("expected EntityResolve response, got {other:?}"),
     }
@@ -253,18 +217,21 @@ async fn resolve_entity(fix: &Fixture, c: RequestCaller, name: &str) -> EntityRe
 
 /// `Ok(())` if ENTITY_GET returned the entity; `Err(())` if it was walled
 /// off (NotFound). Used to prove a foreign id is never readable.
-async fn entity_get_visible(fix: &Fixture, c: RequestCaller, id: [u8; 16]) -> bool {
+fn entity_get_visible(fix: &PublishedSpace, space: SpaceId, id: [u8; 16]) -> bool {
     let req = EntityGetRequest {
         entity_id: id,
         act_as: None,
     };
-    let outcome = dispatch(RequestBody::EntityGet(req), c, &fix.ctx).await;
-    matches!(outcome.map(single_body), Ok(ResponseBody::EntityGet(_)))
+    match read(fix, space, RequestBody::EntityGet(req)) {
+        Ok(ResponseBody::EntityGet(_)) => true,
+        Err(OpError::NotFound { what: "entity", .. }) => false,
+        other => panic!("expected EntityGet or entity NotFound, got {other:?}"),
+    }
 }
 
-async fn list_statement_subjects(
-    fix: &Fixture,
-    c: RequestCaller,
+fn list_statement_subjects(
+    fix: &PublishedSpace,
+    space: SpaceId,
     subject: [u8; 16],
 ) -> Vec<[u8; 16]> {
     let req = StatementListRequest {
@@ -280,10 +247,9 @@ async fn list_statement_subjects(
         cursor: Vec::new(),
         act_as: None,
     };
-    let outcome = dispatch(RequestBody::StatementList(req), c, &fix.ctx)
-        .await
-        .expect("statement_list dispatch");
-    match single_body(outcome) {
+    let outcome =
+        read(fix, space, RequestBody::StatementList(req)).expect("statement_list dispatch");
+    match outcome {
         ResponseBody::StatementList(StatementListResponseFrame { items, .. }) => {
             items.into_iter().map(|s| s.statement_id).collect()
         }
@@ -291,7 +257,7 @@ async fn list_statement_subjects(
     }
 }
 
-async fn list_relations_from(fix: &Fixture, c: RequestCaller, from: [u8; 16]) -> Vec<[u8; 16]> {
+fn list_relations_from(fix: &PublishedSpace, space: SpaceId, from: [u8; 16]) -> Vec<[u8; 16]> {
     let req = RelationListFromRequest {
         from_entity: from,
         relation_type_filter: String::new(),
@@ -303,10 +269,9 @@ async fn list_relations_from(fix: &Fixture, c: RequestCaller, from: [u8; 16]) ->
         cursor: Vec::new(),
         act_as: None,
     };
-    let outcome = dispatch(RequestBody::RelationListFrom(req), c, &fix.ctx)
-        .await
-        .expect("relation_list_from dispatch");
-    match single_body(outcome) {
+    let outcome =
+        read(fix, space, RequestBody::RelationListFrom(req)).expect("relation_list_from dispatch");
+    match outcome {
         ResponseBody::RelationListFrom(RelationListFromResponseFrame { items, .. }) => {
             items.into_iter().map(|r| r.relation_id).collect()
         }
@@ -314,166 +279,125 @@ async fn list_relations_from(fix: &Fixture, c: RequestCaller, from: [u8; 16]) ->
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests.
-// ---------------------------------------------------------------------------
+const PRIMARY: &str = "chatbot";
+const SIBLING: &str = "research";
 
-/// The same entity NAME under two different namespaces resolves to two
-/// DISTINCT entity ids, and `globex` can never resolve to / read acme's
-/// entity. This is the per-namespace entity-space proof.
 #[test]
-fn entity_name_resolves_per_namespace() {
-    run_in_glommio(|| async {
-        let mut fix = build_fixture();
-        let acme = fix.intern_namespace("acme");
-        let globex = fix.intern_namespace("globex");
-        assert_ne!(acme, globex);
-
-        let acme_c = caller("acme", ACME_CHATBOT);
-        let globex_c = caller("globex", GLOBEX_BOT);
-
-        let acme_john = create_entity(&fix, acme_c.clone(), [1; 16], "John Smith").await;
-        let globex_john = create_entity(&fix, globex_c.clone(), [2; 16], "John Smith").await;
-        assert_ne!(
-            acme_john, globex_john,
-            "same name under distinct namespaces must mint distinct entities"
-        );
-
-        // Each tenant resolves "John Smith" to ITS OWN entity.
-        let acme_res = resolve_entity(&fix, acme_c.clone(), "John Smith").await;
-        assert_eq!(acme_res.outcome, ResolutionOutcomeWire::Resolved);
-        assert_eq!(
-            acme_res.resolved_entity, acme_john,
-            "acme must resolve to its own John"
-        );
-
-        let globex_res = resolve_entity(&fix, globex_c.clone(), "John Smith").await;
-        assert_eq!(globex_res.outcome, ResolutionOutcomeWire::Resolved);
-        assert_eq!(
-            globex_res.resolved_entity, globex_john,
-            "globex must resolve to its own John, never acme's"
-        );
-        assert_ne!(globex_res.resolved_entity, acme_john, "TENANT BREACH");
-
-        // ENTITY_GET on the foreign id is walled off (NotFound).
-        assert!(
-            !entity_get_visible(&fix, globex_c, acme_john).await,
-            "TENANT BREACH: globex read acme's entity via ENTITY_GET"
-        );
-        assert!(
-            !entity_get_visible(&fix, acme_c, globex_john).await,
-            "TENANT BREACH: acme read globex's entity via ENTITY_GET"
-        );
-
-        // Silence unused warning on the leftover field across cfgs.
-        let _ = &mut fix;
-    })
+fn entity_name_resolves_within_the_callers_namespace() {
+    let fixture = PublishedSpace::new(Arc::new(MockDispatcher), &[PRIMARY, SIBLING]);
+    let primary = fixture.space(PRIMARY);
+    let sibling = fixture.space(SIBLING);
+    let first = EntityId::from_bytes([1; 16]);
+    let second = EntityId::from_bytes([2; 16]);
+    for (space, own_id, foreign_id) in [(primary, first, second), (sibling, second, first)] {
+        let db = records(&fixture, space);
+        let txn = db.begin_write().unwrap();
+        let keys = fixture_entity_keys();
+        let own = RowScope::new(fixture.namespace(), space);
+        let foreign = RowScope::from_bytes(own.namespace_id + 1, own.space_id_bytes);
+        seed_entity(&txn, &keys, own, own_id, "John Smith");
+        seed_entity(&txn, &keys, foreign, foreign_id, "John Smith");
+        txn.commit().unwrap();
+    }
+    let own = resolve_entity(&fixture, primary, "John Smith");
+    let other = resolve_entity(&fixture, sibling, "John Smith");
+    assert_ne!(first, second);
+    assert_eq!(own.outcome, ResolutionOutcomeWire::Resolved);
+    assert_eq!(own.resolved_entity, first.to_bytes());
+    assert_eq!(other.outcome, ResolutionOutcomeWire::Resolved);
+    assert_eq!(other.resolved_entity, second.to_bytes());
+    assert_ne!(other.resolved_entity, first.to_bytes());
+    assert!(!entity_get_visible(&fixture, sibling, first.to_bytes()));
+    assert!(!entity_get_visible(&fixture, primary, second.to_bytes()));
 }
 
-/// A statement created in `acme` is invisible to `globex` via
-/// STATEMENT_LIST (and acme sees its own). Subjects are per-namespace
-/// entities, so even the same subject NAME yields disjoint id spaces.
 #[test]
 fn statement_does_not_leak_across_namespaces() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let _acme = fix.intern_namespace("acme");
-        let _globex = fix.intern_namespace("globex");
-        let acme_c = caller("acme", ACME_CHATBOT);
-        let globex_c = caller("globex", GLOBEX_BOT);
+    let fixture = PublishedSpace::new(Arc::new(MockDispatcher), &[PRIMARY, SIBLING]);
+    let primary = fixture.space(PRIMARY);
+    let sibling = fixture.space(SIBLING);
+    let subject = EntityId::from_bytes([1; 16]);
+    let mut own_statement = None;
+    for (space, foreign) in [(primary, false), (sibling, true)] {
+        let db = records(&fixture, space);
+        let txn = db.begin_write().unwrap();
+        let own = RowScope::new(fixture.namespace(), space);
+        let scope = RowScope::from_bytes(own.namespace_id + u32::from(foreign), own.space_id_bytes);
+        seed_entity(&txn, &fixture_entity_keys(), scope, subject, "Acme Subject");
+        let statement = seed_statement(&txn, scope, subject, "ceo");
+        if !foreign {
+            own_statement = Some(statement.to_bytes());
+        }
+        txn.commit().unwrap();
+    }
 
-        let acme_subj = create_entity(&fix, acme_c.clone(), [1; 16], "Acme Subject").await;
-        let acme_stmt =
-            create_statement(&fix, acme_c.clone(), [3; 16], acme_subj, "app:role", "ceo").await;
-
-        // acme sees its own statement.
-        let acme_view = list_statement_subjects(&fix, acme_c.clone(), acme_subj).await;
-        assert!(
-            acme_view.contains(&acme_stmt),
-            "acme must see its own statement {acme_stmt:?}; got {acme_view:?}"
-        );
-
-        // globex, listing by the SAME entity id, sees nothing — the id is
-        // not in its scope, and the scoped index can't reach acme's row.
-        let globex_view = list_statement_subjects(&fix, globex_c, acme_subj).await;
-        assert!(
-            globex_view.is_empty(),
-            "TENANT BREACH: globex saw acme's statements {globex_view:?}"
-        );
-    })
+    assert!(
+        list_statement_subjects(&fixture, primary, subject.to_bytes())
+            .contains(&own_statement.unwrap())
+    );
+    assert!(list_statement_subjects(&fixture, sibling, subject.to_bytes()).is_empty());
 }
 
-/// A relation created in `acme` is invisible to `globex` via
-/// RELATION_LIST_FROM (and acme sees its own).
 #[test]
 fn relation_does_not_leak_across_namespaces() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let _acme = fix.intern_namespace("acme");
-        let _globex = fix.intern_namespace("globex");
-        let acme_c = caller("acme", ACME_CHATBOT);
-        let globex_c = caller("globex", GLOBEX_BOT);
+    let fixture = PublishedSpace::new(Arc::new(MockDispatcher), &[PRIMARY, SIBLING]);
+    let primary = fixture.space(PRIMARY);
+    let sibling = fixture.space(SIBLING);
+    let from = EntityId::from_bytes([1; 16]);
+    let to = EntityId::from_bytes([2; 16]);
+    let mut own_relation = None;
+    for (space, foreign) in [(primary, false), (sibling, true)] {
+        let db = records(&fixture, space);
+        let txn = db.begin_write().unwrap();
+        let own = RowScope::new(fixture.namespace(), space);
+        let scope = RowScope::from_bytes(own.namespace_id + u32::from(foreign), own.space_id_bytes);
+        let keys = fixture_entity_keys();
+        seed_entity(&txn, &keys, scope, from, "Acme From");
+        seed_entity(&txn, &keys, scope, to, "Acme To");
+        let relation = seed_relation(&txn, scope, from, to);
+        if !foreign {
+            own_relation = Some(relation.to_bytes());
+        }
+        txn.commit().unwrap();
+    }
 
-        let a = create_entity(&fix, acme_c.clone(), [1; 16], "Acme From").await;
-        let b = create_entity(&fix, acme_c.clone(), [2; 16], "Acme To").await;
-        let rel = create_relation(&fix, acme_c.clone(), [4; 16], a, b, "app:works_with").await;
-
-        let acme_view = list_relations_from(&fix, acme_c, a).await;
-        assert!(
-            acme_view.contains(&rel),
-            "acme must see its own relation {rel:?}; got {acme_view:?}"
-        );
-
-        let globex_view = list_relations_from(&fix, globex_c, a).await;
-        assert!(
-            globex_view.is_empty(),
-            "TENANT BREACH: globex saw acme's relations {globex_view:?}"
-        );
-    })
+    assert!(
+        list_relations_from(&fixture, primary, from.to_bytes()).contains(&own_relation.unwrap())
+    );
+    assert!(list_relations_from(&fixture, sibling, from.to_bytes()).is_empty());
 }
 
-/// Within ONE namespace, two spaces (chatbot, research) are isolated for
-/// the typed graph: the same name mints distinct entities, and each
-/// space's statements/relations are invisible to the other. This proves
-/// the inner (space) wall, holding namespace constant.
 #[test]
 fn spaces_isolated_within_one_namespace() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let _acme = fix.intern_namespace("acme");
-        let chatbot = caller("acme", ACME_CHATBOT);
-        let research = caller("acme", ACME_RESEARCH);
+    let fixture = PublishedSpace::new(Arc::new(MockDispatcher), &[PRIMARY, SIBLING]);
+    let primary = fixture.space(PRIMARY);
+    let sibling = fixture.space(SIBLING);
+    let first = EntityId::from_bytes([1; 16]);
+    let second = EntityId::from_bytes([2; 16]);
+    let statement = {
+        let db = records(&fixture, primary);
+        let txn = db.begin_write().unwrap();
+        let scope = RowScope::new(fixture.namespace(), primary);
+        seed_entity(&txn, &fixture_entity_keys(), scope, first, "John Smith");
+        let statement = seed_statement(&txn, scope, first, "lead");
+        txn.commit().unwrap();
+        statement.to_bytes()
+    };
+    {
+        let db = records(&fixture, sibling);
+        let txn = db.begin_write().unwrap();
+        let scope = RowScope::new(fixture.namespace(), sibling);
+        seed_entity(&txn, &fixture_entity_keys(), scope, second, "John Smith");
+        txn.commit().unwrap();
+    }
 
-        // Same name, same namespace, different space → distinct entities.
-        let cb_john = create_entity(&fix, chatbot.clone(), [1; 16], "John Smith").await;
-        let rs_john = create_entity(&fix, research.clone(), [2; 16], "John Smith").await;
-        assert_ne!(
-            cb_john, rs_john,
-            "same name under distinct spaces must mint distinct entities"
-        );
-
-        // Each space resolves to its own John.
-        let cb_res = resolve_entity(&fix, chatbot.clone(), "John Smith").await;
-        assert_eq!(cb_res.resolved_entity, cb_john);
-        let rs_res = resolve_entity(&fix, research.clone(), "John Smith").await;
-        assert_eq!(rs_res.resolved_entity, rs_john);
-        assert_ne!(rs_res.resolved_entity, cb_john, "SPACE BREACH (resolve)");
-
-        // chatbot's statement is invisible to research.
-        let cb_stmt =
-            create_statement(&fix, chatbot.clone(), [3; 16], cb_john, "app:role", "lead").await;
-        let cb_view = list_statement_subjects(&fix, chatbot.clone(), cb_john).await;
-        assert!(cb_view.contains(&cb_stmt));
-        let rs_view = list_statement_subjects(&fix, research.clone(), cb_john).await;
-        assert!(
-            rs_view.is_empty(),
-            "SPACE BREACH: research saw chatbot's statements {rs_view:?}"
-        );
-
-        // chatbot's entity is unreadable by research via ENTITY_GET.
-        assert!(
-            !entity_get_visible(&fix, research, cb_john).await,
-            "SPACE BREACH: research read chatbot's entity via ENTITY_GET"
-        );
-    })
+    assert_ne!(first, second);
+    let own = resolve_entity(&fixture, primary, "John Smith");
+    let other = resolve_entity(&fixture, sibling, "John Smith");
+    assert_eq!(own.resolved_entity, first.to_bytes());
+    assert_eq!(other.resolved_entity, second.to_bytes());
+    assert_ne!(other.resolved_entity, first.to_bytes());
+    assert!(list_statement_subjects(&fixture, primary, first.to_bytes()).contains(&statement));
+    assert!(list_statement_subjects(&fixture, sibling, first.to_bytes()).is_empty());
+    assert!(!entity_get_visible(&fixture, sibling, first.to_bytes()));
 }

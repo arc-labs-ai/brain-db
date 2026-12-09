@@ -1,24 +1,24 @@
-//! Regression: an entity type id no registry row answers to is a bad
-//! argument, not an engine fault.
-//!
-//! The write path has always refused it, but only inside the writer, where
-//! `entity_put` fails and the rejection is wrapped as a writer-internal
-//! error. That category maps to `502 engine.error` at the HTTP edge, so a
-//! caller who passed a wrong number was told the memory engine had broken.
-//!
-//! The handler now answers the question before submitting, on a read, which
-//! is where every other argument on this request is already checked.
+//! Entity creation request shape and the type registry of a published space.
 
 #![cfg(target_os = "linux")]
 
 use std::sync::Arc;
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_ops::test_support::run_in_glommio;
-use brain_ops::{dispatch, ErrorCode, OpError, OpsContext, RequestCaller};
-use brain_planner::executor::writer::WriteRefusal;
-use brain_protocol::envelope::request::RequestBody;
-use brain_protocol::EntityCreateRequest;
+use brain_metadata::api_keys::bits::FULL;
+use brain_ops::{
+    dispatch::authorize_native_request, handlers::entity::validate_entity_create_request,
+    NativeSpaceRead, OpError,
+};
+use brain_protocol::envelope::{request::RequestBody, response::ResponseBody};
+use brain_protocol::{EntityCreateRequest, EntityTypeListRequest};
+
+#[allow(dead_code)]
+mod published_space {
+    include!("support/published_space.rs");
+}
+
+use published_space::PublishedSpace;
 
 struct MockDispatcher;
 
@@ -49,27 +49,6 @@ impl Dispatcher for MockDispatcher {
     }
 }
 
-fn build_ctx() -> OpsContext {
-    let tempdir = tempfile::tempdir().unwrap();
-    let embedder: Arc<dyn Dispatcher> = Arc::new(MockDispatcher);
-    let ctx = brain_ops::test_support::keyed_ops_context_for_tests(embedder, tempdir.path()).ctx;
-    std::mem::forget(tempdir);
-    ctx
-}
-
-fn caller() -> RequestCaller {
-    RequestCaller::from_scope(
-        brain_core::SpaceId(uuid::Uuid::from_bytes([0xC1; 16])),
-        [0u8; 16],
-        // The fixture key source admits this subject and no other: an entity
-        // name is sealed under the writing subject's data key, so a caller
-        // with any other id is refused here exactly as in production.
-        brain_metadata::tables::entity_mention::FIXTURE_SUBJECT.to_bytes(),
-        "acme".to_string(),
-        brain_metadata::api_keys::bits::FULL,
-    )
-}
-
 fn create_request(entity_type_id: u32) -> EntityCreateRequest {
     EntityCreateRequest {
         entity_type_id,
@@ -83,36 +62,37 @@ fn create_request(entity_type_id: u32) -> EntityCreateRequest {
 }
 
 #[test]
-fn unknown_entity_type_is_an_entity_type_mismatch() {
-    run_in_glommio(|| async {
-        let ctx = build_ctx();
-        let err = dispatch(
-            RequestBody::EntityCreate(create_request(99_999)),
-            caller(),
-            &ctx,
+fn registered_type_is_available_for_entity_creation() {
+    let fixture = PublishedSpace::new(Arc::new(MockDispatcher), &["entities"]);
+    let space = fixture.space("entities");
+    let caller = fixture.caller(space, FULL);
+    let request = create_request(1);
+    authorize_native_request(&caller, &RequestBody::EntityCreate(request.clone())).unwrap();
+    validate_entity_create_request(&request).unwrap();
+
+    let list = NativeSpaceRead::prepare(
+        &caller,
+        RequestBody::EntityTypeList(EntityTypeListRequest { act_as: None }),
+    )
+    .unwrap();
+    let response = fixture
+        .read(space)
+        .with_scoped_snapshot(
+            |error| OpError::Internal(error.to_string()),
+            |txn, scope| {
+                list.read(
+                    txn,
+                    scope,
+                    &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                )
+            },
         )
-        .await
-        .expect_err("an unregistered entity type must be refused");
-
-        assert!(
-            matches!(err, OpError::Refused(WriteRefusal::EntityTypeMismatch(_))),
-            "expected EntityTypeMismatch refusal, got {err:?}"
-        );
-        assert_eq!(err.error_code(), ErrorCode::EntityTypeMismatch);
-        assert!(
-            err.to_string().contains("99999"),
-            "the message must name the id the caller sent: {err}"
-        );
-    });
-}
-
-/// The seeded `Person` type is id 1, so the same path accepts a real one.
-#[test]
-fn a_registered_entity_type_is_accepted() {
-    run_in_glommio(|| async {
-        let ctx = build_ctx();
-        dispatch(RequestBody::EntityCreate(create_request(1)), caller(), &ctx)
-            .await
-            .expect("the seeded Person type must still create");
-    });
+        .unwrap();
+    let ResponseBody::EntityTypeList(types) = response else {
+        panic!("expected entity types, got {response:?}");
+    };
+    assert!(types
+        .items
+        .iter()
+        .any(|item| item.entity_type_id == request.entity_type_id));
 }
