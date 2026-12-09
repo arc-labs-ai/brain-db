@@ -668,6 +668,48 @@ async fn metrics_emits_space_registry_series() {
         expected.push(format!("{family}_bucket{{shard=\"0\",le=\"+Inf\"}} 0"));
         expected.push(format!("{family}_count{{shard=\"0\"}} 0"));
     }
+    let samples = |name: &str| {
+        body.lines()
+            .filter(|line| line.split(['{', ' ', '\t']).next() == Some(name))
+            .collect::<Vec<_>>()
+    };
+    for family in [
+        "brain_space_eviction_skipped_busy_total",
+        "brain_space_reads_total",
+        "brain_space_read_reopen_total",
+        "brain_space_replay_retired_skipped_total",
+    ] {
+        let header = format!("# TYPE {family} counter");
+        assert!(body.lines().any(|line| line == header), "missing {header}");
+        assert_eq!(samples(family), [format!("{family}{{shard=\"0\"}} 0")]);
+    }
+
+    let histogram = "brain_space_cold_open_seconds";
+    let header = format!("# TYPE {histogram} histogram");
+    assert!(body.lines().any(|line| line == header), "missing {header}");
+    for suffix in ["sum", "count"] {
+        let name = format!("{histogram}_{suffix}");
+        assert_eq!(samples(&name), [format!("{name}{{shard=\"0\"}} 0")]);
+    }
+    let bucket_name = format!("{histogram}_bucket");
+    let bucket_prefix = format!("{bucket_name}{{shard=\"0\",le=\"");
+    let buckets = samples(&bucket_name);
+    let mut infinity_buckets = 0;
+    for line in buckets {
+        let bound = line
+            .strip_prefix(&bucket_prefix)
+            .and_then(|rest| rest.strip_suffix("\"} 0"))
+            .unwrap_or_else(|| panic!("invalid cold-open bucket: {line}"));
+        if bound == "+Inf" {
+            infinity_buckets += 1;
+        } else {
+            assert!(
+                bound.parse::<f64>().is_ok_and(f64::is_finite),
+                "invalid cold-open bucket bound: {line}"
+            );
+        }
+    }
+    assert_eq!(infinity_buckets, 1);
     for line in &expected {
         assert!(
             body.contains(line.as_str()),

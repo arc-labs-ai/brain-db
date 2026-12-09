@@ -52,6 +52,7 @@ use super::custody::{CustodyCache, NamespaceCustody};
 use super::errors::{owner_faulted, space_retiring, unavailable};
 
 pub use hints::{HintObservation, SpaceWorkHints};
+use metrics::ReadAcquisition;
 pub use metrics::{
     RegistryMetrics, RegistryReport, RegistrySample, ReportPhase, RetireOutcome, SlotCensus,
 };
@@ -304,6 +305,8 @@ impl<J: LaneWork> SpaceRegistry<J> {
             .map_err(|error| OpError::Internal(format!("space read capacity: {error}")))?;
         let residency = Residency::new(&bounds)
             .map_err(|error| OpError::Internal(format!("space store budget: {error}")))?;
+        let metrics = Arc::new(RegistryMetrics::default());
+        metrics.record_replay_retired_skipped(source.replay_retired_skipped());
         Ok(Self {
             slots: Mutex::new(HashMap::new()),
             residency: Mutex::new(residency),
@@ -311,7 +314,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
             source,
             bounds,
             read_capacity,
-            metrics: Arc::default(),
+            metrics,
             open_waiters: AtomicUsize::new(0),
             open_ewma_us: AtomicU64::new(0),
             signal: Arc::default(),
@@ -343,7 +346,18 @@ impl<J: LaneWork> SpaceRegistry<J> {
     ) -> Result<Arc<PublishedRead>, OpError> {
         self.resolve(key, deadline)
             .await
-            .map(|(_slot, published)| published)
+            .map(|(_slot, published, _)| published)
+    }
+
+    /// Acquire the published generation for a query or a worker reading its work.
+    pub async fn published_for_read(
+        self: &Arc<Self>,
+        key: SlotKey,
+        deadline: Instant,
+    ) -> Result<Arc<PublishedRead>, OpError> {
+        let (_slot, published, acquisition) = self.resolve(key, deadline).await?;
+        self.metrics.read_acquired(acquisition);
+        Ok(published)
     }
 
     /// Admit `work` to the lane of `key`'s slot, opening the slot first when
@@ -368,7 +382,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
         F: FnMut(Arc<Slot<J>>, J) -> Fut + 'static,
         Fut: Future<Output = ()> + 'static,
     {
-        let (slot, _published) = self.resolve(key, deadline).await?;
+        let (slot, _published, _) = self.resolve(key, deadline).await?;
         let waits_until = deadline.min(Instant::now() + self.bounds.lane_max_wait());
         let (admission, queued) = slot.lane().try_submit(work, class, waits_until)?;
         let wait = LaneWait {
@@ -623,7 +637,8 @@ impl<J: LaneWork> SpaceRegistry<J> {
         self: &Arc<Self>,
         key: SlotKey,
         deadline: Instant,
-    ) -> Result<(Arc<Slot<J>>, Arc<PublishedRead>), OpError> {
+    ) -> Result<(Arc<Slot<J>>, Arc<PublishedRead>, ReadAcquisition), OpError> {
+        let mut acquisition = ReadAcquisition::Warm;
         loop {
             let SlotTurn { slot, turn } = self.turn(key)?;
             match turn {
@@ -632,12 +647,19 @@ impl<J: LaneWork> SpaceRegistry<J> {
                     if fixtures::reopens(self.source.stores(), key, published.identity())
                         && self.withdraw_for_reopen(key, &slot)
                     {
+                        acquisition = ReadAcquisition::Reopened;
                         continue;
                     }
-                    return Ok((slot, published));
+                    return Ok((slot, published, acquisition));
                 }
-                OpenTurn::Open(ticket) => return self.open(key, slot, ticket, deadline).await,
+                OpenTurn::Open(ticket) => {
+                    return self
+                        .open(key, slot, ticket, deadline)
+                        .await
+                        .map(|(slot, published)| (slot, published, ReadAcquisition::Reopened));
+                }
                 OpenTurn::Wait(wait) => {
+                    acquisition = ReadAcquisition::Reopened;
                     drop(slot);
                     self.wait_for_open(wait, deadline).await?;
                 }
@@ -845,6 +867,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// drained, select and charge the generation, evicting to make room,
     /// then open it.
     fn open_blocking(&self, key: SlotKey) -> Result<OpenedSlot, OpenFailure> {
+        let started = Instant::now();
         let _span = tracing::debug_span!(
             "space.slot",
             namespace_id = key.namespace().raw(),
@@ -872,6 +895,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
             Ok(opened) => match residency.mark_resident(key, &attempt) {
                 Ok(()) => {
                     self.metrics.cold_open();
+                    self.metrics.observe_cold_open(started.elapsed());
                     tracing::debug!("space slot opened");
                     Ok(opened)
                 }
@@ -922,7 +946,8 @@ impl<J: LaneWork> SpaceRegistry<J> {
     fn evict_one(&self) -> bool {
         let victims: Vec<Arc<Slot<J>>> = {
             let mut slots = self.slots.lock();
-            let keys = self.residency.lock().victims(1, |key| slots.get(key));
+            let (keys, skipped_busy) = self.residency.lock().victims(1, |key| slots.get(key));
+            self.metrics.eviction_skipped_busy(skipped_busy);
             keys.iter().filter_map(|key| slots.remove(key)).collect()
         };
         let mut evicted = false;

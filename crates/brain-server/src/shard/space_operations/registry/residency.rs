@@ -278,13 +278,14 @@ impl<K: Copy + Eq + Hash> ClockRing<K> {
     /// Up to `wanted` victims, removed from the ring. A busy slot is passed
     /// over; a referenced one loses its mark and is passed over once. A key
     /// `lookup` no longer finds is dropped from the ring. The hand moves at
-    /// most twice around the ring, so a sweep where every slot is busy ends.
-    fn sweep<'m, E, F>(&mut self, wanted: usize, mut lookup: F) -> Vec<K>
+    /// most twice around the ring. Every busy examination is counted.
+    fn sweep<'m, E, F>(&mut self, wanted: usize, mut lookup: F) -> (Vec<K>, u64)
     where
         E: Evictable + 'm,
         F: FnMut(&K) -> Option<&'m Arc<E>>,
     {
         let mut victims = Vec::new();
+        let mut skipped_busy = 0;
         let steps = self.positions.len().saturating_mul(2);
         for _ in 0..steps {
             if victims.len() == wanted || self.index.is_empty() {
@@ -299,13 +300,17 @@ impl<K: Copy + Eq + Hash> ClockRing<K> {
                 self.remove(&key);
                 continue;
             };
-            if !slot.idle() || slot.take_referenced() {
+            if !slot.idle() {
+                skipped_busy += 1;
+                continue;
+            }
+            if slot.take_referenced() {
                 continue;
             }
             self.remove(&key);
             victims.push(key);
         }
-        victims
+        (victims, skipped_busy)
     }
 }
 
@@ -366,8 +371,8 @@ impl<K: Copy + Eq + Hash, D: Drain> Residency<K, D> {
     }
 
     /// Up to `wanted` resident slots to evict, chosen by CLOCK and removed
-    /// from the ring. Busy slots are never chosen.
-    pub fn victims<'m, E, F>(&mut self, wanted: usize, lookup: F) -> Vec<K>
+    /// from the ring, and the number of busy slot examinations.
+    pub fn victims<'m, E, F>(&mut self, wanted: usize, lookup: F) -> (Vec<K>, u64)
     where
         E: Evictable + 'm,
         F: FnMut(&K) -> Option<&'m Arc<E>>,
@@ -637,19 +642,24 @@ mod tests {
             (3, Arc::clone(&idle)),
         ]);
 
-        assert_eq!(ring.sweep(1, |key| map.get(key)), vec![3]);
+        let (victims, skipped_busy) = ring.sweep(1, |key| map.get(key));
+        assert_eq!(victims, vec![3]);
+        assert_eq!(skipped_busy, 1);
         // The referenced slot lost its mark but stayed.
         assert!(!referenced.referenced.load(Ordering::Relaxed));
         assert_eq!(ring.len(), 2);
 
         // Second time round, the slot that was referenced goes; the busy one
         // never does.
-        assert_eq!(ring.sweep(2, |key| map.get(key)), vec![1]);
-        assert_eq!(ring.sweep(1, |key| map.get(key)), Vec::<u8>::new());
+        let (victims, _) = ring.sweep(2, |key| map.get(key));
+        assert_eq!(victims, vec![1]);
+        let (victims, _) = ring.sweep(1, |key| map.get(key));
+        assert!(victims.is_empty());
         assert_eq!(ring.len(), 1);
 
         busy.busy.store(false, Ordering::Relaxed);
-        assert_eq!(ring.sweep(1, |key| map.get(key)), vec![2]);
+        let (victims, _) = ring.sweep(1, |key| map.get(key));
+        assert_eq!(victims, vec![2]);
         assert_eq!(ring.len(), 0);
     }
 
@@ -661,7 +671,7 @@ mod tests {
         // The first revolution clears both marks; then `a` is used again
         // before the hand returns, so `b` is the victim.
         let mut visits = 0;
-        let victims = ring.sweep(1, |key| {
+        let (victims, _) = ring.sweep(1, |key| {
             visits += 1;
             if visits == 3 {
                 a.referenced.store(true, Ordering::Relaxed);
@@ -678,12 +688,13 @@ mod tests {
             let slots: Vec<_> = (0..size).map(|k| (k, FakeSlot::new(true, true))).collect();
             let (mut ring, map) = ring(&slots);
             let visits = Cell::new(0usize);
-            let victims = ring.sweep(1, |key| {
+            let (victims, skipped_busy) = ring.sweep(1, |key| {
                 visits.set(visits.get() + 1);
                 map.get(key)
             });
             assert!(victims.is_empty());
             assert_eq!(visits.get(), 2 * usize::from(size));
+            assert_eq!(skipped_busy, 2 * u64::from(size));
         }
     }
 
@@ -699,7 +710,8 @@ mod tests {
         map.insert(3, FakeSlot::new(false, true));
         assert_eq!(ring.positions.len(), 2);
         map.remove(&2);
-        assert!(ring.sweep(1, |key| map.get(key)).is_empty());
+        let (victims, _) = ring.sweep(1, |key| map.get(key));
+        assert!(victims.is_empty());
         assert_eq!(ring.len(), 1);
     }
 
@@ -939,7 +951,8 @@ mod tests {
         let map: HashMap<u8, Arc<SpaceSlot<TestKind>>> = [(1, faulted), (2, closing), (3, idle)]
             .into_iter()
             .collect();
-        assert_eq!(residency.victims(3, |key| map.get(key)), vec![3]);
+        let (victims, _) = residency.victims(3, |key| map.get(key));
+        assert_eq!(victims, vec![3]);
         assert_eq!(residency.resident(), 2);
     }
 }

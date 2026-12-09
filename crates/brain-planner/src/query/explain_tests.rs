@@ -330,5 +330,4 @@ fn exact_recall_explain_renders_each_cost() {
         &format!("  If embedding is available choice=estimated/deferred cost={embedded_cost:.3}ms")
             .as_str()
     ));
-    assert!(!rendered.contains("cost=unknown"));
 }

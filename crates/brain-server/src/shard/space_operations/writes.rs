@@ -801,7 +801,7 @@ pub fn finish(
     pending: PendingWrite,
     outcome: Result<Lsn, WalSinkError>,
 ) -> Finished {
-    match pending {
+    let finished = match pending {
         PendingWrite::Encode(pending, reply) => {
             let (effect, result) = pending.finish(ctx, outcome);
             Finished {
@@ -926,7 +926,24 @@ pub fn finish(
                 answer: Answer(Reply::Consolidation(reply, result)),
             }
         }
+    };
+    if let Effect::Applied { lexical, .. } = &finished.effect {
+        for change in lexical {
+            if let LexicalChange::MemoryForgotten { id, .. } = change {
+                if let Err(error) = ctx
+                    .vectors()
+                    .forget_committed_memories(ctx.identity(), std::slice::from_ref(id))
+                {
+                    tracing::warn!(
+                        %error,
+                        memory_id = %format_args!("{:032x}", id.raw()),
+                        "committed memory vector removal failed"
+                    );
+                }
+            }
+        }
     }
+    finished
 }
 
 fn attach<T, P>(

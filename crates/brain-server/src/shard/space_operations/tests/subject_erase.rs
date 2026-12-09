@@ -7,7 +7,8 @@ use brain_core::VECTOR_DIM;
 use brain_metadata::legal_hold::{legal_hold_set, HoldScope};
 use brain_metadata::tables::entity_mention::{SubjectDataKeys, SubjectKeyState};
 use brain_metadata::{work_pending_list, RowScope, SpaceWork};
-use brain_planner::executor::WarmState;
+use brain_planner::executor::{with_vector_snapshot, SpaceVectorsError, WarmState};
+use brain_protocol::{ForgetMode, ForgetRequest, RequestBody, ResponseBody};
 use brain_storage::wal::payload::{SpaceSubjectErasePayload, MAX_SPACE_SUBJECT_ERASE_LIMIT};
 use brain_workers::workers::space_entity_index::EntityVector;
 use brain_workers::workers::SpaceDerivationPortError;
@@ -271,6 +272,107 @@ fn subject_erase_refuses_the_knowledge_base_and_answers_an_unheld_space_not_foun
             .unwrap();
         assert_eq!(absent, SpaceSubjectEraseOutcome::NotFound);
         assert!(drain.try_recv().is_err());
+        owner.close().await;
+    });
+}
+
+#[test]
+fn warm_memory_index_drops_forgotten_and_erased_rows() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let first = fixture.first;
+        encode_as(&fixture, &owner, &drain, first, Some(ALICE), 1, 1).await;
+        encode_as(&fixture, &owner, &drain, first, Some(BOB), 2, 2).await;
+
+        let unindexed = fixture.memory(3);
+        let request = RequestId::from([3; 16]);
+        let tenant = fixture.caller(first, None);
+        let write = Write::single(
+            WriteId::from_request(request, first.space()),
+            first.space(),
+            Phase::UpsertMemory {
+                id: unindexed,
+                text: TEXT.into(),
+                vector: Box::new([0.0; VECTOR_DIM]),
+                kind: MemoryKind::Episodic,
+                salience: Salience::default(),
+                session_id: SessionId::DEFAULT,
+                subject: MemorySubject::for_scope(fixture.namespace, first.space(), None).unwrap(),
+                tier: tenant.trust_tier(),
+                created_at_unix_nanos: 100,
+                occurred_at_unix_nanos: None,
+                arena_slot: 3,
+                embedding_model_fp: [1; 16],
+                content_hash: None,
+                deduplicate: false,
+            },
+        )
+        .with_namespace(fixture.namespace)
+        .with_request_hash([3; 32]);
+        let intent =
+            SpaceEncodeIntent::new(first, fixture.stores.catalog(), request, write).unwrap();
+        let encode = glommio::spawn_local(owner.clone().persist_encode(tenant, intent));
+        let message = drain.recv_async().await.unwrap();
+        expect_payload(&message, first);
+        deliver(message, &owner, Lsn(3));
+        encode.await.unwrap();
+
+        let key = SlotKey::new(fixture.namespace, first.space()).unwrap();
+        let published = owner.published(key, None).await.unwrap();
+        let read = published.read().unwrap();
+        let vectors = Arc::clone(published.vectors());
+        drop(published);
+        let span = tracing::Span::current();
+        let warming = Arc::clone(&vectors);
+        glommio::executor()
+            .spawn_blocking(move || {
+                span.in_scope(|| {
+                    with_vector_snapshot(read.records(), read.keys(), |snapshot| {
+                        warming.warm_memories(snapshot)?;
+                        Ok::<_, SpaceVectorsError>(())
+                    })
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(vectors.memory_state(), WarmState::Warm { rows: 2 });
+
+        for (memory, subject, lsn) in [(fixture.memory(1), Some(ALICE), 4), (unindexed, None, 5)] {
+            let caller = RequestCaller::from_scope(
+                first.space(),
+                [7; 16],
+                [8; 16],
+                NAMESPACE.into(),
+                brain_metadata::api_keys::bits::FULL,
+            )
+            .delegated(subject);
+            let body = RequestBody::Forget(ForgetRequest {
+                memory_id: memory.raw(),
+                mode: ForgetMode::Soft,
+                request_id: [lsn as u8; 16],
+                txn_id: None,
+                act_as: None,
+            });
+            let operation = brain_ops::NativeSingleOperation::prepare(&caller, body).unwrap();
+            let forget = glommio::spawn_local(owner.clone().single_operation(caller, operation));
+            let message = drain.recv_async().await.unwrap();
+            let [record] = message.records.as_slice() else {
+                panic!("a FORGET appends one WAL record");
+            };
+            assert_eq!(record.kind, WalRecordKind::SpaceTransaction);
+            deliver(message, &owner, Lsn(lsn));
+            let ResponseBody::Forget(response) = forget.await.unwrap() else {
+                panic!("a FORGET answers with its receipt");
+            };
+            assert_eq!(response.memory_id, memory.raw());
+            assert!(!response.was_already_forgotten);
+            assert_eq!(vectors.memory_state(), WarmState::Warm { rows: 1 });
+        }
+
+        let erasure = erase(&fixture, &owner, &drain, first, BOB, 6).await;
+        assert_eq!(erasure.memories(), 1);
+        assert_eq!(vectors.memory_state(), WarmState::Warm { rows: 0 });
         owner.close().await;
     });
 }
