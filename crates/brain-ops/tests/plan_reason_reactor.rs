@@ -7,7 +7,7 @@ use std::{
     pin::Pin,
     rc::Rc,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     task::{Context, Poll, Waker},
@@ -17,6 +17,7 @@ use std::{
 use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
 use brain_index::SemanticError;
 use brain_ops::{
+    embed_credential::{TenantEmbedderResolutionError, TenantEmbedderResolver},
     handlers::{plan::handle_plan, reason::handle_reason},
     test_support::run_in_glommio,
     OpError,
@@ -33,9 +34,23 @@ use brain_protocol::envelope::response::{
 use tracing::Instrument;
 
 mod plan_reason_space {
+    use super::FixtureCredential;
+
     include!("support/plan_reason_space.rs");
 
     impl PlanReasonSpace {
+        pub fn context_with_provider(&self, provider: Option<Arc<dyn Dispatcher>>) -> OpsContext {
+            let space = self.semantic.read.identity().space().into();
+            self.context()
+                .clone()
+                .with_named_caller_namespace(self.semantic.namespace, NAMESPACE_NAME)
+                .with_tenant_embedder_resolver(Some(Arc::new(FixtureCredential {
+                    namespace: NAMESPACE_NAME,
+                    space,
+                    provider,
+                })))
+        }
+
         pub async fn assert_resident_recall(&self) {
             use brain_ops::{handlers::recall::ResidentRecall, RequestCaller};
             use brain_planner::executor::QueryDeadline;
@@ -680,4 +695,118 @@ fn text_plan_cpu_embed_runs_off_the_reactor() {
         );
         assert_eq!(plan_status(outcome), Some(WirePlanStatus::NoPathFound));
     })
+}
+
+struct FixtureCredential {
+    namespace: &'static str,
+    space: [u8; 16],
+    provider: Option<Arc<dyn Dispatcher>>,
+}
+
+impl std::fmt::Debug for FixtureCredential {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FixtureCredential")
+            .finish_non_exhaustive()
+    }
+}
+
+impl TenantEmbedderResolver for FixtureCredential {
+    fn embedder_for(
+        &self,
+        namespace: &str,
+        space: [u8; 16],
+    ) -> Result<Option<Arc<dyn Dispatcher>>, TenantEmbedderResolutionError> {
+        assert_eq!(namespace, self.namespace);
+        assert_eq!(space, self.space);
+        Ok(self.provider.clone())
+    }
+}
+
+struct CountingDispatcher {
+    identity: u8,
+    cues: AtomicUsize,
+}
+
+impl CountingDispatcher {
+    fn new(identity: u8) -> Self {
+        Self {
+            identity,
+            cues: AtomicUsize::new(0),
+        }
+    }
+
+    fn cues(&self) -> usize {
+        self.cues.load(Ordering::Relaxed)
+    }
+}
+
+impl Dispatcher for CountingDispatcher {
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async {
+            self.cues.fetch_add(1, Ordering::Relaxed);
+            Ok(VECTOR)
+        })
+    }
+
+    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async move {
+            self.cues.fetch_add(texts.len(), Ordering::Relaxed);
+            Ok(vec![VECTOR; texts.len()])
+        })
+    }
+
+    fn query_prefix(&self) -> &str {
+        ""
+    }
+
+    fn occupies_calling_thread(&self) -> bool {
+        false
+    }
+
+    fn fingerprint(&self) -> [u8; 16] {
+        [self.identity; 16]
+    }
+}
+
+#[test]
+fn path_and_reason_use_namespace_credentials() {
+    run_in_glommio(|| async {
+        for registered in [true, false] {
+            let operator = Arc::new(CountingDispatcher::new(1));
+            let tenant = Arc::new(CountingDispatcher::new(2));
+            let fixture = PlanReasonSpace::new(operator.clone());
+            let provider = registered.then(|| tenant.clone() as Arc<dyn Dispatcher>);
+            let ctx = fixture.context_with_provider(provider);
+            let counts = || (tenant.cues(), operator.cues());
+
+            let plan = handle_plan(text_plan(ROOMY_WALL_MS), &ctx).await.unwrap();
+            assert_eq!(plan_status(plan), Some(WirePlanStatus::NoPathFound));
+            assert_eq!(counts(), if registered { (2, 0) } else { (0, 2) });
+            let path_searches = fixture.searches();
+            assert!(path_searches > 0);
+
+            let reason = handle_reason(text_reason(ROOMY_WALL_MS), &ctx)
+                .await
+                .unwrap();
+            assert!(reason
+                .iter()
+                .flat_map(|frame| &frame.inferences)
+                .all(|inference| {
+                    inference.supporting_memories.is_empty()
+                        && inference.contradicting_memories.is_empty()
+                }));
+            assert_eq!(reason_status(reason), Some(WireReasonStatus::Complete));
+            assert_eq!(counts(), if registered { (3, 0) } else { (0, 3) });
+            assert!(fixture.searches() > path_searches);
+            assert_eq!(
+                ctx.executor
+                    .semantic_retriever()
+                    .unwrap()
+                    .vector_for(fixture.control())
+                    .unwrap(),
+                None
+            );
+        }
+    });
 }
