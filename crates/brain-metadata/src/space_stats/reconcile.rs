@@ -10,7 +10,7 @@ use redb::{ReadableTable, WriteTransaction};
 
 use super::header::{SpaceStatsError, StatsBudget};
 use super::image::StatsImage;
-use super::store::{purge_space_stats, record_transition, scope_rows, SPACE_STATS_TABLE};
+use super::store::{apply_delta, purge_space_stats, scope_rows, SPACE_STATS_TABLE};
 use crate::db::MetadataDb;
 use crate::tables::memory::{MEMORIES_BY_SCOPE_TABLE, MEMORIES_TABLE};
 use crate::tables::scope::RowScope;
@@ -36,24 +36,38 @@ pub fn reconcile_space_stats(
     scope: RowScope,
 ) -> Result<StatsReconcile, SpaceStatsError> {
     let stored = digest(wtxn, scope)?;
-    purge_space_stats(wtxn, scope)?;
-    {
-        let members = wtxn.open_table(MEMORIES_BY_SCOPE_TABLE)?;
-        let rows = wtxn.open_table(MEMORIES_TABLE)?;
-        let (ns, space) = (scope.namespace_id, scope.space_id_bytes);
-        for entry in members.range((ns, space, [0u8; 16])..=(ns, space, [0xFF; 16]))? {
-            let (key, _) = entry?;
-            let memory = key.value().2;
-            if let Some(row) = rows.get(memory)? {
-                record_transition(wtxn, budget, None, Some(StatsImage::of(&row.value())))?;
-            }
-        }
-    }
+    rebuild_space_stats(wtxn, budget, scope)?;
     Ok(if digest(wtxn, scope)? == stored {
         StatsReconcile::Exact
     } else {
         StatsReconcile::Rebuilt
     })
+}
+
+/// Replace one space's index with a recount of the memory rows `wtxn` sees,
+/// whatever the stored index holds. Costs one read of every memory row the
+/// space holds. The caller must not hold the memory or membership tables
+/// open across the call.
+pub fn rebuild_space_stats(
+    wtxn: &WriteTransaction,
+    budget: &StatsBudget,
+    scope: RowScope,
+) -> Result<(), SpaceStatsError> {
+    purge_space_stats(wtxn, scope)?;
+    let members = wtxn.open_table(MEMORIES_BY_SCOPE_TABLE)?;
+    let rows = wtxn.open_table(MEMORIES_TABLE)?;
+    let (ns, space) = (scope.namespace_id, scope.space_id_bytes);
+    for entry in members.range((ns, space, [0u8; 16])..=(ns, space, [0xFF; 16]))? {
+        let (key, _) = entry?;
+        let memory = key.value().2;
+        if let Some(row) = rows.get(memory)? {
+            let image = StatsImage::of(&row.value());
+            if let Some(delta) = StatsImage::diff(None, Some(&image))? {
+                apply_delta(wtxn, budget, &delta)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A digest of every index row of one space, in key order.
@@ -105,7 +119,9 @@ mod tests {
 
     use super::*;
     use crate::space_stats::fixtures::{row, NAMESPACE, SPACE};
-    use crate::space_stats::{RedbSpaceStats, StatsAnswer, StatsDimension, StatsProvider};
+    use crate::space_stats::{
+        record_transition, RedbSpaceStats, StatsAnswer, StatsDimension, StatsProvider,
+    };
     use crate::tables::memory::{memory_scope_index_put, MemoryMetadata};
 
     const DAY: u64 = 86_400 * 1_000_000_000;
@@ -230,6 +246,55 @@ mod tests {
         assert_eq!(reconcile(&db), StatsReconcile::Rebuilt);
         assert_eq!(reconcile(&db), StatsReconcile::Exact);
         assert_eq!(kind_members(&db, 0), [1, 80_000]);
+    }
+
+    /// Overwrite one stored index row of the fixture space.
+    fn overwrite(db: &Database, key: super::super::store::StatsKey, bytes: &[u8]) {
+        let wtxn = db.begin_write().unwrap();
+        wtxn.open_table(SPACE_STATS_TABLE)
+            .unwrap()
+            .insert(&key, bytes)
+            .unwrap();
+        wtxn.commit().unwrap();
+    }
+
+    /// A damaged header, cardinality or container row never refuses a row
+    /// write: the write rebuilds the space's index from its rows in its own
+    /// transaction, and the index then equals a recount.
+    #[test]
+    fn corrupt_index_rows_are_rebuilt_by_the_next_write() {
+        use super::super::store::{cardinality_key, container_key, header_key};
+        let damage: [(&str, super::super::store::StatsKey, &[u8]); 3] = [
+            ("header", header_key(scope()), &[1, 2, 3]),
+            (
+                "cardinality",
+                cardinality_key(scope(), StatsDimension::Kind(0)),
+                &[9; 3],
+            ),
+            (
+                "container",
+                container_key(scope(), StatsDimension::Kind(0), 0),
+                &[0xFF; 12],
+            ),
+        ];
+        for (name, key, bytes) in damage {
+            let db = database();
+            write_rows(&db, &rows(), true);
+            overwrite(&db, key, bytes);
+
+            let next = row(5, 0, 9, 3 * DAY, true);
+            write_rows(&db, std::slice::from_ref(&next), true);
+            assert_eq!(kind_members(&db, 0), [1, 5, 80_000], "{name}");
+
+            let wtxn = db.begin_write().unwrap();
+            let outcome = reconcile_space_stats(&wtxn, &StatsBudget::PER_SPACE, scope()).unwrap();
+            wtxn.abort().unwrap();
+            assert_eq!(
+                outcome,
+                StatsReconcile::Exact,
+                "{name}: index equals a recount"
+            );
+        }
     }
 
     #[test]

@@ -35,6 +35,18 @@ pub enum SpaceStatsError {
     IdentityChanged(#[from] super::image::IdentityChanged),
 }
 
+impl SpaceStatsError {
+    /// Whether a stored index row is damaged. The index is derived from the
+    /// memory rows, so such a failure is repaired by a rebuild.
+    #[must_use]
+    pub const fn is_corrupt_index(&self) -> bool {
+        matches!(
+            self,
+            Self::CorruptHeader | Self::CorruptCardinality | Self::CorruptBitmap(_)
+        )
+    }
+}
+
 impl From<SpaceStatsError> for brain_storage::recovery::MetadataSinkError {
     /// A redb failure may succeed on retry; a corrupt index or a row that
     /// changed identity will not.

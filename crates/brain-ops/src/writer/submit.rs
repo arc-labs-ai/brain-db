@@ -1616,6 +1616,7 @@ fn map_apply_err(e: ApplyError) -> WriterError {
         ApplyError::Refused(refusal) => WriterError::Refused(refusal),
         ApplyError::InvalidRequest(s) => WriterError::InvalidRequest(s),
         ApplyError::Metadata(s) => WriterError::Internal(format!("metadata: {s}")),
+        ApplyError::SpaceStats(e) => WriterError::Internal(format!("space stats: {e}")),
         ApplyError::PhaseMisShape(s) => WriterError::Internal(format!("phase mis-shape: {s}")),
     }
 }

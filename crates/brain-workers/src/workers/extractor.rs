@@ -3493,7 +3493,9 @@ fn memory_scope_and_session(
 /// record — like decayed salience, the kind is re-derivable by re-running
 /// extraction, so it is not a WAL-durable acknowledged mutation — and IN PLACE,
 /// so the `MemoryId` slot-version is unchanged and no HNSW touch is needed (kind
-/// isn't indexed). No-op guarded: writes only when the kind actually changes.
+/// isn't in the vector index). The space's stats index moves the slot between
+/// its kind bitmaps in the same transaction, and a stats refusal leaves the
+/// row unchanged. No-op guarded: writes only when the kind actually changes.
 ///
 /// Durability note: unlike decay (which re-runs every cycle and self-heals a
 /// missed write), this runs once after extraction. A crash in the window between
@@ -3502,6 +3504,7 @@ fn memory_scope_and_session(
 /// derived classification (kind drives decay half-life and display, not answer
 /// correctness).
 fn writeback_memory_kind(store: &MetadataStore, memory_id: MemoryId) {
+    use brain_metadata::space_stats::{record_transition, StatsBudget, StatsImage};
     use brain_metadata::tables::memory::MEMORIES_TABLE;
     use brain_metadata::tables::statement::{STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE};
 
@@ -3551,7 +3554,7 @@ fn writeback_memory_kind(store: &MetadataStore, memory_id: MemoryId) {
     let Ok(wtxn) = metadata.write_txn() else {
         return;
     };
-    {
+    let (before, after) = {
         let Ok(mut table) = wtxn.open_table(MEMORIES_TABLE) else {
             return;
         };
@@ -3561,10 +3564,25 @@ fn writeback_memory_kind(store: &MetadataStore, memory_id: MemoryId) {
         if meta.kind().ok() == Some(new_kind) {
             return;
         }
+        let before = StatsImage::of(&meta);
         meta.kind = new_kind as u8;
+        let after = StatsImage::of(&meta);
         if table.insert(&mid, meta).is_err() {
             return;
         }
+        (before, after)
+    };
+    // The space's kind bitmaps move with the row, in its transaction; a
+    // refusal leaves both as they were.
+    if let Err(error) = record_transition(&wtxn, &StatsBudget::PER_SPACE, Some(before), Some(after))
+    {
+        tracing::warn!(
+            target: "brain_workers::extractor",
+            namespace = scope.namespace_id,
+            error = %error,
+            "memory kind writeback refused by the space stats index",
+        );
+        return;
     }
     let _ = wtxn.commit();
 }
@@ -9143,6 +9161,76 @@ fn classify_apply_failures(
 mod tests {
     use std::rc::Rc;
     use std::time::Duration;
+
+    /// The kind writeback moves the memory's slot from its old kind bitmap to
+    /// its new one in the row's own transaction, so the space's stats equal a
+    /// recount of its rows afterwards.
+    #[test]
+    fn kind_writeback_moves_the_slot_between_kind_bitmaps() {
+        use brain_metadata::space_stats::{
+            reconcile_space_stats, record_transition, RedbSpaceStats, StatsAnswer, StatsBudget,
+            StatsDimension, StatsImage, StatsProvider, StatsReconcile,
+        };
+        use brain_metadata::tables::memory::{
+            memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = brain_metadata::MetadataDb::open(dir.path().join("m.redb")).unwrap();
+        let scope = brain_metadata::RowScope::from_bytes(3, [5; 16]);
+        let id = brain_core::MemoryId::pack(3, 11, 1);
+        let row = MemoryMetadata::new_active(
+            id,
+            brain_core::NamespaceId::from(3),
+            brain_core::SpaceId::from([5; 16]),
+            brain_core::SessionId(4),
+            id.slot(),
+            id.version(),
+            None,
+            brain_core::TrustTier::Observed,
+            brain_core::MemoryKind::Episodic,
+            [0u8; 16],
+            0.5,
+            5,
+            1_000,
+        );
+        {
+            let wtxn = db.write_txn().unwrap();
+            wtxn.open_table(MEMORIES_TABLE)
+                .unwrap()
+                .insert(&id.to_be_bytes(), &row)
+                .unwrap();
+            memory_scope_index_put(&wtxn, 3, [5; 16], id.to_be_bytes()).unwrap();
+            record_transition(
+                &wtxn,
+                &StatsBudget::PER_SPACE,
+                None,
+                Some(StatsImage::of(&row)),
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        }
+        let store: super::MetadataStore = std::sync::Arc::new(db);
+
+        // No statement names the memory as evidence, so it is reclassified
+        // from the Episodic default to Semantic.
+        super::writeback_memory_kind(&store, id);
+
+        let kind_members = |kind: u8| {
+            let rtxn = store.read_txn().unwrap();
+            RedbSpaceStats::new(&rtxn, scope)
+                .cardinality(StatsDimension::Kind(kind))
+                .unwrap()
+        };
+        assert_eq!(kind_members(0), StatsAnswer::Exact(0));
+        assert_eq!(kind_members(1), StatsAnswer::Exact(1));
+        let wtxn = store.write_txn().unwrap();
+        assert_eq!(
+            reconcile_space_stats(&wtxn, &StatsBudget::PER_SPACE, scope).unwrap(),
+            StatsReconcile::Exact,
+            "the stats equal a recount of the rows"
+        );
+        wtxn.abort().unwrap();
+    }
 
     /// The fail-open audit, extractor.
     ///

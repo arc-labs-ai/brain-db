@@ -17,7 +17,7 @@ use redb::{ReadableTable, Table, TableDefinition, WriteTransaction};
 use roaring::RoaringBitmap;
 
 use super::header::{SpaceStatsError, SpaceStatsHeader, StatsBudget, HEADER_LEN};
-use super::image::{StatsDimension, StatsFacet, StatsImage};
+use super::image::{StatsDelta, StatsDimension, StatsFacet, StatsImage};
 use crate::tables::scope::RowScope;
 
 pub type StatsKey = (u32, [u8; 16], u8, u64, u32);
@@ -123,6 +123,11 @@ pub fn decode_cardinality(bytes: Option<&[u8]>) -> Result<u64, SpaceStatsError> 
 /// (`None` when the transaction creates it); `after` the image of the row as
 /// written (`None` when the transaction deletes it). A change that leaves
 /// every facet as it was writes nothing.
+///
+/// A space whose stored index is corrupt (header, cardinality or container)
+/// is rebuilt from its memory rows inside `wtxn` and the change is applied to
+/// the rebuilt index, so a damaged index never refuses a row write. The
+/// caller must not hold the memory or membership tables open across the call.
 pub fn record_transition(
     wtxn: &WriteTransaction,
     budget: &StatsBudget,
@@ -132,6 +137,28 @@ pub fn record_transition(
     let Some(delta) = StatsImage::diff(before.as_ref(), after.as_ref())? else {
         return Ok(());
     };
+    match apply_delta(wtxn, budget, &delta) {
+        Err(error) if error.is_corrupt_index() => {
+            tracing::warn!(
+                target: "brain_metadata::space_stats",
+                namespace = delta.scope.namespace_id,
+                space = %uuid::Uuid::from_bytes(delta.scope.space_id_bytes),
+                cause = %error,
+                "space stats rebuilt from memory rows",
+            );
+            super::reconcile::rebuild_space_stats(wtxn, budget, delta.scope)?;
+            apply_delta(wtxn, budget, &delta)
+        }
+        applied => applied,
+    }
+}
+
+/// Apply one row change's point updates, refusing on a corrupt stored row.
+pub fn apply_delta(
+    wtxn: &WriteTransaction,
+    budget: &StatsBudget,
+    delta: &StatsDelta,
+) -> Result<(), SpaceStatsError> {
     let mut store = StatsStore::open(wtxn, delta.scope)?;
     if let Some((slot, entries)) = delta.removed {
         for dimension in entries.iter() {
@@ -156,11 +183,19 @@ pub fn purge_space_stats(wtxn: &WriteTransaction, scope: RowScope) -> Result<(),
     Ok(())
 }
 
+/// Serialized bytes of the largest array or bitset container one slot range
+/// can hold: the portable format's 8-byte cookie and size, one 4-byte
+/// descriptive header, one 4-byte offset and a full 8 KiB bitset.
+pub const CONTAINER_VALUE_BYTES: usize = 8 + 4 + 4 + 8 * 1024;
+
 /// The index of one space, open for point updates in one write transaction.
 struct StatsStore<'txn> {
     scope: RowScope,
+    stored_header: SpaceStatsHeader,
     header: SpaceStatsHeader,
     table: Table<'txn, StatsKey, &'static [u8]>,
+    /// Serialization scratch for every container this store writes, sized
+    /// once for the largest container.
     buffer: Vec<u8>,
 }
 
@@ -173,9 +208,10 @@ impl<'txn> StatsStore<'txn> {
         };
         Ok(Self {
             scope,
+            stored_header: header,
             header,
             table,
-            buffer: Vec::new(),
+            buffer: Vec::with_capacity(CONTAINER_VALUE_BYTES),
         })
     }
 
@@ -284,6 +320,9 @@ impl<'txn> StatsStore<'txn> {
     }
 
     fn finish(mut self) -> Result<(), SpaceStatsError> {
+        if self.header == self.stored_header {
+            return Ok(());
+        }
         let key = header_key(self.scope);
         if self.header.is_empty() {
             self.table.remove(&key)?;
@@ -506,7 +545,7 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_header_refuses_the_write() {
+    fn corrupt_header_does_not_refuse_the_write() {
         let db = database();
         {
             let wtxn = db.begin_write().unwrap();
@@ -518,13 +557,19 @@ mod tests {
                 .unwrap();
             wtxn.commit().unwrap();
         }
-        let wtxn = db.begin_write().unwrap();
-        let refused = record_transition(
-            &wtxn,
-            &StatsBudget::PER_SPACE,
-            None,
-            Some(StatsImage::of(&row(5, 1, 9, DAY, true))),
-        );
-        assert!(matches!(refused, Err(SpaceStatsError::CorruptHeader)));
+        let live = row(5, 1, 9, DAY, true);
+        {
+            let wtxn = db.begin_write().unwrap();
+            let delta = StatsImage::diff(None, Some(&StatsImage::of(&live)))
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                apply_delta(&wtxn, &StatsBudget::PER_SPACE, &delta),
+                Err(SpaceStatsError::CorruptHeader)
+            ));
+        }
+        apply(&db, &StatsBudget::PER_SPACE, None, Some(&live));
+        assert_eq!(members(&db, scope(), StatsDimension::Kind(1)), 1);
+        assert_eq!(header(&db, scope()).bitmap_bytes(), container_bytes(&db));
     }
 }

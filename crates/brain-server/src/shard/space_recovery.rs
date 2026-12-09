@@ -3832,6 +3832,45 @@ mod tests {
         drop(pin);
     }
 
+    /// A pending repair whose committed rows lost their stats rows rebuilds
+    /// the index from the rows before the space serves.
+    #[tokio::test]
+    async fn pending_repair_rebuilds_lost_space_stats() {
+        use brain_metadata::space_stats::{
+            purge_space_stats, RedbSpaceStats, StatsAnswer, StatsDimension, StatsProvider,
+        };
+        let fixture = Fixture::new();
+        let transaction = encode_only_transaction(&fixture);
+        fixture.write_wal(vec![preceding_abort(), transaction.wal_record()]);
+        let (db, pin, _) = seed_transaction(&fixture, &transaction);
+        let scope = RowScope::new(fixture.namespace, pin.identity().space());
+        let kind = |db: &MetadataDb| {
+            let read = db.read_txn().unwrap();
+            RedbSpaceStats::new(&read, scope)
+                .cardinality(StatsDimension::Kind(0))
+                .unwrap()
+        };
+        assert_eq!(kind(&db), StatsAnswer::Exact(1));
+        let write = db.write_txn().unwrap();
+        purge_space_stats(&write, scope).unwrap();
+        write.commit().unwrap();
+        assert_eq!(kind(&db), StatsAnswer::Exact(0));
+        drop((db, pin));
+        record_intent(&fixture, Lsn(2));
+        kill_with_open_records(&fixture, None);
+        assert_pending_transaction_resolved(&fixture, 1).await;
+
+        let (selected, _, _) =
+            select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+        let (db, pin) = selected.open_clean_pinned(CACHE).unwrap();
+        assert_eq!(
+            kind(&db),
+            StatsAnswer::Exact(1),
+            "the repair rebuilt the index"
+        );
+        drop((db, pin));
+    }
+
     #[tokio::test]
     async fn pending_repair_forget_only_transaction_accepts_exact_effect_without_payload_key() {
         let fixture = Fixture::new();

@@ -1,5 +1,6 @@
 //! Resident memory fixtures shared by metadata unit and integration tests.
 
+use crate::space_stats::{record_transition, SpaceStatsError, StatsBudget, StatsImage};
 use crate::tables::memory::{
     memory_scope_index_put, MemoryMetadata, MemoryScopeIndexError, MEMORIES_TABLE,
 };
@@ -15,6 +16,8 @@ pub enum ResidentMemoryError {
     Storage(#[from] redb::StorageError),
     #[error(transparent)]
     ScopeIndex(#[from] MemoryScopeIndexError),
+    #[error(transparent)]
+    Stats(#[from] SpaceStatsError),
     #[error("memory {id:?} is resident in {resident:?}, requested {requested:?}")]
     ScopeMismatch {
         id: MemoryId,
@@ -23,7 +26,8 @@ pub enum ResidentMemoryError {
     },
 }
 
-/// Establish a memory row and its scope membership in the caller's transaction.
+/// Establish a memory row, its space stats and its scope membership in the
+/// caller's transaction.
 /// Repeated citations preserve the resident row; another scope is refused.
 pub fn write_memory(
     wtxn: &WriteTransaction,
@@ -58,7 +62,10 @@ pub fn write_memory(
                 0,
                 1_700_000_000_000_000_000,
             );
+            let image = StatsImage::of(&row);
             memories.insert(&id.to_be_bytes(), row)?;
+            drop(memories);
+            record_transition(wtxn, &StatsBudget::PER_SPACE, None, Some(image))?;
         }
     }
     memory_scope_index_put(
