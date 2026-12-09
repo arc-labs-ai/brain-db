@@ -1,15 +1,9 @@
-//! A text PLAN or REASON whose cue embed is parked leaves the shard reactor
-//! free: a sibling task on the same executor keeps running, glommio timers keep
-//! firing, and the wall budget bounds the embed.
-//!
-//! The network-style embedder parks on a gate. The sibling task opens it once
-//! it has seen the embed polled and unfinished. A std thread opens it after
-//! `FALLBACK` whatever happens, so an embed that parks the whole thread ends
-//! in a failed assertion rather than a hung test.
+//! Resident RECALL stays responsive while a PLAN or REASON cue waits for its
+//! provider. Cancellation and deadlines release the provider wait.
 
 use std::{
     cell::Cell,
-    future::Future,
+    future::{poll_fn, Future},
     pin::Pin,
     rc::Rc,
     sync::{
@@ -20,12 +14,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use brain_embed::{Dispatcher, VECTOR_DIM};
+use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
 use brain_index::SemanticError;
 use brain_ops::{
     handlers::{plan::handle_plan, reason::handle_reason},
     test_support::run_in_glommio,
+    OpError,
 };
+use brain_planner::ExecError;
 use brain_protocol::envelope::request::{
     ObservationInput, PlanBudget, PlanRequest, PlanState, ReasonRequest,
 };
@@ -34,16 +30,82 @@ use brain_protocol::envelope::response::{
     ReasonStatus as WireReasonStatus,
 };
 
-#[path = "support/plan_reason_space.rs"]
-mod plan_reason_space;
+use tracing::Instrument;
+
+mod plan_reason_space {
+    include!("support/plan_reason_space.rs");
+
+    impl PlanReasonSpace {
+        pub async fn assert_resident_recall(&self) {
+            use brain_ops::{handlers::recall::ResidentRecall, RequestCaller};
+            use brain_planner::executor::QueryDeadline;
+            use brain_protocol::RecallRequest;
+            use std::time::{Duration, Instant};
+            use tracing::Span;
+
+            let resident = self.semantic.read.clone();
+            let caller = RequestCaller::from_scope(
+                resident.identity().space(),
+                [0; 16],
+                [1; 16],
+                NAMESPACE_NAME.into(),
+                0,
+            );
+            let request = RecallRequest {
+                scope: Default::default(),
+                trace: false,
+                cue_text: CUE.into(),
+                subject_name: String::new(),
+                max_results: 4,
+                confidence_threshold: 0.0,
+                session_filter: None,
+                age_bound_unix_nanos: None,
+                as_of_record_time_unix_nanos: None,
+                kind_filter: None,
+                salience_floor: 0.0,
+                include_edges: false,
+                include_graph: false,
+                include_text: true,
+                request_id: None,
+                txn_id: None,
+                act_as: None,
+                want: None,
+                resolved_cell: None,
+                claims_cursor: Vec::new(),
+            };
+            let recall = ResidentRecall::prepare(request, &caller, self.context())
+                .await
+                .unwrap();
+            let deadline =
+                QueryDeadline::new(Instant::now() + Duration::from_secs(2), Arc::default());
+            let span = Span::current();
+            let result = glommio::executor()
+                .spawn_blocking(move || {
+                    span.in_scope(|| {
+                        recall.execute(&resident, deadline, None, |_| {
+                            Ok(InMemoryEntityKeys::new([8; 32]))
+                        })
+                    })
+                })
+                .await
+                .unwrap();
+            assert!(
+                result
+                    .memories
+                    .iter()
+                    .any(|hit| hit.memory_id == self.anchor().raw() && hit.text == CUE),
+                "resident RECALL did not read the generation anchor"
+            );
+        }
+    }
+}
 use plan_reason_space::{PlanReasonSpace, CUE, VECTOR};
 
-/// When the std thread opens a gate nobody else opened.
-const FALLBACK: Duration = Duration::from_millis(300);
-/// How often a sibling task wakes on its glommio timer.
+const FALLBACK: Duration = Duration::from_millis(500);
+const RECALL_LIMIT: Duration = Duration::from_millis(100);
 const TICK: Duration = Duration::from_millis(5);
-/// How long the opening sibling waits to see the embed polled.
 const PATIENCE: Duration = Duration::from_secs(2);
+const REASON_CUE: &str = "the release is blocked";
 /// A wall budget the gated embed never exhausts.
 const ROOMY_WALL_MS: u32 = 5_000;
 
@@ -51,20 +113,13 @@ const ROOMY_WALL_MS: u32 = 5_000;
 // The gate a network-style embed parks on.
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Opener {
-    Sibling,
-    Fallback,
-}
-
 #[derive(Default)]
 struct GateState {
-    opened_by: Option<Opener>,
+    open: bool,
     waker: Option<Waker>,
 }
 
-/// Parks every embed until opened; records whether an embed was polled and
-/// whether one finished.
+/// A provider wait that can be released even when the reactor is blocked.
 #[derive(Default)]
 struct Gate {
     state: Mutex<GateState>,
@@ -73,14 +128,10 @@ struct Gate {
 }
 
 impl Gate {
-    /// Opens the gate once; the first opener is the one recorded.
-    fn open(&self, by: Opener) {
+    fn open(&self) {
         let waker = {
             let mut state = self.state.lock().unwrap();
-            if state.opened_by.is_some() {
-                return;
-            }
-            state.opened_by = Some(by);
+            state.open = true;
             state.waker.take()
         };
         if let Some(waker) = waker {
@@ -88,8 +139,12 @@ impl Gate {
         }
     }
 
-    fn opened_by(&self) -> Option<Opener> {
-        self.state.lock().unwrap().opened_by
+    fn is_open(&self) -> bool {
+        self.state.lock().unwrap().open
+    }
+
+    fn has_waiter(&self) -> bool {
+        self.state.lock().unwrap().waker.is_some()
     }
 
     fn was_polled(&self) -> bool {
@@ -102,7 +157,7 @@ impl Gate {
 
     /// An embed has been polled and has not returned.
     fn is_parked(&self) -> bool {
-        self.was_polled() && !self.has_finished()
+        self.was_polled() && !self.is_open() && self.has_waiter()
     }
 
     fn wait(self: &Arc<Self>) -> GateWait {
@@ -116,7 +171,7 @@ impl Gate {
         let gate = Arc::clone(self);
         std::thread::spawn(move || {
             std::thread::sleep(FALLBACK);
-            gate.open(Opener::Fallback);
+            gate.open();
         });
     }
 }
@@ -131,7 +186,7 @@ impl Future for GateWait {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         self.gate.polled.store(true, Ordering::SeqCst);
         let mut state = self.gate.state.lock().unwrap();
-        if state.opened_by.is_some() {
+        if state.open {
             Poll::Ready(())
         } else {
             state.waker = Some(cx.waker().clone());
@@ -143,9 +198,7 @@ impl Future for GateWait {
 impl Drop for GateWait {
     /// A dropped wait leaves no waker behind for a later opener to wake.
     fn drop(&mut self) {
-        if let Ok(mut state) = self.gate.state.lock() {
-            state.waker = None;
-        }
+        self.gate.state.lock().unwrap().waker = None;
     }
 }
 
@@ -153,23 +206,30 @@ impl Drop for GateWait {
 /// calling thread.
 struct GatedDispatcher(Arc<Gate>);
 
+impl GatedDispatcher {
+    async fn wait_for_cue(&self) -> Result<[f32; VECTOR_DIM], EmbedError> {
+        self.0.wait().await;
+        self.0.finished.store(true, Ordering::SeqCst);
+        Ok([0.0; VECTOR_DIM])
+    }
+}
+
 impl Dispatcher for GatedDispatcher {
-    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
-        let gate = Arc::clone(&self.0);
+    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
         Box::pin(async move {
-            gate.wait().await;
-            gate.finished.store(true, Ordering::SeqCst);
-            Ok([0.0; VECTOR_DIM])
+            if text == REASON_CUE {
+                self.wait_for_cue().await
+            } else {
+                assert_eq!(text, CUE);
+                // The resident read uses the lexical lane for this cue.
+                Err(EmbedError::ProviderAuth {
+                    provider: "recall-fixture",
+                })
+            }
         })
     }
     fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
-        let gate = Arc::clone(&self.0);
-        let rows = texts.len();
-        Box::pin(async move {
-            gate.wait().await;
-            gate.finished.store(true, Ordering::SeqCst);
-            Ok(vec![[0.0; VECTOR_DIM]; rows])
-        })
+        Box::pin(async move { Ok(vec![self.wait_for_cue().await?; texts.len()]) })
     }
     fn query_prefix(&self) -> &str {
         ""
@@ -220,16 +280,34 @@ impl Dispatcher for SleepingDispatcher {
 // Sibling tasks on the same executor.
 // ---------------------------------------------------------------------------
 
-/// Waits on glommio timers until the embed is polled, reports whether it was
-/// still unfinished at that moment, then opens the gate.
-async fn open_gate_once_parked(gate: Arc<Gate>) -> bool {
-    let started = Instant::now();
+async fn assert_recall_while_parked(
+    fixture: Rc<PlanReasonSpace>,
+    gate: Arc<Gate>,
+    started: Instant,
+) {
     while !gate.was_polled() && started.elapsed() < PATIENCE {
         glommio::timer::sleep(TICK).await;
     }
-    let progressed_while_parked = gate.is_parked();
-    gate.open(Opener::Sibling);
-    progressed_while_parked
+    assert!(gate.is_parked(), "provider was not parked before RECALL");
+    let recall_started = Instant::now();
+    fixture.assert_resident_recall().await;
+    let elapsed = recall_started.elapsed();
+    assert!(elapsed < RECALL_LIMIT, "parked RECALL took {elapsed:?}");
+    assert!(gate.is_parked(), "provider resumed before RECALL completed");
+}
+
+fn start_recall_sibling(fixture: &Rc<PlanReasonSpace>, gate: &Arc<Gate>) -> glommio::Task<()> {
+    glommio::spawn_local(
+        assert_recall_while_parked(Rc::clone(fixture), Arc::clone(gate), Instant::now())
+            .in_current_span(),
+    )
+}
+
+async fn calibrate_recall(fixture: &PlanReasonSpace) {
+    let started = Instant::now();
+    fixture.assert_resident_recall().await;
+    let elapsed = started.elapsed();
+    assert!(elapsed < RECALL_LIMIT, "unparked RECALL took {elapsed:?}");
 }
 
 /// Counts the glommio timer ticks that land while `parked()` holds, until
@@ -269,7 +347,7 @@ fn text_plan(wall_ms: u32) -> PlanRequest {
 
 fn text_reason(wall_ms: u32) -> ReasonRequest {
     ReasonRequest {
-        observation: ObservationInput::ByText("the release is blocked".into()),
+        observation: ObservationInput::ByText(REASON_CUE.into()),
         depth: 2,
         confidence_threshold: 0.0,
         session_filter: None,
@@ -364,30 +442,18 @@ fn fixture_generation_binding_isolates_sibling_space() {
 fn text_plan_parked_embed_lets_a_sibling_task_run() {
     run_in_glommio(|| async {
         let gate = Arc::new(Gate::default());
-        let fixture = PlanReasonSpace::new(Arc::new(GatedDispatcher(Arc::clone(&gate))));
+        let fixture = Rc::new(PlanReasonSpace::new(Arc::new(GatedDispatcher(Arc::clone(
+            &gate,
+        )))));
+        calibrate_recall(&fixture).await;
+        let sibling = start_recall_sibling(&fixture, &gate);
         gate.open_after_fallback();
 
-        let sibling = glommio::spawn_local(open_gate_once_parked(Arc::clone(&gate)));
-        let started = Instant::now();
         let outcome = handle_plan(text_plan(ROOMY_WALL_MS), fixture.context())
             .await
             .unwrap();
-        let elapsed = started.elapsed();
-        let progressed_while_parked = sibling.await;
-
-        assert!(
-            progressed_while_parked,
-            "the sibling task never ran while the PLAN embed was parked"
-        );
-        assert_eq!(gate.opened_by(), Some(Opener::Sibling));
-        assert!(
-            elapsed < FALLBACK,
-            "PLAN waited for the fallback: {elapsed:?}"
-        );
-        assert!(
-            gate.has_finished(),
-            "the embed resumed once the gate opened"
-        );
+        sibling.await;
+        assert!(gate.has_finished());
         assert_eq!(plan_status(outcome), Some(WirePlanStatus::NoPathFound));
     })
 }
@@ -396,69 +462,194 @@ fn text_plan_parked_embed_lets_a_sibling_task_run() {
 fn text_reason_parked_embed_lets_a_sibling_task_run() {
     run_in_glommio(|| async {
         let gate = Arc::new(Gate::default());
-        let fixture = PlanReasonSpace::new(Arc::new(GatedDispatcher(Arc::clone(&gate))));
+        let fixture = Rc::new(PlanReasonSpace::new(Arc::new(GatedDispatcher(Arc::clone(
+            &gate,
+        )))));
+        calibrate_recall(&fixture).await;
+        let sibling = start_recall_sibling(&fixture, &gate);
         gate.open_after_fallback();
 
-        let sibling = glommio::spawn_local(open_gate_once_parked(Arc::clone(&gate)));
-        let started = Instant::now();
         let outcome = handle_reason(text_reason(ROOMY_WALL_MS), fixture.context())
             .await
             .unwrap();
-        let elapsed = started.elapsed();
-        let progressed_while_parked = sibling.await;
-
-        assert!(
-            progressed_while_parked,
-            "the sibling task never ran while the REASON embed was parked"
-        );
-        assert_eq!(gate.opened_by(), Some(Opener::Sibling));
-        assert!(
-            elapsed < FALLBACK,
-            "REASON waited for the fallback: {elapsed:?}"
-        );
-        assert!(
-            gate.has_finished(),
-            "the embed resumed once the gate opened"
-        );
+        sibling.await;
+        assert!(gate.has_finished());
         assert_eq!(reason_status(outcome), Some(WireReasonStatus::Complete));
     })
 }
 
-// ---------------------------------------------------------------------------
-// 2. The wall budget fires on a glommio timer while the embed is parked.
-// ---------------------------------------------------------------------------
+async fn cancel_parked_handler(handler: impl Future, gate: &Arc<Gate>) {
+    gate.open_after_fallback();
+    let mut handler = Box::pin(handler);
+    poll_fn(|cx| {
+        assert!(
+            handler.as_mut().poll(cx).is_pending(),
+            "handler completed before cancellation"
+        );
+        if gate.is_parked() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    drop(handler);
+    assert!(
+        !gate.has_waiter(),
+        "cancelled handler retained the provider wait"
+    );
+    assert!(!gate.is_open(), "fallback opened before cancellation");
+    assert!(!gate.has_finished(), "cancelled provider returned a result");
+}
 
 #[test]
-fn text_plan_deadline_fires_while_embed_is_parked() {
+fn cue_termination_dropping_plan_releases_provider() {
     run_in_glommio(|| async {
         let gate = Arc::new(Gate::default());
         let fixture = PlanReasonSpace::new(Arc::new(GatedDispatcher(Arc::clone(&gate))));
-        gate.open_after_fallback();
+        cancel_parked_handler(
+            handle_plan(text_plan(ROOMY_WALL_MS), fixture.context()),
+            &gate,
+        )
+        .await;
+    });
+}
 
-        let stop = Rc::new(Cell::new(false));
-        let watched = Arc::clone(&gate);
-        let ticker = glommio::spawn_local(count_ticks_while(
-            move || watched.is_parked(),
-            Rc::clone(&stop),
-        ));
-        let started = Instant::now();
-        let outcome = handle_plan(text_plan(50), fixture.context()).await.unwrap();
-        let elapsed = started.elapsed();
-        stop.set(true);
-        let ticks_while_parked = ticker.await;
+#[test]
+fn cue_termination_dropping_reason_releases_provider() {
+    run_in_glommio(|| async {
+        let gate = Arc::new(Gate::default());
+        let fixture = PlanReasonSpace::new(Arc::new(GatedDispatcher(Arc::clone(&gate))));
+        cancel_parked_handler(
+            handle_reason(text_reason(ROOMY_WALL_MS), fixture.context()),
+            &gate,
+        )
+        .await;
+    });
+}
 
-        assert!(
-            elapsed >= Duration::from_millis(50) && elapsed < Duration::from_millis(250),
-            "the 50 ms wall budget must end the parked embed well before the {FALLBACK:?} fallback: {elapsed:?}"
-        );
-        assert_eq!(gate.opened_by(), None, "nobody opened the gate");
-        assert!(!gate.has_finished(), "the embed never returned");
-        assert!(
-            ticks_while_parked > 0,
-            "no sibling timer fired while the embed was parked"
-        );
+async fn assert_cue_deadline<T>(
+    handler: impl Future<Output = Result<T, OpError>>,
+    gate: &Arc<Gate>,
+) -> T {
+    gate.open_after_fallback();
+    let started = Instant::now();
+    let outcome = handler.await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(50) && elapsed < Duration::from_millis(250),
+        "the 50 ms wall budget must end the embed before the fallback: {elapsed:?}"
+    );
+    assert!(gate.was_polled(), "provider was never parked");
+    assert!(!gate.is_open(), "fallback opened before the deadline");
+    assert!(!gate.has_waiter(), "deadline retained the provider wait");
+    assert!(
+        !gate.has_finished(),
+        "provider returned before the deadline"
+    );
+    outcome
+}
+
+#[test]
+fn cue_termination_plan_deadline() {
+    run_in_glommio(|| async {
+        let gate = Arc::new(Gate::default());
+        let fixture = PlanReasonSpace::new(Arc::new(GatedDispatcher(Arc::clone(&gate))));
+        let outcome =
+            assert_cue_deadline(handle_plan(text_plan(50), fixture.context()), &gate).await;
         assert_eq!(plan_status(outcome), Some(WirePlanStatus::BudgetExhausted));
-    })
+    });
+}
+
+#[test]
+fn cue_termination_reason_deadline() {
+    run_in_glommio(|| async {
+        let gate = Arc::new(Gate::default());
+        let fixture = PlanReasonSpace::new(Arc::new(GatedDispatcher(Arc::clone(&gate))));
+        let outcome =
+            assert_cue_deadline(handle_reason(text_reason(50), fixture.context()), &gate).await;
+        assert_eq!(
+            reason_status(outcome),
+            Some(WireReasonStatus::BudgetExhausted)
+        );
+    });
+}
+
+struct RefusingDispatcher;
+
+impl Dispatcher for RefusingDispatcher {
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        Box::pin(async {
+            Err(EmbedError::ProviderAuth {
+                provider: "fixture",
+            })
+        })
+    }
+
+    fn embed_batch<'a>(&'a self, _: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        Box::pin(async {
+            Err(EmbedError::ProviderAuth {
+                provider: "fixture",
+            })
+        })
+    }
+
+    fn query_prefix(&self) -> &str {
+        ""
+    }
+
+    fn occupies_calling_thread(&self) -> bool {
+        false
+    }
+
+    fn fingerprint(&self) -> [u8; 16] {
+        [0xFA; 16]
+    }
+}
+
+fn assert_provider_refusal<T: std::fmt::Debug>(outcome: Result<T, OpError>) {
+    assert!(
+        matches!(
+            outcome,
+            Err(OpError::ExecError(ExecError::EmbedFailed(
+                EmbedError::ProviderAuth {
+                    provider: "fixture"
+                }
+            )))
+        ),
+        "expected terminal provider refusal, got {outcome:?}"
+    );
+}
+
+#[test]
+fn cue_termination_provider_error() {
+    run_in_glommio(|| async {
+        let fixture = PlanReasonSpace::new(Arc::new(RefusingDispatcher));
+        assert_provider_refusal(handle_plan(text_plan(ROOMY_WALL_MS), fixture.context()).await);
+        assert_provider_refusal(handle_reason(text_reason(ROOMY_WALL_MS), fixture.context()).await);
+    });
+}
+
+#[test]
+fn production_path_and_reason_have_no_block_on() {
+    for (file, source) in [
+        (
+            "path.rs",
+            include_str!("../../brain-planner/src/executor/path.rs"),
+        ),
+        (
+            "reason.rs",
+            include_str!("../../brain-planner/src/executor/reason.rs"),
+        ),
+    ] {
+        for (line, text) in source
+            .lines()
+            .take_while(|line| *line != "#[cfg(test)]")
+            .enumerate()
+        {
+            assert!(!text.contains("block_on"), "{file}:{}: {text}", line + 1);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -473,10 +664,10 @@ fn text_plan_cpu_embed_runs_off_the_reactor() {
 
         let stop = Rc::new(Cell::new(false));
         let watched = Arc::clone(&in_pass);
-        let ticker = glommio::spawn_local(count_ticks_while(
-            move || watched.load(Ordering::SeqCst),
-            Rc::clone(&stop),
-        ));
+        let ticker = glommio::spawn_local(
+            count_ticks_while(move || watched.load(Ordering::SeqCst), Rc::clone(&stop))
+                .in_current_span(),
+        );
         let outcome = handle_plan(text_plan(ROOMY_WALL_MS), fixture.context())
             .await
             .unwrap();
