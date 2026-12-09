@@ -200,10 +200,6 @@ pub fn record_transition(
     validate_slots(&delta)?;
     let mut table = wtxn.open_table(SPACE_STATS_TABLE)?;
     let control = load_control(&table, delta.scope);
-    let active = match &control {
-        Ok(Some(header)) => header.control().0,
-        _ => StatsBank::A,
-    };
     let result = match control {
         Ok(Some(header)) => match header.control() {
             (bank, ControlState::Ready { .. }) => {
@@ -221,7 +217,7 @@ pub fn record_transition(
         if !error.is_corrupt_index() {
             return Err(error);
         }
-        write_control(&mut table, delta.scope, unavailable(active)?)?;
+        write_control(&mut table, delta.scope, SpaceStatsHeader::default())?;
         tracing::warn!(
             target: "brain_metadata::space_stats",
             namespace = delta.scope.namespace_id,
@@ -268,10 +264,6 @@ std::thread_local! {
     static FAIL_CONTROL_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub fn unavailable(bank: StatsBank) -> Result<SpaceStatsHeader, SpaceStatsError> {
-    SpaceStatsHeader::default().with_control(bank, ControlState::Unavailable)
-}
-
 fn append_journal(
     table: &mut Table<'_, StatsKey, &'static [u8]>,
     scope: RowScope,
@@ -291,13 +283,13 @@ fn append_journal(
         return Err(SpaceStatsError::CorruptHeader);
     };
     if next == JOURNAL_MAX_ENTRIES {
-        return write_control(table, scope, unavailable(bank)?);
+        return write_control(table, scope, SpaceStatsHeader::default());
     }
     let key = journal_key(scope, attempt, next);
     let value = JournalEntry::new(before, after)?.encode(&key)?;
     let bytes = bytes + value.len() as u32;
     if bytes > JOURNAL_MAX_BYTES {
-        return write_control(table, scope, unavailable(bank)?);
+        return write_control(table, scope, SpaceStatsHeader::default());
     }
 
     let header = header.with_control(
@@ -870,6 +862,13 @@ mod tests {
                 other_kind,
                 row(6, 2, 9, DAY, true),
             ),
+            (
+                bitmap,
+                bank_container_key(scope, StatsBank::B, kind, 0),
+                StatsBank::B,
+                kind,
+                row(6, 1, 9, DAY, true),
+            ),
         ] {
             let db = database();
             record_with_stats(&db, &row(5, 1, 9, DAY, true)).unwrap();
@@ -900,13 +899,27 @@ mod tests {
                     "{target:?}"
                 );
             }
-            record_with_stats(&db, &next).unwrap();
+            record_with_stats(&db, &next).unwrap_or_else(|error| {
+                panic!(
+                    "failed to commit memory for relocated row {target:?} in {bank:?}: {error:?}"
+                )
+            });
+            let txn = db.begin_read().unwrap();
+            let table = txn.open_table(SPACE_STATS_TABLE).unwrap();
+            let control = load_control(&table, scope).unwrap().unwrap();
+            assert_eq!(control, SpaceStatsHeader::default(), "{target:?}");
+            assert_eq!(control.ready_bank(), None, "{target:?}");
+            let stats = RedbSpaceStats::new(&txn, scope);
             assert_eq!(
-                header(&db, scope),
-                SpaceStatsHeader::default(),
+                stats.cardinality(dimension).unwrap(),
+                StatsAnswer::Unindexed,
                 "{target:?}"
             );
-            let txn = db.begin_read().unwrap();
+            assert_eq!(
+                stats.members(dimension).unwrap(),
+                StatsAnswer::Unindexed,
+                "{target:?}"
+            );
             assert!(txn
                 .open_table(MEMORIES_TABLE)
                 .unwrap()
