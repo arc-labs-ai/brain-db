@@ -1812,37 +1812,44 @@ async fn exact_space_refuses_namespace_writes_that_skip_its_generation() {
     assert_eq!(rows, 0, "no memory reaches the namespace store");
 }
 
-/// Every native verb that no exact generation answered before is either
-/// answered by the caller's generation or refused, through the production
-/// dispatch entry point; a caller with no space keeps the namespace route.
+/// Memory requests require a space at the shard dispatch entry point.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn exact_space_routes_every_remaining_native_verb() {
+async fn native_memory_routes_require_space() {
     use super::super::{spawn_shard, DispatchError, ShardSpawnConfig};
+    use brain_embed::Dispatcher;
     use brain_ops::DispatchOutcome;
     use brain_protocol::envelope::request::{
         ObservationInput, PlanBudget, PlanRequest, PlanState, ReasonRequest,
     };
     use brain_protocol::{RequestBody, ResponseBody};
+    use redb::{ReadableDatabase, ReadableTableMetadata};
 
     let fixture = Fixture::new();
     let caller = fixture.caller(fixture.first, None);
     let creator = fixture.caller(fixture.first, Some(SubjectId::from_bytes([9; 16])));
-    let nil_caller = RequestCaller::from_scope(
-        SpaceId::NIL,
-        [7; 16],
-        [8; 16],
-        NAMESPACE.into(),
-        brain_metadata::api_keys::bits::ENCODE | brain_metadata::api_keys::bits::RECALL,
-    );
+    let routing_caller = |space_id| {
+        use brain_metadata::api_keys::bits::{ADMIN, ENCODE, RECALL};
+        RequestCaller::from_scope(
+            space_id,
+            [7; 16],
+            [8; 16],
+            NAMESPACE.into(),
+            ADMIN | ENCODE | RECALL,
+        )
+    };
+    let nil_caller = routing_caller(SpaceId::NIL);
+    let exact_routing_caller = routing_caller(fixture.first.space());
     let Fixture {
         _root: root,
         stores,
         keys,
+        paths,
         first,
         ..
     } = fixture;
     drop(stores);
     let embedder = Arc::new(NativeFixtureEmbedder::default());
+    let model_fingerprint = embedder.fingerprint();
     let mut config = ShardSpawnConfig::new(root.path(), embedder)
         .with_fixture_key_sources()
         .with_generation_custody(Some(keys))
@@ -1886,7 +1893,7 @@ async fn exact_space_routes_every_remaining_native_verb() {
         act_as: None,
     });
     let refused = [
-        ("PLAN", plan.clone()),
+        ("PLAN", plan),
         (
             "REASON",
             RequestBody::Reason(ReasonRequest {
@@ -1960,9 +1967,9 @@ async fn exact_space_routes_every_remaining_native_verb() {
             ),
         ),
     ];
-    for (name, request) in refused {
+    for (name, request) in refused.iter().cloned() {
         let outcome = handle
-            .dispatch_op(request, caller.clone(), tracing::Span::none())
+            .dispatch_op(request, exact_routing_caller.clone(), tracing::Span::none())
             .await;
         assert!(
             matches!(
@@ -2087,62 +2094,81 @@ async fn exact_space_routes_every_remaining_native_verb() {
     assert_eq!(block.statement_ids, [claim.statement_id]);
     assert!(block.system_block.contains("use bullets"), "{block:?}");
 
-    // A caller with no space is answered by the namespace store: its PLAN
-    // runs the namespace planner, which holds no path from the generation's
-    // memory, and its sessions are the namespace store's own.
-    let nil_list = |handle: &super::super::ShardHandle| {
-        let handle = handle.clone();
-        let session_list = session_list.clone();
-        let nil_caller = nil_caller.clone();
-        async move {
-            let DispatchOutcome::Single(ResponseBody::SessionList(sessions)) = handle
-                .dispatch_op(session_list, nil_caller, tracing::Span::none())
-                .await
-                .unwrap()
-            else {
-                panic!("a caller with no space lists the namespace store's sessions");
-            };
-            assert_eq!(sessions.space_id, [0; 16]);
-            sessions
-                .sessions
-                .iter()
-                .map(|session| session.session_id)
-                .collect::<Vec<_>>()
-        }
-    };
-    assert!(nil_list(&handle).await.is_empty());
-    let nil_plan = handle
-        .dispatch_op(plan, nil_caller.clone(), tracing::Span::none())
-        .await;
-    let Ok(DispatchOutcome::Stream(frames)) = &nil_plan else {
-        panic!("a caller with no space plans in the namespace store: {nil_plan:?}");
-    };
-    assert_eq!(
-        frames.last().and_then(|frame| match frame {
-            ResponseBody::Plan(frame) => frame.plan_status,
-            _ => None,
-        }),
-        Some(brain_protocol::PlanStatus::NoPathFound),
-        "{frames:?}"
-    );
-    let DispatchOutcome::Single(ResponseBody::SessionCreate(created)) = handle
-        .dispatch_op(
-            RequestBody::SessionCreate(brain_protocol::SessionCreateRequest {
+    let additional = [
+        ("SESSION_LIST", session_list),
+        (
+            "ENCODE_VECTOR_DIRECT",
+            RequestBody::EncodeVectorDirect(brain_protocol::EncodeVectorDirectRequest {
+                text: TEXT.into(),
+                vector: vec![0.5; brain_core::VECTOR_DIM],
+                model_fingerprint,
                 session_id: 12,
-                title: None,
+                kind: brain_protocol::MemoryKindWire::Semantic,
+                salience_hint: 0.5,
+                edges: Vec::new(),
+                request_id: [70; 16],
+                txn_id: None,
+                deduplicate: false,
+                act_as: None,
+            }),
+        ),
+        (
+            "MATERIALIZE_PROCEDURAL",
+            RequestBody::MaterializeProcedural(brain_protocol::MaterializeProceduralRequest {
+                space_id: behaving.entity_id,
+                session_filter: None,
+                top_k: 0,
+                min_confidence: 0.0,
+                categories: Vec::new(),
                 request_id: [69; 16],
                 act_as: None,
             }),
-            nil_caller.clone(),
-            tracing::Span::none(),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("a caller with no space creates a namespace-store session");
-    };
-    assert!(created.created);
-    assert_eq!(nil_list(&handle).await, [12]);
+        ),
+        (
+            "SCHEMA_LIST",
+            RequestBody::SchemaList(brain_protocol::SchemaListRequest {
+                namespace: NAMESPACE.into(),
+                limit: 10,
+                cursor: Vec::new(),
+                act_as: None,
+            }),
+        ),
+        (
+            "GET_CAPABILITIES",
+            RequestBody::GetCapabilities(Default::default()),
+        ),
+        (
+            "SUBSCRIBE",
+            RequestBody::Subscribe(brain_protocol::SubscribeRequest {
+                filter: brain_protocol::SubscriptionFilter {
+                    session_filter: None,
+                    kinds: None,
+                    similar_to: None,
+                    spaces: Some(vec![first.space().0.into_bytes()]),
+                    memory_ids: None,
+                },
+                include_history: false,
+                from_lsn: None,
+                max_inflight: 1,
+                act_as: None,
+            }),
+        ),
+        (
+            "UNSUBSCRIBE",
+            RequestBody::Unsubscribe(brain_protocol::UnsubscribeRequest {
+                target_stream_id: 1,
+            }),
+        ),
+    ];
+    for (name, request) in refused.into_iter().chain(additional) {
+        let outcome = handle
+            .dispatch_op(request, nil_caller.clone(), tracing::Span::none())
+            .await;
+        assert!(
+            matches!(&outcome, Err(DispatchError::Op(OpError::SpaceRequired))),
+            "{name} with NIL space: {outcome:?}"
+        );
+    }
 
     drop(handle);
     tokio::task::spawn_blocking(move || joiner.join())
@@ -2151,10 +2177,17 @@ async fn exact_space_routes_every_remaining_native_verb() {
         .unwrap();
     assert_eq!(
         metadata_session_rows(root.path()),
-        1,
-        "the namespace stores hold only the session of the caller with no space; a refused \
-         SESSION_CREATE writes none"
+        0,
+        "the refused SESSION_CREATE leaves no namespace session row"
     );
+    let namespace = redb::Database::open(paths.metadata_db()).unwrap();
+    let txn = namespace.begin_read().unwrap();
+    let memory_rows = match txn.open_table(brain_metadata::tables::memory::MEMORIES_TABLE) {
+        Ok(table) => table.len().unwrap(),
+        Err(redb::TableError::TableDoesNotExist(_)) => 0,
+        Err(error) => panic!("{error}"),
+    };
+    assert_eq!(memory_rows, 0, "the namespace store has no memory rows");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
