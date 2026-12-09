@@ -60,7 +60,7 @@ use redb::{ReadOnlyTable, ReadTransaction, ReadableTable};
 use tracing::{debug, warn};
 
 use super::cycle_deadline::CycleDeadline;
-use super::space_backoff::SpaceBackoff;
+use super::space_backoff::{SpaceBackoff, NO_CREDENTIAL_RETRY_MS};
 use super::space_derivation::{PortFuture, SpaceDerivationPortError, SpaceDerivationTarget};
 use crate::config::{WorkerConfig, WorkerKind};
 use crate::context::WorkerContext;
@@ -88,10 +88,6 @@ pub const CONSOLIDATIONS_PER_CYCLE: usize = 4;
 
 /// The most incoming `DerivedFrom` edges a snapshot read visits per memory.
 const INCOMING_READ_CAP: usize = 32;
-
-/// The delay before a space whose namespace has no LLM credential is
-/// reached again.
-const NO_CREDENTIAL_RETRY_MS: u32 = 15 * 60_000;
 
 const REQUEST_DOMAIN: &[u8] = b"space-consolidate";
 

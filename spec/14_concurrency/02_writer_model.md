@@ -59,6 +59,12 @@ At the default 60 KiB batch budget the bound is **15**. The floor of two is the 
 
 When every permit is out the shard parks on `recv_async()`. Requests stay in the channel and are served in arrival order; none is shed. Parking the receive also parks the shard's cheap requests (Ping, slot allocation, snapshot admin). That is deliberate: in-order service of a saturated shard is preferable to a second scheduling lane with unreasoned starvation behavior.
 
+### 4.1 Space write-lane deadlines
+
+An admitted exact-space write can wait to start for at most `lane_max_wait`. If it reaches that limit before it starts, the server answers `Overloaded` with cause `QueueDeadline` and a positive `retry_after_ms`. The expired write never runs.
+
+Once the write starts, the server awaits its outcome even if `lane_max_wait` elapses. The write lane never refuses a started write on its queue deadline.
+
 ## 5. The WAL-drain channel
 
 The writer is `Send + Sync` behind an `Arc`; the shard's `Wal` is `!Sync` (interior `RefCell` plus a Glommio-bound committer task). A bounded `flume` channel bridges them, drained by a loop on the shard's own executor that calls `Wal::append_many`.

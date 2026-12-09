@@ -390,7 +390,6 @@ async fn query_explain_returns_plan_text_without_execution() {
     ] {
         assert!(plan.contains(expected), "missing {expected:?} in {plan}");
     }
-    assert!(!plan.contains("cost=unknown"), "{plan}");
     assert!(response.estimated_cost_ms > 0.0, "{plan}");
     let header_cost = format!(
         "effective_limit=50 cost={:.3}ms",

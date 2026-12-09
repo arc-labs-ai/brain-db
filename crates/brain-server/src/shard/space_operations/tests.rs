@@ -897,7 +897,33 @@ fn txn_begun_with_act_as_commits_and_aborts_under_the_begin_scope() {
 fn txn_owner_request_validation() {
     use brain_ops::{handlers::txn::TxnAuthority, TxnStore};
 
+    use brain_protocol::{ForgetMode, ForgetRequest, RequestBody};
+    use TransactionReaderPurpose::{Authority, Query};
+
     let fixture = Fixture::new();
+    let reader = |request| {
+        crate::shard::native_transaction_reader(&brain_ops::NativeRoute::of(
+            request,
+            fixture.first.space(),
+        ))
+    };
+    let txn_id = [0x98; 16];
+    assert!(matches!(
+        reader(RequestBody::Recall(isolation::recall_request(Some(txn_id)))),
+        Some((id, Query)) if id == txn_id
+    ));
+    assert!(matches!(
+        reader(RequestBody::Forget(ForgetRequest {
+            memory_id: 1,
+            mode: ForgetMode::Soft,
+            request_id: [0x99; 16],
+            txn_id: Some(txn_id),
+            act_as: None,
+        })),
+        Some((id, Authority)) if id == txn_id
+    ));
+    assert!(reader(RequestBody::Recall(isolation::recall_request(None))).is_none());
+
     run_on_shard(move || async move {
         let (owner, _) = fixture.owner();
         let store = Arc::new(TxnStore::new());
@@ -905,7 +931,6 @@ fn txn_owner_request_validation() {
         let caller = fixture
             .first_party_caller(fixture.first)
             .with_session_id(connection_id);
-        let txn_id = [0x98; 16];
         owner
             .clone()
             .begin_transaction(
@@ -919,6 +944,9 @@ fn txn_owner_request_validation() {
             )
             .await
             .unwrap();
+        let sample = owner.registry_sample();
+        assert_eq!(sample.reads(), 0);
+        assert_eq!(sample.read_reopens(), 0);
         let expected = TxnAuthority::new(
             fixture.first,
             fixture.namespace,
@@ -930,28 +958,271 @@ fn txn_owner_request_validation() {
         )
         .unwrap();
 
+        assert_eq!(
+            owner
+                .clone()
+                .authorize_transaction_request(caller.clone(), txn_id, Arc::clone(&store))
+                .await
+                .unwrap(),
+            expected
+        );
+        let sample = owner.registry_sample();
+        assert_eq!(sample.reads(), 0);
+        assert_eq!(sample.read_reopens(), 0);
+
         let (authority, reader) = owner
             .clone()
-            .authorize_transaction_request_with_reader(caller.clone(), txn_id, Arc::clone(&store))
+            .authorize_transaction_request_with_reader(
+                caller.clone(),
+                txn_id,
+                Arc::clone(&store),
+                TransactionReaderPurpose::Query,
+            )
             .await
             .unwrap();
         assert_eq!(authority, expected);
         assert_eq!(reader.identity(), fixture.first);
+        let sample = owner.registry_sample();
+        assert_eq!(sample.reads(), 1);
+        assert_eq!(sample.read_reopens(), 0);
         let sibling = fixture
             .first_party_caller(fixture.sibling)
             .with_session_id(connection_id);
         assert!(matches!(
             owner
                 .clone()
-                .authorize_transaction_request_with_reader(sibling, txn_id, Arc::clone(&store))
+                .authorize_transaction_request_with_reader(
+                    sibling,
+                    txn_id,
+                    Arc::clone(&store),
+                    TransactionReaderPurpose::Query
+                )
                 .await,
             Err(brain_ops::OpError::TxnNotFound)
         ));
+        let sample = owner.registry_sample();
+        assert_eq!(sample.reads(), 1);
+        assert_eq!(sample.read_reopens(), 0);
         store
             .with_scoped_buffer(txn_id, &expected, |_| Ok(()))
             .expect("a sibling attempt must leave the frozen buffer available");
         owner.close().await;
     });
+}
+
+#[test]
+fn read_refused_at_permit_counts_nothing() {
+    use brain_protocol::MemoryInspectRequest;
+
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, _) = fixture.owner();
+        let caller = fixture.first_party_caller(fixture.first);
+        let key = SlotKey::new(fixture.namespace, caller.space_id).unwrap();
+        let published = owner.published(key, None).await.unwrap();
+
+        for draining in [true, false] {
+            let mut held_reads = Vec::new();
+            if draining {
+                // The published handle pins the records, so inject the typed
+                // permit refusal at the boundary where the registry handles it.
+                owner.registry.refuse_next_read_as_draining();
+            } else {
+                for _ in 0..published.records().read_capacity().get() {
+                    held_reads.push(published.read().unwrap());
+                }
+            }
+            let before = owner.registry_sample();
+            let error = owner
+                .clone()
+                .inspect(
+                    caller.clone(),
+                    MemoryInspectRequest {
+                        memory_id: fixture.memory(1).raw(),
+                        act_as: None,
+                    },
+                )
+                .await
+                .unwrap_err();
+            match (draining, error) {
+                (true, OpError::NamespaceStorageUnavailable { detail }) => {
+                    assert_eq!(detail, "space generation is draining");
+                }
+                (false, OpError::Internal(detail)) => {
+                    assert_eq!(
+                        detail,
+                        "space generation refused a read: space generation read capacity is exhausted"
+                    );
+                }
+                (_, error) => panic!("unexpected read permit refusal: {error:?}"),
+            }
+            assert_eq!(
+                format!("{:?}", owner.registry_sample()),
+                format!("{before:?}"),
+                "read permit refusal changed the registry sample (draining={draining})",
+            );
+        }
+        drop(published);
+        owner.close().await;
+    });
+}
+
+#[test]
+fn txn_reader_foreign_generation_counts_no_read() {
+    use brain_ops::{handlers::txn::TxnAuthority, TxnStore};
+
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, _) = fixture.owner();
+        let connection_id = [0xa7; 16];
+        let caller = fixture
+            .first_party_caller(fixture.first)
+            .with_session_id(connection_id);
+        let store = Arc::new(TxnStore::new());
+        let txn_id = [0xa8; 16];
+        let foreign = SpaceIdentity::new(
+            fixture.first.namespace(),
+            fixture.first.space(),
+            uuid::Uuid::from_bytes([0xa9; 16]),
+        )
+        .unwrap();
+        let authority = TxnAuthority::new(
+            foreign,
+            fixture.namespace,
+            caller.space_id,
+            caller.space_string.clone(),
+            caller.mention_subject(),
+            caller.trust_tier(),
+            connection_id,
+        )
+        .unwrap();
+        store.begin_scoped(txn_id, 30, authority).unwrap();
+        let key = SlotKey::new(fixture.namespace, caller.space_id).unwrap();
+
+        for state in ["cold", "resident"] {
+            if state == "resident" {
+                assert_eq!(
+                    owner.published(key, None).await.unwrap().identity(),
+                    fixture.first
+                );
+            }
+            let before = owner.registry_sample();
+            let result = owner
+                .clone()
+                .authorize_transaction_request_with_reader(
+                    caller.clone(),
+                    txn_id,
+                    Arc::clone(&store),
+                    TransactionReaderPurpose::Query,
+                )
+                .await;
+            assert_eq!(
+                format!("{:?}", owner.registry_sample()),
+                format!("{before:?}"),
+                "{state} space",
+            );
+            assert!(matches!(result, Err(OpError::TxnNotFound)), "{state} space");
+        }
+        owner.close().await;
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn txn_plan_and_reason_refusals_count_no_read() {
+    use super::super::{spawn_shard, DispatchError, ShardSpawnConfig};
+    use brain_protocol::{
+        ObservationInput, PlanBudget, PlanRequest, PlanState, ReasonRequest, RequestBody,
+    };
+
+    let fixture = Fixture::new();
+    let caller = fixture
+        .first_party_caller(fixture.first)
+        .with_session_id([0xaa; 16]);
+    let Fixture {
+        _root: root,
+        stores,
+        keys,
+        ..
+    } = fixture;
+    drop(stores);
+    let config = ShardSpawnConfig::new(root.path(), Arc::new(NativeFixtureEmbedder::default()))
+        .with_fixture_key_sources()
+        .with_generation_custody(Some(keys))
+        .with_fixture_extractor_drain_disabled();
+    let (handle, joiner) = spawn_shard(0, config).unwrap();
+    let txn_id = [0xab; 16];
+    handle
+        .dispatch_op(
+            RequestBody::TxnBegin(brain_protocol::TxnBeginRequest {
+                txn_id,
+                timeout_seconds: 30,
+                act_as: None,
+            }),
+            caller.clone(),
+            tracing::Span::none(),
+        )
+        .await
+        .unwrap();
+
+    let requests = [
+        (
+            "PLAN",
+            RequestBody::Plan(PlanRequest {
+                start: PlanState::ByText("start".into()),
+                goal: PlanState::ByText("goal".into()),
+                budget: PlanBudget {
+                    max_steps: 1,
+                    max_wall_time_ms: 100,
+                    max_branches_explored: 1,
+                },
+                strategy_hint: None,
+                session_filter: None,
+                request_id: None,
+                txn_id: Some(txn_id),
+                trace: false,
+                act_as: None,
+            }),
+        ),
+        (
+            "REASON",
+            RequestBody::Reason(ReasonRequest {
+                observation: ObservationInput::ByText("observation".into()),
+                depth: 1,
+                confidence_threshold: 0.0,
+                session_filter: None,
+                max_inferences: 1,
+                budget_wall_time_ms: 100,
+                request_id: None,
+                txn_id: Some(txn_id),
+                trace: false,
+                act_as: None,
+            }),
+        ),
+    ];
+    for (name, request) in requests {
+        let before = handle.space_registry_sample().await.unwrap();
+        let result = handle
+            .dispatch_op(request, caller.clone(), tracing::Span::none())
+            .await;
+        assert_eq!(
+            format!("{:?}", handle.space_registry_sample().await.unwrap()),
+            format!("{before:?}"),
+        );
+        assert!(
+            matches!(
+                &result,
+                Err(DispatchError::Op(OpError::ExactSpaceUnsupported(refusal)))
+                    if refusal.operation() == name
+            ),
+            "{name}: {result:?}"
+        );
+    }
+
+    drop(handle);
+    tokio::task::spawn_blocking(move || joiner.join())
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[test]
@@ -2620,6 +2891,91 @@ fn operator_writes_with_nothing_to_change_answer_without_wal() {
         );
         assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
         assert_eq!(owner.watermark.load(), 0);
+        assert!(owner
+            .clone()
+            .link_targets(NonZeroUsize::MIN)
+            .await
+            .unwrap()
+            .is_empty());
+        owner.close().await;
+    });
+}
+
+#[test]
+fn operator_writes_mark_links_for_restore_and_requeue() {
+    use brain_metadata::SpaceWork;
+    use brain_ops::AdminRestoreOutcome;
+    use brain_storage::wal::payload::DerivationRequeueSelector;
+
+    async fn clear_links(fixture: &Fixture, owner: &Arc<SpaceOperations>) {
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        let observation = owner.hints.observe(key, SpaceWork::Links);
+        assert!(owner.hints.clear(&owner.stores, observation).unwrap());
+        let target = derivation::target(fixture, fixture.first);
+        assert!(!owner
+            .clone()
+            .link_targets(NonZeroUsize::MIN)
+            .await
+            .unwrap()
+            .contains(&target));
+    }
+
+    run_on_shard(|| async {
+        let mut harness = TxnForgetHarness::new();
+        let encode = harness.encode(1, 1);
+        harness.commit_applied(1, vec![encode], vec![]).await;
+        let mut forget = harness.forget(1, 2);
+        forget.created_at_unix_nanos = now_unix_nanos().unwrap();
+        harness.commit_applied(2, vec![], vec![forget]).await;
+
+        let fixture = &harness.fixture;
+        let owner = &harness.owner;
+        clear_links(fixture, owner).await;
+        let restore = glommio::spawn_local(owner.clone().restore_memory(
+            NAMESPACE.into(),
+            fixture.first.space(),
+            fixture.memory(1),
+        ));
+        let message = harness.drain.recv_async().await.unwrap();
+        assert_eq!(message.records[0].kind, WalRecordKind::SpaceTransaction);
+        deliver(message, owner, Lsn(harness.next_lsn));
+        assert_eq!(restore.await.unwrap(), AdminRestoreOutcome::Restored);
+        assert_eq!(
+            owner.clone().link_targets(NonZeroUsize::MIN).await.unwrap(),
+            [derivation::target(fixture, fixture.first)],
+            "restore must mark Links"
+        );
+        owner.clone().close().await;
+    });
+
+    run_on_shard(|| async {
+        let fixture = Fixture::new();
+        let (owner, drain) = fixture.owner();
+        derivation::encode(&fixture, &owner, &drain, 1, 1).await;
+        clear_links(&fixture, &owner).await;
+
+        let requeue = owner.clone().requeue_derivations(
+            NAMESPACE.into(),
+            fixture.first.space(),
+            DerivationRequeueSelector::All,
+        );
+        tokio::pin!(requeue);
+        let result = tokio::select! {
+            result = &mut requeue => result,
+            message = drain.recv_async() => {
+                deliver(message.unwrap(), &owner, Lsn(2));
+                requeue.await
+            }
+        };
+        assert!(matches!(
+            result.unwrap(),
+            SpaceRequeueOutcome::Requeued(report) if report.queued > 0
+        ));
+        assert_eq!(
+            owner.clone().link_targets(NonZeroUsize::MIN).await.unwrap(),
+            [derivation::target(&fixture, fixture.first)],
+            "requeue must mark Links"
+        );
         owner.close().await;
     });
 }

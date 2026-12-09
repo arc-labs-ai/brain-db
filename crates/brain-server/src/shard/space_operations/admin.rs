@@ -171,7 +171,7 @@ impl RestoreWrite {
 
     fn try_stage(
         self,
-        ctx: &LaneCtx<'_>,
+        ctx: &mut LaneCtx<'_>,
     ) -> Result<Stage<AdminRestoreOutcome, PendingRestore>, StageError> {
         let memory_id = self.memory_id;
         let namespace = ctx.namespace();
@@ -184,6 +184,7 @@ impl RestoreWrite {
         if outcome != AdminRestoreOutcome::Restored {
             return Ok(Stage::Answer(Ok(outcome)));
         }
+        ctx.mark_links()?;
         let member = SpaceTransactionOperation::restore(
             RestorePayload {
                 memory_id,
@@ -263,6 +264,7 @@ impl RequeueWrite {
         });
         if selected.queued > 0 {
             ctx.mark_derivation()?;
+            ctx.mark_links()?;
         }
         if selected.newly_queued.is_empty() {
             return Ok(Stage::Answer(Ok(answer)));

@@ -422,9 +422,6 @@ fn rewritten_pruned_recall_preserves_surviving_lane_ranking() {
             lane
         };
         access(leaf, strategy);
-        assert!(plan
-            .explain()
-            .contains(&format!("SingleLaneRrf rrf_k={RRF_K}")));
     }
 }
 

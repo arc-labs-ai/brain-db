@@ -20,6 +20,7 @@ use brain_ops::{BackpressureCause, OpError, RedbCommittedWatermark};
 use brain_planner::executor::context::NamespaceStores;
 use brain_planner::executor::{ResidentSpaceRecordsError, SpaceAccessError, SpaceReadCapacity};
 use brain_storage::{ShardPaths, SpaceIdentity};
+use tracing::Instrument;
 
 use super::super::custody::CustodyCache;
 use super::super::stats_rebuild::StatsRebuildSlots;
@@ -198,7 +199,7 @@ fn is_residency_full(error: &OpError) -> bool {
 /// Admit one write to `key`'s lane and leave it unfinished.
 fn hold_write(registry: &SpaceRegistry<HeldWrite>, key: SlotKey) {
     let slot = registry.slot(key).unwrap();
-    let admitted = slot
+    let (admitted, _queued) = slot
         .lane()
         .try_submit(
             HeldWrite,
@@ -295,7 +296,9 @@ fn eviction_never_takes_a_busy_slot() {
         hold_write(&registry, a);
         hold_write(&registry, c);
 
+        assert_eq!(registry.sample().eviction_skipped_busy(), 0);
         let refused = refusal(registry.published(b, within(short)).await);
+        assert!(registry.sample().eviction_skipped_busy() > 0);
         assert!(is_residency_full(&refused), "{refused:?}");
         assert!(registry.slot(b).is_none(), "a failed open leaves no slot");
         assert_eq!(registry.slot(a).unwrap().phase(), SlotPhase::Ready);
@@ -391,6 +394,51 @@ fn concurrent_first_reads_cold_open_once() {
         assert_eq!(summary(&registry)["cold_opens"], 1);
         assert_eq!(registry.custody().opens(), 1);
     });
+    let fixture = Fixture::new(3);
+    run_on_shard(move || async move {
+        let (a, b, c) = (fixture.key(0), fixture.key(1), fixture.key(2));
+        let registry = fixture.registry(bounds(TWO_RESIDENT_SHARE, 15));
+        let long = Duration::from_secs(10);
+        drop(registry.published(a, within(long)).await.unwrap());
+        drop(registry.published(c, within(long)).await.unwrap());
+        hold_write(&registry, a);
+        hold_write(&registry, c);
+
+        let deadline = within(long);
+        let first = glommio::spawn_local({
+            let registry = Arc::clone(&registry);
+            async move { registry.acquire_read(b, deadline, None).await }.in_current_span()
+        });
+        while registry.sample().eviction_skipped_busy() == 0 {
+            assert!(Instant::now() < deadline, "B never examined busy victims");
+            glommio::executor().yield_now().await;
+        }
+
+        let mut second = std::pin::pin!(registry.acquire_read(b, within(long), None));
+        assert!(futures_lite::future::poll_once(second.as_mut())
+            .await
+            .is_none());
+        assert_eq!(registry.open_waiters.load(Ordering::Relaxed), 1);
+        finish_writes(&registry, a).await;
+        let (first, _first_read) = first.await.unwrap();
+        let (second, _second_read) = second.await.unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        let sample = registry.sample();
+        assert_eq!(sample.cold_opens(), 3);
+        assert_eq!(sample.cold_open().count, 3);
+        assert_eq!(sample.reads(), 2);
+        assert_eq!(sample.read_reopens(), 2);
+
+        let (warm, _warm_read) = registry.acquire_read(b, within(long), None).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &warm));
+        let sample = registry.sample();
+        assert_eq!(sample.cold_opens(), 3);
+        assert_eq!(sample.cold_open().count, 3);
+        assert_eq!(sample.reads(), 3);
+        assert_eq!(sample.read_reopens(), 2);
+        finish_writes(&registry, c).await;
+    });
 }
 
 #[test]
@@ -402,7 +450,7 @@ fn a_space_that_was_never_created_leaves_no_slot() {
 
         let refused = refusal(
             registry
-                .published(missing, within(Duration::from_secs(1)))
+                .acquire_read(missing, within(Duration::from_secs(1)), None)
                 .await,
         );
 
@@ -414,6 +462,24 @@ fn a_space_that_was_never_created_leaves_no_slot() {
         assert!(registry.resident(missing).is_none());
         assert_eq!(summary(&registry)["cold_opens"], 0);
         assert_eq!(summary(&registry)["reserved_bytes"], 0);
+        let sample = registry.sample();
+        assert_eq!(sample.reads(), 0);
+        assert_eq!(sample.read_reopens(), 0);
+        assert_eq!(sample.cold_open().count, 0);
+    });
+}
+
+#[test]
+fn registry_sample_includes_retired_replay_skips() {
+    crate::shard::space_recovery::with_retired_replay_proof(|stores, keys, proof| {
+        let source =
+            SlotSource::new(stores, RedbCommittedWatermark::new()).with_reconciled_wal(proof);
+        let bounds = bounds(GIB, 16);
+        let hooks = Arc::new(StatsRebuildSlots::new(bounds.max_resident()));
+        let registry =
+            SpaceRegistry::<HeldWrite>::new(source, CustodyCache::new(Some(keys)), bounds, hooks)
+                .unwrap();
+        assert_eq!(registry.sample().replay_retired_skipped(), 1);
     });
 }
 
@@ -955,7 +1021,8 @@ fn stats_generation_hooks_continuation_lane_full() {
                     JobClass::Background,
                     within(Duration::from_secs(10))
                 )
-                .unwrap(),
+                .unwrap()
+                .0,
             LaneAdmission::StartDriver
         );
         let refusal = registry

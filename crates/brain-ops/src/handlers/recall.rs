@@ -607,12 +607,10 @@ fn resident_recall_execution_error(
 ) -> OpError {
     match error {
         QueryExecutionError::Interrupted(cause) => OpError::RecallInterrupted(cause),
-        QueryExecutionError::ScopeMismatch | QueryExecutionError::StaleSnapshot { .. } => {
-            OpError::RecallInvariant {
-                scope: Box::new(scope),
-                source: error,
-            }
-        }
+        QueryExecutionError::ScopeMismatch => OpError::RecallInvariant {
+            scope: Box::new(scope),
+            source: error,
+        },
         QueryExecutionError::InvalidRecallPlan | QueryExecutionError::Budget(_) => {
             OpError::RecallPlan(error)
         }
@@ -3741,7 +3739,7 @@ pub mod tests {
         use brain_planner::query::QueryBudgetError;
         use std::error::Error as _;
 
-        let (scope, frontier) = recall_error_test_frontier();
+        let scope = recall_error_test_scope();
         let cases = [
             (
                 QueryInterrupted::Deadline.into(),
@@ -3757,14 +3755,6 @@ pub mod tests {
                 QueryExecutionError::ScopeMismatch,
                 ErrorCode::InternalError,
                 "internal error: resident RECALL invariant failed: resident generation does not match the authorized query scope",
-            ),
-            (
-                QueryExecutionError::StaleSnapshot {
-                    expected: frontier,
-                    observed: frontier,
-                },
-                ErrorCode::InternalError,
-                "internal error: resident RECALL invariant failed: records frontier changed between query phases",
             ),
             (
                 QueryExecutionError::InvalidRecallPlan,
@@ -3851,14 +3841,14 @@ pub mod tests {
                     source,
                 } => {
                     assert_eq!(**actual, scope);
-                    assert!(error
-                        .source()
-                        .unwrap()
-                        .downcast_ref::<QueryExecutionError>()
-                        .is_some());
-                    if let QueryExecutionError::StaleSnapshot { expected, observed } = source {
-                        assert_eq!((*expected, *observed), (frontier, frontier));
-                    }
+                    assert!(std::ptr::eq(
+                        error
+                            .source()
+                            .unwrap()
+                            .downcast_ref::<QueryExecutionError>()
+                            .unwrap(),
+                        source
+                    ));
                 }
                 OpError::RecallPlan(cause) => {
                     assert!(std::ptr::eq(
@@ -3881,15 +3871,9 @@ pub mod tests {
         }
     }
 
-    fn recall_error_test_frontier() -> (
-        brain_storage::SpaceIdentity,
-        brain_planner::executor::RecordsFrontier,
-    ) {
+    fn recall_error_test_scope() -> brain_storage::SpaceIdentity {
         let (_root, _resident, permit) = recall_test_resident();
-        let frontier = permit
-            .with_phase_snapshot(std::convert::identity, |snapshot| snapshot.frontier())
-            .unwrap();
-        (permit.identity(), frontier)
+        permit.identity()
     }
 
     /// One published, empty generation held open, with one reader admitted on it.
@@ -5234,7 +5218,6 @@ pub mod tests {
         let (known, conditional) = split_if_embedded(&rendered.plan_text);
         assert_eq!(known, lexical.plan().explain(limit, None, &stats));
         assert!(known.contains("effective_limit=1000 cost="));
-        assert!(!known.contains("cost=unknown"));
         assert_eq!(rendered_cost(known), rendered.estimated_cost_ms);
         assert!(known.contains("SingleLaneRrf rrf_k="));
         assert!(known.contains("Access strategy=GenerationPostings"));

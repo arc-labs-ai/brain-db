@@ -17,16 +17,6 @@ impl LogicalPlan {
     }
 }
 
-impl PhysicalPlan {
-    /// Render the scoped operator tree with access strategies, budgets and estimates.
-    #[must_use]
-    pub fn explain(&self) -> String {
-        let mut output = scope_header("PhysicalPlan", self.scope());
-        render_physical(&mut output, self, 1, false).expect("writing to a String cannot fail");
-        output
-    }
-}
-
 impl ExactRecallPlan {
     /// Render the known plan and the physical outcome contingent on an embedding,
     /// each with its estimated cost against the space's statistics. The embedding is

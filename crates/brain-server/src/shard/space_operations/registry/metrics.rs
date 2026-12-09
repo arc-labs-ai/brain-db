@@ -62,10 +62,22 @@ impl RetireOutcome {
     }
 }
 
-/// One shard's registry counters and lane timings. Every count only grows.
+/// Whether an acquired read used a resident generation or had to open or wait for one.
+#[derive(Clone, Copy)]
+pub enum ReadAcquisition {
+    Warm,
+    Reopened,
+}
+
+/// One shard's registry counters and timings. Every count only grows.
 #[derive(Debug)]
 pub struct RegistryMetrics {
     cold_opens: AtomicU64,
+    cold_open: WorkerHistogram,
+    eviction_skipped_busy: AtomicU64,
+    reads: AtomicU64,
+    read_reopens: AtomicU64,
+    replay_retired_skipped: AtomicU64,
     evictions: AtomicU64,
     slot_faults: AtomicU64,
     retirements: [AtomicU64; 3],
@@ -87,6 +99,11 @@ impl Default for RegistryMetrics {
     fn default() -> Self {
         Self {
             cold_opens: AtomicU64::new(0),
+            cold_open: WorkerHistogram::new(DEFAULT_CYCLE_BUCKETS_SECONDS),
+            eviction_skipped_busy: AtomicU64::new(0),
+            reads: AtomicU64::new(0),
+            read_reopens: AtomicU64::new(0),
+            replay_retired_skipped: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
             slot_faults: AtomicU64::new(0),
             retirements: Default::default(),
@@ -105,6 +122,27 @@ impl Default for RegistryMetrics {
 impl RegistryMetrics {
     pub fn cold_open(&self) {
         self.cold_opens.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn observe_cold_open(&self, elapsed: Duration) {
+        self.cold_open.observe(elapsed.as_secs_f64());
+    }
+
+    pub fn eviction_skipped_busy(&self, count: u64) {
+        self.eviction_skipped_busy
+            .fetch_add(count, Ordering::Relaxed);
+    }
+
+    pub fn record_replay_retired_skipped(&self, count: u64) {
+        self.replay_retired_skipped
+            .fetch_add(count, Ordering::Relaxed);
+    }
+
+    pub fn read_acquired(&self, acquisition: ReadAcquisition) {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        if matches!(acquisition, ReadAcquisition::Reopened) {
+            self.read_reopens.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn eviction(&self) {
@@ -176,10 +214,15 @@ impl RegistryMetrics {
         }
     }
 
-    /// The counters and lane timings as they stand, joined with `census`.
+    /// The counters and timings as they stand, joined with `census`.
     pub fn sample(&self, census: SlotCensus) -> RegistrySample {
         RegistrySample {
             report: self.report(census),
+            cold_open: self.cold_open.snapshot(),
+            eviction_skipped_busy: self.eviction_skipped_busy.load(Ordering::Relaxed),
+            reads: self.reads.load(Ordering::Relaxed),
+            read_reopens: self.read_reopens.load(Ordering::Relaxed),
+            replay_retired_skipped: self.replay_retired_skipped.load(Ordering::Relaxed),
             write_wait: self.write_wait.snapshot(),
             write_service: self.write_service.snapshot(),
             write_append: self.write_append.snapshot(),
@@ -276,6 +319,11 @@ impl SlotCensus {
 #[derive(Clone, Debug)]
 pub struct RegistrySample {
     report: RegistryReport,
+    cold_open: WorkerHistogramSnapshot,
+    eviction_skipped_busy: u64,
+    reads: u64,
+    read_reopens: u64,
+    replay_retired_skipped: u64,
     write_wait: WorkerHistogramSnapshot,
     write_service: WorkerHistogramSnapshot,
     write_append: WorkerHistogramSnapshot,
@@ -300,6 +348,26 @@ impl RegistrySample {
 
     pub fn cold_opens(&self) -> u64 {
         self.report.cold_opens
+    }
+
+    pub fn cold_open(&self) -> &WorkerHistogramSnapshot {
+        &self.cold_open
+    }
+
+    pub fn eviction_skipped_busy(&self) -> u64 {
+        self.eviction_skipped_busy
+    }
+
+    pub fn reads(&self) -> u64 {
+        self.reads
+    }
+
+    pub fn read_reopens(&self) -> u64 {
+        self.read_reopens
+    }
+
+    pub fn replay_retired_skipped(&self) -> u64 {
+        self.replay_retired_skipped
     }
 
     pub fn evictions(&self) -> u64 {
@@ -425,7 +493,9 @@ impl RegistryReport {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{mpsc, Arc, Barrier, Mutex};
+    use std::thread;
 
     use super::*;
 
@@ -589,6 +659,73 @@ mod tests {
             .find(|bucket| bucket.le == Some(bound))
             .unwrap()
             .cumulative_count
+    }
+
+    #[test]
+    fn registry_followup_metrics_record_during_sampling() {
+        let metrics = Arc::new(RegistryMetrics::default());
+        let start = Arc::new(Barrier::new(2));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (completed, completion) = mpsc::channel();
+
+        let sampler = {
+            let metrics = Arc::clone(&metrics);
+            let start = Arc::clone(&start);
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                metrics.sample(SlotCensus::default());
+                start.wait();
+                while !stop.load(Ordering::Relaxed) {
+                    metrics.sample(SlotCensus::default());
+                }
+            })
+        };
+        let writer = {
+            let metrics = Arc::clone(&metrics);
+            thread::spawn(move || {
+                start.wait();
+                for index in 0..64 {
+                    metrics.observe_cold_open(Duration::from_millis(125));
+                    metrics.eviction_skipped_busy(2);
+                    metrics.record_replay_retired_skipped(1);
+                    let acquisition = if index % 2 == 0 {
+                        ReadAcquisition::Warm
+                    } else {
+                        ReadAcquisition::Reopened
+                    };
+                    metrics.read_acquired(acquisition);
+                }
+                completed.send(()).unwrap();
+            })
+        };
+
+        let result = completion.recv_timeout(Duration::from_secs(5));
+        stop.store(true, Ordering::Relaxed);
+        result.expect("writer must finish while sampling is active");
+        writer.join().unwrap();
+        sampler.join().unwrap();
+
+        let sample = metrics.sample(SlotCensus::default());
+        let cold_open = sample.cold_open();
+        assert_eq!(cold_open.count, 64);
+        assert_eq!(cold_open.sum, 8.0);
+        assert_eq!(cumulative_at(cold_open, 0.1), 0);
+        assert_eq!(cumulative_at(cold_open, 0.25), 64);
+        assert_eq!(sample.eviction_skipped_busy(), 128);
+        assert_eq!(sample.reads(), 64);
+        assert_eq!(sample.read_reopens(), 32);
+        assert_eq!(sample.replay_retired_skipped(), 64);
+        assert_eq!(sample.cold_opens(), 0);
+
+        metrics.read_acquired(ReadAcquisition::Warm);
+        let sample = metrics.sample(SlotCensus::default());
+        assert_eq!(sample.reads(), 65);
+        assert_eq!(sample.read_reopens(), 32);
+
+        metrics.read_acquired(ReadAcquisition::Reopened);
+        let sample = metrics.sample(SlotCensus::default());
+        assert_eq!(sample.reads(), 66);
+        assert_eq!(sample.read_reopens(), 33);
     }
 
     #[test]

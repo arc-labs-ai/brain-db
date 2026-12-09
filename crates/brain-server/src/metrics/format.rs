@@ -816,6 +816,52 @@ fn render_space_registry_metrics(
 
     emit_header(
         out,
+        "brain_space_cold_open_seconds",
+        "Time spent on successful physical space opens in seconds.",
+        "histogram",
+    );
+    for (shard_id, sample) in samples {
+        emit_worker_histogram(
+            out,
+            "brain_space_cold_open_seconds",
+            &format!("shard=\"{shard_id}\""),
+            sample.cold_open(),
+        );
+    }
+
+    type CounterGetter = fn(&RegistrySample) -> u64;
+    let counters: [(&str, &str, CounterGetter); 4] = [
+        (
+            "brain_space_eviction_skipped_busy_total",
+            "Busy space examinations skipped by the eviction sweep.",
+            RegistrySample::eviction_skipped_busy,
+        ),
+        (
+            "brain_space_reads_total",
+            "Successful published-generation acquisitions for reads.",
+            RegistrySample::reads,
+        ),
+        (
+            "brain_space_read_reopen_total",
+            "Read acquisitions that opened or waited for a generation.",
+            RegistrySample::read_reopens,
+        ),
+        (
+            "brain_space_replay_retired_skipped_total",
+            "WAL records skipped at startup because their generation was retired.",
+            RegistrySample::replay_retired_skipped,
+        ),
+    ];
+    for (name, help, get) in counters {
+        emit_header(out, name, help, "counter");
+        for (shard_id, sample) in samples {
+            writeln!(out, "{name}{{shard=\"{shard_id}\"}} {}", get(sample))
+                .expect("writing metrics to a String cannot fail");
+        }
+    }
+
+    emit_header(
+        out,
         "brain_space_evictions_total",
         "Idle spaces evicted from the registry to make room.",
         "counter",

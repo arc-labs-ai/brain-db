@@ -882,6 +882,10 @@ PLAN(start, goal, budget, strategy_hint?, session_filter?, request_id?, txn_id?,
   → stream of PlanResponseFrame
 ```
 
+An exact space refuses PLAN, with or without `txn_id`, with
+`ExactSpaceUnsupported` before any transaction or space is read. See
+[transaction operation semantics](04_transactions.md#5-operation-semantics-within-a-transaction).
+
 `start` and `goal` are each a `PlanState` — one of
 `ByMemoryId(MemoryId)`, `ByText(String)` or `ByVector { offset, dim }`. There is
 no separate "goal text" field and no `space_id` field: the space comes from the
@@ -1259,6 +1263,10 @@ REASON(observation, depth, confidence_threshold, max_inferences,
        budget_wall_time_ms, session_filter?, request_id?, txn_id?, trace?, act_as?)
   → stream of ReasonResponseFrame
 ```
+
+An exact space refuses REASON, with or without `txn_id`, with
+`ExactSpaceUnsupported` before any transaction or space is read. See
+[transaction operation semantics](04_transactions.md#5-operation-semantics-within-a-transaction).
 
 `observation` is an `ObservationInput` — `ByMemoryId(MemoryId)` or
 `ByText(String)`. There is no separate query-text field and no `space_id` field.

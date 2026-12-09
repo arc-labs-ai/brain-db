@@ -175,7 +175,7 @@ fn recall_context(fixture: &Fixture) -> brain_ops::OpsContext {
     brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)
 }
 
-fn recall_request(txn_id: Option<[u8; 16]>) -> RecallRequest {
+pub fn recall_request(txn_id: Option<[u8; 16]>) -> RecallRequest {
     RecallRequest {
         cue_text: TEXT.into(),
         subject_name: String::new(),
@@ -581,6 +581,7 @@ fn transaction_reader_runs_beside_a_pending_write() {
                 caller.clone(),
                 txn_id,
                 Arc::clone(&store),
+                super::super::TransactionReaderPurpose::Query,
             ),
         )
         .await
@@ -606,6 +607,108 @@ fn transaction_reader_runs_beside_a_pending_write() {
             .abort_transaction(caller, txn_id, store)
             .await
             .unwrap();
+        owner.close().await;
+    });
+}
+
+async fn plain_read_fixture(fixture: &Fixture) -> Arc<SpaceOperations> {
+    let (owner, drain) = fixture.owner();
+    encode_committed(fixture, &owner, &drain, fixture.first, 1, 1).await;
+    owner
+}
+
+#[test]
+fn plain_reads_count_one_acquisition_each_recall() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let owner = plain_read_fixture(&fixture).await;
+        let before = owner.registry_sample().reads();
+        let frame = recall(
+            &owner,
+            full_caller(fixture.first),
+            recall_request(None),
+            &recall_context(&fixture),
+        )
+        .await
+        .unwrap();
+        assert_eq!(owner.registry_sample().reads() - before, 1, "recall");
+        assert_eq!(recalled(&frame), [fixture.memory(1).raw()]);
+        owner.close().await;
+    });
+}
+
+#[test]
+fn plain_reads_count_one_acquisition_each_inspect() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let owner = plain_read_fixture(&fixture).await;
+        let before = owner.registry_sample().reads();
+        let response = owner
+            .clone()
+            .inspect(
+                full_caller(fixture.first),
+                MemoryInspectRequest {
+                    memory_id: fixture.memory(1).raw(),
+                    act_as: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(owner.registry_sample().reads() - before, 1, "inspect");
+        assert_eq!(response.text, TEXT);
+        owner.close().await;
+    });
+}
+
+#[test]
+fn plain_reads_count_one_acquisition_each_explain() {
+    use brain_protocol::{QueryExplainRequest, QueryRequest, RetrieverSelectionWire};
+
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let owner = plain_read_fixture(&fixture).await;
+        let before = owner.registry_sample().reads();
+        owner
+            .clone()
+            .explain(
+                full_caller(fixture.first),
+                QueryExplainRequest {
+                    query: QueryRequest {
+                        text: TEXT.into(),
+                        entity_anchor: None,
+                        kind_filter: Vec::new(),
+                        predicate_filter: Vec::new(),
+                        session_filter: None,
+                        time_filter: None,
+                        as_of_record_time_unix_nanos: None,
+                        confidence_min: None,
+                        include_tombstoned: false,
+                        include_superseded: false,
+                        limit: 10,
+                        retrievers: RetrieverSelectionWire::Auto,
+                        fusion_config: None,
+                        request_id: [0x52; 16],
+                    },
+                    act_as: None,
+                },
+                Instant::now() + ANSWER_WITHIN,
+            )
+            .await
+            .unwrap();
+        assert_eq!(owner.registry_sample().reads() - before, 1, "explain");
+        owner.close().await;
+    });
+}
+
+#[test]
+fn plain_reads_count_one_acquisition_each_space_read() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let owner = plain_read_fixture(&fixture).await;
+        let before = owner.registry_sample().reads();
+        let items = list(&owner, fixture.first).await.unwrap();
+        assert_eq!(owner.registry_sample().reads() - before, 1, "space read");
+        assert_eq!(listed(&items), [fixture.memory(1).raw()]);
         owner.close().await;
     });
 }

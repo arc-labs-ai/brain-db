@@ -4185,6 +4185,32 @@ enum WalReplyDisposition {
     MustReplay,
 }
 
+/// The transaction a routed native request reads through, and what its
+/// reader serves: a buffered FORGET, LINK or UNLINK checks its transaction's
+/// authority, and a transactional RECALL queries the transaction's
+/// generation. Every other route reads through no transaction.
+fn native_transaction_reader(
+    route: &brain_ops::NativeRoute,
+) -> Option<([u8; 16], space_operations::TransactionReaderPurpose)> {
+    use brain_ops::{NativeRoute, OwnerRequest};
+    use space_operations::TransactionReaderPurpose::{Authority, Query};
+
+    match route {
+        NativeRoute::Transaction(body) => match body {
+            RequestBody::Forget(request) => request.txn_id.map(|id| (id, Authority)),
+            RequestBody::Link(request) => request.txn_id.map(|id| (id, Authority)),
+            RequestBody::Unlink(request) => request.txn_id.map(|id| (id, Authority)),
+            _ => unreachable!("only exact transaction members route here"),
+        },
+        NativeRoute::Owner(OwnerRequest::Recall(request)) => request.txn_id.map(|id| (id, Query)),
+        NativeRoute::Owner(_)
+        | NativeRoute::Catalog(_)
+        | NativeRoute::Ingress
+        | NativeRoute::SpaceRequired
+        | NativeRoute::Refused(_) => None,
+    }
+}
+
 impl WalReplyDisposition {
     fn for_records(records: &[WalRecord]) -> Self {
         if records.is_empty() {
@@ -6641,9 +6667,11 @@ async fn shard_main_loop(
                 let cancellable = is_cancellable_read(&req);
                 admit_and_spawn(permit_rx.clone(), permit_tx.clone(), move || {
                     dispatch_reply(reply_tx, cancellable, "DispatchOp", async move {
-                        use brain_ops::{NativeRoute, OwnerRequest};
+                        use brain_ops::NativeRoute;
                         let route = NativeRoute::for_caller(*req, &caller)?;
-                        let transaction = match &route {
+                        // A refused route, transactional or not, answers
+                        // before any transaction or space is read.
+                        match &route {
                             NativeRoute::SpaceRequired => return Err(OpError::SpaceRequired),
                             NativeRoute::Refused(refusal) => {
                                 return Err(OpError::ExactSpaceUnsupported(*refusal));
@@ -6653,22 +6681,18 @@ async fn shard_main_loop(
                                     "request requires the connection layer".into(),
                                 ));
                             }
-                            NativeRoute::Transaction(body) => match body {
-                                RequestBody::Forget(request) => request.txn_id,
-                                RequestBody::Link(request) => request.txn_id,
-                                RequestBody::Unlink(request) => request.txn_id,
-                                _ => unreachable!("only exact transaction members route here"),
-                            },
-                            NativeRoute::Owner(OwnerRequest::Recall(request)) => request.txn_id,
-                            NativeRoute::Owner(_) | NativeRoute::Catalog(_) => None,
-                        };
-                        let authorized_ops = if let Some(txn_id) = transaction {
+                            NativeRoute::Transaction(_)
+                            | NativeRoute::Owner(_)
+                            | NativeRoute::Catalog(_) => {}
+                        }
+                        let authorized_ops = if let Some((txn_id, purpose)) = native_transaction_reader(&route) {
                             let (authority, reader) = space_operations
                                 .clone()
                                 .authorize_transaction_request_with_reader(
                                     caller.clone(),
                                     txn_id,
                                     Arc::clone(&ops.txn_store),
+                                    purpose,
                                 )
                                 .await?;
                             (*ops)

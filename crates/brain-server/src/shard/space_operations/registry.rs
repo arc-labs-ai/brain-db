@@ -42,8 +42,8 @@ use std::time::{Duration, Instant};
 use brain_core::{NamespaceId, RequestId, SpaceId};
 use brain_ops::{BackpressureCause, OpError};
 use brain_planner::executor::{
-    ResidentSpaceRecords, SpaceReadCapacity, SpaceStoreAdmission, SpaceStoreBudgetError,
-    SpaceStoreOpenAttempt, SpaceStoreResource,
+    ResidentSpaceRead, ResidentSpaceRecords, SpaceReadCapacity, SpaceStoreAdmission,
+    SpaceStoreBudgetError, SpaceStoreOpenAttempt, SpaceStoreResource,
 };
 use brain_storage::SpaceIdentity;
 use parking_lot::Mutex;
@@ -51,8 +51,10 @@ use tracing::Instrument;
 
 use super::custody::{CustodyCache, NamespaceCustody};
 use super::errors::{owner_faulted, space_retiring, unavailable};
+use super::TransactionReaderPurpose;
 
 pub use hints::{HintObservation, SpaceWorkHints};
+use metrics::ReadAcquisition;
 pub use metrics::{
     RegistryMetrics, RegistryReport, RegistrySample, ReportPhase, RetireOutcome, SlotCensus,
 };
@@ -65,7 +67,7 @@ pub use slot::{
     OpenTicket, OpenTurn, OpenWait, PublishedRead, ReadySlot, SlotFault, SlotKind, SlotRead,
     SlotRetirement, SpaceSlot,
 };
-pub use write_lane::{Backpressure, JobClass, LaneAdmission, LaneWork, WriteLane};
+pub use write_lane::{Backpressure, JobClass, LaneAdmission, LaneWork, QueuedJob, WriteLane};
 
 /// How long closing waits for the writes still running on lanes.
 const CLOSE_WAIT: Duration = Duration::from_secs(30);
@@ -76,6 +78,47 @@ const RESIDENCY_RETRY_CEILING_MS: u64 = 5_000;
 
 /// Each cold open moves the open-time average by 1/8 of its distance from it.
 const OPEN_EWMA_WEIGHT: u64 = 8;
+
+/// A caller's wait for the answer to a job it admitted to a slot's lane.
+/// It holds no claim on the slot, so the slot stays evictable once its lane
+/// drains.
+pub struct LaneWait<J: LaneWork> {
+    slot: Weak<Slot<J>>,
+    queued: QueuedJob,
+}
+
+impl<J: LaneWork> LaneWait<J> {
+    /// The job's answer from `answer`. A job that has not started by its
+    /// deadline is answered [`BackpressureCause::QueueDeadline`] then, even
+    /// while the job ahead of it is still running, and never runs. A job
+    /// that started is awaited until the lane answers it. `Err` when the
+    /// lane dropped the job unanswered.
+    pub async fn answer<T>(
+        self,
+        answer: flume::Receiver<Result<T, OpError>>,
+    ) -> Result<Result<T, OpError>, flume::RecvError> {
+        let remaining = self
+            .queued
+            .deadline()
+            .saturating_duration_since(Instant::now());
+        let answered = futures_lite::future::or(async { Some(answer.recv_async().await) }, async {
+            glommio::timer::sleep(remaining).await;
+            None
+        })
+        .await;
+        if let Some(answered) = answered {
+            return answered;
+        }
+        let expired = self
+            .slot
+            .upgrade()
+            .and_then(|slot| slot.lane().expire(&self.queued));
+        match expired {
+            Some(refusal) => Ok(Err(refusal.into())),
+            None => answer.recv_async().await,
+        }
+    }
+}
 
 /// The space a slot owns: a tenant namespace and a named space in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -279,6 +322,8 @@ pub struct SpaceRegistry<J: LaneWork> {
     signal: Arc<ResidencySignal>,
     /// Set once the shard closes the registry: nothing new is admitted.
     closing: AtomicBool,
+    #[cfg(test)]
+    next_read_refusal: Mutex<Option<slot::SlotReadError>>,
 }
 
 impl<J: LaneWork> SpaceRegistry<J> {
@@ -295,6 +340,8 @@ impl<J: LaneWork> SpaceRegistry<J> {
             .map_err(|error| OpError::Internal(format!("space read capacity: {error}")))?;
         let residency = Residency::new(&bounds)
             .map_err(|error| OpError::Internal(format!("space store budget: {error}")))?;
+        let metrics = Arc::new(RegistryMetrics::default());
+        metrics.record_replay_retired_skipped(source.replay_retired_skipped());
         Ok(Self {
             slots: Mutex::new(HashMap::new()),
             residency: Mutex::new(residency),
@@ -304,11 +351,13 @@ impl<J: LaneWork> SpaceRegistry<J> {
             source,
             bounds,
             read_capacity,
-            metrics: Arc::default(),
+            metrics,
             open_waiters: AtomicUsize::new(0),
             open_ewma_us: AtomicU64::new(0),
             signal: Arc::default(),
             closing: AtomicBool::new(false),
+            #[cfg(test)]
+            next_read_refusal: Mutex::default(),
         })
     }
 
@@ -334,9 +383,85 @@ impl<J: LaneWork> SpaceRegistry<J> {
         key: SlotKey,
         deadline: Instant,
     ) -> Result<Arc<PublishedRead>, OpError> {
-        self.resolve(key, deadline)
+        self.resolve(key, deadline, None)
             .await
-            .map(|(_slot, published)| published)
+            .map(|(_slot, published, _)| published)
+    }
+
+    /// Admit and count a query or worker reader. The published generation also
+    /// supplies the vector indexes for reads that need them.
+    pub async fn acquire_read(
+        self: &Arc<Self>,
+        key: SlotKey,
+        deadline: Instant,
+        query_deadline: Option<&brain_planner::executor::QueryDeadline>,
+    ) -> Result<(Arc<PublishedRead>, SlotRead), OpError> {
+        let (_slot, published, acquisition) = self.resolve(key, deadline, None).await?;
+        if let Some(deadline) = query_deadline {
+            deadline.check().map_err(OpError::RecallInterrupted)?;
+        }
+        let read = self.admit_read(&published, Some(acquisition))?;
+        Ok((published, read))
+    }
+
+    fn admit_read(
+        &self,
+        published: &PublishedRead,
+        counted: Option<ReadAcquisition>,
+    ) -> Result<SlotRead, OpError> {
+        #[cfg(test)]
+        let permit = self
+            .next_read_refusal
+            .lock()
+            .take()
+            .map_or_else(|| published.read(), Err);
+        #[cfg(not(test))]
+        let permit = published.read();
+        let read = permit?;
+        if let Some(acquisition) = counted {
+            self.metrics.read_acquired(acquisition);
+        }
+        Ok(read)
+    }
+
+    #[cfg(test)]
+    pub fn refuse_next_read_as_draining(&self) {
+        assert!(self
+            .next_read_refusal
+            .lock()
+            .replace(slot::SlotReadError::Draining)
+            .is_none());
+    }
+
+    /// Admit a reader of the transaction's generation and count it for queries.
+    pub async fn transaction_reader(
+        self: &Arc<Self>,
+        key: SlotKey,
+        deadline: Instant,
+        expected: SpaceIdentity,
+        purpose: TransactionReaderPurpose,
+    ) -> Result<ResidentSpaceRead, OpError> {
+        let (_slot, published, acquisition) = self.resolve(key, deadline, Some(expected)).await?;
+        let registry = Arc::clone(self);
+        let span = tracing::Span::current();
+        glommio::executor()
+            .spawn_blocking(move || {
+                span.in_scope(|| {
+                    #[cfg(feature = "wal-crash-test-hooks")]
+                    if fixtures::selected_identity(registry.source.stores(), published.identity())?
+                        != expected
+                    {
+                        return Err(OpError::TxnNotFound);
+                    }
+                    let counted = match purpose {
+                        TransactionReaderPurpose::Query => Some(acquisition),
+                        TransactionReaderPurpose::Authority => None,
+                    };
+                    let read = registry.admit_read(&published, counted)?;
+                    Ok(read.records().clone())
+                })
+            })
+            .await
     }
 
     /// Admit `work` to the lane of `key`'s slot, opening the slot first when
@@ -347,7 +472,8 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// admitted, the job runs even when its caller stops waiting.
     ///
     /// The job waits in the lane at most until `deadline` or the lane's own
-    /// limit, whichever comes first.
+    /// limit, whichever comes first; the caller awaits its answer through
+    /// the returned [`LaneWait`].
     pub async fn submit<F, Fut>(
         self: &Arc<Self>,
         key: SlotKey,
@@ -355,16 +481,20 @@ impl<J: LaneWork> SpaceRegistry<J> {
         class: JobClass,
         deadline: Instant,
         run: F,
-    ) -> Result<(), OpError>
+    ) -> Result<LaneWait<J>, OpError>
     where
         F: FnMut(Arc<Slot<J>>, J) -> Fut + 'static,
         Fut: Future<Output = ()> + 'static,
     {
-        let (slot, _published) = self.resolve(key, deadline).await?;
+        let (slot, _published, _) = self.resolve(key, deadline, None).await?;
         let waits_until = deadline.min(Instant::now() + self.bounds.lane_max_wait());
-        let admission = slot.lane().try_submit(work, class, waits_until)?;
+        let (admission, queued) = slot.lane().try_submit(work, class, waits_until)?;
+        let wait = LaneWait {
+            slot: Arc::downgrade(&slot),
+            queued,
+        };
         self.start_driver(admission, slot, run);
-        Ok(())
+        Ok(wait)
     }
 
     /// Capture a ready slot's publication without opening the space.
@@ -411,6 +541,9 @@ impl<J: LaneWork> SpaceRegistry<J> {
                 .flatten()
                 .ok_or(ContinuationRefusal::Stale)?
                 .map_err(ContinuationRefusal::Backpressure)?;
+            // A continuation has no waiting caller: the lane itself refuses
+            // it once it waits past its deadline.
+            let (admission, _queued) = admission;
             (Arc::clone(slot), admission)
         };
         self.start_driver(admission, slot, run);
@@ -681,21 +814,33 @@ impl<J: LaneWork> SpaceRegistry<J> {
         self: &Arc<Self>,
         key: SlotKey,
         deadline: Instant,
-    ) -> Result<(Arc<Slot<J>>, Arc<PublishedRead>), OpError> {
+        expected: Option<SpaceIdentity>,
+    ) -> Result<(Arc<Slot<J>>, Arc<PublishedRead>, ReadAcquisition), OpError> {
+        let mut acquisition = ReadAcquisition::Warm;
         loop {
             let SlotTurn { slot, turn } = self.turn(key)?;
             match turn {
                 OpenTurn::Published(published) => {
+                    if expected.is_some_and(|expected| expected != published.identity()) {
+                        return Err(OpError::TxnNotFound);
+                    }
                     #[cfg(feature = "wal-crash-test-hooks")]
                     if fixtures::reopens(self.source.stores(), key, published.identity())
                         && self.withdraw_for_reopen(key, &slot)
                     {
+                        acquisition = ReadAcquisition::Reopened;
                         continue;
                     }
-                    return Ok((slot, published));
+                    return Ok((slot, published, acquisition));
                 }
-                OpenTurn::Open(ticket) => return self.open(key, slot, ticket, deadline).await,
+                OpenTurn::Open(ticket) => {
+                    return self
+                        .open(key, slot, ticket, deadline, expected)
+                        .await
+                        .map(|(slot, published)| (slot, published, ReadAcquisition::Reopened));
+                }
                 OpenTurn::Wait(wait) => {
+                    acquisition = ReadAcquisition::Reopened;
                     drop(slot);
                     self.wait_for_open(wait, deadline).await?;
                 }
@@ -815,18 +960,21 @@ impl<J: LaneWork> SpaceRegistry<J> {
         slot: Arc<Slot<J>>,
         ticket: OpenTicket<Resident<J>>,
         deadline: Instant,
+        expected: Option<SpaceIdentity>,
     ) -> Result<(Arc<Slot<J>>, Arc<PublishedRead>), OpError> {
         let mut opener = Opener {
             registry: Arc::clone(self),
             key,
             slot,
             ticket: Some(ticket),
+            expected,
         };
         loop {
             let seen = self.signal.epoch();
             let started = Instant::now();
+            let span = tracing::Span::current();
             let attempt = glommio::executor()
-                .spawn_blocking(move || opener.attempt())
+                .spawn_blocking(move || span.in_scope(|| opener.attempt()))
                 .await;
             match attempt {
                 Attempt::Published(slot, published) => {
@@ -909,7 +1057,12 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// One attempt at opening `key`, on the blocking pool: close what has
     /// drained, select and charge the generation, evicting to make room,
     /// then open it.
-    fn open_blocking(&self, key: SlotKey) -> Result<OpenedSlot, OpenFailure> {
+    fn open_blocking(
+        &self,
+        key: SlotKey,
+        expected: Option<SpaceIdentity>,
+    ) -> Result<OpenedSlot, OpenFailure> {
+        let started = Instant::now();
         let _span = tracing::debug_span!(
             "space.slot",
             namespace_id = key.namespace().raw(),
@@ -925,6 +1078,9 @@ impl<J: LaneWork> SpaceRegistry<J> {
             &self.bounds,
             self.read_capacity,
             |identity| {
+                if expected.is_some_and(|expected| expected != identity) {
+                    return Err(OpError::TxnNotFound.into());
+                }
                 attempt = Some(self.admit(identity)?);
                 Ok(())
             },
@@ -937,6 +1093,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
             Ok(opened) => match residency.mark_resident(key, &attempt) {
                 Ok(()) => {
                     self.metrics.cold_open();
+                    self.metrics.observe_cold_open(started.elapsed());
                     tracing::debug!("space slot opened");
                     Ok(opened)
                 }
@@ -987,7 +1144,8 @@ impl<J: LaneWork> SpaceRegistry<J> {
     fn evict_one(&self) -> bool {
         let victims: Vec<Arc<Slot<J>>> = {
             let mut slots = self.slots.lock();
-            let keys = self.residency.lock().victims(1, |key| slots.get(key));
+            let (keys, skipped_busy) = self.residency.lock().victims(1, |key| slots.get(key));
+            self.metrics.eviction_skipped_busy(skipped_busy);
             keys.iter().filter_map(|key| slots.remove(key)).collect()
         };
         let mut evicted = false;
@@ -1104,6 +1262,7 @@ struct Opener<J: LaneWork> {
     key: SlotKey,
     slot: Arc<Slot<J>>,
     ticket: Option<OpenTicket<Resident<J>>>,
+    expected: Option<SpaceIdentity>,
 }
 
 /// How one open attempt ended.
@@ -1117,7 +1276,7 @@ enum Attempt<J: LaneWork> {
 impl<J: LaneWork> Opener<J> {
     /// One open attempt, on the blocking pool.
     fn attempt(mut self) -> Attempt<J> {
-        let opened = self.registry.open_blocking(self.key);
+        let opened = self.registry.open_blocking(self.key, self.expected);
         let Some(ticket) = self.ticket.take() else {
             return Attempt::Failed(OpError::Internal(
                 "a space slot opener lost its ticket".into(),

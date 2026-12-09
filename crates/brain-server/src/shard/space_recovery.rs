@@ -111,6 +111,7 @@ pub struct ReconciledSpaceWal {
     shard_uuid: [u8; 16],
     repair_capacity: NonZeroUsize,
     through: Lsn,
+    replay_retired_skipped: u64,
 }
 
 impl ReconciledSpaceWal {
@@ -134,7 +135,8 @@ impl ReconciledSpaceWal {
             .max_by_key(|through| through.raw());
         let wal_dir = paths.wal_dir();
         let durable = MetadataSink::durable_lsn(shared.as_ref());
-        let (report, allocator) = if super::wal_segments_present(&wal_dir)? {
+        let (report, allocator, replay_retired_skipped) = if super::wal_segments_present(&wal_dir)?
+        {
             if let Some(required) = required.filter(|required| required.raw() > durable) {
                 let mut reader =
                     WalReader::open(&wal_dir, shard_uuid).map_err(RecoveryError::from)?;
@@ -153,10 +155,11 @@ impl ReconciledSpaceWal {
                 repair_capacity,
             )?;
             let (report, allocator) = recover(arena, &wal_dir, shard_uuid, &sinks)?;
-            if let Some(space) = sinks.space {
-                space.finish(stores)?;
-            }
-            (Some(report), allocator)
+            let skipped = match sinks.space {
+                Some(space) => space.finish(stores)?,
+                None => 0,
+            };
+            (Some(report), allocator, skipped)
         } else {
             if durable != 0 {
                 return Err(RecoveryError::MissingWalAfterCheckpoint {
@@ -164,7 +167,7 @@ impl ReconciledSpaceWal {
                 }
                 .into());
             }
-            (None, SlotAllocator::rebuild_from_arena(arena))
+            (None, SlotAllocator::rebuild_from_arena(arena), 0)
         };
         let through = Lsn(report.as_ref().map_or(0, |report| report.next_lsn - 1));
         require_repair_prefix(required, through)?;
@@ -175,12 +178,17 @@ impl ReconciledSpaceWal {
             shard_uuid,
             repair_capacity,
             through,
+            replay_retired_skipped,
         };
         Ok((report, allocator, proof))
     }
 
     pub fn through(&self) -> Lsn {
         self.through
+    }
+
+    pub fn replay_retired_skipped(&self) -> u64 {
+        self.replay_retired_skipped
     }
 
     pub fn journal<'a>(
@@ -375,7 +383,7 @@ impl SpaceRecovery {
     /// A refused range leaves the remaining generations to close on drop.
     /// Records skipped because their generation was retired, and entries
     /// left out because their subject was erased, are reported once.
-    pub fn finish(self, stores: &NamespaceStores) -> Result<(), RecoveryError> {
+    pub fn finish(self, stores: &NamespaceStores) -> Result<u64, RecoveryError> {
         let ranges = std::mem::take(&mut *self.repair_ranges.borrow_mut());
         for range in ranges.into_values() {
             self.verify_one_range(stores, &range)?;
@@ -395,7 +403,7 @@ impl SpaceRecovery {
                 "space replay left out entries of erased subjects"
             );
         }
-        Ok(())
+        Ok(skipped)
     }
 
     /// Counts `entries` of one record of `identity`'s generation left out
@@ -1895,6 +1903,9 @@ fn scope(error: impl std::fmt::Display) -> MetadataSinkError {
 fn unavailable(error: impl std::fmt::Display) -> MetadataSinkError {
     MetadataSinkError::Transient(error.to_string())
 }
+
+#[cfg(test)]
+pub use tests::with_retired_replay_proof;
 
 #[cfg(test)]
 mod tests {
@@ -3824,7 +3835,9 @@ mod tests {
         use brain_ops::{writer::channel_wal_sink, RedbCommittedWatermark, TxnStore};
 
         use crate::machine::StatsScanExecutor;
-        use crate::shard::space_operations::{RegistryBounds, SpaceOperations};
+        use crate::shard::space_operations::{
+            RegistryBounds, SpaceOperations, TransactionReaderPurpose,
+        };
 
         const EPISODIC: u8 = 0;
         let fixture = Fixture::new();
@@ -3930,7 +3943,12 @@ mod tests {
                         .unwrap();
                     let (_, reader) = owner
                         .clone()
-                        .authorize_transaction_request_with_reader(caller, txn_id, store)
+                        .authorize_transaction_request_with_reader(
+                            caller,
+                            txn_id,
+                            store,
+                            TransactionReaderPurpose::Query,
+                        )
                         .await
                         .unwrap();
                     let span = tracing::Span::current();
@@ -7214,6 +7232,8 @@ mod tests {
         );
     }
 
+    pub use retire::with_retired_replay_proof;
+
     mod retire {
         use brain_metadata::{begin_space_retirement, finish_space_retirement, GenerationKeyError};
 
@@ -7320,7 +7340,7 @@ mod tests {
             assert_eq!(recovery.retired_skipped.get(), 1);
             assert_eq!(recovery.generations.borrow().len(), 0);
             recovery.apply_retire(&stores, Lsn(2), &record).unwrap();
-            recovery.finish(&stores).unwrap();
+            assert_eq!(recovery.finish(&stores).unwrap(), 1);
 
             assert_eq!(placement(&stores, &fixture, identity), None);
             assert!(!generation_root(&fixture, identity).exists());
@@ -7346,7 +7366,7 @@ mod tests {
                 Some(PlacementState::Active(_))
             ));
             recovery.apply_retire(&stores, Lsn(2), &record).unwrap();
-            recovery.finish(&stores).unwrap();
+            assert_eq!(recovery.finish(&stores).unwrap(), 0);
 
             assert_eq!(placement(&stores, &fixture, identity), None);
             assert!(!generation_root(&fixture, identity).exists());
@@ -7395,6 +7415,35 @@ mod tests {
             assert!(recovery.apply(&stores, Lsn(1), &encode).is_err());
             assert_eq!(recovery.retired_skipped.get(), 0);
             assert_eq!(root_state(&fixture, identity), "live");
+        }
+
+        pub fn with_retired_replay_proof(
+            assert: impl FnOnce(NamespaceStores, Arc<KeystoreKeySources>, ReconciledSpaceWal),
+        ) {
+            let fixture = Fixture::new();
+            let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+            let identity = encode.identity();
+            mark_retiring(&fixture, identity);
+            let record = retire_record(&fixture, identity);
+            fixture.write_wal(vec![
+                encode.wal_record(),
+                record.wal_record(),
+                encode.wal_record(),
+            ]);
+
+            let mut arena = ArenaFile::open(fixture.layout.arena(), SHARD, 16).unwrap();
+            let stores = stores_of(&fixture);
+            let (_, _, proof) = ReconciledSpaceWal::reconcile(
+                &mut arena,
+                fixture.layout.clone(),
+                SHARD,
+                &stores,
+                Some(fixture.custody.clone()),
+                REPAIR_CAPACITY,
+            )
+            .unwrap();
+            assert_eq!(proof.replay_retired_skipped(), 1);
+            assert(stores, fixture.custody.clone(), proof);
         }
 
         /// A synced retire record whose range the watermark never committed

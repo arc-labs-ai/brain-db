@@ -485,8 +485,84 @@ fn query_context_refuses_foreign_generation() {
     ));
 }
 
+/// Commit one explicit `References` link from `source` to `target` as a
+/// background writer would, at the generation's next LSN, and return that LSN.
+fn commit_reference_link(
+    published: &Published,
+    operation: &ResidentSpaceUse,
+    source: MemoryId,
+    target: MemoryId,
+) -> u64 {
+    let identity = published.paths.identity();
+    let link = SpaceTransactionOperation::link(
+        LinkPayload {
+            source: NodeRef::Memory(source),
+            target: NodeRef::Memory(target),
+            edge_kind: EdgeKindRef::Builtin(EdgeKind::References),
+            weight: 0.5,
+            origin: EdgeOrigin::Explicit,
+            space_id: identity.space(),
+            namespace_id: NamespaceId::from(LOCAL_NAMESPACE),
+        },
+        RequestId::from([81; 16]),
+        [82; 32],
+        1,
+    )
+    .unwrap();
+    commit_at_next_lsn(published, operation, link)
+}
+
+/// Commit a soft forget of `memory` as a background writer would, at the
+/// generation's next LSN, and return that LSN.
+fn commit_soft_forget(
+    published: &Published,
+    operation: &ResidentSpaceUse,
+    memory: MemoryId,
+) -> u64 {
+    use brain_storage::wal::payload::{ForgetMode, ForgetPayload, ForgetReason};
+
+    let identity = published.paths.identity();
+    let forget = SpaceTransactionOperation::forget(
+        ForgetPayload {
+            memory_id: memory,
+            request_id: RequestId::from([0x84; 16]),
+            space_id: identity.space(),
+            namespace_id: NamespaceId::from(LOCAL_NAMESPACE),
+            mode: ForgetMode::Soft,
+            reason: ForgetReason::ClientRequest,
+        },
+        [0x85; 32],
+        1,
+    )
+    .unwrap();
+    commit_at_next_lsn(published, operation, forget)
+}
+
+fn commit_at_next_lsn(
+    published: &Published,
+    operation: &ResidentSpaceUse,
+    write: SpaceTransactionOperation,
+) -> u64 {
+    let transaction = SpaceTransactionPayload::new_group(
+        published.paths.identity(),
+        brain_core::TxnId(Uuid::from_bytes([83; 16])),
+        1,
+        vec![write],
+    )
+    .unwrap();
+    let write_lsn = operation
+        .with_phase_snapshot(std::convert::identity, |snapshot| snapshot.frontier())
+        .unwrap()
+        .next_lsn()
+        .max(1);
+    operation
+        .commit_transaction(published.active, Lsn(write_lsn), &transaction, None)
+        .unwrap();
+    write_lsn
+}
+
 #[test]
-fn query_context_second_snapshot_detects_frontier_change() {
+fn query_context_phases_read_the_snapshot_the_first_phase_pinned() {
     let fixture = Fixture::new();
     let published = fixture.publish_fresh(2);
     let identity = published.paths.identity();
@@ -520,43 +596,32 @@ fn query_context_second_snapshot_detects_frontier_change() {
 
     let kind = EdgeKind::References;
     assert!(!operation.memory_edge_exists(source, kind, target).unwrap());
-    let link = SpaceTransactionOperation::link(
-        LinkPayload {
-            source: NodeRef::Memory(source),
-            target: NodeRef::Memory(target),
-            edge_kind: EdgeKindRef::Builtin(kind),
-            weight: 0.5,
-            origin: EdgeOrigin::Explicit,
-            space_id: identity.space(),
-            namespace_id: NamespaceId::from(LOCAL_NAMESPACE),
-        },
-        RequestId::from([81; 16]),
-        [82; 32],
-        1,
-    )
-    .unwrap();
-    let transaction = SpaceTransactionPayload::new_group(
-        identity,
-        brain_core::TxnId(Uuid::from_bytes([83; 16])),
-        1,
-        vec![link],
-    )
-    .unwrap();
-    let write_lsn = before.next_lsn().max(1);
-    operation
-        .commit_transaction(published.active, Lsn(write_lsn), &transaction, None)
-        .unwrap();
+    let write_lsn = commit_reference_link(&published, operation, source, target);
+    assert_eq!(write_lsn, before.next_lsn().max(1));
     assert!(operation.memory_edge_exists(source, kind, target).unwrap());
 
-    let result = context.with_snapshot::<()>(|_| panic!("stale snapshot ran the read callback"));
-    match result {
-        Err(QueryExecutionError::StaleSnapshot { expected, observed }) => {
-            assert_eq!(expected, before);
-            assert_eq!(observed.next_lsn(), write_lsn + 1);
-            assert_eq!(observed.memory_rows(), before.memory_rows());
-        }
-        other => panic!("expected stale snapshot refusal, got {other:?}"),
-    }
+    // A commit between phases is invisible to the query's later phases.
+    let pinned = context
+        .with_snapshot(|snapshot| Ok((snapshot.frontier()?, snapshot.stats()?.edges())))
+        .unwrap();
+    assert_eq!(pinned, (before, Some(0)));
+
+    // The next query pins the committed state.
+    let next = ExecutionContext::new(
+        QueryScope::from_authorized(identity),
+        operation,
+        QueryDeadline::new(
+            Instant::now() + Duration::from_secs(60),
+            Arc::new(AtomicBool::new(false)),
+        ),
+        QueryBudget::new(OperatorBudget::default()),
+    )
+    .unwrap();
+    let after = next
+        .with_snapshot(|snapshot| Ok(snapshot.frontier()?))
+        .unwrap();
+    assert_eq!(after.next_lsn(), write_lsn + 1);
+    assert_eq!(after.memory_rows(), before.memory_rows());
 }
 
 #[test]
@@ -1511,6 +1576,85 @@ fn exact_recall_claims_interrupts_without_partial() {
 }
 
 #[test]
+fn exact_recall_claim_phase_ignores_a_forget_committed_after_the_ranked_phase() {
+    let fixture = Fixture::new();
+    let published = fixture.publish_fresh(2);
+    let identity = published.paths.identity();
+    let keys = recall_keys(None).unwrap();
+    seed_claim_memories(&fixture, &published, &[1]);
+    seed_claims(
+        &fixture,
+        &published,
+        CLAIM_SUBJECT,
+        CLAIM_PREDICATE,
+        &[vec![recall_id(1)]],
+    );
+    put_generation_content(
+        &fixture,
+        &published,
+        &keys,
+        recall_id(9),
+        None,
+        Some("orchard"),
+        None,
+    );
+    let resident = fixture.open(&published);
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
+    let expected = claim_texts(
+        &read_claims(
+            operation,
+            &claim_plan(identity, CLAIM_SUBJECT, CLAIM_PREDICATE, true),
+            QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
+        )
+        .unwrap(),
+    );
+    assert!(!expected.is_empty());
+
+    // A background writer forgets the claim's only evidence while the ranked
+    // lane reads; the claim lane that follows still answers from the query's
+    // one snapshot.
+    let committed = Cell::new(None);
+    let plan = claim_plan(identity, CLAIM_SUBJECT, CLAIM_PREDICATE, true);
+    let query = RecallFixtureQuery::lexical("orchard");
+    let output = operation
+        .execute_exact_recall(
+            &plan,
+            QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
+            query.inputs(),
+            |_| {
+                if committed.get().is_none() {
+                    committed.set(Some(commit_soft_forget(
+                        &published,
+                        operation,
+                        recall_id(1),
+                    )));
+                }
+                true
+            },
+            recall_keys,
+            true,
+        )
+        .unwrap();
+    let write_lsn = committed.get().expect("the ranked lane admitted a row");
+    assert_eq!(claim_texts(&output), expected);
+    let (hits, _) = output.into_parts();
+    assert_eq!(hits.len(), 1);
+    // The next query reads the committed forget: the cell is empty.
+    let next = read_claims(
+        operation,
+        &claim_plan(identity, CLAIM_SUBJECT, CLAIM_PREDICATE, true),
+        QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
+    )
+    .unwrap();
+    assert!(claim_texts(&next).is_empty());
+    let after = operation
+        .with_phase_snapshot(std::convert::identity, |snapshot| snapshot.frontier())
+        .unwrap();
+    assert_eq!(after.next_lsn(), write_lsn + 1);
+}
+
+#[test]
 fn exact_recall_returns_expected_hits_from_pinned_generation() {
     use Retriever::{Lexical, Semantic};
 
@@ -1677,16 +1821,50 @@ fn exact_recall_returns_expected_hits_from_pinned_generation() {
                 }
             }
             if query.include_edges {
-                let explain = plan.pipeline().unwrap().explain();
+                let request = brain_protocol::ops::memory::RecallRequest {
+                    cue_text: query.cue.into(),
+                    subject_name: String::new(),
+                    max_results: query.limit as u32,
+                    confidence_threshold: 0.0,
+                    session_filter: None,
+                    age_bound_unix_nanos: None,
+                    as_of_record_time_unix_nanos: None,
+                    kind_filter: None,
+                    salience_floor: 0.0,
+                    include_edges: true,
+                    include_graph: false,
+                    include_text: true,
+                    request_id: None,
+                    txn_id: None,
+                    trace: false,
+                    act_as: None,
+                    scope: Default::default(),
+                    want: None,
+                    resolved_cell: None,
+                    claims_cursor: Vec::new(),
+                };
+                let explain = brain_ops::handlers::recall::explain_resident_recall(
+                    request,
+                    identity,
+                    brain_planner::query::SpaceStats::unknown(),
+                    recall_fixture_deadline(),
+                )
+                .unwrap()
+                .plan_text;
                 for expected in [
-                    "Hydrate include_edges=true budget(rows=1, candidates=1, bytes=8388608, fanout=4096)",
+                    "Hydrate include_edges=true",
                     "Limit limit=1",
-                    "Access strategy=GenerationPostings budget(rows=uncapped, candidates=65536",
-                    "Access strategy=ExactVectorScan row_cap=4096",
+                    "Access strategy=GenerationPostings",
+                    "If embedding is available",
+                    "Access strategy=ExactVectorScan",
                 ] {
                     assert!(explain.contains(expected), "{explain}");
                 }
                 assert!(explain.contains(&format!("generation={}", identity.generation())));
+                assert_eq!(
+                    plan.pipeline().unwrap().budget(),
+                    OperatorBudget::new(1, 1, 8_388_608, 4096)
+                );
                 let metrics = metrics.unwrap();
                 let lane = metrics.semantic().unwrap();
                 assert_eq!(lane.rows_visited(), 7);
@@ -4027,6 +4205,16 @@ fn exact_recall_postings_lookup_is_bounded() {
     }
 }
 
+fn single_lane_rrf(mut plan: &PhysicalPlan) -> (u32, &PhysicalPlan) {
+    while let PhysicalPlan::Unary(node) = plan {
+        if let UnaryOperator::SingleLaneRrf { rrf_k } = node.operator() {
+            return (rrf_k.get(), node.input());
+        }
+        plan = node.input();
+    }
+    panic!("expected SingleLaneRrf in the unary chain");
+}
+
 #[test]
 fn exact_recall_pruned_lanes_follow_physical_ranking() {
     let fixture = Fixture::new();
@@ -4105,14 +4293,20 @@ fn exact_recall_pruned_lanes_follow_physical_ranking() {
             LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap()).rewrite(NonZeroUsize::MIN);
         let plan = PhysicalPlan::lower_exact_recall(&bound, &logical).unwrap();
         assert_eq!(plan.scope().identity(), identity);
-        let explain = plan.pipeline().unwrap().explain();
-        assert!(explain.contains("SingleLaneRrf rrf_k=30"), "{explain}");
+        let (rrf_k, mut lane) = single_lane_rrf(plan.pipeline().unwrap());
+        assert_eq!(rrf_k, 30);
+        while let PhysicalPlan::Unary(node) = lane {
+            lane = node.input();
+        }
+        let PhysicalPlan::Access(access) = lane else {
+            panic!("expected an access leaf below SingleLaneRrf");
+        };
         assert_eq!(
-            explain.contains("GenerationPostings budget(rows=uncapped"),
+            access.strategy() == AccessStrategy::GenerationPostings,
             survivor == Retriever::Lexical
         );
         assert_eq!(
-            explain.contains("ExactVectorScan"),
+            matches!(access.strategy(), AccessStrategy::ExactVectorScan { .. }),
             survivor == Retriever::Semantic
         );
 
@@ -4426,11 +4620,7 @@ fn exact_recall_interrupts_without_partial_results() {
     ));
 
     let custom_rank = through_hydrate(ranked(), 8 * 1024 * 1024);
-    assert!(custom_rank
-        .pipeline()
-        .unwrap()
-        .explain()
-        .contains("SingleLaneRrf rrf_k=1 "));
+    assert_eq!(single_lane_rrf(custom_rank.pipeline().unwrap()).0, 1);
     let (hits, _) = query
         .execute(operation, &custom_rank, |_| true, postings_fixture_keys)
         .unwrap()

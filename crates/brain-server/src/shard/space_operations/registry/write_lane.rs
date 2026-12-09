@@ -6,14 +6,16 @@
 //! refused at once with [`BackpressureCause::QueueFull`] and a retry estimate
 //! taken from the lane's measured service time. Jobs run strictly in
 //! admission order, one at a time, on the lane's driver. A job whose deadline
-//! passes while it waits is answered [`BackpressureCause::QueueDeadline`]
-//! without running. A job, once admitted, runs even when the caller that
-//! submitted it stops waiting, so a write that reaches the WAL is always
+//! passes before it starts is answered [`BackpressureCause::QueueDeadline`]
+//! and never runs, even while the job ahead of it is still running: its
+//! waiting caller [expires](WriteLane::expire) it at the deadline. A job that
+//! started is never expired. A job, once admitted, runs even when the caller
+//! that submitted it stops waiting, so a write that reaches the WAL is always
 //! applied before it is acknowledged.
 
 use std::future::Future;
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -92,11 +94,60 @@ pub struct LaneLoad {
     pub append_ewma_us: u64,
 }
 
+/// A job admitted to a lane, as its caller holds it while waiting: the
+/// latest instant it may start, and its claim on starting.
+#[derive(Debug)]
+pub struct QueuedJob {
+    turn: Arc<JobTurn>,
+    deadline: Instant,
+}
+
+impl QueuedJob {
+    /// The latest instant the job may start.
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+}
+
+/// Whether a queued job started or was answered for waiting past its
+/// deadline. The driver and the waiting caller race for it; exactly one
+/// wins, so a job is either run or refused, never both.
+#[derive(Debug)]
+struct JobTurn(AtomicU8);
+
+impl JobTurn {
+    const WAITING: u8 = 0;
+    const STARTED: u8 = 1;
+    const EXPIRED: u8 = 2;
+
+    fn waiting() -> Self {
+        Self(AtomicU8::new(Self::WAITING))
+    }
+
+    /// Claim the job for running; `false` once it expired.
+    fn start(&self) -> bool {
+        self.claim(Self::STARTED)
+    }
+
+    /// Claim the job for a deadline refusal; `false` once it started or
+    /// expired.
+    fn expire(&self) -> bool {
+        self.claim(Self::EXPIRED)
+    }
+
+    fn claim(&self, outcome: u8) -> bool {
+        self.0
+            .compare_exchange(Self::WAITING, outcome, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
 struct LaneJob<J> {
     work: J,
     class: JobClass,
     admitted_at: Instant,
     deadline: Instant,
+    turn: Arc<JobTurn>,
 }
 
 /// A space's bounded write queue and its single driver.
@@ -137,13 +188,14 @@ impl<J: LaneWork> WriteLane<J> {
     /// Admit `work` behind every job already admitted, or refuse it with
     /// [`BackpressureCause::QueueFull`] when its class has no free seat. A
     /// refused job is dropped unanswered; the caller answers with the
-    /// refusal.
+    /// refusal. An admitted job must start by `deadline`; its caller keeps
+    /// the returned [`QueuedJob`] to expire it then.
     pub fn try_submit(
         &self,
         work: J,
         class: JobClass,
         deadline: Instant,
-    ) -> Result<LaneAdmission, Backpressure> {
+    ) -> Result<(LaneAdmission, QueuedJob), Backpressure> {
         let position = match class {
             JobClass::Foreground => self
                 .foreground
@@ -160,11 +212,13 @@ impl<J: LaneWork> WriteLane<J> {
         if let Err(position) = position {
             return Err(self.refusal(BackpressureCause::QueueFull, position));
         }
+        let turn = Arc::new(JobTurn::waiting());
         let job = LaneJob {
             work,
             class,
             admitted_at: Instant::now(),
             deadline,
+            turn: Arc::clone(&turn),
         };
         // The channel holds depth + 1 jobs and every queued job holds a seat,
         // so a send after a granted seat finds room.
@@ -172,11 +226,22 @@ impl<J: LaneWork> WriteLane<J> {
             self.release(class);
             return Err(self.refusal(BackpressureCause::QueueFull, self.queued() + 1));
         }
-        if self.running.swap(true, Ordering::SeqCst) {
-            Ok(LaneAdmission::DriverRunning)
+        let admission = if self.running.swap(true, Ordering::SeqCst) {
+            LaneAdmission::DriverRunning
         } else {
-            Ok(LaneAdmission::StartDriver)
-        }
+            LaneAdmission::StartDriver
+        };
+        Ok((admission, QueuedJob { turn, deadline }))
+    }
+
+    /// Answer `job` [`BackpressureCause::QueueDeadline`] if it has not
+    /// started: it then never runs, and its seat frees when the driver
+    /// reaches it. `None` when the job started or was already refused; its
+    /// answer then comes from the lane.
+    pub fn expire(&self, job: &QueuedJob) -> Option<Backpressure> {
+        job.turn
+            .expire()
+            .then(|| self.refusal(BackpressureCause::QueueDeadline, self.queued()))
     }
 
     /// Run admitted jobs in admission order, one at a time, until the lane is
@@ -201,9 +266,16 @@ impl<J: LaneWork> WriteLane<J> {
             };
             let started = Instant::now();
             if started > job.deadline {
-                let refusal = self.refusal(BackpressureCause::QueueDeadline, self.queued());
+                if job.turn.expire() {
+                    let refusal = self.refusal(BackpressureCause::QueueDeadline, self.queued());
+                    job.work.refuse(refusal.into());
+                }
                 self.release(job.class);
-                job.work.refuse(refusal.into());
+                continue;
+            }
+            if !job.turn.start() {
+                // Its caller was already answered QueueDeadline.
+                self.release(job.class);
                 continue;
             }
             run(job.work).await;
@@ -362,7 +434,7 @@ mod tests {
         ran.into_inner()
     }
 
-    fn queue_full(refused: Result<LaneAdmission, Backpressure>) -> Backpressure {
+    fn queue_full(refused: Result<(LaneAdmission, QueuedJob), Backpressure>) -> Backpressure {
         let refusal = refused.unwrap_err();
         assert_eq!(refusal.cause(), BackpressureCause::QueueFull);
         refusal
@@ -469,6 +541,47 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_job_expires_behind_a_running_job_and_never_runs() {
+        let (lane, metrics) = lane(4);
+        let (head, _head_observer) = job(1);
+        let (_, head_turn) = lane
+            .try_submit(head, JobClass::Foreground, later())
+            .unwrap();
+        let (waiting, waiting_observer) = job(2);
+        let (_, waiting_turn) = lane
+            .try_submit(waiting, JobClass::Foreground, later())
+            .unwrap();
+        let live = submit(&lane, 3, JobClass::Foreground);
+
+        let mut ran = Vec::new();
+        block_on(lane.drive(|work: FakeJob| {
+            if work.id == 1 {
+                let refusal = lane
+                    .expire(&waiting_turn)
+                    .expect("a job waiting behind a running one expires");
+                assert_eq!(refusal.cause(), BackpressureCause::QueueDeadline);
+                assert!(lane.expire(&waiting_turn).is_none(), "refused once");
+                assert!(lane.expire(&head_turn).is_none(), "a started job runs");
+            }
+            ran.push(work.id);
+            answer(&work.reply, Ok(work.id));
+            async {}
+        }));
+
+        assert_eq!(ran, vec![1, 3], "the expired job never runs");
+        assert!(
+            waiting_observer.recv().is_err(),
+            "its caller holds the refusal; the lane never answers it"
+        );
+        assert_eq!(live.recv().unwrap().unwrap(), 3);
+        assert_eq!(
+            metrics.backpressure_count(BackpressureCause::QueueDeadline),
+            1
+        );
+        assert_eq!(lane.queued(), 0);
+    }
+
+    #[test]
     fn retry_after_scales_service_time_by_position_within_bounds() {
         let (lane, _) = lane(4);
         assert_eq!(lane.retry_after_ms(10).get(), RETRY_AFTER_FLOOR_MS);
@@ -538,13 +651,15 @@ mod tests {
         let (first, _a) = job(1);
         assert_eq!(
             lane.try_submit(first, JobClass::Foreground, later())
-                .unwrap(),
+                .unwrap()
+                .0,
             LaneAdmission::StartDriver
         );
         let (second, _b) = job(2);
         assert_eq!(
             lane.try_submit(second, JobClass::Foreground, later())
-                .unwrap(),
+                .unwrap()
+                .0,
             LaneAdmission::DriverRunning
         );
         assert!(!lane.is_idle());
@@ -558,7 +673,8 @@ mod tests {
                 late.push(observer);
                 assert_eq!(
                     lane.try_submit(third, JobClass::Foreground, later())
-                        .unwrap(),
+                        .unwrap()
+                        .0,
                     LaneAdmission::DriverRunning
                 );
             }
@@ -575,7 +691,8 @@ mod tests {
         let (fourth, _d) = job(4);
         assert_eq!(
             lane.try_submit(fourth, JobClass::Foreground, later())
-                .unwrap(),
+                .unwrap()
+                .0,
             LaneAdmission::StartDriver
         );
     }

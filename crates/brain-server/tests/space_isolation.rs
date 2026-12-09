@@ -1977,7 +1977,7 @@ async fn txn_recall_rejects_bad_txn_id() {
 
 #[cfg(feature = "wal-crash-test-hooks")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn txn_recall_write_still_refused_while_pending_child() {
+async fn txn_recall_write_hits_queue_deadline_while_pending_child() {
     use tracing::Instrument as _;
 
     let Some(data_dir) = std::env::var_os(TXN_PENDING_RECALL_CHILD_DATA_ENV) else {
@@ -2038,23 +2038,28 @@ async fn txn_recall_write_still_refused_while_pending_child() {
     .await;
     assert_eq!(opcode, Opcode::Error.as_u16());
     let ResponseBody::Error(error) = response else {
-        panic!("expected pending owner refusal")
+        panic!("expected a queued write deadline error")
     };
     assert_eq!(error.code, ErrorCodeWire::Overloaded as u16);
-    println!("pending transaction write refusal verified");
+    assert_eq!(
+        error.message,
+        "overloaded: space write queue cannot meet the deadline"
+    );
+    assert!(error.retry_after_ms.is_some_and(|delay| delay > 0));
+    println!("pending transaction write queue deadline verified");
     std::process::exit(0);
 }
 
 #[cfg(feature = "wal-crash-test-hooks")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn txn_recall_write_still_refused_while_pending() {
+async fn txn_recall_write_hits_queue_deadline_while_pending() {
     let data_dir = tempfile::tempdir().expect("isolated pending transaction directory");
     seed_test_namespace(data_dir.path());
     let child_exe = std::env::current_exe().expect("integration test executable");
     let mut child = KillOnDrop(
         std::process::Command::new(child_exe)
             .arg("--exact")
-            .arg("txn_recall_write_still_refused_while_pending_child")
+            .arg("txn_recall_write_hits_queue_deadline_while_pending_child")
             .arg("--nocapture")
             .env(TXN_PENDING_RECALL_CHILD_DATA_ENV, data_dir.path())
             .stdout(std::process::Stdio::piped())
@@ -2080,7 +2085,7 @@ async fn txn_recall_write_still_refused_while_pending() {
     let mut stdout = child.0.stdout.take().expect("child stdout is captured");
     std::io::Read::read_to_string(&mut stdout, &mut output).expect("read child output");
     assert!(
-        output.contains("pending transaction write refusal verified"),
+        output.contains("pending transaction write queue deadline verified"),
         "{output}"
     );
 }

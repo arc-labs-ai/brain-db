@@ -560,6 +560,24 @@ impl ResidentSpaceVectors {
         ids: &[MemoryId],
     ) -> Result<(), SpaceVectorsError> {
         snapshot.require(self.identity)?;
+        self.forget_committed_memories(self.identity, ids)
+    }
+
+    /// Drop the vectors of committed forgotten or erased memories.
+    ///
+    /// A warming read begun before the drop can re-insert a row. Link planning
+    /// re-checks a hit against its snapshot before using it.
+    ///
+    /// # Errors
+    /// [`SpaceVectorsError::ForeignGeneration`] for another generation.
+    pub fn forget_committed_memories(
+        &self,
+        identity: SpaceIdentity,
+        ids: &[MemoryId],
+    ) -> Result<(), SpaceVectorsError> {
+        if identity != self.identity {
+            return Err(SpaceVectorsError::ForeignGeneration);
+        }
         if let Some(index) = self.memories.lock().index_mut() {
             for id in ids {
                 index.remove(*id);
@@ -1143,6 +1161,35 @@ mod tests {
         let v = vectors(&g);
         assert_eq!(warm_memories_fully(&g, &v), [WarmStep::Warm]);
         assert_eq!(v.memory_state(), WarmState::Warm { rows: 1 });
+    }
+
+    #[test]
+    fn forget_committed_memories_leaves_absent_rows_alone() {
+        let g = Generation::new(1);
+        let v = vectors(&g);
+        let resident = id(1);
+        let absent = id(2);
+        assert_eq!(v.memory_state(), WarmState::Cold);
+        v.forget_committed_memories(g.identity, &[absent]).unwrap();
+        assert_eq!(v.memory_state(), WarmState::Cold);
+
+        g.add(&[Memory::new(1, axis(1))]);
+        assert_eq!(warm_memories_fully(&g, &v), [WarmStep::Warm]);
+        assert_eq!(v.memory_state(), WarmState::Warm { rows: 1 });
+        v.forget_committed_memories(g.identity, &[absent]).unwrap();
+        assert_eq!(v.memory_state(), WarmState::Warm { rows: 1 });
+        assert!(matches!(
+            v.forget_committed_memories(identity(2), &[resident]),
+            Err(SpaceVectorsError::ForeignGeneration)
+        ));
+        assert_eq!(v.memory_state(), WarmState::Warm { rows: 1 });
+
+        v.forget_committed_memories(g.identity, &[resident])
+            .unwrap();
+        assert_eq!(v.memory_state(), WarmState::Warm { rows: 0 });
+        v.forget_committed_memories(g.identity, &[resident])
+            .unwrap();
+        assert_eq!(v.memory_state(), WarmState::Warm { rows: 0 });
     }
 
     #[test]

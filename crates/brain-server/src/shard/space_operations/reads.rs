@@ -100,15 +100,20 @@ impl SpaceOperations {
     ) -> Result<MemoryInspectResponse, OpError> {
         caller.require(brain_metadata::api_keys::bits::RECALL, "MEMORY_INSPECT")?;
         let key = self.slot_key(&caller).await?;
-        let published = self.published(key, None).await?;
+        let (_, read) = self
+            .registry
+            .acquire_read(key, self.wait_until(None), None)
+            .await?;
+        let span = tracing::Span::current();
         glommio::executor()
             .spawn_blocking(move || {
-                let read = published.read()?;
-                brain_ops::handlers::memory_inspect::inspect_resident(
-                    MemoryId::from_raw(request.memory_id),
-                    read.records(),
-                    |subject| read.keys().payload_key(subject).map(ReadPayloadKey),
-                )
+                span.in_scope(|| {
+                    brain_ops::handlers::memory_inspect::inspect_resident(
+                        MemoryId::from_raw(request.memory_id),
+                        read.records(),
+                        |subject| read.keys().payload_key(subject).map(ReadPayloadKey),
+                    )
+                })
             })
             .await
     }
@@ -137,16 +142,21 @@ impl SpaceOperations {
         caller: RequestCaller,
     ) -> Result<Vec<String>, OpError> {
         let key = self.slot_key(&caller).await?;
-        let published = self.published(key, None).await?;
+        let (_, read) = self
+            .registry
+            .acquire_read(key, self.wait_until(None), None)
+            .await?;
+        let span = tracing::Span::current();
         glommio::executor()
             .spawn_blocking(move || {
-                let read = published.read()?;
-                read.records()
-                    .with_scoped_snapshot(unavailable, |txn, scope| {
-                        brain_metadata::space_schema::read_space_schema(txn, scope)
-                            .map(|schema| space_schema_namespaces(schema.as_ref()))
-                            .map_err(unavailable)
-                    })
+                span.in_scope(|| {
+                    read.records()
+                        .with_scoped_snapshot(unavailable, |txn, scope| {
+                            brain_metadata::space_schema::read_space_schema(txn, scope)
+                                .map(|schema| space_schema_namespaces(schema.as_ref()))
+                                .map_err(unavailable)
+                        })
+                })
             })
             .await
     }
@@ -159,14 +169,19 @@ impl SpaceOperations {
         request: brain_ops::NativeSpaceRead,
     ) -> Result<brain_protocol::envelope::response::ResponseBody, OpError> {
         let key = self.slot_key(&caller).await?;
-        let published = self.published(key, None).await?;
+        let (_, read) = self
+            .registry
+            .acquire_read(key, self.wait_until(None), None)
+            .await?;
+        let span = tracing::Span::current();
         glommio::executor()
             .spawn_blocking(move || {
-                let read = published.read()?;
-                read.records()
-                    .with_scoped_snapshot(unavailable, |txn, scope| {
-                        request.read(txn, scope, read.keys())
-                    })
+                span.in_scope(|| {
+                    read.records()
+                        .with_scoped_snapshot(unavailable, |txn, scope| {
+                            request.read(txn, scope, read.keys())
+                        })
+                })
             })
             .await
     }
@@ -184,13 +199,15 @@ impl SpaceOperations {
             brain_planner::executor::QueryDeadline::new(deadline_at, cancellation.token());
         deadline.check().map_err(OpError::RecallInterrupted)?;
         let key = self.slot_key(&caller).await?;
-        let published = self.published(key, Some(deadline_at)).await?;
+        let (_, read) = self
+            .registry
+            .acquire_read(key, self.wait_until(Some(deadline_at)), Some(&deadline))
+            .await?;
         let span = tracing::Span::current();
         glommio::executor()
             .spawn_blocking(move || {
                 span.in_scope(|| {
                     deadline.check().map_err(OpError::RecallInterrupted)?;
-                    let read = published.read()?;
                     let result = brain_ops::handlers::query::handle_query_explain(
                         request,
                         read.records(),
@@ -254,17 +271,25 @@ impl SpaceOperations {
         })??;
         deadline.check().map_err(OpError::RecallInterrupted)?;
         let key = self.slot_key(&caller).await?;
-        let published = self.published(key, Some(deadline_at)).await?;
+        let (published, reader) = if let Some(pinned) = pinned_reader {
+            let published = self.published(key, Some(deadline_at)).await?;
+            deadline.check().map_err(OpError::RecallInterrupted)?;
+            if pinned.identity() != published.identity() {
+                return Err(OpError::TxnNotFound);
+            }
+            (published, pinned)
+        } else {
+            let (published, read) = self
+                .registry
+                .acquire_read(key, self.wait_until(Some(deadline_at)), Some(&deadline))
+                .await?;
+            (published, read.records().clone())
+        };
         let span = tracing::Span::current();
         glommio::executor()
             .spawn_blocking(move || {
                 span.in_scope(|| {
                     deadline.check().map_err(OpError::RecallInterrupted)?;
-                    let reader = match pinned_reader {
-                        Some(pinned) if pinned.identity() == published.identity() => pinned,
-                        Some(_) => return Err(OpError::TxnNotFound),
-                        None => published.read()?.records().clone(),
-                    };
                     let keys = published.keys();
                     let result = query.execute(&reader, deadline, txn_context, |subject| {
                         #[cfg(feature = "wal-crash-test-hooks")]
