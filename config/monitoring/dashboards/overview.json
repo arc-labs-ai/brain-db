@@ -2,102 +2,540 @@
   "title": "Brain — Overview",
   "uid": "brain-overview",
   "schemaVersion": 39,
-  "tags": ["brain"],
-  "time": { "from": "now-6h", "to": "now" },
+  "tags": [
+    "brain",
+    "phase5"
+  ],
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
   "refresh": "30s",
-  "templating": { "list": [] },
-  "annotations": { "list": [] },
+  "templating": {
+    "list": [
+      {
+        "name": "instance",
+        "label": "Instance",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "query": {
+          "query": "label_values(brain_busy_seconds_total, instance)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "definition": "label_values(brain_busy_seconds_total, instance)",
+        "refresh": 1,
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      }
+    ]
+  },
+  "annotations": {
+    "list": []
+  },
   "panels": [
     {
       "id": 1,
-      "title": "Up",
-      "type": "stat",
-      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "targets": [
-        { "expr": "brain_up", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
-      ]
+      "title": "Health",
+      "type": "row",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
     },
     {
       "id": 2,
-      "title": "Build / Version",
+      "title": "Up",
       "type": "stat",
-      "gridPos": { "h": 4, "w": 8, "x": 4, "y": 0 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": {
+        "x": 0,
+        "y": 1,
+        "w": 4,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "links": [
+        {
+          "title": "Drill-down",
+          "url": "/d/brain-drilldown?${__url_time_range}&${__all_variables}"
+        }
+      ],
       "targets": [
-        { "expr": "brain_build_info", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        {
+          "expr": "brain_up{instance=~\"$instance\"}",
+          "legendFormat": "{{instance}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
       ]
     },
     {
       "id": 3,
-      "title": "Shards",
-      "type": "stat",
-      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 0 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "title": "Request rate",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 4,
+        "y": 1,
+        "w": 10,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "links": [
+        {
+          "title": "Drill-down",
+          "url": "/d/brain-drilldown?${__url_time_range}&${__all_variables}"
+        }
+      ],
       "targets": [
-        { "expr": "brain_shards_total", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        {
+          "expr": "sum by (instance, op) (rate(brain_request_total{instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{instance}} · {{op}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
       ]
     },
     {
       "id": 4,
-      "title": "Active Connections",
-      "type": "stat",
-      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 0 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "title": "Refusal ratio",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 14,
+        "y": 1,
+        "w": 10,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "links": [
+        {
+          "title": "Drill-down",
+          "url": "/d/brain-drilldown?${__url_time_range}&${__all_variables}"
+        }
+      ],
       "targets": [
-        { "expr": "sum(brain_connections_active)", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        {
+          "expr": "brain:refusal_ratio:rate5m{instance=~\"$instance\"}",
+          "legendFormat": "{{instance}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
       ]
     },
     {
       "id": 5,
-      "title": "In-flight Requests",
-      "type": "stat",
-      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 0 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "title": "RECALL and ENCODE request p99",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "links": [
+        {
+          "title": "Drill-down",
+          "url": "/d/brain-drilldown?${__url_time_range}&${__all_variables}"
+        }
+      ],
       "targets": [
-        { "expr": "sum(brain_request_active)", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        {
+          "expr": "histogram_quantile(0.99, sum by (instance, op, le) (rate(brain_request_duration_ms_bucket{instance=~\"$instance\",op=~\"recall|encode\"}[5m])))",
+          "legendFormat": "{{instance}} · {{op}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
       ]
     },
     {
       "id": 6,
-      "title": "Request Rate (by op)",
+      "title": "Resident memory (RSS)",
       "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": {
+        "x": 8,
+        "y": 8,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "links": [
+        {
+          "title": "Memory growth",
+          "url": "/d/brain-memory-growth?${__url_time_range}&${__all_variables}"
+        }
+      ],
       "targets": [
-        { "expr": "sum by (op) (rate(brain_request_total[5m]))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        {
+          "expr": "process_memory_resident_bytes{instance=~\"$instance\"}",
+          "legendFormat": "{{instance}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
       ]
     },
     {
       "id": 7,
-      "title": "Request Latency p99 (ms)",
+      "title": "Executor busy time",
       "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": {
+        "x": 16,
+        "y": 8,
+        "w": 8,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: s/s"
+        },
+        "overrides": []
+      },
+      "links": [
+        {
+          "title": "Attribution",
+          "url": "/d/brain-attribution?${__url_time_range}&${__all_variables}"
+        }
+      ],
       "targets": [
-        { "expr": "histogram_quantile(0.99, sum by (le) (rate(brain_request_duration_ms_bucket[5m])))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } },
-        { "expr": "histogram_quantile(0.50, sum by (le) (rate(brain_request_duration_ms_bucket[5m])))", "refId": "B", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        {
+          "expr": "sum by (instance) (rate(brain_executor_busy_seconds_total{instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{instance}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
       ]
     },
     {
       "id": 8,
-      "title": "Error Rate",
-      "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "targets": [
-        { "expr": "sum(rate(brain_request_total{status=\"error\"}[5m]))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
-      ]
+      "title": "Where time goes",
+      "type": "row",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 15,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
     },
     {
       "id": 9,
-      "title": "Resident Memory",
+      "title": "RECALL stage p99",
       "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 9
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "links": [
+        {
+          "title": "Pipeline",
+          "url": "/d/brain-pipeline?${__url_time_range}&${__all_variables}"
+        }
+      ],
       "targets": [
-        { "expr": "process_memory_resident_bytes", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        {
+          "expr": "brain:recall_stage_duration_ms:p99_5m{instance=~\"$instance\"}",
+          "legendFormat": "{{instance}} · {{stage}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
       ]
+    },
+    {
+      "id": 10,
+      "title": "ENCODE stage p99",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 9
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "links": [
+        {
+          "title": "Pipeline",
+          "url": "/d/brain-pipeline?${__url_time_range}&${__all_variables}"
+        }
+      ],
+      "targets": [
+        {
+          "expr": "brain:encode_stage_duration_ms:p99_5m{instance=~\"$instance\"}",
+          "legendFormat": "{{instance}} · {{stage}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "Who uses resources",
+      "type": "row",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 25,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 12,
+      "title": "Top 5 workers by busy time",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 26,
+        "w": 8,
+        "h": 9
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: s/s"
+        },
+        "overrides": []
+      },
+      "links": [
+        {
+          "title": "Attribution",
+          "url": "/d/brain-attribution?${__url_time_range}&${__all_variables}"
+        }
+      ],
+      "targets": [
+        {
+          "expr": "topk(5, sum by (work) (rate(brain_busy_seconds_total{instance=~\"$instance\",work=~\"worker:.+\"}[5m])))",
+          "legendFormat": "{{work}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "title": "Disk I/O by file class",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 8,
+        "y": 26,
+        "w": 8,
+        "h": 9
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps"
+        },
+        "overrides": []
+      },
+      "links": [
+        {
+          "title": "Attribution",
+          "url": "/d/brain-attribution?${__url_time_range}&${__all_variables}"
+        }
+      ],
+      "targets": [
+        {
+          "expr": "sum by (class, dir) (rate(brain_disk_bytes_total{instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{class}} · {{dir}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "title": "Memory by structure",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 16,
+        "y": 26,
+        "w": 8,
+        "h": 9
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "links": [
+        {
+          "title": "Memory growth",
+          "url": "/d/brain-memory-growth?${__url_time_range}&${__all_variables}"
+        }
+      ],
+      "targets": [
+        {
+          "expr": "sum by (structure) (brain_memory_bytes{instance=~\"$instance\"})",
+          "legendFormat": "{{structure}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "expr": "sum(brain:memory_unattributed_bytes{instance=~\"$instance\"})",
+          "legendFormat": "Unattributed",
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ]
+    }
+  ],
+  "links": [
+    {
+      "type": "link",
+      "title": "Attribution",
+      "url": "/d/brain-attribution",
+      "keepTime": true,
+      "includeVars": true
+    },
+    {
+      "type": "link",
+      "title": "Drill-down",
+      "url": "/d/brain-drilldown",
+      "keepTime": true,
+      "includeVars": true
+    },
+    {
+      "type": "link",
+      "title": "Memory growth",
+      "url": "/d/brain-memory-growth",
+      "keepTime": true,
+      "includeVars": true
+    },
+    {
+      "type": "link",
+      "title": "Pipeline",
+      "url": "/d/brain-pipeline",
+      "keepTime": true,
+      "includeVars": true
     }
   ]
 }

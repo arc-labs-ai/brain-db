@@ -7,6 +7,12 @@
   "refresh": "30s",
   "templating": { "list": [] },
   "annotations": { "list": [] },
+  "links": [
+    {"title":"Brain — Drill-down","type":"link","url":"/d/brain-drilldown","keepTime":true,"includeVars":true},
+    {"title":"Brain — Overview","type":"link","url":"/d/brain-overview","keepTime":true,"includeVars":true},
+    {"title":"Brain — Attribution","type":"link","url":"/d/brain-attribution","keepTime":true,"includeVars":true},
+    {"title":"Brain — Memory Growth","type":"link","url":"/d/brain-memory-growth","keepTime":true,"includeVars":true}
+  ],
   "panels": [
     {
       "id": 1,

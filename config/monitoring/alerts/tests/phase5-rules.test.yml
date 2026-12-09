@@ -1,0 +1,138 @@
+rule_files:
+  - ../brain-recording-rules.yml
+  - ../brain-rules.yml
+
+evaluation_interval: 30s
+group_eval_order:
+  - brain-phase5-recording
+  - brain-phase5-alerts
+
+tests:
+  - name: Phase 5 thresholds and hold durations
+    interval: 30s
+    input_series:
+      # RSS changes at 6h. Tracked memory stays constant on both instances.
+      - series: 'process_memory_resident_bytes{instance="above"}'
+        values: '268435456x719 335544320x60'
+      - series: 'process_memory_resident_bytes{instance="below"}'
+        values: '268435456x719 285212672x60'
+      - series: 'brain_memory_bytes{instance="above",structure="redb_cache"}'
+        values: '134217728x780'
+      - series: 'brain_memory_bytes{instance="below",structure="redb_cache"}'
+        values: '134217728x780'
+      - series: 'brain_recall_stage_duration_ms_bucket{instance="above",shard="0",stage="fixture",le="500"}'
+        values: '0x40'
+      - series: 'brain_recall_stage_duration_ms_bucket{instance="above",shard="0",stage="fixture",le="1000"}'
+        values: '0+100x40'
+      - series: 'brain_recall_stage_duration_ms_bucket{instance="above",shard="0",stage="fixture",le="+Inf"}'
+        values: '0+100x40'
+      - series: 'brain_recall_stage_duration_ms_bucket{instance="below",shard="0",stage="fixture",le="500"}'
+        values: '0+100x40'
+      - series: 'brain_recall_stage_duration_ms_bucket{instance="below",shard="0",stage="fixture",le="1000"}'
+        values: '0+100x40'
+      - series: 'brain_recall_stage_duration_ms_bucket{instance="below",shard="0",stage="fixture",le="+Inf"}'
+        values: '0+100x40'
+      - series: 'brain_encode_stage_duration_ms_bucket{instance="above",shard="0",stage="fixture",le="5000"}'
+        values: '0x40'
+      - series: 'brain_encode_stage_duration_ms_bucket{instance="above",shard="0",stage="fixture",le="10000"}'
+        values: '0+100x40'
+      - series: 'brain_encode_stage_duration_ms_bucket{instance="above",shard="0",stage="fixture",le="+Inf"}'
+        values: '0+100x40'
+      - series: 'brain_encode_stage_duration_ms_bucket{instance="below",shard="0",stage="fixture",le="5000"}'
+        values: '0+100x40'
+      - series: 'brain_encode_stage_duration_ms_bucket{instance="below",shard="0",stage="fixture",le="10000"}'
+        values: '0+100x40'
+      - series: 'brain_encode_stage_duration_ms_bucket{instance="below",shard="0",stage="fixture",le="+Inf"}'
+        values: '0+100x40'
+      - series: 'brain_request_total{instance="above"}'
+        values: '0+128x40'
+      - series: 'brain_refusals_total{instance="above",shard="0",reason="owner_busy",op="recall"}'
+        values: '0+8x40'
+      - series: 'brain_extraction_queue_oldest_age_seconds{instance="above",shard="0"}'
+        values: '901x40'
+      - series: 'brain_request_total{instance="below"}'
+        values: '0+128x40'
+      - series: 'brain_refusals_total{instance="below",shard="0",reason="owner_busy",op="recall"}'
+        values: '0+4x40'
+      - series: 'brain_extraction_queue_oldest_age_seconds{instance="below",shard="0"}'
+        values: '900x40'
+
+    alert_rule_test:
+      - eval_time: 6h29m30s
+        alertname: BrainUnattributedMemoryGrowing
+        exp_alerts: []
+      - eval_time: 6h30m
+        alertname: BrainUnattributedMemoryGrowing
+        exp_alerts:
+          - exp_labels:
+              instance: above
+              severity: medium
+            exp_annotations:
+              summary: "Unattributed memory is growing (brain-memory-growth)"
+              description: "Unattributed resident memory exceeds 128 MiB and has grown more than 20% over six hours. Open brain-memory-growth."
+      - eval_time: 10m
+        alertname: BrainRecallStageSlow
+        exp_alerts: []
+      - eval_time: 10m30s
+        alertname: BrainRecallStageSlow
+        exp_alerts:
+          - exp_labels:
+              instance: above
+              severity: medium
+              stage: fixture
+            exp_annotations:
+              summary: "RECALL stage latency is high (brain-drilldown)"
+              description: "A RECALL stage has a five-minute p99 above 500 ms. Open brain-drilldown."
+      - eval_time: 10m
+        alertname: BrainEncodeStageSlow
+        exp_alerts: []
+      - eval_time: 10m30s
+        alertname: BrainEncodeStageSlow
+        exp_alerts:
+          - exp_labels:
+              instance: above
+              severity: medium
+              stage: fixture
+            exp_annotations:
+              summary: "ENCODE stage latency is high (brain-drilldown)"
+              description: "An ENCODE stage has a five-minute p99 above 5000 ms. Open brain-drilldown."
+      - eval_time: 10m
+        alertname: BrainRefusalRateHigh
+        exp_alerts: []
+      - eval_time: 10m30s
+        alertname: BrainRefusalRateHigh
+        exp_alerts:
+          - exp_labels:
+              instance: above
+              severity: medium
+            exp_annotations:
+              summary: "Request refusal ratio is high (brain-overview)"
+              description: "The five-minute ratio of refusals to requests exceeds 5%. Open brain-overview."
+      - eval_time: 14m30s
+        alertname: BrainExtractionQueueAging
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: BrainExtractionQueueAging
+        exp_alerts:
+          - exp_labels:
+              instance: above
+              severity: medium
+            exp_annotations:
+              summary: "Extraction queue item is aging (brain-overview)"
+              description: "The oldest queued extraction has waited more than 15 minutes. Open brain-overview."
+
+    promql_expr_test:
+      - expr: brain:memory_unattributed_bytes
+        eval_time: 6h30m
+        exp_samples:
+          - labels: 'brain:memory_unattributed_bytes{instance="above"}'
+            value: 201326592
+          - labels: 'brain:memory_unattributed_bytes{instance="below"}'
+            value: 150994944
+      - expr: brain:refusal_ratio:rate5m
+        eval_time: 10m30s
+        exp_samples:
+          - labels: 'brain:refusal_ratio:rate5m{instance="above"}'
+            value: 0.0625
+          - labels: 'brain:refusal_ratio:rate5m{instance="below"}'
+            value: 0.03125

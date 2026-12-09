@@ -7,6 +7,7 @@ storage:
       time: 30d
 
 rule_files:
+  - /etc/prometheus/rules/brain-recording-rules.yml
   - /etc/prometheus/rules/brain-rules.yml
 
 scrape_configs:
