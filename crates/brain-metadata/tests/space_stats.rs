@@ -1,7 +1,7 @@
 use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
 use brain_metadata::space_stats::{
     record_transition, RedbSpaceStats, SpaceStatsError, SpaceStatsHeader, StatsAnswer, StatsBudget,
-    StatsDimension, StatsImage, StatsProvider, SPACE_STATS_TABLE,
+    StatsDimension, StatsImage, StatsProvider, StatsWork, SPACE_STATS_TABLE,
 };
 use brain_metadata::tables::memory::{flags, MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::{MetadataDb, RowScope};
@@ -77,7 +77,7 @@ fn write_row(
     txn: &WriteTransaction,
     id: MemoryId,
     after: Option<&MemoryMetadata>,
-) -> Result<(), SpaceStatsError> {
+) -> Result<StatsWork, SpaceStatsError> {
     let mut rows = txn.open_table(MEMORIES_TABLE)?;
     let before = rows.get(id.to_be_bytes())?.map(|row| row.value());
     match after {
@@ -140,7 +140,7 @@ proptest! {
                 kind, session, day, active,
             }));
             let txn = db.begin_write().unwrap();
-            write_row(&txn, MemoryId::pack(NAMESPACE, slot, 1), after.as_ref()).unwrap();
+            let _work = write_row(&txn, MemoryId::pack(NAMESPACE, slot, 1), after.as_ref()).unwrap();
             txn.commit().unwrap();
 
             let txn = db.begin_read().unwrap();
@@ -172,7 +172,7 @@ fn stats_match_exact_counts_packed_slot_endpoints_and_replay() {
     let txn = db.write_txn().unwrap();
     seed_ready(&txn);
     for slot in [0, MAX_SLOT] {
-        write_row(
+        let _work = write_row(
             &txn,
             MemoryId::pack(NAMESPACE, slot, 1),
             Some(&row(slot, &facets)),
@@ -230,47 +230,8 @@ fn assert_replayed_endpoints(db: &MetadataDb) {
     }
 }
 
-#[cfg(debug_assertions)]
 mod write_cost {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use tracing::{span, Event, Metadata, Subscriber};
-
     use super::*;
-
-    #[derive(Default)]
-    struct TableOperations {
-        bitmap: AtomicUsize,
-        cardinality: AtomicUsize,
-    }
-
-    impl Subscriber for TableOperations {
-        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-            metadata.target() == "brain_metadata::space_stats::table_operation"
-        }
-
-        fn event(&self, event: &Event<'_>) {
-            if self.enabled(event.metadata()) {
-                let fields = event.metadata().fields();
-                let count = if fields.field("bitmap").is_some() {
-                    &self.bitmap
-                } else {
-                    assert!(fields.field("cardinality").is_some());
-                    &self.cardinality
-                };
-                count.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
-            unreachable!("the table operation hook emits events only")
-        }
-
-        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
-        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
-        fn enter(&self, _: &span::Id) {}
-        fn exit(&self, _: &span::Id) {}
-    }
 
     fn point_update_cost(population: u64) -> [(usize, usize); 3] {
         let db = database();
@@ -282,7 +243,7 @@ mod write_cost {
         };
         let txn = db.begin_write().unwrap();
         for slot in 0..population {
-            write_row(
+            let _work = write_row(
                 &txn,
                 MemoryId::pack(NAMESPACE, slot, 1),
                 Some(&row(slot, &live)),
@@ -309,17 +270,11 @@ mod write_cost {
                 ..live
             },
         );
-        let dispatch = tracing::Dispatch::new(TableOperations::default());
-        let counts = dispatch.downcast_ref::<TableOperations>().unwrap();
-
         [Some(&live_row), Some(&tombstone), None].map(|after| {
             let txn = db.begin_write().unwrap();
-            tracing::dispatcher::with_default(&dispatch, || write_row(&txn, id, after)).unwrap();
+            let work = write_row(&txn, id, after).unwrap();
             txn.commit().unwrap();
-            (
-                counts.bitmap.swap(0, Ordering::Relaxed),
-                counts.cardinality.swap(0, Ordering::Relaxed),
-            )
+            (work.bitmap_rows(), work.cardinality_rows())
         })
     }
 

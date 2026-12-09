@@ -28,7 +28,7 @@ pub use reconcile::{
     reconcile_space_stats, StatsRebuildError, StatsRebuildProgress, StatsRebuildScan,
     StatsRebuildWriter, StatsReconcile,
 };
-pub use store::{materialize, purge_space_stats, record_transition, SPACE_STATS_TABLE};
+pub use store::{materialize, purge_space_stats, record_transition, StatsWork, SPACE_STATS_TABLE};
 
 #[cfg(test)]
 mod fixtures {

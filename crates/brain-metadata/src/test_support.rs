@@ -65,7 +65,7 @@ pub fn write_memory(
             let image = StatsImage::of(&row);
             memories.insert(&id.to_be_bytes(), row)?;
             drop(memories);
-            record_transition(wtxn, &StatsBudget::PER_SPACE, None, Some(image))?;
+            let _work = record_transition(wtxn, &StatsBudget::PER_SPACE, None, Some(image))?;
         }
     }
     memory_scope_index_put(

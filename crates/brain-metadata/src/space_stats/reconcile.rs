@@ -578,7 +578,7 @@ mod tests {
                 .unwrap()
                 .map(|old| StatsImage::of(&old.value()));
             memory_scope_index_put(&write, NAMESPACE, SPACE, row.memory_id_bytes).unwrap();
-            record_transition(
+            let _work = record_transition(
                 &write,
                 &StatsBudget::PER_SPACE,
                 before,

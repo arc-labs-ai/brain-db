@@ -187,7 +187,7 @@ mod tests {
             )
             .unwrap();
         for row in rows {
-            record_transition(&wtxn, budget, None, Some(StatsImage::of(row))).unwrap();
+            let _work = record_transition(&wtxn, budget, None, Some(StatsImage::of(row))).unwrap();
         }
         wtxn.commit().unwrap();
         db
@@ -299,7 +299,7 @@ mod tests {
                     .as_slice(),
             )
             .unwrap();
-        record_transition(
+        let _work = record_transition(
             &wtxn,
             &StatsBudget::PER_SPACE,
             None,
@@ -328,7 +328,7 @@ mod tests {
             .unwrap()
             .remove(header_key(scope()))
             .unwrap();
-        record_transition(
+        let _work = record_transition(
             &wtxn,
             &StatsBudget::PER_SPACE,
             None,

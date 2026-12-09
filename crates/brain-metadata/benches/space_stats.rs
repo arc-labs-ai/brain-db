@@ -187,7 +187,7 @@ fn write_row(db: &MetadataDb, slot: u64, with_stats: bool, commit: bool) {
         .insert(&row.memory_id_bytes, &row)
         .expect("row");
     if with_stats {
-        record_transition(
+        let _work = record_transition(
             &wtxn,
             &StatsBudget::PER_SPACE,
             None,

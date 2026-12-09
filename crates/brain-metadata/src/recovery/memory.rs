@@ -2210,7 +2210,7 @@ impl MemoryReplay for MetadataDb {
                     mem.kind = memory_kind_to_u8(p.new_kind);
                     t.insert(&key, &mem).map_err(transient)?;
                     drop(t);
-                    record_transition(
+                    let _work = record_transition(
                         &wtxn,
                         &StatsBudget::PER_SPACE,
                         Some(before),
@@ -2264,7 +2264,7 @@ impl MemoryReplay for MetadataDb {
                         );
                         t.insert(&key, &mem).map_err(transient)?;
                         drop(t);
-                        record_transition(
+                        let _work = record_transition(
                             &wtxn,
                             &StatsBudget::PER_SPACE,
                             Some(before),
@@ -2479,7 +2479,7 @@ impl MetadataDb {
             displaced.map(|row| StatsImage::of(&row.value()))
         };
         let memory_is_new = displaced.is_none();
-        record_transition(
+        let _work = record_transition(
             wtxn,
             &StatsBudget::PER_SPACE,
             displaced,
@@ -2893,7 +2893,7 @@ impl MetadataDb {
                 transition.apply(&mut mem);
                 t.insert(&key, &mem).map_err(transient)?;
                 drop(t);
-                record_transition(
+                let _work = record_transition(
                     wtxn,
                     &StatsBudget::PER_SPACE,
                     Some(before),
@@ -3149,7 +3149,7 @@ impl MetadataDb {
                         mem.tombstoned_at_unix_nanos = None;
                         t.insert(&key, &mem).map_err(transient)?;
                         drop(t);
-                        record_transition(
+                        let _work = record_transition(
                             wtxn,
                             &StatsBudget::PER_SPACE,
                             Some(before),
@@ -3450,7 +3450,8 @@ mod tests {
             rows.insert(memory_id.to_be_bytes(), row).unwrap();
             (before, after)
         };
-        record_transition(&write, &StatsBudget::PER_SPACE, Some(before), Some(after)).unwrap();
+        let _work =
+            record_transition(&write, &StatsBudget::PER_SPACE, Some(before), Some(after)).unwrap();
         refile_session_memory(&write, memory_id).unwrap();
         write.commit().unwrap();
         memory_id

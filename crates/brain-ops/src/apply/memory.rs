@@ -523,7 +523,8 @@ fn record_stats(
     before: Option<StatsImage>,
     after: StatsImage,
 ) -> Result<(), ApplyError> {
-    record_transition(wtxn, &StatsBudget::PER_SPACE, before, Some(after)).map_err(ApplyError::from)
+    let _work = record_transition(wtxn, &StatsBudget::PER_SPACE, before, Some(after))?;
+    Ok(())
 }
 
 fn space_id_bytes(a: SpaceId) -> [u8; 16] {

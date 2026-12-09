@@ -65,7 +65,7 @@ impl MetadataDb {
                 scope
             };
             if let Some((namespace_id, space_id_bytes, session_id, was_active, image)) = scope {
-                record_transition(&wtxn, &StatsBudget::PER_SPACE, Some(image), None)?;
+                let _work = record_transition(&wtxn, &StatsBudget::PER_SPACE, Some(image), None)?;
                 memory_scope_index_remove(&wtxn, namespace_id, space_id_bytes, key)
                     .map_err(transient)?;
                 drop_space_memory(&wtxn, namespace_id, space_id_bytes, was_active)

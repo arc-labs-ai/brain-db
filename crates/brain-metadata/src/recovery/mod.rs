@@ -2784,7 +2784,7 @@ mod tests {
         )
         .unwrap();
         reconcile_space_stats(&txn, &StatsBudget::PER_SPACE, scope).unwrap();
-        record_transition(
+        let _work = record_transition(
             &txn,
             &StatsBudget::PER_SPACE,
             Some(StatsImage::of(&row)),

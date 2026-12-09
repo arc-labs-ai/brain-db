@@ -180,11 +180,29 @@ pub fn decode_bitmap(key: &StatsKey, bytes: &[u8]) -> Result<RoaringBitmap, Spac
     Ok(bitmap)
 }
 
+/// Counts bitmap and cardinality row operations during a stats transition.
+#[derive(Default)]
+pub struct StatsWork {
+    bitmap_rows: usize,
+    cardinality_rows: usize,
+}
+
+impl StatsWork {
+    pub fn bitmap_rows(&self) -> usize {
+        self.bitmap_rows
+    }
+
+    pub fn cardinality_rows(&self) -> usize {
+        self.cardinality_rows
+    }
+}
+
 /// Move a memory's slot between bitmaps for one row change, inside the
 /// row's own write transaction. `before` is the image of the row as it was
 /// (`None` when the transaction creates it); `after` the image of the row as
 /// written (`None` when the transaction deletes it). A change that leaves
-/// every facet as it was writes nothing.
+/// every facet as it was writes nothing. The returned counts include reads,
+/// writes and deletes of bitmap and cardinality rows.
 ///
 /// A damaged index is marked unavailable in the same transaction as the
 /// records change. The caller aborts on storage failure.
@@ -193,9 +211,10 @@ pub fn record_transition(
     budget: &StatsBudget,
     before: Option<StatsImage>,
     after: Option<StatsImage>,
-) -> Result<(), SpaceStatsError> {
+) -> Result<StatsWork, SpaceStatsError> {
+    let mut work = StatsWork::default();
     let Some(delta) = StatsImage::diff(before.as_ref(), after.as_ref())? else {
-        return Ok(());
+        return Ok(work);
     };
     validate_slots(&delta)?;
     let mut table = wtxn.open_table(SPACE_STATS_TABLE)?;
@@ -203,7 +222,7 @@ pub fn record_transition(
     let result = match control {
         Ok(Some(header)) => match header.control() {
             (bank, ControlState::Ready { .. }) => {
-                maintain_index(&mut table, budget, &delta, header, bank)
+                maintain_index(&mut table, budget, &delta, header, bank, &mut work)
             }
             (_, ControlState::Rebuilding { .. }) => {
                 append_journal(&mut table, delta.scope, header, before, after)
@@ -226,7 +245,7 @@ pub fn record_transition(
             "space stats index corruption detected",
         );
     }
-    Ok(())
+    Ok(work)
 }
 
 fn validate_slots(delta: &StatsDelta) -> Result<(), SpaceStatsError> {
@@ -310,8 +329,9 @@ fn maintain_index(
     delta: &StatsDelta,
     header: SpaceStatsHeader,
     bank: StatsBank,
+    work: &mut StatsWork,
 ) -> Result<(), SpaceStatsError> {
-    let updated = update_index(table, budget, delta, header, bank)?;
+    let updated = update_index(table, budget, delta, header, bank, work)?;
     if updated != header {
         write_control(table, delta.scope, updated)?;
     }
@@ -330,7 +350,14 @@ pub fn apply_candidate_transition(
     };
     validate_slots(&delta)?;
     let bank = header.ready_bank().ok_or(SpaceStatsError::CorruptHeader)?;
-    update_index(table, budget, &delta, header, bank)
+    update_index(
+        table,
+        budget,
+        &delta,
+        header,
+        bank,
+        &mut StatsWork::default(),
+    )
 }
 
 pub fn replay_journal(
@@ -359,6 +386,7 @@ fn update_index(
     delta: &StatsDelta,
     header: SpaceStatsHeader,
     bank: StatsBank,
+    work: &mut StatsWork,
 ) -> Result<SpaceStatsHeader, SpaceStatsError> {
     let mut store = StatsStore {
         scope: delta.scope,
@@ -366,6 +394,7 @@ fn update_index(
         header,
         table,
         buffer: Vec::with_capacity(CONTAINER_VALUE_BYTES),
+        work,
     };
     if let Some((slot, entries)) = delta.removed {
         for dimension in entries.iter() {
@@ -404,14 +433,15 @@ struct StatsStore<'table, 'txn> {
     /// Serialization scratch for every container this store writes, sized
     /// once for the largest container.
     buffer: Vec<u8>,
+    work: &'table mut StatsWork,
 }
 
 impl StatsStore<'_, '_> {
     /// The container at `key` and its accounted bytes, `0` when absent.
-    fn load(&self, key: &StatsKey) -> Result<(RoaringBitmap, u64), SpaceStatsError> {
-        #[cfg(debug_assertions)]
-        tracing::trace!(target: "brain_metadata::space_stats::table_operation", bitmap = true);
-        match self.table.get(key)? {
+    fn load(&mut self, key: &StatsKey) -> Result<(RoaringBitmap, u64), SpaceStatsError> {
+        let stored = self.table.get(key)?;
+        self.work.bitmap_rows += 1;
+        match stored {
             Some(row) => {
                 let bytes = row.value();
                 let bitmap = decode_bitmap(key, bytes)?;
@@ -428,17 +458,15 @@ impl StatsStore<'_, '_> {
             .map_err(SpaceStatsError::CorruptBitmap)?;
         let checksum = row_checksum(key, &self.buffer);
         self.buffer.extend_from_slice(&checksum);
-        #[cfg(debug_assertions)]
-        tracing::trace!(target: "brain_metadata::space_stats::table_operation", bitmap = true);
         self.table.insert(key, self.buffer.as_slice())?;
+        self.work.bitmap_rows += 1;
         Ok(())
     }
 
-    fn members(&self, dimension: StatsDimension) -> Result<u64, SpaceStatsError> {
+    fn members(&mut self, dimension: StatsDimension) -> Result<u64, SpaceStatsError> {
         let key = bank_cardinality_key(self.scope, self.bank, dimension);
-        #[cfg(debug_assertions)]
-        tracing::trace!(target: "brain_metadata::space_stats::table_operation", cardinality = true);
         let stored = self.table.get(key)?;
+        self.work.cardinality_rows += 1;
         decode_cardinality(&key, stored.as_ref().map(|row| row.value()))
     }
 
@@ -449,17 +477,15 @@ impl StatsStore<'_, '_> {
     ) -> Result<(), SpaceStatsError> {
         let key = bank_cardinality_key(self.scope, self.bank, dimension);
         if members == 0 {
-            #[cfg(debug_assertions)]
-            tracing::trace!(target: "brain_metadata::space_stats::table_operation", cardinality = true);
             self.table.remove(&key)?;
+            self.work.cardinality_rows += 1;
         } else {
             let mut row = [0; 8 + CHECKSUM_LEN];
             let (payload, digest) = row.split_at_mut(8);
             payload.copy_from_slice(&members.to_be_bytes());
             digest.copy_from_slice(&row_checksum(&key, payload));
-            #[cfg(debug_assertions)]
-            tracing::trace!(target: "brain_metadata::space_stats::table_operation", cardinality = true);
             self.table.insert(&key, row.as_slice())?;
+            self.work.cardinality_rows += 1;
         }
         Ok(())
     }
@@ -515,9 +541,8 @@ impl StatsStore<'_, '_> {
             return Ok(());
         }
         if bitmap.is_empty() {
-            #[cfg(debug_assertions)]
-            tracing::trace!(target: "brain_metadata::space_stats::table_operation", bitmap = true);
             self.table.remove(&container)?;
+            self.work.bitmap_rows += 1;
             self.header.resize(old_bytes, 0);
         } else {
             self.store(&container, &bitmap)?;
@@ -582,7 +607,7 @@ mod tests {
         after: Option<&MemoryMetadata>,
     ) {
         let wtxn = db.begin_write().unwrap();
-        record_transition(
+        let _work = record_transition(
             &wtxn,
             budget,
             before.map(StatsImage::of),
@@ -781,7 +806,7 @@ mod tests {
         let wtxn = db.begin_write()?;
         wtxn.open_table(MEMORIES_TABLE)?
             .insert(&row.memory_id_bytes, row)?;
-        record_transition(
+        let _work = record_transition(
             &wtxn,
             &StatsBudget::PER_SPACE,
             None,
