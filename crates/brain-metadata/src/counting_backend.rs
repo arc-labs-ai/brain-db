@@ -1,7 +1,5 @@
 use std::fs::OpenOptions;
-use std::io;
 use std::ops::Bound;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use brain_storage::{record_read, record_write, timed_sync, DiskClass};
 use redb::backends::FileBackend;
@@ -28,47 +26,17 @@ pub fn create_counted(
 pub struct CountingBackend<B: StorageBackend> {
     inner: B,
     class: DiskClass,
-    open_mode: OpenMode,
-}
-
-#[derive(Debug)]
-enum OpenMode {
-    AllowEmpty,
-    Existing { has_written: AtomicBool },
 }
 
 impl<B: StorageBackend> CountingBackend<B> {
     pub fn new(inner: B, class: DiskClass) -> Self {
-        Self {
-            inner,
-            class,
-            open_mode: OpenMode::AllowEmpty,
-        }
-    }
-
-    /// Count I/O and refuse a zero length until the first successful nonempty write.
-    /// Construction performs no I/O or allocation.
-    pub fn existing(inner: B, class: DiskClass) -> Self {
-        Self {
-            inner,
-            class,
-            open_mode: OpenMode::Existing {
-                has_written: AtomicBool::new(false),
-            },
-        }
+        Self { inner, class }
     }
 }
 
 impl<B: StorageBackend> StorageBackend for CountingBackend<B> {
     fn len(&self) -> Result<u64, BackendError> {
-        let len = self.inner.len()?;
-        if let OpenMode::Existing { has_written } = &self.open_mode {
-            // The marker carries no data that needs to be published to another thread.
-            if len == 0 && !has_written.load(Relaxed) {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "empty redb file").into());
-            }
-        }
-        Ok(len)
+        self.inner.len()
     }
 
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
@@ -87,11 +55,6 @@ impl<B: StorageBackend> StorageBackend for CountingBackend<B> {
 
     fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
         self.inner.write(offset, data)?;
-        if let OpenMode::Existing { has_written } = &self.open_mode {
-            if !data.is_empty() && !has_written.load(Relaxed) {
-                has_written.store(true, Relaxed);
-            }
-        }
         record_write(self.class, data.len());
         Ok(())
     }

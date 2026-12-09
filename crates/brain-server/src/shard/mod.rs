@@ -8111,6 +8111,134 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn encode_attribution() {
+        use brain_protocol::envelope::{request::EncodeRequest, response::ResponseBody};
+        use brain_storage::{io_metrics_snapshot, CommitClass, DiskClass, DISK_DIRECTION_LABELS};
+
+        const CHILD: &str = "BRAIN_TEST_ENCODE_ATTRIBUTION_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "shard::tests::encode_attribution", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .expect("run the isolated ENCODE test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "child exited with {}\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            print!("{stdout}");
+            return;
+        }
+
+        brain_telemetry::install_level(Level::Detailed).unwrap();
+        assert_eq!(
+            brain_telemetry::level(),
+            if brain_telemetry::ENABLED {
+                Level::Detailed
+            } else {
+                Level::Counters
+            }
+        );
+
+        let (dir, keys, caller) = space_operations::published_encode_fixture();
+        let mut cfg = stub_spawn_config(dir.path())
+            .with_generation_custody(Some(keys))
+            .with_fixture_extractor_drain_disabled();
+        for (_, worker) in &mut cfg.maintenance_worker_configs {
+            *worker = WorkerConfig {
+                enabled: false,
+                ..worker.clone()
+            };
+        }
+        cfg.frame_reclaim = WorkerConfig {
+            enabled: false,
+            ..cfg.frame_reclaim
+        };
+        let (handle, joiner) = spawn_shard(0, cfg).expect("boot the published-space shard");
+        let op_seconds = || {
+            handle
+                .busy_work_metrics()
+                .snapshot()
+                .iter()
+                .find(|(label, _)| label.kind() == "op" && label.name() == "encode")
+                .expect("op:encode series")
+                .1
+        };
+        let busy_before = op_seconds();
+        let disk_before = io_metrics_snapshot();
+        let ack = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let ack = handle
+                .dispatch_op(
+                    RequestBody::Encode(EncodeRequest {
+                        text: "One new memory for ENCODE attribution.".into(),
+                        session_id: 1,
+                        request_id: *uuid::Uuid::now_v7().as_bytes(),
+                        txn_id: None,
+                        occurred_at_unix_nanos: None,
+                        act_as: None,
+                        wait: brain_protocol::WaitMode::Ack,
+                        allow_duplicates: false,
+                    }),
+                    caller,
+                    tracing::Span::current(),
+                )
+                .await
+                .expect("ENCODE must acknowledge");
+            // Sample after the ACK-producing poll has finished (dispatch_reply
+            // and the Ping arm in this module).
+            handle.ping().await.expect("shard must answer after ENCODE");
+            ack
+        })
+        .await
+        .expect("ENCODE and the shard round trip must finish");
+        let brain_ops::DispatchOutcome::Single(ResponseBody::Encode(ack)) = ack else {
+            panic!("expected an ENCODE acknowledgment");
+        };
+        assert!(ack.lsn > 0);
+        assert!(!ack.was_deduplicated);
+
+        let busy_seconds = op_seconds() - busy_before;
+        let disk_after = io_metrics_snapshot();
+        let wal = DiskClass::Wal as usize;
+        let frames = DiskClass::Frames as usize;
+        let records = CommitClass::Records as usize;
+        let write = DISK_DIRECTION_LABELS
+            .iter()
+            .position(|&direction| direction == "write")
+            .unwrap();
+        let wal_bytes = disk_after.bytes()[wal][write] - disk_before.bytes()[wal][write];
+        let wal_syncs = disk_after.fsync_counts()[wal] - disk_before.fsync_counts()[wal];
+        let frame_syncs = disk_after.fsync_counts()[frames] - disk_before.fsync_counts()[frames];
+        let records_commits = disk_after.commit_duration()[records].count()
+            - disk_before.commit_duration()[records].count();
+
+        drop(handle);
+        let span = tracing::Span::current();
+        tokio::task::spawn_blocking(move || span.in_scope(|| joiner.join()))
+            .await
+            .expect("blocking join")
+            .expect("shard joins cleanly");
+
+        if brain_telemetry::ENABLED {
+            assert!(busy_seconds > 0.0, "op:encode seconds: {busy_seconds}");
+            assert!(wal_bytes > 0, "WAL write bytes: {wal_bytes}");
+            assert!(wal_syncs >= 1, "WAL fsyncs: {wal_syncs}");
+            assert!(frame_syncs >= 1, "frames fsyncs: {frame_syncs}");
+            assert!(records_commits >= 1, "records commits: {records_commits}");
+        } else {
+            assert_eq!(busy_seconds, 0.0, "op:encode seconds");
+            assert_eq!(wal_bytes, 0, "WAL write bytes");
+            assert_eq!(wal_syncs, 0, "WAL fsyncs");
+            assert_eq!(frame_syncs, 0, "frames fsyncs");
+            assert_eq!(records_commits, 0, "records commits");
+        }
+        println!("ENCODE frames fsyncs: {frame_syncs}");
+    }
+
     #[tokio::test]
     async fn queue_wait_dispatch_to_closed_shard_is_observed_and_disconnected() {
         let (tx, rx) = flume::bounded::<ShardRequest>(1);

@@ -39,6 +39,7 @@
 
 use std::time::{Duration, Instant};
 
+use crate::call_metrics::{outcome_of_embed, record_embed_outcome, CallOutcome};
 use crate::embedding::dispatcher::EmbeddingProvider;
 use crate::embedding::identity::{SpaceAgreement, VectorSpaceReference, IDENTITY_PROBE_INPUTS};
 use crate::embedding::transport::{EmbedHttpRequest, EmbedTransport};
@@ -173,6 +174,7 @@ async fn one_answer<P: EmbeddingProvider>(
     let rows = match provider.decode(&response.body) {
         Ok(rows) => rows,
         Err(e) => {
+            record_embed_outcome(name, outcome_of_embed(&e));
             return Err(KeyCheck::Rejected(format!(
                 "`{name}` answered HTTP {} but not the embeddings shape this decode reads: {e}",
                 response.status
@@ -180,6 +182,7 @@ async fn one_answer<P: EmbeddingProvider>(
         }
     };
     if rows.len() != IDENTITY_PROBE_INPUTS.len() {
+        record_embed_outcome(name, CallOutcome::Decode);
         return Err(KeyCheck::Rejected(format!(
             "`{name}` answered {} rows to a {}-input embeddings request; a response whose \
              rows do not match its inputs would store every memory's vector against another \
@@ -192,6 +195,7 @@ async fn one_answer<P: EmbeddingProvider>(
     let asked = provider.dimensions() as usize;
     for row in &rows {
         if row.len() != asked {
+            record_embed_outcome(name, CallOutcome::Decode);
             return Err(KeyCheck::Rejected(format!(
                 "`{name}` was asked for {asked} lanes and answered {}; this endpoint does not \
                  honour `dimensions`, and every row it returns would be refused by the arena",
@@ -199,12 +203,14 @@ async fn one_answer<P: EmbeddingProvider>(
             )));
         }
         if let Some(bad) = row.iter().find(|v| !v.is_finite()) {
+            record_embed_outcome(name, CallOutcome::Decode);
             return Err(KeyCheck::Rejected(format!(
                 "`{name}` returned a non-finite lane ({bad}) in the probe row"
             )));
         }
         let norm = row.iter().map(|v| v * v).sum::<f32>().sqrt();
         if !(norm > 1.0 / PLAUSIBLE_NORM_LIMIT && norm < PLAUSIBLE_NORM_LIMIT) {
+            record_embed_outcome(name, CallOutcome::Decode);
             return Err(KeyCheck::Rejected(format!(
                 "`{name}` returned a row of magnitude {norm}, which no embedding has; the rows \
                  this endpoint serves are not the byte order this decode reads, and normalising \
@@ -213,6 +219,7 @@ async fn one_answer<P: EmbeddingProvider>(
         }
     }
 
+    record_embed_outcome(name, CallOutcome::Ok);
     Ok(Answer { rows, round_trip })
 }
 
@@ -450,6 +457,43 @@ mod tests {
         F: Fn() -> Result<EmbedHttpResponse, EmbedError>,
     {
         check_answers(dimensions, vec![answer(), answer()])
+    }
+
+    #[test]
+    fn a_probe_exchange_counts_only_its_validated_outcome() {
+        use crate::call_metrics::{self, CallKind, Provider};
+
+        if !call_metrics::test_support::in_isolated_process() {
+            return;
+        }
+
+        let provider = TestProvider {
+            key: "sk-test".into(),
+            dimensions: 384,
+        };
+        let cases = [
+            (ScriptedTransport::ok(&probe_rows(384)), CallOutcome::Ok),
+            (ScriptedTransport::status(200, "{}"), CallOutcome::Decode),
+            (
+                ScriptedTransport::ok(&probe_rows(384)[..1]),
+                CallOutcome::Decode,
+            ),
+            (ScriptedTransport::ok(&probe_rows(385)), CallOutcome::Decode),
+        ];
+        let metrics = call_metrics::global();
+        let kind = CallKind::Embed as usize;
+        let label = Provider::OpenAi as usize;
+        for (response, outcome) in cases {
+            let transport = ScriptedTransport::new(vec![response]);
+            let mut expected = metrics.snapshot().calls()[kind][label];
+            let result = futures_lite::future::block_on(one_answer(&provider, &transport));
+            match outcome {
+                CallOutcome::Ok => assert!(result.is_ok()),
+                _ => assert!(matches!(result, Err(KeyCheck::Rejected(_)))),
+            }
+            expected[outcome as usize] += u64::from(brain_telemetry::ENABLED);
+            assert_eq!(metrics.snapshot().calls()[kind][label], expected);
+        }
     }
 
     #[test]

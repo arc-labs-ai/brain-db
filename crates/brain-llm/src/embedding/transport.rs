@@ -14,6 +14,7 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use brain_embed::EmbedError;
+use brain_telemetry::{at_least, Level};
 
 use crate::call_metrics::{self, CallKind, CallOutcome, Provider};
 use crate::embedding::endpoint::AuthScheme;
@@ -141,7 +142,6 @@ impl EmbedTransport for ReqwestTransport {
         let auth_value = self.auth.render(&request.api_key);
         // The whole exchange runs on the provider runtime. A reqwest::Response
         // holds a connection owned by the runtime that created it.
-        let metrics = call_metrics::global();
         let call = run_on_provider_runtime(
             request.timeout,
             async move {
@@ -153,7 +153,13 @@ impl EmbedTransport for ReqwestTransport {
                         detail: denied.to_string(),
                     });
                 }
-                metrics.record_bytes(CallKind::Embed, request.body.len() as u64, 0);
+                if brain_telemetry::ENABLED {
+                    call_metrics::global().record_bytes(
+                        CallKind::Embed,
+                        request.body.len() as u64,
+                        0,
+                    );
+                }
                 let response = http
                     .post(&request.url)
                     .header(auth_header, auth_value)
@@ -175,7 +181,9 @@ impl EmbedTransport for ReqwestTransport {
                         detail: e.to_string(),
                     })?
                     .to_vec();
-                metrics.record_bytes(CallKind::Embed, 0, body.len() as u64);
+                if brain_telemetry::ENABLED {
+                    call_metrics::global().record_bytes(CallKind::Embed, 0, body.len() as u64);
+                }
                 Ok(EmbedHttpResponse {
                     status,
                     retry_after_ms,
@@ -190,23 +198,29 @@ impl EmbedTransport for ReqwestTransport {
             },
         );
         Box::pin(async move {
-            let started = Instant::now();
+            let started = at_least(Level::Timers).then(Instant::now);
             let result = call.await;
-            let outcome = match &result {
-                Ok(response) => match response.status {
-                    200..=299 => CallOutcome::Ok,
-                    401 | 403 => CallOutcome::Auth,
-                    429 => CallOutcome::RateLimit,
-                    _ => CallOutcome::ProviderError,
-                },
-                Err(error) => call_metrics::outcome_of_embed(error),
-            };
-            metrics.record_call(
-                CallKind::Embed,
-                Provider::from_name(provider),
-                outcome,
-                started.elapsed(),
-            );
+            if let Some(started) = started {
+                call_metrics::global().observe_duration(
+                    CallKind::Embed,
+                    Provider::from_name(provider),
+                    started.elapsed(),
+                );
+            }
+            if brain_telemetry::ENABLED {
+                let outcome = match &result {
+                    Ok(response) => match response.status {
+                        200..=299 => None,
+                        401 | 403 => Some(CallOutcome::Auth),
+                        429 => Some(CallOutcome::RateLimit),
+                        _ => Some(CallOutcome::ProviderError),
+                    },
+                    Err(error) => Some(call_metrics::outcome_of_embed(error)),
+                };
+                if let Some(outcome) = outcome {
+                    call_metrics::record_embed_outcome(provider, outcome);
+                }
+            }
             result
         })
     }
@@ -400,16 +414,8 @@ mod client_rules {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn each_exchange_records_one_outcome() {
-        const CHILD: &str = "BRAIN_TEST_EMBED_EXCHANGE_METRICS_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let thread = std::thread::current();
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .env(CHILD, "1")
-                .args(["--exact", thread.name().unwrap()])
-                .status()
-                .unwrap();
-            assert!(status.success());
+    async fn exchange_records_bytes_and_only_terminal_transport_outcomes() {
+        if !call_metrics::test_support::in_isolated_process() {
             return;
         }
 
@@ -432,22 +438,32 @@ mod client_rules {
 
         let ok = post("/ok", Duration::from_secs(10)).await.unwrap();
         assert_eq!(ok.status, 200);
-        expected[CallOutcome::Ok as usize] += 1;
+        assert_eq!(ok.body.as_slice(), EXCHANGE_RESPONSE_BODY);
+        let enabled = u64::from(brain_telemetry::ENABLED);
         let after_ok = metrics.snapshot();
         assert_eq!(after_ok.calls()[kind][provider], expected);
         let [sent, received] = before.bytes()[kind];
         assert_eq!(
             after_ok.bytes()[kind],
             [
-                sent + body.len() as u64,
-                received + EXCHANGE_RESPONSE_BODY.len() as u64,
+                sent + enabled * body.len() as u64,
+                received + enabled * EXCHANGE_RESPONSE_BODY.len() as u64,
             ],
         );
 
         let limited = post("/limited", Duration::from_secs(10)).await.unwrap();
         assert_eq!(limited.status, 429);
-        expected[CallOutcome::RateLimit as usize] += 1;
-        assert_eq!(metrics.snapshot().calls()[kind][provider], expected);
+        assert_eq!(limited.body.as_slice(), EXCHANGE_RESPONSE_BODY);
+        expected[CallOutcome::RateLimit as usize] += enabled;
+        let after_limited = metrics.snapshot();
+        assert_eq!(after_limited.calls()[kind][provider], expected);
+        assert_eq!(
+            after_limited.bytes()[kind],
+            [
+                sent + 2 * enabled * body.len() as u64,
+                received + 2 * enabled * EXCHANGE_RESPONSE_BODY.len() as u64,
+            ],
+        );
 
         let timed_out = post("/slow", Duration::from_millis(50)).await.unwrap_err();
         assert!(matches!(timed_out, EmbedError::ProviderTimeout { .. }));
@@ -455,8 +471,13 @@ mod client_rules {
             call_metrics::outcome_of_embed(&timed_out),
             CallOutcome::Timeout,
         );
-        expected[CallOutcome::Timeout as usize] += 1;
-        assert_eq!(metrics.snapshot().calls()[kind][provider], expected);
+        expected[CallOutcome::Timeout as usize] += enabled;
+        let after_timeout = metrics.snapshot();
+        assert_eq!(after_timeout.calls()[kind][provider], expected);
+        assert_eq!(
+            after_timeout.durations()[kind][provider].count,
+            before.durations()[kind][provider].count + 3 * enabled,
+        );
         server.abort();
     }
 

@@ -120,11 +120,21 @@ impl CallMetrics {
         outcome: CallOutcome,
         elapsed: Duration,
     ) {
-        let kind = kind as usize;
-        let provider = provider as usize;
-        self.calls[kind][provider][outcome as usize].inc();
+        self.record_outcome(kind, provider, outcome);
+        self.observe_duration(kind, provider, elapsed);
+    }
+
+    /// Counts one outcome at the Counters tier.
+    #[inline]
+    pub fn record_outcome(&self, kind: CallKind, provider: Provider, outcome: CallOutcome) {
+        self.calls[kind as usize][provider as usize][outcome as usize].inc();
+    }
+
+    /// Observes one exchange duration at the Timers tier.
+    #[inline]
+    pub fn observe_duration(&self, kind: CallKind, provider: Provider, elapsed: Duration) {
         if at_least(Level::Timers) {
-            self.durations[kind][provider].observe_duration(elapsed);
+            self.durations[kind as usize][provider as usize].observe_duration(elapsed);
         }
     }
 
@@ -218,6 +228,33 @@ pub fn outcome_of_llm(error: &LlmError) -> CallOutcome {
         LlmError::InvalidRequest { .. } | LlmError::ProviderError { .. } => {
             CallOutcome::ProviderError
         }
+    }
+}
+
+/// Counts one embedding exchange outcome.
+#[inline]
+pub fn record_embed_outcome(provider: &str, outcome: CallOutcome) {
+    if brain_telemetry::ENABLED {
+        global().record_outcome(CallKind::Embed, Provider::from_name(provider), outcome);
+    }
+}
+
+#[cfg(test)]
+pub mod test_support {
+    /// Runs a metric fixture alone so concurrent tests cannot change its counters.
+    pub fn in_isolated_process() -> bool {
+        const CHILD: &str = "BRAIN_TEST_EMBED_EXCHANGE_METRICS_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let thread = std::thread::current();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args(["--exact", thread.name().unwrap()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        false
     }
 }
 

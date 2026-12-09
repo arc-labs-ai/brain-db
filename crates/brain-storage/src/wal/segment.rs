@@ -20,10 +20,11 @@
 //!   `is_full()`; `Wal` decides when to create the next segment.
 
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use glommio::io::{BufferedFile, OpenOptions};
 
+use crate::io_metrics::start_sync_sample;
 use crate::wal::record::WalRecord;
 use crate::{record_sync, record_write, DiskClass};
 
@@ -230,9 +231,9 @@ impl WalSegment {
         }
         record_write(DiskClass::Wal, got);
         // Durable header (step 3).
-        let sync_started = Instant::now();
+        let sync_started = start_sync_sample();
         file.fdatasync().await?;
-        record_sync(DiskClass::Wal, sync_started.elapsed());
+        record_sync(DiskClass::Wal, sync_started);
 
         Ok(Self {
             file,
@@ -335,9 +336,9 @@ impl WalSegment {
             return Err(WalSegmentError::ShortWrite { wanted, got });
         }
         record_write(DiskClass::Wal, got);
-        let sync_started = Instant::now();
+        let sync_started = start_sync_sample();
         self.file.fdatasync().await?;
-        record_sync(DiskClass::Wal, sync_started.elapsed());
+        record_sync(DiskClass::Wal, sync_started);
 
         self.bytes_on_disk += got;
 
@@ -605,8 +606,19 @@ mod tests {
             seg.append_record(&r2).unwrap();
             seg.flush_durable().await.unwrap();
             let after = crate::io_metrics_snapshot();
-            assert!(after.bytes()[wal][1] >= before.bytes()[wal][1] + written as u64);
-            assert!(after.fsync_duration()[wal].count() > before.fsync_duration()[wal].count());
+            let write_delta = after.bytes()[wal][1] - before.bytes()[wal][1];
+            let sync_delta = after.fsync_counts()[wal] - before.fsync_counts()[wal];
+            let duration_count_delta =
+                after.fsync_duration()[wal].count() - before.fsync_duration()[wal].count();
+            if brain_telemetry::ENABLED {
+                assert!(write_delta >= written as u64);
+                assert!(sync_delta > 0);
+                assert!(duration_count_delta > 0);
+            } else {
+                assert_eq!(write_delta, 0);
+                assert_eq!(sync_delta, 0);
+                assert_eq!(duration_count_delta, 0);
+            }
             seg.close().await.unwrap();
         });
     }

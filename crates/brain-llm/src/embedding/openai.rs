@@ -77,7 +77,8 @@
 //! text without the caller being told. A memory beyond 8192 tokens is refused
 //! by the provider with a 400.
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use brain_embed::EmbedError;
 
@@ -188,15 +189,27 @@ impl EmbeddingProvider for OpenAiEmbeddings {
     /// the lanes exactly as served in either encoding. A payload this client
     /// cannot read is a refusal, never an empty or partial row.
     fn decode(&self, body: &[u8]) -> Result<Vec<Vec<f32>>, EmbedError> {
-        let payload: EmbeddingsResponse =
-            serde_json::from_slice(body).map_err(|e| EmbedError::ProviderDecode {
-                provider: PROVIDER_OPENAI,
-                detail: format!("embeddings response JSON decode: {e}"),
-            })?;
-        if let Some(usage) = payload.usage {
-            call_metrics::global().record_tokens(CallKind::Embed, usage.prompt_tokens, 0);
-        }
-        let mut data = payload.data;
+        let metered = if brain_telemetry::ENABLED {
+            serde_json::from_slice::<MeteredResponse>(body).ok()
+        } else {
+            None
+        };
+        let mut data = match metered {
+            Some(response) => {
+                if let Some(tokens) = response.prompt_tokens {
+                    call_metrics::global().record_tokens(CallKind::Embed, tokens, 0);
+                }
+                response.data
+            }
+            None => {
+                let payload: EmbeddingsResponse =
+                    serde_json::from_slice(body).map_err(|e| EmbedError::ProviderDecode {
+                        provider: PROVIDER_OPENAI,
+                        detail: format!("embeddings response JSON decode: {e}"),
+                    })?;
+                payload.data
+            }
+        };
         data.sort_unstable_by_key(|row| row.index);
         data.into_iter()
             .map(|row| match row.embedding {
@@ -262,29 +275,179 @@ struct EmbeddingsRequest<'a> {
 #[derive(Deserialize, Debug)]
 struct EmbeddingsResponse {
     data: Vec<EmbeddingRow>,
-    #[serde(default, deserialize_with = "decode_usage")]
-    usage: Option<EmbeddingsUsage>,
 }
 
-#[derive(Deserialize, Debug)]
-struct EmbeddingsUsage {
-    prompt_tokens: u64,
+/// A response object with exactly one data field and optional prompt token accounting.
+struct MeteredResponse {
+    data: Vec<EmbeddingRow>,
+    prompt_tokens: Option<u64>,
 }
 
-fn decode_usage<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<EmbeddingsUsage>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Usage {
-        Counts(EmbeddingsUsage),
-        Ignored(serde::de::IgnoredAny),
+impl<'de> Deserialize<'de> for MeteredResponse {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ResponseVisitor;
+
+        impl<'de> Visitor<'de> for ResponseVisitor {
+            type Value = MeteredResponse;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an embeddings response object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut data = None;
+                let mut prompt_tokens = None;
+                while let Some(field) = map.next_key()? {
+                    match field {
+                        ResponseField::Data => {
+                            if data.is_some() {
+                                return Err(de::Error::duplicate_field("data"));
+                            }
+                            data = Some(map.next_value()?);
+                        }
+                        ResponseField::Usage if prompt_tokens.is_none() => {
+                            prompt_tokens = map.next_value_seed(LenientUsage)?;
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(MeteredResponse {
+                    data: data.ok_or_else(|| de::Error::missing_field("data"))?,
+                    prompt_tokens,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(ResponseVisitor)
+    }
+}
+
+/// Field names used for row decoding and prompt token accounting.
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum ResponseField {
+    Data,
+    Usage,
+    PromptTokens,
+    #[serde(other)]
+    Other,
+}
+
+/// Reads the first unsigned prompt token count in a usage object.
+struct LenientUsage;
+
+/// Accepts any JSON value and counts only an unsigned integer.
+struct PromptTokens;
+
+impl<'de> DeserializeSeed<'de> for LenientUsage {
+    type Value = Option<u64>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for LenientUsage {
+    type Value = Option<u64>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON value with optional prompt token usage")
     }
 
-    Ok(match Usage::deserialize(deserializer)? {
-        Usage::Counts(usage) => Some(usage),
-        Usage::Ignored(_) => None,
-    })
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut tokens = None;
+        while let Some(field) = map.next_key()? {
+            match field {
+                ResponseField::PromptTokens if tokens.is_none() => {
+                    tokens = map.next_value_seed(PromptTokens)?;
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(tokens)
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, seq: S) -> Result<Self::Value, S::Error> {
+        PromptTokens.visit_seq(seq)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for PromptTokens {
+    type Value = Option<u64>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for PromptTokens {
+    type Value = Option<u64>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON value with an optional unsigned token count")
+    }
+
+    fn visit_u64<E: de::Error>(self, tokens: u64) -> Result<Self::Value, E> {
+        Ok(Some(tokens))
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
 }
 
 #[derive(Deserialize, Debug)]
@@ -362,24 +525,60 @@ mod tests {
         }
 
         let client = client();
-        let fixture = response(&[(0, vec![0.25])]);
+        let baseline = br#"{"data":[{"index":0,"embedding":"AACAPg=="}]}"#;
+        let rows = client.decode(baseline).unwrap();
+        assert_eq!(rows, vec![vec![0.25]]);
+
         let metrics = call_metrics::global();
         let kind = CallKind::Embed as usize;
-        let [input, output] = metrics.snapshot().tokens()[kind];
-        assert_eq!(client.decode(&fixture).unwrap(), vec![vec![0.25]]);
-        let expected = [input + 8, output];
-        assert_eq!(metrics.snapshot().tokens()[kind], expected);
+        let enabled = u64::from(brain_telemetry::ENABLED);
+        let duplicate_usage = br#","usage":{"prompt_tokens":8},"usage":{"prompt_tokens":5}"#;
+        let cases: &[(&[u8], u64)] = &[
+            (br#","usage":{"prompt_tokens":8,"total_tokens":8}"#, 8),
+            (b"", 0),
+            (br#","usage":{"prompt_tokens":"unavailable"}"#, 0),
+            (br#","usage":7"#, 0),
+            (br#","usage":null"#, 0),
+            (br#","usage":[1,2]"#, 0),
+            (br#","usage":{"prompt_tokens":-1}"#, 0),
+            (br#","usage":{"prompt_tokens":1e400}"#, 0),
+            (br#","usage":{"prompt_tokens":{"nested":[1,2]}}"#, 0),
+            (br#","usage":{"prompt_tokens":[1,2]}"#, 0),
+            (duplicate_usage, 8),
+            (br#","usage":"x","usage":{"prompt_tokens":8}"#, 8),
+        ];
+        for &(usage, tokens) in cases {
+            let body = [&baseline[..baseline.len() - 1], usage, b"}"].concat();
+            let [input, output] = metrics.snapshot().tokens()[kind];
+            assert_eq!(client.decode(&body).unwrap(), rows, "{body:?}");
+            assert_eq!(
+                metrics.snapshot().tokens()[kind],
+                [input + tokens * enabled, output],
+                "{body:?}"
+            );
+        }
 
-        let mut fixture: serde_json::Value = serde_json::from_slice(&fixture).unwrap();
-        fixture.as_object_mut().unwrap().remove("usage");
-        let body = serde_json::to_vec(&fixture).unwrap();
-        assert_eq!(client.decode(&body).unwrap(), vec![vec![0.25]]);
-        assert_eq!(metrics.snapshot().tokens()[kind], expected);
+        let before = metrics.snapshot().tokens()[kind];
+        let sequence = br#"[[{"index":0,"embedding":"AACAPg=="}]]"#;
+        assert_eq!(client.decode(sequence).unwrap(), rows);
+        assert_eq!(metrics.snapshot().tokens()[kind], before);
 
-        fixture["usage"] = serde_json::json!({"prompt_tokens": "unavailable"});
-        let body = serde_json::to_vec(&fixture).unwrap();
-        assert_eq!(client.decode(&body).unwrap(), vec![vec![0.25]]);
-        assert_eq!(metrics.snapshot().tokens()[kind], expected);
+        let invalid: &[&[u8]] = &[
+            br#"{"usage":{"prompt_tokens":8},"data":[],"data":[]}"#,
+            br#"{"usage":{"prompt_tokens":8}}"#,
+            br#"{"usage":{"prompt_tokens":8},"data":[{"index":0.5,"embedding":"AACAPg=="}]}"#,
+        ];
+        for &body in invalid {
+            let reference = serde_json::from_slice::<EmbeddingsResponse>(body).unwrap_err();
+            let expected = format!("embeddings response JSON decode: {reference}");
+            match client.decode(body).unwrap_err() {
+                EmbedError::ProviderDecode { detail, .. } => {
+                    assert_eq!(detail, expected);
+                }
+                other => panic!("got {other}"),
+            }
+            assert_eq!(metrics.snapshot().tokens()[kind], before);
+        }
     }
 
     /// The width asked for is what preserves every layer below the

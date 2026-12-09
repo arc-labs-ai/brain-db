@@ -31,8 +31,8 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
-use std::time::Instant;
 
+use crate::io_metrics::start_sync_sample;
 use crate::recovery::WalTail;
 use crate::wal::group_commit::{
     AppendHandle, CommitError, GroupCommitConfig, GroupCommitter, WalFault,
@@ -945,13 +945,13 @@ fn fsync_dir(dir: &Path) -> Result<(), WalError> {
     if fd < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    let sync_started = Instant::now();
+    let sync_started = start_sync_sample();
     // SAFETY: `fd` is a valid open fd until `libc::close`.
     let rc = unsafe { libc::fsync(fd) };
     let fsync_err = if rc != 0 {
         Some(std::io::Error::last_os_error())
     } else {
-        record_sync(DiskClass::Wal, sync_started.elapsed());
+        record_sync(DiskClass::Wal, sync_started);
         None
     };
     // SAFETY: `fd` was obtained from `libc::open` and not yet closed.

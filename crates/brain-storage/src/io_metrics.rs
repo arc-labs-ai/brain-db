@@ -122,10 +122,17 @@ pub fn record_write(class: DiskClass, n: usize) {
     record_bytes(class, 1, n);
 }
 
-/// Count a successful sync and record its supplied duration at the timers tier or higher.
+/// Start a timing sample only at the timers tier or higher.
 #[inline]
-pub fn record_sync(class: DiskClass, duration: Duration) {
-    IO.with(|slot| slot.record_sync(class, at_least(Level::Timers).then_some(duration)));
+pub fn start_sync_sample() -> Option<Instant> {
+    at_least(Level::Timers).then(Instant::now)
+}
+
+/// Count a successful sync and observe elapsed time when a sample was started.
+#[inline]
+pub fn record_sync(class: DiskClass, started: Option<Instant>) {
+    let duration = started.map(|start| start.elapsed());
+    IO.with(|slot| slot.record_sync(class, duration));
 }
 
 /// Record a successful commit's supplied duration at the timers tier or higher.
@@ -311,6 +318,56 @@ mod tests {
         assert_eq!(
             success.fsync_duration()[index].count() - failed.fsync_duration()[index].count(),
             u64::from(at_least(Level::Timers))
+        );
+    }
+
+    #[test]
+    fn manual_sync_counts_and_times_at_configured_tier() {
+        const TIER: &str = "BRAIN_TEST_MANUAL_SYNC_TIER";
+        let Some(tier) = std::env::var_os(TIER) else {
+            for tier in ["counters", "timers"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        concat!(
+                            module_path!(),
+                            "::manual_sync_counts_and_times_at_configured_tier"
+                        )
+                        .split_once("::")
+                        .unwrap()
+                        .1,
+                    ])
+                    .env(TIER, tier)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success()
+                        && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+
+        let tier = tier.to_str().unwrap().parse::<Level>().unwrap();
+        brain_telemetry::install_level(tier).unwrap();
+        let timed = brain_telemetry::ENABLED && tier == Level::Timers;
+        let class = DiskClass::Control;
+        let index = class as usize;
+        let before = snapshot();
+        let sample = start_sync_sample();
+        assert_eq!(sample.is_some(), timed);
+        record_sync(class, sample);
+        let after = snapshot();
+        assert_eq!(
+            after.fsync_counts()[index] - before.fsync_counts()[index],
+            u64::from(brain_telemetry::ENABLED)
+        );
+        assert_eq!(
+            after.fsync_duration()[index].count() - before.fsync_duration()[index].count(),
+            u64::from(timed)
         );
     }
 

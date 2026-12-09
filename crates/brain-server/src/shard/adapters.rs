@@ -635,7 +635,11 @@ fn sync_path(path: &std::path::Path) -> std::io::Result<()> {
     timed_sync(DiskClass::Snapshot, || file.sync_all())
 }
 
+#[inline]
 fn record_snapshot_copy(path: &std::path::Path) {
+    if !brain_telemetry::ENABLED {
+        return;
+    }
     if let Ok(metadata) = path.metadata() {
         if let Ok(len) = usize::try_from(metadata.len()) {
             record_write(DiskClass::Snapshot, len);
@@ -1936,7 +1940,12 @@ mod tests {
                 };
                 let before = snapshot_fsyncs();
                 let id = src.take_snapshot().await.expect("take_snapshot");
-                assert!(snapshot_fsyncs() > before);
+                let after = snapshot_fsyncs();
+                if brain_telemetry::ENABLED {
+                    assert!(after > before);
+                } else {
+                    assert_eq!(after, before);
+                }
                 assert_eq!(id.0, 1);
 
                 let listed = src.list_snapshots().await.expect("list_snapshots");

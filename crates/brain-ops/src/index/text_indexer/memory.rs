@@ -17,6 +17,7 @@ use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::MetadataDb;
 use brain_metadata::TextReader;
 use brain_storage::{record_commit, timed_commit, CommitClass};
+use brain_telemetry::{at_least, Level};
 use flume::{bounded, Receiver, Sender};
 use tantivy::index::SegmentId;
 use tantivy::schema::Field;
@@ -781,7 +782,7 @@ async fn purge_merged_deletes(writer: &mut IndexWriter) {
         return;
     }
 
-    let merge_started = Instant::now();
+    let merge_started = at_least(Level::Timers).then(Instant::now);
     if let Err(err) = writer.merge(&with_deletes).await {
         warn!(
             target: "brain_ops::text_indexer",
@@ -791,17 +792,19 @@ async fn purge_merged_deletes(writer: &mut IndexWriter) {
         return;
     }
 
-    record_commit(CommitClass::LexicalMerge, merge_started.elapsed());
+    if let Some(start) = merge_started {
+        record_commit(CommitClass::LexicalMerge, start.elapsed());
+    }
 
-    let gc_started = Instant::now();
+    let gc_started = at_least(Level::Timers).then(Instant::now);
     if let Err(err) = writer.garbage_collect_files().await {
         warn!(
             target: "brain_ops::text_indexer",
             error = %err,
             "hard forget: garbage collect failed; superseded segment files linger until next GC",
         );
-    } else {
-        record_commit(CommitClass::LexicalMerge, gc_started.elapsed());
+    } else if let Some(start) = gc_started {
+        record_commit(CommitClass::LexicalMerge, start.elapsed());
     }
 }
 

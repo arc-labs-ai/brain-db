@@ -51,6 +51,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use brain_telemetry::{at_least, Level};
 use serde::{Deserialize, Serialize};
 
 use crate::call_metrics::{self, CallKind, CallOutcome, Provider};
@@ -227,17 +228,17 @@ impl LlmClient for OpenAIClient {
             },
         );
         Box::pin(async move {
-            let started = Instant::now();
+            let started = at_least(Level::Timers).then(Instant::now);
             let result = call.await;
-            metrics.record_call(
-                CallKind::Llm,
-                Provider::OpenAi,
-                result
-                    .as_ref()
-                    .err()
-                    .map_or(CallOutcome::Ok, call_metrics::outcome_of_llm),
-                started.elapsed(),
-            );
+            let outcome = result
+                .as_ref()
+                .err()
+                .map_or(CallOutcome::Ok, call_metrics::outcome_of_llm);
+            let elapsed = started.map(|started| started.elapsed());
+            metrics.record_outcome(CallKind::Llm, Provider::OpenAi, outcome);
+            if let Some(elapsed) = elapsed {
+                metrics.observe_duration(CallKind::Llm, Provider::OpenAi, elapsed);
+            }
             if let Ok(response)
             | Err(LlmError::EmptyContent {
                 billed: response, ..
@@ -876,7 +877,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn completion_records_one_outcome_per_call() {
+    async fn call_metrics_record_one_outcome_per_completion() {
         // The counters are process-wide and other provider tests run concurrently.
         const CHILD: &str = "BRAIN_TEST_COMPLETION_METRICS_CHILD";
         if std::env::var_os(CHILD).is_none() {
@@ -893,35 +894,58 @@ mod tests {
         let (base, _, server) =
             reasoning_refusal_endpoint("provider-metrics", 429, "{}".into()).await;
         let model = "gpt-4o-mini";
-        let client = OpenAIClient::with_endpoint(model, "sk-test", base);
+        let client = OpenAIClient::with_endpoint(
+            Arc::new(TenantGate::new(1, 1 << 20)),
+            model,
+            "sk-test",
+            base,
+        );
         let request = LlmRequest::new(model, "hello");
         let kind = CallKind::Llm as usize;
         let provider = Provider::OpenAi as usize;
         let metrics = call_metrics::global();
         let before = metrics.snapshot();
+        let recorded = u64::from(brain_telemetry::ENABLED);
 
         let limited = client.complete(request.clone()).await.unwrap_err();
         assert!(matches!(limited, LlmError::RateLimit { .. }));
         let mut expected = before.calls()[kind][provider];
-        expected[CallOutcome::RateLimit as usize] += 1;
+        expected[CallOutcome::RateLimit as usize] += recorded;
         assert_eq!(metrics.snapshot().calls()[kind][provider], expected);
 
         let reply = client.complete(request.clone()).await.unwrap();
-        expected[CallOutcome::Ok as usize] += 1;
+        expected[CallOutcome::Ok as usize] += recorded;
         let after_ok = metrics.snapshot();
         assert_eq!(after_ok.calls()[kind][provider], expected);
         let [input, output] = before.tokens()[kind];
         assert_eq!(
             after_ok.tokens()[kind],
-            [input + reply.tokens_in, output + reply.tokens_out],
+            [
+                input + recorded * reply.tokens_in,
+                output + recorded * reply.tokens_out,
+            ],
         );
 
         let mut expired = request;
         expired.timeout = Duration::ZERO;
         let timed_out = client.complete(expired).await.unwrap_err();
         assert!(matches!(timed_out, LlmError::Timeout));
-        expected[CallOutcome::Timeout as usize] += 1;
-        assert_eq!(metrics.snapshot().calls()[kind][provider], expected);
+        expected[CallOutcome::Timeout as usize] += recorded;
+        let after = metrics.snapshot();
+        assert_eq!(after.calls()[kind][provider], expected);
+        assert_eq!(
+            after.durations()[kind][provider].count,
+            before.durations()[kind][provider].count + 3 * recorded,
+        );
+        assert_eq!(after.tokens()[kind], after_ok.tokens()[kind]);
+        if brain_telemetry::ENABLED {
+            let [sent, received] = after.bytes()[kind];
+            let [sent_before, received_before] = before.bytes()[kind];
+            assert!(sent > sent_before);
+            assert!(received > received_before);
+        } else {
+            assert_eq!(after.bytes()[kind], before.bytes()[kind]);
+        }
         server.abort();
     }
 

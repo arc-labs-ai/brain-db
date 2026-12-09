@@ -32,9 +32,9 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
-use std::time::Instant;
 
 use crate::arena::slot::{Slot, SLOT_SIZE, VECTOR_DIM};
+use crate::io_metrics::start_sync_sample;
 use crate::{record_sync, DiskClass};
 
 // ---------------------------------------------------------------------------
@@ -309,7 +309,7 @@ impl ArenaFile {
 
         // Durably persist the header so a crash before the first slot
         // write doesn't leave a corrupt file.
-        let sync_started = Instant::now();
+        let sync_started = start_sync_sample();
         // SAFETY: header lives at offset 0..HEADER_LEN of the mmap.
         let rc = unsafe { libc::msync(base.as_ptr() as *mut c_void, HEADER_LEN, libc::MS_SYNC) };
         if rc != 0 {
@@ -319,7 +319,7 @@ impl ArenaFile {
             unsafe { libc::munmap(base.as_ptr() as *mut c_void, file_size) };
             return Err(ArenaOpenError::Io(io::Error::last_os_error()));
         }
-        record_sync(DiskClass::Arena, sync_started.elapsed());
+        record_sync(DiskClass::Arena, sync_started);
 
         Ok(Self {
             file,
@@ -502,14 +502,14 @@ impl ArenaFile {
             (*header_ptr).header_crc32c = compute_header_crc(&*header_ptr);
         }
 
-        let sync_started = Instant::now();
+        let sync_started = start_sync_sample();
         // SAFETY: header lives at offset 0..HEADER_LEN of the mmap.
         let rc =
             unsafe { libc::msync(self.base.as_ptr() as *mut c_void, HEADER_LEN, libc::MS_SYNC) };
         if rc != 0 {
             return Err(ArenaBindError::MsyncFailed(io::Error::last_os_error()));
         }
-        record_sync(DiskClass::Arena, sync_started.elapsed());
+        record_sync(DiskClass::Arena, sync_started);
         Ok(Some(fp))
     }
 
@@ -528,7 +528,7 @@ impl ArenaFile {
         #[cfg(test)]
         MSYNC_ALL_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
-        let sync_started = Instant::now();
+        let sync_started = start_sync_sample();
         // SAFETY: `base` is a valid mmap returned by `mmap_rw`, of length
         // `file_size`. `MS_SYNC` blocks until the dirty pages reach stable
         // storage. No concurrent unmap is possible because `Drop` requires
@@ -543,7 +543,7 @@ impl ArenaFile {
         if rc != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        record_sync(DiskClass::Arena, sync_started.elapsed());
+        record_sync(DiskClass::Arena, sync_started);
         Ok(())
     }
 
@@ -676,14 +676,14 @@ impl ArenaFile {
         apply_madvise(self.base, self.file_size);
 
         // 5. msync the header page.
-        let sync_started = Instant::now();
+        let sync_started = start_sync_sample();
         // SAFETY: header lives at offset 0..HEADER_LEN of the new mmap.
         let rc =
             unsafe { libc::msync(self.base.as_ptr() as *mut c_void, HEADER_LEN, libc::MS_SYNC) };
         if rc != 0 {
             return Err(ArenaGrowError::MsyncFailed(io::Error::last_os_error()));
         }
-        record_sync(DiskClass::Arena, sync_started.elapsed());
+        record_sync(DiskClass::Arena, sync_started);
 
         Ok(())
     }

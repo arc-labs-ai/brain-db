@@ -55,6 +55,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use brain_telemetry::{at_least, Level};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -305,17 +306,17 @@ impl LlmClient for AnthropicClient {
             },
         );
         Box::pin(async move {
-            let started = Instant::now();
+            let started = at_least(Level::Timers).then(Instant::now);
             let result = call.await;
-            metrics.record_call(
-                CallKind::Llm,
-                Provider::Anthropic,
-                result
-                    .as_ref()
-                    .err()
-                    .map_or(CallOutcome::Ok, call_metrics::outcome_of_llm),
-                started.elapsed(),
-            );
+            let outcome = result
+                .as_ref()
+                .err()
+                .map_or(CallOutcome::Ok, call_metrics::outcome_of_llm);
+            let elapsed = started.map(|started| started.elapsed());
+            metrics.record_outcome(CallKind::Llm, Provider::Anthropic, outcome);
+            if let Some(elapsed) = elapsed {
+                metrics.observe_duration(CallKind::Llm, Provider::Anthropic, elapsed);
+            }
             if let Ok(response)
             | Err(LlmError::EmptyContent {
                 billed: response, ..

@@ -35,6 +35,7 @@ use brain_embed::{
     compute_api_fingerprint, Dispatcher, EmbedBatchFuture, EmbedError, EmbedFuture, VECTOR_DIM,
 };
 
+use crate::call_metrics::{outcome_of_embed, record_embed_outcome, CallOutcome};
 use crate::embedding::identity::VectorSpaceIdentity;
 use crate::embedding::transport::{EmbedHttpRequest, EmbedTransport};
 
@@ -177,15 +178,27 @@ impl<P: EmbeddingProvider> ApiDispatcher<P> {
                 })
             }
         }
-        let rows = self.provider.decode(&response.body)?;
+        let rows = self
+            .provider
+            .decode(&response.body)
+            .inspect_err(|error| record_embed_outcome(name, outcome_of_embed(error)))?;
         if rows.len() != texts.len() {
-            return Err(EmbedError::ProviderRowCountMismatch {
+            let error = EmbedError::ProviderRowCountMismatch {
                 provider: name,
                 expected: texts.len(),
                 got: rows.len(),
-            });
+            };
+            record_embed_outcome(name, outcome_of_embed(&error));
+            return Err(error);
         }
-        rows.into_iter().map(|row| self.store_ready(row)).collect()
+        let result: Result<_, _> = rows.into_iter().map(|row| self.store_ready(row)).collect();
+        record_embed_outcome(
+            name,
+            result
+                .as_ref()
+                .map_or_else(outcome_of_embed, |_| CallOutcome::Ok),
+        );
+        result
     }
 
     /// Turn one provider row into a vector Brain's storage accepts.
@@ -479,6 +492,38 @@ mod tests {
 
     fn block_on<F: std::future::Future>(fut: F) -> F::Output {
         futures_lite::future::block_on(fut)
+    }
+
+    #[test]
+    fn a_success_status_counts_only_its_validated_outcome() {
+        use crate::call_metrics::{self, CallKind, Provider};
+
+        if !call_metrics::test_support::in_isolated_process() {
+            return;
+        }
+
+        let cases = [
+            (ScriptedTransport::ok(&[unit_row(1.0)]), CallOutcome::Ok),
+            (ScriptedTransport::status(200, 0, "{}"), CallOutcome::Decode),
+            (ScriptedTransport::ok(&[]), CallOutcome::Decode),
+            (ScriptedTransport::ok(&[vec![1.0]]), CallOutcome::Decode),
+        ];
+        let metrics = call_metrics::global();
+        let kind = CallKind::Embed as usize;
+        let provider = Provider::Other as usize;
+        for (response, outcome) in cases {
+            let (dispatcher, _) = dispatcher(FakeProvider::new(), vec![response]);
+            let mut expected = metrics.snapshot().calls()[kind][provider];
+            let result = block_on(dispatcher.round_trip(&["input"]));
+            assert_eq!(
+                result
+                    .as_ref()
+                    .map_or_else(outcome_of_embed, |_| CallOutcome::Ok),
+                outcome,
+            );
+            expected[outcome as usize] += u64::from(brain_telemetry::ENABLED);
+            assert_eq!(metrics.snapshot().calls()[kind][provider], expected);
+        }
     }
 
     #[test]

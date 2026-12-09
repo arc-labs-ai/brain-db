@@ -1628,13 +1628,22 @@ mod tests {
         let after = crate::io_metrics_snapshot();
 
         let class = Frames as usize;
+        let (expected_bytes, expected_syncs) = if brain_telemetry::ENABLED {
+            ((FRAME_HEADER_BYTES + sealed.len()) as u64, 1)
+        } else {
+            (0, 0)
+        };
+        assert_eq!(
+            after.fsync_counts()[class] - before.fsync_counts()[class],
+            expected_syncs
+        );
         assert_eq!(
             after.fsync_duration()[class].count() - before.fsync_duration()[class].count(),
-            1
+            expected_syncs
         );
         assert_eq!(
             after.bytes()[class][1] - before.bytes()[class][1],
-            (FRAME_HEADER_BYTES + sealed.len()) as u64
+            expected_bytes
         );
     }
 
