@@ -217,7 +217,7 @@ impl SpaceOperations {
         limit: NonZeroUsize,
     ) -> Result<Vec<SpaceDerivationInput>, SpaceDerivationPortError> {
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
-        let published = match self.published(key, None).await {
+        let published = match self.published_for_read(key, None).await {
             Ok(published) => published,
             Err(error) => return Err(self.port_refusal(target, error).await),
         };
@@ -252,7 +252,7 @@ impl SpaceOperations {
         target: SpaceDerivationTarget,
     ) -> Result<SpaceVocabulary, SpaceDerivationPortError> {
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
-        let published = match self.published(key, None).await {
+        let published = match self.published_for_read(key, None).await {
             Ok(published) => published,
             Err(error) => return Err(self.port_refusal(target, error).await),
         };
@@ -300,7 +300,7 @@ impl SpaceOperations {
             )));
         }
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
-        let published = match self.published(key, None).await {
+        let published = match self.published_for_read(key, None).await {
             Ok(published) => published,
             Err(error) => return Err(self.port_refusal(target, error).await),
         };
@@ -721,7 +721,7 @@ impl DerivationBatch {
                     SpaceDerivationPortError::Unavailable(format!(
                         "a packed derivation record of {len} bytes exceeds its limit"
                     )),
-                ))))
+                ))));
             }
             Err(RecordError::Stage(error)) => return Err(error),
         };
@@ -1146,7 +1146,7 @@ impl GraphRequest {
             _ => {
                 return Err(OpError::InvalidRequest(
                     "a graph write is an ENTITY_CREATE or a RELATION_CREATE".into(),
-                ))
+                ));
             }
         };
         if request.request_id().0.is_nil() {

@@ -103,7 +103,7 @@ impl SpaceOperations {
         limit: NonZeroUsize,
     ) -> Result<ConsolidationGraph, SpaceDerivationPortError> {
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
-        let published = match self.published(key, None).await {
+        let published = match self.published_for_read(key, None).await {
             Ok(published) => published,
             Err(error) => return Err(self.port_refusal(target, error).await),
         };
@@ -200,7 +200,7 @@ impl SpaceOperations {
         policy: SpaceLinkPolicy,
     ) -> Result<SpaceLinkProposal, SpaceDerivationPortError> {
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
-        let published = match self.published(key, None).await {
+        let published = match self.published_for_read(key, None).await {
             Ok(published) => published,
             Err(error) => return Err(self.port_refusal(target, error).await),
         };
@@ -366,7 +366,7 @@ impl SpaceOperations {
         query: Box<[f32; VECTOR_DIM]>,
     ) -> Result<EntityResolveResponse, OpError> {
         let key = self.slot_key(&caller).await?;
-        let published = self.published(key, None).await?;
+        let published = self.published_for_read(key, None).await?;
         glommio::executor()
             .spawn_blocking(move || {
                 let read = published.read()?;
@@ -410,7 +410,7 @@ impl SpaceOperations {
         target: SpaceDerivationTarget,
     ) -> Result<super::registry::SlotRead, SpaceDerivationPortError> {
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
-        let published = match self.published(key, None).await {
+        let published = match self.published_for_read(key, None).await {
             Ok(published) => published,
             Err(error) => return Err(self.port_refusal(target, error).await),
         };

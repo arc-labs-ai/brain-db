@@ -100,7 +100,7 @@ impl SpaceOperations {
     ) -> Result<MemoryInspectResponse, OpError> {
         caller.require(brain_metadata::api_keys::bits::RECALL, "MEMORY_INSPECT")?;
         let key = self.slot_key(&caller).await?;
-        let published = self.published(key, None).await?;
+        let published = self.published_for_read(key, None).await?;
         glommio::executor()
             .spawn_blocking(move || {
                 let read = published.read()?;
@@ -137,7 +137,7 @@ impl SpaceOperations {
         caller: RequestCaller,
     ) -> Result<Vec<String>, OpError> {
         let key = self.slot_key(&caller).await?;
-        let published = self.published(key, None).await?;
+        let published = self.published_for_read(key, None).await?;
         glommio::executor()
             .spawn_blocking(move || {
                 let read = published.read()?;
@@ -159,7 +159,7 @@ impl SpaceOperations {
         request: brain_ops::NativeSpaceRead,
     ) -> Result<brain_protocol::envelope::response::ResponseBody, OpError> {
         let key = self.slot_key(&caller).await?;
-        let published = self.published(key, None).await?;
+        let published = self.published_for_read(key, None).await?;
         glommio::executor()
             .spawn_blocking(move || {
                 let read = published.read()?;
@@ -184,7 +184,7 @@ impl SpaceOperations {
             brain_planner::executor::QueryDeadline::new(deadline_at, cancellation.token());
         deadline.check().map_err(OpError::RecallInterrupted)?;
         let key = self.slot_key(&caller).await?;
-        let published = self.published(key, Some(deadline_at)).await?;
+        let published = self.published_for_read(key, Some(deadline_at)).await?;
         let span = tracing::Span::current();
         glommio::executor()
             .spawn_blocking(move || {
@@ -254,7 +254,11 @@ impl SpaceOperations {
         })??;
         deadline.check().map_err(OpError::RecallInterrupted)?;
         let key = self.slot_key(&caller).await?;
-        let published = self.published(key, Some(deadline_at)).await?;
+        let published = if pinned_reader.is_some() {
+            self.published(key, Some(deadline_at)).await?
+        } else {
+            self.published_for_read(key, Some(deadline_at)).await?
+        };
         let span = tracing::Span::current();
         glommio::executor()
             .spawn_blocking(move || {
