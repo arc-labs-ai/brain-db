@@ -957,7 +957,7 @@ fn walk_outward(
                 .map(|w| w.abs())
                 .product::<f32>()
                 .max(0.0);
-            let alignment = topic_alignment_factor(next, base_centroid, ctx);
+            let alignment = topic_alignment_factor(next, base_centroid, ctx)?;
             let score = crumb.base_similarity * decay * weight_product * alignment;
             if trace {
                 scoring_trace.push(ReasonTraceScoreBreakdown {
@@ -1182,12 +1182,8 @@ fn build_base_centroid(
 
 /// Multiplicative factor in `[0, 1]` that quiets evidence whose
 /// stored vector drifts away from the base set's consensus direction.
-/// Returns `1.0` (no damp) when no centroid is provided, when no
-/// retriever is provisioned, when the memory has no stored vector, or
-/// when the vector cannot be read — keeping the existing scoring intact
-/// whenever VSA can't add signal. A memory whose subject key was destroyed
-/// has a stored vector that does not open, so it is scored neutral and is
-/// neither damped nor boosted by a direction no key can reach.
+/// Missing centroids, retrievers, and vectors give a neutral factor of
+/// `1.0`. An unreadable evidence vector fails the scoring operation.
 ///
 /// The cosine is remapped from `[-1, 1]` to `[0, 1]` so an opposing
 /// vector zeros the contribution rather than flipping its sign.
@@ -1195,18 +1191,21 @@ fn topic_alignment_factor(
     memory_id: MemoryId,
     base_centroid: Option<&[f32; VECTOR_DIM]>,
     ctx: &ExecutorContext,
-) -> f32 {
+) -> Result<f32, ExecError> {
     let Some(centroid) = base_centroid else {
-        return 1.0;
+        return Ok(1.0);
     };
     let Ok(retriever) = ctx.semantic_retriever() else {
-        return 1.0;
+        return Ok(1.0);
     };
-    let Ok(Some(vector)) = retriever.vector_for(memory_id) else {
-        return 1.0;
+    let Some(vector) = retriever
+        .vector_for(memory_id)
+        .map_err(|error| ExecError::MetadataReadFailed(error.to_string()))?
+    else {
+        return Ok(1.0);
     };
     let cos = cosine_to_centroid(&vector, centroid);
-    (1.0 + cos) / 2.0
+    Ok((1.0 + cos) / 2.0)
 }
 
 #[cfg(test)]
@@ -1746,11 +1745,11 @@ mod session_scope_tests {
         assert!(cosine_to_centroid(&unit(1), &centroid) > 0.7);
         assert!(cosine_to_centroid(&unit(2), &centroid).abs() < 1e-6);
 
-        let aligned = topic_alignment_factor(a, Some(&centroid), &ctx);
-        let orthogonal = topic_alignment_factor(MemoryId::from(9u128), Some(&centroid), &ctx);
+        let aligned = topic_alignment_factor(a, Some(&centroid), &ctx).unwrap();
+        let missing = topic_alignment_factor(MemoryId::from(9u128), Some(&centroid), &ctx).unwrap();
         assert!(aligned > 0.8, "aligned={aligned}");
         assert!(
-            (orthogonal - 1.0).abs() < f32::EPSILON,
+            (missing - 1.0).abs() < f32::EPSILON,
             "no stored vector is neutral"
         );
     }
@@ -1767,7 +1766,26 @@ mod session_scope_tests {
             .skipped_reason
             .as_deref()
             .is_some_and(|r| r.starts_with("vector_unreadable")));
-        assert!((topic_alignment_factor(a, centroid.as_ref(), &ctx) - 1.0).abs() < f32::EPSILON);
-        assert!((topic_alignment_factor(b, Some(&unit(0)), &ctx) - 1.0).abs() < f32::EPSILON);
+        assert!(
+            (topic_alignment_factor(a, centroid.as_ref(), &ctx).unwrap() - 1.0).abs()
+                < f32::EPSILON
+        );
+    }
+
+    #[test]
+    fn topic_alignment_read_error_propagates() {
+        let unreadable = MemoryId::from(1u128);
+        let missing = MemoryId::from(2u128);
+        let ctx = ctx_with(HashMap::from([(unreadable, None)]));
+        let centroid = unit(0);
+
+        let error = topic_alignment_factor(unreadable, Some(&centroid), &ctx).unwrap_err();
+        assert!(matches!(
+            error,
+            ExecError::MetadataReadFailed(cause)
+                if cause == SemanticError::PayloadUnreadable.to_string()
+        ));
+        let factor = topic_alignment_factor(missing, Some(&centroid), &ctx).unwrap();
+        assert!((factor - 1.0).abs() < f32::EPSILON);
     }
 }
