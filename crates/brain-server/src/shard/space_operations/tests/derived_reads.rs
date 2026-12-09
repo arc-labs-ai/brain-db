@@ -9,8 +9,10 @@ use brain_planner::executor::WarmState;
 use brain_protocol::envelope::request::RequestBody;
 use brain_protocol::{EntityGetRequest, EntityResolveRequest, ResolutionOutcomeWire};
 use brain_workers::workers::space_entity_index::EntityVector;
+use brain_workers::workers::space_link::LinkCommit;
 use brain_workers::workers::SpaceDerivationPortError;
 use brain_workers::SpaceLinkProposal;
+use tracing::Instrument;
 
 use super::derivation::{encode, extracted_graph, target};
 use super::*;
@@ -108,8 +110,9 @@ fn link_ports_plan_commit_and_clear_within_one_space() {
             reads_before + 1,
             "propose_links"
         );
-        assert_eq!(batch.identity(), fixture.first);
+        assert_eq!(batch.batch().identity(), fixture.first);
         let planned: Vec<_> = batch
+            .batch()
             .sources()
             .iter()
             .map(|links| {
@@ -128,13 +131,19 @@ fn link_ports_plan_commit_and_clear_within_one_space() {
 
         let commit = {
             let owner = owner.clone();
-            glommio::spawn_local(async move {
-                when_free(|| owner.clone().commit_links(first, batch.clone())).await
-            })
+            glommio::spawn_local(
+                async move {
+                    when_free(|| owner.clone().commit_link_proposal(first, batch.clone())).await
+                }
+                .in_current_span(),
+            )
         };
         let message = drain.recv_async().await.unwrap();
         deliver(message, &owner, Lsn(4));
-        assert_eq!(commit.await.unwrap().settlements().len(), 2);
+        let LinkCommit::Committed(applied) = commit.await.unwrap() else {
+            panic!("the revision stayed current");
+        };
+        assert_eq!(applied.settlements().len(), 2);
         assert!(owner
             .clone()
             .link_sources(first, limit())
