@@ -203,12 +203,19 @@ impl SpaceOperations {
         self.submit(key, write, JobClass::Foreground, None).await
     }
 
-    /// Read one raw work-hint row from one tenant control store.
+    /// List up to `limit` cached hints, resident spaces first, plus one uncached durable hint.
     pub async fn derivation_targets(
         self: Arc<Self>,
-        _limit: NonZeroUsize,
+        limit: NonZeroUsize,
         cursor: &mut Option<(NamespaceId, Option<SpaceId>)>,
     ) -> Result<Vec<SpaceDerivationTarget>, SpaceDerivationPortError> {
+        let marked = self.hints.list(SpaceWork::Derivation);
+        let (resident, cold): (Vec<_>, Vec<_>) = marked
+            .spaces()
+            .iter()
+            .copied()
+            .partition(|&key| self.registry.resident(key).is_some());
+
         let mut next = *cursor;
         let span = tracing::Span::current();
         let (next, result) = glommio::executor()
@@ -218,13 +225,20 @@ impl SpaceOperations {
             })
             .await;
         *cursor = next;
-        result
+        let durable = result?.filter(|key| marked.spaces().binary_search(key).is_err());
+        Ok(resident
+            .into_iter()
+            .chain(cold)
+            .take(limit.get())
+            .chain(durable)
+            .map(|key| SpaceDerivationTarget::new(key.namespace(), key.space()))
+            .collect())
     }
 
     fn derivation_hint_page(
         &self,
         cursor: &mut Option<(NamespaceId, Option<SpaceId>)>,
-    ) -> Result<Vec<SpaceDerivationTarget>, SpaceDerivationPortError> {
+    ) -> Result<Option<SlotKey>, SpaceDerivationPortError> {
         use std::ops::Bound::{Excluded, Unbounded};
 
         let catalog = self.stores.catalog();
@@ -243,7 +257,7 @@ impl SpaceOperations {
         };
         let Some((namespace, after)) = selected else {
             *cursor = None;
-            return Ok(Vec::new());
+            return Ok(None);
         };
 
         *cursor = Some((namespace, None));
@@ -251,7 +265,7 @@ impl SpaceOperations {
             .lookup(namespace)
             .is_some_and(|paths| paths.metadata_db().is_file())
         {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let control = self.stores.get(namespace).map_err(port_unavailable)?;
         let txn = control.read_txn().map_err(port_unavailable)?;
@@ -259,17 +273,13 @@ impl SpaceOperations {
             .map_err(port_unavailable)?
             .pop();
         let Some((space, hint)) = row else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         *cursor = Some((namespace, Some(space)));
         if !hint.is_pending(SpaceWork::Derivation) {
-            return Ok(Vec::new());
+            return Ok(None);
         }
-        let key = SlotKey::new(namespace, space).map_err(port_error)?;
-        Ok(vec![SpaceDerivationTarget::new(
-            key.namespace(),
-            key.space(),
-        )])
+        SlotKey::new(namespace, space).map(Some).map_err(port_error)
     }
 
     /// At most `limit` queued memories of the target's generation, with their
@@ -325,11 +335,6 @@ impl SpaceOperations {
         target: SpaceDerivationTarget,
         ids: Vec<MemoryId>,
     ) -> Result<Vec<SpaceDerivationInput>, SpaceDerivationPortError> {
-        if ids.len() > 1_024 {
-            return Err(SpaceDerivationPortError::Refused(
-                "a tracked derivation read holds at most 1024 memory IDs".into(),
-            ));
-        }
         if ids.is_empty() {
             return Ok(Vec::new());
         }

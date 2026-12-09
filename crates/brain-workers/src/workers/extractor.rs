@@ -2485,18 +2485,18 @@ impl SpaceRetries {
         };
         let after = self.scan_after.get(&target).copied();
         let start = after.map_or(Unbounded, Excluded);
-        let mut page = Vec::with_capacity(members.len().min(EXTRACTION_QUEUE_MAX_SCAN));
+        let mut page = Vec::with_capacity(members.len().min(SpaceDerivationInput::MAX_TRACKED_IDS));
         page.extend(
             members
                 .range((start, Unbounded))
-                .take(EXTRACTION_QUEUE_MAX_SCAN)
+                .take(SpaceDerivationInput::MAX_TRACKED_IDS)
                 .map(|(&id, _)| id),
         );
         if let Some(after) = after {
             page.extend(
                 members
                     .range((Unbounded, Included(after)))
-                    .take(EXTRACTION_QUEUE_MAX_SCAN - page.len())
+                    .take(SpaceDerivationInput::MAX_TRACKED_IDS - page.len())
                     .map(|(&id, _)| id),
             );
         }
@@ -18444,7 +18444,7 @@ define kind audit_entry {
 
             use super::super::{SPACE_RETRY_NEWCOMER_RESERVE, SPACE_RETRY_ORDINARY_CAPACITY};
 
-            for prefix in [1_024, 8_192] {
+            for prefix in [EXTRACTION_QUEUE_MAX_SCAN, 8_192] {
                 let env = setup(brain_core::ExtractorKind::Pattern, None);
                 let total = prefix + SPACE_RETRY_ORDINARY_CAPACITY;
                 let queue = (1..=total as u64).map(input).collect();
@@ -18476,7 +18476,7 @@ define kind audit_entry {
                     assert_eq!(env.runs.load(Ordering::SeqCst), 0);
                     assert_eq!(
                         port.tracked_probes.borrow_mut().remove(&target()).unwrap(),
-                        EXTRACTION_QUEUE_MAX_SCAN
+                        SpaceDerivationInput::MAX_TRACKED_IDS
                     );
 
                     let report = run_phase(&env, &port, 32, 8, || 60 * SECOND_NS).await;
@@ -18493,9 +18493,9 @@ define kind audit_entry {
                             .get(&target())
                             .copied()
                             .unwrap_or(0),
-                        EXTRACTION_QUEUE_MAX_SCAN
+                        SpaceDerivationInput::MAX_TRACKED_IDS
                     );
-                    let first_settled = (prefix + EXTRACTION_QUEUE_MAX_SCAN + 1) as u64;
+                    let first_settled = (prefix + SpaceDerivationInput::MAX_TRACKED_IDS + 1) as u64;
                     assert!(port
                         .commits()
                         .into_iter()
@@ -18509,14 +18509,25 @@ define kind audit_entry {
                         .iter()
                         .take(EXTRACTION_QUEUE_MAX_SCAN)
                         .map(SpaceDerivationInput::memory_id)
-                        .eq((1..=1_024).map(|slot| MemoryId::pack(7, slot, 1))));
+                        .eq((1..=EXTRACTION_QUEUE_MAX_SCAN as u64)
+                            .map(|slot| MemoryId::pack(7, slot, 1))));
+
+                    let mut retries = env.worker.space_retries.lock();
+                    for _ in 0..SPACE_RETRY_ORDINARY_CAPACITY
+                        .div_ceil(SpaceDerivationInput::MAX_TRACKED_IDS)
+                    {
+                        assert_eq!(
+                            retries.tracked_page(target()).len(),
+                            SpaceDerivationInput::MAX_TRACKED_IDS
+                        );
+                    }
                 });
             }
         }
 
         #[test]
         fn space_retry_capacity_reclaims_terminal_targets() {
-            use super::super::{EXTRACTION_QUEUE_MAX_SCAN, SPACE_RETRY_ORDINARY_CAPACITY};
+            use super::super::SPACE_RETRY_ORDINARY_CAPACITY;
 
             for count in [2u128, 64] {
                 let mut retries = super::super::SpaceRetries::default();
@@ -18600,9 +18611,10 @@ define kind audit_entry {
                     if !gone {
                         assert_eq!(
                             env.worker.space_retries.lock().len,
-                            initial_len - EXTRACTION_QUEUE_MAX_SCAN,
+                            initial_len - SpaceDerivationInput::MAX_TRACKED_IDS,
                         );
-                        for _ in 0..2 * initial_len.div_ceil(EXTRACTION_QUEUE_MAX_SCAN) {
+                        for _ in 0..2 * initial_len.div_ceil(SpaceDerivationInput::MAX_TRACKED_IDS)
+                        {
                             assert_eq!(run_phase(&env, &port, 1, 8, || 0).await.settled, 0);
                         }
                     }

@@ -2947,7 +2947,12 @@ mod derivation {
     use super::*;
     use brain_metadata::{DerivedStatement, QualifiedName};
     use brain_protocol::envelope::request::RequestBody;
-    use brain_workers::workers::{DerivationMemberOutcome, SpaceDerivationPortError};
+    use brain_workers::workers::{
+        DerivationMemberOutcome, SpaceDerivationInput, SpaceDerivationPort,
+        SpaceDerivationPortError,
+    };
+
+    use super::super::adapters::SpaceDerivationAdapter;
 
     const SUBJECT: [u8; 16] = [9; 16];
 
@@ -3177,9 +3182,12 @@ mod derivation {
             assert_eq!(&**input.text(), TEXT);
             assert_eq!(input.subject(), Some(SubjectId::from_bytes(SUBJECT)));
 
-            let oversized = owner
-                .clone()
-                .derivation_tracked_inputs(first, vec![fixture.memory(1); 1_025])
+            let adapter = SpaceDerivationAdapter::new(owner.clone());
+            let oversized = adapter
+                .load_tracked(
+                    first,
+                    vec![fixture.memory(1); SpaceDerivationInput::MAX_TRACKED_IDS + 1],
+                )
                 .await;
             assert!(matches!(
                 oversized,
@@ -3434,6 +3442,134 @@ mod derivation {
             );
             owner.close().await;
         });
+    }
+
+    #[test]
+    fn derivation_fast_path_drains_a_hinted_space_every_cycle() {
+        let fixture = Fixture::new();
+        run_on_shard(move || async move {
+            let (owner, drain) = fixture.owner();
+            for slot in 1..=3 {
+                encode(&fixture, &owner, &drain, slot, slot).await;
+            }
+
+            let first = target(&fixture, fixture.first);
+            let limit = NonZeroUsize::MIN;
+            let mut cursor = None;
+            let mut drained = 0;
+            let mut listings = Vec::new();
+            for cycle in 1..=3 {
+                let page = owner
+                    .clone()
+                    .derivation_targets(limit, &mut cursor)
+                    .await
+                    .unwrap();
+                if page == [first] {
+                    let inputs = owner.clone().derivation_inputs(first, limit).await.unwrap();
+                    let [input] = inputs.as_slice() else {
+                        panic!("cycle {cycle} must load one memory");
+                    };
+                    let settle = glommio::spawn_local(owner.clone().commit_derivations(
+                        first,
+                        vec![(
+                            input.memory_id(),
+                            DerivationSettlement::Abandoned {
+                                reason: "test drain".into(),
+                            },
+                        )],
+                    ));
+                    deliver(drain.recv_async().await.unwrap(), &owner, Lsn(3 + cycle));
+                    assert!(matches!(
+                        settle.await.unwrap().as_slice(),
+                        [DerivationMemberOutcome::Committed(_)]
+                    ));
+                    drained += 1;
+                }
+                listings.push(page.len());
+            }
+            assert_eq!(listings, [1, 1, 1], "target counts across three cycles");
+            assert_eq!(drained, 3, "one drain per cycle");
+            owner.close().await;
+        });
+    }
+
+    #[test]
+    fn derivation_fresh_space_reached_within_two_cycles_amid_many_hints() {
+        use brain_metadata::{work_pending_mark, SpaceWork};
+
+        for stored_hints in [2_u8, 200] {
+            let fixture = Fixture::new();
+            run_on_shard(move || async move {
+                let (owner, drain) = fixture.owner();
+                let namespace = fixture.namespace;
+                let stores = fixture.stores.clone();
+                let stored_space = |index| {
+                    let mut bytes = [1; 16];
+                    bytes[15] = index;
+                    SpaceId::from(bytes)
+                };
+                let cold_key = SlotKey::new(namespace, stored_space(0)).unwrap();
+                let marking = owner.clone();
+                let span = tracing::Span::current();
+                glommio::executor()
+                    .spawn_blocking(move || {
+                        span.in_scope(|| {
+                            marking
+                                .hints
+                                .mark(&stores, cold_key, SpaceWork::Derivation, 1)
+                                .unwrap();
+                            let control = stores.get(namespace).unwrap();
+                            let txn = control.write_txn().unwrap();
+                            for index in 1..stored_hints {
+                                let kind = if index == 1 {
+                                    SpaceWork::Derivation
+                                } else {
+                                    SpaceWork::Links
+                                };
+                                assert!(
+                                    work_pending_mark(&txn, stored_space(index), kind, 1).unwrap()
+                                );
+                            }
+                            txn.commit().unwrap();
+                        });
+                    })
+                    .await;
+
+                let limit = NonZeroUsize::MIN;
+                let mut cursor = None;
+                let cold = SpaceDerivationTarget::new(namespace, stored_space(0));
+                assert_eq!(
+                    owner
+                        .clone()
+                        .derivation_targets(limit, &mut cursor)
+                        .await
+                        .unwrap(),
+                    [cold]
+                );
+
+                encode(&fixture, &owner, &drain, 1, 1).await;
+                let fresh = target(&fixture, fixture.first);
+                let uncached = SpaceDerivationTarget::new(namespace, stored_space(1));
+                let pages = [
+                    owner
+                        .clone()
+                        .derivation_targets(limit, &mut cursor)
+                        .await
+                        .unwrap(),
+                    owner
+                        .clone()
+                        .derivation_targets(limit, &mut cursor)
+                        .await
+                        .unwrap(),
+                ];
+                assert_eq!(
+                    pages,
+                    [vec![fresh, uncached], vec![fresh]],
+                    "{stored_hints} other hints"
+                );
+                owner.close().await;
+            });
+        }
     }
 
     #[test]

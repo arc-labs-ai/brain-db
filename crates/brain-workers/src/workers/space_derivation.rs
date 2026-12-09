@@ -37,7 +37,7 @@ use super::extractor::{statement_subject_mintable, RETRACT_MIN_CONFIDENCE};
 pub type PortFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, SpaceDerivationPortError>> + 'a>>;
 
-/// Maximum number of hinted targets returned in one call.
+/// Maximum cached hint targets per call, with up to one additional durable target.
 pub const SPACE_TARGETS_PER_CYCLE: usize = 2;
 
 /// The entity type a statement or relation endpoint takes when no extracted
@@ -78,6 +78,9 @@ pub struct SpaceDerivationInput {
 }
 
 impl SpaceDerivationInput {
+    /// Maximum number of memory IDs in one tracked load.
+    pub const MAX_TRACKED_IDS: usize = 1_024;
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         memory_id: MemoryId,
@@ -357,9 +360,9 @@ pub enum DerivationMemberOutcome {
 ///   `retry_after_ms` has passed.
 /// - `load` returning no input means the space's queue is drained and its
 ///   pending hint is cleared.
-/// - `load_tracked` takes at most 1,024 distinct IDs, returns only those still
-///   queued in the target generation, and never clears the pending hint on an
-///   empty answer.
+/// - `load_tracked` takes up to [`SpaceDerivationInput::MAX_TRACKED_IDS`]
+///   distinct IDs, returns only those still queued in the target generation,
+///   and never clears the pending hint on an empty answer.
 /// - `vocabulary` answers the space's [`SpaceVocabulary`] from its published
 ///   generation, without holding its writer.
 /// - `candidates` takes 1..=[`MAX_DERIVED_ENTITIES`] `(type, spelling)`
@@ -373,8 +376,9 @@ pub enum DerivationMemberOutcome {
 ///
 /// [`MAX_DERIVATIONS_PER_RECORD`]: brain_metadata::MAX_DERIVATIONS_PER_RECORD
 pub trait SpaceDerivationPort {
-    /// Read the next page of pending spaces. A successful empty page may advance
-    /// the cursor. `None` starts a sweep, `Some((namespace, Some(space)))` resumes
+    /// Read up to `limit` cached hints and take one durable sweep step.
+    /// The step can add one uncached target and advance the cursor on an empty
+    /// page. `None` starts a sweep, `Some((namespace, Some(space)))` resumes
     /// strictly after that raw row, and `Some((namespace, None))` resumes at
     /// the next namespace.
     fn pending_spaces<'a>(

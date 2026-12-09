@@ -8,7 +8,7 @@ use brain_metadata::entity::FuzzyVerdict;
 use brain_metadata::{DerivationSettlement, QualifiedName};
 use brain_workers::workers::{
     DerivationMemberOutcome, PortFuture, SpaceDerivationInput, SpaceDerivationPort,
-    SpaceDerivationTarget, SpaceVocabulary,
+    SpaceDerivationPortError, SpaceDerivationTarget, SpaceVocabulary,
 };
 
 use super::SpaceOperations;
@@ -48,6 +48,14 @@ impl SpaceDerivationPort for SpaceDerivationAdapter {
         target: SpaceDerivationTarget,
         ids: Vec<MemoryId>,
     ) -> PortFuture<'_, Vec<SpaceDerivationInput>> {
+        if ids.len() > SpaceDerivationInput::MAX_TRACKED_IDS {
+            return Box::pin(async {
+                Err(SpaceDerivationPortError::Refused(format!(
+                    "a tracked derivation read holds at most {} memory IDs",
+                    SpaceDerivationInput::MAX_TRACKED_IDS
+                )))
+            });
+        }
         Box::pin(Arc::clone(&self.owner).derivation_tracked_inputs(target, ids))
     }
 
