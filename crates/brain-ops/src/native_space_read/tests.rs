@@ -230,13 +230,22 @@ fn graph_fixture() -> GraphFixture {
     }
 }
 
+/// Whether an exact-space caller's `body` is answered as a read of its
+/// generation.
+fn is_space_read(body: &RequestBody) -> bool {
+    matches!(
+        crate::NativeRoute::of(body.clone(), SpaceId::from([7u8; 16])),
+        crate::NativeRoute::Owner(crate::OwnerRequest::Read(_))
+    )
+}
+
 #[test]
 fn memory_and_statement_reads_are_served_by_the_exact_generation() {
-    assert!(NativeSpaceRead::serves(&memory_list(10)));
-    assert!(NativeSpaceRead::serves(&get()));
-    assert!(NativeSpaceRead::serves(&history()));
-    assert!(NativeSpaceRead::serves(&list(10)));
-    assert!(!NativeSpaceRead::serves(&RequestBody::MemoryInspect(
+    assert!(is_space_read(&memory_list(10)));
+    assert!(is_space_read(&get()));
+    assert!(is_space_read(&history()));
+    assert!(is_space_read(&list(10)));
+    assert!(!is_space_read(&RequestBody::MemoryInspect(
         MemoryInspectRequest {
             memory_id: 1,
             act_as: None,
@@ -266,10 +275,10 @@ fn memory_and_statement_reads_are_served_by_the_exact_generation() {
         }),
         entity_resolve("Alice", 0, false),
     ] {
-        assert!(NativeSpaceRead::serves(&body), "{body:?}");
+        assert!(is_space_read(&body), "{body:?}");
     }
-    assert!(!NativeSpaceRead::serves(&entity_resolve("Alice", 0, true)));
-    assert!(!NativeSpaceRead::serves(&RequestBody::StatementTombstone(
+    assert!(!is_space_read(&entity_resolve("Alice", 0, true)));
+    assert!(!is_space_read(&RequestBody::StatementTombstone(
         brain_protocol::StatementTombstoneRequest {
             statement_id: [4; 16],
             reason: 0,
@@ -521,7 +530,7 @@ fn session_list_reads_its_own_scope_and_is_bounded() {
 
     let txn = db.read_txn().unwrap();
     let entity_keys = fixture_entity_keys();
-    assert!(NativeSpaceRead::serves(&session_list(0)));
+    assert!(is_space_read(&session_list(0)));
     let read = |limit, scope| {
         let ResponseBody::SessionList(page) = prepare(session_list(limit))
             .read(&txn, scope, &entity_keys)
@@ -561,7 +570,7 @@ fn materialize_procedural_reads_its_own_scope() {
     let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
     let txn = db.read_txn().unwrap();
     let keys = fixture_entity_keys();
-    assert!(NativeSpaceRead::serves(&materialize(0)));
+    assert!(is_space_read(&materialize(0)));
     let ResponseBody::MaterializeProcedural(block) = prepare(materialize(0))
         .read(&txn, own_scope(), &keys)
         .unwrap()

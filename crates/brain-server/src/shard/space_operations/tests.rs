@@ -1823,7 +1823,6 @@ async fn exact_space_routes_every_remaining_native_verb() {
         ObservationInput, PlanBudget, PlanRequest, PlanState, ReasonRequest,
     };
     use brain_protocol::{RequestBody, ResponseBody};
-    use redb::{ReadableDatabase, ReadableTableMetadata};
 
     let fixture = Fixture::new();
     let caller = fixture.caller(fixture.first, None);
@@ -1839,7 +1838,6 @@ async fn exact_space_routes_every_remaining_native_verb() {
         _root: root,
         stores,
         keys,
-        paths,
         first,
         ..
     } = fixture;
@@ -2089,41 +2087,73 @@ async fn exact_space_routes_every_remaining_native_verb() {
     assert_eq!(block.statement_ids, [claim.statement_id]);
     assert!(block.system_block.contains("use bullets"), "{block:?}");
 
-    let DispatchOutcome::Single(ResponseBody::SessionList(nil_sessions)) = handle
-        .dispatch_op(session_list, nil_caller.clone(), tracing::Span::none())
+    // A caller with no space is answered by the namespace store: its PLAN
+    // runs the namespace planner, which holds no path from the generation's
+    // memory, and its sessions are the namespace store's own.
+    let nil_list = |handle: &super::super::ShardHandle| {
+        let handle = handle.clone();
+        let session_list = session_list.clone();
+        let nil_caller = nil_caller.clone();
+        async move {
+            let DispatchOutcome::Single(ResponseBody::SessionList(sessions)) = handle
+                .dispatch_op(session_list, nil_caller, tracing::Span::none())
+                .await
+                .unwrap()
+            else {
+                panic!("a caller with no space lists the namespace store's sessions");
+            };
+            assert_eq!(sessions.space_id, [0; 16]);
+            sessions
+                .sessions
+                .iter()
+                .map(|session| session.session_id)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert!(nil_list(&handle).await.is_empty());
+    let nil_plan = handle
+        .dispatch_op(plan, nil_caller.clone(), tracing::Span::none())
+        .await;
+    let Ok(DispatchOutcome::Stream(frames)) = &nil_plan else {
+        panic!("a caller with no space plans in the namespace store: {nil_plan:?}");
+    };
+    assert_eq!(
+        frames.last().and_then(|frame| match frame {
+            ResponseBody::Plan(frame) => frame.plan_status,
+            _ => None,
+        }),
+        Some(brain_protocol::PlanStatus::NoPathFound),
+        "{frames:?}"
+    );
+    let DispatchOutcome::Single(ResponseBody::SessionCreate(created)) = handle
+        .dispatch_op(
+            RequestBody::SessionCreate(brain_protocol::SessionCreateRequest {
+                session_id: 12,
+                title: None,
+                request_id: [69; 16],
+                act_as: None,
+            }),
+            nil_caller.clone(),
+            tracing::Span::none(),
+        )
         .await
         .unwrap()
     else {
-        panic!("a caller with no space lists the namespace store's sessions");
+        panic!("a caller with no space creates a namespace-store session");
     };
-    assert_eq!(nil_sessions.space_id, [0; 16]);
-    assert!(nil_sessions.sessions.is_empty());
-    let nil_plan = handle
-        .dispatch_op(plan, nil_caller, tracing::Span::none())
-        .await;
-    assert!(
-        !matches!(
-            &nil_plan,
-            Err(DispatchError::Op(OpError::ExactSpaceUnsupported(_)))
-        ),
-        "a caller with no space keeps the namespace route: {nil_plan:?}"
-    );
+    assert!(created.created);
+    assert_eq!(nil_list(&handle).await, [12]);
 
     drop(handle);
     tokio::task::spawn_blocking(move || joiner.join())
         .await
         .unwrap()
         .unwrap();
-    let namespace = redb::Database::open(paths.metadata_db()).unwrap();
-    let txn = namespace.begin_read().unwrap();
-    let rows = match txn.open_table(brain_metadata::tables::session::SESSIONS_TABLE) {
-        Ok(table) => table.len().unwrap(),
-        Err(redb::TableError::TableDoesNotExist(_)) => 0,
-        Err(error) => panic!("{error}"),
-    };
     assert_eq!(
-        rows, 0,
-        "a refused SESSION_CREATE writes no namespace-store session"
+        metadata_session_rows(root.path()),
+        1,
+        "the namespace stores hold only the session of the caller with no space; a refused \
+         SESSION_CREATE writes none"
     );
 }
 
@@ -4136,4 +4166,26 @@ fn txn_forget_all_members_dropped() {
         );
         harness.owner.close().await;
     });
+}
+
+/// Session rows across every metadata store under a shard root: the shard's
+/// own and each namespace's.
+fn metadata_session_rows(dir: &std::path::Path) -> u64 {
+    use redb::{ReadableDatabase, ReadableTableMetadata};
+    let mut rows = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            rows += metadata_session_rows(&path);
+        } else if path.file_name().is_some_and(|name| name == "metadata.redb") {
+            let db = redb::Database::open(&path).unwrap();
+            let txn = db.begin_read().unwrap();
+            rows += match txn.open_table(brain_metadata::tables::session::SESSIONS_TABLE) {
+                Ok(table) => table.len().unwrap(),
+                Err(redb::TableError::TableDoesNotExist(_)) => 0,
+                Err(error) => panic!("{error}"),
+            };
+        }
+    }
+    rows
 }

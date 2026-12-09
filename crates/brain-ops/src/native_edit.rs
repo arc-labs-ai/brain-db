@@ -730,7 +730,7 @@ mod tests {
     use brain_storage::NamespaceUuid;
 
     use super::*;
-    use crate::NativeMemoryWrite;
+    use crate::{NativeRoute, OwnerRequest};
 
     /// The generation's committed rows as an answer reads them.
     macro_rules! view {
@@ -992,9 +992,11 @@ mod tests {
             resolve(id, 1),
             retier(id, TrustTier::Observed, 1),
         ] {
-            assert_eq!(
-                NativeMemoryWrite::of(&body),
-                NativeMemoryWrite::Edit,
+            assert!(
+                matches!(
+                    NativeRoute::of(body.clone(), brain_core::SpaceId::from([7; 16])),
+                    NativeRoute::Owner(OwnerRequest::Edit(_))
+                ),
                 "{body:?}"
             );
         }
@@ -1002,7 +1004,10 @@ mod tests {
             entity_id: [1; 16],
             act_as: None,
         });
-        assert_eq!(NativeMemoryWrite::of(&read), NativeMemoryWrite::None);
+        assert!(matches!(
+            NativeRoute::of(read.clone(), brain_core::SpaceId::from([7; 16])),
+            NativeRoute::Owner(OwnerRequest::Read(_))
+        ));
         refused_as_invalid(
             NativeSpaceEdit::prepare(&caller(RESOLVING), read),
             "a space edit is",

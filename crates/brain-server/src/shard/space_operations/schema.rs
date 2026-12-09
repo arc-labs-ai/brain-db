@@ -67,14 +67,6 @@ const DIGEST_CONTEXT: &str = "brain-db space schema request 2026-12-09 v1";
 /// The entity type name a relation endpoint uses to admit any type.
 const ANY_ENTITY_TYPE: &str = "Any";
 
-/// Whether `request` is a schema change or validation this space serves: an
-/// upload, replace, drop or validate by a caller with an exact space, at
-/// either scope. One at `scope = namespace` is served by its refusal.
-#[must_use]
-pub fn serves_space_schema(caller: &RequestCaller, request: &RequestBody) -> bool {
-    caller.space_id != brain_core::SpaceId::NIL && request_scope(request).is_some()
-}
-
 /// The scope a schema change or validation names.
 fn request_scope(request: &RequestBody) -> Option<SchemaScope> {
     match request {

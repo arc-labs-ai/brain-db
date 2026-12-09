@@ -4206,7 +4206,8 @@ enum WalReplyDisposition {
     MustReplay,
 }
 
-/// The operation name a refused exact-space graph edit reports.
+/// The transaction a native request names, which authorizes it as that
+/// transaction's member or read.
 fn native_transaction_id(request: &RequestBody) -> Option<[u8; 16]> {
     match request {
         RequestBody::Forget(request) => request.txn_id,
@@ -6633,10 +6634,11 @@ async fn shard_main_loop(
                         // answered by its owner, buffered in its transaction,
                         // served from namespace-wide state, or refused before any
                         // store is touched.
-                        let route = brain_ops::NativeRoute::of(&req, caller.space_id);
+                        let requested_transaction = native_transaction_id(&req);
+                        let route = brain_ops::NativeRoute::of(*req, caller.space_id);
                         let transaction = match route {
                             brain_ops::NativeRoute::Refused(_) => None,
-                            _ => native_transaction_id(&req),
+                            _ => requested_transaction,
                         };
                         let authorized_ops = if let Some(txn_id) = transaction {
                             let (authority, reader) = space_operations
@@ -6658,26 +6660,22 @@ async fn shard_main_loop(
                             brain_ops::NativeRoute::Refused(refusal) => {
                                 Err(OpError::ExactSpaceUnsupported(refusal))
                             }
-                            brain_ops::NativeRoute::Transaction => {
-                                brain_ops::dispatch::dispatch(*req, caller, &authorized_ops).await
+                            brain_ops::NativeRoute::Transaction(body) => {
+                                brain_ops::dispatch::dispatch(body, caller, &authorized_ops).await
                             }
-                            brain_ops::NativeRoute::Namespace => {
-                                if native_transaction_id(&req).is_some() {
+                            brain_ops::NativeRoute::Namespace(body) => {
+                                if requested_transaction.is_some() {
                                     Err(OpError::InvalidRequest(
                                         "this transaction operation has no exact-generation WAL representation".into(),
                                     ))
                                 } else {
-                                    brain_ops::dispatch::dispatch(*req, caller, &authorized_ops).await
+                                    brain_ops::dispatch::dispatch(body, caller, &authorized_ops).await
                                 }
                             }
-                            brain_ops::NativeRoute::Owner => match *req {
-                                // A memory write outside a transaction, or a
-                                // claim, commits in the caller's exact generation
-                                // or not at all.
-                                single
-                                    if brain_ops::NativeMemoryWrite::of(&single)
-                                        == brain_ops::NativeMemoryWrite::SingleOperation =>
-                                {
+                            brain_ops::NativeRoute::Owner(owner) => match owner {
+                                // A memory write outside a transaction commits
+                                // in the caller's exact generation or not at all.
+                                brain_ops::OwnerRequest::SingleOperation(single) => {
                                     match brain_ops::NativeSingleOperation::prepare(&caller, single) {
                                         Ok(single) => space_operations
                                             .single_operation(caller, single)
@@ -6686,36 +6684,26 @@ async fn shard_main_loop(
                                         Err(error) => Err(error),
                                     }
                                 }
-                                claim
-                                    if brain_ops::NativeMemoryWrite::of(&claim)
-                                        == brain_ops::NativeMemoryWrite::Claim =>
-                                {
-                                    space_operations
-                                        .write_claim(caller, claim)
-                                        .await
-                                        .map(|response| brain_ops::DispatchOutcome::single(
-                                            brain_protocol::envelope::response::ResponseBody::StatementCreate(response),
-                                        ))
-                                }
-                                graph
-                                    if brain_ops::NativeMemoryWrite::of(&graph)
-                                        == brain_ops::NativeMemoryWrite::Graph =>
-                                {
-                                    space_operations
-                                        .write_graph(caller, graph)
-                                        .await
-                                        .map(brain_ops::DispatchOutcome::single)
-                                }
+                                brain_ops::OwnerRequest::Claim(claim) => space_operations
+                                    .write_claim(caller, claim)
+                                    .await
+                                    .map(|response| brain_ops::DispatchOutcome::single(
+                                        brain_protocol::envelope::response::ResponseBody::StatementCreate(response),
+                                    )),
+                                brain_ops::OwnerRequest::Graph(graph) => space_operations
+                                    .write_graph(caller, graph)
+                                    .await
+                                    .map(brain_ops::DispatchOutcome::single),
                                 // A schema change at scope=space creates the
                                 // space's next schema version in its exact
                                 // generation or not at all.
-                                schema if space_operations::serves_space_schema(&caller, &schema) => space_operations
+                                brain_ops::OwnerRequest::Schema(schema) => space_operations
                                     .write_schema(caller, schema)
                                     .await
                                     .map(brain_ops::DispatchOutcome::single),
                                 // Feedback is counted in the caller's exact
                                 // generation or not at all.
-                                RequestBody::MemoryFeedback(feedback) => space_operations
+                                brain_ops::OwnerRequest::MemoryFeedback(feedback) => space_operations
                                     .record_feedback(caller, feedback)
                                     .await
                                     .map(|response| brain_ops::DispatchOutcome::single(
@@ -6724,21 +6712,16 @@ async fn shard_main_loop(
                                 // A claim, entity or relation correction commits
                                 // as one edit of the caller's exact generation or
                                 // not at all.
-                                edit
-                                    if brain_ops::NativeMemoryWrite::of(&edit)
-                                        == brain_ops::NativeMemoryWrite::Edit =>
-                                {
-                                    space_operations
-                                        .edit(caller, edit)
-                                        .await
-                                        .map(brain_ops::DispatchOutcome::single)
-                                }
+                                brain_ops::OwnerRequest::Edit(edit) => space_operations
+                                    .edit(caller, edit)
+                                    .await
+                                    .map(brain_ops::DispatchOutcome::single),
                                 // A read of the caller's memories, claims, graph,
                                 // sessions or schema is answered by the caller's
                                 // exact generation; a type-hinted ENTITY_RESOLVE
                                 // the lexical tiers cannot place continues with
                                 // its embedding tier.
-                                read if brain_ops::NativeSpaceRead::serves(&read) => {
+                                brain_ops::OwnerRequest::Read(read) => {
                                     match brain_ops::NativeSpaceRead::prepare(&caller, read) {
                                         Ok(read) => space_adapters::read_space(
                                             space_operations,
@@ -6754,13 +6737,13 @@ async fn shard_main_loop(
                                 // A space is deleted by retiring its exact
                                 // generation; a caller without an exact space is
                                 // refused.
-                                RequestBody::SpaceDelete(request) => space_operations
+                                brain_ops::OwnerRequest::SpaceDelete(request) => space_operations
                                     .delete_space(caller, request)
                                     .await
                                     .map(|response| brain_ops::DispatchOutcome::single(
                                         brain_protocol::envelope::response::ResponseBody::SpaceDelete(response),
                                     )),
-                                RequestBody::SessionDelete(request) => space_operations
+                                brain_ops::OwnerRequest::SessionDelete(request) => space_operations
                                     .delete_session(caller, request)
                                     .await
                                     .map(|response| brain_ops::DispatchOutcome::single(
@@ -6768,7 +6751,7 @@ async fn shard_main_loop(
                                     )),
                                 // A space caller's schema namespaces are its
                                 // space's own schema's.
-                                RequestBody::GetCapabilities(_) => {
+                                brain_ops::OwnerRequest::Capabilities(_) => {
                                     let schema_namespaces = space_operations.schema_namespaces(caller).await;
                                     Ok(brain_ops::DispatchOutcome::single(
                                         brain_protocol::envelope::response::ResponseBody::GetCapabilities(
@@ -6776,19 +6759,19 @@ async fn shard_main_loop(
                                         ),
                                     ))
                                 }
-                                RequestBody::Encode(request) => space_operations
+                                brain_ops::OwnerRequest::Encode(request) => space_operations
                                     .encode(caller, request, &ops, writer)
                                     .await
                                     .map(|response| brain_ops::DispatchOutcome::single(
                                         brain_protocol::envelope::response::ResponseBody::Encode(response),
                                     )),
-                                RequestBody::MemoryInspect(request) => space_operations
+                                brain_ops::OwnerRequest::MemoryInspect(request) => space_operations
                                     .inspect(caller, request)
                                     .await
                                     .map(|response| brain_ops::DispatchOutcome::single(
                                         brain_protocol::envelope::response::ResponseBody::MemoryInspect(response),
                                     )),
-                                RequestBody::QueryExplain(request) => space_operations
+                                brain_ops::OwnerRequest::QueryExplain(request) => space_operations
                                     .explain(
                                         caller,
                                         request,
@@ -6798,7 +6781,7 @@ async fn shard_main_loop(
                                     .map(|response| brain_ops::DispatchOutcome::single(
                                         brain_protocol::envelope::response::ResponseBody::QueryExplain(response),
                                     )),
-                                RequestBody::Recall(request) => space_operations
+                                brain_ops::OwnerRequest::Recall(request) => space_operations
                                     .recall(
                                         caller,
                                         request,
@@ -6809,19 +6792,19 @@ async fn shard_main_loop(
                                     .map(|response| brain_ops::DispatchOutcome::single(
                                         brain_protocol::envelope::response::ResponseBody::Recall(response),
                                     )),
-                                RequestBody::SpaceCreate(request) => space_operations
+                                brain_ops::OwnerRequest::SpaceCreate(request) => space_operations
                                     .create(caller, request)
                                     .await
                                     .map(|response| brain_ops::DispatchOutcome::single(
                                         brain_protocol::envelope::response::ResponseBody::SpaceCreate(response),
                                     )),
-                                RequestBody::TxnBegin(request) => space_operations
+                                brain_ops::OwnerRequest::TxnBegin(request) => space_operations
                                     .begin_transaction(caller, request, &ops.txn_store)
                                     .await
                                     .map(|response| brain_ops::DispatchOutcome::single(
                                         brain_protocol::envelope::response::ResponseBody::TxnBegin(response),
                                     )),
-                                RequestBody::TxnCommit(request) => space_operations
+                                brain_ops::OwnerRequest::TxnCommit(request) => space_operations
                                     .commit_transaction(
                                         caller,
                                         request.txn_id,
@@ -6831,7 +6814,7 @@ async fn shard_main_loop(
                                     .map(|response| brain_ops::DispatchOutcome::single(
                                         brain_protocol::envelope::response::ResponseBody::TxnCommit(response),
                                     )),
-                                RequestBody::TxnAbort(request) => space_operations
+                                brain_ops::OwnerRequest::TxnAbort(request) => space_operations
                                     .abort_transaction(
                                         caller,
                                         request.txn_id,
@@ -6841,10 +6824,6 @@ async fn shard_main_loop(
                                     .map(|response| brain_ops::DispatchOutcome::single(
                                         brain_protocol::envelope::response::ResponseBody::TxnAbort(response),
                                     )),
-                                other => Err(OpError::Internal(format!(
-                                    "{:?} has no exact space owner route",
-                                    other.opcode()
-                                ))),
                             },
                         };
                         // Zero the arena slot only after a direct hard FORGET

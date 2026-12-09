@@ -85,7 +85,6 @@ use registry::{
     SpaceWorkHints,
 };
 use retire::RetireJob;
-pub use schema::serves_space_schema;
 #[cfg(test)]
 use transaction::transaction_authority;
 pub use usage::usage_batch_of_record;

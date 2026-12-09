@@ -95,11 +95,9 @@ pub use metrics::{
 };
 pub use native_edit::{edit_refusal, EditTarget, EditView, NativeSpaceEdit};
 pub use native_feedback::{check_feedback, commit_feedback, FeedbackCommit, NativeFeedback};
-pub use native_route::{ExactSpaceRefusal, ExactSpaceRefusalReason, NativeRoute};
+pub use native_route::{ExactSpaceRefusal, ExactSpaceRefusalReason, NativeRoute, OwnerRequest};
 pub use native_space_read::NativeSpaceRead;
-pub use native_write::{
-    NativeMemoryWrite, NativeSingleOperation, SingleOperationMember, SingleOperationPreview,
-};
+pub use native_write::{NativeSingleOperation, SingleOperationMember, SingleOperationPreview};
 pub use state::access_buffer::{AccessBuffer, DEFAULT_ACCESS_BUFFER_CAPACITY};
 pub use write::{
     AllocatedId, EvidenceRefPhase, IdKind, Phase, PhaseAck, SupersedeReplacement,
