@@ -57,6 +57,7 @@ operation is per-shard; most listings fan out across shards.
 | `POST /v1/backfill` / `GET /v1/backfill` / `DELETE /v1/backfill/{id}` | Submit, poll and cancel a backfill run |
 | `GET /v1/workers` | Worker inventory and state |
 | `POST /v1/workers/{name}/{stop\|start\|run-now}` | Pause, resume or trigger one worker |
+| `GET /v1/bounds` | Startup sizing and fixed store limits |
 | `GET /v1/config` | Whole config or a subtree (`?key=a.b.c`) |
 | `POST /v1/config/reload` | Re-read the file; apply the live-safe subset, report the rest as `requires_restart` |
 | `POST /v1/config?key=…&value=…` | Set the one runtime-settable key |
@@ -292,6 +293,30 @@ recall estimate and embedder availability are not rolled up into a
 at the corresponding metric families, where the HNSW recall estimate is
 itself one of the deferred ones. Per-shard liveness is the only one of the
 five that reaches a probe, through `/readyz`.
+
+### 13.1 Startup sizing — `GET /v1/bounds`
+
+Supply the operator bearer token. A successful request returns HTTP 200 and a
+JSON object with the sizing values resolved at startup. Missing operator
+authorization returns HTTP 401 with a Bearer challenge and an authorization
+problem body.
+
+The store limits are JSON numbers. These fields describe fixed limits for the
+life of the process.
+
+| Field | Limit |
+|---|---|
+| `namespace_metadata_cache_bytes_per_store` | Bytes per namespace metadata database |
+| `shard_metadata_cache_bytes_per_store` | Bytes per shard metadata database |
+| `space_records_cache_bytes_per_store` | Bytes per space record database |
+| `space_graph_cache_bytes_per_store` | Bytes per shard space graph cache |
+| `space_publication_cache_bytes_per_store` | Bytes per temporary space publication database |
+| `aids_cache_bytes_per_store` | Bytes per namespace aid database |
+| `credentials_cache_bytes_per_store` | Bytes per namespace LLM credential database |
+| `llm_response_cache_bytes_per_store` | Bytes per shard LLM response database |
+| `api_keys_cache_bytes_per_store` | Bytes per process API key database |
+| `erasure_receipts_cache_bytes_per_store` | Bytes per erasure receipt database during an append |
+| `open_namespace_stores_per_shard` | Resident namespace slots per shard, each covering metadata, aids and credentials |
 
 ## 14. Cache flush — not an operation
 
