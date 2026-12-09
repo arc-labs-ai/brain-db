@@ -81,8 +81,8 @@ pub use registry::RegistryBounds;
 pub use registry::RegistrySample;
 pub use registry::SlotKey;
 use registry::{
-    JobClass, LaneWork, PublishedRead, Slot, SlotFault, SlotRead, SlotSource, SpaceRegistry,
-    SpaceWorkHints,
+    JobClass, LaneWait, LaneWork, PublishedRead, Slot, SlotFault, SlotRead, SlotSource,
+    SpaceRegistry, SpaceWorkHints,
 };
 use retire::RetireJob;
 pub use schema::serves_space_schema;
@@ -476,9 +476,8 @@ impl SpaceOperations {
     ) -> Result<J::Output, OpError> {
         let (reply, answer) = LaneReply::channel();
         self.enqueue(key, LaneJob::Write(job.into_write(reply)), class, deadline)
-            .await?;
-        answer
-            .recv_async()
+            .await?
+            .answer(answer)
             .await
             .unwrap_or_else(|_| Err(OpError::Internal("space write ended unanswered".into())))
     }
@@ -491,7 +490,7 @@ impl SpaceOperations {
         job: LaneJob,
         class: JobClass,
         deadline: Option<Instant>,
-    ) -> Result<(), OpError> {
+    ) -> Result<LaneWait<LaneJob>, OpError> {
         let operations = Arc::clone(self);
         let run = move |slot: Arc<Slot<LaneJob>>, job: LaneJob| {
             let operations = Arc::clone(&operations);

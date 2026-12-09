@@ -36,7 +36,7 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use brain_core::{NamespaceId, RequestId, SpaceId};
@@ -64,7 +64,7 @@ pub use slot::{
     OpenTicket, OpenTurn, OpenWait, PublishedRead, ReadySlot, SlotFault, SlotKind, SlotRead,
     SlotRetirement, SpaceSlot,
 };
-pub use write_lane::{JobClass, LaneAdmission, LaneWork, WriteLane};
+pub use write_lane::{JobClass, LaneAdmission, LaneWork, QueuedJob, WriteLane};
 
 /// How long closing waits for the writes still running on lanes.
 const CLOSE_WAIT: Duration = Duration::from_secs(30);
@@ -75,6 +75,47 @@ const RESIDENCY_RETRY_CEILING_MS: u64 = 5_000;
 
 /// Each cold open moves the open-time average by 1/8 of its distance from it.
 const OPEN_EWMA_WEIGHT: u64 = 8;
+
+/// A caller's wait for the answer to a job it admitted to a slot's lane.
+/// It holds no claim on the slot, so the slot stays evictable once its lane
+/// drains.
+pub struct LaneWait<J: LaneWork> {
+    slot: Weak<Slot<J>>,
+    queued: QueuedJob,
+}
+
+impl<J: LaneWork> LaneWait<J> {
+    /// The job's answer from `answer`. A job that has not started by its
+    /// deadline is answered [`BackpressureCause::QueueDeadline`] then, even
+    /// while the job ahead of it is still running, and never runs. A job
+    /// that started is awaited until the lane answers it. `Err` when the
+    /// lane dropped the job unanswered.
+    pub async fn answer<T>(
+        self,
+        answer: flume::Receiver<Result<T, OpError>>,
+    ) -> Result<Result<T, OpError>, flume::RecvError> {
+        let remaining = self
+            .queued
+            .deadline()
+            .saturating_duration_since(Instant::now());
+        let answered = futures_lite::future::or(async { Some(answer.recv_async().await) }, async {
+            glommio::timer::sleep(remaining).await;
+            None
+        })
+        .await;
+        if let Some(answered) = answered {
+            return answered;
+        }
+        let expired = self
+            .slot
+            .upgrade()
+            .and_then(|slot| slot.lane().expire(&self.queued));
+        match expired {
+            Some(refusal) => Ok(Err(refusal.into())),
+            None => answer.recv_async().await,
+        }
+    }
+}
 
 /// The space a slot owns: a tenant namespace and a named space in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -313,7 +354,8 @@ impl<J: LaneWork> SpaceRegistry<J> {
     /// admitted, the job runs even when its caller stops waiting.
     ///
     /// The job waits in the lane at most until `deadline` or the lane's own
-    /// limit, whichever comes first.
+    /// limit, whichever comes first; the caller awaits its answer through
+    /// the returned [`LaneWait`].
     pub async fn submit<F, Fut>(
         self: &Arc<Self>,
         key: SlotKey,
@@ -321,21 +363,26 @@ impl<J: LaneWork> SpaceRegistry<J> {
         class: JobClass,
         deadline: Instant,
         run: F,
-    ) -> Result<(), OpError>
+    ) -> Result<LaneWait<J>, OpError>
     where
         F: FnMut(Arc<Slot<J>>, J) -> Fut + 'static,
         Fut: Future<Output = ()> + 'static,
     {
         let (slot, _published) = self.resolve(key, deadline).await?;
         let waits_until = deadline.min(Instant::now() + self.bounds.lane_max_wait());
-        match slot.lane().try_submit(work, class, waits_until)? {
+        let (admission, queued) = slot.lane().try_submit(work, class, waits_until)?;
+        let wait = LaneWait {
+            slot: Arc::downgrade(&slot),
+            queued,
+        };
+        match admission {
             LaneAdmission::StartDriver => {
                 let registry = Arc::clone(self);
                 glommio::spawn_local(async move { registry.drive_lane(slot, run).await }).detach();
             }
             LaneAdmission::DriverRunning => {}
         }
-        Ok(())
+        Ok(wait)
     }
 
     /// Run the jobs on `slot`'s lane with `run` until the lane is empty, then

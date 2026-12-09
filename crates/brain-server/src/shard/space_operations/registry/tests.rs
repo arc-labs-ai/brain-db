@@ -188,7 +188,7 @@ fn is_residency_full(error: &OpError) -> bool {
 /// Admit one write to `key`'s lane and leave it unfinished.
 fn hold_write(registry: &SpaceRegistry<HeldWrite>, key: SlotKey) {
     let slot = registry.slot(key).unwrap();
-    let admitted = slot
+    let (admitted, _queued) = slot
         .lane()
         .try_submit(
             HeldWrite,

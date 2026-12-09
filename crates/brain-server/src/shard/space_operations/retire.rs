@@ -103,16 +103,15 @@ pub async fn delete_space(
     let admitted = operations
         .enqueue(key, LaneJob::Retire(job), JobClass::Foreground, None)
         .await;
-    match admitted {
-        Ok(()) => {}
+    let wait = match admitted {
+        Ok(wait) => wait,
         Err(OpError::NotFound { what: "space", .. }) if operations.registry.is_retiring(key) => {
             return Err(delete_under_way());
         }
         Err(OpError::NotFound { what: "space", .. }) => return Ok(absent),
         Err(error) => return Err(error),
-    }
-    answer
-        .recv_async()
+    };
+    wait.answer(answer)
         .await
         .unwrap_or_else(|_| Err(OpError::Internal("space delete ended unanswered".into())))
 }

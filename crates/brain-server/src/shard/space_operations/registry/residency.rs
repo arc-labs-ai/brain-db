@@ -905,7 +905,7 @@ mod tests {
         drop(caller);
         assert!(slot.idle());
 
-        let admitted = slot
+        let (admitted, _queued) = slot
             .lane()
             .try_submit(TestJob, JobClass::Foreground, Instant::now())
             .unwrap();
