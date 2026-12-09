@@ -39,7 +39,7 @@ use super::{now_unix_nanos, SpaceOperations};
 
 /// Queue reads one entity load makes at most when every entity it reads has
 /// no readable name; each settles the unnamed entities it read.
-const UNNAMED_SETTLE_ROUNDS: usize = 4;
+const UNNAMED_SETTLE_ROUNDS: usize = 8;
 
 impl SpaceOperations {
     /// The spaces whose `kind` hint is set, resident spaces first.

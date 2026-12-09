@@ -262,7 +262,7 @@ For retryable errors (`ResourceExhausted`, `Internal`, `Unavailable`), the serve
 
 The client SHOULD honor the hint when it is present. Ignoring it (retrying immediately) likely produces another retry response, congesting the server.
 
-`Overloaded` is the code that carries one, at 1000 ms — load shedding is the one condition the server can put a number on. Every other code leaves `retry_after_ms` unset and leaves the schedule to the client's own backoff.
+Subscription load shedding can return `Overloaded` with a 1000 ms hint. An exact-space write that reaches `lane_max_wait` in the write lane before it starts returns `Overloaded` with cause `QueueDeadline` and a positive `retry_after_ms`. Once the write starts, the server awaits its outcome. Every other `Overloaded` answer also carries a positive hint, and every code other than `Overloaded` leaves `retry_after_ms` unset and leaves the schedule to the client's own backoff. See [Space write-lane deadlines](../14_concurrency/02_writer_model.md#41-space-write-lane-deadlines).
 
 ### 6. Client retry guidance
 

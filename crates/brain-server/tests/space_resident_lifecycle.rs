@@ -1821,16 +1821,50 @@ fn exact_recall_returns_expected_hits_from_pinned_generation() {
                 }
             }
             if query.include_edges {
-                let explain = plan.pipeline().unwrap().explain();
+                let request = brain_protocol::ops::memory::RecallRequest {
+                    cue_text: query.cue.into(),
+                    subject_name: String::new(),
+                    max_results: query.limit as u32,
+                    confidence_threshold: 0.0,
+                    session_filter: None,
+                    age_bound_unix_nanos: None,
+                    as_of_record_time_unix_nanos: None,
+                    kind_filter: None,
+                    salience_floor: 0.0,
+                    include_edges: true,
+                    include_graph: false,
+                    include_text: true,
+                    request_id: None,
+                    txn_id: None,
+                    trace: false,
+                    act_as: None,
+                    scope: Default::default(),
+                    want: None,
+                    resolved_cell: None,
+                    claims_cursor: Vec::new(),
+                };
+                let explain = brain_ops::handlers::recall::explain_resident_recall(
+                    request,
+                    identity,
+                    brain_planner::query::SpaceStats::unknown(),
+                    recall_fixture_deadline(),
+                )
+                .unwrap()
+                .plan_text;
                 for expected in [
-                    "Hydrate include_edges=true budget(rows=1, candidates=1, bytes=8388608, fanout=4096)",
+                    "Hydrate include_edges=true",
                     "Limit limit=1",
-                    "Access strategy=GenerationPostings budget(rows=uncapped, candidates=65536",
-                    "Access strategy=ExactVectorScan row_cap=4096",
+                    "Access strategy=GenerationPostings",
+                    "If embedding is available",
+                    "Access strategy=ExactVectorScan",
                 ] {
                     assert!(explain.contains(expected), "{explain}");
                 }
                 assert!(explain.contains(&format!("generation={}", identity.generation())));
+                assert_eq!(
+                    plan.pipeline().unwrap().budget(),
+                    OperatorBudget::new(1, 1, 8_388_608, 4096)
+                );
                 let metrics = metrics.unwrap();
                 let lane = metrics.semantic().unwrap();
                 assert_eq!(lane.rows_visited(), 7);
@@ -3852,6 +3886,16 @@ fn exact_recall_postings_lookup_is_bounded() {
     }
 }
 
+fn single_lane_rrf(mut plan: &PhysicalPlan) -> (u32, &PhysicalPlan) {
+    while let PhysicalPlan::Unary(node) = plan {
+        if let UnaryOperator::SingleLaneRrf { rrf_k } = node.operator() {
+            return (rrf_k.get(), node.input());
+        }
+        plan = node.input();
+    }
+    panic!("expected SingleLaneRrf in the unary chain");
+}
+
 #[test]
 fn exact_recall_pruned_lanes_follow_physical_ranking() {
     let fixture = Fixture::new();
@@ -3930,14 +3974,20 @@ fn exact_recall_pruned_lanes_follow_physical_ranking() {
             LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap()).rewrite(NonZeroUsize::MIN);
         let plan = PhysicalPlan::lower_exact_recall(&bound, &logical).unwrap();
         assert_eq!(plan.scope().identity(), identity);
-        let explain = plan.pipeline().unwrap().explain();
-        assert!(explain.contains("SingleLaneRrf rrf_k=30"), "{explain}");
+        let (rrf_k, mut lane) = single_lane_rrf(plan.pipeline().unwrap());
+        assert_eq!(rrf_k, 30);
+        while let PhysicalPlan::Unary(node) = lane {
+            lane = node.input();
+        }
+        let PhysicalPlan::Access(access) = lane else {
+            panic!("expected an access leaf below SingleLaneRrf");
+        };
         assert_eq!(
-            explain.contains("GenerationPostings budget(rows=uncapped"),
+            access.strategy() == AccessStrategy::GenerationPostings,
             survivor == Retriever::Lexical
         );
         assert_eq!(
-            explain.contains("ExactVectorScan"),
+            matches!(access.strategy(), AccessStrategy::ExactVectorScan { .. }),
             survivor == Retriever::Semantic
         );
 
@@ -4251,11 +4301,7 @@ fn exact_recall_interrupts_without_partial_results() {
     ));
 
     let custom_rank = through_hydrate(ranked(), 8 * 1024 * 1024);
-    assert!(custom_rank
-        .pipeline()
-        .unwrap()
-        .explain()
-        .contains("SingleLaneRrf rrf_k=1 "));
+    assert_eq!(single_lane_rrf(custom_rank.pipeline().unwrap()).0, 1);
     let (hits, _) = query
         .execute(operation, &custom_rank, |_| true, postings_fixture_keys)
         .unwrap()

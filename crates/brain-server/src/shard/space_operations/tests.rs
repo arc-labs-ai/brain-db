@@ -2241,6 +2241,91 @@ fn operator_writes_with_nothing_to_change_answer_without_wal() {
         );
         assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
         assert_eq!(owner.watermark.load(), 0);
+        assert!(owner
+            .clone()
+            .link_targets(NonZeroUsize::MIN)
+            .await
+            .unwrap()
+            .is_empty());
+        owner.close().await;
+    });
+}
+
+#[test]
+fn operator_writes_mark_links_for_restore_and_requeue() {
+    use brain_metadata::SpaceWork;
+    use brain_ops::AdminRestoreOutcome;
+    use brain_storage::wal::payload::DerivationRequeueSelector;
+
+    async fn clear_links(fixture: &Fixture, owner: &Arc<SpaceOperations>) {
+        let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+        let observation = owner.hints.observe(key, SpaceWork::Links);
+        assert!(owner.hints.clear(&owner.stores, observation).unwrap());
+        let target = derivation::target(fixture, fixture.first);
+        assert!(!owner
+            .clone()
+            .link_targets(NonZeroUsize::MIN)
+            .await
+            .unwrap()
+            .contains(&target));
+    }
+
+    run_on_shard(|| async {
+        let mut harness = TxnForgetHarness::new();
+        let encode = harness.encode(1, 1);
+        harness.commit_applied(1, vec![encode], vec![]).await;
+        let mut forget = harness.forget(1, 2);
+        forget.created_at_unix_nanos = now_unix_nanos().unwrap();
+        harness.commit_applied(2, vec![], vec![forget]).await;
+
+        let fixture = &harness.fixture;
+        let owner = &harness.owner;
+        clear_links(fixture, owner).await;
+        let restore = glommio::spawn_local(owner.clone().restore_memory(
+            NAMESPACE.into(),
+            fixture.first.space(),
+            fixture.memory(1),
+        ));
+        let message = harness.drain.recv_async().await.unwrap();
+        assert_eq!(message.records[0].kind, WalRecordKind::SpaceTransaction);
+        deliver(message, owner, Lsn(harness.next_lsn));
+        assert_eq!(restore.await.unwrap(), AdminRestoreOutcome::Restored);
+        assert_eq!(
+            owner.clone().link_targets(NonZeroUsize::MIN).await.unwrap(),
+            [derivation::target(fixture, fixture.first)],
+            "restore must mark Links"
+        );
+        owner.clone().close().await;
+    });
+
+    run_on_shard(|| async {
+        let fixture = Fixture::new();
+        let (owner, drain) = fixture.owner();
+        derivation::encode(&fixture, &owner, &drain, 1, 1).await;
+        clear_links(&fixture, &owner).await;
+
+        let requeue = owner.clone().requeue_derivations(
+            NAMESPACE.into(),
+            fixture.first.space(),
+            DerivationRequeueSelector::All,
+        );
+        tokio::pin!(requeue);
+        let result = tokio::select! {
+            result = &mut requeue => result,
+            message = drain.recv_async() => {
+                deliver(message.unwrap(), &owner, Lsn(2));
+                requeue.await
+            }
+        };
+        assert!(matches!(
+            result.unwrap(),
+            SpaceRequeueOutcome::Requeued(report) if report.queued > 0
+        ));
+        assert_eq!(
+            owner.clone().link_targets(NonZeroUsize::MIN).await.unwrap(),
+            [derivation::target(&fixture, fixture.first)],
+            "requeue must mark Links"
+        );
         owner.close().await;
     });
 }

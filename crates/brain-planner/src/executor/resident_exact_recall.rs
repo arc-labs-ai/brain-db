@@ -39,7 +39,7 @@ mod consolidated;
 #[path = "resident_exact_recall_weighing.rs"]
 mod weighing;
 use consolidated::DerivedFromReads;
-use weighing::{BoundedWeighing, CandidateReads};
+use weighing::{weigh_at_salience_floor, BoundedWeighing, CandidateReads};
 
 const CHECKPOINT_INTERVAL: usize = 64;
 const TRACE_SAMPLE: usize = 64;
@@ -622,6 +622,10 @@ struct RecallWeigher {
     scope: RowScope,
     read_at_unix_nanos: u64,
     salience_floor: f32,
+    #[cfg(test)]
+    usage_lookups: std::cell::Cell<usize>,
+    #[cfg(test)]
+    evidence_accesses: std::cell::Cell<usize>,
 }
 
 impl RecallWeigher {
@@ -641,6 +645,10 @@ impl RecallWeigher {
             scope,
             read_at_unix_nanos: inputs.read_at_unix_nanos,
             salience_floor: inputs.salience_floor,
+            #[cfg(test)]
+            usage_lookups: std::cell::Cell::new(0),
+            #[cfg(test)]
+            evidence_accesses: std::cell::Cell::new(0),
         })
     }
 
@@ -652,26 +660,30 @@ impl RecallWeigher {
         let kind = row.kind().map_err(|error| {
             ResidentSpaceRecordsError::SearchIndex(format!("memory {id:?}: {error}"))
         })?;
-        let usage = if pending {
-            SpaceMemoryUsage::default()
-        } else {
-            self.usage.usage(id).map_err(usage_fault)?
-        };
-        let salience_now = salience_now(
-            row.salience_initial,
-            kind,
-            row.created_at_unix_nanos,
-            &usage,
-            self.read_at_unix_nanos,
-        );
-        if salience_now < self.salience_floor {
-            return Ok(None);
-        }
-        Ok(Some(RecallWeight {
-            salience_now,
-            usage,
-            stale: false,
-        }))
+        weigh_at_salience_floor(row.salience_initial, self.salience_floor, || {
+            let usage = if pending {
+                SpaceMemoryUsage::default()
+            } else {
+                #[cfg(test)]
+                self.usage_lookups.set(self.usage_lookups.get() + 1);
+                self.usage.usage(id).map_err(usage_fault)?
+            };
+            let salience_now = salience_now(
+                row.salience_initial,
+                kind,
+                row.created_at_unix_nanos,
+                &usage,
+                self.read_at_unix_nanos,
+            );
+            if salience_now < self.salience_floor {
+                return Ok(None);
+            }
+            Ok(Some(RecallWeight {
+                salience_now,
+                usage,
+                stale: false,
+            }))
+        })
     }
 
     /// `weight` with its stale flag read from the claims committed `memory`
@@ -681,6 +693,8 @@ impl RecallWeigher {
         mut weight: RecallWeight,
         memory: MemoryId,
     ) -> RecallResult<RecallWeight> {
+        #[cfg(test)]
+        self.evidence_accesses.set(self.evidence_accesses.get() + 1);
         weight.stale = self.evidence_withdrawn(memory)?;
         Ok(weight)
     }
@@ -3231,6 +3245,35 @@ mod weight_tests {
                 .weigh(row, false)
                 .unwrap()
                 .map(|weight| weigher.with_evidence(weight, row.memory_id()).unwrap())
+        }
+    }
+
+    #[test]
+    fn salience_floor_skips_usage_and_evidence_at_two_sizes() {
+        let space = Space::new();
+        let passing = space.memory(1, 0.75);
+        let below_floor: Vec<_> = (2..=17).map(|slot| space.memory(slot, 0.25)).collect();
+
+        for count in [4, 16] {
+            let txn = space.db.read_txn().unwrap();
+            let inputs = ExactRecallInputs::new("cue", None, 0.0)
+                .read_at(T0)
+                .with_salience_floor(0.5);
+            let weigher = RecallWeigher::open(&txn, space.scope, &inputs).unwrap();
+            let mut row_visits = 0;
+            let mut surviving = Vec::new();
+            for row in below_floor[..count].iter().chain(std::iter::once(&passing)) {
+                row_visits += 1;
+                if let Some(weight) = weigher.weigh(row, false).unwrap() {
+                    let id = row.memory_id();
+                    assert!(!weigher.with_evidence(weight, id).unwrap().stale);
+                    surviving.push(id);
+                }
+            }
+            assert_eq!(row_visits, count + 1);
+            assert_eq!(weigher.usage_lookups.get(), 1);
+            assert_eq!(weigher.evidence_accesses.get(), 1);
+            assert_eq!(surviving, [passing.memory_id()]);
         }
     }
 

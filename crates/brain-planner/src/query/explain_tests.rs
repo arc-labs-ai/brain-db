@@ -57,11 +57,14 @@ fn physical(bound: &BoundQuery) -> PhysicalPlan {
 
 #[test]
 fn physical_explain_is_deterministic() {
-    let plan = physical(&bound("cue", &[1.0, 2.0]));
-    let rendered = plan.explain();
-    assert_eq!(rendered, plan.explain());
+    let plan = ExactRecallPlan::Pipeline(physical(&bound("cue", &[1.0, 2.0])));
+    let rendered = plan.explain(NonZeroUsize::MIN, None, &SpaceStats::unknown());
     assert_eq!(
-        rendered.lines().skip(1).collect::<Vec<_>>(),
+        rendered,
+        plan.explain(NonZeroUsize::MIN, None, &SpaceStats::unknown())
+    );
+    assert_eq!(
+        rendered.lines().skip(2).collect::<Vec<_>>(),
         [
             "  Limit limit=1 budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=unknown",
             "    Fuse rrf_k=60 budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=unknown",
@@ -136,10 +139,11 @@ fn explain_renders_four_lane_fuse() {
     )
     .expect("valid four-lane fusion");
 
-    let rendered = plan.explain();
+    let rendered =
+        ExactRecallPlan::Pipeline(plan).explain(NonZeroUsize::MIN, None, &SpaceStats::unknown());
     let lines = rendered.lines().collect::<Vec<_>>();
-    assert_eq!(lines.len(), 6);
-    for (line, prefix) in lines.iter().skip(1).zip([
+    assert_eq!(lines.len(), 7);
+    for (line, prefix) in lines.iter().skip(2).zip([
         "  Fuse rrf_k=60 ",
         "    Access strategy=GenerationPostings ",
         "    Access strategy=ExactVectorScan row_cap=6 ",
@@ -167,14 +171,12 @@ fn explain_renders_txn_overlay() {
     .unwrap();
     let plan = PhysicalPlan::unary(input, UnaryOperator::TxnOverlay, budget, Estimate::Unknown);
 
-    let lines = plan
-        .explain()
-        .lines()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    assert_eq!(lines.len(), 3);
-    assert!(lines[1].starts_with("  TxnOverlay budget("));
-    assert!(lines[2].starts_with("    Access strategy=GenerationPostings"));
+    let rendered =
+        ExactRecallPlan::Pipeline(plan).explain(NonZeroUsize::MIN, None, &SpaceStats::unknown());
+    let lines = rendered.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 4);
+    assert!(lines[2].starts_with("  TxnOverlay budget("));
+    assert!(lines[3].starts_with("    Access strategy=GenerationPostings"));
 }
 
 #[test]
@@ -233,7 +235,14 @@ fn explain_omits_cue_and_vector() {
             "    LexicalTopK k=1 estimate=unknown",
         ],
     );
-    for output in [rendered, physical(&bound).explain()] {
+    for output in [
+        rendered,
+        ExactRecallPlan::Pipeline(physical(&bound)).explain(
+            NonZeroUsize::MIN,
+            None,
+            &SpaceStats::unknown(),
+        ),
+    ] {
         assert!(!output.contains(cue));
         for component in vector {
             assert!(!output.contains(&component.to_string()));
@@ -252,7 +261,8 @@ fn explain_marks_unknown_estimates() {
         Estimate::Unknown,
     )
     .unwrap();
-    let rendered = plan.explain();
+    let rendered =
+        ExactRecallPlan::Pipeline(plan).explain(NonZeroUsize::MIN, None, &SpaceStats::unknown());
     assert!(rendered.ends_with(" estimate=unknown\n"));
     assert_eq!(rendered.matches("estimate=").count(), 1);
 }
@@ -273,7 +283,11 @@ fn explain_names_generation_identity() {
         format!("LogicalPlan {expected_scope}"),
     );
     assert_eq!(
-        physical(&bound).explain().lines().next().unwrap(),
+        ExactRecallPlan::Pipeline(physical(&bound))
+            .explain(NonZeroUsize::MIN, None, &SpaceStats::unknown())
+            .lines()
+            .next()
+            .unwrap(),
         format!("PhysicalPlan {expected_scope}"),
     );
 }

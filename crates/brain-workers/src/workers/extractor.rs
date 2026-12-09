@@ -59,7 +59,7 @@ use super::cycle_deadline::CycleDeadline;
 use super::hype_refresh::{
     RefreshBudget, RefreshCycle, RefreshSchedule, RefreshTurn, TurnEnd, TurnReport,
 };
-use super::space_backoff::SpaceBackoff;
+use super::space_backoff::{SpaceBackoff, FAULT_BACKOFF_BASE_MS, NO_CREDENTIAL_RETRY_MS};
 use super::space_derivation::{
     plan_space_graph, resolve_planned_entities, DerivationMemberOutcome, SpaceDerivationCommitted,
     SpaceDerivationInput, SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationTarget,
@@ -848,7 +848,16 @@ async fn do_extractor_cycle_inner(
 
     if let Some(port) = worker.space_derivation.as_deref() {
         let phase_started = Instant::now();
-        let space = run_space_phase(worker, ctx, port, remaining, micro_batch, deadline).await;
+        let space = run_space_phase(
+            worker,
+            ctx,
+            port,
+            remaining,
+            micro_batch,
+            deadline,
+            now_unix_nanos,
+        )
+        .await;
         space.log(phase_started.elapsed().as_millis() as u64);
         work.drained += space.settled;
         work.deferred += space.deferred;
@@ -965,43 +974,33 @@ impl SpacePhaseReport {
         self.max_retry_after_ms = self.max_retry_after_ms.max(retry_after_ms);
     }
 
-    fn note_port_error(
-        &mut self,
-        error: &SpaceDerivationPortError,
-        target: Option<SpaceDerivationTarget>,
-    ) {
+    fn note_pending_error(&mut self, error: &SpaceDerivationPortError) {
         match error {
             SpaceDerivationPortError::QueueFull { retry_after_ms } => {
                 self.note_queue_full(*retry_after_ms)
             }
             SpaceDerivationPortError::SpaceGone => {}
-            SpaceDerivationPortError::Refused(_)
-            | SpaceDerivationPortError::Unavailable(_)
-            | SpaceDerivationPortError::NoCredential(_) => {
+            SpaceDerivationPortError::NoCredential(_) => {
+                debug!(
+                    target: "brain_workers::extractor",
+                    %error,
+                    "exact-space derivation pending listing failed",
+                );
+            }
+            SpaceDerivationPortError::Refused(_) | SpaceDerivationPortError::Unavailable(_) => {
                 warn!(
                     target: "brain_workers::extractor",
-                    namespace = target.map_or(0, |t| t.namespace().raw()),
-                    space = %target.map(|t| t.space().0.to_string()).unwrap_or_default(),
                     %error,
-                    "exact-space derivation read failed; the space is retried next cycle",
+                    "exact-space derivation pending listing failed",
                 );
             }
         }
     }
 }
 
-/// The phase ends for this cycle: a space's write queue is full.
-struct SpaceQueueFull {
-    retry_after_ms: u32,
-}
-
-/// Whether a space's drain goes on after a commit batch.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SpaceDrain {
-    Continue,
-    /// The space is gone, or the owner took only part of a batch; the rest
-    /// of the space's queue waits for a later cycle.
-    Stop,
+struct SpaceDrainFailure {
+    used: usize,
+    error: SpaceDerivationPortError,
 }
 
 /// What the pipeline decided for one exact-space memory.
@@ -1025,8 +1024,8 @@ enum SpaceVerdict {
 /// settled memories are committed in batches of at most
 /// [`MAX_DERIVATIONS_PER_RECORD`]. A full write queue ends the
 /// phase, and that space is not reached again before its retry hint has
-/// passed; a refused pending-space listing holds back the whole phase the
-/// same way.
+/// passed; a full queue during pending-space listing holds back the whole phase.
+/// Owner faults and missing credentials defer only the affected space.
 async fn run_space_phase(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
@@ -1034,13 +1033,14 @@ async fn run_space_phase(
     budget: usize,
     micro_batch: usize,
     deadline: CycleDeadline,
+    now: impl Fn() -> u64,
 ) -> SpacePhaseReport {
     let mut report = SpacePhaseReport::default();
     let stop = || ctx.is_shutdown() || deadline.expired();
     let Some(targets_limit) = NonZeroUsize::new(SPACE_TARGETS_PER_CYCLE) else {
         return report;
     };
-    if budget == 0 || stop() || !worker.space_backoff.lock().phase_due(now_unix_nanos()) {
+    if budget == 0 || stop() || !worker.space_backoff.lock().phase_due(now()) {
         return report;
     }
     let targets = match port.pending_spaces(targets_limit).await {
@@ -1050,9 +1050,9 @@ async fn run_space_phase(
                 worker
                     .space_backoff
                     .lock()
-                    .defer_phase(now_unix_nanos(), retry_after_ms);
+                    .defer_phase(now(), retry_after_ms);
             }
-            report.note_port_error(&error, None);
+            report.note_pending_error(&error);
             return report;
         }
     };
@@ -1061,11 +1061,7 @@ async fn run_space_phase(
         if stop() || remaining == 0 {
             break;
         }
-        if !worker
-            .space_backoff
-            .lock()
-            .space_due(target, now_unix_nanos())
-        {
+        if !worker.space_backoff.lock().space_due(target, now()) {
             continue;
         }
         report.spaces += 1;
@@ -1085,13 +1081,63 @@ async fn run_space_phase(
                 worker.space_backoff.lock().forget(target);
                 remaining = remaining.saturating_sub(used);
             }
-            Err(SpaceQueueFull { retry_after_ms }) => {
-                worker
-                    .space_backoff
-                    .lock()
-                    .queue_full(target, now_unix_nanos(), retry_after_ms);
-                report.note_queue_full(retry_after_ms);
-                break;
+            Err(SpaceDrainFailure { used, error }) => {
+                remaining = remaining.saturating_sub(used);
+                match error {
+                    SpaceDerivationPortError::QueueFull { retry_after_ms } => {
+                        worker
+                            .space_backoff
+                            .lock()
+                            .queue_full(target, now(), retry_after_ms);
+                        report.note_queue_full(retry_after_ms);
+                        break;
+                    }
+                    SpaceDerivationPortError::SpaceGone => {
+                        worker.space_backoff.lock().forget(target);
+                        worker
+                            .space_classifier_progress
+                            .lock()
+                            .forget_space(target.namespace(), target.space());
+                    }
+                    error @ SpaceDerivationPortError::NoCredential(_) => {
+                        let delay_ms =
+                            worker
+                                .space_backoff
+                                .lock()
+                                .hold(target, now(), NO_CREDENTIAL_RETRY_MS);
+                        debug!(
+                            target: "brain_workers::extractor",
+                            namespace = target.namespace().raw(),
+                            space = %target.space().0,
+                            %error,
+                            delay_ms,
+                            "exact-space derivation credential hold",
+                        );
+                    }
+                    error @ (SpaceDerivationPortError::Refused(_)
+                    | SpaceDerivationPortError::Unavailable(_)) => {
+                        let delay_ms = worker.space_backoff.lock().fault(target, now());
+                        if delay_ms == FAULT_BACKOFF_BASE_MS {
+                            warn!(
+                                target: "brain_workers::extractor",
+                                namespace = target.namespace().raw(),
+                                space = %target.space().0,
+                                %error,
+                                delay_ms,
+                                "exact-space derivation owner fault",
+                            );
+                        } else {
+                            debug!(
+                                target: "brain_workers::extractor",
+                                namespace = target.namespace().raw(),
+                                space = %target.space().0,
+                                %error,
+                                delay_ms,
+                                "exact-space derivation owner fault",
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -1110,29 +1156,17 @@ async fn drain_space(
     micro_batch: usize,
     deadline: CycleDeadline,
     report: &mut SpacePhaseReport,
-) -> Result<usize, SpaceQueueFull> {
+) -> Result<usize, SpaceDrainFailure> {
     let scan = remaining
         .saturating_mul(EXTRACTION_QUEUE_OVERDRAIN_FACTOR)
         .min(EXTRACTION_QUEUE_MAX_SCAN);
     let Some(scan) = NonZeroUsize::new(scan) else {
         return Ok(0);
     };
-    let inputs = match port.load(target, scan).await {
-        Ok(inputs) => inputs,
-        Err(SpaceDerivationPortError::QueueFull { retry_after_ms }) => {
-            return Err(SpaceQueueFull { retry_after_ms })
-        }
-        Err(error) => {
-            report.note_port_error(&error, Some(target));
-            if matches!(error, SpaceDerivationPortError::SpaceGone) {
-                worker
-                    .space_classifier_progress
-                    .lock()
-                    .forget_space(target.namespace(), target.space());
-            }
-            return Ok(0);
-        }
-    };
+    let inputs = port
+        .load(target, scan)
+        .await
+        .map_err(|error| SpaceDrainFailure { used: 0, error })?;
     if inputs.is_empty() {
         worker
             .space_classifier_progress
@@ -1140,16 +1174,10 @@ async fn drain_space(
             .forget_space(target.namespace(), target.space());
         return Ok(0);
     }
-    let vocabulary = match port.vocabulary(target).await {
-        Ok(vocabulary) => vocabulary,
-        Err(SpaceDerivationPortError::QueueFull { retry_after_ms }) => {
-            return Err(SpaceQueueFull { retry_after_ms })
-        }
-        Err(error) => {
-            report.note_port_error(&error, Some(target));
-            return Ok(0);
-        }
-    };
+    let vocabulary = port
+        .vocabulary(target)
+        .await
+        .map_err(|error| SpaceDrainFailure { used: 0, error })?;
     let now = now_unix_nanos();
     let mut waiting = 0usize;
     let due: Vec<SpaceDerivationInput> = {
@@ -1198,10 +1226,12 @@ async fn drain_space(
         while !settles.is_empty() {
             let rest = settles.split_off(settles.len().min(MAX_DERIVATIONS_PER_RECORD));
             let batch = std::mem::replace(&mut settles, rest);
-            let drain = commit_space_batch(worker, ctx, port, target, batch, report).await?;
-            if drain == SpaceDrain::Stop {
-                return Ok(due.len());
-            }
+            commit_space_batch(worker, ctx, port, target, batch, report)
+                .await
+                .map_err(|error| SpaceDrainFailure {
+                    used: due.len(),
+                    error,
+                })?;
         }
     }
     Ok(due.len())
@@ -1501,11 +1531,9 @@ type SpaceSettle<'a> = (
 ///
 /// - A refused graph is replaced by an abandonment carrying the refusal, and
 ///   the abandonments go to the owner as a follow-up batch.
-/// - A refused abandonment, or an unavailable owner, backs the member off; a
-///   member whose retry budget is spent is abandoned in the follow-up batch.
-/// - A full write queue ends the phase with the owner's retry hint.
+/// - A refused abandonment follows the member's retry policy.
 /// - Members the owner left unanswered stay queued for a later cycle.
-/// - A gone space stops the space's drain.
+/// - Top-level owner errors return to the phase.
 async fn commit_space_batch(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
@@ -1513,7 +1541,7 @@ async fn commit_space_batch(
     target: SpaceDerivationTarget,
     members: Vec<SpaceSettle<'_>>,
     report: &mut SpacePhaseReport,
-) -> Result<SpaceDrain, SpaceQueueFull> {
+) -> Result<(), SpaceDerivationPortError> {
     let mut round = members;
     while !round.is_empty() {
         let mut inputs = Vec::with_capacity(round.len());
@@ -1529,46 +1557,24 @@ async fn commit_space_batch(
         }
         report.batches += 1;
         let mut next = Vec::new();
-        match port.commit_batch(target, settlements).await {
-            Ok(outcomes) => {
-                let answered = outcomes.len().min(inputs.len());
-                for ((input, abandoning), outcome) in inputs.iter().zip(abandoning).zip(outcomes) {
-                    match outcome {
-                        DerivationMemberOutcome::Committed(committed) => {
-                            settle_committed(
-                                worker,
-                                ctx,
-                                target,
-                                input.memory_id(),
-                                abandoning,
-                                committed,
-                                report,
-                            )
-                            .await;
-                        }
-                        DerivationMemberOutcome::Refused(reason) => {
-                            let failure = SpaceDerivationPortError::Refused(reason);
-                            if let Some(settlement) = commit_failed(
-                                worker,
-                                target,
-                                input.memory_id(),
-                                abandoning.is_some(),
-                                &failure,
-                                report,
-                            ) {
-                                next.push((*input, settlement));
-                            }
-                        }
-                    }
+        let outcomes = port.commit_batch(target, settlements).await?;
+        let answered = outcomes.len().min(inputs.len());
+        for ((input, abandoning), outcome) in inputs.iter().zip(abandoning).zip(outcomes) {
+            match outcome {
+                DerivationMemberOutcome::Committed(committed) => {
+                    settle_committed(
+                        worker,
+                        ctx,
+                        target,
+                        input.memory_id(),
+                        abandoning,
+                        committed,
+                        report,
+                    )
+                    .await;
                 }
-                report.deferred += inputs.len() - answered;
-            }
-            Err(SpaceDerivationPortError::QueueFull { retry_after_ms }) => {
-                return Err(SpaceQueueFull { retry_after_ms })
-            }
-            Err(SpaceDerivationPortError::SpaceGone) => return Ok(SpaceDrain::Stop),
-            Err(failure) => {
-                for (input, abandoning) in inputs.iter().zip(&abandoning) {
+                DerivationMemberOutcome::Refused(reason) => {
+                    let failure = SpaceDerivationPortError::Refused(reason);
                     if let Some(settlement) = commit_failed(
                         worker,
                         target,
@@ -1582,9 +1588,10 @@ async fn commit_space_batch(
                 }
             }
         }
+        report.deferred += inputs.len() - answered;
         round = next;
     }
-    Ok(SpaceDrain::Continue)
+    Ok(())
 }
 
 /// Record one committed memory: its retry and classifier state are cleared,
@@ -16758,9 +16765,13 @@ define kind audit_entry {
             MAX_DERIVATIONS_PER_RECORD,
         };
 
-        use super::super::{run_space_phase, CycleDeadline, ExtractorWorker, SpacePhaseReport};
+        use super::super::{
+            now_unix_nanos, run_space_phase, ClassifierProgressScope, CycleDeadline,
+            ExtractorWorker, SpacePhaseReport,
+        };
         use crate::context::WorkerContext;
         use crate::worker::Worker;
+        use crate::workers::space_backoff::{NO_CREDENTIAL_RETRY_MS, SPACE_BACKOFF_CAPACITY};
         use crate::workers::space_derivation::{
             DerivationMemberOutcome, PortFuture, SpaceDerivationCommitted, SpaceDerivationInput,
             SpaceDerivationPort, SpaceDerivationPortError, SpaceDerivationTarget, SpaceVocabulary,
@@ -16827,6 +16838,7 @@ define kind audit_entry {
             queues: RefCell<Vec<(SpaceDerivationTarget, Vec<SpaceDerivationInput>)>>,
             pending_answer: RefCell<Option<SpaceDerivationPortError>>,
             load_answers: RefCell<VecDeque<SpaceDerivationPortError>>,
+            vocabulary_answers: RefCell<VecDeque<SpaceDerivationPortError>>,
             commit_answers: RefCell<VecDeque<SpaceDerivationPortError>>,
             member_refusals: RefCell<HashMap<MemoryId, String>>,
             answer_limit: Cell<Option<usize>>,
@@ -16853,6 +16865,7 @@ define kind audit_entry {
                     queues: RefCell::new(queues),
                     pending_answer: RefCell::new(None),
                     load_answers: RefCell::new(VecDeque::new()),
+                    vocabulary_answers: RefCell::new(VecDeque::new()),
                     commit_answers: RefCell::new(VecDeque::new()),
                     member_refusals: RefCell::new(HashMap::new()),
                     answer_limit: Cell::new(None),
@@ -16948,7 +16961,12 @@ define kind audit_entry {
                 &self,
                 _target: SpaceDerivationTarget,
             ) -> PortFuture<'_, SpaceVocabulary> {
-                Box::pin(std::future::ready(Ok(self.vocabulary.borrow().clone())))
+                Box::pin(async move {
+                    if let Some(answer) = self.vocabulary_answers.borrow_mut().pop_front() {
+                        return Err(answer);
+                    }
+                    Ok(self.vocabulary.borrow().clone())
+                })
             }
 
             fn candidates(
@@ -17137,14 +17155,32 @@ define kind audit_entry {
             budget: usize,
             micro_batch: usize,
         ) -> SpacePhaseReport {
-            glommio::LocalExecutor::default().run(run_space_phase(
+            glommio::LocalExecutor::default().run(run_phase(
+                env,
+                port,
+                budget,
+                micro_batch,
+                now_unix_nanos,
+            ))
+        }
+
+        async fn run_phase(
+            env: &Env,
+            port: &FakePort,
+            budget: usize,
+            micro_batch: usize,
+            now: impl Fn() -> u64,
+        ) -> SpacePhaseReport {
+            run_space_phase(
                 &env.worker,
                 &env.ctx,
                 port,
                 budget,
                 micro_batch,
                 CycleDeadline::new(Instant::now(), Duration::from_secs(30)),
-            ))
+                now,
+            )
+            .await
         }
 
         /// One cycle, through the worker's own entry point, commits every
@@ -17552,23 +17588,170 @@ define kind audit_entry {
             assert!(port.commits().is_empty());
         }
 
-        /// An owner that cannot take a batch backs off every member of it.
+        const SECOND_NS: u64 = 1_000_000_000;
+
         #[test]
-        fn space_drain_unavailable_owner_backs_off() {
+        fn space_drain_owner_fault_backoff_waits_and_resets() {
             let env = setup(brain_core::ExtractorKind::Pattern, None);
             let port = FakePort::new(
                 env.running.clone(),
                 vec![(target(), vec![input(1), input(2)])],
             );
-            port.commit_answers
-                .borrow_mut()
-                .push_back(SpaceDerivationPortError::Unavailable("wal full".into()));
-            let report = phase(&env, &port, 32, 8);
-            assert_eq!(report.backing_off, 2);
-            assert_eq!(report.settled, 0);
-            let report = phase(&env, &port, 32, 8);
-            assert_eq!(report.settled, 0);
-            assert_eq!(port.commits().len(), 2, "the memories wait for their retry");
+            let fault = || SpaceDerivationPortError::Unavailable("owner unavailable".into());
+
+            glommio::LocalExecutor::default().run(async {
+                port.load_answers.borrow_mut().push_back(fault());
+                run_phase(&env, &port, 32, 8, || 0).await;
+                assert_eq!(port.take_calls(), vec![Call::Pending, Call::Load(target())]);
+
+                for due in [SECOND_NS, 3 * SECOND_NS, 7 * SECOND_NS] {
+                    run_phase(&env, &port, 32, 8, || due - 1).await;
+                    assert_eq!(port.take_calls(), vec![Call::Pending]);
+
+                    if due == SECOND_NS {
+                        port.vocabulary_answers.borrow_mut().push_back(fault());
+                    } else if due == 3 * SECOND_NS {
+                        port.commit_answers
+                            .borrow_mut()
+                            .push_back(SpaceDerivationPortError::Refused("batch refused".into()));
+                    }
+                    let report = run_phase(&env, &port, 32, 8, || due).await;
+                    if due == SECOND_NS {
+                        assert_eq!(port.take_calls(), vec![Call::Pending, Call::Load(target())]);
+                    } else {
+                        assert_eq!(port.batches(), vec![vec![graph_member(1), graph_member(2)]]);
+                        assert_eq!(report.settled, if due == 7 * SECOND_NS { 2 } else { 0 });
+                        if due == 3 * SECOND_NS {
+                            assert_eq!(
+                                port.queued(target()),
+                                vec![input(1).memory_id(), input(2).memory_id()]
+                            );
+                            assert!(env.worker.apply_failures.lock().is_empty());
+                        }
+                        port.take_calls();
+                    }
+                }
+                assert!(port.queued(target()).is_empty());
+
+                port.load_answers.borrow_mut().push_back(fault());
+                run_phase(&env, &port, 32, 8, || 7 * SECOND_NS).await;
+                assert_eq!(port.take_calls(), vec![Call::Pending, Call::Load(target())]);
+                run_phase(&env, &port, 32, 8, || 8 * SECOND_NS - 1).await;
+                assert_eq!(port.take_calls(), vec![Call::Pending]);
+                run_phase(&env, &port, 32, 8, || 8 * SECOND_NS).await;
+                assert_eq!(port.take_calls(), vec![Call::Pending, Call::Load(target())]);
+            });
+        }
+
+        #[test]
+        fn space_drain_owner_fault_backoff_holds_and_drops_terminal_targets() {
+            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let port = FakePort::new(env.running.clone(), vec![(target(), vec![input(1)])]);
+            let scope = ClassifierProgressScope::new(
+                target().namespace(),
+                target().space(),
+                input(1).memory_id(),
+            );
+            assert!(env.worker.space_classifier_progress.lock().admit(scope));
+            let due = u64::from(NO_CREDENTIAL_RETRY_MS) * 1_000_000;
+
+            glommio::LocalExecutor::default().run(async {
+                port.vocabulary_answers.borrow_mut().push_back(
+                    SpaceDerivationPortError::NoCredential("missing credential".into()),
+                );
+                run_phase(&env, &port, 32, 8, || 0).await;
+                assert_eq!(port.take_calls(), vec![Call::Pending, Call::Load(target())]);
+                assert!(env
+                    .worker
+                    .space_classifier_progress
+                    .lock()
+                    .reserved
+                    .contains(&scope));
+
+                run_phase(&env, &port, 32, 8, || due - 1).await;
+                assert_eq!(port.take_calls(), vec![Call::Pending]);
+                port.load_answers
+                    .borrow_mut()
+                    .push_back(SpaceDerivationPortError::Unavailable(
+                        "owner unavailable".into(),
+                    ));
+                run_phase(&env, &port, 32, 8, || due).await;
+                assert_eq!(port.take_calls(), vec![Call::Pending, Call::Load(target())]);
+                run_phase(&env, &port, 32, 8, || due + SECOND_NS - 1).await;
+                assert_eq!(port.take_calls(), vec![Call::Pending]);
+
+                port.vocabulary_answers
+                    .borrow_mut()
+                    .push_back(SpaceDerivationPortError::SpaceGone);
+                run_phase(&env, &port, 32, 8, || due + SECOND_NS).await;
+                assert_eq!(port.take_calls(), vec![Call::Pending, Call::Load(target())]);
+                assert!(!env
+                    .worker
+                    .space_classifier_progress
+                    .lock()
+                    .reserved
+                    .contains(&scope));
+
+                port.load_answers
+                    .borrow_mut()
+                    .push_back(SpaceDerivationPortError::Unavailable(
+                        "owner unavailable".into(),
+                    ));
+                run_phase(&env, &port, 32, 8, || due + SECOND_NS).await;
+                assert_eq!(port.take_calls(), vec![Call::Pending, Call::Load(target())]);
+                run_phase(&env, &port, 32, 8, || due + 2 * SECOND_NS - 1).await;
+                assert_eq!(port.take_calls(), vec![Call::Pending]);
+                let report = run_phase(&env, &port, 32, 8, || due + 2 * SECOND_NS).await;
+                assert_eq!(report.settled, 1);
+                assert_eq!(
+                    port.take_calls(),
+                    vec![
+                        Call::Pending,
+                        Call::Load(target()),
+                        Call::CommitBatch(target(), vec![graph_member(1)]),
+                    ]
+                );
+            });
+        }
+
+        #[test]
+        fn space_drain_owner_fault_backoff_evicts_at_capacity() {
+            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let space = |index: usize| {
+                SpaceDerivationTarget::new(
+                    target().namespace(),
+                    SpaceId::from((index as u128).to_be_bytes()),
+                )
+            };
+            assert_eq!(SPACE_BACKOFF_CAPACITY, 4096);
+
+            glommio::LocalExecutor::default().run(async {
+                for index in 0..2 * SPACE_BACKOFF_CAPACITY {
+                    let port = FakePort::new(env.running.clone(), vec![(space(index), vec![])]);
+                    port.load_answers.borrow_mut().push_back(
+                        SpaceDerivationPortError::Unavailable("owner unavailable".into()),
+                    );
+                    run_phase(&env, &port, 32, 8, || u64::from(index != 0)).await;
+                    assert_eq!(
+                        port.take_calls(),
+                        vec![Call::Pending, Call::Load(space(index))]
+                    );
+
+                    let backoff = env.worker.space_backoff.lock();
+                    let inserted = index + 1;
+                    if inserted == SPACE_BACKOFF_CAPACITY || inserted == 2 * SPACE_BACKOFF_CAPACITY
+                    {
+                        let suppressed = (0..inserted)
+                            .filter(|&i| !backoff.space_due(space(i), 1))
+                            .count();
+                        assert_eq!(suppressed, SPACE_BACKOFF_CAPACITY);
+                    }
+                    if inserted == SPACE_BACKOFF_CAPACITY + 1 {
+                        assert!(backoff.space_due(space(0), 1));
+                        assert!(!backoff.space_due(space(index), 1));
+                    }
+                }
+            });
         }
 
         /// A permanent LLM failure settles the memory as abandoned, and a

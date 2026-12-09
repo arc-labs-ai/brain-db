@@ -25,6 +25,9 @@ pub const FAULT_BACKOFF_BASE_MS: u32 = 1_000;
 /// The longest delay after repeated owner faults.
 pub const FAULT_BACKOFF_MAX_MS: u32 = 60_000;
 
+/// The delay before retrying a space whose namespace lacks a required credential.
+pub const NO_CREDENTIAL_RETRY_MS: u32 = 15 * 60_000;
+
 /// When a space, or the whole pass, may next reach the owner.
 ///
 /// Holds at most [`SPACE_BACKOFF_CAPACITY`] spaces. A space added at capacity

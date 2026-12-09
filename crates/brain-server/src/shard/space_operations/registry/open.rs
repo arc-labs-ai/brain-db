@@ -66,6 +66,12 @@ impl SlotSource {
         self
     }
 
+    pub fn replay_retired_skipped(&self) -> u64 {
+        self.reconciled
+            .as_ref()
+            .map_or(0, ReconciledSpaceWal::replay_retired_skipped)
+    }
+
     /// The shard's repair journal. `None` when no startup reconciliation
     /// produced one, so no repair intent can exist.
     pub fn repair_journal(

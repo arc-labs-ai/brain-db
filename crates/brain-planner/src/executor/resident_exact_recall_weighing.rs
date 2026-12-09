@@ -37,6 +37,36 @@ use super::{
     memory_id_for_hydration, order_weighted, RecallResult, RecallWeight, CHECKPOINT_INTERVAL,
 };
 
+/// Drop a candidate whose initial salience is below the read floor.
+pub fn weigh_at_salience_floor<T>(
+    initial: f32,
+    floor: f32,
+    weigh: impl FnOnce() -> RecallResult<Option<T>>,
+) -> RecallResult<Option<T>> {
+    if initial < floor {
+        return Ok(None);
+    }
+    weigh()
+}
+
+#[cfg(test)]
+#[test]
+fn salience_floor_unavailable_hint_weighs() {
+    let calls = std::cell::Cell::new(0);
+    let weigh = || {
+        calls.set(calls.get() + 1);
+        Ok(Some(7))
+    };
+
+    assert_eq!(
+        weigh_at_salience_floor(f32::NAN, 0.5, weigh).unwrap(),
+        Some(7)
+    );
+    assert_eq!(weigh_at_salience_floor(0.5, 0.5, weigh).unwrap(), Some(7));
+    assert_eq!(weigh_at_salience_floor(0.25, 0.5, weigh).unwrap(), None);
+    assert_eq!(calls.get(), 2);
+}
+
 /// The reads weighing makes, all inside one recall snapshot.
 pub trait CandidateReads {
     /// `memory`'s weight before its evidence is read, with its kind, or

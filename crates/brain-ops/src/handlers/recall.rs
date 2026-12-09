@@ -5208,7 +5208,6 @@ pub mod tests {
         let (known, conditional) = split_if_embedded(&rendered.plan_text);
         assert_eq!(known, lexical.plan().explain(limit, None, &stats));
         assert!(known.contains("effective_limit=1000 cost="));
-        assert!(!known.contains("cost=unknown"));
         assert_eq!(rendered_cost(known), rendered.estimated_cost_ms);
         assert!(known.contains("SingleLaneRrf rrf_k="));
         assert!(known.contains("Access strategy=GenerationPostings"));

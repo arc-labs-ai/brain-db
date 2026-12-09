@@ -329,3 +329,141 @@ fn entity_vector_ports_store_admit_and_resolve_one_model_in_one_space() {
         owner.close().await;
     });
 }
+
+async fn receive_append(drain: &flume::Receiver<WalAppendMessage>) -> WalAppendMessage {
+    glommio::timer::timeout(Duration::from_secs(1), async {
+        Ok(drain.recv_async().await.expect("WAL fixture sender closed"))
+    })
+    .await
+    .expect("expected a WAL append within one second")
+}
+
+#[test]
+fn entity_embed_load_settles_unnamed_batches() {
+    use brain_core::EntityId;
+    use brain_metadata::{entity_embed_queue, EmbedCandidate};
+    use redb::TableDefinition;
+    use tracing::Instrument;
+
+    const QUEUE: TableDefinition<[u8; 16], u64> =
+        TableDefinition::new("__space_entity_embed_queue");
+
+    for (missing, settles) in [(4_u128, 4_u64), (9, 8)] {
+        let fixture = Fixture::new();
+        run_on_shard(move || async move {
+            let (owner, drain) = fixture.owner();
+            let first = target(&fixture, fixture.first);
+            let caller = subject_caller(&fixture, fixture.first);
+            let intent = fixture.intent(fixture.first, &caller, 1, RequestId::from([1; 16]), 11);
+            let encode = glommio::spawn_local(
+                owner
+                    .clone()
+                    .persist_encode(caller, intent)
+                    .in_current_span(),
+            );
+            deliver(receive_append(&drain).await, &owner, Lsn(1));
+            encode.await.unwrap();
+
+            let derive = glommio::spawn_local(
+                owner
+                    .clone()
+                    .commit_derivations(first, vec![(fixture.memory(1), extracted_graph())])
+                    .in_current_span(),
+            );
+            deliver(receive_append(&drain).await, &owner, Lsn(2));
+            derive.await.unwrap();
+            assert_eq!(
+                owner.clone().entity_vector_targets(limit()).await.unwrap(),
+                [first]
+            );
+
+            let key = SlotKey::new(fixture.namespace, fixture.first.space()).unwrap();
+            let published = owner.published(key, None).await.unwrap();
+            let queue = |limit| {
+                let read = published.read().unwrap();
+                read.records()
+                    .with_scoped_snapshot(unavailable, |txn, _| {
+                        entity_embed_queue(txn, read.keys(), limit).map_err(unavailable)
+                    })
+                    .unwrap()
+            };
+            let named = match queue(2).as_slice() {
+                [EmbedCandidate::Embed(request)] => request.entity(),
+                _ => panic!("expected one named entity in the fixture"),
+            };
+            let named_key = u128::from_be_bytes(named.to_bytes());
+            let first_missing = named_key.checked_sub(missing).unwrap();
+            let ids: Vec<_> = (first_missing..named_key)
+                .map(|key| EntityId::from_bytes(key.to_be_bytes()))
+                .collect();
+
+            {
+                let write = published.records().try_write(fixture.first).unwrap();
+                write
+                    .resident()
+                    .commit_usage(published.placement(), unavailable, |txn| {
+                        {
+                            let mut table = txn.open_table(QUEUE).unwrap();
+                            for id in &ids {
+                                table.insert(id.to_bytes(), 1).unwrap();
+                            }
+                        }
+                        txn.commit().unwrap();
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            let seeded = queue(ids.len() + 1);
+            assert_eq!(seeded.len(), ids.len() + 1);
+            for (entry, expected) in seeded.iter().zip(&ids) {
+                assert!(matches!(entry, EmbedCandidate::Unnamed(id) if id == expected));
+            }
+            assert!(
+                matches!(seeded.last(), Some(EmbedCandidate::Embed(request)) if request.entity() == named)
+            );
+
+            let load = {
+                let owner = owner.clone();
+                glommio::spawn_local(
+                    async move {
+                        when_free(|| owner.clone().entity_embed_load(first, NonZeroUsize::MIN))
+                            .await
+                    }
+                    .in_current_span(),
+                )
+            };
+            for lsn in 3..3 + settles {
+                let message = receive_append(&drain).await;
+                let [record] = message.records.as_slice() else {
+                    panic!("expected one settle record per queue read");
+                };
+                assert_eq!(record.kind, WalRecordKind::SpaceEntityVectors);
+                deliver(message, &owner, Lsn(lsn));
+            }
+            let load = glommio::timer::timeout(Duration::from_secs(1), async { Ok(load.await) })
+                .await
+                .expect("loader did not answer after the expected settles")
+                .unwrap();
+            assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+
+            if missing == 4 {
+                let [candidate] = load.candidates() else {
+                    panic!("expected the named candidate on the fifth queue read");
+                };
+                assert_eq!(candidate.entity(), named);
+                assert_eq!(candidate.spelling(), "Acme Corporation");
+            } else {
+                assert!(load.candidates().is_empty());
+                assert_eq!(
+                    owner.clone().entity_vector_targets(limit()).await.unwrap(),
+                    [first]
+                );
+                assert!(
+                    matches!(queue(1).as_slice(), [EmbedCandidate::Unnamed(id)] if *id == ids[8])
+                );
+            }
+            drop(published);
+            owner.close().await;
+        });
+    }
+}
