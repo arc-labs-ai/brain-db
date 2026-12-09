@@ -35,19 +35,24 @@ pub enum CacheConsumer {
     ApiKeysPageCache,
     /// The erasure receipt chain's page cache, open for one append at a time.
     ErasureReceiptsPageCache,
-    /// Retrieval aid stores' page caches: one namespace's store per shard.
+    /// Resident namespace aid-store page caches.
     AidsPageCaches,
-    /// Tenant LLM credential stores' page caches: one namespace's store per
-    /// shard.
+    /// Resident namespace LLM credential-store page caches.
     LlmCredentialsPageCaches,
     /// Every shard's resident spaces: each one's record page cache, segment
     /// offset indexes, per-store state and warm vector indexes.
     ResidentSpaces,
+    /// Resident namespace metadata database caches.
+    NamespaceMetadataPageCaches,
+    /// Temporary record page caches used during space publication.
+    SpacePublicationPageCaches,
+    /// Every shard’s space graph cache.
+    SpaceGraphs,
 }
 
 impl CacheConsumer {
     /// Every consumer, in ledger order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 13] = [
         Self::DerivationInFlight,
         Self::MetadataPageCaches,
         Self::LlmResponsePageCaches,
@@ -58,6 +63,9 @@ impl CacheConsumer {
         Self::AidsPageCaches,
         Self::LlmCredentialsPageCaches,
         Self::ResidentSpaces,
+        Self::NamespaceMetadataPageCaches,
+        Self::SpacePublicationPageCaches,
+        Self::SpaceGraphs,
     ];
 
     /// The consumer's stable snake-case name, as logs and errors spell it.
@@ -74,6 +82,9 @@ impl CacheConsumer {
             Self::AidsPageCaches => "aids_page_caches",
             Self::LlmCredentialsPageCaches => "llm_credentials_page_caches",
             Self::ResidentSpaces => "resident_spaces",
+            Self::NamespaceMetadataPageCaches => "namespace_metadata_page_caches",
+            Self::SpacePublicationPageCaches => "space_publication_page_caches",
+            Self::SpaceGraphs => "space_graphs",
         }
     }
 
@@ -89,6 +100,9 @@ impl CacheConsumer {
             Self::AidsPageCaches => 7,
             Self::LlmCredentialsPageCaches => 8,
             Self::ResidentSpaces => 9,
+            Self::NamespaceMetadataPageCaches => 10,
+            Self::SpacePublicationPageCaches => 11,
+            Self::SpaceGraphs => 12,
         }
     }
 }
@@ -162,6 +176,7 @@ struct Ledger {
     ceiling: Ceiling,
     reserved: AtomicU64,
     by_consumer: [AtomicU64; CacheConsumer::ALL.len()],
+    _parent_grant: Option<CacheGrant>,
 }
 
 /// The process's memory budget. Cloning shares the one ledger.
@@ -174,9 +189,14 @@ impl MemoryBudget {
     /// A budget with nothing reserved against `ceiling`.
     #[must_use]
     pub fn new(ceiling: Ceiling) -> Self {
+        Self::with_parent(ceiling, None)
+    }
+
+    fn with_parent(ceiling: Ceiling, parent_grant: Option<CacheGrant>) -> Self {
         Self {
             ledger: Arc::new(Ledger {
                 ceiling,
+                _parent_grant: parent_grant,
                 reserved: AtomicU64::new(0),
                 by_consumer: std::array::from_fn(|_| AtomicU64::new(0)),
             }),
@@ -222,6 +242,61 @@ impl MemoryBudget {
             consumer,
             bytes,
         })
+    }
+
+    /// Reserve a fixed envelope whose grants keep the parent reservation alive.
+    ///
+    /// # Errors
+    /// Returns a typed refusal if the parent budget cannot hold the envelope.
+    pub fn reserve_envelope(
+        &self,
+        consumer: CacheConsumer,
+        capacity: NonZeroU64,
+    ) -> Result<Self, CacheRefusal> {
+        let parent = self.reserve(consumer, capacity.get())?;
+        Ok(Self::with_parent(Ceiling::Sensed(capacity), Some(parent)))
+    }
+
+    /// Size a positive allocation for a fixed number of equal instances.
+    ///
+    /// # Errors
+    /// Returns a typed refusal for the consumer if the byte count is zero or overflows.
+    pub fn instance_capacity(
+        &self,
+        consumer: CacheConsumer,
+        bytes_per_instance: u64,
+        instances: u64,
+    ) -> Result<NonZeroU64, CacheRefusal> {
+        let bytes = bytes_per_instance.checked_mul(instances);
+        bytes
+            .and_then(NonZeroU64::new)
+            .ok_or_else(|| self.size_refusal(consumer, bytes.unwrap_or(u64::MAX)))
+    }
+
+    /// Reserve equal charges for a fixed number of instances.
+    ///
+    /// # Errors
+    /// Returns a typed refusal if the total overflows or exceeds the budget.
+    pub fn reserve_instances(
+        &self,
+        consumer: CacheConsumer,
+        bytes_per_instance: u64,
+        instances: u64,
+    ) -> Result<CacheGrant, CacheRefusal> {
+        let bytes = bytes_per_instance
+            .checked_mul(instances)
+            .ok_or_else(|| self.size_refusal(consumer, u64::MAX))?;
+        self.reserve(consumer, bytes)
+    }
+
+    fn size_refusal(&self, consumer: CacheConsumer, requested: u64) -> CacheRefusal {
+        CacheRefusal {
+            consumer,
+            requested,
+            available: self
+                .headroom_bytes()
+                .unwrap_or(u64::MAX - self.reserved_bytes()),
+        }
     }
 
     /// The ceiling this budget reserves against.
