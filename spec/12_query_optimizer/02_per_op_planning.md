@@ -604,6 +604,11 @@ ENCODE, RECALL, FORGET, LINK are direct operations on Brain's primitives. PLAN a
 
 These don't introduce new primitive types of work; they orchestrate RECALL and graph traversal.
 
+In a [transaction](../05_operations/04_transactions.md#5-operation-semantics-within-a-transaction),
+text ENCODE, LINK, UNLINK, and FORGET are buffered until `TXN_COMMIT`. Only
+RECALL sees pending writes. A transactional `ENCODE_VECTOR_DIRECT` request
+returns `InvalidRequest`.
+
 ### 2. The PLAN request shape
 
 ```rust
@@ -633,6 +638,10 @@ pub struct PlanBudget {
 
 pub enum PlanStrategy { Auto, AStar, Mcts, AttractorRollout }
 ```
+
+With a valid transaction scope, PLAN with `txn_id` returns `InvalidRequest`
+with the message “this transaction operation has no exact-generation WAL
+representation”.
 
 Both endpoints are specified the same three ways — by memory id, by text, or by
 a vector carried in the frame's trailing bytes. An endpoint given `ByText` is
@@ -761,6 +770,10 @@ pub struct ReasonRequest {
     pub act_as: Option<ActAs>,
 }
 ```
+
+With a valid transaction scope, REASON with `txn_id` returns `InvalidRequest`
+with the message “this transaction operation has no exact-generation WAL
+representation”.
 
 There is one evidence cap, `max_inferences`, not a separate supporting and
 contradicting cap. The plan's `AggregationStep` does carry

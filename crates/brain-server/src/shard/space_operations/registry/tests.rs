@@ -397,21 +397,21 @@ fn concurrent_first_reads_cold_open_once() {
         let deadline = within(long);
         let first = glommio::spawn_local({
             let registry = Arc::clone(&registry);
-            async move { registry.published_for_read(b, deadline).await }.in_current_span()
+            async move { registry.acquire_read(b, deadline, None).await }.in_current_span()
         });
         while registry.sample().eviction_skipped_busy() == 0 {
             assert!(Instant::now() < deadline, "B never examined busy victims");
             glommio::executor().yield_now().await;
         }
 
-        let mut second = std::pin::pin!(registry.published_for_read(b, within(long)));
+        let mut second = std::pin::pin!(registry.acquire_read(b, within(long), None));
         assert!(futures_lite::future::poll_once(second.as_mut())
             .await
             .is_none());
         assert_eq!(registry.open_waiters.load(Ordering::Relaxed), 1);
         finish_writes(&registry, a).await;
-        let first = first.await.unwrap();
-        let second = second.await.unwrap();
+        let (first, _first_read) = first.await.unwrap();
+        let (second, _second_read) = second.await.unwrap();
         assert!(Arc::ptr_eq(&first, &second));
 
         let sample = registry.sample();
@@ -420,7 +420,7 @@ fn concurrent_first_reads_cold_open_once() {
         assert_eq!(sample.reads(), 2);
         assert_eq!(sample.read_reopens(), 2);
 
-        let warm = registry.published_for_read(b, within(long)).await.unwrap();
+        let (warm, _warm_read) = registry.acquire_read(b, within(long), None).await.unwrap();
         assert!(Arc::ptr_eq(&first, &warm));
         let sample = registry.sample();
         assert_eq!(sample.cold_opens(), 3);
@@ -440,7 +440,7 @@ fn a_space_that_was_never_created_leaves_no_slot() {
 
         let refused = refusal(
             registry
-                .published_for_read(missing, within(Duration::from_secs(1)))
+                .acquire_read(missing, within(Duration::from_secs(1)), None)
                 .await,
         );
 

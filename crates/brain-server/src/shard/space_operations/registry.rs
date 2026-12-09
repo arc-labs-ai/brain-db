@@ -354,17 +354,6 @@ impl<J: LaneWork> SpaceRegistry<J> {
             .map(|(_slot, published, _)| published)
     }
 
-    /// Acquire the published generation for a query or a worker reading its work.
-    pub async fn published_for_read(
-        self: &Arc<Self>,
-        key: SlotKey,
-        deadline: Instant,
-    ) -> Result<Arc<PublishedRead>, OpError> {
-        let (_slot, published, acquisition) = self.resolve(key, deadline, None).await?;
-        self.metrics.read_acquired(acquisition);
-        Ok(published)
-    }
-
     /// Admit and count a query or worker reader. The published generation also
     /// supplies the vector indexes for reads that need them.
     pub async fn acquire_read(

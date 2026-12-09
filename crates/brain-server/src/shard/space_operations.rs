@@ -471,16 +471,6 @@ impl SpaceOperations {
             .await
     }
 
-    async fn published_for_read(
-        self: &Arc<Self>,
-        key: SlotKey,
-        deadline: Option<Instant>,
-    ) -> Result<Arc<PublishedRead>, OpError> {
-        self.registry
-            .published_for_read(key, self.wait_until(deadline))
-            .await
-    }
-
     /// The latest instant a request may wait for its space: its own
     /// deadline, never past the registry's limit.
     fn wait_until(&self, deadline: Option<Instant>) -> Instant {

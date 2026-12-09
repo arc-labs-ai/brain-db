@@ -89,7 +89,7 @@ struct EncodeVectorDirectRequest {
     salience_hint: f32,
     edges: Vec<EdgeRequest>,
     request_id: RequestId,
-    txn_id: Option<TxnId>,
+    txn_id: Option<TxnId>,                   // setting this field returns InvalidRequest
     deduplicate: bool,
     act_as: Option<ActAs>,
 }
@@ -172,7 +172,7 @@ struct PlanRequest {
     strategy_hint: Option<PlanStrategy>,
     session_filter: Option<Vec<SessionId>>,
     request_id: Option<RequestId>,
-    txn_id: Option<TxnId>,                   // read-your-writes against a txn's pending buffer
+    txn_id: Option<TxnId>,                   // setting this field returns InvalidRequest
     trace: bool,                             // opt-in structured PlanTrace on the final frame
     act_as: Option<ActAs>,                   // effective identity; None = the connection's own identity
 }
@@ -215,7 +215,7 @@ struct ReasonRequest {
     max_inferences: u32,                     // max inference steps to emit
     budget_wall_time_ms: u32,                // wall-clock cap
     request_id: Option<RequestId>,
-    txn_id: Option<TxnId>,                   // read-your-writes against a txn's pending buffer
+    txn_id: Option<TxnId>,                   // setting this field returns InvalidRequest
     trace: bool,                             // opt-in structured ReasonTrace on the final frame
     act_as: Option<ActAs>,                   // effective identity; None = the connection's own identity
 }

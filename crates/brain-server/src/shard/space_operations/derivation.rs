@@ -217,12 +217,14 @@ impl SpaceOperations {
         limit: NonZeroUsize,
     ) -> Result<Vec<SpaceDerivationInput>, SpaceDerivationPortError> {
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
-        let published = match self.published_for_read(key, None).await {
-            Ok(published) => published,
+        let read = match self
+            .registry
+            .acquire_read(key, self.wait_until(None), None)
+            .await
+        {
+            Ok((_published, read)) => read,
             Err(error) => return Err(self.port_refusal(target, error).await),
         };
-        let read = published.read().map_err(|error| port_error(error.into()))?;
-        drop(published);
         let operations = Arc::clone(&self);
         let inputs = glommio::executor()
             .spawn_blocking(move || operations.load_inputs(&read, target, limit))
@@ -252,12 +254,14 @@ impl SpaceOperations {
         target: SpaceDerivationTarget,
     ) -> Result<SpaceVocabulary, SpaceDerivationPortError> {
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
-        let published = match self.published_for_read(key, None).await {
-            Ok(published) => published,
+        let read = match self
+            .registry
+            .acquire_read(key, self.wait_until(None), None)
+            .await
+        {
+            Ok((_published, read)) => read,
             Err(error) => return Err(self.port_refusal(target, error).await),
         };
-        let read = published.read().map_err(|error| port_error(error.into()))?;
-        drop(published);
         glommio::executor()
             .spawn_blocking(move || {
                 let namespace = self
@@ -300,12 +304,14 @@ impl SpaceOperations {
             )));
         }
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
-        let published = match self.published_for_read(key, None).await {
-            Ok(published) => published,
+        let read = match self
+            .registry
+            .acquire_read(key, self.wait_until(None), None)
+            .await
+        {
+            Ok((_published, read)) => read,
             Err(error) => return Err(self.port_refusal(target, error).await),
         };
-        let read = published.read().map_err(|error| port_error(error.into()))?;
-        drop(published);
         glommio::executor()
             .spawn_blocking(move || {
                 read.records()

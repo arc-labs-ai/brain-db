@@ -881,7 +881,7 @@ pub struct RetrieverTrace {
 - `QUERY_OVER_BUDGET` (substrate `ResourceExhausted`) — per-shard memory or candidate-pool cap blown. Frame stream ends without an EOS tail; an `ERROR` frame closes the stream.
 - `PredicateNotInSchema` (0x004B) — strict mode only; `filters.predicate_filter` contains a qname not declared in the active schema.
 - `RelationTypeNotInSchema` (0x004C) — strict mode only; the DSL or graph step referenced an unknown relation type.
-- `ShardUnavailable` (0x0090) — a required retriever component is not currently servable (e.g. inside a transaction, during index rebuild).
+- `ShardUnavailable` (0x0090) — a required retriever component is not currently servable (e.g. during index rebuild).
 - `INVALID_ARGUMENT` — DSL parse failure, `top_k > 1000`, all retrievers disabled.
 
 #### Cancellation
@@ -905,10 +905,9 @@ operator wanting **fresh** trace output every time passes `request_id = [0;16]`.
 
 ### Introspection transactions
 
-`QueryRequest.txn_id != [0;16]` makes `QUERY_TRACE` observe a read snapshot that
-includes the transaction's pending writes — same semantics as substrate
-`RecallRequest.txn_id`. This lets an operator trace how the engine would rank a
-transaction's not-yet-committed state.
+`QueryRequest` has no `txn_id` field. Native dispatch handles `QUERY_TRACE`
+outside the transaction path. Only [transactional RECALL](../05_operations/04_transactions.md#5-operation-semantics-within-a-transaction)
+sees pending writes.
 
 ### Multi-shard fan-out
 

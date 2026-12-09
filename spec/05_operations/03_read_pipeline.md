@@ -882,6 +882,10 @@ PLAN(start, goal, budget, strategy_hint?, session_filter?, request_id?, txn_id?,
   → stream of PlanResponseFrame
 ```
 
+With a valid transaction scope, setting `txn_id` returns `InvalidRequest`
+with the message “this transaction operation has no exact-generation WAL
+representation”. See [transaction operation semantics](04_transactions.md#5-operation-semantics-within-a-transaction).
+
 `start` and `goal` are each a `PlanState` — one of
 `ByMemoryId(MemoryId)`, `ByText(String)` or `ByVector { offset, dim }`. There is
 no separate "goal text" field and no `space_id` field: the space comes from the
@@ -1259,6 +1263,10 @@ REASON(observation, depth, confidence_threshold, max_inferences,
        budget_wall_time_ms, session_filter?, request_id?, txn_id?, trace?, act_as?)
   → stream of ReasonResponseFrame
 ```
+
+With a valid transaction scope, setting `txn_id` returns `InvalidRequest`
+with the message “this transaction operation has no exact-generation WAL
+representation”. See [transaction operation semantics](04_transactions.md#5-operation-semantics-within-a-transaction).
 
 `observation` is an `ObservationInput` — `ByMemoryId(MemoryId)` or
 `ByText(String)`. There is no separate query-text field and no `space_id` field.

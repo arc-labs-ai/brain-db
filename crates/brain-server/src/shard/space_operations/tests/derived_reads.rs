@@ -416,6 +416,36 @@ fn worker_reads_count_one_acquisition_each() {
     });
 }
 
+#[test]
+fn derivation_read_refused_at_permit_counts_nothing() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, _) = fixture.owner();
+        let first = target(&fixture, fixture.first);
+        let key = SlotKey::new(first.namespace(), first.space()).unwrap();
+        let published = owner.published(key, None).await.unwrap();
+        owner.registry.refuse_next_read_as_draining();
+
+        let before = owner.registry_sample();
+        let error = owner
+            .clone()
+            .derivation_vocabulary(first)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, SpaceDerivationPortError::Unavailable(detail)
+                if detail == "storage for this namespace is temporarily unavailable; retry"),
+            "{error:?}"
+        );
+        assert_eq!(
+            format!("{:?}", owner.registry_sample()),
+            format!("{before:?}")
+        );
+        drop(published);
+        owner.close().await;
+    });
+}
+
 async fn receive_append(drain: &flume::Receiver<WalAppendMessage>) -> WalAppendMessage {
     glommio::timer::timeout(Duration::from_secs(1), async {
         Ok(drain.recv_async().await.expect("WAL fixture sender closed"))

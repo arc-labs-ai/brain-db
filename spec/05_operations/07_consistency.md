@@ -50,9 +50,17 @@ Global linearizability across shards would require distributed consensus on oper
 
 Within a transaction:
 
-- Reads see the transaction's own pending writes (read-your-writes).
-- Reads see committed state from before the transaction started.
-- Reads don't see other transactions' uncommitted writes.
+- Text ENCODE, LINK, UNLINK, and FORGET are buffered and applied atomically at
+  `TXN_COMMIT`.
+- Only RECALL sees the transaction's own pending writes (read-your-writes).
+- RECALL sees committed state from before the transaction started and excludes
+  other transactions' uncommitted writes.
+
+With a valid transaction scope, PLAN and REASON carrying `txn_id` return
+`InvalidRequest` with the message “this transaction operation has no
+exact-generation WAL representation”. ENCODE_VECTOR_DIRECT is also refused with
+`InvalidRequest` when sent as a transaction member. See
+[transaction operation semantics](04_transactions.md#5-operation-semantics-within-a-transaction).
 
 This is **read committed** with **read-your-writes** within the transaction.
 
@@ -142,7 +150,7 @@ A client confirming its own write does not need to read at all: `ENCODE` and `FO
 
 ## 11. Per-request choice
 
-There is nothing per-request to choose on the read side. The one request-level knob that changes read semantics is `txn_id`, which selects read-your-writes over a transaction's pending buffer — and that is a consequence of being in a transaction, not a consistency preference.
+A RECALL carrying `txn_id` includes that transaction's pending writes.
 
 ## 12. The "no global timestamps" rule
 
