@@ -9,10 +9,12 @@ use roaring::RoaringBitmap;
 
 pub use super::header::StatsKey;
 use super::header::{
-    checked_payload, row_checksum, SpaceStatsError, SpaceStatsHeader, StatsBank, StatsBudget,
-    CHECKSUM_LEN, HEADER_LEN,
+    checked_payload, row_checksum, ControlState, SpaceStatsError, SpaceStatsHeader, StatsBank,
+    StatsBudget, CHECKSUM_LEN, HEADER_LEN, JOURNAL_MAX_BYTES, JOURNAL_MAX_ENTRIES,
 };
-use super::image::{StatsDelta, StatsDimension, StatsFacet, StatsImage, MAX_PACKED_SLOT};
+use super::image::{
+    JournalEntry, StatsDelta, StatsDimension, StatsFacet, StatsImage, MAX_PACKED_SLOT,
+};
 use crate::tables::scope::RowScope;
 
 pub const SPACE_STATS_TABLE: TableDefinition<'static, StatsKey, &[u8]> =
@@ -23,16 +25,8 @@ pub const CARDINALITY: u8 = 0x40;
 /// Tag of the header row.
 pub const HEADER: u8 = 0xFF;
 
-#[allow(
-    dead_code,
-    reason = "journal rows are written by the rebuild candidate"
-)]
 pub const JOURNAL: u8 = 0xFE;
 
-#[allow(
-    dead_code,
-    reason = "journal rows are written by the rebuild candidate"
-)]
 pub const fn journal_key(scope: RowScope, attempt: u64, seq: u32) -> StatsKey {
     (
         scope.namespace_id,
@@ -135,17 +129,6 @@ pub const fn join_slot(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 16) | lo as u64
 }
 
-/// Bind the empty scope. Missing control denotes unavailable stats.
-/// Stored control rows use `decode_control`. This standalone entry point
-/// remains callable as part of the stats codec interface.
-#[allow(dead_code)]
-pub fn decode_header(bytes: Option<&[u8]>) -> Result<SpaceStatsHeader, SpaceStatsError> {
-    match bytes {
-        Some(bytes) => SpaceStatsHeader::decode(header_bytes(bytes)?),
-        None => Ok(SpaceStatsHeader::default()),
-    }
-}
-
 fn header_bytes(bytes: &[u8]) -> Result<&[u8; HEADER_LEN], SpaceStatsError> {
     bytes.try_into().map_err(|_| SpaceStatsError::CorruptHeader)
 }
@@ -217,10 +200,19 @@ pub fn record_transition(
     validate_slots(&delta)?;
     let mut table = wtxn.open_table(SPACE_STATS_TABLE)?;
     let control = load_control(&table, delta.scope);
+    let active = match &control {
+        Ok(Some(header)) => header.control().0,
+        _ => StatsBank::A,
+    };
     let result = match control {
-        Ok(Some(header)) => match header.ready_bank() {
-            Some(bank) => update_index(&mut table, budget, &delta, header, bank, false),
-            None => Ok(()),
+        Ok(Some(header)) => match header.control() {
+            (bank, ControlState::Ready { .. }) => {
+                maintain_index(&mut table, budget, &delta, header, bank)
+            }
+            (_, ControlState::Rebuilding { .. }) => {
+                append_journal(&mut table, delta.scope, header, before, after)
+            }
+            (_, ControlState::Unavailable) => Ok(()),
         },
         Ok(None) => Ok(()),
         Err(error) => Err(error),
@@ -229,7 +221,7 @@ pub fn record_transition(
         if !error.is_corrupt_index() {
             return Err(error);
         }
-        write_control(&mut table, delta.scope, SpaceStatsHeader::default())?;
+        write_control(&mut table, delta.scope, unavailable(active)?)?;
         tracing::warn!(
             target: "brain_metadata::space_stats",
             namespace = delta.scope.namespace_id,
@@ -248,8 +240,8 @@ fn validate_slots(delta: &StatsDelta) -> Result<(), SpaceStatsError> {
     Ok(())
 }
 
-fn load_control(
-    table: &Table<'_, StatsKey, &'static [u8]>,
+pub fn load_control(
+    table: &impl ReadableTable<StatsKey, &'static [u8]>,
     scope: RowScope,
 ) -> Result<Option<SpaceStatsHeader>, SpaceStatsError> {
     let key = header_key(scope);
@@ -257,7 +249,7 @@ fn load_control(
     decode_control(&key, row.as_ref().map(|row| row.value()))
 }
 
-fn write_control(
+pub fn write_control(
     table: &mut Table<'_, StatsKey, &'static [u8]>,
     scope: RowScope,
     header: SpaceStatsHeader,
@@ -276,18 +268,97 @@ std::thread_local! {
     static FAIL_CONTROL_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Apply one row of an explicit recount to its index.
-pub fn apply_delta(
-    wtxn: &WriteTransaction,
+pub fn unavailable(bank: StatsBank) -> Result<SpaceStatsHeader, SpaceStatsError> {
+    SpaceStatsHeader::default().with_control(bank, ControlState::Unavailable)
+}
+
+fn append_journal(
+    table: &mut Table<'_, StatsKey, &'static [u8]>,
+    scope: RowScope,
+    header: SpaceStatsHeader,
+    before: Option<StatsImage>,
+    after: Option<StatsImage>,
+) -> Result<(), SpaceStatsError> {
+    let (
+        bank,
+        ControlState::Rebuilding {
+            attempt,
+            next,
+            bytes,
+        },
+    ) = header.control()
+    else {
+        return Err(SpaceStatsError::CorruptHeader);
+    };
+    if next == JOURNAL_MAX_ENTRIES {
+        return write_control(table, scope, unavailable(bank)?);
+    }
+    let key = journal_key(scope, attempt, next);
+    let value = JournalEntry::new(before, after)?.encode(&key)?;
+    let bytes = bytes + value.len() as u32;
+    if bytes > JOURNAL_MAX_BYTES {
+        return write_control(table, scope, unavailable(bank)?);
+    }
+
+    let header = header.with_control(
+        bank,
+        ControlState::Rebuilding {
+            attempt,
+            next: next + 1,
+            bytes,
+        },
+    )?;
+    table.insert(key, value.as_slice())?;
+    write_control(table, scope, header)
+}
+
+fn maintain_index(
+    table: &mut Table<'_, StatsKey, &'static [u8]>,
     budget: &StatsBudget,
     delta: &StatsDelta,
+    header: SpaceStatsHeader,
+    bank: StatsBank,
 ) -> Result<(), SpaceStatsError> {
-    validate_slots(delta)?;
-    let mut table = wtxn.open_table(SPACE_STATS_TABLE)?;
-    let control = load_control(&table, delta.scope)?;
-    let header = control.unwrap_or_else(|| SpaceStatsHeader::ready(StatsBank::A));
+    let updated = update_index(table, budget, delta, header, bank)?;
+    if updated != header {
+        write_control(table, delta.scope, updated)?;
+    }
+    Ok(())
+}
+
+pub fn apply_candidate_transition(
+    table: &mut Table<'_, StatsKey, &'static [u8]>,
+    budget: &StatsBudget,
+    header: SpaceStatsHeader,
+    before: Option<&StatsImage>,
+    after: Option<&StatsImage>,
+) -> Result<SpaceStatsHeader, SpaceStatsError> {
+    let Some(delta) = StatsImage::diff(before, after)? else {
+        return Ok(header);
+    };
+    validate_slots(&delta)?;
     let bank = header.ready_bank().ok_or(SpaceStatsError::CorruptHeader)?;
-    update_index(&mut table, budget, delta, header, bank, control.is_none())
+    update_index(table, budget, &delta, header, bank)
+}
+
+pub fn replay_journal(
+    table: &mut Table<'_, StatsKey, &'static [u8]>,
+    budget: &StatsBudget,
+    mut header: SpaceStatsHeader,
+    scope: RowScope,
+    attempt: u64,
+    entries: std::ops::Range<u32>,
+) -> Result<SpaceStatsHeader, SpaceStatsError> {
+    for seq in entries {
+        let key = journal_key(scope, attempt, seq);
+        let (before, after) = {
+            let row = table.get(key)?.ok_or(SpaceStatsError::CorruptJournal)?;
+            JournalEntry::decode(&key, row.value())?.images()
+        };
+        header =
+            apply_candidate_transition(table, budget, header, before.as_ref(), after.as_ref())?;
+    }
+    Ok(header)
 }
 
 fn update_index(
@@ -296,8 +367,7 @@ fn update_index(
     delta: &StatsDelta,
     header: SpaceStatsHeader,
     bank: StatsBank,
-    new_index: bool,
-) -> Result<(), SpaceStatsError> {
+) -> Result<SpaceStatsHeader, SpaceStatsError> {
     let mut store = StatsStore {
         scope: delta.scope,
         bank,
@@ -315,10 +385,7 @@ fn update_index(
             store.insert(budget, dimension, slot)?;
         }
     }
-    if new_index || store.header != header {
-        write_control(store.table, store.scope, store.header)?;
-    }
-    Ok(())
+    Ok(store.header)
 }
 
 /// Delete every index row of one space.
