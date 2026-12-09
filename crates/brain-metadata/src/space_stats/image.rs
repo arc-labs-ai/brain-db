@@ -1,7 +1,13 @@
 //! What one memory row contributes to its space's statistics.
 
+use super::header::{
+    checked_payload, row_checksum, SpaceStatsError, StatsBank, StatsKey, CHECKSUM_LEN,
+};
+use super::store::{CARDINALITY, HEADER, JOURNAL};
 use crate::tables::memory::MemoryMetadata;
 use crate::tables::scope::RowScope;
+
+pub const MAX_PACKED_SLOT: u64 = 0x0000_ffff_ffff_ffff;
 
 const NANOS_PER_DAY: u64 = 86_400 * 1_000_000_000;
 
@@ -65,6 +71,29 @@ impl StatsDimension {
         }
     }
 }
+
+const _: () = {
+    let tags = [
+        StatsDimension::KIND,
+        StatsDimension::SESSION,
+        StatsDimension::DAY,
+        StatsDimension::TOMBSTONED,
+    ];
+    let mut index = 0;
+    while index < tags.len() {
+        let tag = tags[index];
+        assert!(tag < 0x3E);
+        let bank_b = StatsBank::B.flag();
+        let flags = [0, CARDINALITY, bank_b, CARDINALITY | bank_b];
+        let mut flag = 0;
+        while flag < flags.len() {
+            let row_tag = tag | flags[flag];
+            assert!(row_tag != JOURNAL && row_tag != HEADER);
+            flag += 1;
+        }
+        index += 1;
+    }
+};
 
 /// A family of dimensions that saturates as a whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -237,12 +266,232 @@ impl StatsImage {
     }
 }
 
+/// The two record images carried by one rebuild journal entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(
+    dead_code,
+    reason = "journal rows are consumed by the rebuild candidate"
+)]
+pub struct JournalEntry {
+    before: Option<StatsImage>,
+    after: Option<StatsImage>,
+}
+
+#[allow(
+    dead_code,
+    reason = "journal rows are consumed by the rebuild candidate"
+)]
+impl JournalEntry {
+    pub fn new(
+        before: Option<StatsImage>,
+        after: Option<StatsImage>,
+    ) -> Result<Self, SpaceStatsError> {
+        StatsImage::diff(before.as_ref(), after.as_ref())?;
+        if before.is_none() && after.is_none() {
+            return Err(SpaceStatsError::CorruptJournal);
+        }
+        for image in before.iter().chain(after.iter()) {
+            if image.slot > MAX_PACKED_SLOT {
+                return Err(SpaceStatsError::SlotOutOfRange(image.slot));
+            }
+        }
+        Ok(Self { before, after })
+    }
+
+    pub const fn images(self) -> (Option<StatsImage>, Option<StatsImage>) {
+        (self.before, self.after)
+    }
+
+    const MAX_ENCODED_BYTES: usize = 2 * (1 + 8 + 1 + 3 * 9) + CHECKSUM_LEN;
+
+    pub fn encode(&self, key: &StatsKey) -> Result<Vec<u8>, SpaceStatsError> {
+        let scope = Self::scope_for_key(key)?;
+        // Presence, packed slot in an eight-byte field, facet count, and up
+        // to three (tag, key) pairs per image.
+        let mut bytes = Vec::with_capacity(Self::MAX_ENCODED_BYTES);
+        for image in [self.before, self.after] {
+            match image {
+                None => bytes.push(0),
+                Some(image) => {
+                    if image.scope != scope {
+                        return Err(SpaceStatsError::CorruptJournal);
+                    }
+                    bytes.push(1);
+                    bytes.extend_from_slice(&image.slot.to_be_bytes());
+                    bytes.push(image.entries.len);
+                    for dimension in image.entries.iter() {
+                        let (tag, key) = dimension.encode();
+                        bytes.push(tag);
+                        bytes.extend_from_slice(&key.to_be_bytes());
+                    }
+                }
+            }
+        }
+        let checksum = row_checksum(key, &bytes);
+        bytes.extend_from_slice(&checksum);
+        Ok(bytes)
+    }
+
+    pub fn decode(key: &StatsKey, bytes: &[u8]) -> Result<Self, SpaceStatsError> {
+        let scope = Self::scope_for_key(key)?;
+        if bytes.len() > Self::MAX_ENCODED_BYTES {
+            return Err(SpaceStatsError::CorruptJournal);
+        }
+        let mut bytes = checked_payload(key, bytes).ok_or(SpaceStatsError::CorruptJournal)?;
+        let before = Self::read_image(scope, &mut bytes).ok_or(SpaceStatsError::CorruptJournal)?;
+        let after = Self::read_image(scope, &mut bytes).ok_or(SpaceStatsError::CorruptJournal)?;
+        if !bytes.is_empty() {
+            return Err(SpaceStatsError::CorruptJournal);
+        }
+        Self::new(before, after).map_err(|_| SpaceStatsError::CorruptJournal)
+    }
+
+    fn scope_for_key(key: &StatsKey) -> Result<RowScope, SpaceStatsError> {
+        let &(namespace, space, tag, attempt, seq) = key;
+        if tag != JOURNAL || attempt == 0 || seq >= super::header::JOURNAL_MAX_ENTRIES {
+            return Err(SpaceStatsError::CorruptJournal);
+        }
+        Ok(RowScope::from_bytes(namespace, space))
+    }
+
+    fn read_image(scope: RowScope, bytes: &mut &[u8]) -> Option<Option<StatsImage>> {
+        let (presence, tail) = bytes.split_first()?;
+        *bytes = tail;
+        match presence {
+            0 => return Some(None),
+            1 => {}
+            _ => return None,
+        }
+        let (slot, tail) = bytes.split_first_chunk::<8>()?;
+        let slot = u64::from_be_bytes(*slot);
+        if slot > MAX_PACKED_SLOT {
+            return None;
+        }
+        let (&len, tail) = tail.split_first()?;
+        let expected_tags: &[u8] = match len {
+            1 => &[StatsDimension::TOMBSTONED],
+            3 => &[
+                StatsDimension::KIND,
+                StatsDimension::SESSION,
+                StatsDimension::DAY,
+            ],
+            _ => return None,
+        };
+        *bytes = tail;
+        let mut entries = Entries::empty();
+        for &expected in expected_tags {
+            let (dimension, tail) = bytes.split_first_chunk::<9>()?;
+            let [tag, key @ ..] = *dimension;
+            if tag != expected {
+                return None;
+            }
+            entries.push(StatsDimension::decode(tag, u64::from_be_bytes(key))?);
+            *bytes = tail;
+        }
+        if len == 1 {
+            entries = Entries::one(StatsDimension::Tombstoned);
+        }
+        Some(Some(StatsImage {
+            scope,
+            slot,
+            entries,
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn row(kind: u8, session: u64, created: u64, active: bool) -> MemoryMetadata {
         crate::space_stats::fixtures::row(21, kind, session, created, active)
+    }
+
+    #[test]
+    fn stats_availability_journal_round_trip_binds_attempt_and_sequence() {
+        let live = StatsImage::of(&row(1, 9, 5, true));
+        let gone = StatsImage::of(&row(1, 9, 5, false));
+        for (before, after) in [
+            (None, Some(live)),
+            (Some(live), Some(gone)),
+            (Some(gone), None),
+        ] {
+            let entry = JournalEntry::new(before, after).unwrap();
+            let key = super::super::store::journal_key(live.scope(), 9, 0);
+            let bytes = entry.encode(&key).unwrap();
+            assert_eq!(
+                JournalEntry::decode(&key, &bytes).unwrap().images(),
+                (before, after)
+            );
+            let other = super::super::store::journal_key(live.scope(), 9, 1);
+            assert!(matches!(
+                JournalEntry::decode(&other, &bytes),
+                Err(SpaceStatsError::CorruptJournal)
+            ));
+        }
+    }
+
+    #[test]
+    fn stats_availability_journal_refuses_invalid_checksummed_images() {
+        use super::super::header::JOURNAL_MAX_ENTRIES;
+        use super::super::store::journal_key;
+
+        let scope = StatsImage::of(&row(1, 9, 5, true)).scope();
+        let key = journal_key(scope, 9, 0);
+        let live = [
+            StatsDimension::Kind(1),
+            StatsDimension::Session(9),
+            StatsDimension::Day(0),
+        ];
+        let check = |key: StatsKey,
+                     presence: u8,
+                     slot: u64,
+                     facets: &[StatsDimension],
+                     trailing: &[u8]| {
+            let mut payload = vec![presence];
+            payload.extend_from_slice(&slot.to_be_bytes());
+            payload.push(u8::try_from(facets.len()).unwrap());
+            for facet in facets {
+                let (tag, value) = facet.encode();
+                payload.push(tag);
+                payload.extend_from_slice(&value.to_be_bytes());
+            }
+            payload.push(0); // no after image
+            payload.extend_from_slice(trailing);
+            let checksum = row_checksum(&key, &payload);
+            payload.extend_from_slice(&checksum);
+            assert!(
+                matches!(JournalEntry::decode(&key, &payload), Err(SpaceStatsError::CorruptJournal)),
+                "accepted key={key:?}, presence={presence}, slot={slot}, facets={facets:?}, trailing={trailing:?}"
+            );
+        };
+        check(key, 1, 21, &[live[1], live[0], live[2]], &[]);
+        check(
+            key,
+            1,
+            21,
+            &[live[0], live[1], StatsDimension::Tombstoned],
+            &[],
+        );
+        check(key, 1, 21, &live[..2], &[]);
+        check(
+            key,
+            1,
+            21,
+            &[live[0], live[1], live[2], StatsDimension::Tombstoned],
+            &[],
+        );
+        check(key, 2, 21, &live, &[]);
+        check(key, 1, 21, &live, &[0]);
+        check(key, 1, MAX_PACKED_SLOT + 1, &live, &[]);
+        check(
+            journal_key(scope, 9, JOURNAL_MAX_ENTRIES),
+            1,
+            21,
+            &live,
+            &[],
+        );
+        check(journal_key(scope, 0, 0), 1, 21, &live, &[]);
     }
 
     #[test]

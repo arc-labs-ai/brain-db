@@ -1,13 +1,13 @@
 //! The read port over a space's statistics.
 
 use redb::{ReadTransaction, ReadableTable};
-use roaring::{RoaringBitmap, RoaringTreemap};
+use roaring::RoaringTreemap;
 
-use super::header::{SpaceStatsError, SpaceStatsHeader};
+use super::header::{SpaceStatsError, SpaceStatsHeader, StatsBank};
 use super::image::StatsDimension;
 use super::store::{
-    cardinality_key, decode_cardinality, decode_header, dimension_containers, header_key,
-    join_slot, SPACE_STATS_TABLE,
+    bank_cardinality_key, decode_bitmap, decode_cardinality, decode_control, dimension_containers,
+    header_key, join_slot, SPACE_STATS_TABLE,
 };
 use crate::tables::scope::RowScope;
 use crate::tables::space::{space_key, SPACES_TABLE};
@@ -23,8 +23,7 @@ pub struct SpaceCounts {
     pub sessions: u32,
 }
 
-/// An index answer: exact, or unavailable because the facet is saturated and
-/// the caller must scan.
+/// An index answer: exact, or unknown because the index cannot answer it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatsAnswer<T> {
     Exact(T),
@@ -34,8 +33,8 @@ pub enum StatsAnswer<T> {
 /// Statistics of one space at one snapshot.
 ///
 /// `counts` and `cardinality` are point reads; `members` reads the containers
-/// of one dimension, one row per 65 536 slots. A dimension the space never
-/// indexed answers `Exact` with nothing in it.
+/// of one dimension, one row per 65 536 slots. An absent dimension is empty
+/// only in a ready index.
 pub trait StatsProvider {
     fn counts(&self) -> Result<SpaceCounts, SpaceStatsError>;
 
@@ -65,14 +64,23 @@ impl<'txn> RedbSpaceStats<'txn> {
         Self { txn, scope }
     }
 
-    fn header(&self) -> Result<SpaceStatsHeader, SpaceStatsError> {
-        let table = self.txn.open_table(SPACE_STATS_TABLE)?;
-        let stored = table.get(&header_key(self.scope))?;
-        decode_header(stored.as_ref().map(|row| row.value()))
+    fn header(&self) -> Result<Option<SpaceStatsHeader>, SpaceStatsError> {
+        let table = match self.txn.open_table(SPACE_STATS_TABLE) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let key = header_key(self.scope);
+        let stored = table.get(key)?;
+        decode_control(&key, stored.as_ref().map(|row| row.value()))
     }
 
-    fn indexed(&self, dimension: StatsDimension) -> Result<bool, SpaceStatsError> {
-        Ok(!self.header()?.is_saturated(dimension.facet()))
+    fn ready_bank(&self, dimension: StatsDimension) -> Result<Option<StatsBank>, SpaceStatsError> {
+        match self.header() {
+            Ok(Some(header)) if !header.is_saturated(dimension.facet()) => Ok(header.ready_bank()),
+            Ok(_) | Err(SpaceStatsError::CorruptHeader) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -89,39 +97,56 @@ impl StatsProvider for RedbSpaceStats<'_> {
     }
 
     fn cardinality(&self, dimension: StatsDimension) -> Result<StatsAnswer<u64>, SpaceStatsError> {
-        if !self.indexed(dimension)? {
+        let Some(bank) = self.ready_bank(dimension)? else {
             return Ok(StatsAnswer::Unindexed);
-        }
+        };
         let table = self.txn.open_table(SPACE_STATS_TABLE)?;
-        let stored = table.get(&cardinality_key(self.scope, dimension))?;
-        let members = decode_cardinality(stored.as_ref().map(|row| row.value()))?;
-        Ok(StatsAnswer::Exact(members))
+        let key = bank_cardinality_key(self.scope, bank, dimension);
+        let stored = table.get(key)?;
+        match decode_cardinality(&key, stored.as_ref().map(|row| row.value())) {
+            Ok(members) => Ok(StatsAnswer::Exact(members)),
+            Err(SpaceStatsError::CorruptCardinality) => Ok(StatsAnswer::Unindexed),
+            Err(error) => Err(error),
+        }
     }
 
     fn members(
         &self,
         dimension: StatsDimension,
     ) -> Result<StatsAnswer<RoaringTreemap>, SpaceStatsError> {
-        if !self.indexed(dimension)? {
+        let Some(bank) = self.ready_bank(dimension)? else {
             return Ok(StatsAnswer::Unindexed);
-        }
+        };
         let table = self.txn.open_table(SPACE_STATS_TABLE)?;
-        let (lo, hi) = dimension_containers(self.scope, dimension);
+        let count_key = bank_cardinality_key(self.scope, bank, dimension);
+        let count = table.get(count_key)?;
+        let expected = match decode_cardinality(&count_key, count.as_ref().map(|row| row.value())) {
+            Ok(count) => count,
+            Err(SpaceStatsError::CorruptCardinality) => return Ok(StatsAnswer::Unindexed),
+            Err(error) => return Err(error),
+        };
+        let (lo, hi) = dimension_containers(self.scope, bank, dimension);
         let mut slots = RoaringTreemap::new();
         for entry in table.range(lo..=hi)? {
             let (key, value) = entry?;
-            let container = key.value().4;
-            let bitmap = RoaringBitmap::deserialize_from(value.value())
-                .map_err(SpaceStatsError::CorruptBitmap)?;
+            let key = key.value();
+            let bitmap = match decode_bitmap(&key, value.value()) {
+                Ok(bitmap) => bitmap,
+                Err(SpaceStatsError::CorruptBitmap(_)) => return Ok(StatsAnswer::Unindexed),
+                Err(error) => return Err(error),
+            };
             for low in &bitmap {
-                slots.insert(join_slot(container, low));
+                slots.insert(join_slot(key.4, low));
             }
+        }
+        if slots.len() != expected {
+            return Ok(StatsAnswer::Unindexed);
         }
         Ok(StatsAnswer::Exact(slots))
     }
 
     fn bitmap_bytes(&self) -> Result<u64, SpaceStatsError> {
-        Ok(self.header()?.bitmap_bytes())
+        Ok(self.header()?.map_or(0, |header| header.bitmap_bytes()))
     }
 }
 
@@ -151,6 +176,16 @@ mod tests {
             .unwrap()
             .insert(&space_key(NAMESPACE, SPACE), &space)
             .unwrap();
+        let key = header_key(scope());
+        wtxn.open_table(SPACE_STATS_TABLE)
+            .unwrap()
+            .insert(
+                key,
+                SpaceStatsHeader::ready(StatsBank::A)
+                    .encode_for(&key)
+                    .as_slice(),
+            )
+            .unwrap();
         for row in rows {
             record_transition(&wtxn, budget, None, Some(StatsImage::of(row))).unwrap();
         }
@@ -163,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_reads_counts_cardinality_and_members() {
+    fn stats_availability_reads_ready_counts_and_members() {
         let rows = [
             row(3, 1, 9, DAY, true),
             row(70_001, 1, 10, 2 * DAY, true),
@@ -204,7 +239,29 @@ mod tests {
     }
 
     #[test]
-    fn saturated_dimension_reads_unindexed() {
+    fn stats_availability_members_refuses_a_checksummed_count_mismatch() {
+        use super::super::header::row_checksum;
+
+        let db = database(&[row(3, 1, 9, DAY, true)], &StatsBudget::PER_SPACE);
+        let kind = StatsDimension::Kind(1);
+        let key = bank_cardinality_key(scope(), StatsBank::A, kind);
+        let payload = 2_u64.to_be_bytes();
+        let bytes = [payload, row_checksum(&key, &payload)].concat();
+        let wtxn = db.begin_write().unwrap();
+        wtxn.open_table(SPACE_STATS_TABLE)
+            .unwrap()
+            .insert(key, bytes.as_slice())
+            .unwrap();
+        wtxn.commit().unwrap();
+
+        let txn = db.begin_read().unwrap();
+        let stats = RedbSpaceStats::new(&txn, scope());
+        assert_eq!(stats.cardinality(kind).unwrap(), StatsAnswer::Exact(2));
+        assert_eq!(stats.members(kind).unwrap(), StatsAnswer::Unindexed);
+    }
+
+    #[test]
+    fn stats_availability_saturated_dimension_is_unknown() {
         let budget = StatsBudget::new(
             NonZeroU64::new(1 << 20).unwrap(),
             NonZeroU32::new(1).unwrap(),
@@ -228,14 +285,67 @@ mod tests {
     }
 
     #[test]
-    fn absent_space_reads_empty() {
+    fn stats_availability_reads_bank_from_same_snapshot() {
+        let db = database(&[row(3, 1, 9, DAY, true)], &StatsBudget::PER_SPACE);
+        let a_snapshot = db.begin_read().unwrap();
+        let wtxn = db.begin_write().unwrap();
+        let key = header_key(scope());
+        wtxn.open_table(SPACE_STATS_TABLE)
+            .unwrap()
+            .insert(
+                key,
+                SpaceStatsHeader::ready(StatsBank::B)
+                    .encode_for(&key)
+                    .as_slice(),
+            )
+            .unwrap();
+        record_transition(
+            &wtxn,
+            &StatsBudget::PER_SPACE,
+            None,
+            Some(StatsImage::of(&row(4, 1, 9, DAY, true))),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
+
+        let b_snapshot = db.begin_read().unwrap();
+        let kind = StatsDimension::Kind(1);
+        for (txn, slot) in [(&a_snapshot, 3), (&b_snapshot, 4)] {
+            let stats = RedbSpaceStats::new(txn, scope());
+            assert_eq!(stats.cardinality(kind).unwrap(), StatsAnswer::Exact(1));
+            let StatsAnswer::Exact(members) = stats.members(kind).unwrap() else {
+                panic!("ready kind");
+            };
+            assert_eq!(members.iter().collect::<Vec<_>>(), [slot]);
+        }
+    }
+
+    #[test]
+    fn stats_availability_preindex_space_is_unknown() {
         let db = database(&[], &StatsBudget::PER_SPACE);
+        let wtxn = db.begin_write().unwrap();
+        wtxn.open_table(SPACE_STATS_TABLE)
+            .unwrap()
+            .remove(header_key(scope()))
+            .unwrap();
+        record_transition(
+            &wtxn,
+            &StatsBudget::PER_SPACE,
+            None,
+            Some(StatsImage::of(&row(5, 1, 9, DAY, true))),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
         let txn = db.begin_read().unwrap();
-        let stats = RedbSpaceStats::new(&txn, RowScope::from_bytes(NAMESPACE, [9; 16]));
-        assert_eq!(stats.counts().unwrap(), SpaceCounts::default());
+        let stats = RedbSpaceStats::new(&txn, scope());
+        assert_eq!(stats.counts().unwrap().live, 2);
         assert_eq!(
             stats.cardinality(StatsDimension::Tombstoned).unwrap(),
-            StatsAnswer::Exact(0)
+            StatsAnswer::Unindexed
+        );
+        assert_eq!(
+            stats.members(StatsDimension::Kind(1)).unwrap(),
+            StatsAnswer::Unindexed
         );
         assert_eq!(stats.bitmap_bytes().unwrap(), 0);
     }

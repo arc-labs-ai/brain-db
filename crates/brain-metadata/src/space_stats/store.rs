@@ -1,26 +1,19 @@
-//! The table of the bitmap index and the point updates on it.
+//! Checksummed control, dimension and journal rows for each space.
 //!
-//! One table, keyed `(namespace, space, tag, key, container)`, holds three
-//! kinds of row, so a row write touches one B-tree:
-//!
-//! - container: tag = the dimension's tag, `container = slot >> 16`; value is
-//!   a serialized roaring bitmap of the low 16 bits of each member slot.
-//! - cardinality: tag = [`CARDINALITY`] | the dimension's tag, container 0;
-//!   value is the dimension's member count, 8 bytes big-endian.
-//! - header: tag [`HEADER`], key 0, container 0; value is the encoded
-//!   [`SpaceStatsHeader`].
-//!
-//! The key leads with the scope, so one space is one contiguous range and a
-//! purge never reads another space's rows.
+//! The scope leads every key. Dimension rows use a count flag and a bank
+//! flag. Container keys hold the high 32 bits of a packed slot, and their
+//! bitmaps hold the low 16 bits.
 
 use redb::{ReadableTable, Table, TableDefinition, WriteTransaction};
 use roaring::RoaringBitmap;
 
-use super::header::{SpaceStatsError, SpaceStatsHeader, StatsBudget, HEADER_LEN};
-use super::image::{StatsDelta, StatsDimension, StatsFacet, StatsImage};
+pub use super::header::StatsKey;
+use super::header::{
+    checked_payload, row_checksum, SpaceStatsError, SpaceStatsHeader, StatsBank, StatsBudget,
+    CHECKSUM_LEN, HEADER_LEN,
+};
+use super::image::{StatsDelta, StatsDimension, StatsFacet, StatsImage, MAX_PACKED_SLOT};
 use crate::tables::scope::RowScope;
-
-pub type StatsKey = (u32, [u8; 16], u8, u64, u32);
 
 pub const SPACE_STATS_TABLE: TableDefinition<'static, StatsKey, &[u8]> =
     TableDefinition::new("space_stats");
@@ -30,12 +23,32 @@ pub const CARDINALITY: u8 = 0x40;
 /// Tag of the header row.
 pub const HEADER: u8 = 0xFF;
 
+#[allow(
+    dead_code,
+    reason = "journal rows are written by the rebuild candidate"
+)]
+pub const JOURNAL: u8 = 0xFE;
+
+#[allow(
+    dead_code,
+    reason = "journal rows are written by the rebuild candidate"
+)]
+pub const fn journal_key(scope: RowScope, attempt: u64, seq: u32) -> StatsKey {
+    (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        JOURNAL,
+        attempt,
+        seq,
+    )
+}
+
 /// Key bytes of one container row, charged to the budget with its value.
 pub const CONTAINER_KEY_BYTES: u64 = 4 + 16 + 1 + 8 + 4;
 
 /// Create the table so read transactions can open it.
 pub fn materialize(wtxn: &WriteTransaction) -> Result<(), redb::TableError> {
-    let _ = wtxn.open_table(SPACE_STATS_TABLE)?;
+    drop(wtxn.open_table(SPACE_STATS_TABLE)?);
     Ok(())
 }
 
@@ -45,21 +58,36 @@ pub const fn header_key(scope: RowScope) -> StatsKey {
 }
 
 #[must_use]
-pub const fn cardinality_key(scope: RowScope, dimension: StatsDimension) -> StatsKey {
+pub const fn bank_cardinality_key(
+    scope: RowScope,
+    bank: StatsBank,
+    dimension: StatsDimension,
+) -> StatsKey {
     let (tag, key) = dimension.encode();
     (
         scope.namespace_id,
         scope.space_id_bytes,
-        CARDINALITY | tag,
+        CARDINALITY | bank.flag() | tag,
         key,
         0,
     )
 }
 
 #[must_use]
-pub const fn container_key(scope: RowScope, dimension: StatsDimension, hi: u32) -> StatsKey {
+pub const fn bank_container_key(
+    scope: RowScope,
+    bank: StatsBank,
+    dimension: StatsDimension,
+    hi: u32,
+) -> StatsKey {
     let (tag, key) = dimension.encode();
-    (scope.namespace_id, scope.space_id_bytes, tag, key, hi)
+    (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        bank.flag() | tag,
+        key,
+        hi,
+    )
 }
 
 /// Every row of one space.
@@ -72,50 +100,101 @@ pub const fn scope_rows(scope: RowScope) -> (StatsKey, StatsKey) {
     )
 }
 
-/// The containers of one dimension.
-#[must_use]
+#[cfg(test)]
+pub const fn cardinality_key(scope: RowScope, dimension: StatsDimension) -> StatsKey {
+    bank_cardinality_key(scope, StatsBank::A, dimension)
+}
+
+#[cfg(test)]
+pub const fn container_key(scope: RowScope, dimension: StatsDimension, hi: u32) -> StatsKey {
+    bank_container_key(scope, StatsBank::A, dimension, hi)
+}
+
+/// The containers of one dimension in the selected bank.
 pub const fn dimension_containers(
     scope: RowScope,
+    bank: StatsBank,
     dimension: StatsDimension,
 ) -> (StatsKey, StatsKey) {
     (
-        container_key(scope, dimension, 0),
-        container_key(scope, dimension, u32::MAX),
+        bank_container_key(scope, bank, dimension, 0),
+        bank_container_key(scope, bank, dimension, u32::MAX),
     )
 }
 
-/// Split a slot into its container and its value inside the container.
-#[must_use]
-pub const fn split_slot(slot: u64) -> (u32, u32) {
-    ((slot >> 16) as u32, (slot & 0xFFFF) as u32)
+/// Split a validated 48-bit slot into its container and in-container value.
+pub const fn split_slot(slot: u64) -> Result<(u32, u32), SpaceStatsError> {
+    if slot > MAX_PACKED_SLOT {
+        return Err(SpaceStatsError::SlotOutOfRange(slot));
+    }
+    Ok(((slot >> 16) as u32, (slot & 0xffff) as u32))
 }
 
-/// Join a container and a value back into a slot.
-#[must_use]
+/// Join a container and its low 16 bits back into a packed slot.
 pub const fn join_slot(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 16) | lo as u64
 }
 
-/// Decode a stored header row; an absent row is an empty index.
+/// Bind the empty scope. Missing control denotes unavailable stats.
+/// Stored control rows use `decode_control`. This standalone entry point
+/// remains callable as part of the stats codec interface.
+#[allow(dead_code)]
 pub fn decode_header(bytes: Option<&[u8]>) -> Result<SpaceStatsHeader, SpaceStatsError> {
-    let Some(bytes) = bytes else {
-        return Ok(SpaceStatsHeader::default());
-    };
-    let bytes: &[u8; HEADER_LEN] = bytes
-        .try_into()
-        .map_err(|_| SpaceStatsError::CorruptHeader)?;
-    SpaceStatsHeader::decode(bytes)
+    match bytes {
+        Some(bytes) => SpaceStatsHeader::decode(header_bytes(bytes)?),
+        None => Ok(SpaceStatsHeader::default()),
+    }
 }
 
-/// Decode a stored cardinality row; an absent row is zero members.
-pub fn decode_cardinality(bytes: Option<&[u8]>) -> Result<u64, SpaceStatsError> {
+fn header_bytes(bytes: &[u8]) -> Result<&[u8; HEADER_LEN], SpaceStatsError> {
+    bytes.try_into().map_err(|_| SpaceStatsError::CorruptHeader)
+}
+
+pub fn decode_control(
+    key: &StatsKey,
+    bytes: Option<&[u8]>,
+) -> Result<Option<SpaceStatsHeader>, SpaceStatsError> {
+    bytes
+        .map(|bytes| SpaceStatsHeader::decode_for(key, header_bytes(bytes)?))
+        .transpose()
+}
+
+pub fn decode_cardinality(key: &StatsKey, bytes: Option<&[u8]>) -> Result<u64, SpaceStatsError> {
     let Some(bytes) = bytes else {
         return Ok(0);
     };
-    let bytes: [u8; 8] = bytes
-        .try_into()
-        .map_err(|_| SpaceStatsError::CorruptCardinality)?;
-    Ok(u64::from_be_bytes(bytes))
+    if bytes.len() != 8 + CHECKSUM_LEN {
+        return Err(SpaceStatsError::CorruptCardinality);
+    }
+    let payload = checked_payload(key, bytes).ok_or(SpaceStatsError::CorruptCardinality)?;
+    let count = u64::from_be_bytes(
+        payload
+            .try_into()
+            .map_err(|_| SpaceStatsError::CorruptCardinality)?,
+    );
+    if !(1..=MAX_PACKED_SLOT + 1).contains(&count) {
+        return Err(SpaceStatsError::CorruptCardinality);
+    }
+    Ok(count)
+}
+
+pub fn decode_bitmap(key: &StatsKey, bytes: &[u8]) -> Result<RoaringBitmap, SpaceStatsError> {
+    let invalid = || {
+        SpaceStatsError::CorruptBitmap(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid stats bitmap row",
+        ))
+    };
+    if bytes.len() > CONTAINER_VALUE_BYTES {
+        return Err(invalid());
+    }
+    let mut payload = checked_payload(key, bytes).ok_or_else(invalid)?;
+    let bitmap =
+        RoaringBitmap::deserialize_from(&mut payload).map_err(SpaceStatsError::CorruptBitmap)?;
+    if !payload.is_empty() || !matches!(bitmap.max(), Some(max) if max <= u16::MAX.into()) {
+        return Err(invalid());
+    }
+    Ok(bitmap)
 }
 
 /// Move a memory's slot between bitmaps for one row change, inside the
@@ -124,10 +203,8 @@ pub fn decode_cardinality(bytes: Option<&[u8]>) -> Result<u64, SpaceStatsError> 
 /// written (`None` when the transaction deletes it). A change that leaves
 /// every facet as it was writes nothing.
 ///
-/// A space whose stored index is corrupt (header, cardinality or container)
-/// is rebuilt from its memory rows inside `wtxn` and the change is applied to
-/// the rebuilt index, so a damaged index never refuses a row write. The
-/// caller must not hold the memory or membership tables open across the call.
+/// A damaged index is marked unavailable in the same transaction as the
+/// records change. The caller aborts on storage failure.
 pub fn record_transition(
     wtxn: &WriteTransaction,
     budget: &StatsBudget,
@@ -137,29 +214,97 @@ pub fn record_transition(
     let Some(delta) = StatsImage::diff(before.as_ref(), after.as_ref())? else {
         return Ok(());
     };
-    match apply_delta(wtxn, budget, &delta) {
-        Err(error) if error.is_corrupt_index() => {
-            tracing::warn!(
-                target: "brain_metadata::space_stats",
-                namespace = delta.scope.namespace_id,
-                space = %uuid::Uuid::from_bytes(delta.scope.space_id_bytes),
-                cause = %error,
-                "space stats rebuilt from memory rows",
-            );
-            super::reconcile::rebuild_space_stats(wtxn, budget, delta.scope)?;
-            apply_delta(wtxn, budget, &delta)
+    validate_slots(&delta)?;
+    let mut table = wtxn.open_table(SPACE_STATS_TABLE)?;
+    let control = load_control(&table, delta.scope);
+    let result = match control {
+        Ok(Some(header)) => match header.ready_bank() {
+            Some(bank) => update_index(&mut table, budget, &delta, header, bank, false),
+            None => Ok(()),
+        },
+        Ok(None) => Ok(()),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = result {
+        if !error.is_corrupt_index() {
+            return Err(error);
         }
-        applied => applied,
+        write_control(&mut table, delta.scope, SpaceStatsHeader::default())?;
+        tracing::warn!(
+            target: "brain_metadata::space_stats",
+            namespace = delta.scope.namespace_id,
+            space = %uuid::Uuid::from_bytes(delta.scope.space_id_bytes),
+            cause = %error,
+            "space stats index corruption detected",
+        );
     }
+    Ok(())
 }
 
-/// Apply one row change's point updates, refusing on a corrupt stored row.
+fn validate_slots(delta: &StatsDelta) -> Result<(), SpaceStatsError> {
+    for (slot, _) in delta.removed.iter().chain(delta.added.iter()) {
+        split_slot(*slot)?;
+    }
+    Ok(())
+}
+
+fn load_control(
+    table: &Table<'_, StatsKey, &'static [u8]>,
+    scope: RowScope,
+) -> Result<Option<SpaceStatsHeader>, SpaceStatsError> {
+    let key = header_key(scope);
+    let row = table.get(key)?;
+    decode_control(&key, row.as_ref().map(|row| row.value()))
+}
+
+fn write_control(
+    table: &mut Table<'_, StatsKey, &'static [u8]>,
+    scope: RowScope,
+    header: SpaceStatsHeader,
+) -> Result<(), SpaceStatsError> {
+    let key = header_key(scope);
+    #[cfg(test)]
+    if FAIL_CONTROL_WRITE.with(|fault| fault.replace(false)) {
+        return Err(redb::StorageError::Io(std::io::Error::other("control insert fault")).into());
+    }
+    table.insert(key, header.encode_for(&key).as_slice())?;
+    Ok(())
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_CONTROL_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Apply one row of an explicit recount to its index.
 pub fn apply_delta(
     wtxn: &WriteTransaction,
     budget: &StatsBudget,
     delta: &StatsDelta,
 ) -> Result<(), SpaceStatsError> {
-    let mut store = StatsStore::open(wtxn, delta.scope)?;
+    validate_slots(delta)?;
+    let mut table = wtxn.open_table(SPACE_STATS_TABLE)?;
+    let control = load_control(&table, delta.scope)?;
+    let header = control.unwrap_or_else(|| SpaceStatsHeader::ready(StatsBank::A));
+    let bank = header.ready_bank().ok_or(SpaceStatsError::CorruptHeader)?;
+    update_index(&mut table, budget, delta, header, bank, control.is_none())
+}
+
+fn update_index(
+    table: &mut Table<'_, StatsKey, &'static [u8]>,
+    budget: &StatsBudget,
+    delta: &StatsDelta,
+    header: SpaceStatsHeader,
+    bank: StatsBank,
+    new_index: bool,
+) -> Result<(), SpaceStatsError> {
+    let mut store = StatsStore {
+        scope: delta.scope,
+        bank,
+        header,
+        table,
+        buffer: Vec::with_capacity(CONTAINER_VALUE_BYTES),
+    };
     if let Some((slot, entries)) = delta.removed {
         for dimension in entries.iter() {
             store.remove(dimension, slot)?;
@@ -170,7 +315,10 @@ pub fn apply_delta(
             store.insert(budget, dimension, slot)?;
         }
     }
-    store.finish()
+    if new_index || store.header != header {
+        write_control(store.table, store.scope, store.header)?;
+    }
+    Ok(())
 }
 
 /// Delete every index row of one space.
@@ -186,42 +334,26 @@ pub fn purge_space_stats(wtxn: &WriteTransaction, scope: RowScope) -> Result<(),
 /// Serialized bytes of the largest array or bitset container one slot range
 /// can hold: the portable format's 8-byte cookie and size, one 4-byte
 /// descriptive header, one 4-byte offset and a full 8 KiB bitset.
-pub const CONTAINER_VALUE_BYTES: usize = 8 + 4 + 4 + 8 * 1024;
+pub const CONTAINER_VALUE_BYTES: usize = 8 + 4 + 4 + 8 * 1024 + CHECKSUM_LEN;
 
 /// The index of one space, open for point updates in one write transaction.
-struct StatsStore<'txn> {
+struct StatsStore<'table, 'txn> {
     scope: RowScope,
-    stored_header: SpaceStatsHeader,
+    bank: StatsBank,
     header: SpaceStatsHeader,
-    table: Table<'txn, StatsKey, &'static [u8]>,
+    table: &'table mut Table<'txn, StatsKey, &'static [u8]>,
     /// Serialization scratch for every container this store writes, sized
     /// once for the largest container.
     buffer: Vec<u8>,
 }
 
-impl<'txn> StatsStore<'txn> {
-    fn open(wtxn: &'txn WriteTransaction, scope: RowScope) -> Result<Self, SpaceStatsError> {
-        let table = wtxn.open_table(SPACE_STATS_TABLE)?;
-        let header = {
-            let stored = table.get(&header_key(scope))?;
-            decode_header(stored.as_ref().map(|row| row.value()))?
-        };
-        Ok(Self {
-            scope,
-            stored_header: header,
-            header,
-            table,
-            buffer: Vec::with_capacity(CONTAINER_VALUE_BYTES),
-        })
-    }
-
+impl StatsStore<'_, '_> {
     /// The container at `key` and its accounted bytes, `0` when absent.
     fn load(&self, key: &StatsKey) -> Result<(RoaringBitmap, u64), SpaceStatsError> {
         match self.table.get(key)? {
             Some(row) => {
                 let bytes = row.value();
-                let bitmap = RoaringBitmap::deserialize_from(bytes)
-                    .map_err(SpaceStatsError::CorruptBitmap)?;
+                let bitmap = decode_bitmap(key, bytes)?;
                 Ok((bitmap, CONTAINER_KEY_BYTES + bytes.len() as u64))
             }
             None => Ok((RoaringBitmap::new(), 0)),
@@ -233,13 +365,16 @@ impl<'txn> StatsStore<'txn> {
         bitmap
             .serialize_into(&mut self.buffer)
             .map_err(SpaceStatsError::CorruptBitmap)?;
+        let checksum = row_checksum(key, &self.buffer);
+        self.buffer.extend_from_slice(&checksum);
         self.table.insert(key, self.buffer.as_slice())?;
         Ok(())
     }
 
     fn members(&self, dimension: StatsDimension) -> Result<u64, SpaceStatsError> {
-        let stored = self.table.get(&cardinality_key(self.scope, dimension))?;
-        decode_cardinality(stored.as_ref().map(|row| row.value()))
+        let key = bank_cardinality_key(self.scope, self.bank, dimension);
+        let stored = self.table.get(key)?;
+        decode_cardinality(&key, stored.as_ref().map(|row| row.value()))
     }
 
     fn set_members(
@@ -247,11 +382,15 @@ impl<'txn> StatsStore<'txn> {
         dimension: StatsDimension,
         members: u64,
     ) -> Result<(), SpaceStatsError> {
-        let key = cardinality_key(self.scope, dimension);
+        let key = bank_cardinality_key(self.scope, self.bank, dimension);
         if members == 0 {
             self.table.remove(&key)?;
         } else {
-            self.table.insert(&key, members.to_be_bytes().as_slice())?;
+            let mut row = [0; 8 + CHECKSUM_LEN];
+            let (payload, digest) = row.split_at_mut(8);
+            payload.copy_from_slice(&members.to_be_bytes());
+            digest.copy_from_slice(&row_checksum(&key, payload));
+            self.table.insert(&key, row.as_slice())?;
         }
         Ok(())
     }
@@ -266,8 +405,8 @@ impl<'txn> StatsStore<'txn> {
         if self.header.is_saturated(facet) {
             return Ok(());
         }
-        let (hi, lo) = split_slot(slot);
-        let container = container_key(self.scope, dimension, hi);
+        let (hi, lo) = split_slot(slot)?;
+        let container = bank_container_key(self.scope, self.bank, dimension, hi);
         let (mut bitmap, old_bytes) = self.load(&container)?;
         if bitmap.contains(lo) {
             return Ok(());
@@ -279,7 +418,7 @@ impl<'txn> StatsStore<'txn> {
             return Ok(());
         }
         bitmap.insert(lo);
-        let new_bytes = CONTAINER_KEY_BYTES + bitmap.serialized_size() as u64;
+        let new_bytes = CONTAINER_KEY_BYTES + (bitmap.serialized_size() + CHECKSUM_LEN) as u64;
         if !self
             .header
             .admits_bytes(budget, new_bytes.saturating_sub(old_bytes))
@@ -289,6 +428,9 @@ impl<'txn> StatsStore<'txn> {
         }
         self.store(&container, &bitmap)?;
         self.header.resize(old_bytes, new_bytes);
+        if members > MAX_PACKED_SLOT {
+            return Err(SpaceStatsError::CorruptCardinality);
+        }
         self.set_members(dimension, members + 1)?;
         if new_session {
             self.header.add_session_key();
@@ -297,8 +439,8 @@ impl<'txn> StatsStore<'txn> {
     }
 
     fn remove(&mut self, dimension: StatsDimension, slot: u64) -> Result<(), SpaceStatsError> {
-        let (hi, lo) = split_slot(slot);
-        let container = container_key(self.scope, dimension, hi);
+        let (hi, lo) = split_slot(slot)?;
+        let container = bank_container_key(self.scope, self.bank, dimension, hi);
         let (mut bitmap, old_bytes) = self.load(&container)?;
         if !bitmap.remove(lo) {
             return Ok(());
@@ -311,23 +453,13 @@ impl<'txn> StatsStore<'txn> {
             self.header
                 .resize(old_bytes, CONTAINER_KEY_BYTES + self.buffer.len() as u64);
         }
-        let members = self.members(dimension)?.saturating_sub(1);
+        let members = self
+            .members(dimension)?
+            .checked_sub(1)
+            .ok_or(SpaceStatsError::CorruptCardinality)?;
         self.set_members(dimension, members)?;
         if members == 0 && dimension.facet() == StatsFacet::Session {
             self.header.remove_session_key();
-        }
-        Ok(())
-    }
-
-    fn finish(mut self) -> Result<(), SpaceStatsError> {
-        if self.header == self.stored_header {
-            return Ok(());
-        }
-        let key = header_key(self.scope);
-        if self.header.is_empty() {
-            self.table.remove(&key)?;
-        } else {
-            self.table.insert(&key, self.header.encode().as_slice())?;
         }
         Ok(())
     }
@@ -341,7 +473,8 @@ mod tests {
 
     use super::*;
     use crate::space_stats::fixtures::{row, NAMESPACE, SPACE};
-    use crate::tables::memory::MemoryMetadata;
+    use crate::space_stats::{RedbSpaceStats, StatsAnswer, StatsProvider};
+    use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 
     const DAY: u64 = 86_400 * 1_000_000_000;
 
@@ -354,9 +487,21 @@ mod tests {
             .create_with_backend(redb::backends::InMemoryBackend::new())
             .unwrap();
         let wtxn = db.begin_write().unwrap();
-        materialize(&wtxn).unwrap();
+        crate::tables::materialize_all_tables(&wtxn).unwrap();
         wtxn.commit().unwrap();
+        seed_ready(&db, scope());
         db
+    }
+
+    fn seed_ready(db: &Database, scope: RowScope) {
+        let wtxn = db.begin_write().unwrap();
+        write_control(
+            &mut wtxn.open_table(SPACE_STATS_TABLE).unwrap(),
+            scope,
+            SpaceStatsHeader::ready(StatsBank::A),
+        )
+        .unwrap();
+        wtxn.commit().unwrap();
     }
 
     fn apply(
@@ -379,15 +524,21 @@ mod tests {
     fn members(db: &Database, scope: RowScope, dimension: StatsDimension) -> u64 {
         let rtxn = db.begin_read().unwrap();
         let table = rtxn.open_table(SPACE_STATS_TABLE).unwrap();
-        let stored = table.get(&cardinality_key(scope, dimension)).unwrap();
-        decode_cardinality(stored.as_ref().map(|row| row.value())).unwrap()
+        let key = cardinality_key(scope, dimension);
+        let stored = table.get(key).unwrap();
+        decode_cardinality(&key, stored.as_ref().map(|row| row.value())).unwrap()
     }
 
     fn header(db: &Database, scope: RowScope) -> SpaceStatsHeader {
+        stored_header(db, scope).unwrap()
+    }
+
+    fn stored_header(db: &Database, scope: RowScope) -> Option<SpaceStatsHeader> {
         let rtxn = db.begin_read().unwrap();
         let table = rtxn.open_table(SPACE_STATS_TABLE).unwrap();
-        let stored = table.get(&header_key(scope)).unwrap();
-        decode_header(stored.as_ref().map(|row| row.value())).unwrap()
+        let key = header_key(scope);
+        let stored = table.get(key).unwrap();
+        decode_control(&key, stored.as_ref().map(|row| row.value())).unwrap()
     }
 
     /// Header, cardinality and container rows in the whole table.
@@ -418,7 +569,7 @@ mod tests {
     }
 
     #[test]
-    fn admit_forget_restore_drop_moves_the_slot() {
+    fn stats_availability_ready_survives_removing_last_slot() {
         let db = database();
         let budget = StatsBudget::PER_SPACE;
         let live = row(5, 1, 9, 3 * DAY, true);
@@ -444,7 +595,7 @@ mod tests {
 
         apply(&db, &budget, Some(&live), Some(&gone));
         apply(&db, &budget, Some(&gone), None);
-        assert_eq!(row_counts(&db), (0, 0, 0));
+        assert_eq!(row_counts(&db), (1, 0, 0));
     }
 
     #[test]
@@ -475,12 +626,12 @@ mod tests {
     }
 
     #[test]
-    fn bitmap_byte_bound_saturates_dimension() {
+    fn stats_availability_checksum_bytes_count_toward_budget() {
         let db = database();
         let one_container = {
             let mut bitmap = RoaringBitmap::new();
             bitmap.insert(5);
-            CONTAINER_KEY_BYTES + bitmap.serialized_size() as u64
+            CONTAINER_KEY_BYTES + (bitmap.serialized_size() + CHECKSUM_LEN) as u64
         };
         let budget = StatsBudget::new(
             NonZeroU64::new(one_container + 1).unwrap(),
@@ -527,49 +678,205 @@ mod tests {
     }
 
     #[test]
-    fn purge_space_stats_leaves_sibling() {
+    fn stats_availability_purge_leaves_sibling() {
         let db = database();
         let budget = StatsBudget::PER_SPACE;
         let mut sibling = row(5, 1, 9, DAY, true);
         sibling.space_id_bytes = [5; 16];
+        let sibling_scope = RowScope::from_bytes(NAMESPACE, [5; 16]);
+        seed_ready(&db, sibling_scope);
         apply(&db, &budget, None, Some(&row(5, 1, 9, DAY, true)));
         apply(&db, &budget, None, Some(&sibling));
         let wtxn = db.begin_write().unwrap();
         purge_space_stats(&wtxn, scope()).unwrap();
         wtxn.commit().unwrap();
-        assert!(header(&db, scope()).is_empty());
+        assert_eq!(stored_header(&db, scope()), None);
         assert_eq!(members(&db, scope(), StatsDimension::Kind(1)), 0);
-        let sibling_scope = RowScope::from_bytes(NAMESPACE, [5; 16]);
         assert_eq!(members(&db, sibling_scope, StatsDimension::Kind(1)), 1);
         assert_eq!(row_counts(&db), (1, 3, 3));
     }
 
+    fn damage_checksum(db: &Database, key: StatsKey) {
+        let wtxn = db.begin_write().unwrap();
+        let mut table = wtxn.open_table(SPACE_STATS_TABLE).unwrap();
+        let mut bytes = table.get(key).unwrap().unwrap().value().to_vec();
+        *bytes.last_mut().unwrap() ^= 1;
+        table.insert(key, bytes.as_slice()).unwrap();
+        drop(table);
+        wtxn.commit().unwrap();
+    }
+
+    fn record_with_stats(db: &Database, row: &MemoryMetadata) -> Result<(), SpaceStatsError> {
+        let wtxn = db.begin_write()?;
+        wtxn.open_table(MEMORIES_TABLE)?
+            .insert(&row.memory_id_bytes, row)?;
+        record_transition(
+            &wtxn,
+            &StatsBudget::PER_SPACE,
+            None,
+            Some(StatsImage::of(row)),
+        )?;
+        wtxn.commit()?;
+        Ok(())
+    }
+
     #[test]
-    fn corrupt_header_does_not_refuse_the_write() {
-        let db = database();
-        {
+    fn stats_availability_bad_checksum_quarantines_index_and_commits_record() {
+        let kind = StatsDimension::Kind(1);
+        for key in [
+            header_key(scope()),
+            cardinality_key(scope(), kind),
+            container_key(scope(), kind, 0),
+        ] {
+            let db = database();
+            record_with_stats(&db, &row(5, 1, 9, DAY, true)).unwrap();
+            damage_checksum(&db, key);
+            {
+                let txn = db.begin_read().unwrap();
+                let stats = RedbSpaceStats::new(&txn, scope());
+                assert_eq!(stats.members(kind).unwrap(), StatsAnswer::Unindexed);
+                if key.2 != kind.encode().0 {
+                    assert_eq!(stats.cardinality(kind).unwrap(), StatsAnswer::Unindexed);
+                }
+            }
+
+            let next = row(6, 1, 9, DAY, true);
+            record_with_stats(&db, &next).unwrap();
+            assert_eq!(header(&db, scope()), SpaceStatsHeader::default());
+            let txn = db.begin_read().unwrap();
+            let records = txn.open_table(MEMORIES_TABLE).unwrap();
+            assert!(records.get(next.memory_id_bytes).unwrap().is_some());
+            assert_eq!(
+                RedbSpaceStats::new(&txn, scope())
+                    .cardinality(kind)
+                    .unwrap(),
+                StatsAnswer::Unindexed
+            );
+        }
+    }
+
+    #[test]
+    fn stats_availability_relocated_rows_are_unindexed_and_quarantined() {
+        let kind = StatsDimension::Kind(1);
+        let other_kind = StatsDimension::Kind(2);
+        let scope = scope();
+        let count = cardinality_key(scope, kind);
+        let bitmap = container_key(scope, kind, 0);
+        for (source, target, bank, dimension, next) in [
+            (
+                count,
+                cardinality_key(scope, other_kind),
+                StatsBank::A,
+                other_kind,
+                row(6, 2, 9, DAY, true),
+            ),
+            (
+                count,
+                bank_cardinality_key(scope, StatsBank::B, kind),
+                StatsBank::B,
+                kind,
+                row(6, 1, 9, DAY, true),
+            ),
+            (
+                bitmap,
+                container_key(scope, kind, 1),
+                StatsBank::A,
+                kind,
+                row(65_536, 1, 9, DAY, true),
+            ),
+            (
+                bitmap,
+                container_key(scope, other_kind, 0),
+                StatsBank::A,
+                other_kind,
+                row(6, 2, 9, DAY, true),
+            ),
+        ] {
+            let db = database();
+            record_with_stats(&db, &row(5, 1, 9, DAY, true)).unwrap();
             let wtxn = db.begin_write().unwrap();
-            let mut bytes = SpaceStatsHeader::default().encode();
-            bytes[3] ^= 1;
-            wtxn.open_table(SPACE_STATS_TABLE)
-                .unwrap()
-                .insert(&header_key(scope()), bytes.as_slice())
-                .unwrap();
+            {
+                let mut table = wtxn.open_table(SPACE_STATS_TABLE).unwrap();
+                let bytes = table.get(source).unwrap().unwrap().value().to_vec();
+                table.insert(target, bytes.as_slice()).unwrap();
+                if bank == StatsBank::B {
+                    write_control(&mut table, scope, SpaceStatsHeader::ready(bank)).unwrap();
+                }
+            }
             wtxn.commit().unwrap();
-        }
-        let live = row(5, 1, 9, DAY, true);
-        {
-            let wtxn = db.begin_write().unwrap();
-            let delta = StatsImage::diff(None, Some(&StatsImage::of(&live)))
+
+            {
+                let txn = db.begin_read().unwrap();
+                let stats = RedbSpaceStats::new(&txn, scope);
+                if source == count {
+                    assert_eq!(
+                        stats.cardinality(dimension).unwrap(),
+                        StatsAnswer::Unindexed,
+                        "{target:?}"
+                    );
+                }
+                assert_eq!(
+                    stats.members(dimension).unwrap(),
+                    StatsAnswer::Unindexed,
+                    "{target:?}"
+                );
+            }
+            record_with_stats(&db, &next).unwrap();
+            assert_eq!(
+                header(&db, scope),
+                SpaceStatsHeader::default(),
+                "{target:?}"
+            );
+            let txn = db.begin_read().unwrap();
+            assert!(txn
+                .open_table(MEMORIES_TABLE)
                 .unwrap()
-                .unwrap();
-            assert!(matches!(
-                apply_delta(&wtxn, &StatsBudget::PER_SPACE, &delta),
-                Err(SpaceStatsError::CorruptHeader)
-            ));
+                .get(next.memory_id_bytes)
+                .unwrap()
+                .is_some());
         }
-        apply(&db, &StatsBudget::PER_SPACE, None, Some(&live));
-        assert_eq!(members(&db, scope(), StatsDimension::Kind(1)), 1);
-        assert_eq!(header(&db, scope()).bitmap_bytes(), container_bytes(&db));
+    }
+
+    #[test]
+    fn stats_availability_control_write_failure_aborts_record() {
+        let db = database();
+        damage_checksum(&db, header_key(scope()));
+        let next = row(6, 1, 9, DAY, true);
+        FAIL_CONTROL_WRITE.with(|fault| fault.set(true));
+        assert!(matches!(
+            record_with_stats(&db, &next),
+            Err(SpaceStatsError::Storage(_))
+        ));
+        let txn = db.begin_read().unwrap();
+        assert!(txn
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(next.memory_id_bytes)
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            RedbSpaceStats::new(&txn, scope()).bitmap_bytes(),
+            Err(SpaceStatsError::CorruptHeader)
+        ));
+    }
+
+    #[test]
+    fn stats_availability_packed_slot_endpoints() {
+        let db = database();
+        for slot in [0, MAX_PACKED_SLOT] {
+            record_with_stats(&db, &row(slot, 1, 9, DAY, true)).unwrap();
+        }
+        let mut outside = row(7, 1, 9, DAY, true);
+        outside.slot_id = MAX_PACKED_SLOT + 1;
+        assert!(matches!(record_with_stats(&db, &outside),
+            Err(SpaceStatsError::SlotOutOfRange(slot)) if slot == outside.slot_id));
+        let txn = db.begin_read().unwrap();
+        let StatsAnswer::Exact(slots) = RedbSpaceStats::new(&txn, scope())
+            .members(StatsDimension::Kind(1))
+            .unwrap()
+        else {
+            panic!("ready kind");
+        };
+        assert_eq!(slots.iter().collect::<Vec<_>>(), [0, MAX_PACKED_SLOT]);
     }
 }
