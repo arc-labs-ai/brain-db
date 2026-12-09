@@ -5,9 +5,12 @@
 use brain_core::{SubjectId, VECTOR_DIM};
 use brain_metadata::{AutoEdgePolicy, LinkStageOutcome, SpaceLinkPolicy};
 use brain_ops::handlers::entity::EntityVectorResolve;
-use brain_planner::executor::WarmState;
-use brain_protocol::envelope::request::RequestBody;
-use brain_protocol::{EntityGetRequest, EntityResolveRequest, ResolutionOutcomeWire};
+use brain_planner::executor::{PlannedSpaceLinks, ResidentSpaceVectors, WarmState};
+use brain_protocol::envelope::request::{ForgetMode, ForgetRequest, RequestBody, UnlinkRequest};
+use brain_protocol::{
+    EdgeKindWire, EntityGetRequest, EntityResolveRequest, ResolutionOutcomeWire,
+    SessionDeleteRequest,
+};
 use brain_workers::workers::space_entity_index::EntityVector;
 use brain_workers::workers::space_link::LinkCommit;
 use brain_workers::workers::SpaceDerivationPortError;
@@ -166,6 +169,273 @@ fn link_ports_plan_commit_and_clear_within_one_space() {
         );
         owner.close().await;
     });
+}
+
+fn full_caller(space: SpaceId) -> RequestCaller {
+    RequestCaller::from_scope(
+        space,
+        [7; 16],
+        [8; 16],
+        NAMESPACE.into(),
+        brain_metadata::api_keys::bits::FULL,
+    )
+}
+
+fn forget(memory: MemoryId) -> RequestBody {
+    RequestBody::Forget(ForgetRequest {
+        memory_id: memory.raw(),
+        mode: ForgetMode::Soft,
+        request_id: [0xF1; 16],
+        txn_id: None,
+        act_as: None,
+    })
+}
+
+fn unlink(source: MemoryId, target: MemoryId) -> RequestBody {
+    RequestBody::Unlink(UnlinkRequest {
+        source: source.raw(),
+        target: target.raw(),
+        kind: EdgeKindWire::Supports,
+        request_id: [0xA1; 16],
+        txn_id: None,
+        act_as: None,
+    })
+}
+
+fn single(
+    owner: &Arc<SpaceOperations>,
+    space: SpaceId,
+    body: RequestBody,
+) -> glommio::Task<Result<ResponseBody, OpError>> {
+    let caller = full_caller(space);
+    let operation = brain_ops::NativeSingleOperation::prepare(&caller, body).unwrap();
+    glommio::spawn_local(
+        owner
+            .clone()
+            .single_operation(caller, operation)
+            .in_current_span(),
+    )
+}
+
+async fn warm(
+    fixture: &Fixture,
+    owner: &Arc<SpaceOperations>,
+    sources: Vec<MemoryId>,
+) -> (Arc<ResidentSpaceVectors>, PlannedSpaceLinks) {
+    let first = fixture.first;
+    let SpaceLinkProposal::Planned(plan) = owner
+        .clone()
+        .propose_links(target(fixture, first), sources.clone(), similarity_only())
+        .await
+        .unwrap()
+    else {
+        panic!("the fixture fits in one warming step");
+    };
+    let key = SlotKey::new(fixture.namespace, first.space()).unwrap();
+    let vectors = Arc::clone(owner.published(key, None).await.unwrap().vectors());
+    assert_eq!(
+        vectors.memory_state(),
+        WarmState::Warm {
+            rows: sources.len()
+        }
+    );
+    (vectors, plan)
+}
+
+#[test]
+fn warm_memory_index_survives_a_non_retiring_write() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let space = fixture.first.space();
+        let target = target(&fixture, fixture.first);
+        let (one, two) = (fixture.memory(1), fixture.memory(2));
+        encode(&fixture, &owner, &drain, 1, 1).await;
+        encode(&fixture, &owner, &drain, 2, 2).await;
+        let (vectors, plan) = warm(&fixture, &owner, vec![one, two]).await;
+        let revision = vectors.memory_revision().unwrap();
+
+        let write = single(&owner, space, unlink(one, two));
+        deliver(drain.recv_async().await.unwrap(), &owner, Lsn(3));
+        assert!(matches!(write.await.unwrap(), ResponseBody::Unlink(_)));
+        assert!(vectors.memory_revision_is_current(&revision));
+        assert_eq!(vectors.memory_state(), WarmState::Warm { rows: 2 });
+
+        let commit = futures_lite::future::zip(
+            when_free(|| owner.clone().commit_link_proposal(target, plan.clone())),
+            async {
+                deliver(receive_append(&drain).await, &owner, Lsn(4));
+            },
+        )
+        .await
+        .0
+        .unwrap();
+        let LinkCommit::Committed(applied) = commit else {
+            panic!("the proposal should commit on its original revision");
+        };
+        assert_eq!(applied.settlements().len(), 2);
+        owner.close().await;
+    });
+}
+
+#[test]
+fn warm_memory_index_forget_advances_the_revision() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let one = fixture.memory(1);
+        encode(&fixture, &owner, &drain, 1, 1).await;
+        let (vectors, _) = warm(&fixture, &owner, vec![one]).await;
+        let revision = vectors.memory_revision().unwrap();
+
+        let write = single(&owner, fixture.first.space(), forget(one));
+        deliver(drain.recv_async().await.unwrap(), &owner, Lsn(2));
+        let ResponseBody::Forget(receipt) = write.await.unwrap() else {
+            panic!("FORGET should return a receipt");
+        };
+        assert!(!receipt.was_already_forgotten);
+        assert!(!vectors.memory_revision_is_current(&revision));
+        assert_eq!(vectors.memory_state(), WarmState::Warm { rows: 0 });
+        owner.close().await;
+    });
+}
+
+#[test]
+fn warm_memory_index_session_forget_advances_the_revision() {
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let (owner, drain) = fixture.owner();
+        let space = fixture.first.space();
+        let caller = full_caller(space);
+        let id = fixture.memory(1);
+        let session = SessionId(7);
+        let request = RequestId::from([1; 16]);
+        let write = Write::single(
+            WriteId::from_request(request, space),
+            space,
+            Phase::UpsertMemory {
+                id,
+                text: TEXT.into(),
+                vector: Box::new(VECTOR),
+                kind: MemoryKind::Episodic,
+                salience: Salience::default(),
+                session_id: session,
+                subject: MemorySubject::for_scope(
+                    fixture.namespace,
+                    space,
+                    caller.mention_subject(),
+                )
+                .unwrap(),
+                tier: caller.trust_tier(),
+                created_at_unix_nanos: 100,
+                occurred_at_unix_nanos: None,
+                arena_slot: 1,
+                embedding_model_fp: [1; 16],
+                content_hash: None,
+                deduplicate: false,
+            },
+        )
+        .with_namespace(fixture.namespace)
+        .with_request_hash([11; 32]);
+        let intent =
+            SpaceEncodeIntent::new(fixture.first, fixture.stores.catalog(), request, write)
+                .unwrap();
+        let mut encoded = glommio::spawn_local(
+            owner
+                .clone()
+                .persist_encode(caller.clone(), intent)
+                .in_current_span(),
+        );
+        let message = futures_lite::future::or(
+            async { panic!("ENCODE answered before WAL: {:?}", (&mut encoded).await) },
+            receive_append(&drain),
+        )
+        .await;
+        deliver(message, &owner, Lsn(1));
+        encoded.await.unwrap();
+        let (vectors, _) = warm(&fixture, &owner, vec![id]).await;
+        let revision = vectors.memory_revision().unwrap();
+
+        let request = SessionDeleteRequest {
+            session_id: session.raw(),
+            hard: false,
+            request_id: [0xD1; 16],
+            act_as: None,
+        };
+        let mut deleted = glommio::spawn_local(
+            owner
+                .clone()
+                .delete_session(caller, request)
+                .in_current_span(),
+        );
+        let message = futures_lite::future::or(
+            async {
+                panic!(
+                    "SESSION_DELETE answered before WAL: {:?}",
+                    (&mut deleted).await
+                )
+            },
+            receive_append(&drain),
+        )
+        .await;
+        deliver(message, &owner, Lsn(2));
+        assert_eq!(deleted.await.unwrap().memories_forgotten, 1);
+        assert!(!vectors.memory_revision_is_current(&revision));
+        assert_eq!(vectors.memory_state(), WarmState::Warm { rows: 0 });
+        owner.close().await;
+    });
+}
+
+#[test]
+fn warm_memory_index_transition_only_for_retiring_writes() {
+    for (operation, expected) in [
+        ("unlink", WarmState::Warm { rows: 2 }),
+        ("forget", WarmState::Cold),
+        ("restore", WarmState::Cold),
+    ] {
+        let fixture = Fixture::new();
+        run_on_shard(move || async move {
+            let (owner, drain) = fixture.owner();
+            let space = fixture.first.space();
+            let (one, two) = (fixture.memory(1), fixture.memory(2));
+            encode(&fixture, &owner, &drain, 1, 1).await;
+            encode(&fixture, &owner, &drain, 2, 2).await;
+            let sources = if operation == "restore" {
+                let write = single(&owner, space, forget(two));
+                deliver(drain.recv_async().await.unwrap(), &owner, Lsn(3));
+                write.await.unwrap();
+                vec![one]
+            } else {
+                vec![one, two]
+            };
+            let (vectors, _) = warm(&fixture, &owner, sources).await;
+
+            // A zero LSN fails transaction receipt construction during apply.
+            // An abandoned memory transition makes the index cold.
+            let fail_apply = async {
+                let message = drain.recv_async().await.unwrap();
+                assert_eq!(message.records.len(), 1);
+                assert_eq!(message.records[0].kind, WalRecordKind::SpaceTransaction);
+                message.reply.send(Ok(vec![Lsn::ZERO])).unwrap();
+            };
+            let result = async {
+                match operation {
+                    "unlink" => single(&owner, space, unlink(one, two)).await.map(|_| ()),
+                    "forget" => single(&owner, space, forget(two)).await.map(|_| ()),
+                    "restore" => owner
+                        .clone()
+                        .restore_memory(NAMESPACE.into(), space, two)
+                        .await
+                        .map(|_| ()),
+                    _ => unreachable!(),
+                }
+            };
+            let (_, result) = futures_lite::future::zip(fail_apply, result).await;
+            assert!(matches!(result, Err(OpError::PermanentFault(_))));
+            assert_eq!(vectors.memory_state(), expected, "{operation}");
+            owner.close().await;
+        });
+    }
 }
 
 async fn read(

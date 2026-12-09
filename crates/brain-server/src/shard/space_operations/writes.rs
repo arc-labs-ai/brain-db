@@ -676,6 +676,28 @@ pub enum PendingWrite {
     Consolidation(Box<PendingConsolidation>, LaneReply<ConsolidationApplied>),
 }
 
+enum MemoryTransition {
+    Retire,
+    Invalidate,
+}
+
+impl PendingWrite {
+    fn memory_transition(&self) -> Option<MemoryTransition> {
+        match self {
+            Self::Restore(..) | Self::SubjectErase(..) => Some(MemoryTransition::Invalidate),
+            Self::Transaction(pending, _) | Self::Single(pending, _)
+                if pending.retires_memories() =>
+            {
+                Some(MemoryTransition::Retire)
+            }
+            Self::SessionForget(pending, _) if pending.retires_memories() => {
+                Some(MemoryTransition::Retire)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// A finished write: its effect on the space and its caller's answer.
 pub struct Finished {
     effect: Effect,
@@ -802,19 +824,10 @@ pub fn finish(
     pending: PendingWrite,
     outcome: Result<Lsn, WalSinkError>,
 ) -> Finished {
-    let invalidate_on_apply = matches!(
-        &pending,
-        PendingWrite::Restore(..) | PendingWrite::SubjectErase(..)
-    );
-    let memory_change = (outcome.is_ok()
-        && (invalidate_on_apply
-            || matches!(
-                &pending,
-                PendingWrite::Transaction(..)
-                    | PendingWrite::Single(..)
-                    | PendingWrite::SessionForget(..)
-            )))
-    .then(|| ctx.vectors().begin_memory_change());
+    let memory_change = pending
+        .memory_transition()
+        .filter(|_| outcome.is_ok())
+        .map(|transition| (ctx.vectors().begin_memory_change(), transition));
     let finished = match pending {
         PendingWrite::Encode(pending, reply) => {
             let (effect, result) = pending.finish(ctx, outcome);
@@ -941,12 +954,14 @@ pub fn finish(
             }
         }
     };
-    if let (Some(change), Effect::Applied { lexical, .. }) = (memory_change, &finished.effect) {
+    if let (Some((change, transition)), Effect::Applied { lexical, .. }) =
+        (memory_change, &finished.effect)
+    {
         let retired = lexical.iter().filter_map(|change| match change {
             LexicalChange::MemoryForgotten { id, .. } => Some(*id),
             _ => None,
         });
-        change.finish(retired, invalidate_on_apply);
+        change.finish(retired, matches!(transition, MemoryTransition::Invalidate));
     }
     finished
 }
