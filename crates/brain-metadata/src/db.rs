@@ -35,9 +35,10 @@ use std::fs::OpenOptions;
 use std::num::NonZeroUsize;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use brain_core::CacheGrant;
+use brain_core::{CacheGrant, CacheRefusal, MemoryId, SessionId};
 use redb::backends::FileBackend;
 use redb::{
     BackendError, Database, ReadTransaction, ReadableDatabase, StorageBackend, TransactionError,
@@ -47,6 +48,7 @@ use redb::{
 use crate::checkpoint_progress::{CheckpointProgress, CheckpointState};
 use crate::entity::ops::EntityOpError;
 use crate::registry::keys::{RefuseSpaceKeys, SpaceKeys};
+use crate::space_session_index::SessionIndexRead;
 use crate::storage_version::{open_or_init_schema, SchemaError};
 use crate::system_schema::{seed_system_schema, SystemSchemaError};
 use crate::tables::checkpoint::{max_durable_lsn, CHECKPOINTS_TABLE};
@@ -100,7 +102,8 @@ pub enum MetadataReopenCause {
 /// enforced architecturally — one dedicated writer task per shard
 /// drives `write_txn` — not by the borrow checker.
 pub struct MetadataDb {
-    db: Database,
+    db: Arc<Database>,
+    lifecycle: Option<StoreLifecycle>,
     schema_version: u32,
     path: PathBuf,
     legacy_write_fault: std::sync::OnceLock<MetadataReopenCause>,
@@ -163,12 +166,193 @@ impl std::fmt::Debug for MetadataDb {
     }
 }
 
-/// Owns the cache charge for the lifetime of the backend shared by the
-/// database and its transactions. The file drops before the grant.
+/// Receives lease transitions and the final file and cache release.
+pub trait StoreObserver: Send + Sync {
+    fn on_active(&self);
+    fn on_quiet(&self);
+    fn on_released(&self);
+}
+
+struct LeaseState {
+    observer: Box<dyn StoreObserver>,
+    live: AtomicUsize,
+}
+
+/// Lease accounting for one budgeted backend. Concurrent callbacks can
+/// overlap. An observer updating an eviction index can consult
+/// [`Self::is_active`] while updating that index.
+#[derive(Clone)]
+pub struct StoreLifecycle(Arc<LeaseState>);
+
+impl StoreLifecycle {
+    pub fn new(observer: impl StoreObserver + 'static) -> Self {
+        Self(Arc::new(LeaseState {
+            observer: Box::new(observer),
+            live: AtomicUsize::new(0),
+        }))
+    }
+
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.0.live.load(Ordering::Acquire) != 0
+    }
+
+    #[must_use]
+    pub fn lease(&self) -> StoreLease {
+        let lease = StoreLease {
+            lifecycle: self.clone(),
+        };
+        if self.0.live.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.0.observer.on_active();
+        }
+        lease
+    }
+}
+
+/// Keeps the store active until the lease is dropped.
+pub struct StoreLease {
+    lifecycle: StoreLifecycle,
+}
+
+impl Drop for StoreLease {
+    fn drop(&mut self) {
+        if self.lifecycle.0.live.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.lifecycle.0.observer.on_quiet();
+        }
+    }
+}
+
+/// A read snapshot. On a budgeted store the transaction drops before the
+/// lease, and the lease drops before the retained database handle.
+///
+/// redb 5.0.1 (`src/db.rs:888-918`) closes reads when the database drops,
+/// returning `StorageError::DatabaseClosed`. A budgeted read keeps the
+/// database alive and takes a lease to exclude it from eviction. Writes take
+/// no lease. redb defers their database close until they end, and the backend
+/// keeps the grant until it can signal release.
 #[derive(Debug)]
+pub struct StoreRead {
+    txn: ReadTransaction,
+    _retained: Option<ReadRetention>,
+}
+
+struct ReadRetention {
+    _lease: StoreLease,
+    _db: Arc<Database>,
+}
+
+impl std::fmt::Debug for ReadRetention {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadRetention").finish_non_exhaustive()
+    }
+}
+
+impl StoreRead {
+    #[doc(hidden)]
+    pub fn begin(
+        db: &Arc<Database>,
+        lifecycle: Option<&StoreLifecycle>,
+    ) -> Result<Self, TransactionError> {
+        let retained = lifecycle.map(|lifecycle| ReadRetention {
+            _lease: lifecycle.lease(),
+            _db: Arc::clone(db),
+        });
+        Ok(Self {
+            txn: db.begin_read()?,
+            _retained: retained,
+        })
+    }
+}
+
+impl std::ops::Deref for StoreRead {
+    type Target = ReadTransaction;
+
+    fn deref(&self) -> &Self::Target {
+        &self.txn
+    }
+}
+
+impl SessionIndexRead for StoreRead {
+    fn session_memories_first_n(
+        &self,
+        session: SessionId,
+        limit: usize,
+    ) -> Result<Vec<MemoryId>, redb::Error> {
+        self.txn.session_memories_first_n(session, limit)
+    }
+}
+
+/// Keeps the grant available for the duration of an open, including any
+/// cold-cache replacement, and transfers its lifetime to the live backend.
+#[doc(hidden)]
+pub struct BudgetedOpen(Arc<StoreCharge>);
+
+struct StoreCharge {
+    _grant: CacheGrant,
+    release: ReleaseNotice,
+}
+
+struct ReleaseNotice {
+    lifecycle: StoreLifecycle,
+    published: AtomicBool,
+}
+
+impl Drop for ReleaseNotice {
+    fn drop(&mut self) {
+        if *self.published.get_mut() {
+            self.lifecycle.0.observer.on_released();
+        }
+    }
+}
+
+impl BudgetedOpen {
+    pub fn new(grant: CacheGrant, lifecycle: StoreLifecycle) -> Self {
+        Self(Arc::new(StoreCharge {
+            _grant: grant,
+            release: ReleaseNotice {
+                lifecycle,
+                published: AtomicBool::new(false),
+            },
+        }))
+    }
+
+    pub fn open(
+        &self,
+        path: &Path,
+        cache_bytes: usize,
+        create: bool,
+    ) -> Result<Database, redb::DatabaseError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create)
+            .truncate(false)
+            .open(path)?;
+        Database::builder()
+            .set_cache_size(cache_bytes)
+            .create_with_backend(BudgetedFile {
+                file: FileBackend::new(file),
+                _charge: Arc::clone(&self.0),
+            })
+    }
+
+    #[must_use]
+    pub fn publish(self) -> StoreLifecycle {
+        self.0.release.published.store(true, Ordering::Release);
+        self.0.release.lifecycle.clone()
+    }
+}
+
+/// The backend closes its file before returning its grant and signaling release.
 struct BudgetedFile {
     file: FileBackend,
-    _grant: CacheGrant,
+    _charge: Arc<StoreCharge>,
+}
+
+impl std::fmt::Debug for BudgetedFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BudgetedFile").finish_non_exhaustive()
+    }
 }
 
 impl StorageBackend for BudgetedFile {
@@ -225,6 +409,15 @@ impl StorageBackend for BudgetedFile {
     }
 }
 
+/// A namespace store could not be admitted under the configured limits.
+#[derive(thiserror::Error, Debug)]
+pub enum StoreAdmission {
+    #[error("namespace store capacity of {capacity} is saturated")]
+    Saturated { capacity: NonZeroUsize },
+    #[error(transparent)]
+    Budget(#[from] CacheRefusal),
+}
+
 /// Errors returned by [`MetadataDb::open`].
 ///
 /// After open, read/write transaction errors propagate as their native
@@ -233,6 +426,9 @@ impl StorageBackend for BudgetedFile {
 /// site.
 #[derive(thiserror::Error, Debug)]
 pub enum MetadataDbError {
+    #[error(transparent)]
+    Admission(#[from] StoreAdmission),
+
     #[error("metadata cache size {requested} bytes exceeds its grant of {granted} bytes")]
     CacheGrantTooSmall { requested: usize, granted: u64 },
 
@@ -292,6 +488,7 @@ impl MetadataDb {
         path: impl AsRef<Path>,
         cache_bytes: NonZeroUsize,
         grant: CacheGrant,
+        lifecycle: StoreLifecycle,
     ) -> Result<Self, MetadataDbError> {
         if cache_bytes.get() as u64 > grant.bytes() {
             return Err(MetadataDbError::CacheGrantTooSmall {
@@ -301,20 +498,11 @@ impl MetadataDb {
         }
 
         let path = path.as_ref().to_path_buf();
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(redb::DatabaseError::from)?;
-        let db = Database::builder()
-            .set_cache_size(cache_bytes.get())
-            .create_with_backend(BudgetedFile {
-                file: FileBackend::new(file),
-                _grant: grant,
-            })?;
-        Self::finish_open(db, path)
+        let open = BudgetedOpen::new(grant, lifecycle);
+        let db = open.open(&path, cache_bytes.get(), true)?;
+        let mut store = Self::finish_open(db, path)?;
+        store.lifecycle = Some(open.publish());
+        Ok(store)
     }
 
     fn finish_open(db: Database, path: PathBuf) -> Result<Self, MetadataDbError> {
@@ -336,7 +524,8 @@ impl MetadataDb {
 
     fn from_opened(db: Database, path: PathBuf, schema_version: u32, durable_lsn: u64) -> Self {
         Self {
-            db,
+            db: Arc::new(db),
+            lifecycle: None,
             schema_version,
             path,
             legacy_write_fault: std::sync::OnceLock::new(),
@@ -376,7 +565,8 @@ impl MetadataDb {
     /// # Errors
     /// Any redb compaction failure. The store is unchanged when it fails.
     pub fn compact(&mut self) -> Result<bool, MetadataDbError> {
-        Ok(self.db.compact(redb::CompactionMode::Balanced)?)
+        let db = Arc::get_mut(&mut self.db).ok_or(redb::CompactionError::TransactionInProgress)?;
+        Ok(db.compact(redb::CompactionMode::Balanced)?)
     }
 
     /// Attach the retrieval-aid cache that sits beside this store.
@@ -478,8 +668,8 @@ impl MetadataDb {
 
     /// Begin a read transaction. `&self` — many can coexist (redb
     /// uses MVCC). Reads never block writes; writes never block reads.
-    pub fn read_txn(&self) -> Result<ReadTransaction, TransactionError> {
-        self.db.begin_read()
+    pub fn read_txn(&self) -> Result<StoreRead, TransactionError> {
+        StoreRead::begin(&self.db, self.lifecycle.as_ref())
     }
 
     /// Begin a write transaction. Takes `&self` so a shared
@@ -546,17 +736,200 @@ mod tests {
 
     const CACHE_BYTES: NonZeroUsize = NonZeroUsize::new(1024 * 1024).unwrap();
 
+    use brain_core::{CacheConsumer, MemoryBudget};
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct Events(Arc<Mutex<Vec<&'static str>>>);
+
+    impl Events {
+        fn assert(&self, expected: &[&str]) {
+            let observed = self.0.lock().unwrap().clone();
+            assert_eq!(observed, expected);
+        }
+    }
+
+    impl StoreObserver for Events {
+        fn on_active(&self) {
+            self.0.lock().unwrap().push("active");
+        }
+
+        fn on_quiet(&self) {
+            self.0.lock().unwrap().push("quiet");
+        }
+
+        fn on_released(&self) {
+            self.0.lock().unwrap().push("released");
+        }
+    }
+
+    fn lifecycle_fixture() -> (StoreLifecycle, Events) {
+        let events = Events::default();
+        (StoreLifecycle::new(events.clone()), events)
+    }
+
+    #[test]
+    fn store_lifecycle_read_txn_outlives_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = CACHE_BYTES.get() as u64;
+        for (name, consumer) in [
+            ("metadata", CacheConsumer::NamespaceMetadataPageCaches),
+            ("aid", CacheConsumer::AidsPageCaches),
+        ] {
+            let path = dir.path().join(name);
+            let budget = MemoryBudget::from_sensed(Some(bytes));
+            let grant = budget.reserve(consumer, bytes).unwrap();
+            let (lifecycle, events) = lifecycle_fixture();
+
+            let check = |read: &ReadTransaction, second: &ReadTransaction| {
+                events.assert(&["active"]);
+                assert!(lifecycle.is_active());
+                assert_eq!(budget.reserved_bytes(), bytes);
+                assert!(read.list_tables().unwrap().next().is_some());
+                assert!(second.list_tables().unwrap().next().is_some());
+            };
+
+            if name == "metadata" {
+                let store = MetadataDb::open_budgeted(&path, CACHE_BYTES, grant, lifecycle.clone())
+                    .unwrap();
+                let read = store.read_txn().unwrap();
+                let second = store.read_txn().unwrap();
+                drop(store);
+                check(&read, &second);
+                drop(read);
+                events.assert(&["active"]);
+                drop(second);
+            } else {
+                let store =
+                    crate::AidsCache::open_budgeted(&path, CACHE_BYTES, grant, lifecycle.clone())
+                        .unwrap();
+                let read = store.read_txn().unwrap();
+                let second = store.read_txn().unwrap();
+                drop(store);
+                check(read.inner(), second.inner());
+                drop(read);
+                events.assert(&["active"]);
+                drop(second);
+            }
+            assert!(!lifecycle.is_active());
+            events.assert(&["active", "quiet", "released"]);
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn store_lifecycle_write_txn_defers_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = CACHE_BYTES.get() as u64;
+        for (name, consumer) in [
+            ("metadata", CacheConsumer::NamespaceMetadataPageCaches),
+            ("aid", CacheConsumer::AidsPageCaches),
+        ] {
+            let path = dir.path().join(name);
+            let budget = MemoryBudget::from_sensed(Some(bytes));
+            let grant = budget.reserve(consumer, bytes).unwrap();
+            let (lifecycle, events) = lifecycle_fixture();
+            let check = || {
+                assert_eq!(budget.reserved_bytes(), bytes);
+                assert!(!lifecycle.is_active());
+                events.assert(&[]);
+            };
+            if name == "metadata" {
+                let store = MetadataDb::open_budgeted(&path, CACHE_BYTES, grant, lifecycle.clone())
+                    .unwrap();
+                let write = store.write_txn().unwrap();
+                check();
+                drop(store);
+                check();
+                write.commit().unwrap();
+            } else {
+                let store =
+                    crate::AidsCache::open_budgeted(&path, CACHE_BYTES, grant, lifecycle.clone())
+                        .unwrap();
+                let write = store.write_txn().unwrap();
+                check();
+                drop(store);
+                check();
+                write.commit().unwrap();
+            }
+            events.assert(&["released"]);
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn store_lifecycle_aid_open_failure_returns_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("parent-is-file");
+        std::fs::write(&path, b"file").unwrap();
+        let bytes = CACHE_BYTES.get() as u64;
+        let budget = MemoryBudget::from_sensed(Some(2 * bytes));
+        let _existing = budget
+            .reserve(CacheConsumer::AidsPageCaches, bytes)
+            .unwrap();
+        let grant = budget
+            .reserve(CacheConsumer::AidsPageCaches, bytes)
+            .unwrap();
+        let (lifecycle, events) = lifecycle_fixture();
+        let error =
+            crate::AidsCache::open_budgeted(path.join("aids.cache"), CACHE_BYTES, grant, lifecycle)
+                .unwrap_err();
+        assert!(matches!(error, crate::aids::AidsCacheError::Io { .. }));
+        events.assert(&[]);
+        assert_eq!(budget.reserved_bytes(), bytes);
+    }
+
+    #[test]
+    fn store_lifecycle_aid_grant_too_small() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing").join("aids.cache");
+        let bytes = CACHE_BYTES.get() as u64;
+        let budget = MemoryBudget::from_sensed(Some(bytes));
+        let grant = budget
+            .reserve(CacheConsumer::AidsPageCaches, bytes - 1)
+            .unwrap();
+        let (lifecycle, events) = lifecycle_fixture();
+        let error =
+            crate::AidsCache::open_budgeted(&path, CACHE_BYTES, grant, lifecycle).unwrap_err();
+        assert!(
+            matches!(error, crate::aids::AidsCacheError::CacheGrantTooSmall { requested, granted }
+            if requested == CACHE_BYTES.get() && granted == bytes - 1)
+        );
+        assert!(!path.parent().unwrap().exists());
+        events.assert(&[]);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn store_lifecycle_admission_formats_limits() {
+        let saturated = MetadataDbError::Admission(StoreAdmission::Saturated {
+            capacity: NonZeroUsize::new(17).unwrap(),
+        });
+        assert_eq!(
+            saturated.to_string(),
+            "namespace store capacity of 17 is saturated"
+        );
+        let budget = MemoryBudget::from_sensed(Some(23));
+        let refusal = budget
+            .reserve(CacheConsumer::AidsPageCaches, 41)
+            .unwrap_err();
+        let err = MetadataDbError::Admission(StoreAdmission::Budget(refusal));
+        assert_eq!(
+            err.to_string(),
+            "aids_page_caches asked for 41 bytes and the memory budget has 23 left"
+        );
+    }
+
     #[test]
     fn budgeted_open_retains_charge_through_transaction() {
-        use brain_core::{CacheConsumer, MemoryBudget};
-
         let dir = tempfile::tempdir().unwrap();
         let path = db_path(&dir);
         let bytes = CACHE_BYTES.get() as u64;
         let budget = MemoryBudget::from_sensed(Some(bytes));
         let consumer = CacheConsumer::NamespaceMetadataPageCaches;
         let grant = budget.reserve(consumer, bytes).unwrap();
-        let db = MetadataDb::open_budgeted(&path, CACHE_BYTES, grant).unwrap();
+        let db =
+            MetadataDb::open_budgeted(&path, CACHE_BYTES, grant, lifecycle_fixture().0).unwrap();
         assert_eq!(budget.reserved_bytes(), bytes);
 
         let read = db.read_txn().unwrap();
@@ -578,8 +951,6 @@ mod tests {
 
     #[test]
     fn budgeted_open_failure_returns_grant() {
-        use brain_core::{CacheConsumer, MemoryBudget};
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("missing").join("metadata.redb");
         let bytes = CACHE_BYTES.get() as u64;
@@ -589,7 +960,8 @@ mod tests {
 
         let grant = budget.reserve(consumer, bytes).unwrap();
         assert_eq!(budget.reserved_bytes(), 2 * bytes);
-        let err = MetadataDb::open_budgeted(&path, CACHE_BYTES, grant).unwrap_err();
+        let err = MetadataDb::open_budgeted(&path, CACHE_BYTES, grant, lifecycle_fixture().0)
+            .unwrap_err();
         assert!(matches!(
             err,
             MetadataDbError::Database(redb::DatabaseError::Storage(
@@ -601,7 +973,7 @@ mod tests {
         let grant = budget.reserve(consumer, bytes - 1).unwrap();
         let path = db_path(&dir);
         assert!(matches!(
-            MetadataDb::open_budgeted(&path, CACHE_BYTES, grant),
+            MetadataDb::open_budgeted(&path, CACHE_BYTES, grant, lifecycle_fixture().0),
             Err(MetadataDbError::CacheGrantTooSmall { .. })
         ));
         assert_eq!(budget.reserved_bytes(), bytes);
