@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use brain_core::{
     EntityId, EntityTypeId, ExtractorId, MemoryId, MemoryKind, NamespaceId, RelationId, RequestId,
-    SessionId, StatementId, StatementKind, SubjectId,
+    SessionId, SpaceId, StatementId, StatementKind, SubjectId,
 };
 use brain_metadata::entity::FuzzyVerdict;
 use brain_metadata::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
@@ -203,12 +203,73 @@ impl SpaceOperations {
         self.submit(key, write, JobClass::Foreground, None).await
     }
 
-    /// The spaces with memories awaiting derivation, resident spaces first.
+    /// Read one raw work-hint row from one tenant control store.
     pub async fn derivation_targets(
         self: Arc<Self>,
-        limit: NonZeroUsize,
+        _limit: NonZeroUsize,
+        cursor: &mut Option<(NamespaceId, Option<SpaceId>)>,
     ) -> Result<Vec<SpaceDerivationTarget>, SpaceDerivationPortError> {
-        self.hinted_targets(SpaceWork::Derivation, limit).await
+        let mut next = *cursor;
+        let span = tracing::Span::current();
+        let (next, result) = glommio::executor()
+            .spawn_blocking(move || {
+                let result = span.in_scope(|| self.derivation_hint_page(&mut next));
+                (next, result)
+            })
+            .await;
+        *cursor = next;
+        result
+    }
+
+    fn derivation_hint_page(
+        &self,
+        cursor: &mut Option<(NamespaceId, Option<SpaceId>)>,
+    ) -> Result<Vec<SpaceDerivationTarget>, SpaceDerivationPortError> {
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        let catalog = self.stores.catalog();
+        let namespaces = catalog.snapshot();
+        let selected = match *cursor {
+            Some((namespace, Some(after))) if namespaces.contains_key(&namespace) => {
+                Some((namespace, Some(after)))
+            }
+            previous => {
+                let lower = previous.map_or(NamespaceId::SYSTEM, |(namespace, _)| namespace);
+                namespaces
+                    .range((Excluded(lower), Unbounded))
+                    .next()
+                    .map(|(&namespace, _)| (namespace, None))
+            }
+        };
+        let Some((namespace, after)) = selected else {
+            *cursor = None;
+            return Ok(Vec::new());
+        };
+
+        *cursor = Some((namespace, None));
+        if !catalog
+            .lookup(namespace)
+            .is_some_and(|paths| paths.metadata_db().is_file())
+        {
+            return Ok(Vec::new());
+        }
+        let control = self.stores.get(namespace).map_err(port_unavailable)?;
+        let txn = control.read_txn().map_err(port_unavailable)?;
+        let row = brain_metadata::work_pending_list(&txn, None, after, 1)
+            .map_err(port_unavailable)?
+            .pop();
+        let Some((space, hint)) = row else {
+            return Ok(Vec::new());
+        };
+        *cursor = Some((namespace, Some(space)));
+        if !hint.is_pending(SpaceWork::Derivation) {
+            return Ok(Vec::new());
+        }
+        let key = SlotKey::new(namespace, space).map_err(port_error)?;
+        Ok(vec![SpaceDerivationTarget::new(
+            key.namespace(),
+            key.space(),
+        )])
     }
 
     /// At most `limit` queued memories of the target's generation, with their

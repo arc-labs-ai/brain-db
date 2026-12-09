@@ -540,9 +540,8 @@ impl ExtractorWorker {
         }
     }
 
-    /// Wire the exact-space owner. Each cycle then drains up to
-    /// [`SPACE_TARGETS_PER_CYCLE`] spaces' extraction queues after the
-    /// namespace sweep, inside the same per-cycle budget and deadline.
+    /// Wire the exact-space owner. Each cycle shares its budget and deadline
+    /// between the namespace sweep and the exact-space phase.
     #[must_use]
     pub fn with_space_derivation(mut self, port: Rc<dyn SpaceDerivationPort>) -> Self {
         self.space_derivation = Some(port);
@@ -1017,8 +1016,8 @@ enum SpaceVerdict {
     BackingOff,
 }
 
-/// Drain up to `budget` queued memories of at most
-/// [`SPACE_TARGETS_PER_CYCLE`] spaces, resident space first.
+/// Drain up to `budget` queued memories, alternating priority between
+/// durable discovery and a retry target omitted from the discovery page.
 ///
 /// The owner is reached only through `port`, between pipeline runs: the
 /// pipeline of a micro-batch completes before any of its memories is
@@ -1044,9 +1043,12 @@ async fn run_space_phase(
     if budget == 0 || stop() || !worker.space_backoff.lock().phase_due(now()) {
         return report;
     }
-    let mut targets = match port.pending_spaces(targets_limit).await {
+    let mut cursor = worker.space_retries.lock().hint_cursor;
+    let listed = port.pending_spaces(targets_limit, &mut cursor).await;
+    let mut targets = match listed {
         Ok(targets) => targets,
         Err(error) => {
+            worker.space_retries.lock().hint_cursor = cursor;
             if let SpaceDerivationPortError::QueueFull { retry_after_ms } = error {
                 worker
                     .space_backoff
@@ -1057,8 +1059,20 @@ async fn run_space_phase(
             return report;
         }
     };
-    if let Some(target) = worker.space_retries.lock().next_omitted(&targets) {
-        targets.insert(0, target);
+    {
+        let mut retries = worker.space_retries.lock();
+        let prefer_discovery = retries.prefer_discovery;
+        if let Some(target) = retries.next_omitted(|target| targets.contains(target)) {
+            if prefer_discovery && !targets.is_empty() {
+                targets.push(target);
+            } else {
+                targets.insert(0, target);
+            }
+        }
+        if prefer_discovery || targets.is_empty() {
+            retries.hint_cursor = cursor;
+        }
+        retries.prefer_discovery = !prefer_discovery;
     }
     let mut remaining = budget;
     for target in targets {
@@ -2418,6 +2432,8 @@ struct SpaceRetries {
     targets: BTreeMap<SpaceDerivationTarget, BTreeMap<MemoryId, SpaceRetry>>,
     len: usize,
     revisit_after: Option<SpaceDerivationTarget>,
+    hint_cursor: Option<(brain_core::NamespaceId, Option<SpaceId>)>,
+    prefer_discovery: bool,
     scan_after: HashMap<SpaceDerivationTarget, MemoryId>,
 }
 
@@ -2565,14 +2581,20 @@ impl SpaceRetries {
     }
 
     /// Give one unlisted target a direct load opportunity per phase.
-    fn next_omitted(&mut self, hinted: &[SpaceDerivationTarget]) -> Option<SpaceDerivationTarget> {
-        let start = self.revisit_after.map_or(Unbounded, Excluded);
-        let target = self
-            .targets
-            .range((start, Unbounded))
-            .chain(self.targets.iter())
-            .find(|(target, _)| !hinted.contains(target))
-            .map(|(&target, _)| target);
+    fn next_omitted(
+        &mut self,
+        mut is_hinted: impl FnMut(&SpaceDerivationTarget) -> bool,
+    ) -> Option<SpaceDerivationTarget> {
+        let omitted = |(target, _): &(&SpaceDerivationTarget, _)| !is_hinted(target);
+        let target = match self.revisit_after {
+            Some(after) => self
+                .targets
+                .range((Excluded(after), Unbounded))
+                .chain(self.targets.range((Unbounded, Included(after))))
+                .find(omitted),
+            None => self.targets.iter().find(omitted),
+        }
+        .map(|(&target, _)| target);
         self.revisit_after = target;
         target
     }
@@ -17115,6 +17137,7 @@ define kind audit_entry {
         /// first members of the next batch.
         struct FakePort {
             targets: Vec<SpaceDerivationTarget>,
+            paged_targets: Option<Vec<SpaceDerivationTarget>>,
             queues: RefCell<Vec<(SpaceDerivationTarget, Vec<SpaceDerivationInput>)>>,
             pending_answer: RefCell<Option<SpaceDerivationPortError>>,
             load_answers: RefCell<VecDeque<SpaceDerivationPortError>>,
@@ -17148,6 +17171,7 @@ define kind audit_entry {
             ) -> Rc<Self> {
                 Rc::new(Self {
                     targets: queues.iter().map(|(t, _)| *t).collect(),
+                    paged_targets: None,
                     queues: RefCell::new(queues),
                     pending_answer: RefCell::new(None),
                     load_answers: RefCell::new(VecDeque::new()),
@@ -17216,17 +17240,38 @@ define kind audit_entry {
         }
 
         impl SpaceDerivationPort for FakePort {
-            fn pending_spaces(
-                &self,
+            fn pending_spaces<'a>(
+                &'a self,
                 limit: NonZeroUsize,
-            ) -> PortFuture<'_, Vec<SpaceDerivationTarget>> {
+                cursor: &'a mut Option<(NamespaceId, Option<SpaceId>)>,
+            ) -> PortFuture<'a, Vec<SpaceDerivationTarget>> {
                 Box::pin(async move {
                     self.last_tracked_load.set(None);
                     self.record(Call::Pending);
-                    if let Some(answer) = self.pending_answer.borrow_mut().take() {
-                        return Err(answer);
+                    let page = if let Some(targets) = &self.paged_targets {
+                        let index = match *cursor {
+                            None => 0,
+                            Some((namespace, space)) => {
+                                targets
+                                    .iter()
+                                    .position(|target| {
+                                        (target.namespace(), Some(target.space()))
+                                            == (namespace, space)
+                                    })
+                                    .expect("cursor must name a scripted page")
+                                    + 1
+                            }
+                        };
+                        let target = targets.get(index).copied();
+                        *cursor = target.map(|target| (target.namespace(), Some(target.space())));
+                        target.into_iter().collect()
+                    } else {
+                        self.targets.iter().copied().take(limit.get()).collect()
+                    };
+                    match self.pending_answer.borrow_mut().take() {
+                        Some(answer) => Err(answer),
+                        None => Ok(page),
                     }
-                    Ok(self.targets.iter().copied().take(limit.get()).collect())
                 })
             }
 
@@ -18174,32 +18219,37 @@ define kind audit_entry {
                 .collect();
             let mut port = FakePort::new(env.running.clone(), queues);
             port.refused_targets.borrow_mut().extend(refused);
+            let discovery: Vec<_> = refused.into_iter().chain([target()]).collect();
+            Rc::get_mut(&mut port).unwrap().paged_targets = Some(discovery.clone());
 
             glommio::LocalExecutor::default().run(async {
                 let mut now = 0;
+                let mut previous_cursor = None;
+                for expected in discovery {
+                    let revisit = run_phase(&env, &port, 1, 8, || now).await;
+                    assert_eq!(revisit.settled, 0);
+                    assert_eq!(env.worker.space_retries.lock().hint_cursor, previous_cursor);
+                    now += 60 * SECOND_NS;
+
+                    let discovered = run_phase(&env, &port, 1, 8, || now).await;
+                    previous_cursor = Some((expected.namespace(), Some(expected.space())));
+                    assert_eq!(env.worker.space_retries.lock().hint_cursor, previous_cursor);
+                    if expected == target() {
+                        assert_eq!(discovered.settled, 1);
+                    }
+                    now += 60 * SECOND_NS;
+                }
+                let calls = port.take_calls();
                 for expected in refused {
-                    Rc::get_mut(&mut port).unwrap().targets = vec![expected];
-                    run_phase(&env, &port, 1, 8, || now).await;
-                    let calls = port.take_calls();
-                    let attempted = calls
-                        .iter()
-                        .find_map(|call| match call {
-                            Call::CommitBatch(target, _) => Some(*target),
-                            _ => None,
-                        })
-                        .unwrap();
-                    assert!(refused.contains(&attempted));
-                    // Give each refusing target one budget-one turn.
+                    assert!(calls.iter().any(|call| matches!(
+                        call, Call::CommitBatch(target, _) if *target == expected
+                    )));
                     env.worker
                         .space_backoff
                         .lock()
-                        .hold(attempted, now, u32::MAX);
-                    now += 60 * SECOND_NS;
+                        .hold(expected, now, u32::MAX);
                 }
-                Rc::get_mut(&mut port).unwrap().targets = vec![target()];
-                let healthy = run_phase(&env, &port, 1, 8, || now).await;
-                assert_eq!(healthy.settled, 1);
-                now += 60 * SECOND_NS;
+                Rc::get_mut(&mut port).unwrap().paged_targets = None;
                 assert!(port.queued(target()).is_empty());
                 assert_eq!(env.runs.load(Ordering::SeqCst), 1);
                 assert_eq!(
@@ -18467,6 +18517,63 @@ define kind audit_entry {
         #[test]
         fn space_retry_capacity_reclaims_terminal_targets() {
             use super::super::{EXTRACTION_QUEUE_MAX_SCAN, SPACE_RETRY_ORDINARY_CAPACITY};
+
+            for count in [2u128, 64] {
+                let mut retries = super::super::SpaceRetries::default();
+                let targets: Vec<_> = (1..=count)
+                    .map(|index| {
+                        SpaceDerivationTarget::new(
+                            NamespaceId::from(7),
+                            SpaceId::from(index.to_be_bytes()),
+                        )
+                    })
+                    .collect();
+                for target in &targets {
+                    assert!(retries.admit(*target, input(1).memory_id()).is_some());
+                }
+
+                retries.revisit_after = Some(targets[0]);
+                let mut visited = 0;
+                let omitted = retries.next_omitted(|target| {
+                    visited += 1;
+                    *target == targets[1]
+                });
+                assert_eq!(visited, 2);
+                assert_eq!(omitted, Some(targets.get(2).copied().unwrap_or(targets[0])));
+
+                retries.revisit_after = Some(targets[0]);
+                visited = 0;
+                assert_eq!(
+                    retries.next_omitted(|_| {
+                        visited += 1;
+                        true
+                    }),
+                    None
+                );
+                assert_eq!(visited, targets.len());
+            }
+
+            let env = setup(brain_core::ExtractorKind::Pattern, None);
+            let mut port = FakePort::new(env.running.clone(), Vec::new());
+            Rc::get_mut(&mut port).unwrap().paged_targets = Some(vec![target()]);
+            port.pending_answer
+                .replace(Some(SpaceDerivationPortError::QueueFull {
+                    retry_after_ms: 1000,
+                }));
+            glommio::LocalExecutor::default().run(async {
+                run_phase(&env, &port, 1, 8, || 0).await;
+                assert_eq!(port.take_calls(), vec![Call::Pending]);
+                assert_eq!(
+                    env.worker.space_retries.lock().hint_cursor,
+                    Some((target().namespace(), Some(target().space())))
+                );
+                run_phase(&env, &port, 1, 8, || 0).await;
+                assert!(port.take_calls().is_empty());
+
+                run_phase(&env, &port, 1, 8, || SECOND_NS).await;
+                assert_eq!(port.take_calls(), vec![Call::Pending]);
+                assert_eq!(env.worker.space_retries.lock().hint_cursor, None);
+            });
 
             for gone in [true, false] {
                 let env = setup(brain_core::ExtractorKind::Pattern, None);

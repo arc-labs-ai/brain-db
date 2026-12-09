@@ -3,7 +3,7 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use brain_core::{MemoryId, SubjectId};
+use brain_core::{MemoryId, NamespaceId, SpaceId, SubjectId};
 use brain_metadata::entity::FuzzyVerdict;
 use brain_metadata::{DerivationSettlement, QualifiedName};
 use brain_workers::workers::{
@@ -25,8 +25,12 @@ impl SpaceDerivationAdapter {
 }
 
 impl SpaceDerivationPort for SpaceDerivationAdapter {
-    fn pending_spaces(&self, limit: NonZeroUsize) -> PortFuture<'_, Vec<SpaceDerivationTarget>> {
-        Box::pin(Arc::clone(&self.owner).derivation_targets(limit))
+    fn pending_spaces<'a>(
+        &'a self,
+        limit: NonZeroUsize,
+        cursor: &'a mut Option<(NamespaceId, Option<SpaceId>)>,
+    ) -> PortFuture<'a, Vec<SpaceDerivationTarget>> {
+        Box::pin(Arc::clone(&self.owner).derivation_targets(limit, cursor))
     }
 
     /// Reads the target's queued memories from its generation; a drained

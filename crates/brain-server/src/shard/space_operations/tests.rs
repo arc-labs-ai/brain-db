@@ -3075,7 +3075,11 @@ mod derivation {
             let first = target(&fixture, fixture.first);
             let limit = NonZeroUsize::new(4).unwrap();
             assert_eq!(
-                owner.clone().derivation_targets(limit).await.unwrap(),
+                owner
+                    .clone()
+                    .derivation_targets(limit, &mut None)
+                    .await
+                    .unwrap(),
                 [first]
             );
 
@@ -3128,7 +3132,7 @@ mod derivation {
                 .is_empty());
             assert!(owner
                 .clone()
-                .derivation_targets(limit)
+                .derivation_targets(limit, &mut None)
                 .await
                 .unwrap()
                 .is_empty());
@@ -3153,7 +3157,11 @@ mod derivation {
                 .unwrap()
                 .is_empty());
             assert_eq!(
-                owner.clone().derivation_targets(limit).await.unwrap(),
+                owner
+                    .clone()
+                    .derivation_targets(limit, &mut None)
+                    .await
+                    .unwrap(),
                 [first]
             );
 
@@ -3386,7 +3394,11 @@ mod derivation {
                 .unwrap();
             assert!(!cleared, "a refilled queue keeps its hint");
             assert_eq!(
-                owner.clone().derivation_targets(limit).await.unwrap(),
+                owner
+                    .clone()
+                    .derivation_targets(limit, &mut None)
+                    .await
+                    .unwrap(),
                 [target(&fixture, fixture.first)]
             );
             assert_eq!(owner.derivation_backlog().depth(), 1);
@@ -3413,11 +3425,135 @@ mod derivation {
                 .unwrap();
             assert!(cleared, "an empty queue clears its hint");
             assert_eq!(
-                owner.clone().derivation_targets(limit).await.unwrap(),
+                owner
+                    .clone()
+                    .derivation_targets(limit, &mut None)
+                    .await
+                    .unwrap(),
                 [target(&fixture, fixture.first)]
             );
             owner.close().await;
         });
+    }
+
+    #[test]
+    fn derivation_targets_pages_durable_hints() {
+        use brain_metadata::{work_pending_mark, SpaceWork};
+
+        for raw_row_count in [5_u8, 65] {
+            let fixture = Fixture::new();
+            run_on_shard(move || async move {
+                let (owner, _drain) = fixture.owner();
+                let namespace = fixture.namespace;
+                let space = |index| {
+                    let mut bytes = [42; 16];
+                    bytes[15] = index;
+                    SpaceId::from(bytes)
+                };
+                let target = |index| SpaceDerivationTarget::new(namespace, space(index));
+                let mark = |first, last| {
+                    let stores = fixture.stores.clone();
+                    let span = tracing::Span::current();
+                    glommio::executor().spawn_blocking(move || {
+                        span.in_scope(|| {
+                            let control = stores.get(namespace).unwrap();
+                            let txn = control.write_txn().unwrap();
+                            for index in first..=last {
+                                let kind = if index <= 4 || index == raw_row_count {
+                                    SpaceWork::Derivation
+                                } else {
+                                    SpaceWork::Links
+                                };
+                                assert!(work_pending_mark(&txn, space(index), kind, 1).unwrap());
+                            }
+                            txn.commit().unwrap();
+                        });
+                    })
+                };
+
+                mark(1, raw_row_count - 1).await;
+                let limit = NonZeroUsize::new(4).unwrap();
+                let mut cursor = None;
+                for index in 1..=raw_row_count {
+                    let page = owner
+                        .clone()
+                        .derivation_targets(limit, &mut cursor)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        cursor,
+                        Some((namespace, Some(space(index)))),
+                        "raw row {index} of {raw_row_count}"
+                    );
+                    if index <= 4 || index == raw_row_count {
+                        assert_eq!(page, [target(index)]);
+                    } else {
+                        assert!(page.is_empty(), "links-only row {index}");
+                    }
+
+                    if index == 1 {
+                        mark(raw_row_count, raw_row_count).await;
+                        let final_key = SlotKey::new(namespace, space(raw_row_count)).unwrap();
+                        assert!(!owner
+                            .hints
+                            .list(SpaceWork::Derivation)
+                            .spaces()
+                            .contains(&final_key));
+                    }
+                }
+
+                assert!(owner
+                    .clone()
+                    .derivation_targets(limit, &mut cursor)
+                    .await
+                    .unwrap()
+                    .is_empty());
+                assert_eq!(cursor, Some((namespace, None)));
+                for _ in 0..2 {
+                    assert!(owner
+                        .clone()
+                        .derivation_targets(limit, &mut cursor)
+                        .await
+                        .unwrap()
+                        .is_empty());
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+                assert_eq!(cursor, None, "exhaustion resets the sweep");
+                assert_eq!(
+                    owner
+                        .clone()
+                        .derivation_targets(limit, &mut cursor)
+                        .await
+                        .unwrap(),
+                    [target(1)]
+                );
+                assert_eq!(cursor, Some((namespace, Some(space(1)))));
+
+                mark(0, 0).await;
+                let mut wrapped = false;
+                let mut found = false;
+                for _ in 0..2 * (usize::from(raw_row_count) + 3) {
+                    let page = owner
+                        .clone()
+                        .derivation_targets(limit, &mut cursor)
+                        .await
+                        .unwrap();
+                    if page.contains(&target(0)) {
+                        assert!(wrapped, "a hint behind the cursor is discovered after wrap");
+                        found = true;
+                        break;
+                    }
+                    wrapped |= cursor.is_none();
+                }
+                assert!(
+                    found,
+                    "a hint behind the cursor must be found within the sweep bound"
+                );
+                owner.close().await;
+            });
+        }
     }
 
     #[test]
@@ -3430,7 +3566,11 @@ mod derivation {
             let (reopened, _drain) = fixture.owner();
             let limit = NonZeroUsize::new(4).unwrap();
             assert_eq!(
-                reopened.clone().derivation_targets(limit).await.unwrap(),
+                reopened
+                    .clone()
+                    .derivation_targets(limit, &mut None)
+                    .await
+                    .unwrap(),
                 [target(&fixture, fixture.first)]
             );
             reopened.close().await;

@@ -37,7 +37,7 @@ use super::extractor::{statement_subject_mintable, RETRACT_MIN_CONFIDENCE};
 pub type PortFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, SpaceDerivationPortError>> + 'a>>;
 
-/// Spaces the extractor drains per cycle; the resident space is listed first.
+/// Maximum number of hinted targets returned in one call.
 pub const SPACE_TARGETS_PER_CYCLE: usize = 2;
 
 /// The entity type a statement or relation endpoint takes when no extracted
@@ -373,7 +373,15 @@ pub enum DerivationMemberOutcome {
 ///
 /// [`MAX_DERIVATIONS_PER_RECORD`]: brain_metadata::MAX_DERIVATIONS_PER_RECORD
 pub trait SpaceDerivationPort {
-    fn pending_spaces(&self, limit: NonZeroUsize) -> PortFuture<'_, Vec<SpaceDerivationTarget>>;
+    /// Read the next page of pending spaces. A successful empty page may advance
+    /// the cursor. `None` starts a sweep, `Some((namespace, Some(space)))` resumes
+    /// strictly after that raw row, and `Some((namespace, None))` resumes at
+    /// the next namespace.
+    fn pending_spaces<'a>(
+        &'a self,
+        limit: NonZeroUsize,
+        cursor: &'a mut Option<(NamespaceId, Option<SpaceId>)>,
+    ) -> PortFuture<'a, Vec<SpaceDerivationTarget>>;
     fn load(
         &self,
         target: SpaceDerivationTarget,
@@ -1323,7 +1331,11 @@ mod tests {
     }
 
     impl SpaceDerivationPort for Search {
-        fn pending_spaces(&self, _: NonZeroUsize) -> PortFuture<'_, Vec<SpaceDerivationTarget>> {
+        fn pending_spaces<'a>(
+            &'a self,
+            _: NonZeroUsize,
+            _: &'a mut Option<(NamespaceId, Option<SpaceId>)>,
+        ) -> PortFuture<'a, Vec<SpaceDerivationTarget>> {
             unreachable!("resolution only searches")
         }
         fn load(
