@@ -14,9 +14,9 @@
 //! `OverCapacity` and its index is dropped. Plaintext vectors live only in
 //! memory and are never persisted.
 //!
-//! An index holds rows that were active when they were read. A memory or
-//! entity retired later may still be returned; callers re-check every hit
-//! against their own snapshot.
+//! Memory index mutations require the revision captured before the planning
+//! snapshot. The lane removes retired vectors before publishing its next
+//! revision. Callers re-check hits against their snapshot.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -54,6 +54,9 @@ pub enum SpaceVectorsError {
     /// The snapshot belongs to another space or generation than the index.
     #[error("snapshot belongs to another space generation than the warm vectors")]
     ForeignGeneration,
+    /// The snapshot's memory revision is no longer current.
+    #[error("the memory index changed while planning links")]
+    MemoryRevisionChanged,
     /// A memory row of the snapshot names another namespace or space.
     #[error("memory row owner differs from the snapshot's space")]
     MemoryOwnerMismatch,
@@ -80,6 +83,8 @@ pub struct SpaceVectorSnapshot<'s, 'a, 'h> {
     memory_frames: &'s mut GenerationFrameReader<'a, 'h>,
     entity_frames: &'s SpacePaths,
     keys: &'s dyn SubjectDataKeys,
+    #[cfg(test)]
+    before_memory_publish: Option<Box<dyn FnOnce()>>,
 }
 
 impl<'s, 'a, 'h> SpaceVectorSnapshot<'s, 'a, 'h> {
@@ -102,6 +107,8 @@ impl<'s, 'a, 'h> SpaceVectorSnapshot<'s, 'a, 'h> {
             memory_frames,
             entity_frames,
             keys,
+            #[cfg(test)]
+            before_memory_publish: None,
         }
     }
 
@@ -400,11 +407,84 @@ pub fn subject_partition(subject: Option<SubjectId>) -> VectorTag {
     subject.map_or(SPACE_PARTITION, SubjectId::to_bytes)
 }
 
+/// The revision of one resident memory index.
+#[derive(Clone, Debug)]
+pub struct MemoryRevision {
+    resident: Arc<()>,
+    revision: u64,
+}
+
+impl PartialEq for MemoryRevision {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.resident, &other.resident) && self.revision == other.revision
+    }
+}
+
+impl Eq for MemoryRevision {}
+
+struct ResidentMemoryIndex {
+    index: WarmIndex<MemoryId>,
+    revision: u64,
+    changing: bool,
+}
+
+impl ResidentMemoryIndex {
+    fn advance(&mut self) {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .expect("memory revision exhausted");
+    }
+}
+
+/// A lane apply that can change the set of active memory vectors.
+#[must_use]
+pub struct MemoryChange<'a> {
+    vectors: &'a ResidentSpaceVectors,
+    completed: bool,
+}
+
+impl MemoryChange<'_> {
+    /// Reconcile the applied write and publish its memory revision.
+    pub fn finish(mut self, mut retired: impl Iterator<Item = MemoryId>, invalidate: bool) {
+        let first = retired.next();
+        {
+            let mut memories = self.vectors.memories.lock();
+            if invalidate || first.is_some() {
+                if let Some(index) = memories.index.index_mut() {
+                    for id in first.into_iter().chain(retired) {
+                        index.remove(id);
+                    }
+                }
+                memories.advance();
+            }
+            memories.changing = false;
+        }
+        self.completed = true;
+    }
+}
+
+impl Drop for MemoryChange<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            let discarded = {
+                let mut memories = self.vectors.memories.lock();
+                let discarded = std::mem::replace(&mut memories.index, WarmIndex::Cold);
+                memories.advance();
+                memories.changing = false;
+                discarded
+            };
+            drop(discarded);
+        }
+    }
+}
+
 /// The warm memory and entity vector indexes of one space generation.
 pub struct ResidentSpaceVectors {
     identity: SpaceIdentity,
     capacity: NonZeroUsize,
-    memories: Mutex<WarmIndex<MemoryId>>,
+    memory_resident: Arc<()>,
+    memories: Mutex<ResidentMemoryIndex>,
     entities: Mutex<WarmIndex<EntityId>>,
 }
 
@@ -416,7 +496,12 @@ impl ResidentSpaceVectors {
         Arc::new(Self {
             identity,
             capacity: store.warm_vector_rows(),
-            memories: Mutex::new(WarmIndex::Cold),
+            memory_resident: Arc::new(()),
+            memories: Mutex::new(ResidentMemoryIndex {
+                index: WarmIndex::Cold,
+                revision: 0,
+                changing: false,
+            }),
             entities: Mutex::new(WarmIndex::Cold),
         })
     }
@@ -432,15 +517,53 @@ impl ResidentSpaceVectors {
 
     /// Heap bytes both indexes hold now.
     pub fn bytes(&self) -> usize {
-        self.memories.lock().bytes() + self.entities.lock().bytes()
+        self.memories.lock().index.bytes() + self.entities.lock().bytes()
     }
 
     pub fn memory_state(&self) -> WarmState {
-        self.memories.lock().state()
+        self.memories.lock().index.state()
     }
 
     pub fn entity_state(&self) -> WarmState {
         self.entities.lock().state()
+    }
+
+    /// Capture the memory revision before opening a storage snapshot.
+    pub fn memory_revision(&self) -> Option<MemoryRevision> {
+        let memories = self.memories.lock();
+        (!memories.changing).then(|| MemoryRevision {
+            resident: Arc::clone(&self.memory_resident),
+            revision: memories.revision,
+        })
+    }
+
+    pub fn memory_revision_is_current(&self, revision: &MemoryRevision) -> bool {
+        self.lock_memory_revision(revision).is_ok()
+    }
+
+    fn lock_memory_revision(
+        &self,
+        revision: &MemoryRevision,
+    ) -> Result<parking_lot::MutexGuard<'_, ResidentMemoryIndex>, SpaceVectorsError> {
+        let memories = self.memories.lock();
+        if memories.changing
+            || memories.revision != revision.revision
+            || !Arc::ptr_eq(&self.memory_resident, &revision.resident)
+        {
+            return Err(SpaceVectorsError::MemoryRevisionChanged);
+        }
+        Ok(memories)
+    }
+
+    /// Reserve the memory transition before a serialized lane apply.
+    pub fn begin_memory_change(&self) -> MemoryChange<'_> {
+        let mut memories = self.memories.lock();
+        assert!(!memories.changing, "overlapping memory lane applies");
+        memories.changing = true;
+        MemoryChange {
+            vectors: self,
+            completed: false,
+        }
     }
 
     /// Read and insert the next [`WARM_ROWS_PER_STEP`] memory rows of
@@ -449,19 +572,20 @@ impl ResidentSpaceVectors {
     /// `OverCapacity` without reading any.
     ///
     /// # Errors
-    /// A foreign snapshot, or a row or frame that cannot be read.
+    /// A foreign snapshot or a superseded revision, or a row or frame that cannot be read.
     pub fn warm_memories(
         &self,
         snapshot: &mut SpaceVectorSnapshot<'_, '_, '_>,
+        revision: &MemoryRevision,
     ) -> Result<WarmStep, SpaceVectorsError> {
         snapshot.require(self.identity)?;
-        let from = match self.memories.lock().cursor() {
+        let from = match self.lock_memory_revision(revision)?.index.cursor() {
             Ok(from) => from,
             Err(step) => return Ok(step),
         };
         let table = snapshot.txn.open_table(MEMORIES_TABLE)?;
         if table.len()? > self.capacity.get() as u64 {
-            *self.memories.lock() = WarmIndex::OverCapacity;
+            self.lock_memory_revision(revision)?.index = WarmIndex::OverCapacity;
             return Ok(WarmStep::OverCapacity);
         }
         let lower = from.map_or(std::ops::Bound::Unbounded, |id| {
@@ -496,10 +620,14 @@ impl ResidentSpaceVectors {
             }
         }
         drop(table);
-        let step = self
-            .memories
-            .lock()
-            .absorb(self.capacity, last, done, &rows);
+        #[cfg(test)]
+        if let Some(before_publish) = snapshot.before_memory_publish.take() {
+            before_publish();
+        }
+        let step =
+            self.lock_memory_revision(revision)?
+                .index
+                .absorb(self.capacity, last, done, &rows);
         Ok(match step {
             WarmStep::Warming { .. } => WarmStep::Warming {
                 rows: u32::try_from(visited).unwrap_or(u32::MAX),
@@ -513,18 +641,19 @@ impl ResidentSpaceVectors {
     /// over capacity on this insert.
     ///
     /// # Errors
-    /// A foreign snapshot.
+    /// A foreign snapshot or a superseded revision.
     pub fn admit_memories(
         &self,
         snapshot: &SpaceVectorSnapshot<'_, '_, '_>,
+        revision: &MemoryRevision,
         rows: &[WarmVector<MemoryId>],
     ) -> Result<bool, SpaceVectorsError> {
         snapshot.require(self.identity)?;
-        let mut index = self.memories.lock();
-        if matches!(*index, WarmIndex::Cold) {
+        let mut memories = self.lock_memory_revision(revision)?;
+        if matches!(memories.index, WarmIndex::Cold) {
             return Ok(false);
         }
-        Ok(index.admit(self.capacity, rows))
+        Ok(memories.index.admit(self.capacity, rows))
     }
 
     /// The `k` nearest memories to `query` filed under `partition` and
@@ -542,7 +671,7 @@ impl ResidentSpaceVectors {
     ) -> Result<Option<Vec<(MemoryId, f32)>>, SpaceVectorsError> {
         snapshot.require(self.identity)?;
         let index = self.memories.lock();
-        let WarmIndex::Warm(index) = &*index else {
+        let WarmIndex::Warm(index) = &index.index else {
             return Ok(None);
         };
         Ok(Some(
@@ -553,32 +682,16 @@ impl ResidentSpaceVectors {
     /// Drop memories `snapshot` shows retired.
     ///
     /// # Errors
-    /// A foreign snapshot.
+    /// A foreign snapshot or a superseded revision.
     pub fn forget_memories(
         &self,
         snapshot: &SpaceVectorSnapshot<'_, '_, '_>,
+        revision: &MemoryRevision,
         ids: &[MemoryId],
     ) -> Result<(), SpaceVectorsError> {
         snapshot.require(self.identity)?;
-        self.forget_committed_memories(self.identity, ids)
-    }
-
-    /// Drop the vectors of committed forgotten or erased memories.
-    ///
-    /// A warming read begun before the drop can re-insert a row. Link planning
-    /// re-checks a hit against its snapshot before using it.
-    ///
-    /// # Errors
-    /// [`SpaceVectorsError::ForeignGeneration`] for another generation.
-    pub fn forget_committed_memories(
-        &self,
-        identity: SpaceIdentity,
-        ids: &[MemoryId],
-    ) -> Result<(), SpaceVectorsError> {
-        if identity != self.identity {
-            return Err(SpaceVectorsError::ForeignGeneration);
-        }
-        if let Some(index) = self.memories.lock().index_mut() {
+        let mut memories = self.lock_memory_revision(revision)?;
+        if let Some(index) = memories.index.index_mut() {
             for id in ids {
                 index.remove(*id);
             }
@@ -832,7 +945,6 @@ pub mod fixture {
         pub identity: SpaceIdentity,
         pub db: MetadataDb,
         pub frames: SpacePaths,
-        handles: Mutex<SegmentHandles>,
         next_lsn: Mutex<u64>,
     }
 
@@ -842,19 +954,11 @@ pub mod fixture {
             let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
             let frames = SpacePaths::at(dir.path().join("ns"), space());
             std::fs::create_dir_all(frames.vectors()).unwrap();
-            let store = SlotStoreBounds::default();
-            let handles = SegmentHandles::new(
-                frames.clone(),
-                space(),
-                store.segment_handles().get(),
-                store.segment_index_bytes().get(),
-            );
             Self {
                 _dir: dir,
                 identity: identity(generation),
                 db,
                 frames,
-                handles: Mutex::new(handles),
                 next_lsn: Mutex::new(2),
             }
         }
@@ -940,11 +1044,23 @@ pub mod fixture {
 
         /// Mark memory `slot` forgotten, leaving its row and timeline entry.
         pub fn forget(&self, slot: u64) {
+            self.set_active(slot, false);
+        }
+
+        pub fn restore(&self, slot: u64) {
+            self.set_active(slot, true);
+        }
+
+        fn set_active(&self, slot: u64, active: bool) {
             let txn = self.db.write_txn().unwrap();
             {
                 let mut rows = txn.open_table(MEMORIES_TABLE).unwrap();
                 let mut row = rows.get(id(slot).to_be_bytes()).unwrap().unwrap().value();
-                row.flags &= !flags::ACTIVE;
+                if active {
+                    row.flags |= flags::ACTIVE;
+                } else {
+                    row.flags &= !flags::ACTIVE;
+                }
                 rows.insert(id(slot).to_be_bytes(), &row).unwrap();
             }
             txn.commit().unwrap();
@@ -1043,7 +1159,13 @@ pub mod fixture {
             body: impl FnOnce(&mut SpaceVectorSnapshot<'_, '_, '_>) -> T,
         ) -> T {
             let txn = self.db.read_txn().unwrap();
-            let mut handles = self.handles.lock();
+            let store = SlotStoreBounds::default();
+            let mut handles = SegmentHandles::new(
+                self.frames.clone(),
+                space(),
+                store.segment_handles().get(),
+                store.segment_index_bytes().get(),
+            );
             let mut scan = handles.scan();
             let mut reader = GenerationFrameReader::new(
                 &mut scan,
@@ -1103,12 +1225,115 @@ mod tests {
     fn warm_memories_fully(g: &Generation, v: &ResidentSpaceVectors) -> Vec<WarmStep> {
         let mut steps = Vec::new();
         loop {
-            let step = g.snapshot(|s| v.warm_memories(s)).unwrap();
+            let revision = v.memory_revision().unwrap();
+            let step = g.snapshot(|s| v.warm_memories(s, &revision)).unwrap();
             steps.push(step);
             if !matches!(step, WarmStep::Warming { .. }) {
                 return steps;
             }
         }
+    }
+
+    #[test]
+    fn warm_index_revision_rejects_a_page_retired_after_its_scan() {
+        use super::super::{plan_space_links, SpaceLinkPlan};
+        use brain_metadata::{AutoEdgePolicy, SpaceLinkPolicy};
+
+        let g = Arc::new(Generation::new(1));
+        g.add(&[Memory::new(1, axis(0)), Memory::new(2, axis(0))]);
+        let v = vectors(&g);
+        let policy = SpaceLinkPolicy::new(Some(AutoEdgePolicy::new(3, 0.5).unwrap()), None);
+        let revision = v.memory_revision().unwrap();
+
+        let stale = g.snapshot(|snapshot| {
+            let generation = Arc::clone(&g);
+            let vectors = Arc::clone(&v);
+            snapshot.before_memory_publish = Some(Box::new(move || {
+                let change = vectors.begin_memory_change();
+                assert!(vectors.memory_revision().is_none());
+                generation.forget(1);
+                change.finish(std::iter::once(id(1)), false);
+            }));
+            plan_space_links(snapshot, &v, &revision, &policy, &[id(2)], [1; 16], AT).unwrap()
+        });
+        assert_eq!(stale, SpaceLinkPlan::Warming { rows: 0 });
+        assert_eq!(v.memory_state(), WarmState::Cold);
+
+        let revision = v.memory_revision().unwrap();
+        let fresh = g.snapshot(|snapshot| {
+            plan_space_links(snapshot, &v, &revision, &policy, &[id(2)], [2; 16], AT).unwrap()
+        });
+        assert!(matches!(fresh, SpaceLinkPlan::Planned(_)));
+        assert_eq!(v.memory_state(), WarmState::Warm { rows: 1 });
+    }
+
+    #[test]
+    fn warm_index_revision_rejects_a_snapshot_between_forget_and_restore() {
+        use super::super::{plan_space_links, SpaceLinkPlan};
+        use brain_metadata::{AutoEdgePolicy, SpaceLinkPolicy};
+
+        let g = Generation::new(1);
+        g.add(&[Memory::new(1, axis(0)), Memory::new(2, axis(0))]);
+        let v = vectors(&g);
+        assert_eq!(warm_memories_fully(&g, &v), [WarmStep::Warm]);
+
+        let change = v.begin_memory_change();
+        g.forget(1);
+        change.finish(std::iter::once(id(1)), false);
+        assert_eq!(v.memory_state(), WarmState::Warm { rows: 1 });
+
+        let old_revision = v.memory_revision().unwrap();
+        let policy = SpaceLinkPolicy::new(Some(AutoEdgePolicy::new(3, 0.5).unwrap()), None);
+        g.snapshot(|stale| {
+            assert!(!stale.memory(id(1)).unwrap().unwrap().is_active());
+            let change = v.begin_memory_change();
+            g.restore(1);
+            change.finish(std::iter::empty(), true);
+
+            let current = v.memory_revision().unwrap();
+            let fresh = g.snapshot(|snapshot| {
+                plan_space_links(snapshot, &v, &current, &policy, &[id(1)], [2; 16], AT).unwrap()
+            });
+            let SpaceLinkPlan::Planned(fresh) = fresh else {
+                panic!("restored source should be admitted");
+            };
+            assert_eq!(fresh.batch().sources()[0].similar()[0].peer(), id(2));
+
+            assert!(matches!(
+                v.forget_memories(stale, &old_revision, &[id(1)]),
+                Err(SpaceVectorsError::MemoryRevisionChanged)
+            ));
+            assert_eq!(
+                plan_space_links(stale, &v, &old_revision, &policy, &[id(2)], [3; 16], AT).unwrap(),
+                SpaceLinkPlan::Warming { rows: 0 }
+            );
+            assert_eq!(v.memory_state(), WarmState::Warm { rows: 2 });
+        });
+    }
+
+    #[test]
+    fn warm_index_revision_cannot_match_a_reopened_instance() {
+        let g = Generation::new(1);
+        let revision = vectors(&g).memory_revision().unwrap();
+        assert!(!vectors(&g).memory_revision_is_current(&revision));
+    }
+
+    #[test]
+    fn warm_index_revision_discards_an_incomplete_transition() {
+        let g = Generation::new(1);
+        g.add(&[Memory::new(1, axis(0))]);
+        let v = vectors(&g);
+        warm_memories_fully(&g, &v);
+        let original = v.memory_revision().unwrap();
+
+        v.begin_memory_change().finish(std::iter::empty(), false);
+        assert!(v.memory_revision_is_current(&original));
+        assert_eq!(v.memory_state(), WarmState::Warm { rows: 1 });
+
+        drop(v.begin_memory_change());
+        assert!(!v.memory_revision_is_current(&original));
+        assert!(v.memory_revision().is_some());
+        assert_eq!(v.memory_state(), WarmState::Cold);
     }
 
     #[test]
@@ -1164,31 +1389,28 @@ mod tests {
     }
 
     #[test]
-    fn forget_committed_memories_leaves_absent_rows_alone() {
+    fn resident_space_vectors_retirement_leaves_absent_rows_alone() {
         let g = Generation::new(1);
         let v = vectors(&g);
         let resident = id(1);
         let absent = id(2);
         assert_eq!(v.memory_state(), WarmState::Cold);
-        v.forget_committed_memories(g.identity, &[absent]).unwrap();
+        v.begin_memory_change()
+            .finish(std::iter::once(absent), false);
         assert_eq!(v.memory_state(), WarmState::Cold);
 
         g.add(&[Memory::new(1, axis(1))]);
         assert_eq!(warm_memories_fully(&g, &v), [WarmStep::Warm]);
         assert_eq!(v.memory_state(), WarmState::Warm { rows: 1 });
-        v.forget_committed_memories(g.identity, &[absent]).unwrap();
-        assert_eq!(v.memory_state(), WarmState::Warm { rows: 1 });
-        assert!(matches!(
-            v.forget_committed_memories(identity(2), &[resident]),
-            Err(SpaceVectorsError::ForeignGeneration)
-        ));
+        v.begin_memory_change()
+            .finish(std::iter::once(absent), false);
         assert_eq!(v.memory_state(), WarmState::Warm { rows: 1 });
 
-        v.forget_committed_memories(g.identity, &[resident])
-            .unwrap();
+        v.begin_memory_change()
+            .finish(std::iter::once(resident), false);
         assert_eq!(v.memory_state(), WarmState::Warm { rows: 0 });
-        v.forget_committed_memories(g.identity, &[resident])
-            .unwrap();
+        v.begin_memory_change()
+            .finish(std::iter::once(resident), false);
         assert_eq!(v.memory_state(), WarmState::Warm { rows: 0 });
     }
 
@@ -1219,7 +1441,10 @@ mod tests {
         let extra: Vec<_> = (2..=capacity + 1)
             .map(|s| WarmVector::new(id(s), None, MODEL, random(s)))
             .collect();
-        assert!(!g.snapshot(|s| v.admit_memories(s, &extra)).unwrap());
+        let revision = v.memory_revision().unwrap();
+        assert!(!g
+            .snapshot(|s| v.admit_memories(s, &revision, &extra))
+            .unwrap());
         assert_eq!(v.memory_state(), WarmState::OverCapacity);
     }
 
@@ -1258,8 +1483,9 @@ mod tests {
         g.add(&[Memory::new(1, axis(0))]);
         sibling.add(&[Memory::new(1, axis(0)), Memory::new(2, axis(0))]);
         let v = vectors(&g);
+        let revision = v.memory_revision().unwrap();
         assert!(matches!(
-            sibling.snapshot(|s| v.warm_memories(s)),
+            sibling.snapshot(|s| v.warm_memories(s, &revision)),
             Err(SpaceVectorsError::ForeignGeneration)
         ));
         assert!(matches!(
