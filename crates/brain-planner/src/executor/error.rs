@@ -45,23 +45,21 @@ pub enum ExecError {
 
     /// The handler did not prepare a query cue for the request text. The
     /// executor never embeds, so every text a request searches by must
-    /// arrive with its cue. The text is carried for the server log; the
-    /// message names only its length.
-    #[error("no query cue prepared for the {} byte request text", text.len())]
-    QueryCueMissing { text: String },
+    /// arrive with its cue. The error carries the request text length in bytes.
+    #[error("no query cue prepared for the {text_bytes} byte request text")]
+    QueryCueMissing { text_bytes: usize },
 
     /// The prepared cue was produced by a different embedding model than
     /// the one the space's semantic index is bound to, so its similarity
     /// to the indexed vectors is meaningless. Fingerprints are 16 bytes, rendered as lowercase
-    /// hex; the message names only the text length.
+    /// hex. The error carries the request text length in bytes.
     #[error(
-        "query cue for the {} byte request text was embedded by model {} but the space holds model {}",
-        text.len(),
+        "query cue for the {text_bytes} byte request text was embedded by model {} but the space holds model {}",
         hex16(cue),
         hex16(space)
     )]
     QueryCueModelMismatch {
-        text: String,
+        text_bytes: usize,
         cue: [u8; 16],
         space: [u8; 16],
     },
@@ -106,26 +104,35 @@ mod tests {
     use super::ExecError;
 
     #[test]
-    fn query_cue_errors_name_models_and_lengths_but_not_the_text() {
-        let missing = ExecError::QueryCueMissing {
-            text: "secret words".into(),
-        }
-        .to_string();
-        assert_eq!(
-            missing,
-            "no query cue prepared for the 12 byte request text"
-        );
-
+    fn query_cue_redaction() {
+        let sentinel = "sensitive café";
+        let text_bytes = sentinel.len();
+        let missing = ExecError::QueryCueMissing { text_bytes };
         let mismatch = ExecError::QueryCueModelMismatch {
-            text: "secret words".into(),
+            text_bytes,
             cue: [0xab; 16],
             space: [0x01; 16],
-        }
-        .to_string();
-        assert!(mismatch.contains(&"ab".repeat(16)));
-        assert!(mismatch.contains(&"01".repeat(16)));
-        assert!(!mismatch.contains("secret"));
+        };
 
+        assert_eq!(
+            missing.to_string(),
+            "no query cue prepared for the 15 byte request text"
+        );
+        assert!(mismatch.to_string().contains(&"ab".repeat(16)));
+        assert!(mismatch.to_string().contains(&"01".repeat(16)));
+
+        for error in [missing, mismatch] {
+            let display = error.to_string();
+            let debug = format!("{error:?}");
+            assert!(!display.contains(sentinel));
+            assert!(!debug.contains(sentinel));
+            assert!(display.contains("15 byte request text"));
+            assert!(debug.contains("text_bytes: 15"));
+        }
+    }
+
+    #[test]
+    fn invalid_query_cue_names_the_reason() {
         let invalid = ExecError::QueryCueInvalid {
             reason: "empty text".into(),
         }

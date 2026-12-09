@@ -887,7 +887,7 @@ impl ExecutorContext {
             .as_deref()
             .and_then(|cues| cues.get(text))
             .ok_or_else(|| super::error::ExecError::QueryCueMissing {
-                text: text.to_owned(),
+                text_bytes: text.len(),
             })?;
         let space_model = self
             .semantic
@@ -895,7 +895,7 @@ impl ExecutorContext {
             .and_then(|semantic| semantic.index_model_fingerprint());
         if let Some(space) = space_model.filter(|space| cue.fingerprint() != space) {
             return Err(super::error::ExecError::QueryCueModelMismatch {
-                text: text.to_owned(),
+                text_bytes: text.len(),
                 cue: *cue.fingerprint(),
                 space,
             });

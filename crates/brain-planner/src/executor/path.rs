@@ -1371,7 +1371,7 @@ mod scope_tests {
     }
 
     #[test]
-    fn executor_refuses_text_cue_without_prepared_vector() {
+    fn query_cue_redaction_path_refuses_missing_cue() {
         let f = fixture(&[], &[]);
         let ctx = ExecutorContext::new(
             Arc::new(PanicDispatcher),
@@ -1391,7 +1391,7 @@ mod scope_tests {
             ENDPOINT_RECALL_EF,
         );
         assert!(
-            matches!(result, Err(ExecError::QueryCueMissing { text }) if text == "missing cue")
+            matches!(result, Err(ExecError::QueryCueMissing { text_bytes }) if text_bytes == "missing cue".len())
         );
     }
 
@@ -1428,11 +1428,15 @@ mod scope_tests {
     }
 
     #[test]
-    fn executor_refuses_cue_from_a_model_the_space_index_does_not_hold() {
+    fn query_cue_redaction_path_refuses_mismatched_cue() {
         let ctx = ctx_with_cue(Some([0x11; 16]), [0xAB; 16]);
         let error = ctx.query_cue("cue").unwrap_err();
         assert!(
-            matches!(error, ExecError::QueryCueModelMismatch { cue, space, .. } if cue == [0xAB; 16] && space == [0x11; 16]),
+            matches!(
+                error,
+                ExecError::QueryCueModelMismatch { text_bytes, cue, space }
+                    if text_bytes == "cue".len() && cue == [0xAB; 16] && space == [0x11; 16]
+            ),
             "{error:?}"
         );
     }
