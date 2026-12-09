@@ -59,12 +59,8 @@ pub async fn handle_plan(
             _ => None,
         })
         .collect();
-    // PATH cues embed on the operator's key, cached under the caller's
-    // namespace.
-    let embedder =
-        crate::handlers::embed_credential::operator_embedder_in(ctx, ctx.executor.caller_namespace);
     validate_lens(ctx, req.txn_id)?;
-    let prepared = prepare_query_cues(&embedder, &texts, &mut plan.budget.max_wall_time_ms).await?;
+    let prepared = prepare_query_cues(ctx, &texts, &mut plan.budget.max_wall_time_ms).await?;
     let stream = match prepared {
         CuePreparation::BudgetExhausted => PathStream {
             paths: Vec::new(),
