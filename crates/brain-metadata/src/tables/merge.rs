@@ -4,11 +4,13 @@
 //! timestamp, and merge id for scoped time-ordered traversal. Grace-period
 //! unmerge consults this table to reconstruct the pre-merge state.
 //!
-//! The row carries everything unmerge needs to replay the diff:
-//! aliases contributed, attribute conflicts, mention_count delta, and
-//! audit lifecycle.
+//! The row carries everything unmerge needs to replay the diff: the
+//! rerouted statements, relations and contests, the claim currencies the
+//! merge's re-resolution moved, and the audit lifecycle.
 
 use crate::impl_redb_rkyv_value;
+use crate::tables::contradiction::ContradictionAudit;
+use crate::tables::statement::EvidenceEntryRow;
 use brain_core::{EntityId, MergeId};
 use redb::TableDefinition;
 
@@ -84,6 +86,57 @@ pub struct ContestReroute {
     pub unioned: u8,
 }
 
+/// One claim a merge moved off `Current` when it re-resolved the survivor's
+/// cell. Every such claim was `Current` before the merge, so the row's prior
+/// state is `Current` with the fields recorded here, and unmerge restores
+/// exactly that.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+pub struct CurrencyReroute {
+    pub statement_id_bytes: [u8; 16],
+    /// The currency byte the merge set: `Superseded` or `Contested`. Unmerge
+    /// restores the claim only while it is still in this state, because a
+    /// later operation that moved it is not the merge's to undo.
+    pub currency_after: u8,
+    pub superseded_by_before: Option<[u8; 16]>,
+    pub valid_to_before: Option<u64>,
+    pub state_since_before: u64,
+    pub record_invalidated_at_before: Option<u64>,
+}
+
+/// Evidence a merge folded into a claim when it folded a later-recorded claim
+/// naming the same object into it. Unmerge removes exactly these entries.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+pub struct EvidenceFold {
+    /// The claim that kept the cell's value and gained the evidence.
+    pub into_bytes: [u8; 16],
+    /// The entries the fold added, each one absent from that claim before.
+    pub added: Vec<EvidenceEntryRow>,
+    /// The claim's confidence before the fold.
+    pub confidence_before: f32,
+    /// The claim's confidence the fold left. Unmerge restores
+    /// `confidence_before` only while the claim still holds this value.
+    pub confidence_after: f32,
+}
+
+/// One survivor cell `(survivor, predicate)` whose claims a merge
+/// re-resolved, because the merge brought claims from both entities into
+/// one cell.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
+pub struct CellResettle {
+    pub predicate_id: u32,
+    /// Every claim the re-resolution moved off `Current`, in the order it
+    /// moved them.
+    pub claims: Vec<CurrencyReroute>,
+    /// `1` iff the re-resolution opened or widened the cell's contest row.
+    pub contest_written: u8,
+    /// The cell's contest row before the re-resolution wrote it, `None` when
+    /// the cell had none. Meaningful only when `contest_written == 1`.
+    pub contest_before: Option<ContradictionAudit>,
+    /// The evidence each fold added to the claim it folded into, in the order
+    /// the folds ran.
+    pub folds: Vec<EvidenceFold>,
+}
+
 /// One relation re-routed off the merged entity during a merge. Stores
 /// both the pre- and post-merge endpoints so unmerge can unlink the
 /// survivor-side edge rows and relink the original merged-side ones
@@ -142,6 +195,10 @@ pub struct MergeRecord {
     /// the merge moved onto the survivor; empty when no rerouted claim's
     /// cell was contested.
     pub rerouted_contests: Vec<ContestReroute>,
+    /// Per-cell currency diff of the survivor cells the merge re-resolved.
+    /// Empty when no rerouted claim met a claim of the survivor's in a
+    /// single-valued cell.
+    pub resettled_cells: Vec<CellResettle>,
 
     // Status.
     /// `0` = reversible (within grace); `1` = finalized (post-grace
@@ -192,6 +249,7 @@ impl MergeRecord {
             rerouted_statements: Vec::new(),
             rerouted_relations: Vec::new(),
             rerouted_contests: Vec::new(),
+            resettled_cells: Vec::new(),
             finalized: 0,
             unmerged_at_unix_nanos: 0,
             unmerged_by_actor_kind: 0,

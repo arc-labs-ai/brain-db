@@ -75,7 +75,7 @@ pub fn global() -> &'static InFlight {
 /// Poison is ignored: one failing test must not turn every other measurement
 /// into a second failure that reports nothing.
 #[cfg(test)]
-pub(crate) fn meter_exclusive() -> std::sync::MutexGuard<'static, ()> {
+pub fn meter_exclusive() -> std::sync::MutexGuard<'static, ()> {
     static SOLE_READER: std::sync::Mutex<()> = std::sync::Mutex::new(());
     SOLE_READER.lock().unwrap_or_else(|e| e.into_inner())
 }

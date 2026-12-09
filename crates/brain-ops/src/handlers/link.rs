@@ -12,6 +12,7 @@ use redb::ReadableTable;
 use crate::apply::edge::{require_live_owned_endpoint, EndpointRefusal};
 use crate::context::OpsContext;
 use crate::error::OpError;
+use crate::handlers::forget::GenerationRows;
 use crate::handlers::writer_handle::real_writer_handle;
 use crate::state::idempotency::{hash_link_request, hash_unlink_request};
 use crate::txn::{BufferedLink, BufferedReplay, BufferedUnlink, TxnBuffer};
@@ -314,7 +315,7 @@ fn transaction_endpoint_state(
 }
 
 fn exact_endpoint_states(
-    reader: &brain_planner::executor::ResidentSpaceUse,
+    reader: &impl GenerationRows,
     source: MemoryId,
     target: MemoryId,
 ) -> Result<[TransactionEndpointState; 2], OpError> {
@@ -465,8 +466,7 @@ async fn handle_link_in_txn(
                 }
             }
         }
-        let already_existed = (committed_has || buf.has_pending_edge(source, kind, target))
-            && !buf.edge_is_unlinked(source, kind, target);
+        let already_existed = buf.edge_exists(source, kind, target, committed_has);
         let created_at = now_unix_nanos();
         buf.push_link(BufferedLink {
             source,
@@ -552,12 +552,12 @@ async fn handle_unlink_in_txn(
     // a fresh UNLINK against a full buffer fails fast.
     ctx.with_transaction_buffer(txn_id, |buf| buf.check_capacity_for_push())?;
 
-    // Decide `removed` at preview time. An edge "exists" if it's in
-    // the committed `edges_out` table OR appears in any pending
-    // LINK in the buffer (including inline encode-edges), and isn't
-    // already queued for unlink. A committed edge counts only when the
-    // caller owns both endpoints, so the preview answers for a foreign
-    // edge exactly as it answers for an absent one.
+    // Decide `removed` at preview time. The transaction's last LINK or
+    // owned UNLINK of the edge decides whether it exists; an edge the
+    // transaction has not touched exists when it is committed. A
+    // committed edge counts only when the caller owns both endpoints, so
+    // the preview answers for a foreign edge exactly as it answers for an
+    // absent one.
     // When the caller owns both endpoints through committed memories or buffered ENCODEs,
     // UNLINK marks the edge identity even if the edge is absent, so Forget excludes a later
     // LINK of that identity from its removal count and the transaction lens hides it.
@@ -575,8 +575,7 @@ async fn handle_unlink_in_txn(
         space_id: ctx.executor.caller_space,
     };
     let removed = ctx.with_transaction_buffer(txn_id, |buf| {
-        let removed = (committed_has || buf.has_pending_edge(source, kind, target))
-            && !buf.edge_is_unlinked(source, kind, target);
+        let removed = buf.edge_exists(source, kind, target, committed_has);
         let owns_endpoints = [source, target]
             .into_iter()
             .zip(ownership)
@@ -604,6 +603,64 @@ async fn handle_unlink_in_txn(
         kind: EdgeKindWire::from(kind),
         removed,
     })
+}
+
+/// Validate a LINK's arguments and answer its stored weight.
+pub fn validated_link_weight(req: &LinkRequest) -> Result<f32, OpError> {
+    let weight = EdgeWeight::new(req.weight, EdgeKind::from(req.kind))
+        .map_err(|err| OpError::InvalidRequest(format!("LINK {err}")))?
+        .get();
+    validate_distinct_endpoints("LINK", req.source, req.target)?;
+    Ok(weight)
+}
+
+/// Validate an UNLINK's arguments.
+pub fn validate_unlink(req: &UnlinkRequest) -> Result<(), OpError> {
+    validate_distinct_endpoints("UNLINK", req.source, req.target)
+}
+
+/// Whether a LINK of two memories of one exact generation replaces an
+/// existing edge. Both endpoints must be live memories of that generation;
+/// a missing or foreign endpoint is NotFound, a forgotten one is refused.
+pub fn exact_link_replaces_edge(
+    reader: &impl GenerationRows,
+    source: MemoryId,
+    kind: EdgeKind,
+    target: MemoryId,
+) -> Result<bool, OpError> {
+    let states = exact_endpoint_states(reader, source, target)?;
+    for (role, id, state) in [("source", source, states[0]), ("target", target, states[1])] {
+        match state {
+            TransactionEndpointState::Active => {}
+            TransactionEndpointState::Missing => {
+                return Err(EndpointRefusal::NotFound.into_op_error(role, id));
+            }
+            TransactionEndpointState::Forgotten => {
+                return Err(EndpointRefusal::Forgotten.into_op_error(role, id));
+            }
+        }
+    }
+    reader
+        .memory_edge_exists(source, kind, target)
+        .map_err(link_read_error)
+}
+
+/// Whether an UNLINK in one exact generation removes an edge. An edge whose
+/// endpoints are not both live memories of the generation is not the
+/// caller's to remove and answers like an absent edge.
+pub fn exact_unlink_removes_edge(
+    reader: &impl GenerationRows,
+    source: MemoryId,
+    kind: EdgeKind,
+    target: MemoryId,
+) -> Result<bool, OpError> {
+    let owned = exact_endpoint_states(reader, source, target)?
+        .iter()
+        .all(|state| *state == TransactionEndpointState::Active);
+    Ok(owned
+        && reader
+            .memory_edge_exists(source, kind, target)
+            .map_err(link_read_error)?)
 }
 
 /// An edge joins two memories, so its endpoints must differ.
@@ -644,6 +701,25 @@ mod tests {
                 "{op} gave {err:?}"
             );
         }
+    }
+
+    /// A read permit on the generation decides LINK and UNLINK from the
+    /// generation's own rows: two live memories with no edge between them
+    /// link without replacing one and unlink nothing; an unknown endpoint is
+    /// NotFound for LINK and removes nothing for UNLINK.
+    #[test]
+    fn a_read_permit_decides_link_from_the_generation() {
+        let (_root, _resident, reader) =
+            crate::handlers::recall::tests::recall_test_resident_holding(2);
+        let (first, second) = (MemoryId::pack(7, 1, 1), MemoryId::pack(7, 2, 1));
+        let unknown = MemoryId::pack(7, 3, 1);
+        assert!(!exact_link_replaces_edge(&reader, first, EdgeKind::Caused, second).unwrap());
+        assert!(!exact_unlink_removes_edge(&reader, first, EdgeKind::Caused, second).unwrap());
+        assert!(matches!(
+            exact_link_replaces_edge(&reader, first, EdgeKind::Caused, unknown),
+            Err(OpError::NotFound { .. })
+        ));
+        assert!(!exact_unlink_removes_edge(&reader, unknown, EdgeKind::Caused, second).unwrap());
     }
 
     #[test]

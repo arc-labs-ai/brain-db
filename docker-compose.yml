@@ -37,6 +37,8 @@ services:
       - "${BRAIN_HTTP_PORT:-9091}:9091"
     environment:
       RUST_BACKTRACE: "1"
+      # Two glibc malloc arenas: memory freed by any thread is reused, so RSS stays bounded.
+      MALLOC_ARENA_MAX: "2"
       # Operator admin secret gating the /v1/* admin plane (key mint,
       # stats). Required: brain-server refuses to boot without it.
       BRAIN__ADMIN__TOKEN: ${BRAIN__ADMIN__TOKEN:?set BRAIN__ADMIN__TOKEN in .env}

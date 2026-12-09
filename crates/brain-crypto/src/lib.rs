@@ -44,8 +44,8 @@ pub use destruction_log::{
     GENESIS, RECORD_LEN, SIGNATURE_LEN, SIGNED_RECORD_LEN, SIGNING_SEED_LEN,
 };
 pub use generation::{
-    GenerationBindingId, GenerationInputError, GenerationKeyNames, GenerationKeystore,
-    GenerationProbe,
+    GenerationBindingId, GenerationInputError, GenerationKeyNames, GenerationKeyReader,
+    GenerationKeystore, GenerationProbe,
 };
 pub use kek_file::{from_supplied, from_supplied_hex, load_or_create, KekFileError, KEK_FILE_NAME};
 pub use keystore::{

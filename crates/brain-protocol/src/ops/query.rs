@@ -62,7 +62,7 @@ pub struct FusionConfigWire {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct QueryRequest {
     pub text: String,
-    #[serde(with = "crate::codec::cbor::opt_byte_array16")]
+    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub entity_anchor: Option<WireUuid>,
     /// StatementKind bytes (0=Fact / 1=Preference / 2=Event).
     pub kind_filter: Vec<u8>,
@@ -135,8 +135,8 @@ mod tests_req {
     where
         T: serde::Serialize + serde::de::DeserializeOwned + Clone,
     {
-        let bytes = crate::codec::cbor::to_cbor_bytes(value);
-        crate::codec::cbor::from_cbor_bytes(&bytes).expect("cbor decode")
+        let bytes = crate::cbor::to_cbor_bytes(value);
+        crate::cbor::from_cbor_bytes(&bytes).expect("cbor decode")
     }
 
     #[test]
@@ -183,8 +183,8 @@ mod tests_resp {
     where
         T: serde::Serialize + serde::de::DeserializeOwned + Clone,
     {
-        let bytes = crate::codec::cbor::to_cbor_bytes(value);
-        crate::codec::cbor::from_cbor_bytes(&bytes).expect("cbor decode")
+        let bytes = crate::cbor::to_cbor_bytes(value);
+        crate::cbor::from_cbor_bytes(&bytes).expect("cbor decode")
     }
 
     #[test]

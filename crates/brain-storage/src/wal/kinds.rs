@@ -11,7 +11,11 @@
 //!   `0x23..=0x25` are the three currency-moving statement operations
 //!   (§6c): resolve-conflict, retroactive invalidation and re-tier.
 //! - **0x60..=0x63** — registry kinds (space / session), also opaque-bodied.
-//! - **0x64..=0x66** — typed memory lifecycle and space generation records.
+//! - **0x64..=0x70** — typed memory lifecycle and space generation records.
+//!   `0x6B..=0x6D` are the space edit, schema and usage requests; `0x6E`
+//!   retires one space generation; `0x6F` erases one subject from one space
+//!   generation; `0x70` commits one consolidation step of one space
+//!   generation.
 //! - **128..** — reserved for v2+ (incompatible format).
 //!
 //! opaque-body bodies are treated as opaque `Vec<u8>` payloads by
@@ -109,6 +113,31 @@ pub enum WalRecordKind {
     SpaceEncode = 0x65,
     /// A bounded transaction group scoped to a physical generation.
     SpaceTransaction = 0x66,
+    /// A caller-declared claim scoped to one physical generation.
+    SpaceClaim = 0x67,
+    /// One memory's derived graph, or one requested graph write, scoped to one physical
+    /// generation.
+    SpaceDerivation = 0x68,
+    /// One batch of derived memory-to-memory links, scoped to one physical generation.
+    SpaceLink = 0x69,
+    /// One batch of sealed entity embeddings, scoped to one physical generation.
+    SpaceEntityVectors = 0x6A,
+    /// One authorised edit of a space's claims, entities or relations, scoped to one physical
+    /// generation.
+    SpaceEdit = 0x6B,
+    /// One upload, replacement or drop of a space's schema, scoped to one physical generation.
+    SpaceSchema = 0x6C,
+    /// One batch of usage feedback on a space's memories, scoped to one physical generation.
+    SpaceUsage = 0x6D,
+    /// The retirement of one physical generation of a space: once synced, the generation's keys,
+    /// placement and files are destroyed.
+    SpaceRetire = 0x6E,
+    /// The erasure of one subject from one physical generation of a space: once synced, the
+    /// subject's keys in that generation are destroyed and its rows are swept.
+    SpaceSubjectErase = 0x6F,
+    /// One consolidation step of one physical generation: at most one consolidated memory derived
+    /// from its sources, and the memories that leave the consolidation queue.
+    SpaceConsolidation = 0x70,
 }
 
 impl WalRecordKind {
@@ -158,6 +187,16 @@ impl WalRecordKind {
             0x64 => Self::RestoreMemory,
             0x65 => Self::SpaceEncode,
             0x66 => Self::SpaceTransaction,
+            0x67 => Self::SpaceClaim,
+            0x68 => Self::SpaceDerivation,
+            0x69 => Self::SpaceLink,
+            0x6A => Self::SpaceEntityVectors,
+            0x6B => Self::SpaceEdit,
+            0x6C => Self::SpaceSchema,
+            0x6D => Self::SpaceUsage,
+            0x6E => Self::SpaceRetire,
+            0x6F => Self::SpaceSubjectErase,
+            0x70 => Self::SpaceConsolidation,
             _ => return None,
         })
     }
@@ -223,6 +262,16 @@ pub const ALL_KINDS: &[WalRecordKind] = &[
     WalRecordKind::RestoreMemory,
     WalRecordKind::SpaceEncode,
     WalRecordKind::SpaceTransaction,
+    WalRecordKind::SpaceClaim,
+    WalRecordKind::SpaceDerivation,
+    WalRecordKind::SpaceLink,
+    WalRecordKind::SpaceEntityVectors,
+    WalRecordKind::SpaceEdit,
+    WalRecordKind::SpaceSchema,
+    WalRecordKind::SpaceUsage,
+    WalRecordKind::SpaceRetire,
+    WalRecordKind::SpaceSubjectErase,
+    WalRecordKind::SpaceConsolidation,
 ];
 
 #[cfg(test)]
@@ -275,6 +324,16 @@ mod tests {
         assert_eq!(WalRecordKind::RestoreMemory.as_u8(), 0x64);
         assert_eq!(WalRecordKind::SpaceEncode.as_u8(), 0x65);
         assert_eq!(WalRecordKind::SpaceTransaction.as_u8(), 0x66);
+        assert_eq!(WalRecordKind::SpaceClaim.as_u8(), 0x67);
+        assert_eq!(WalRecordKind::SpaceDerivation.as_u8(), 0x68);
+        assert_eq!(WalRecordKind::SpaceLink.as_u8(), 0x69);
+        assert_eq!(WalRecordKind::SpaceEntityVectors.as_u8(), 0x6A);
+        assert_eq!(WalRecordKind::SpaceEdit.as_u8(), 0x6B);
+        assert_eq!(WalRecordKind::SpaceSchema.as_u8(), 0x6C);
+        assert_eq!(WalRecordKind::SpaceUsage.as_u8(), 0x6D);
+        assert_eq!(WalRecordKind::SpaceRetire.as_u8(), 0x6E);
+        assert_eq!(WalRecordKind::SpaceSubjectErase.as_u8(), 0x6F);
+        assert_eq!(WalRecordKind::SpaceConsolidation.as_u8(), 0x70);
     }
 
     #[test]
@@ -293,7 +352,8 @@ mod tests {
         assert_eq!(WalRecordKind::from_u8(0x26), None);
         assert_eq!(WalRecordKind::from_u8(0x41), None); // extractor toggle removed
         assert_eq!(WalRecordKind::from_u8(0x52), None); // beyond 0x51 stage-completed
-        assert_eq!(WalRecordKind::from_u8(0x66), None);
+        assert_eq!(WalRecordKind::from_u8(0x71), None); // first past the space kinds
+        assert_eq!(WalRecordKind::from_u8(0x7F), None);
         assert_eq!(WalRecordKind::from_u8(128), None); // reserved for v2+
         assert_eq!(WalRecordKind::from_u8(255), None);
     }
@@ -305,8 +365,8 @@ mod tests {
         let seen: std::collections::HashSet<u8> = ALL_KINDS.iter().map(|k| k.as_u8()).collect();
         assert_eq!(
             seen.len(),
-            38,
-            "14 substrate + 18 graph + 4 registry + 2 typed memory kinds"
+            49,
+            "14 substrate + 18 graph + 4 registry + 13 typed memory and space kinds"
         );
         for v in [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
             assert!(
@@ -316,7 +376,8 @@ mod tests {
         }
         for v in [
             0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x30, 0x31,
-            0x32, 0x40, 0x50, 0x51, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65,
+            0x32, 0x40, 0x50, 0x51, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+            0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F, 0x70,
         ] {
             assert!(
                 seen.contains(&v),
@@ -327,11 +388,20 @@ mod tests {
 
     #[test]
     fn has_opaque_body_partition() {
-        // Substrate kinds are NOT typed-graph.
+        // Substrate and space generation kinds carry typed payloads.
         for k in [
             WalRecordKind::Encode,
             WalRecordKind::Forget,
             WalRecordKind::MigrateEmbedding,
+            WalRecordKind::SpaceDerivation,
+            WalRecordKind::SpaceLink,
+            WalRecordKind::SpaceEntityVectors,
+            WalRecordKind::SpaceEdit,
+            WalRecordKind::SpaceSchema,
+            WalRecordKind::SpaceUsage,
+            WalRecordKind::SpaceRetire,
+            WalRecordKind::SpaceSubjectErase,
+            WalRecordKind::SpaceConsolidation,
         ] {
             assert!(!k.has_opaque_body(), "{k:?} should not have opaque body");
         }

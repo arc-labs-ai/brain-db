@@ -28,6 +28,7 @@ use crate::handlers::limits::{
 use crate::handlers::writer_handle::real_writer_handle;
 use crate::index::text_indexer::LexicalChange;
 use crate::metrics::read_degrade::{global as read_degrade_metrics, ReadDegradeReason};
+use crate::question_bridge::RetireQuestionPoints;
 use crate::write::{
     EvidenceRefPhase, Phase, PhaseAck, SupersedeReplacement, SupersedeReplacementId,
     SupersedeTarget, TombstoneTarget, Write, WriteId,
@@ -60,9 +61,9 @@ use redb::ReadableTable;
 
 use super::currency::{load_contest, require_currency_move};
 
-// 30 days. Used by STATEMENT_RETRACT for the
-// will_zero_at hint.
-const RETRACT_GRACE_NANOS: u64 = 30 * 24 * 60 * 60 * 1_000_000_000;
+/// How long a retracted claim stays on record before it is reclaimed: 30
+/// days, answered as STATEMENT_RETRACT's `will_zero_at_unix_nanos`.
+pub const RETRACT_GRACE_NANOS: u64 = 30 * 24 * 60 * 60 * 1_000_000_000;
 const LIST_LIMIT_MAX: u32 = 1000;
 
 /// Whether statement `id`'s row belongs to the caller's `(namespace,
@@ -71,7 +72,6 @@ const LIST_LIMIT_MAX: u32 = 1000;
 /// the row's `namespace_id` / `space_id_bytes` from `STATEMENTS_TABLE`.
 /// Fail-closed: a missing row or read error denies.
 fn statement_id_in_caller_scope(ctx: &OpsContext, id: StatementId) -> bool {
-    use brain_metadata::tables::statement::{StatementMetadata, STATEMENTS_TABLE};
     let Ok(rtxn) = ctx
         .executor
         .tenant_store()
@@ -79,17 +79,38 @@ fn statement_id_in_caller_scope(ctx: &OpsContext, id: StatementId) -> bool {
     else {
         return false;
     };
+    statement_row_in_scope(&rtxn, caller_scope(ctx), id)
+}
+
+/// Whether statement `id`'s row in `rtxn` belongs to `scope`. Fail-closed:
+/// a missing row or read error denies.
+fn statement_row_in_scope(
+    rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
+    id: StatementId,
+) -> bool {
+    use brain_metadata::tables::statement::{StatementMetadata, STATEMENTS_TABLE};
     let Ok(t) = rtxn.open_table(STATEMENTS_TABLE) else {
         return false;
     };
     let row: Option<StatementMetadata> = t.get(&id.to_bytes()).ok().flatten().map(|g| g.value());
     match row {
-        Some(m) => {
-            m.namespace_id == ctx.executor.caller_namespace.raw()
-                && m.space_id_bytes == <[u8; 16]>::from(ctx.executor.caller_space)
-        }
+        Some(m) => m.namespace_id == scope.namespace_id && m.space_id_bytes == scope.space_id_bytes,
         None => false,
     }
+}
+
+/// The caller's `(namespace, space)`.
+fn caller_scope(ctx: &OpsContext) -> brain_metadata::RowScope {
+    brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space)
+}
+
+/// One read transaction of the namespace store.
+fn tenant_read_txn(ctx: &OpsContext) -> Result<redb::ReadTransaction, OpError> {
+    ctx.executor
+        .tenant_store()?
+        .read_txn()
+        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -315,15 +336,22 @@ pub async fn handle_statement_get(
     req: StatementGetRequest,
     ctx: &OpsContext,
 ) -> Result<StatementGetResponse, OpError> {
+    statement_get_in(&tenant_read_txn(ctx)?, caller_scope(ctx), req)
+}
+
+/// STATEMENT_GET answered from `rtxn` for a caller in `scope`. A statement
+/// of another `(namespace, space)` reads as NotFound.
+///
+/// # Errors
+/// `NotFound` for an absent or foreign statement; a storage or chain fault.
+pub fn statement_get_in(
+    rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
+    req: StatementGetRequest,
+) -> Result<StatementGetResponse, OpError> {
     let id = StatementId::from(req.statement_id);
 
-    let rtxn = ctx
-        .executor
-        .tenant_store()?
-        .read_txn()
-        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-
-    let current = statement_get(&rtxn, id)
+    let current = statement_get(rtxn, id)
         .map_err(OpError::from)?
         .ok_or_else(|| OpError::NotFound {
             what: "statement",
@@ -333,7 +361,7 @@ pub async fn handle_statement_get(
     // Tenant wall (unconditional): a statement named by a foreign
     // `(namespace, space)`'s id reads as NotFound, indistinguishable
     // from a genuinely absent row.
-    if !statement_id_in_caller_scope(ctx, id) {
+    if !statement_row_in_scope(rtxn, scope, id) {
         return Err(OpError::NotFound {
             what: "statement",
             detail: format!("{id:?}"),
@@ -341,17 +369,12 @@ pub async fn handle_statement_get(
     }
 
     let (current, returned_via_supersession) = if req.follow_supersession {
-        resolve_supersession_head(&rtxn, id, current)?
+        resolve_supersession_head(rtxn, id, current)?
     } else {
         (current, false)
     };
 
-    let view = project_view(
-        &rtxn,
-        brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space),
-        &mut PredicateQnames::new(),
-        &current,
-    )?;
+    let view = project_view(rtxn, scope, &mut PredicateQnames::new(), &current)?;
     Ok(StatementGetResponse {
         statement: view,
         returned_via_supersession,
@@ -930,12 +953,24 @@ pub async fn handle_statement_history(
     req: StatementHistoryRequest,
     ctx: &OpsContext,
 ) -> Result<StatementHistoryResponseFrame, OpError> {
+    statement_history_in(&tenant_read_txn(ctx)?, caller_scope(ctx), req)
+}
+
+/// STATEMENT_HISTORY answered from `rtxn` for a caller in `scope`: one page
+/// of the anchor's supersession chain. A foreign anchor reads as NotFound.
+///
+/// # Errors
+/// `InvalidRequest` for a limit outside `1..=1000` or a cursor of another
+/// tenant, toggle or chain; `NotFound` for an absent or foreign anchor.
+pub fn statement_history_in(
+    rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
+    req: StatementHistoryRequest,
+) -> Result<StatementHistoryResponseFrame, OpError> {
     if req.limit == 0 || req.limit > LIST_LIMIT_MAX {
         return Err(OpError::InvalidRequest("limit must be in 1..=1000".into()));
     }
     let anchor = StatementId::from(req.anchor_id);
-    let scope =
-        brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
     // Decode the resume point. The cursor binds the `include_tombstoned` toggle,
     // so echoing one back with a different toggle is rejected (`stale_cursor`).
     let resume = decode_history_cursor(&req.cursor, scope, req.include_tombstoned)?;
@@ -943,22 +978,16 @@ pub async fn handle_statement_history(
     let after_version = resume.map(|(_, v)| v);
 
     let (items_storage, chain_root, total, next_cursor) = {
-        let rtxn = ctx
-            .executor
-            .tenant_store()?
-            .read_txn()
-            .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-
         // Tenant wall (unconditional): never surface another tenant's
         // supersession chain via a foreign anchor id.
-        if !statement_id_in_caller_scope(ctx, anchor) {
+        if !statement_row_in_scope(rtxn, scope, anchor) {
             return Err(OpError::NotFound {
                 what: "statement",
                 detail: format!("{anchor:?}"),
             });
         }
 
-        let page = statement_history_page(&rtxn, scope, anchor, after_version, req.limit as usize)
+        let page = statement_history_page(rtxn, scope, anchor, after_version, req.limit as usize)
             .map_err(OpError::from)?;
 
         // A resumed cursor must name the same chain the anchor resolves to — a
@@ -987,7 +1016,7 @@ pub async fn handle_statement_history(
             if !req.include_tombstoned && s.tombstoned {
                 continue;
             }
-            items.push(project_view(&rtxn, scope, &mut qnames, s)?);
+            items.push(project_view(rtxn, scope, &mut qnames, s)?);
         }
         let next = match (page.has_more, page.last_version) {
             (true, Some(v)) => {
@@ -1070,15 +1099,28 @@ pub async fn handle_statement_list(
     req: StatementListRequest,
     ctx: &OpsContext,
 ) -> Result<StatementListResponseFrame, OpError> {
+    statement_list_in(&tenant_read_txn(ctx)?, caller_scope(ctx), req)
+}
+
+/// STATEMENT_LIST answered from `rtxn` for a caller in `scope`: one page of
+/// the scope's statements matching the request's filters.
+///
+/// # Errors
+/// `InvalidRequest` for a limit outside `1..=1000`, a malformed predicate or a
+/// cursor of another tenant or filter set; `PredicateNotInSchema` for an
+/// unknown predicate under an active schema.
+pub fn statement_list_in(
+    rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::RowScope,
+    req: StatementListRequest,
+) -> Result<StatementListResponseFrame, OpError> {
     if req.limit == 0 || req.limit > LIST_LIMIT_MAX {
         return Err(OpError::InvalidRequest("limit must be in 1..=1000".into()));
     }
-    let scope =
-        brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
     let filter_sig = statement_list_filter_signature(&req);
     let resume_after = decode_statement_cursor(&req.cursor, scope, &filter_sig)?;
     // The predicate filter resolves in the scope the caller reads in.
-    let caller_space: [u8; 16] = ctx.executor.caller_space.into();
+    let caller_space = scope.space_id_bytes;
     // Wire filter byte: `0` = no filter; any non-zero byte is the
     // `brain_core` kind byte + 1 (so `1=Fact … 6=Directive`, `7+ = Custom`).
     let kind = match req.kind {
@@ -1092,12 +1134,6 @@ pub async fn handle_statement_list(
     };
 
     let (items_storage, count, next_cursor) = {
-        let rtxn = ctx
-            .executor
-            .tenant_store()?
-            .read_txn()
-            .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-
         // Resolve optional predicate qname → PredicateId.
         //
         // Schemaless mode: an unknown qname must not be an error —
@@ -1109,9 +1145,9 @@ pub async fn handle_statement_list(
         } else {
             validate_predicate_qname(&req.predicate)?;
             let (ns, name) = split_qname(&req.predicate)?;
-            let active_version = schema_active(&rtxn, DeclScope::space(ns, caller_space))
+            let active_version = schema_active(rtxn, DeclScope::space(ns, caller_space))
                 .map_err(|e| OpError::Internal(format!("schema_active: {e}")))?;
-            match predicate_lookup_by_qname(&rtxn, DeclScope::space(ns, caller_space), name)
+            match predicate_lookup_by_qname(rtxn, DeclScope::space(ns, caller_space), name)
                 .map_err(OpError::from)?
             {
                 Some(p) => Some(p.id),
@@ -1201,7 +1237,7 @@ pub async fn handle_statement_list(
                     }
                 };
                 let cell_page = crate::resolution::cell_page(
-                    &rtxn,
+                    rtxn,
                     scope,
                     cell,
                     req.only_current,
@@ -1236,7 +1272,7 @@ pub async fn handle_statement_list(
             // and applying every predicate in the walk.
             None => {
                 let page = statement_list_page(
-                    &rtxn,
+                    rtxn,
                     scope,
                     &filter,
                     &extra,
@@ -1251,7 +1287,7 @@ pub async fn handle_statement_list(
         let mut qnames = PredicateQnames::new();
         let mut out = Vec::with_capacity(page_rows.len());
         for s in &page_rows {
-            out.push(project_view(&rtxn, scope, &mut qnames, s)?);
+            out.push(project_view(rtxn, scope, &mut qnames, s)?);
         }
         let count = out.len() as u32;
         let next_cursor = match (has_more, last) {
@@ -1331,7 +1367,13 @@ fn validate_predicate_qname(q: &str) -> Result<(), OpError> {
     Ok(())
 }
 
-fn validate_statement_create_request(req: &StatementCreateRequest) -> Result<(), OpError> {
+/// The request checks every STATEMENT_CREATE passes, whichever store it writes to: a
+/// `namespace:name` predicate within `QNAME_MAX_BYTES`, a confidence in `[0, 1]`, and a text or
+/// blob value within `STATEMENT_VALUE_MAX_BYTES`.
+///
+/// # Errors
+/// `InvalidRequest` naming the first check the request fails.
+pub fn validate_statement_create_request(req: &StatementCreateRequest) -> Result<(), OpError> {
     validate_predicate_qname(&req.predicate)?;
     if req.confidence.is_nan() || !(0.0..=1.0).contains(&req.confidence) {
         return Err(OpError::InvalidRequest(
@@ -1517,11 +1559,7 @@ fn build_statement_from_create(
         // below; conflating the two would mis-pin a later supersede's
         // `old.valid_to = new.extracted_at` to a historical date.
         now,
-        if req.schema_version == 0 {
-            1
-        } else {
-            req.schema_version
-        },
+        brain_metadata::statement::statement_schema_version(req.schema_version),
     );
     // Object-time validity bounds, distinct from `extracted_at` (record
     // time). Events are point-in-time and carry neither (rejected above),
@@ -1961,6 +1999,43 @@ mod build_statement_tests {
             panic!("an over-cap value must name the offending field");
         };
         assert_eq!(field, "statement text value");
+    }
+
+    #[test]
+    fn oversize_blob_is_invalid_and_values_at_the_cap_pass() {
+        let cap = super::STATEMENT_VALUE_MAX_BYTES;
+        let mut r = req(StatementKindWire::Fact);
+        r.object = StatementObjectWire::Value(StatementValueWire::Blob(vec![0; cap + 1]));
+        let err = validate_statement_create_request(&r).expect_err("over-cap blob must be refused");
+        let crate::error::OpError::InvalidField { field, .. } = err else {
+            panic!("an over-cap blob must name the offending field");
+        };
+        assert_eq!(field, "statement blob value");
+
+        r.object = StatementObjectWire::Value(StatementValueWire::Blob(vec![0; cap]));
+        validate_statement_create_request(&r).expect("a blob at the cap is accepted");
+        r.object = StatementObjectWire::Value(StatementValueWire::Text("x".repeat(cap)));
+        validate_statement_create_request(&r).expect("text at the cap is accepted");
+    }
+
+    #[test]
+    fn requested_schema_version_is_stored_and_zero_is_one() {
+        let build = |schema_version: u32| {
+            let mut r = req(StatementKindWire::Fact);
+            r.schema_version = schema_version;
+            build_statement_from_create(
+                &r,
+                PredicateId::from(1),
+                NOW,
+                StatementKind::Fact,
+                brain_core::TrustTier::Asserted,
+                brain_core::WriterChannel::first_party(1),
+            )
+            .expect("build statement")
+            .schema_version
+        };
+        assert_eq!(build(5), 5);
+        assert_eq!(build(0), 1);
     }
 
     #[test]
@@ -2508,6 +2583,7 @@ mod supersession_walk_tests {
 
 #[cfg(test)]
 mod auto_supersede_question_bridge_tests {
+    use crate::question_bridge::RetireQuestionPoints;
     use crate::write::{EvidenceRefPhase, Phase, PhaseAck, Write, WriteId};
     use crate::writer::RealWriterHandle;
     use brain_core::{
@@ -2559,7 +2635,7 @@ mod auto_supersede_question_bridge_tests {
         // path never reads, and `statement_create` then refuses for want of a
         // registered subject.
         let metadata = writer
-            .store_for(brain_core::NamespaceId::SYSTEM)
+            .store_for_tests(brain_core::NamespaceId::SYSTEM)
             .expect("caller namespace store must open");
         let _ = &metadata;
         Fixture {

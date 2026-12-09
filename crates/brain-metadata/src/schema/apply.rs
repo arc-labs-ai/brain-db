@@ -8,12 +8,9 @@
 use std::collections::HashSet;
 
 use brain_core::StatementKind;
-use brain_core::{
-    Cardinality, EntityTypeId, ExtractorKind, KindCardinality, PredicateId, TemporalModel,
-};
+use brain_core::{Cardinality, EntityTypeId, KindCardinality, PredicateId, TemporalModel};
 use brain_protocol::schema::{
-    CardinalityAst, ExtractorKindAst, ObjectTypeDecl, SchemaItem, StatementKindAst,
-    SubjectTypeDecl, ValidatedSchema,
+    CardinalityAst, ObjectTypeDecl, SchemaItem, StatementKindAst, SubjectTypeDecl, ValidatedSchema,
 };
 use redb::{ReadableTable, WriteTransaction};
 
@@ -28,6 +25,7 @@ use crate::extractor::ops::{extractor_intern, ExtractorOpError};
 use crate::relation::types::{
     relation_type_intern, RelationTypeOpError, RelationTypeRedeclaration,
 };
+use crate::schema_extractor_kind::extractor_kind;
 use crate::tables::predicate::{PredicateDefinition, PREDICATES_TABLE};
 use crate::tables::scope::{DeclScope, TypeScope};
 use crate::tables::statement::{statement_flags, StatementMetadata, STATEMENTS_TABLE};
@@ -240,7 +238,7 @@ pub fn apply_schema_definitions(
                 relation_type_set_hierarchy(wtxn, rt_id, map_hierarchy_tier(r.hierarchy))?;
             }
             SchemaItem::Extractor(e) => {
-                let kind = map_extractor_kind(e.kind);
+                let kind = extractor_kind(e.kind);
                 let blob = serde_json::to_vec(e)
                     .map_err(|err| SchemaApplyError::ExtractorEncode(err.to_string()))?;
                 extractor_intern(
@@ -428,14 +426,6 @@ fn map_cardinality(c: CardinalityAst) -> Cardinality {
         CardinalityAst::OneToMany => Cardinality::OneToMany,
         CardinalityAst::ManyToOne => Cardinality::ManyToOne,
         CardinalityAst::ManyToMany => Cardinality::ManyToMany,
-    }
-}
-
-pub(crate) fn map_extractor_kind(k: ExtractorKindAst) -> ExtractorKind {
-    match k {
-        ExtractorKindAst::Pattern => ExtractorKind::Pattern,
-        ExtractorKindAst::Classifier => ExtractorKind::Classifier,
-        ExtractorKindAst::Llm => ExtractorKind::Llm,
     }
 }
 

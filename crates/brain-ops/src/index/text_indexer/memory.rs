@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 use brain_core::{MemoryId, MemoryKind, SpaceId};
 use brain_index::{schema_payload_json, IndexHandle};
 use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_metadata::tables::memory_artifacts::MEMORY_ARTIFACTS_TABLE;
 use brain_metadata::MetadataDb;
 use brain_metadata::TextReader;
 use brain_storage::{record_commit, timed_commit, CommitClass};
@@ -163,7 +162,7 @@ pub async fn reindex_with_questions(
     id: MemoryId,
     questions: Vec<String>,
 ) -> Result<ReindexOutcome, ReindexError> {
-    let document = match read_document(metadata, id, Some(questions))? {
+    let document = match read_document(metadata, id, questions)? {
         Ok(document) => document,
         Err(outcome) => return Ok(outcome),
     };
@@ -173,14 +172,13 @@ pub async fn reindex_with_questions(
     Ok(ReindexOutcome::Dispatched)
 }
 
-/// The memory's document as its records hold it now, with the HyPE questions
-/// persisted in its write-artifact bundle. `None` when the memory has no active
-/// row or no text.
+/// The memory's document as its records hold it now. `None` when the memory
+/// has no active row or no text.
 pub fn memory_document(
     metadata: &MetadataDb,
     id: MemoryId,
 ) -> Result<Option<MemoryTextOp>, ReindexError> {
-    Ok(read_document(metadata, id, None)?
+    Ok(read_document(metadata, id, Vec::new())?
         .ok()
         .map(MemoryDocument::into_op))
 }
@@ -222,13 +220,12 @@ impl MemoryDocument {
     }
 }
 
-/// The memory's document, with `questions` when supplied and otherwise the
-/// questions its write-artifact bundle holds. The outcome names why a memory
-/// has no document.
+/// The memory's document, with `questions` appended to its body. The outcome
+/// names why a memory has no document.
 fn read_document(
     metadata: &MetadataDb,
     id: MemoryId,
-    questions: Option<Vec<String>>,
+    questions: Vec<String>,
 ) -> Result<Result<MemoryDocument, ReindexOutcome>, ReindexError> {
     let rtxn = metadata.read_txn()?;
     let memories = rtxn.open_table(MEMORIES_TABLE)?;
@@ -256,10 +253,6 @@ fn read_document(
     else {
         return Ok(Err(ReindexOutcome::TextMissing));
     };
-    let questions = match questions {
-        Some(questions) => questions,
-        None => persisted_questions(&rtxn, metadata, &meta, &key)?,
-    };
     Ok(Ok(MemoryDocument {
         id,
         text,
@@ -269,35 +262,6 @@ fn read_document(
         created_at_unix_ms: meta.created_at_unix_nanos / 1_000_000,
         session: meta.session_id,
     }))
-}
-
-/// The HyPE questions in the memory's write-artifact bundle; none when it has
-/// no bundle.
-fn persisted_questions(
-    rtxn: &redb::ReadTransaction,
-    metadata: &MetadataDb,
-    meta: &brain_metadata::tables::memory::MemoryMetadata,
-    key: &[u8; 16],
-) -> Result<Vec<String>, ReindexError> {
-    let artifacts = match rtxn.open_table(MEMORY_ARTIFACTS_TABLE) {
-        Ok(table) => table,
-        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
-    let Some(stored) = artifacts.get(key)? else {
-        return Ok(Vec::new());
-    };
-    let bundle = brain_metadata::tables::memory_payload::open_of_row(
-        metadata.subject_keys(),
-        meta,
-        brain_metadata::MemoryPayloadClass::Artifacts,
-        &stored.value(),
-    )
-    .map_err(|e| ReindexError::Payload(e.to_string()))?;
-    Ok(
-        serde_json::from_slice::<brain_protocol::envelope::response::EncodeStageArtifact>(&bundle)
-            .map_or_else(|_| Vec::new(), |artifact| artifact.hype_questions),
-    )
 }
 
 /// Resolved schema fields, looked up once at worker construction
@@ -524,6 +488,7 @@ async fn run_loop(
                 {
                     return;
                 }
+                writers.release_idle();
                 last_commit = Instant::now();
             }
             NextOp::Control(super::IndexerControl::Quiesce { space, ack }) => {

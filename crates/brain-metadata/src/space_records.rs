@@ -6,7 +6,7 @@ use std::num::NonZeroUsize;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use brain_core::NamespaceId;
+use brain_core::{MemoryId, NamespaceId, SpaceId};
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::{
     DiskClass, GenerationFileIdentity, GenerationIoError, NewSpaceRecords, PinnedSpaceGeneration,
@@ -23,6 +23,10 @@ use crate::storage_version::{
     require_existing_space_stamps, SchemaError, SpaceRecordsOwnerStamp,
     SpaceRecordsOwnerStampError, CURRENT_SCHEMA_VERSION, CURRENT_SEALED_FORMAT, SCHEMA_META_TABLE,
     SCHEMA_VERSION_KEY, SEALED_FORMAT_KEY,
+};
+use crate::tables::entity_mention::SubjectDataKeys;
+use crate::tables::lexical_postings::{
+    ensure_lexical_key, insert_terms, LexicalAnalyzerStamp, LexicalPostingsError, TermDigest,
 };
 use crate::tables::space::{space_key, SpaceActivity, SpaceMetadata, SPACES_TABLE};
 use crate::{
@@ -63,6 +67,65 @@ pub enum SpaceRecordsError {
     Schema(#[from] SchemaError),
     #[error(transparent)]
     Metadata(#[from] MetadataDbError),
+}
+
+/// The text analyzer lexical postings are built with: the port brain-metadata
+/// defines and the tokenizer's owner implements.
+pub trait LexicalAnalyzer: Send + Sync {
+    /// The language and tokenizer version the terms are produced under.
+    /// Postings built under one stamp are refused under another.
+    fn stamp(&self) -> LexicalAnalyzerStamp;
+
+    /// Append the analyzed terms of `text` to `out`. Repeats are allowed.
+    fn terms(&self, text: &str, out: &mut Vec<String>);
+}
+
+/// What a committing write needs to keep a generation's lexical postings
+/// current: the analyzer, and the key source that holds the space payload
+/// ring the term key is sealed under.
+#[derive(Clone, Copy)]
+pub struct LexicalIndexing<'a> {
+    analyzer: &'a dyn LexicalAnalyzer,
+    keys: &'a dyn SubjectDataKeys,
+}
+
+impl<'a> LexicalIndexing<'a> {
+    /// Index with `analyzer`, minting or opening the term key through `keys`.
+    #[must_use]
+    pub fn new(analyzer: &'a dyn LexicalAnalyzer, keys: &'a dyn SubjectDataKeys) -> Self {
+        Self { analyzer, keys }
+    }
+
+    /// File `text` under `memory_id` in `wtxn`: the first indexed write of a
+    /// generation mints its term key and stamp, and every later one must
+    /// match that stamp. Filing the same memory again changes nothing.
+    ///
+    /// # Errors
+    /// [`LexicalPostingsError`] when the stamp differs from the analyzer, the
+    /// term key cannot be minted or opened, or redb fails. The caller aborts
+    /// the transaction.
+    pub fn file(
+        &self,
+        wtxn: &WriteTransaction,
+        namespace_id: u32,
+        space_id: SpaceId,
+        memory_id: MemoryId,
+        text: &str,
+    ) -> Result<(), LexicalPostingsError> {
+        let key = ensure_lexical_key(
+            wtxn,
+            Some(self.keys),
+            namespace_id,
+            space_id,
+            &self.analyzer.stamp(),
+        )?;
+        let mut terms = Vec::new();
+        self.analyzer.terms(text, &mut terms);
+        let mut digests: Vec<TermDigest> = terms.iter().map(|t| key.digest(t)).collect();
+        digests.sort_unstable();
+        digests.dedup();
+        insert_terms(wtxn, memory_id, &digests)
+    }
 }
 
 impl MetadataDb {
@@ -343,12 +406,31 @@ pub fn engine_error(error: redb::DatabaseError) -> SpaceRecordsError {
     }
 }
 
+/// The time every space's built-in schema rows carry. A space's records hold
+/// the same built-in schema bytes on every replica, in every space, and after
+/// every rebuild, so the seed time is fixed rather than read from the clock.
+const SPACE_SYSTEM_SCHEMA_SEEDED_AT_UNIX_NANOS: u64 = 0;
+
+/// Write the stamps, every table and the built-in `brain:` schema in one
+/// transaction: a space's records never exist without the built-in types,
+/// predicates and relation types its writes resolve against.
 fn initialize_space_schema(
     db: &Database,
     owner: &SpaceRecordsOwnerStamp,
-) -> Result<(), SchemaError> {
+) -> Result<(), SpaceRecordsError> {
     // New write transactions use Immediate durability in redb 4.1.
-    let txn = db.begin_write()?;
+    let txn = db.begin_write().map_err(SchemaError::from)?;
+    write_space_stamps(&txn, owner)?;
+    crate::system_schema::seed_system_schema_in(&txn, SPACE_SYSTEM_SCHEMA_SEEDED_AT_UNIX_NANOS)
+        .map_err(MetadataDbError::from)?;
+    txn.commit().map_err(SchemaError::from)?;
+    Ok(())
+}
+
+fn write_space_stamps(
+    txn: &WriteTransaction,
+    owner: &SpaceRecordsOwnerStamp,
+) -> Result<(), SchemaError> {
     {
         let mut meta = txn.open_table(SCHEMA_META_TABLE)?;
         meta.insert(SCHEMA_VERSION_KEY, CURRENT_SCHEMA_VERSION)?;
@@ -356,8 +438,7 @@ fn initialize_space_schema(
     }
     txn.open_table(OWNER_TABLE)?
         .insert(OWNER_KEY, owner.to_bytes().as_slice())?;
-    crate::tables::materialize_all_tables(&txn)?;
-    txn.commit()?;
+    crate::tables::materialize_all_tables(txn)?;
     Ok(())
 }
 
@@ -782,6 +863,7 @@ mod space_encode_commit {
                 .unwrap()
                 .is_none());
             assert_eq!(crate::extraction_queue_len(&txn).unwrap(), 0);
+            assert!(crate::link_queue(&txn, 1).unwrap().is_empty());
         }
     }
 
@@ -895,6 +977,7 @@ mod space_encode_commit {
         fingerprints: Vec<([u8; 64], crate::tables::fingerprint::FingerprintEntry)>,
         macs: Vec<([u8; 32], crate::tables::memory_payload::MemoryPayload)>,
         queue: Vec<(MemoryId, u64)>,
+        links: Vec<MemoryId>,
         next_lsn: u64,
         frame: Vec<u8>,
     }
@@ -932,6 +1015,7 @@ mod space_encode_commit {
             })
             .collect();
         let queue = crate::extraction_queue_drain(&txn, 10).unwrap();
+        let links = crate::link_queue(&txn, 10).unwrap();
         let next_lsn = txn
             .open_table(crate::tables::next_lsn::NEXT_LSN_TABLE)
             .unwrap()
@@ -954,6 +1038,7 @@ mod space_encode_commit {
             fingerprints,
             macs,
             queue,
+            links,
             next_lsn,
             frame,
         }
@@ -1282,7 +1367,11 @@ mod space_encode_commit {
         assert_eq!(receipt.request_digest(), &body.request_hash);
         assert_eq!(
             receipt.queued_stages().collect::<Vec<_>>(),
-            [SpaceEncodeStage::Extractor, SpaceEncodeStage::Hype]
+            [
+                SpaceEncodeStage::AutoEdge,
+                SpaceEncodeStage::TemporalEdge,
+                SpaceEncodeStage::Extractor
+            ]
         );
         let segment = {
             let txn = fixture.db.read_txn().unwrap();
@@ -1295,6 +1384,7 @@ mod space_encode_commit {
                 crate::extraction_queue_drain(&txn, 2).unwrap(),
                 [(receipt.memory_id(), CREATED)]
             );
+            assert_eq!(crate::link_queue(&txn, 2).unwrap(), [receipt.memory_id()]);
             let rows = txn.open_table(MEMORIES_TABLE).unwrap();
             let row = rows.get(id.to_be_bytes()).unwrap().unwrap().value();
             assert_eq!(row.encoded_at_lsn, LSN.raw());
@@ -1342,7 +1432,9 @@ mod space_encode_commit {
                 crate::extraction_queue_drain(&txn, 2).unwrap(),
                 [(id, CREATED)]
             );
+            assert_eq!(crate::link_queue(&txn, 2).unwrap(), [id]);
         }
+        assert_eq!(fixture.commit(body.clone()).unwrap(), receipt);
         assert_eq!(fixture.commit(body.clone()).unwrap(), receipt);
         let mut conflicting = body.clone();
         conflicting.request_hash[0] ^= 1;
@@ -1356,6 +1448,7 @@ mod space_encode_commit {
                 crate::extraction_queue_drain(&txn, 2).unwrap(),
                 [(id, CREATED)]
             );
+            assert_eq!(crate::link_queue(&txn, 2).unwrap(), [id]);
         }
         let (_, row) = fixture
             .pin
@@ -1367,18 +1460,24 @@ mod space_encode_commit {
         // A replay after settlement does not recreate the durable work.
         let txn = fixture.db.write_txn().unwrap();
         crate::extraction_queue_remove(&txn, id).unwrap();
+        txn.open_table(redb::TableDefinition::<[u8; 16], u64>::new(
+            "__space_link_queue",
+        ))
+        .unwrap()
+        .remove(id.to_be_bytes())
+        .unwrap();
         txn.commit().unwrap();
         assert_eq!(fixture.commit(body).unwrap(), receipt);
-        assert_eq!(
-            crate::extraction_queue_len(&fixture.db.read_txn().unwrap()).unwrap(),
-            0
-        );
+        let txn = fixture.db.read_txn().unwrap();
+        assert_eq!(crate::extraction_queue_len(&txn).unwrap(), 0);
+        assert!(crate::link_queue(&txn, 2).unwrap().is_empty());
+        drop(txn);
         assert_eq!(fs::read(frame_path).unwrap(), frame);
     }
 
     #[test]
     fn refuses_missing_or_unsupported_effects_before_commit() {
-        use SpaceEncodeStage::{AutoEdge, Extractor, Hype, TemporalEdge};
+        use SpaceEncodeStage::{AutoEdge, Extractor, TemporalEdge};
 
         let fixture = Fixture::new();
         let body = fixture.body();
@@ -1390,8 +1489,10 @@ mod space_encode_commit {
         assert_eq!(original[effects..effects + 2], payload.effects().encoded());
         let invalid_stages: &[&[SpaceEncodeStage]] = &[
             &[],
-            &[Extractor, Hype, AutoEdge],
-            &[Extractor, Hype, TemporalEdge],
+            &[Extractor],
+            &[Extractor, AutoEdge],
+            &[Extractor, TemporalEdge],
+            &[AutoEdge, TemporalEdge],
         ];
         for stages in invalid_stages {
             assert!(matches!(
@@ -1530,6 +1631,9 @@ mod space_encode_commit {
             .unwrap()
             .value();
         assert_eq!(next_lsn, 43);
+        let mut members = [first.memory_id, second.memory_id];
+        members.sort();
+        assert_eq!(crate::link_queue(&txn, 4).unwrap(), members);
         drop(txn);
 
         assert_eq!(
@@ -1537,6 +1641,7 @@ mod space_encode_commit {
             receipts
         );
         let replay = fixture.db.read_txn().unwrap();
+        assert_eq!(crate::link_queue(&replay, 4).unwrap(), members);
         assert_eq!(
             crate::memory_vector_pointer_get(&replay, first.memory_id)
                 .unwrap()
@@ -1772,5 +1877,644 @@ mod space_encode_commit {
             fixture.commit_transaction(Lsn(42), &transaction).unwrap(),
             receipts
         );
+    }
+
+    mod system_schema_seed {
+        use brain_core::EntityType;
+        use redb::{Key, TableHandle, Value};
+
+        use super::*;
+        use crate::entity::types::{entity_type_list_scoped, entity_type_lookup_rtxn};
+        use crate::relation::types::relation_type_lookup_by_qname;
+        use crate::schema::predicate::predicate_lookup_by_qname;
+        use crate::schema::store::schema_active;
+        use crate::system_schema::{seed_system_schema_in, SYSTEM_SCHEMA_NAMESPACE};
+        use crate::tables::{
+            entity_type::{ENTITY_TYPES_BY_SCOPE_TABLE, ENTITY_TYPES_TABLE},
+            extractor::{
+                EXTRACTORS_BY_SCOPE_TABLE, EXTRACTORS_TABLE, EXTRACTOR_ID_HIGH_WATER_TABLE,
+            },
+            id_cursor::{ENTITY_TYPE_ID_CURSOR_TABLE, KIND_BYTE_CURSOR_TABLE},
+            kind::{KINDS_BY_BYTE_TABLE, KINDS_TABLE},
+            predicate::{
+                PREDICATES_BY_SCOPE_TABLE, PREDICATES_TABLE, PREDICATE_ID_HIGH_WATER_TABLE,
+            },
+            relation_type::{
+                RELATION_TYPES_BY_SCOPE_TABLE, RELATION_TYPES_TABLE,
+                RELATION_TYPE_ID_HIGH_WATER_TABLE,
+            },
+            schema_version::{SCHEMA_ACTIVE_VERSIONS_TABLE, SCHEMA_VERSIONS_TABLE},
+        };
+        use crate::{DeclScope, TypeScope};
+
+        const SPACE: [u8; 16] = [7; 16];
+        const BUILT_IN_TYPES: [&str; 6] = [
+            "Person",
+            "Organization",
+            "Project",
+            "Event",
+            "Place",
+            "Concept",
+        ];
+
+        type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+
+        fn rows<K: Key + 'static, V: Value + 'static>(
+            txn: &ReadTransaction,
+            table: TableDefinition<K, V>,
+        ) -> (String, Rows) {
+            let name = table.name().to_owned();
+            let rows = txn
+                .open_table(table)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .map(|row| {
+                    let (key, value) = row.unwrap();
+                    let key = K::as_bytes(&key.value()).as_ref().to_vec();
+                    let value = V::as_bytes(&value.value()).as_ref().to_vec();
+                    (key, value)
+                })
+                .collect();
+            (name, rows)
+        }
+
+        /// Every row the built-in schema writes, as stored bytes.
+        fn schema_rows(db: &MetadataDb) -> Vec<(String, Rows)> {
+            let txn = db.read_txn().unwrap();
+            vec![
+                rows(&txn, SCHEMA_VERSIONS_TABLE),
+                rows(&txn, SCHEMA_ACTIVE_VERSIONS_TABLE),
+                rows(&txn, ENTITY_TYPES_TABLE),
+                rows(&txn, ENTITY_TYPES_BY_SCOPE_TABLE),
+                rows(&txn, ENTITY_TYPE_ID_CURSOR_TABLE),
+                rows(&txn, PREDICATES_TABLE),
+                rows(&txn, PREDICATES_BY_SCOPE_TABLE),
+                rows(&txn, PREDICATE_ID_HIGH_WATER_TABLE),
+                rows(&txn, RELATION_TYPES_TABLE),
+                rows(&txn, RELATION_TYPES_BY_SCOPE_TABLE),
+                rows(&txn, RELATION_TYPE_ID_HIGH_WATER_TABLE),
+                rows(&txn, EXTRACTORS_TABLE),
+                rows(&txn, EXTRACTORS_BY_SCOPE_TABLE),
+                rows(&txn, EXTRACTOR_ID_HIGH_WATER_TABLE),
+                rows(&txn, KINDS_TABLE),
+                rows(&txn, KINDS_BY_BYTE_TABLE),
+                rows(&txn, KIND_BYTE_CURSOR_TABLE),
+            ]
+        }
+
+        /// The built-in schema declares no kinds, so only the kind tables are
+        /// empty after seeding.
+        fn assert_seeded(rows: &[(String, Rows)]) {
+            let empty: Vec<&str> = rows
+                .iter()
+                .filter(|(_, rows)| rows.is_empty())
+                .map(|(name, _)| name.as_str())
+                .collect();
+            assert_eq!(
+                empty,
+                [
+                    KINDS_TABLE.name(),
+                    KINDS_BY_BYTE_TABLE.name(),
+                    KIND_BYTE_CURSOR_TABLE.name()
+                ]
+            );
+        }
+
+        fn type_ids(txn: &ReadTransaction, scope: TypeScope) -> Vec<(u32, String)> {
+            let mut types: Vec<_> = entity_type_list_scoped(txn, scope)
+                .unwrap()
+                .into_iter()
+                .map(|row| (row.entity_type_id, row.name))
+                .collect();
+            types.sort();
+            types
+        }
+
+        #[test]
+        fn a_created_space_lists_and_resolves_the_built_in_schema() {
+            let fixture = Fixture::new();
+            let txn = fixture.db.read_txn().unwrap();
+            let scope = TypeScope::space(NAMESPACE.raw(), SPACE);
+
+            let listed = type_ids(&txn, scope);
+            for name in BUILT_IN_TYPES {
+                assert!(
+                    listed.iter().any(|(_, listed)| listed == name),
+                    "{name} is missing from {listed:?}"
+                );
+            }
+            // The space resolves the same ids a namespace store seeds.
+            let control_dir = tempfile::tempdir().unwrap();
+            let control = MetadataDb::open(control_dir.path().join("metadata.redb")).unwrap();
+            let control_txn = control.read_txn().unwrap();
+            assert_eq!(
+                listed,
+                type_ids(&control_txn, TypeScope::base(NAMESPACE.raw()))
+            );
+
+            let by_id = |id: u32| {
+                listed
+                    .iter()
+                    .find(|(t, _)| *t == id)
+                    .map(|(_, n)| n.as_str())
+            };
+            assert_eq!(
+                by_id(EntityType::PERSON_ID.raw()),
+                Some(EntityType::PERSON_NAME)
+            );
+            assert_eq!(by_id(6), Some("Concept"));
+            let by_name = |name: &str| {
+                entity_type_lookup_rtxn(&txn, scope, name)
+                    .unwrap()
+                    .map(|row| (row.entity_type_id, row.namespace_id))
+            };
+            assert_eq!(
+                by_name("Person"),
+                Some((EntityType::PERSON_ID.raw(), NamespaceId::SYSTEM.raw()))
+            );
+            assert_eq!(by_name("Concept"), Some((6, NamespaceId::SYSTEM.raw())));
+
+            let brain = DeclScope::space(SYSTEM_SCHEMA_NAMESPACE, SPACE);
+            assert_eq!(schema_active(&txn, brain).unwrap(), Some(1));
+            assert!(predicate_lookup_by_qname(&txn, brain, "behavior_tone")
+                .unwrap()
+                .is_some());
+            assert!(relation_type_lookup_by_qname(&txn, brain, "related_to")
+                .unwrap()
+                .is_some());
+        }
+
+        #[test]
+        fn seeding_a_seeded_space_again_changes_nothing() {
+            let fixture = Fixture::new();
+            let before = schema_rows(&fixture.db);
+            assert_seeded(&before);
+
+            let txn = fixture.db.write_txn().unwrap();
+            seed_system_schema_in(&txn, SPACE_SYSTEM_SCHEMA_SEEDED_AT_UNIX_NANOS).unwrap();
+            txn.commit().unwrap();
+            assert_eq!(schema_rows(&fixture.db), before);
+
+            let fixture = fixture.reopen();
+            assert_eq!(schema_rows(&fixture.db), before);
+        }
+
+        #[test]
+        fn independently_created_spaces_hold_byte_identical_schema_rows() {
+            let first = Fixture::new();
+            let second = Fixture::new();
+            let rows = schema_rows(&first.db);
+            assert_seeded(&rows);
+            assert_eq!(schema_rows(&second.db), rows);
+        }
+    }
+
+    /// Every (term digest, memory) postings pair, then every (memory, term
+    /// digest) forward pair.
+    type PostingsSnapshot = (Vec<([u8; 32], [u8; 16])>, Vec<([u8; 16], [u8; 32])>);
+
+    struct WordAnalyzer {
+        version: u32,
+    }
+
+    impl LexicalAnalyzer for WordAnalyzer {
+        fn stamp(&self) -> LexicalAnalyzerStamp {
+            LexicalAnalyzerStamp::new("test", self.version)
+        }
+
+        fn terms(&self, text: &str, out: &mut Vec<String>) {
+            out.extend(text.split_whitespace().map(str::to_lowercase));
+        }
+    }
+
+    impl Fixture {
+        fn commit_indexed_transaction(
+            &self,
+            lsn: Lsn,
+            transaction: &SpaceTransactionPayload,
+            analyzer: &WordAnalyzer,
+        ) -> Result<Vec<crate::SpaceEncodeReceipt>, MetadataSinkError> {
+            let keys = self.db.subject_keys().unwrap();
+            let lexical = LexicalIndexing::new(analyzer, keys);
+            self.pin.commit_space_transaction_indexed(
+                &self.db,
+                NAMESPACE,
+                self.active,
+                lsn,
+                transaction,
+                keys,
+                Some(&lexical),
+            )
+        }
+
+        fn encode_group(&self, txn_byte: u8, bodies: &[EncodePayload]) -> SpaceTransactionPayload {
+            let identity = self.pin.identity();
+            SpaceTransactionPayload::new(
+                identity,
+                TxnId(uuid::Uuid::from_bytes([txn_byte; 16])),
+                bodies
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| {
+                        SpaceEncodePayload::new(
+                            identity,
+                            RequestId::from([txn_byte.wrapping_add(i as u8 + 1); 16]),
+                            b.clone(),
+                        )
+                        .unwrap()
+                    })
+                    .collect(),
+            )
+            .unwrap()
+        }
+
+        fn forget_group(
+            &self,
+            txn_byte: u8,
+            id: MemoryId,
+            mode: ForgetMode,
+        ) -> SpaceTransactionPayload {
+            let identity = self.pin.identity();
+            SpaceTransactionPayload::new_group(
+                identity,
+                TxnId(uuid::Uuid::from_bytes([txn_byte; 16])),
+                987_654,
+                vec![SpaceTransactionOperation::forget(
+                    ForgetPayload {
+                        memory_id: id,
+                        request_id: RequestId::from([txn_byte.wrapping_add(1); 16]),
+                        space_id: identity.space(),
+                        namespace_id: NAMESPACE,
+                        mode,
+                        reason: ForgetReason::ClientRequest,
+                    },
+                    [0xB1; 32],
+                    977,
+                )
+                .unwrap()],
+            )
+            .unwrap()
+        }
+
+        /// Every (term digest, memory) pair in the postings table, and every
+        /// (memory, term digest) pair in the forward table.
+        fn postings_snapshot(&self) -> PostingsSnapshot {
+            use redb::ReadableMultimapTable;
+            let txn = self.db.read_txn().unwrap();
+            let mut postings = Vec::new();
+            let mut forward = Vec::new();
+            if let Ok(t) =
+                txn.open_multimap_table(crate::tables::lexical_postings::LEXICAL_POSTINGS_TABLE)
+            {
+                for entry in t.iter().unwrap() {
+                    let (k, values) = entry.unwrap();
+                    for v in values {
+                        postings.push((k.value(), v.unwrap().value()));
+                    }
+                }
+            }
+            if let Ok(t) =
+                txn.open_multimap_table(crate::tables::lexical_postings::LEXICAL_FORWARD_TABLE)
+            {
+                for entry in t.iter().unwrap() {
+                    let (k, values) = entry.unwrap();
+                    for v in values {
+                        forward.push((k.value(), v.unwrap().value()));
+                    }
+                }
+            }
+            (postings, forward)
+        }
+
+        fn memories_for(&self, term: &str, analyzer: &WordAnalyzer) -> Vec<MemoryId> {
+            let txn = self.db.read_txn().unwrap();
+            let key = crate::lexical_key(
+                &txn,
+                self.db.subject_keys(),
+                NAMESPACE.raw(),
+                self.pin.identity().space(),
+                &analyzer.stamp(),
+            )
+            .unwrap();
+            crate::PostingsReader::open(&txn)
+                .unwrap()
+                .memories(&key.digest(term))
+                .unwrap()
+                .map(|m| m.unwrap())
+                .collect()
+        }
+    }
+
+    #[test]
+    fn postings_encode_inserts_and_replay_is_a_noop() {
+        let fixture = Fixture::new();
+        let analyzer = WordAnalyzer { version: 1 };
+        let a = fixture.body_at(0, 81, "Alpha beta alpha");
+        let b = fixture.body_at(1, 82, "beta gamma");
+        let group = fixture.encode_group(90, &[a.clone(), b.clone()]);
+        let receipts = fixture
+            .commit_indexed_transaction(Lsn(50), &group, &analyzer)
+            .unwrap();
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(fixture.memories_for("alpha", &analyzer), vec![a.memory_id]);
+        assert_eq!(
+            fixture.memories_for("beta", &analyzer),
+            vec![a.memory_id, b.memory_id]
+        );
+        assert_eq!(fixture.memories_for("gamma", &analyzer), vec![b.memory_id]);
+        let (postings, forward) = fixture.postings_snapshot();
+        assert_eq!(postings.len(), 4, "alpha, beta, beta, gamma");
+        assert_eq!(forward.len(), 4);
+        let txn = fixture.db.read_txn().unwrap();
+        crate::verify_lexical_stamp(&txn, &analyzer.stamp()).unwrap();
+    }
+
+    #[test]
+    fn postings_replay_matches_live() {
+        let fixture = Fixture::new();
+        let analyzer = WordAnalyzer { version: 1 };
+        let a = fixture.body_at(0, 83, "one two three");
+        let group = fixture.encode_group(91, &[a]);
+        fixture
+            .commit_indexed_transaction(Lsn(51), &group, &analyzer)
+            .unwrap();
+        let live = fixture.postings_snapshot();
+        fixture
+            .commit_indexed_transaction(Lsn(51), &group, &analyzer)
+            .unwrap();
+        assert_eq!(fixture.postings_snapshot(), live);
+        let fixture = fixture.reopen();
+        assert_eq!(fixture.postings_snapshot(), live);
+    }
+
+    #[test]
+    fn postings_single_encode_indexed_then_repeat_is_a_noop() {
+        let fixture = Fixture::new();
+        let analyzer = WordAnalyzer { version: 1 };
+        let body = fixture.body_at(0, 84, "solo term");
+        let record =
+            SpaceEncodePayload::new(fixture.pin.identity(), request(), body.clone()).unwrap();
+        let keys = fixture.db.subject_keys().unwrap();
+        let lexical = LexicalIndexing::new(&analyzer, keys);
+        for _ in 0..2 {
+            fixture
+                .pin
+                .commit_space_encode_indexed(
+                    &fixture.db,
+                    NAMESPACE,
+                    fixture.active,
+                    LSN,
+                    &record,
+                    keys,
+                    Some(&lexical),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            fixture.memories_for("solo", &analyzer),
+            vec![body.memory_id]
+        );
+        assert_eq!(fixture.postings_snapshot().0.len(), 2);
+    }
+
+    #[test]
+    fn postings_forget_without_keys_removes_entries() {
+        for mode in [ForgetMode::Soft, ForgetMode::Hard] {
+            let fixture = Fixture::new();
+            let analyzer = WordAnalyzer { version: 1 };
+            let a = fixture.body_at(0, 85, "keep shared");
+            let b = fixture.body_at(1, 86, "drop shared");
+            let group = fixture.encode_group(92, &[a.clone(), b.clone()]);
+            fixture
+                .commit_indexed_transaction(Lsn(52), &group, &analyzer)
+                .unwrap();
+            let forget = fixture.forget_group(94, b.memory_id, mode);
+            fixture
+                .pin
+                .commit_space_transaction_without_keys(
+                    &fixture.db,
+                    NAMESPACE,
+                    fixture.active,
+                    Lsn(53),
+                    &forget,
+                )
+                .unwrap();
+            assert_eq!(fixture.memories_for("shared", &analyzer), vec![a.memory_id]);
+            assert!(fixture.memories_for("drop", &analyzer).is_empty());
+            assert_eq!(fixture.memories_for("keep", &analyzer), vec![a.memory_id]);
+            let (postings, forward) = fixture.postings_snapshot();
+            assert_eq!(postings.len(), 2);
+            assert_eq!(forward.len(), 2);
+            assert!(forward.iter().all(|(m, _)| *m == a.memory_id.to_be_bytes()));
+        }
+    }
+
+    #[test]
+    fn postings_stamp_mismatch_refuses_and_writes_nothing() {
+        let fixture = Fixture::new();
+        let first = fixture.body_at(0, 87, "first");
+        fixture
+            .commit_indexed_transaction(
+                Lsn(54),
+                &fixture.encode_group(95, &[first]),
+                &WordAnalyzer { version: 1 },
+            )
+            .unwrap();
+        let before = fixture.postings_snapshot();
+        let second = fixture.body_at(1, 88, "second");
+        let group = fixture.encode_group(96, std::slice::from_ref(&second));
+        let error = fixture
+            .commit_indexed_transaction(Lsn(55), &group, &WordAnalyzer { version: 2 })
+            .unwrap_err();
+        assert!(
+            matches!(error, MetadataSinkError::Corruption(_)),
+            "{error:?}"
+        );
+        assert_eq!(fixture.postings_snapshot(), before);
+        let txn = fixture.db.read_txn().unwrap();
+        assert!(txn
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(second.memory_id.to_be_bytes())
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn postings_absent_indexing_leaves_no_stamp() {
+        let fixture = Fixture::new();
+        let a = fixture.body_at(0, 89, "unindexed text");
+        fixture
+            .commit_transaction(Lsn(56), &fixture.encode_group(97, &[a]))
+            .unwrap();
+        assert!(fixture.postings_snapshot().0.is_empty());
+        let txn = fixture.db.read_txn().unwrap();
+        assert_eq!(
+            crate::verify_lexical_stamp(&txn, &WordAnalyzer { version: 1 }.stamp()),
+            Err(LexicalPostingsError::StampAbsent)
+        );
+    }
+
+    /// Memory ids by session, each list in memory-id order.
+    type SessionView = std::collections::BTreeMap<u64, Vec<MemoryId>>;
+
+    impl Fixture {
+        fn restore_group(&self, txn_byte: u8, id: MemoryId) -> SpaceTransactionPayload {
+            let identity = self.pin.identity();
+            SpaceTransactionPayload::new_group(
+                identity,
+                TxnId(uuid::Uuid::from_bytes([txn_byte; 16])),
+                987_700,
+                vec![SpaceTransactionOperation::restore(
+                    brain_storage::wal::payload::RestorePayload {
+                        memory_id: id,
+                        request_id: RequestId::from([txn_byte.wrapping_add(1); 16]),
+                        space_id: identity.space(),
+                        namespace_id: NAMESPACE,
+                    },
+                    [0xB2; 32],
+                    978,
+                )
+                .unwrap()],
+            )
+            .unwrap()
+        }
+    }
+
+    /// One generation's log records in order, and the index each must leave.
+    struct SessionScript {
+        records: Vec<(Lsn, SessionRecord)>,
+        expected: Vec<SessionView>,
+    }
+
+    enum SessionRecord {
+        Transaction(SpaceTransactionPayload),
+        Encode(EncodePayload),
+    }
+
+    impl Fixture {
+        fn session_script(&self) -> SessionScript {
+            let mut other_session = self.body_at(2, 103, "c");
+            other_session.session_id = SessionId(5);
+            let bodies = [
+                self.body_at(0, 101, "a"),
+                self.body_at(1, 102, "b"),
+                other_session,
+            ];
+            let single = self.body_at(3, 104, "d");
+            let [a, b, c] = bodies.each_ref().map(|body| body.memory_id);
+            let d = single.memory_id;
+            let transaction = SessionRecord::Transaction;
+            let records = vec![
+                (Lsn(60), transaction(self.encode_group(110, &bodies))),
+                (
+                    Lsn(61),
+                    transaction(self.forget_group(112, b, ForgetMode::Soft)),
+                ),
+                (
+                    Lsn(62),
+                    transaction(self.forget_group(114, c, ForgetMode::Hard)),
+                ),
+                (Lsn(63), transaction(self.restore_group(116, b))),
+                (Lsn(64), transaction(self.restore_group(118, c))),
+                (
+                    Lsn(65),
+                    transaction(self.forget_group(120, a, ForgetMode::Soft)),
+                ),
+                (LSN, SessionRecord::Encode(single)),
+            ];
+            let view = |sessions: &[(u64, &[MemoryId])]| -> SessionView {
+                sessions
+                    .iter()
+                    .map(|(session, ids)| (*session, ids.to_vec()))
+                    .collect()
+            };
+            let expected = vec![
+                view(&[(3, &[a, b]), (5, &[c])]),
+                view(&[(3, &[a]), (5, &[c])]),
+                view(&[(3, &[a])]),
+                view(&[(3, &[a, b])]),
+                view(&[(3, &[a, b])]),
+                view(&[(3, &[b])]),
+                view(&[(3, &[b, d])]),
+            ];
+            SessionScript { records, expected }
+        }
+
+        fn apply(&self, (lsn, record): &(Lsn, SessionRecord)) {
+            match record {
+                SessionRecord::Transaction(transaction) => {
+                    self.commit_transaction(*lsn, transaction).unwrap();
+                }
+                SessionRecord::Encode(body) => {
+                    assert_eq!(*lsn, LSN);
+                    self.commit(body.clone()).unwrap();
+                }
+            }
+        }
+
+        /// The session index as `first_n` reads it, and the active rows it
+        /// must equal, over every session any row names.
+        fn session_views(&self) -> (SessionView, SessionView) {
+            let txn = self.db.write_txn().unwrap();
+            let mut active = SessionView::new();
+            let mut sessions = std::collections::BTreeSet::new();
+            for entry in txn.open_table(MEMORIES_TABLE).unwrap().iter().unwrap() {
+                let (key, row) = entry.unwrap();
+                let row = row.value();
+                sessions.insert(row.session_id);
+                if row.is_active() {
+                    active
+                        .entry(row.session_id)
+                        .or_default()
+                        .push(MemoryId::from_be_bytes(key.value()));
+                }
+            }
+            let mut indexed = SessionView::new();
+            for session in sessions {
+                let ids =
+                    crate::session_memories_first_n(&txn, SessionId(session), usize::MAX).unwrap();
+                if !ids.is_empty() {
+                    indexed.insert(session, ids);
+                }
+            }
+            (indexed, active)
+        }
+
+        fn assert_session_index(&self, expected: &SessionView) {
+            let (indexed, active) = self.session_views();
+            assert_eq!(indexed, active, "the index equals the active memories");
+            assert_eq!(&indexed, expected);
+        }
+    }
+
+    #[test]
+    fn session_index_follows_encode_forget_and_restore() {
+        let live = Fixture::new();
+        let script = live.session_script();
+        for (record, expected) in script.records.iter().zip(&script.expected) {
+            live.apply(record);
+            live.assert_session_index(expected);
+        }
+        let end = script.expected.last().unwrap();
+        let live = live.reopen();
+        live.assert_session_index(end);
+    }
+
+    #[test]
+    fn session_index_replay_from_any_durable_prefix_matches_live() {
+        let records = Fixture::new().session_script().records.len();
+        for durable in 0..=records {
+            let fixture = Fixture::new();
+            let script = fixture.session_script();
+            for record in &script.records[..durable] {
+                fixture.apply(record);
+            }
+            for record in &script.records {
+                fixture.apply(record);
+            }
+            fixture.assert_session_index(script.expected.last().unwrap());
+        }
     }
 }

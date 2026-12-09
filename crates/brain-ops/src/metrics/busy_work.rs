@@ -9,7 +9,7 @@ use brain_telemetry::{Counter, PollSink, PollTimer};
 use super::refusals::{RefusalOp, REFUSAL_OP_LABELS};
 
 /// Number of worker labels supplied in dense worker-index order.
-pub const BUSY_WORKER_COUNT: usize = 32;
+pub const BUSY_WORKER_COUNT: usize = 34;
 const WORK_COUNT: usize = REFUSAL_OP_LABELS.len() + BUSY_WORKER_COUNT;
 
 /// A worker index validated against the fixed label table.

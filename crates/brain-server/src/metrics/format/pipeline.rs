@@ -6,7 +6,80 @@ use brain_ops::metrics::{
 use brain_telemetry::prometheus::{Exposition, Family, Kind};
 
 use crate::connection::ConnectionMetrics;
-use crate::shard::ShardHandle;
+use crate::shard::{RegistrySample, ShardHandle};
+use tracing::warn;
+
+const SPACE_SLOTS: Family = Family {
+    name: "brain_space_slots",
+    help: "Space registry slots by state.",
+    kind: Kind::Gauge,
+};
+
+const SPACE_RESIDENT_RESERVED_BYTES: Family = Family {
+    name: "brain_space_resident_reserved_bytes",
+    help: "Bytes the space residency ledger holds for resident and draining spaces.",
+    kind: Kind::Gauge,
+};
+
+const SPACE_WRITE_QUEUE_DEPTH_MAX: Family = Family {
+    name: "brain_space_write_queue_depth_max",
+    help: "Admitted, unanswered jobs on the shard's deepest space write lane.",
+    kind: Kind::Gauge,
+};
+
+const SPACE_COLD_OPENS_TOTAL: Family = Family {
+    name: "brain_space_cold_opens_total",
+    help: "Spaces opened from cold into the registry.",
+    kind: Kind::Counter,
+};
+
+const SPACE_EVICTIONS_TOTAL: Family = Family {
+    name: "brain_space_evictions_total",
+    help: "Idle spaces evicted from the registry to make room.",
+    kind: Kind::Counter,
+};
+
+const SPACE_SLOT_FAULTS_TOTAL: Family = Family {
+    name: "brain_space_slot_faults_total",
+    help: "Space slots faulted until restart replays them.",
+    kind: Kind::Counter,
+};
+
+const SPACE_WRITE_BACKPRESSURE_TOTAL: Family = Family {
+    name: "brain_space_write_backpressure_total",
+    help: "Space operations refused with backpressure, by cause.",
+    kind: Kind::Counter,
+};
+
+const SPACE_RETIREMENTS_TOTAL: Family = Family {
+    name: "brain_space_retirements_total",
+    help: "Space retirements by SPACE_DELETE, by how they ended.",
+    kind: Kind::Counter,
+};
+
+const SPACE_WRITE_WAIT_SECONDS: Family = Family {
+    name: "brain_space_write_wait_seconds",
+    help: "Seconds a space write lane job waited between admission and its start.",
+    kind: Kind::Histogram,
+};
+
+const SPACE_WRITE_SERVICE_SECONDS: Family = Family {
+    name: "brain_space_write_service_seconds",
+    help: "Seconds a space write lane job ran, from its start to its answer.",
+    kind: Kind::Histogram,
+};
+
+const SPACE_WRITE_APPEND_SECONDS: Family = Family {
+    name: "brain_space_write_append_seconds",
+    help: "Seconds of one space write lane WAL append, fsync included.",
+    kind: Kind::Histogram,
+};
+
+const SPACE_RETIRE_SECONDS: Family = Family {
+    name: "brain_space_retire_seconds",
+    help: "Seconds from a SPACE_DELETE's durable record to its space leaving the registry.",
+    kind: Kind::Histogram,
+};
 
 const RETRIEVER_INVOCATIONS_TOTAL: Family = Family {
     name: "brain_retriever_invocations_total",
@@ -541,6 +614,140 @@ pub fn emit_read_degrade_metrics(out: &mut Exposition) {
             &READ_DEGRADED_ROWS_TOTAL,
             &[("reason", reason)],
             snap.rows_total[idx],
+        );
+    }
+}
+
+/// Per-shard space registry families: slots by state, the residency
+/// ledger's reserved bytes, the deepest write lane, the registry's counters
+/// and its lane and retirement timings. Labels are `shard` plus a bounded
+/// enum (`state`, `cause`, `outcome`); no series names a space.
+///
+/// A shard that does not answer emits no rows rather than zeros.
+pub async fn emit_space_registry_metrics(out: &mut Exposition, shards: &[ShardHandle]) {
+    let mut samples = Vec::with_capacity(shards.len());
+    for shard in shards {
+        let shard_id = shard.shard_id();
+        match shard.space_registry_sample().await {
+            Ok(sample) => samples.push((shard_id.to_string(), sample)),
+            Err(e) => warn!(shard_id, error = %e, "space_registry_sample failed"),
+        }
+    }
+    render_space_registry_metrics(out, &samples);
+}
+
+fn render_space_registry_metrics(out: &mut Exposition, samples: &[(String, RegistrySample)]) {
+    out.family(&SPACE_SLOTS);
+    for (shard, sample) in samples {
+        for (state, count) in sample.slots() {
+            out.gauge_u64(
+                &SPACE_SLOTS,
+                &[("shard", shard.as_str()), ("state", state)],
+                count,
+            );
+        }
+    }
+
+    out.family(&SPACE_RESIDENT_RESERVED_BYTES);
+    for (shard, sample) in samples {
+        out.gauge_u64(
+            &SPACE_RESIDENT_RESERVED_BYTES,
+            &[("shard", shard.as_str())],
+            sample.reserved_bytes(),
+        );
+    }
+
+    out.family(&SPACE_WRITE_QUEUE_DEPTH_MAX);
+    for (shard, sample) in samples {
+        out.gauge_u64(
+            &SPACE_WRITE_QUEUE_DEPTH_MAX,
+            &[("shard", shard.as_str())],
+            sample.max_lane_depth(),
+        );
+    }
+
+    out.family(&SPACE_COLD_OPENS_TOTAL);
+    for (shard, sample) in samples {
+        out.counter(
+            &SPACE_COLD_OPENS_TOTAL,
+            &[("shard", shard.as_str())],
+            sample.cold_opens(),
+        );
+    }
+
+    out.family(&SPACE_EVICTIONS_TOTAL);
+    for (shard, sample) in samples {
+        out.counter(
+            &SPACE_EVICTIONS_TOTAL,
+            &[("shard", shard.as_str())],
+            sample.evictions(),
+        );
+    }
+
+    out.family(&SPACE_SLOT_FAULTS_TOTAL);
+    for (shard, sample) in samples {
+        out.counter(
+            &SPACE_SLOT_FAULTS_TOTAL,
+            &[("shard", shard.as_str())],
+            sample.slot_faults(),
+        );
+    }
+
+    out.family(&SPACE_WRITE_BACKPRESSURE_TOTAL);
+    for (shard, sample) in samples {
+        for (cause, count) in sample.backpressure() {
+            out.counter(
+                &SPACE_WRITE_BACKPRESSURE_TOTAL,
+                &[("shard", shard.as_str()), ("cause", cause)],
+                count,
+            );
+        }
+    }
+
+    out.family(&SPACE_RETIREMENTS_TOTAL);
+    for (shard, sample) in samples {
+        for (outcome, count) in sample.retirements() {
+            out.counter(
+                &SPACE_RETIREMENTS_TOTAL,
+                &[("shard", shard.as_str()), ("outcome", outcome)],
+                count,
+            );
+        }
+    }
+
+    out.family(&SPACE_WRITE_WAIT_SECONDS);
+    for (shard, sample) in samples {
+        out.histogram(
+            &SPACE_WRITE_WAIT_SECONDS,
+            &[("shard", shard.as_str())],
+            sample.write_wait(),
+        );
+    }
+
+    out.family(&SPACE_WRITE_SERVICE_SECONDS);
+    for (shard, sample) in samples {
+        out.histogram(
+            &SPACE_WRITE_SERVICE_SECONDS,
+            &[("shard", shard.as_str())],
+            sample.write_service(),
+        );
+    }
+
+    out.family(&SPACE_WRITE_APPEND_SECONDS);
+    for (shard, sample) in samples {
+        out.histogram(
+            &SPACE_WRITE_APPEND_SECONDS,
+            &[("shard", shard.as_str())],
+            sample.write_append(),
+        );
+    }
+
+    out.family(&SPACE_RETIRE_SECONDS);
+    for (shard, sample) in samples {
+        out.histogram(
+            &SPACE_RETIRE_SECONDS,
+            &[("shard", shard.as_str())],
+            sample.retire(),
         );
     }
 }

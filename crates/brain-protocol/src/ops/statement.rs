@@ -134,7 +134,7 @@ impl StatementObjectWire {
 /// gone rather than kept as a shape a client could construct.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum EvidenceRefWire {
-    Inline(#[serde(with = "crate::codec::cbor::vec_byte_array16")] Vec<[u8; 16]>),
+    Inline(#[serde(with = "crate::cbor::vec_byte_array16")] Vec<[u8; 16]>),
 }
 
 // ---------------------------------------------------------------------------

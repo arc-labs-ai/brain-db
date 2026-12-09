@@ -53,8 +53,8 @@ pub use worker::{drive_batch, Worker};
 pub use workers::{
     access_boost, ambiguity_resolver, auto_edge, cache_evict, causal_edge, confidence_sweep,
     consolidation, counter_reconcile, decay, edge_scrub, extractor, hnsw_maint,
-    idempotency_cleanup, slot_reclaim, snapshot, space_graph_warm, statement_embed, temporal_edge,
-    wal_retention,
+    idempotency_cleanup, slot_reclaim, snapshot, space_graph_warm, space_link, statement_embed,
+    temporal_edge, wal_retention,
 };
 
 pub use workers::ambiguity_resolver::{AmbiguityResolverConfig, AmbiguityResolverWorker};
@@ -99,19 +99,18 @@ pub use workers::hnsw_maint::{
     decide_action, rebuild_memory_index, Action, DisabledRebuildSource, HnswMaintenanceWorker,
     IndexStats, RebuildError, RebuildOutcome, RebuildSource, RebuildSourceError, RebuildThresholds,
 };
-pub use workers::hype::{HypeGenOutcome, HypeGenerator};
 pub use workers::idempotency_cleanup::{IdempotencyCleanupWorker, DEFAULT_IDEMPOTENCY_TTL};
 pub use workers::llm_cache_sweeper::LlmCacheSweeper;
-pub use workers::residency::{
-    DisabledResidencySource, ResidencyPass, ResidencyPassError, ResidencyPassFuture,
-    ResidencySource, ResidencyWorker,
-};
 pub use workers::slot_reclaim::{SlotReclamationWorker, DEFAULT_FORGET_GRACE};
 pub use workers::snapshot::{
     decide_retention, DisabledSnapshotSource, RetentionPolicy, SnapshotDesc, SnapshotId,
     SnapshotSource, SnapshotSourceError, SnapshotWorker,
 };
 pub use workers::space_graph_warm::SpaceGraphWarmWorker;
+pub use workers::space_link::{
+    LinkSettled, SpaceLinkPort, SpaceLinkProposal, SpaceLinkWorker, SPACE_LINK_TARGETS_PER_CYCLE,
+    SPACE_LINK_WARM_STEPS_PER_CYCLE,
+};
 pub use workers::statement_embed::{StatementEmbedKnobs, StatementEmbedWorker};
 pub use workers::temporal_edge::{
     TemporalEdgeKnobs, TemporalEdgeWorker, DEFAULT_CROSS_SESSION,
@@ -121,4 +120,8 @@ pub use workers::wal_retention::{
     decide_deletions, CheckpointDesc, CheckpointFuture, DeleteFuture, DisabledWalRetentionSource,
     SegmentDesc, SegmentListFuture, WalRetentionSource, WalRetentionSourceError,
     WalRetentionWorker,
+};
+pub use workers::{
+    DisabledResidencySource, HypeGenOutcome, HypeGenerator, ResidencyPass, ResidencyPassError,
+    ResidencyPassFuture, ResidencySource, ResidencyWorker,
 };

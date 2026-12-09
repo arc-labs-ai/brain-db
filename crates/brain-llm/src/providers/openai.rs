@@ -57,9 +57,9 @@ use crate::call_metrics::{self, CallKind, CallOutcome, Provider};
 use crate::client::{model_id_hash, LlmClient, LlmFuture};
 use crate::error::LlmError;
 use crate::pricing::ModelPricing;
+use crate::provider_http::{parse_retry_after, run_on_provider_runtime};
 use crate::providers::negotiation::{self, Feature, Features, Negotiable, Negotiator, SendFuture};
 use crate::providers::pool::TenantGate;
-use crate::providers::runtime::run_on_provider_runtime;
 use crate::types::{LlmRequest, LlmResponse, LlmRole};
 
 /// Structured-output schema name pinned for all brain LLM
@@ -73,7 +73,7 @@ pub struct OpenAIClient {
     api_key: String,
     model: String,
     model_id_hash: u64,
-    tenant_gate: Option<Arc<TenantGate>>,
+    tenant_gate: Arc<TenantGate>,
 }
 
 impl std::fmt::Debug for OpenAIClient {
@@ -88,10 +88,12 @@ impl std::fmt::Debug for OpenAIClient {
 
 impl OpenAIClient {
     /// Build over a transport the caller owns, so every tenant reaching this
-    /// endpoint sends on one connection pool. Returns `None` for an empty key:
-    /// a key that cannot sign a request is not a credential.
+    /// endpoint sends on one connection pool, holding every call to the
+    /// tenant's `gate`. Returns `None` for an empty key: a key that cannot sign
+    /// a request is not a credential.
     pub fn over(
         http: reqwest::Client,
+        gate: Arc<TenantGate>,
         model: impl Into<String>,
         api_key: impl Into<String>,
         base_url: impl Into<String>,
@@ -108,20 +110,14 @@ impl OpenAIClient {
             api_key: key,
             model_id_hash: hash,
             model: model_s,
-            tenant_gate: None,
+            tenant_gate: gate,
         })
     }
 
-    /// Construct with an explicit endpoint (mock-server tests).
+    /// Construct with an explicit endpoint (mock-server tests), holding every
+    /// call to `gate`.
     pub fn with_endpoint(
-        model: impl Into<String>,
-        api_key: impl Into<String>,
-        base_url: impl Into<String>,
-    ) -> Self {
-        Self::new(model, api_key.into(), base_url)
-    }
-
-    fn new(
+        gate: Arc<TenantGate>,
         model: impl Into<String>,
         api_key: impl Into<String>,
         base_url: impl Into<String>,
@@ -134,13 +130,8 @@ impl OpenAIClient {
             api_key: api_key.into(),
             model_id_hash: hash,
             model: model_s,
-            tenant_gate: None,
+            tenant_gate: gate,
         }
-    }
-
-    pub(super) fn with_tenant_gate(mut self, gate: Arc<TenantGate>) -> Self {
-        self.tenant_gate = Some(gate);
-        self
     }
 
     /// The endpoint one completion is sent to.
@@ -183,10 +174,7 @@ impl LlmClient for OpenAIClient {
                 let weight = crate::inflight::request_bytes(&request);
                 // Take the tenant ceiling first. A call waiting for its
                 // tenant's capacity holds none of the process-wide budget.
-                let _tenant_slot = match tenant_gate {
-                    Some(gate) => Some(gate.enter_call(weight).await),
-                    None => None,
-                };
+                let _tenant_slot = tenant_gate.enter_call(weight).await;
                 // Admission charges bytes against the machine's budget
                 // independently of call count. Parking applies backpressure:
                 // the durable queue retains deferred work. The request
@@ -626,18 +614,6 @@ fn decode_openai_response(
     Ok(resp)
 }
 
-pub(crate) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> u64 {
-    // OpenAI returns `retry-after` in seconds (sometimes as a
-    // float, sometimes integer). We read seconds-as-integer
-    // and convert; non-integer / absent → 0.
-    headers
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<f64>().ok())
-        .map(|secs| (secs * 1000.0) as u64)
-        .unwrap_or(0)
-}
-
 // ---------------------------------------------------------------------------
 // Tests.
 // ---------------------------------------------------------------------------
@@ -834,7 +810,12 @@ mod tests {
             let (base, seen, server) =
                 reasoning_refusal_endpoint(code, 400, reasoning_error(code)).await;
             let model = "gpt-6-luna";
-            let client = OpenAIClient::with_endpoint(model, "sk-test", base);
+            let client = OpenAIClient::with_endpoint(
+                Arc::new(TenantGate::new(1, 1 << 20)),
+                model,
+                "sk-test",
+                base,
+            );
             let mut request = LlmRequest::new(model, "extract this");
             request.response_schema = schema;
             request.temperature = 0.3;
@@ -872,7 +853,12 @@ mod tests {
             let case = format!("terminal-{model}-{code}");
             let (base, seen, server) =
                 reasoning_refusal_endpoint(&case, 400, refusal.clone()).await;
-            let client = OpenAIClient::with_endpoint(model, "sk-test", base);
+            let client = OpenAIClient::with_endpoint(
+                Arc::new(TenantGate::new(1, 1 << 20)),
+                model,
+                "sk-test",
+                base,
+            );
             let mut request = LlmRequest::new(model, "extract this");
             request.timeout = Duration::from_secs(5);
 
@@ -1240,26 +1226,6 @@ mod tests {
         assert_eq!(response.cost_micro_usd, 230);
     }
 
-    #[test]
-    fn parse_retry_after_integer_seconds_to_ms() {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("retry-after", "3".parse().unwrap());
-        assert_eq!(parse_retry_after(&headers), 3_000);
-    }
-
-    #[test]
-    fn parse_retry_after_fractional_seconds_to_ms() {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("retry-after", "2.5".parse().unwrap());
-        assert_eq!(parse_retry_after(&headers), 2_500);
-    }
-
-    #[test]
-    fn parse_retry_after_absent_returns_zero() {
-        let headers = reqwest::header::HeaderMap::new();
-        assert_eq!(parse_retry_after(&headers), 0);
-    }
-
     // ── truncation detection ────────────────────────────────────────────
 
     fn body_with_finish(reason: Option<&str>) -> OpenAIResponseBody {
@@ -1399,12 +1365,35 @@ mod tests {
         //
         // Port 1 refuses immediately, so this exercises the connect path — the
         // one that panicked — without needing a server.
-        let client = OpenAIClient::with_endpoint("gpt-4o-mini", "sk-test", "http://127.0.0.1:1");
+        let client = OpenAIClient::with_endpoint(
+            Arc::new(TenantGate::new(1, 1 << 20)),
+            "gpt-4o-mini",
+            "sk-test",
+            "http://127.0.0.1:1",
+        );
         let out = block_on_without_reactor(client.complete(LlmRequest::new("gpt-4o-mini", "hi")));
         assert!(
             out.is_err(),
             "an unreachable provider is an error, not a panic"
         );
+    }
+
+    /// A call waits for its tenant's gate before it is sent, so a tenant at its
+    /// ceiling reaches no endpoint and the request deadline ends the wait.
+    #[tokio::test]
+    async fn a_call_waits_for_its_tenants_gate() {
+        let gate = Arc::new(TenantGate::new(1, 1 << 20));
+        let _held = gate.enter_call(1).await;
+        let client = OpenAIClient::with_endpoint(
+            Arc::clone(&gate),
+            "gpt-4o-mini",
+            "sk-test",
+            "http://127.0.0.1:1",
+        );
+        let mut request = LlmRequest::new("gpt-4o-mini", "hi");
+        request.timeout = Duration::from_millis(200);
+        let error = client.complete(request).await.unwrap_err();
+        assert!(matches!(error, LlmError::Timeout), "{error:?}");
     }
 
     /// The shape the provider actually sent when a model refused an explicit
@@ -1593,6 +1582,7 @@ mod tests {
     #[tokio::test]
     async fn an_endpoint_naming_cloud_metadata_is_refused() {
         let client = OpenAIClient::with_endpoint(
+            Arc::new(TenantGate::new(1, 1 << 20)),
             "gpt-4.1-mini",
             "sk-supersecret-value",
             "http://169.254.169.254",
@@ -1634,14 +1624,30 @@ mod tests {
     fn a_client_built_over_a_transport_refuses_an_empty_key() {
         let http = crate::egress::pooled_client(4);
         assert!(
-            OpenAIClient::over(http.clone(), "gpt-4.1-mini", "", "https://acme.example/v1")
-                .is_none(),
+            OpenAIClient::over(
+                http.clone(),
+                Arc::new(TenantGate::new(1, 1 << 20)),
+                "gpt-4.1-mini",
+                "",
+                "https://acme.example/v1"
+            )
+            .is_none(),
             "an empty key is not a credential"
         );
-        let built =
-            OpenAIClient::over(http, "gpt-4.1-mini", "sk-tenant", "https://acme.example/v1")
-                .expect("a non-empty key builds");
+        let gate = Arc::new(TenantGate::new(1, 1 << 20));
+        let built = OpenAIClient::over(
+            http,
+            Arc::clone(&gate),
+            "gpt-4.1-mini",
+            "sk-tenant",
+            "https://acme.example/v1",
+        )
+        .expect("a non-empty key builds");
         assert_eq!(built.model(), "gpt-4.1-mini");
+        assert!(
+            Arc::ptr_eq(&built.tenant_gate, &gate),
+            "a pooled client holds every call to the tenant's gate"
+        );
     }
 }
 
@@ -1655,6 +1661,7 @@ mod endpoint_tests {
     fn a_registered_credential_is_reached_at_the_host_it_names() {
         let client = OpenAIClient::over(
             crate::egress::pooled_client(4),
+            Arc::new(TenantGate::new(1, 1 << 20)),
             "gpt-4.1-mini",
             "sk-tenant",
             "https://acme-eu.openai.azure.example/openai/v1",
@@ -1674,6 +1681,7 @@ mod endpoint_tests {
     fn an_empty_key_yields_no_client_whatever_host_it_names() {
         assert!(OpenAIClient::over(
             crate::egress::pooled_client(4),
+            Arc::new(TenantGate::new(1, 1 << 20)),
             "gpt-4.1-mini",
             "",
             "https://acme.example/v1"
@@ -1688,6 +1696,7 @@ mod endpoint_tests {
     fn a_versioned_base_is_reached_one_version_deep() {
         let client = OpenAIClient::over(
             crate::egress::pooled_client(4),
+            Arc::new(TenantGate::new(1, 1 << 20)),
             "gpt-4.1-mini",
             "sk-tenant",
             "https://api.openai.com/v1",
@@ -1710,6 +1719,7 @@ mod endpoint_tests {
     fn a_deployment_prefix_is_kept_whole() {
         let client = OpenAIClient::over(
             crate::egress::pooled_client(4),
+            Arc::new(TenantGate::new(1, 1 << 20)),
             "gpt-4.1-mini",
             "sk-tenant",
             "https://acme-eu.openai.azure.example/openai/v1",

@@ -346,17 +346,9 @@ fn empty_reason(reading: &CellReading) -> EmptyReason {
     }
 }
 
-/// The evidence for a shape, and whether it is all of it.
-///
-/// `evidence_complete` is false exactly when a row the answer cites is not
-/// among the candidates the caller received. The comparison runs after the
-/// shape is fixed, so it can report a gap and cannot create one.
-fn evidence_for(
-    shape: &Shape,
-    reading: &CellReading,
-    kept: &[RankedItemId],
-    ledger: &[(RankedItemId, DropReason)],
-) -> (Vec<RankedItemId>, bool, Vec<EvidenceGap>) {
+/// Every row the shape's claims cite: each claim's statement, then the
+/// memories it cites, once each, in claim order.
+fn cited_by(shape: &Shape, reading: &CellReading) -> Vec<RankedItemId> {
     let reported: Vec<&CellClaim> = match shape {
         Shape::Singular(s) => claims_matching(reading, std::slice::from_ref(s.as_ref())),
         Shape::Set { claims, .. } | Shape::Contested(claims) => claims_matching(reading, claims),
@@ -374,6 +366,22 @@ fn evidence_for(
             }
         }
     }
+
+    cited
+}
+
+/// The evidence for a shape, and whether it is all of it.
+///
+/// `evidence_complete` is false exactly when a row the answer cites is not
+/// among the candidates the caller received. The comparison runs after the
+/// shape is fixed, so it can report a gap and cannot create one.
+fn evidence_for(
+    shape: &Shape,
+    reading: &CellReading,
+    kept: &[RankedItemId],
+    ledger: &[(RankedItemId, DropReason)],
+) -> (Vec<RankedItemId>, bool, Vec<EvidenceGap>) {
+    let cited = cited_by(shape, reading);
 
     let present: HashSet<RankedItemId> = kept.iter().copied().collect();
     let evidence: Vec<RankedItemId> = kept
@@ -399,6 +407,16 @@ fn evidence_for(
         .collect();
 
     (evidence, gaps.is_empty(), gaps)
+}
+
+/// Restricts an answer's evidence, completeness and gaps to the claims its
+/// shape now carries. A claim the shape no longer holds contributes neither
+/// evidence nor a gap, so a page reports only what it returns.
+pub fn narrow_evidence(answer: &mut Answer, reading: &CellReading) {
+    let cited: HashSet<RankedItemId> = cited_by(&answer.shape, reading).into_iter().collect();
+    answer.evidence.retain(|id| cited.contains(id));
+    answer.gaps.retain(|gap| cited.contains(&gap.item));
+    answer.evidence_complete = answer.gaps.is_empty();
 }
 
 fn claims_matching<'a>(reading: &'a CellReading, wanted: &[Statement]) -> Vec<&'a CellClaim> {

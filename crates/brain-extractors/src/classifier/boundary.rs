@@ -1447,9 +1447,13 @@ mod tests {
         }
     }
 
+    /// One expected word: surface text, lowercased text, byte start, byte
+    /// end, char start, char end.
+    type ExpectedWord = (&'static str, &'static str, usize, usize, usize, usize);
+
     #[test]
     fn classifier_word_splitter_preserves_script_offsets() {
-        let cases: &[(&str, &[(&str, &str, usize, usize, usize, usize)])] = &[
+        let cases: &[(&str, &[ExpectedWord])] = &[
             (" A\u{301} ", &[("A\u{301}", "a\u{301}", 1, 4, 1, 3)]),
             (
                 " क\u{94d}\u{200d}ष-क\u{94d}\u{200c}ष ",

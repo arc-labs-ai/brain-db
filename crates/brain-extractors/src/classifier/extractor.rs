@@ -52,7 +52,7 @@ pub struct ClassifierExtractor {
 /// micro-batch is split into passes of this size rather than run as one.
 /// Never zero: a pass over no memory classifies nothing.
 #[must_use]
-pub(super) fn pass_width(bounds: &brain_core::bounds::MachineBounds) -> usize {
+pub fn pass_width(bounds: &brain_core::bounds::MachineBounds) -> usize {
     bounds.classifier_batch.max(1)
 }
 
@@ -234,7 +234,7 @@ impl ClassifierExtractor {
         items
     }
 
-    pub(super) fn project(&self, span: ClassifiedSpan) -> Option<ExtractedItem> {
+    fn project(&self, span: ClassifiedSpan) -> Option<ExtractedItem> {
         match &self.target {
             ExtractorTarget::Entity { .. } | ExtractorTarget::EntityOrStatement => {
                 // `span.label` is already the fully-qualified qname — the
@@ -624,7 +624,7 @@ impl Extractor for ClassifierExtractor {
 /// "Agent Policy" and "AgentPolicy" all collapse onto the label
 /// `mirror:AgentPolicy`. An instance that merely extends the type name
 /// ("EvalRun-42") keeps its extra characters and survives.
-pub(crate) fn is_label_echo(text: &str, label_qname: &str) -> bool {
+pub fn is_label_echo(text: &str, label_qname: &str) -> bool {
     fn squash(s: &str) -> String {
         s.chars()
             .filter(|c| c.is_alphanumeric())
@@ -634,6 +634,61 @@ pub(crate) fn is_label_echo(text: &str, label_qname: &str) -> bool {
     let simple = super::simple_label(label_qname);
     let t = squash(text);
     !t.is_empty() && t == squash(simple)
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use std::sync::Arc;
+
+    use brain_core::ExtractorId;
+    use brain_protocol::schema::ExtractorTarget;
+
+    use super::ClassifierExtractor;
+    use crate::classifier::model::{ClassifiedSpan, ClassifierModel};
+    use crate::framework::extractor::ExtractorError;
+    use crate::framework::item::ExtractedItem;
+
+    struct UnusedModel;
+
+    impl ClassifierModel for UnusedModel {
+        fn predict(&self, _: &str, _: &[&str]) -> Result<Vec<ClassifiedSpan>, ExtractorError> {
+            panic!("projection never runs the model");
+        }
+
+        fn version(&self) -> &str {
+            "unused"
+        }
+    }
+
+    #[test]
+    fn project_emits_brain_qname_verbatim_from_span_label() {
+        let ext = ClassifierExtractor::new(
+            ExtractorId::from(1),
+            "brain:gliner".into(),
+            ExtractorTarget::Entity {
+                entity_type: "brain:Person".into(),
+            },
+            1,
+            0.5,
+            Arc::new(UnusedModel),
+            Arc::new(vec!["brain:Person".into(), "brain:Organization".into()]),
+        );
+        let span = ClassifiedSpan {
+            label: "brain:Organization".into(),
+            text: "Acme".into(),
+            char_start: 0,
+            char_end: 4,
+            confidence: 0.9,
+        };
+        let item = ext.project(span).expect("entity span projects");
+        match item {
+            ExtractedItem::EntityMention(em) => {
+                assert_eq!(em.entity_type_qname, "brain:Organization");
+                assert_eq!(em.text, "Acme");
+            }
+            other => panic!("expected EntityMention, got {other:?}"),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -20,6 +20,8 @@ use crate::{SpaceCatalogError, SpaceGenerationPaths, SpaceIdentity, SpacePublica
 
 const MAX_COMPONENTS: usize = 80;
 const MAX_MEMBERS: usize = 5;
+const MAX_REMOVAL_DEPTH: usize = 16;
+const REMOVAL_BATCH: usize = 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum GenerationIoError {
@@ -470,37 +472,6 @@ impl PinnedSpaceGeneration {
         })
     }
 
-    /// Open the private generation's lexical projection with its own file
-    /// description. The caller holds exclusive projection admission.
-    pub fn open_recall_postings(&self) -> Result<File, GenerationIoError> {
-        let derived = self
-            .directory
-            .create_child(OsStr::new(crate::layout::SPACE_DERIVED_DIR), false)?;
-        let name = OsStr::new("recall-postings.redb");
-        let file = match open_at(&derived.0, name, false) {
-            Ok(file) => {
-                regular(&file)?;
-                let reopened = fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(descriptor_path(&file))?;
-                if GenerationFileIdentity::of(&regular(&reopened)?)?
-                    != GenerationFileIdentity::of(&file.metadata()?)?
-                {
-                    return Err(GenerationIoError::Changed);
-                }
-                reopened
-            }
-            Err(GenerationIoError::Missing) => {
-                let file = create_new_file(&derived, name)?;
-                derived.sync()?;
-                file
-            }
-            Err(error) => return Err(error),
-        };
-        Ok(file)
-    }
-
     fn sync(&self, paths: &SpaceGenerationPaths) -> Result<(), GenerationIoError> {
         self.records.sync_all()?;
         self.publication.sync_all()?;
@@ -686,6 +657,185 @@ fn rename_no_replace(
         Err(GenerationIoError::Conflict)
     } else {
         Err(error.into())
+    }
+}
+
+/// What one removal deleted: every non-directory entry, and the bytes of the
+/// regular files among them. Entries already absent are not counted.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RemovedGeneration {
+    files: u64,
+    bytes: u64,
+}
+
+impl RemovedGeneration {
+    #[must_use]
+    pub fn files(self) -> u64 {
+        self.files
+    }
+
+    #[must_use]
+    pub fn bytes(self) -> u64 {
+        self.bytes
+    }
+
+    fn add(&mut self, other: Self) {
+        self.files += other.files;
+        self.bytes += other.bytes;
+    }
+}
+
+/// Removes a retired generation's final and staged roots, then the space
+/// directories they leave empty, and fsyncs every parent whose entries can
+/// have changed. Call only after the generation's root key is destroyed and
+/// while the space's retirement excludes a re-create of the same space.
+///
+/// An absent entry is already removed, so a rerun after an interruption
+/// completes the removal and repeats the parent fsyncs. A symlinked or
+/// non-directory root or ancestor is refused before anything is removed.
+/// Other entries in the space directory, such as another generation, keep
+/// that directory in place. Entries inside a root are unlinked, never followed.
+pub fn remove_retired_generation(paths: &SpaceGenerationPaths) -> io::Result<RemovedGeneration> {
+    remove_generation(paths).map_err(|error| match error {
+        GenerationIoError::Io(error) => error,
+        GenerationIoError::UnsafeMember => io::Error::new(io::ErrorKind::InvalidInput, error),
+        other => io::Error::other(other),
+    })
+}
+
+fn remove_generation(paths: &SpaceGenerationPaths) -> Result<RemovedGeneration, GenerationIoError> {
+    let final_parent_path = paths
+        .root()
+        .parent()
+        .ok_or(GenerationIoError::UnsafeMember)?;
+    let stage_parent_path = paths
+        .staged_root()
+        .parent()
+        .ok_or(GenerationIoError::UnsafeMember)?;
+    let space_path = final_parent_path
+        .parent()
+        .ok_or(GenerationIoError::UnsafeMember)?;
+    let spaces_path = space_path.parent().ok_or(GenerationIoError::UnsafeMember)?;
+    if stage_parent_path.parent() != Some(space_path)
+        || spaces_path.parent() != Some(paths.namespace_root())
+    {
+        return Err(GenerationIoError::UnsafeMember);
+    }
+    let removed = RemovedGeneration::default();
+    let namespace = match Directory::open_path(paths.namespace_root()) {
+        Ok(namespace) => namespace,
+        Err(GenerationIoError::Missing) => return Ok(removed),
+        Err(error) => return Err(error),
+    };
+    let Some(spaces) = namespace.optional_child(member_name(spaces_path)?)? else {
+        return Ok(removed);
+    };
+    let Some(space) = spaces.optional_child(member_name(space_path)?)? else {
+        spaces.sync()?;
+        return Ok(removed);
+    };
+    let mut locations = Vec::with_capacity(2);
+    for (parent_path, root_path) in [
+        (final_parent_path, paths.root()),
+        (stage_parent_path, paths.staged_root()),
+    ] {
+        let parent_name = member_name(parent_path)?;
+        let root_name = member_name(root_path)?;
+        let parent = space.optional_child(parent_name)?;
+        let root = match &parent {
+            Some(parent) => parent.optional_child(root_name)?,
+            None => None,
+        };
+        locations.push((parent_name, parent, root_name, root));
+    }
+    let mut removed = removed;
+    for (_, parent, root_name, root) in &locations {
+        let Some(parent) = parent else { continue };
+        if let Some(root) = root {
+            removed.add(empty_directory(root, 0)?);
+            unlink(parent, root_name, true)?;
+        }
+        parent.sync()?;
+    }
+    for (parent_name, parent, _, _) in &locations {
+        if parent.is_some() {
+            remove_if_empty(&space, parent_name)?;
+        }
+    }
+    space.sync()?;
+    remove_if_empty(&spaces, member_name(space_path)?)?;
+    spaces.sync()?;
+    Ok(removed)
+}
+
+fn empty_directory(
+    directory: &Directory,
+    depth: usize,
+) -> Result<RemovedGeneration, GenerationIoError> {
+    if depth >= MAX_REMOVAL_DEPTH {
+        return Err(GenerationIoError::UnsafeMember);
+    }
+    let mut removed = RemovedGeneration::default();
+    loop {
+        // Each pass lists at most one batch; removed entries leave the listing.
+        let batch = fs::read_dir(directory.anchor())?
+            .take(REMOVAL_BATCH)
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<io::Result<Vec<_>>>()?;
+        if batch.is_empty() {
+            return Ok(removed);
+        }
+        for name in batch {
+            let metadata = match fs::symlink_metadata(directory.anchor().join(&name)) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if metadata.is_dir() {
+                removed.add(empty_directory(&directory.child(&name)?, depth + 1)?);
+                unlink(directory, &name, true)?;
+            } else {
+                removed.files += 1;
+                if metadata.is_file() {
+                    removed.bytes += metadata.len();
+                }
+                unlink(directory, &name, false)?;
+            }
+        }
+    }
+}
+
+fn unlink(parent: &Directory, name: &OsStr, directory: bool) -> Result<(), GenerationIoError> {
+    match unlink_at(parent, name, directory) {
+        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => Ok(()),
+        result => result.map_err(Into::into),
+    }
+}
+
+fn remove_if_empty(parent: &Directory, name: &OsStr) -> Result<(), GenerationIoError> {
+    match unlink_at(parent, name, true) {
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ENOENT | libc::ENOTEMPTY | libc::EEXIST)
+            ) =>
+        {
+            Ok(())
+        }
+        result => result.map_err(Into::into),
+    }
+}
+
+fn unlink_at(parent: &Directory, name: &OsStr, directory: bool) -> io::Result<()> {
+    let encoded = c_name(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let flags = if directory { libc::AT_REMOVEDIR } else { 0 };
+    // SAFETY: the live directory descriptor and single-component C string
+    // remain valid through the syscall, which never follows the final name.
+    let result = unsafe { libc::unlinkat(parent.0.as_raw_fd(), encoded.as_ptr(), flags) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -963,5 +1113,146 @@ mod tests {
             assert!(!paths.root().exists());
             assert!(paths.staged_publication_record().exists());
         }
+    }
+
+    fn published(paths: &SpaceGenerationPaths) {
+        let expected = staged(paths);
+        publish_space_generation(paths, expected).unwrap();
+        fs::create_dir_all(paths.derived().join("memory_text")).unwrap();
+        fs::write(
+            paths.derived().join("memory_text").join("segment"),
+            b"12345",
+        )
+        .unwrap();
+        fs::write(paths.vectors().join("frame"), b"vector").unwrap();
+    }
+
+    fn tree(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut entries = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(path) = pending.pop() {
+            for entry in fs::read_dir(&path).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path.clone());
+                    entries.push((path, Vec::new()));
+                } else {
+                    let bytes = fs::read(&path).unwrap();
+                    entries.push((path, bytes));
+                }
+            }
+        }
+        entries.sort();
+        entries
+    }
+
+    #[test]
+    fn remove_retired_generation_removes_both_roots_and_empty_parents_and_repeats_as_a_no_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let retired = paths(dir.path(), 1, 3);
+        let absent = paths(&dir.path().join("absent"), 7, 3);
+        published(&retired);
+        fs::create_dir_all(retired.staged_vectors()).unwrap();
+        fs::write(retired.staged_records(), b"stage").unwrap();
+        let publication = fs::metadata(retired.publication_record()).unwrap().len();
+        let records = b"original prepared records".len() as u64;
+        let removed = remove_retired_generation(&retired).unwrap();
+        assert_eq!(removed.files(), 5);
+        assert_eq!(removed.bytes(), publication + records + 5 + 6 + 5);
+        let space = retired.root().parent().unwrap().parent().unwrap();
+        assert!(!space.exists());
+        assert!(space.parent().unwrap().is_dir());
+        assert_eq!(
+            remove_retired_generation(&retired).unwrap(),
+            RemovedGeneration::default()
+        );
+        assert_eq!(
+            remove_retired_generation(&absent).unwrap(),
+            RemovedGeneration::default()
+        );
+    }
+
+    #[test]
+    fn remove_retired_generation_keeps_a_sibling_generation_namespace_and_legacy_residue() {
+        let dir = tempfile::tempdir().unwrap();
+        let retired = paths(dir.path(), 1, 3);
+        let sibling = paths(dir.path(), 1, 4);
+        let other_namespace = paths(dir.path(), 4, 3);
+        for generation in [&retired, &sibling, &other_namespace] {
+            published(generation);
+        }
+        let space = retired.root().parent().unwrap().parent().unwrap();
+        fs::write(space.join("legacy"), b"legacy residue").unwrap();
+        let sibling_before = tree(sibling.root());
+        let namespace_before = tree(other_namespace.namespace_root());
+        let removed = remove_retired_generation(&retired).unwrap();
+        assert_eq!(removed.files(), 4);
+        assert!(!retired.root().exists());
+        assert!(!retired.staged_root().parent().unwrap().exists());
+        assert_eq!(tree(sibling.root()), sibling_before);
+        assert_eq!(tree(other_namespace.namespace_root()), namespace_before);
+        assert_eq!(fs::read(space.join("legacy")).unwrap(), b"legacy residue");
+        remove_retired_generation(&sibling).unwrap();
+        assert!(!sibling.root().parent().unwrap().exists());
+        assert_eq!(fs::read(space.join("legacy")).unwrap(), b"legacy residue");
+    }
+
+    #[test]
+    fn remove_retired_generation_completes_an_interrupted_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let partial = paths(dir.path(), 1, 3);
+        let emptied = paths(dir.path(), 2, 3);
+        published(&partial);
+        fs::remove_file(partial.records()).unwrap();
+        fs::remove_dir_all(partial.derived()).unwrap();
+        let publication = fs::metadata(partial.publication_record()).unwrap().len();
+        let removed = remove_retired_generation(&partial).unwrap();
+        assert_eq!(removed.files(), 2);
+        assert_eq!(removed.bytes(), publication + 6);
+        assert!(!partial.root().parent().unwrap().parent().unwrap().exists());
+
+        published(&emptied);
+        fs::remove_dir_all(emptied.root()).unwrap();
+        assert!(emptied.root().parent().unwrap().is_dir());
+        assert_eq!(
+            remove_retired_generation(&emptied).unwrap(),
+            RemovedGeneration::default()
+        );
+        assert!(!emptied.root().parent().unwrap().parent().unwrap().exists());
+    }
+
+    #[test]
+    fn remove_retired_generation_refuses_symlinks_and_never_follows_one() {
+        for kind in ["final", "staged", "generations"] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = paths(dir.path(), 1, 3);
+            published(&paths);
+            fs::create_dir_all(paths.staged_root()).unwrap();
+            fs::write(paths.staged_records(), b"stage").unwrap();
+            let outside = dir.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("kept"), b"outside bytes").unwrap();
+            let link = match kind {
+                "final" => paths.root().to_path_buf(),
+                "staged" => paths.staged_root().to_path_buf(),
+                _ => paths.root().parent().unwrap().to_path_buf(),
+            };
+            let moved = dir.path().join("moved");
+            fs::rename(&link, &moved).unwrap();
+            symlink(&outside, &link).unwrap();
+            let before = tree(dir.path());
+            let error = remove_retired_generation(&paths).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{kind}");
+            assert_eq!(tree(dir.path()), before, "{kind}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path(), 1, 3);
+        published(&paths);
+        let outside = dir.path().join("outside");
+        fs::write(&outside, b"outside bytes").unwrap();
+        symlink(&outside, paths.vectors().join("linked")).unwrap();
+        assert_eq!(remove_retired_generation(&paths).unwrap().files(), 5);
+        assert_eq!(fs::read(&outside).unwrap(), b"outside bytes");
     }
 }

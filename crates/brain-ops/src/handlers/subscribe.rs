@@ -74,6 +74,7 @@ use tokio::sync::broadcast;
 
 use crate::context::OpsContext;
 use crate::error::OpError;
+use crate::event_payload::{edge_payload_to_event, memory_id_from_node_ref};
 
 /// Default broadcast channel capacity. A subscriber that lags by more
 /// than this many envelopes will receive
@@ -276,7 +277,7 @@ impl EventEnvelope {
                     out.push(Self {
                         lsn,
                         event_type: EventType::EdgeAdded,
-                        memory_id: crate::writer::submit::memory_id_from_node_ref(e.source),
+                        memory_id: memory_id_from_node_ref(e.source),
                         session_id,
                         kind: MemoryKind::Episodic,
                         salience: 0.0,
@@ -325,7 +326,7 @@ impl EventEnvelope {
             WalPayload::Link(p) => vec![Self {
                 lsn,
                 event_type: EventType::EdgeAdded,
-                memory_id: crate::writer::submit::memory_id_from_node_ref(p.source),
+                memory_id: memory_id_from_node_ref(p.source),
                 session_id: SessionId::default(),
                 kind: MemoryKind::Episodic,
                 salience: 0.0,
@@ -353,7 +354,7 @@ impl EventEnvelope {
             WalPayload::Unlink(p) => vec![Self {
                 lsn,
                 event_type: EventType::EdgeRemoved,
-                memory_id: crate::writer::submit::memory_id_from_node_ref(p.source),
+                memory_id: memory_id_from_node_ref(p.source),
                 session_id: SessionId::default(),
                 kind: MemoryKind::Episodic,
                 salience: 0.0,
@@ -472,47 +473,6 @@ impl EventEnvelope {
             space_id: body_record.space_id,
             vector: None,
         }]
-    }
-}
-
-/// Project a [`brain_core::NodeRef`] + [`brain_core::EdgeKindRef`]
-/// pair plus optional relation ids into a wire [`EdgeEventPayload`].
-///
-/// `origin` mirrors `EdgeData.origin` so subscribers can filter
-/// explicit vs auto-derived edges (`brain_metadata::tables::edge::origin::*`).
-pub(crate) fn edge_payload_to_event(
-    from: brain_core::NodeRef,
-    to: brain_core::NodeRef,
-    kind: brain_core::EdgeKindRef,
-    weight: f32,
-    relation_id: Option<brain_core::RelationId>,
-    superseded: Option<brain_core::RelationId>,
-    origin: u8,
-) -> EdgeEventPayload {
-    let (edge_kind_tag, edge_kind_byte, relation_type_id) = match kind {
-        brain_core::EdgeKindRef::Builtin(k) => (0u8, k as u8, None),
-        brain_core::EdgeKindRef::Mentions => (1u8, 0u8, None),
-        brain_core::EdgeKindRef::Typed(rt) => {
-            let raw = rt.raw();
-            // Stash the low byte in `edge_kind_byte` for cheap filter
-            // checks; the full id lives in `relation_type_id`.
-            #[allow(clippy::cast_possible_truncation)]
-            let low = (raw & 0xFF) as u8;
-            (2u8, low, Some(raw))
-        }
-    };
-    EdgeEventPayload {
-        from_kind: from.tag(),
-        from_id: from.id_bytes(),
-        to_kind: to.tag(),
-        to_id: to.id_bytes(),
-        edge_kind_tag,
-        edge_kind_byte,
-        relation_type_id,
-        weight,
-        relation_id: relation_id.map(|r| r.to_bytes()),
-        superseded_relation_id: superseded.map(|r| r.to_bytes()),
-        origin,
     }
 }
 

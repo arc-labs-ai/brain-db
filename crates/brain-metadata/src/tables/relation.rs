@@ -60,8 +60,9 @@
 //! The unified edge table is the directional index.
 
 use crate::impl_redb_rkyv_value;
+use crate::row_aad::{push_hex, SPACE_KEYED};
 use crate::tables::entity_mention::{
-    push_hex, MentionKeyError, MentionSeal, RowAad, SubjectDataKeys, SubjectId, SPACE_KEYED,
+    MentionKeyError, MentionSeal, RowAad, SubjectDataKeys, SubjectId,
 };
 use crate::tables::scope::RowScope;
 use brain_core::Relation;

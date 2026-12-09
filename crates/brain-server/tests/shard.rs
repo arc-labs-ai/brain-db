@@ -113,7 +113,7 @@ async fn arena_first_spawn_creates_files() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rebuild_index_dispatches_each_target() {
-    use shard::rebuild::RebuildTarget;
+    use shard::RebuildTarget;
     let dir = TempDir::new().unwrap();
     let (handle, joiner) = spawn_shard(
         0,

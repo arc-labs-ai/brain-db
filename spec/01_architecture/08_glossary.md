@@ -139,7 +139,7 @@ The same glossary is hosted in [`../00_overview/01_glossary.md`](../00_overview/
 
 **SIMD.** Brain vectorises one kernel and no more: the L2-norm and cosine used by the brute-force semantic retrieval lane, over 8-wide `f32` lanes via the portable `wide` crate (384 dimensions divide evenly into 48 full lanes). The HNSW distance kernel is a plain scalar loop. There are no hand-written intrinsics and no runtime CPU-feature detection, so no deployment gets a different kernel than another.
 
-**Stage.** One async derivation step of a write: `AutoEdge`, `TemporalEdge`, `Extractor`, or `Hype`. Each reports a `StageOutcome` — `Ok`, `Empty` (ran, found nothing), or `Failed` (could not run) — through a `StageCompleted` subscription event and the encode trace.
+**Stage.** One async derivation step of a write: `AutoEdge`, `TemporalEdge`, or `Extractor`. Each reports a `StageOutcome` — `Ok`, `Empty` (ran, found nothing), or `Failed` (could not run) — through a `StageCompleted` subscription event and the encode trace.
 
 **Stream ID (`stream_id`).** 32-bit identifier for a logical request/response stream within a connection, client-allocated and enforced by the server: a connection-level opcode (`HELLO`, `AUTH`, `PING`, `PONG`, `BYE`, …) must ride on `stream_id = 0`, and a client-initiated op stream must be odd and non-zero. A frame that breaks either rule is refused with `BadFrame`. `ERROR` is exempt — the server emits it either on `stream_id = 0` for a handshake failure or on the offending op's stream.
 

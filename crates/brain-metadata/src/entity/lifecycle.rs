@@ -42,19 +42,25 @@
 //! A knowledge-base entity has no contributing subject and no lifecycle
 //! here: it is curated, and no erasure reaches it.
 
+use std::num::NonZeroUsize;
+
 use brain_core::{EntityId, MemoryId, RelationId};
 use redb::{ReadableTable, WriteTransaction};
 
 use super::ops::{
-    entity_is_cited_inside_wtxn, entity_mention_views_inside_wtxn, entity_mentions_inside_wtxn,
-    memory_mention_keys, read_entity_inside_wtxn, remove_mention, rendered_name_from,
-    set_mention_archived, subject_mention_key_page, teardown_resolver_indexes, EntityOpError,
-    MentionResidency,
+    entity_identity_get_inside_wtxn, entity_is_cited_inside_wtxn, entity_mention_views_inside_wtxn,
+    entity_mentions_inside_wtxn, rendered_name_from, subject_mention_key_page,
+    teardown_resolver_indexes, EntityOpError, MentionResidency,
 };
-use crate::tables::entity::{flags, EntityMetadata, ENTITIES_TABLE, ENTITY_BY_TYPE_TABLE};
+use super::wtxn_rows::{mark_orphaned, memory_mention_keys, remove_mention, set_mention_archived};
+use crate::tables::entity::{
+    merged_from_bounds, EntityMetadata, ENTITIES_TABLE, ENTITY_BY_TYPE_TABLE,
+    ENTITY_MERGED_FROM_TABLE,
+};
 use crate::tables::entity_mention::{
     citations_for_mention_bounds, relations_of_subject_bounds, EntityKeys, SubjectId,
-    SubjectKeyState, ENTITY_MENTION_CITATIONS_TABLE, NO_NAME_TAG, RELATIONS_BY_SUBJECT_TABLE,
+    SubjectKeyState, ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
+    RELATIONS_BY_SUBJECT_TABLE,
 };
 use crate::tables::relation::{
     relation_flags, RelationMetadata, RELATIONS_BY_SESSION_TABLE, RELATION_BY_EVIDENCE_TABLE,
@@ -315,9 +321,40 @@ pub fn entity_forget_memory(
     scope: RowScope,
     memory_id: MemoryId,
 ) -> Result<ForgetReport, EntityOpError> {
+    let (mut report, touched) = archive_memory_citations(wtxn, scope, memory_id)?;
+    for entity in touched {
+        if !has_name(wtxn, keys, entity, MentionResidency::Live)? {
+            report.unnamed.push(entity);
+        }
+    }
+    Ok(report)
+}
+
+/// The archive half of [`entity_forget_memory`], without the unnamed-entity
+/// report: the memory's citations and the relation rows it evidenced move
+/// to the archive, restorable by [`entity_forget_revert`]. It reads no key,
+/// so the report's `unnamed` list is always empty.
+///
+/// Like [`entity_forget_memory`] it must run before the relation cascade
+/// removes the memory's `RELATION_BY_EVIDENCE` entries.
+///
+/// # Errors
+/// Storage errors.
+pub fn entity_archive_memory(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    memory_id: MemoryId,
+) -> Result<ForgetReport, EntityOpError> {
+    archive_memory_citations(wtxn, scope, memory_id).map(|(report, _)| report)
+}
+
+fn archive_memory_citations(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    memory_id: MemoryId,
+) -> Result<(ForgetReport, Vec<EntityId>), EntityOpError> {
     let mut report = ForgetReport::default();
     let mut touched: Vec<EntityId> = Vec::new();
-
     for (entity, key) in memory_mention_keys(wtxn, scope, memory_id)? {
         if set_mention_archived(wtxn, scope, key, true)? {
             report.archived_mentions += 1;
@@ -331,13 +368,7 @@ pub fn entity_forget_memory(
             report.archived_relations += 1;
         }
     }
-
-    for entity in touched {
-        if !has_name(wtxn, keys, entity, MentionResidency::Live)? {
-            report.unnamed.push(entity);
-        }
-    }
-    Ok(report)
+    Ok((report, touched))
 }
 
 /// Undo a `FORGET` inside its grace window: the archived mentions and
@@ -515,6 +546,79 @@ pub fn entity_erase_subject_phase1(
     scope: RowScope,
     subject: SubjectId,
 ) -> Result<ErasureReport, EntityOpError> {
+    let step = entity_erase_subject_step(wtxn, keys, scope, subject, NonZeroUsize::MAX)?;
+    Ok(step.report)
+}
+
+/// One bounded step of [`entity_erase_subject_phase1`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubjectGraphStep {
+    report: ErasureReport,
+    surviving: Vec<RelationId>,
+    cited: Vec<MemoryId>,
+    changed: usize,
+    more: bool,
+}
+
+impl SubjectGraphStep {
+    /// What this step did to the entity graph. An entity is decided in the
+    /// step that removes the subject's last mention of it, so no entity is
+    /// reported by two steps.
+    #[must_use]
+    pub fn report(&self) -> &ErasureReport {
+        &self.report
+    }
+
+    /// Relations this step took the subject's attribution from that another
+    /// subject still asserts.
+    #[must_use]
+    pub fn surviving(&self) -> &[RelationId] {
+        &self.surviving
+    }
+
+    /// Memories cited by the mentions this step removed, in first-seen order.
+    #[must_use]
+    pub fn cited(&self) -> &[MemoryId] {
+        &self.cited
+    }
+
+    /// Relation attributions and mentions this step removed.
+    #[must_use]
+    pub fn changed(&self) -> usize {
+        self.changed
+    }
+
+    /// Whether the subject still asserts a relation or holds a mention in
+    /// the scope.
+    #[must_use]
+    pub fn more(&self) -> bool {
+        self.more
+    }
+
+    /// Consumes the step into its report.
+    #[must_use]
+    pub fn into_report(self) -> ErasureReport {
+        self.report
+    }
+}
+
+/// Erasure phase 1 for the entity graph, removing at most `limit` of the
+/// subject's relation attributions and mentions, relations first.
+///
+/// Each step selects from the state it runs against: what an earlier step
+/// removed is no longer listed, so repeating steps until
+/// [`SubjectGraphStep::more`] is false reaches the state one unbounded call
+/// reaches. Refusals are those of [`entity_erase_subject_phase1`].
+///
+/// # Errors
+/// As [`entity_erase_subject_phase1`].
+pub fn entity_erase_subject_step(
+    wtxn: &WriteTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    subject: SubjectId,
+    limit: NonZeroUsize,
+) -> Result<SubjectGraphStep, EntityOpError> {
     if subject.is_knowledge_base() {
         return Err(EntityOpError::Key(
             crate::tables::entity_mention::MentionKeyError::KnowledgeBaseSubject,
@@ -533,33 +637,42 @@ pub fn entity_erase_subject_phase1(
             ))
         }
     }
-    let mut report = ErasureReport::default();
-    let mut touched: Vec<EntityId> = Vec::new();
+    let limit = limit.get();
+    let mut step = SubjectGraphStep::default();
 
-    for relation in relations_asserted_by(wtxn, scope, subject)? {
+    for relation in relations_asserted_first_n(wtxn, scope, subject, limit)? {
         forget_subject_attribution(wtxn, scope, subject, relation)?;
+        step.changed += 1;
         // The row goes only when nothing attributes it any more. A
         // shared edge outlives one contributor's erasure; the edge this
         // subject alone asserted does not.
-        if !relation_has_any_contributor(wtxn, scope, relation)?
-            && remove_relation(wtxn, scope, relation)?
-        {
-            report.relations_removed += 1;
+        if relation_has_any_contributor(wtxn, scope, relation)? {
+            step.surviving.push(relation);
+        } else if remove_relation(wtxn, scope, relation)? {
+            step.report.relations_removed += 1;
         }
     }
 
+    let mut touched: Vec<EntityId> = Vec::new();
     let mut after = None;
-    loop {
+    while step.changed < limit {
         let (page, next) = subject_mention_key_page(wtxn, scope, subject, after)?;
         if page.is_empty() {
             break;
         }
-        for (entity, key, _) in page {
-            if remove_mention(wtxn, scope, key)? {
-                report.mentions_removed += 1;
+        for (entity, key, memory) in page {
+            if step.changed == limit {
+                break;
             }
+            if remove_mention(wtxn, scope, key)? {
+                step.report.mentions_removed += 1;
+            }
+            step.changed += 1;
             if !touched.contains(&entity) {
                 touched.push(entity);
+            }
+            if !step.cited.contains(&memory) {
+                step.cited.push(memory);
             }
         }
         let Some(cursor) = next else { break };
@@ -567,39 +680,69 @@ pub fn entity_erase_subject_phase1(
     }
 
     for entity in touched {
+        // A later step removes the rest of this subject's mentions of the
+        // entity and decides it then.
+        if subject_mentions_entity(wtxn, scope, subject, entity)? {
+            continue;
+        }
         if has_name(wtxn, keys, entity, MentionResidency::LiveOrArchived)? {
-            report.renamed.push(entity);
+            step.report.renamed.push(entity);
         } else {
             mark_orphaned(wtxn, keys, entity)?;
-            report.orphaned.push(entity);
+            step.report.orphaned.push(entity);
         }
     }
-    Ok(report)
+    step.more = !relations_asserted_first_n(wtxn, scope, subject, 1)?.is_empty()
+        || !subject_mention_key_page(wtxn, scope, subject, None)?
+            .0
+            .is_empty();
+    Ok(step)
 }
 
-/// Mark an entity `ORPHANED` and destroy the name-derived structure that
-/// carried its name: the identity tag, every alias tag, every trigram and
-/// the vector.
-///
-/// The tag goes at phase 1 rather than at collection. A row with no
-/// recoverable mention can never be named again, so a tag still sitting
-/// on it is residue with no function — and a tag is the one name-derived
-/// field no key destruction reaches.
-pub(super) fn mark_orphaned(
+/// The first `take` relations one subject asserted in one scope.
+fn relations_asserted_first_n(
     wtxn: &WriteTransaction,
-    keys: &dyn EntityKeys,
-    entity_id: EntityId,
-) -> Result<(), EntityOpError> {
-    let Some(row) = read_entity_inside_wtxn(wtxn, entity_id)? else {
-        return Ok(());
-    };
-    teardown_resolver_indexes(wtxn, keys, &row)?;
-    let mut next = row;
-    next.flags |= flags::ORPHANED;
-    next.name_tag = NO_NAME_TAG;
-    let mut t = wtxn.open_table(ENTITIES_TABLE)?;
-    t.insert(&next.entity_id_bytes, &next)?;
-    Ok(())
+    scope: RowScope,
+    subject: SubjectId,
+    take: usize,
+) -> Result<Vec<RelationId>, EntityOpError> {
+    let t = wtxn.open_table(RELATIONS_BY_SUBJECT_TABLE)?;
+    let (lo, hi) = relations_of_subject_bounds(scope, subject);
+    let mut out = Vec::new();
+    for entry in t.range(lo..=hi)?.take(take) {
+        let (k, _) = entry?;
+        out.push(RelationId::from_bytes(k.value().3));
+    }
+    Ok(out)
+}
+
+/// Whether `subject` still holds a mention of `entity` in `scope`.
+fn subject_mentions_entity(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    subject: SubjectId,
+    entity: EntityId,
+) -> Result<bool, EntityOpError> {
+    let t = wtxn.open_table(ENTITY_MENTIONS_BY_SUBJECT_TABLE)?;
+    let (s, e) = (subject.to_bytes(), entity.to_bytes());
+    let lo = (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        s,
+        e,
+        0,
+        [0x00; 16],
+    );
+    let hi = (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        s,
+        e,
+        u64::MAX,
+        [0xFF; 16],
+    );
+    let found = t.range(lo..=hi)?.next().transpose()?.is_some();
+    Ok(found)
 }
 
 /// Erasure phase 2, for the entity graph: collect the orphaned rows
@@ -656,7 +799,9 @@ pub enum Collected {
     /// its statements and relations onto the survivor, so the merged row
     /// is named by mentions and cited by nothing — and collecting it
     /// would stop the merged id resolving and leave the unmerge with no
-    /// row to restore from.
+    /// row to restore from. A **merge survivor** is kept too: every
+    /// entity merged into it redirects to its row, and its
+    /// `entity_merged_from` rows name it.
     KeptUnnamed,
     /// A mention is still recoverable, so the entity still has a name.
     /// Residency is not recoverability: an archived mention counts here.
@@ -665,9 +810,11 @@ pub enum Collected {
 
 /// Test one entity row for collection and act on the answer.
 ///
-/// Three things keep a row: a recoverable mention, a merge redirect out
-/// of it, and a readable citation of it. A row with none of the three is
-/// collected and its id stops resolving.
+/// Four things keep a row: a recoverable mention, a merge redirect out
+/// of it, an entity merged into it, and a readable citation of it. A row
+/// with none of the four is collected and its id stops resolving, so
+/// collection never leaves an `entity_merged_from` row naming a missing
+/// entity.
 ///
 /// # Errors
 /// Storage errors.
@@ -677,7 +824,7 @@ pub fn try_collect(
     scope: RowScope,
     entity_id: EntityId,
 ) -> Result<Collected, EntityOpError> {
-    let Some(row) = read_entity_inside_wtxn(wtxn, entity_id)? else {
+    let Some(row) = entity_identity_get_inside_wtxn(wtxn, entity_id)? else {
         return Ok(Collected::Yes);
     };
     if has_name(wtxn, keys, entity_id, MentionResidency::LiveOrArchived)? {
@@ -689,6 +836,9 @@ pub fn try_collect(
     // survivor, so the citation test below answers for the survivor and
     // never for this row.
     if row.merged_into_bytes.is_some() {
+        return Ok(Collected::KeptUnnamed);
+    }
+    if has_merged_from(wtxn, scope, entity_id)? {
         return Ok(Collected::KeptUnnamed);
     }
     if entity_is_cited_inside_wtxn(wtxn, scope, entity_id)? {
@@ -743,13 +893,25 @@ fn collect(
     Ok(())
 }
 
+/// Whether any entity was merged directly into `survivor` in `scope`.
+fn has_merged_from(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    survivor: EntityId,
+) -> Result<bool, EntityOpError> {
+    let t = wtxn.open_table(ENTITY_MERGED_FROM_TABLE)?;
+    let (lo, hi) = merged_from_bounds(scope, survivor);
+    let first = t.range(lo..=hi)?.next().transpose()?.is_some();
+    Ok(first)
+}
+
 fn has_name(
     wtxn: &WriteTransaction,
     keys: &dyn EntityKeys,
     entity_id: EntityId,
     residency: MentionResidency,
 ) -> Result<bool, EntityOpError> {
-    let Some(row) = read_entity_inside_wtxn(wtxn, entity_id)? else {
+    let Some(row) = entity_identity_get_inside_wtxn(wtxn, entity_id)? else {
         return Ok(false);
     };
     let mentions = entity_mention_views_inside_wtxn(wtxn, keys, entity_id)?;

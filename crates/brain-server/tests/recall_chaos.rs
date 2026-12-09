@@ -23,7 +23,7 @@ use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
-use brain_protocol::envelope::request::{EncodeRequest, RecallRequest};
+use brain_protocol::envelope::request::{EncodeRequest, RecallRequest, SpaceCreateRequest};
 use brain_protocol::Frame;
 use brain_protocol::RequestBody;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -33,7 +33,7 @@ use brain_server::config;
 
 mod support_harness;
 
-use support_harness::start;
+use support_harness::start_with_real_keystore;
 
 const FLAG_EOS: u8 = 1 << 7;
 
@@ -132,6 +132,26 @@ async fn encode_text(client: &mut TcpStream, stream_id: u32, text: &str) {
     );
 }
 
+/// Create the authenticated caller's space; every memory write needs one.
+async fn create_space(client: &mut TcpStream) {
+    let body = RequestBody::SpaceCreate(SpaceCreateRequest {
+        metadata: None,
+        request_id: *uuid::Uuid::now_v7().as_bytes(),
+        act_as: None,
+    });
+    let opcode = body.opcode().as_u16();
+    send_frame(client, Frame::new(opcode, FLAG_EOS, 99, body.encode()))
+        .await
+        .expect("send space create");
+    let resp = read_one_frame(client).await.expect("space create resp");
+    assert_eq!(
+        resp.header.opcode_u16(),
+        Opcode::SpaceCreateResp.as_u16(),
+        "space create failed: opcode={}",
+        resp.header.opcode_u16(),
+    );
+}
+
 async fn seed_fixture(client: &mut TcpStream) {
     let phrases = [
         "Priya prefers async meetings over standups",
@@ -196,11 +216,13 @@ fn recall_request() -> RecallRequest {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_mid_retrieval_recall_completes_within_two_seconds() {
     let outer = tokio::time::timeout(Duration::from_secs(45), async {
-        let server = start(1).await;
+        let data_dir = tempfile::TempDir::new().expect("tmp");
+        let server = start_with_real_keystore(data_dir.path()).await;
         let mut client = TcpStream::connect(server.data_plane_addr)
             .await
             .expect("connect");
         complete_handshake(&mut client, &server.token).await;
+        create_space(&mut client).await;
         seed_fixture(&mut client).await;
 
         // Send the retrieval recall but do NOT read the response yet —

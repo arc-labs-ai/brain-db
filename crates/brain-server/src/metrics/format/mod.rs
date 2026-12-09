@@ -32,7 +32,7 @@ use pipeline::{
     emit_read_degrade_metrics, emit_recall_rows_scanned_total, emit_recall_stage_duration_ms,
     emit_refusals_total, emit_retriever_metrics, emit_shard_active_tasks,
     emit_shard_admission_wait_ms, emit_shard_dispatch_wait_ms, emit_shard_queue_depth,
-    emit_write_stage_metrics, emit_writer_metrics,
+    emit_space_registry_metrics, emit_write_stage_metrics, emit_writer_metrics,
 };
 use resources::{
     emit_disk_bytes_total, emit_disk_page_bytes_total, emit_embed_cache_metrics,
@@ -309,6 +309,7 @@ pub async fn format(snap: &Snapshot<'_>) -> String {
         hnsw_counts,
     );
     emit_extraction_queue_gauges(&mut s, snap.shards).await;
+    emit_space_registry_metrics(&mut s, snap.shards).await;
     emit_request_metrics(&mut s, snap.request_metrics);
     emit_auto_edge_metrics(&mut s, snap.shards);
     emit_extractor_metrics(&mut s, snap.shards);
@@ -585,15 +586,15 @@ fn emit_request_metrics(out: &mut Exposition, m: &RequestMetrics) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shard::ShardRequest;
+    use crate::shard::test_support::{detached_handle, ShardInbox};
     use brain_ops::{SubmitOutcome, WriteStage};
     use std::time::Duration;
 
     #[tokio::test]
     async fn disconnected_hnsw_shard_returns_zero_counts() {
-        let (tx, rx) = flume::unbounded::<ShardRequest>();
-        drop(rx);
-        let shards = [ShardHandle::new_for_test(0, tx)];
+        let (handle, inbox) = detached_handle(0);
+        drop(inbox);
+        let shards = [handle];
         let mut out = Exposition::with_capacity(4096);
         let totals = emit_hnsw_counts(&mut out, &shards).await;
 
@@ -626,8 +627,8 @@ mod tests {
 
     #[test]
     fn resource_metric_families_have_one_help_and_type_header() {
-        let (tx, _rx) = flume::unbounded::<ShardRequest>();
-        let shards = [ShardHandle::new_for_test(0, tx)];
+        let (handle, _inbox) = detached_handle(0);
+        let shards = [handle];
         let mut out = Exposition::with_capacity(4096);
         emit_shard_runtime_metrics(&mut out, &shards);
         let io = io_metrics_snapshot();
@@ -680,9 +681,8 @@ mod tests {
     /// Build a handle whose writer family already carries one of
     /// everything the ack path records, so the exposition has real
     /// numbers to render rather than an all-zero skeleton.
-    fn shard_with_recorded_write() -> (ShardHandle, flume::Receiver<ShardRequest>) {
-        let (tx, rx) = flume::unbounded::<ShardRequest>();
-        let handle = ShardHandle::new_for_test(0, tx);
+    fn shard_with_recorded_write() -> (ShardHandle, ShardInbox) {
+        let (handle, inbox) = detached_handle(0);
         let m = handle.writer_metrics();
         m.record_idempotency(brain_ops::IdempotencyOutcome::Miss);
         m.record_submit("upsert_memory", SubmitOutcome::Ok, Duration::from_millis(3));
@@ -698,15 +698,14 @@ mod tests {
             .record(WriteStage::TantivyIndex, Duration::from_micros(3));
         m.stages()
             .record(WriteStage::RedbApply, Duration::from_micros(3_400));
-        // The receiver rides back out so the request channel stays
+        // The inbox rides back out so the request channel stays
         // connected for as long as the handle under test lives.
-        (handle, rx)
+        (handle, inbox)
     }
 
     #[test]
     fn confidence_sweep_family_renders_every_recorded_value() {
-        let (tx, _rx) = flume::unbounded::<ShardRequest>();
-        let handle = ShardHandle::new_for_test(0, tx);
+        let (handle, _inbox) = detached_handle(0);
         let m = handle.confidence_sweep_metrics();
         m.inc_cycles();
         m.add_rows_swept(9);
@@ -735,8 +734,8 @@ mod tests {
 
     #[test]
     fn an_llm_cache_handle_without_the_family_emits_only_headers() {
-        let (tx, _rx) = flume::unbounded::<ShardRequest>();
-        let shards = vec![ShardHandle::new_for_test(0, tx)];
+        let (handle, _inbox) = detached_handle(0);
+        let shards = vec![handle];
         let mut out = Exposition::with_capacity(4096);
         emit_llm_cache_sweep_metrics(&mut out, &shards);
         let out = out.into_string();
@@ -863,8 +862,8 @@ mod tests {
 
     #[test]
     fn write_stage_series_are_emitted_before_any_write_lands() {
-        let (tx, _rx) = flume::unbounded::<ShardRequest>();
-        let shards = vec![ShardHandle::new_for_test(0, tx)];
+        let (handle, _inbox) = detached_handle(0);
+        let shards = vec![handle];
         let mut out = Exposition::with_capacity(4096);
         emit_write_stage_metrics(&mut out, &shards);
         let out = out.into_string();

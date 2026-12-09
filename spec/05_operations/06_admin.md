@@ -63,8 +63,6 @@ operation is per-shard; most listings fan out across shards.
 | `GET /v1/audit` / `GET /v1/audit/export` | Extraction and resolution audit rows, paginated or bulk |
 | `GET /v1/schema/review` | Predicate review queue — names the corpus coined that no schema declared |
 | `POST /v1/api-keys` / `GET /v1/api-keys` / `DELETE /v1/api-keys/{id}` | Mint, list and revoke scope-bound API keys |
-| `GET /v1/spaces` | List spaces |
-| `DELETE /v1/spaces/{id}` | Cascade-delete a space and everything under it |
 | `POST /v1/memories/{id}/restore?namespace=…` | Undo a soft FORGET within grace |
 | `GET /v1/shards` / `POST /v1/shards` / `DELETE /v1/shards/{id}` | List, create and delete shards |
 
@@ -78,7 +76,7 @@ Specified in this section and **not built**:
 | `ADMIN_FLUSH_CACHES` | No route; caches are dropped by restarting |
 | `ADMIN_PROMOTE_TO_CONSOLIDATED` | No route; consolidation is the worker's business only |
 | `ADMIN_HEALTH_CHECK`'s detailed report | `/healthz` and `/readyz` answer yes/no; the per-check report below does not exist |
-| Per-space statistics | `GET /v1/spaces/{id}` answers **501** — it needs a `space_id` secondary index |
+| Per-space statistics and space routes | The admin plane registers no `/v1/spaces` route; `GET` and `DELETE` answer 404. Spaces are managed on the data plane (§9) |
 | Moving memories, reclassifying memories, and listing tombstones | No operator routes. The closest live paths are `POST /v1/extract/backfill` for re-extraction, and `MEMORY_LIST`, whose `include_tombstoned` flag is honoured at the row level while the timeline index holds no tombstoned rows to surface |
 | Token inspection and embedding migration | No operator routes. See [07.06 Migration](../07_embedding/06_migration.md) |
 
@@ -109,9 +107,8 @@ is requests waiting milliseconds for the executor, the second is memories
 waiting minutes to hours to become graph, and summing them hides both.
 `active_tasks` and `recent_errors` are specified and not populated.
 
-**Scopes.** Per-shard works, through `?shard=N`. Per-space does not:
-`GET /v1/spaces/{id}` returns 501 pending a `space_id` secondary index. There
-is no per-session stats surface.
+**Scopes.** Per-shard works, through `?shard=N`. There is no per-space or
+per-session stats surface.
 
 ## 4. Snapshot create — `POST /v1/snapshots`
 
@@ -195,7 +192,7 @@ A deployment whose metadata is corrupt while its WAL is intact therefore
 restores from a snapshot (§5) or restarts the shard on an intact log; it does
 not call anything.
 
-## 9. Spaces and sessions — data-plane ops, plus one admin route
+## 9. Spaces and sessions — data-plane ops
 
 A **space** is the tenant's store; a **session** is the tier below it
 ([20. Tenancy](../20_tenancy/00_purpose.md)). Neither is administered by an
@@ -205,17 +202,25 @@ lists its own sessions.
 ```
 SPACE_CREATE / SPACE_LIST / SPACE_DELETE          (wire)
 SESSION_CREATE / SESSION_LIST / SESSION_DELETE    (wire)
-
-GET    /v1/spaces            → list spaces
-GET    /v1/spaces/{id}       → 501, pending a space_id secondary index
-DELETE /v1/spaces/{id}       → cascade delete
 ```
 
-`DELETE /v1/spaces/{id}` hard-tombstones every memory under
-`(namespace, space)`, tears down the backing entity / statement / relation
-rows through the FORGET cascade, and drops the space registry row. It reuses
-the `SPACE_DELETE` wire path rather than reimplementing it, so the two cannot
-drift. There is **no `force` flag**: the cascade is what the operation is.
+The admin plane registers no `/v1/spaces` route: `GET` and `DELETE` on it answer
+404.
+
+**Deleting a space is the data-plane op `SPACE_DELETE` (opcode `0x0072`).** It
+takes no space name: it erases the caller's own space, resolved from the API
+key or `act_as`. It needs a data-plane key with the `FORGET` permission and no
+admin secret (`SPACE_CREATE` needs `ENCODE`, `SPACE_LIST` needs `RECALL`). The
+erase is committed through the writer, WAL before ack, and answers
+`{space, existed, memories_forgotten}`, where `existed` is false when the space
+had no registry row to remove. `SPACE_CREATE` refuses to re-create a deleted
+name with `StateConflict`. The apply path reaches no provider credential store,
+so the space's own provider overrides are not purged by `SPACE_DELETE` and stay
+readable until a caller holding that store removes them; the apply logs the
+warning `space delete erased no provider override` when the report shows no
+credential purge. There is no confirmation step and no dry run. Clients: the Python SDK's
+`delete_space(SpaceDeleteRequest(request_id=...))` and brain-edge's
+`DELETE /v1/spaces`.
 
 **Nothing renames a space or a session**, on either plane.
 
@@ -234,7 +239,7 @@ DELETE /v1/api-keys/{id}     → revoke
 
 Minting interns the namespace and binds the space and permissions to the key,
 which is why this route is the bootstrap for everything else (§16). Deleting
-an identity's data is the space cascade in §9, not a separate operation.
+an identity's data is the `SPACE_DELETE` in §9, not a separate operation.
 
 **Quotas are not here.** No admin route sets a per-space memory, session or
 rate limit. Brain enforces no quota of its own; the `quota:` response header
@@ -371,8 +376,6 @@ Admin routes vary widely. These are targets and rough shapes, not measurements:
 - `POST /v1/rebuild-ann`: up to minutes on a large shard — and **the call
   blocks for all of it**, returning the entry count and elapsed time it
   measured. There is no rebuild id to poll.
-- `DELETE /v1/spaces/{id}`: minutes for a large space; the cascade runs
-  before the response.
 
 **One route is asynchronous, and it is the only one.** `POST /v1/backfill`
 returns a run id, `GET /v1/backfill` reports progress, and
@@ -383,7 +386,7 @@ request duration rather than for a polling loop.
 ## 19. The "no admin in production" anti-pattern
 
 Some admin routes are useful in development and risky in production — a
-rebuild that blocks for minutes, a space delete that cascades, a snapshot
+rebuild that blocks for minutes, a snapshot
 restore that discards the shard's current state.
 
 **There is no per-operation switch.** `[admin]` carries exactly one field, the

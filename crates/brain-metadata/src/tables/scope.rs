@@ -320,9 +320,12 @@ impl RowScope {
     ///
     /// The question every write that seals a payload asks. A row here
     /// names no contributing end user and seals under the space-level
-    /// payload key, so no subject erasure reaches it; a row anywhere else
-    /// names one and seals under that subject's data key. The two are
-    /// refused in each other's place.
+    /// payload key, so no subject erasure reaches it; a row naming a
+    /// subject is refused here. In any other space a relation names a
+    /// subject and seals under that subject's data key, while an entity
+    /// mention either names one and seals the same way, or is
+    /// tenant-owned, names none and seals under the space-level payload
+    /// key.
     #[must_use]
     pub fn is_knowledge_space(&self) -> bool {
         self.space_id_bytes == self.knowledge_space()

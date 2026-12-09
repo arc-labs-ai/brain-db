@@ -22,7 +22,7 @@
 //! unfamiliar value does not destroy the rest of the frame; the `*Wire`
 //! enums provide the known construction vocabulary and boundary conversions.
 
-use crate::codec::cbor::{from_cbor_bytes, to_cbor_bytes};
+use crate::cbor::{from_cbor_bytes, to_cbor_bytes};
 use crate::codec::opcode::Opcode;
 use crate::connection::handshake::{AuthOkPayload, WelcomePayload};
 use crate::error::ProtocolError;
@@ -84,6 +84,7 @@ pub enum ResponseBody {
     /// split into per-batch streaming.
     MemoryList(MemoryListResponseFrame),
     MemoryInspect(MemoryInspectResponse),
+    MemoryFeedback(MemoryFeedbackResponse),
     /// Paginated typed-graph export page (nodes + edges). Single-frame in
     /// v1; nodes/edges may repeat across pages (dedup by id).
     GraphFetch(GraphFetchResponseFrame),
@@ -201,6 +202,7 @@ impl ResponseBody {
             Self::Unlink(_) => Opcode::UnlinkResp,
             Self::MemoryList(_) => Opcode::MemoryListResp,
             Self::MemoryInspect(_) => Opcode::MemoryInspectResp,
+            Self::MemoryFeedback(_) => Opcode::MemoryFeedbackResp,
             Self::GraphFetch(_) => Opcode::GraphFetchResp,
             Self::SubscribeEvent(_) => Opcode::SubscribeEvent,
             Self::Unsubscribe(_) => Opcode::UnsubscribeResp,
@@ -308,6 +310,7 @@ impl ResponseBody {
             Self::Unlink(r) => to_cbor_bytes(r),
             Self::MemoryList(r) => to_cbor_bytes(r),
             Self::MemoryInspect(r) => to_cbor_bytes(r),
+            Self::MemoryFeedback(r) => to_cbor_bytes(r),
             Self::GraphFetch(r) => to_cbor_bytes(r),
             Self::SubscribeEvent(r) => to_cbor_bytes(r),
             Self::Unsubscribe(r) => to_cbor_bytes(r),
@@ -393,6 +396,7 @@ impl ResponseBody {
             Opcode::UnlinkResp => Self::Unlink(from_cbor_bytes(bytes)?),
             Opcode::MemoryListResp => Self::MemoryList(from_cbor_bytes(bytes)?),
             Opcode::MemoryInspectResp => Self::MemoryInspect(from_cbor_bytes(bytes)?),
+            Opcode::MemoryFeedbackResp => Self::MemoryFeedback(from_cbor_bytes(bytes)?),
             Opcode::GraphFetchResp => Self::GraphFetch(from_cbor_bytes(bytes)?),
             Opcode::SubscribeEvent => Self::SubscribeEvent(from_cbor_bytes(bytes)?),
             Opcode::UnsubscribeResp => Self::Unsubscribe(from_cbor_bytes(bytes)?),

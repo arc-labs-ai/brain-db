@@ -24,7 +24,7 @@ use tracing::warn;
 use crate::admin::query;
 use crate::admin::util::{error_response, json_response};
 use crate::admin::AdminState;
-use crate::shard::rebuild::RebuildTarget;
+use crate::shard::RebuildTarget;
 
 /// `POST /v1/rebuild-ann` — rebuild the memory HNSW. Same work as
 /// `POST /v1/rebuild?index=memory_hnsw`.
@@ -77,6 +77,25 @@ fn index_param(query: &str) -> Option<&str> {
     None
 }
 
+/// Parse the `?index=` admin query value. Returns `None` for an
+/// unknown target so the route can answer `400`.
+fn target_from_query(s: &str) -> Option<RebuildTarget> {
+    match s {
+        "memory_hnsw" | "memory" | "ann" => Some(RebuildTarget::MemoryHnsw),
+        "entity_hnsw" | "entity" => Some(RebuildTarget::EntityHnsw),
+        "hype_hnsw" | "hype" => Some(RebuildTarget::HypeHnsw),
+        "statement_question_hnsw" | "statement_question" | "question_bridge" => {
+            Some(RebuildTarget::StatementQuestionHnsw)
+        }
+        "all" => Some(RebuildTarget::All),
+        "tantivy_memory" | "memory_text" | "lexical_memory" => Some(RebuildTarget::TantivyMemory),
+        "tantivy_statement" | "statement_text" | "lexical_statement" => {
+            Some(RebuildTarget::TantivyStatement)
+        }
+        _ => None,
+    }
+}
+
 /// `POST /v1/rebuild?index=<target>[&shard=N]` — rebuild any derived
 /// index from authoritative state.
 pub async fn handle_index(
@@ -90,7 +109,7 @@ pub async fn handle_index(
             "missing required ?index= parameter\n",
         ));
     };
-    let Some(target) = RebuildTarget::from_query(index_raw) else {
+    let Some(target) = target_from_query(index_raw) else {
         return Ok(error_response(
             StatusCode::BAD_REQUEST,
             "unknown index: expected one of memory_hnsw, entity_hnsw, \
@@ -125,5 +144,50 @@ pub async fn handle_index(
                 "index rebuild failed\n",
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebuild_target_from_query_parses_known_and_rejects_unknown() {
+        assert_eq!(
+            target_from_query("memory_hnsw"),
+            Some(RebuildTarget::MemoryHnsw)
+        );
+        assert_eq!(
+            target_from_query("entity_hnsw"),
+            Some(RebuildTarget::EntityHnsw)
+        );
+        assert_eq!(
+            target_from_query("hype_hnsw"),
+            Some(RebuildTarget::HypeHnsw)
+        );
+        assert_eq!(
+            target_from_query("statement_question_hnsw"),
+            Some(RebuildTarget::StatementQuestionHnsw)
+        );
+        assert_eq!(target_from_query("all"), Some(RebuildTarget::All));
+        assert_eq!(
+            target_from_query("tantivy_memory"),
+            Some(RebuildTarget::TantivyMemory)
+        );
+        assert_eq!(
+            target_from_query("memory_text"),
+            Some(RebuildTarget::TantivyMemory)
+        );
+        assert_eq!(
+            target_from_query("tantivy_statement"),
+            Some(RebuildTarget::TantivyStatement)
+        );
+        assert_eq!(
+            target_from_query("statement_text"),
+            Some(RebuildTarget::TantivyStatement)
+        );
+        // Bare "tantivy" is ambiguous (which lexical index?) → unknown.
+        assert_eq!(target_from_query("tantivy"), None);
+        assert_eq!(target_from_query(""), None);
     }
 }

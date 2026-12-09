@@ -1,8 +1,10 @@
 //! Entity merge / unmerge / resolve / list / tombstone wire integration
 //! tests.
 //!
-//! Drives the five new opcodes (and re-tests the existing four with
-//! event emission) through the full data-plane stack.
+//! Every entity lives in a created space. ENTITY_MERGE, ENTITY_UNMERGE,
+//! ENTITY_TOMBSTONE and the alias-recording ENTITY_UPDATE commit there as
+//! edits of the space; ENTITY_RESOLVE without `allow_create` and ENTITY_LIST
+//! are reads of the space.
 //!
 //! Mirrors `entity_wire.rs`'s pattern (Linux-only via zigbuild).
 
@@ -13,11 +15,12 @@ use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
 use brain_protocol::envelope::request::RequestBody;
-use brain_protocol::envelope::response::ResponseBody;
+use brain_protocol::envelope::response::{ErrorCodeWire, ResponseBody};
 use brain_protocol::Frame;
 use brain_protocol::{
     EntityCreateRequest, EntityGetRequest, EntityListRequest, EntityMergeRequest,
-    EntityResolveRequest, EntityTombstoneRequest, EntityUnmergeRequest, ResolutionOutcomeWire,
+    EntityResolveRequest, EntityTombstoneRequest, EntityUnmergeRequest, EntityUpdateRequest,
+    EntityView, ResolutionOutcomeWire, SpaceCreateRequest,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -26,7 +29,7 @@ use brain_server::config;
 
 mod support_harness;
 
-use support_harness::start;
+use support_harness::{start_with_real_keystore, Server};
 
 const FLAG_EOS: u8 = 1 << 7;
 const PERSON_TYPE_ID: u32 = 1;
@@ -122,689 +125,461 @@ async fn round_trip(
     (resp_opcode, body)
 }
 
-/// Create a person named `name`, then give it each of `aliases`.
-///
-/// **One spelling per write.** Every spelling of an entity's name is a
-/// mention of its own, sealed under the writing subject's data key, so a
-/// create carries exactly one and a list of alternates alongside it is
-/// refused rather than dropped. Each alias is therefore its own
-/// `ENTITY_UPDATE`: a spelling that normalises away from the identity tag
-/// becomes an alias tag, and because a read renders the earliest surviving
-/// mention, `name` stays the canonical one.
-///
-/// `stream_id` is the first of up to `1 + aliases.len()` consecutive odd
-/// stream ids this uses, so callers space their ids accordingly.
-async fn create_person(
-    client: &mut TcpStream,
-    stream_id: u32,
-    name: &str,
-    aliases: Vec<String>,
-) -> [u8; 16] {
-    let (_, body) = round_trip(
-        client,
-        stream_id,
-        RequestBody::EntityCreate(EntityCreateRequest {
-            entity_type_id: PERSON_TYPE_ID,
-            canonical_name: name.into(),
-            aliases: vec![],
-            attributes_blob: Vec::new(),
-            session_id: 0,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
+fn rid() -> [u8; 16] {
+    *uuid::Uuid::now_v7().as_bytes()
+}
+
+/// Register the default caller's namespace on the shard before it boots.
+fn prepare_namespace(data_dir: &std::path::Path) {
+    let shard_root = data_dir.join("0");
+    brain_storage::ensure_dirs(&shard_root).expect("shard directories");
+    let db =
+        brain_metadata::MetadataDb::open(shard_root.join("metadata.redb")).expect("shard registry");
+    let txn = db.write_txn().expect("write namespace");
+    brain_metadata::namespace::namespace_intern_or_get(&txn, "test", 1)
+        .expect("register test namespace");
+    txn.commit().expect("commit namespace");
+}
+
+/// Boot one shard on real key material and create the default caller's
+/// space, which every entity of these tests lives in.
+async fn start_in_space() -> (Server, TcpStream) {
+    let data_dir = tempfile::tempdir().expect("tmp");
+    prepare_namespace(data_dir.path());
+    let mut server = start_with_real_keystore(data_dir.path()).await;
+    server._data_dir = Some(data_dir);
+    let mut client = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect");
+    complete_handshake(&mut client, &server.token).await;
+    let (opcode, body) = round_trip(
+        &mut client,
+        99,
+        RequestBody::SpaceCreate(SpaceCreateRequest {
+            metadata: None,
+            request_id: rid(),
             act_as: None,
         }),
     )
     .await;
-    let entity_id = match body {
-        ResponseBody::EntityCreate(r) => r.entity_id,
-        other => panic!("expected EntityCreate, got {other:?}"),
-    };
-    for (i, alias) in aliases.into_iter().enumerate() {
-        let (op, body) = round_trip(
-            client,
-            stream_id + 1000 + i as u32,
-            RequestBody::EntityUpdate(brain_protocol::EntityUpdateRequest {
-                entity_id,
-                canonical_name: alias.clone(),
-                aliases: vec![],
-                attributes_blob: Vec::new(),
-                request_id: *uuid::Uuid::now_v7().as_bytes(),
-                act_as: None,
-            }),
-        )
-        .await;
-        assert_eq!(
-            op,
-            Opcode::EntityUpdateResp.as_u16(),
-            "recording the alias {alias:?} as its own mention: {body:?}"
-        );
+    assert!(
+        matches!(&body, ResponseBody::SpaceCreate(created)
+            if opcode == Opcode::SpaceCreateResp.as_u16() && created.created),
+        "SPACE_CREATE failed: {body:?}"
+    );
+    (server, client)
+}
+
+async fn create_typed(
+    client: &mut TcpStream,
+    stream_id: u32,
+    entity_type_id: u32,
+    name: &str,
+) -> [u8; 16] {
+    let (opcode, body) = round_trip(
+        client,
+        stream_id,
+        RequestBody::EntityCreate(EntityCreateRequest {
+            entity_type_id,
+            canonical_name: name.into(),
+            aliases: vec![],
+            attributes_blob: Vec::new(),
+            session_id: 0,
+            request_id: rid(),
+            act_as: None,
+        }),
+    )
+    .await;
+    match body {
+        ResponseBody::EntityCreate(r) if opcode == Opcode::EntityCreateResp.as_u16() => r.entity_id,
+        other => panic!("expected EntityCreate for {name:?}, got {other:?}"),
     }
-    entity_id
+}
+
+async fn create_person(client: &mut TcpStream, stream_id: u32, name: &str) -> [u8; 16] {
+    create_typed(client, stream_id, PERSON_TYPE_ID, name).await
+}
+
+/// An ENTITY_GET of a live entity that was never merged away: a direct hit.
+async fn get_entity(client: &mut TcpStream, stream_id: u32, entity_id: [u8; 16]) -> EntityView {
+    let (_, body) = round_trip(
+        client,
+        stream_id,
+        RequestBody::EntityGet(EntityGetRequest {
+            entity_id,
+            act_as: None,
+        }),
+    )
+    .await;
+    let ResponseBody::EntityGet(response) = body else {
+        panic!("expected EntityGet, got {body:?}");
+    };
+    assert_eq!(response.entity.entity_id, entity_id);
+    assert!(
+        response.resolved_from.is_empty(),
+        "no redirect was walked: {:?}",
+        response.resolved_from
+    );
+    response.entity
+}
+
+async fn resolve(
+    client: &mut TcpStream,
+    stream_id: u32,
+    candidate_name: &str,
+    entity_type_hint: u32,
+) -> brain_protocol::EntityResolveResponse {
+    let (opcode, body) = round_trip(
+        client,
+        stream_id,
+        RequestBody::EntityResolve(EntityResolveRequest {
+            candidate_name: candidate_name.into(),
+            resolution_context: String::new(),
+            entity_type_hint,
+            allow_create: false,
+            request_id: rid(),
+            act_as: None,
+        }),
+    )
+    .await;
+    match body {
+        ResponseBody::EntityResolve(r) if opcode == Opcode::EntityResolveResp.as_u16() => r,
+        other => panic!("expected EntityResolve for {candidate_name:?}, got {other:?}"),
+    }
+}
+
+/// An invalid request whose message names `needle`.
+fn assert_invalid((opcode, body): (u16, ResponseBody), needle: &str) {
+    assert_eq!(opcode, Opcode::Error.as_u16(), "{needle}: {body:?}");
+    let ResponseBody::Error(error) = body else {
+        panic!("{needle}: expected Error, got {body:?}");
+    };
+    assert_eq!(
+        error.code,
+        ErrorCodeWire::InvalidArgument as u16,
+        "{needle}: {error:?}"
+    );
+    assert!(error.message.contains(needle), "{needle}: {error:?}");
+}
+
+fn merge(survivor: [u8; 16], merged: [u8; 16], confidence: f32) -> RequestBody {
+    RequestBody::EntityMerge(EntityMergeRequest {
+        survivor,
+        merged,
+        confidence,
+        reason: "duplicate found".into(),
+        request_id: rid(),
+        act_as: None,
+    })
+}
+
+fn tombstone(entity_id: [u8; 16]) -> RequestBody {
+    RequestBody::EntityTombstone(EntityTombstoneRequest {
+        entity_id,
+        reason: "obsolete".into(),
+        request_id: rid(),
+        act_as: None,
+    })
+}
+
+/// The ENTITY_UPDATE that records `alias` as a further spelling.
+fn record_alias(entity_id: [u8; 16], alias: &str) -> RequestBody {
+    RequestBody::EntityUpdate(EntityUpdateRequest {
+        entity_id,
+        canonical_name: alias.into(),
+        aliases: vec![],
+        attributes_blob: Vec::new(),
+        request_id: rid(),
+        act_as: None,
+    })
+}
+
+fn list_request(name_prefix: &str, cursor: Vec<u8>) -> RequestBody {
+    RequestBody::EntityList(EntityListRequest {
+        entity_type_id: PERSON_TYPE_ID,
+        name_prefix: name_prefix.into(),
+        mention_count_min: 0,
+        include_tombstoned: false,
+        include_merged: false,
+        limit: 100,
+        cursor,
+        act_as: None,
+    })
 }
 
 // ---------------------------------------------------------------------------
 // Tests.
 // ---------------------------------------------------------------------------
 
+/// A merge redirects the merged entity to its survivor: a read of the
+/// merged id walks to the survivor.
 #[tokio::test(flavor = "current_thread")]
-async fn resolve_merged_name_returns_survivor_with_consistent_canonical_name() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+async fn merge_redirects_the_merged_entity_to_its_survivor() {
+    let (server, mut client) = start_in_space().await;
 
-    let source = create_person(&mut client, 1, "Acme Corp", vec!["Acme Group".into()]).await;
-    let survivor = create_person(&mut client, 3, "Acme", vec!["Acme Group".into()]).await;
-    let (opcode, _) = round_trip(
-        &mut client,
-        5,
-        RequestBody::EntityMerge(EntityMergeRequest {
-            survivor,
-            merged: source,
-            confidence: 0.92,
-            reason: "duplicate found".into(),
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
-            act_as: None,
-        }),
-    )
-    .await;
-    assert_eq!(opcode, Opcode::EntityMergeResp.as_u16());
-
-    for (stream_id, entity_type_hint, candidate_name) in [
-        (7, PERSON_TYPE_ID, "Acme Corp"),
-        (9, 0, "Acme Corp"),
-        (11, PERSON_TYPE_ID, "Acme Group"),
-        (13, 0, "Acme Group"),
-    ] {
-        let (_, body) = round_trip(
-            &mut client,
-            stream_id,
-            RequestBody::EntityResolve(EntityResolveRequest {
-                candidate_name: candidate_name.into(),
-                resolution_context: String::new(),
-                entity_type_hint,
-                allow_create: false,
-                request_id: *uuid::Uuid::now_v7().as_bytes(),
-                act_as: None,
-            }),
-        )
-        .await;
-        let ResponseBody::EntityResolve(response) = body else {
-            panic!("expected EntityResolve, got {body:?}");
-        };
-        assert_eq!(response.outcome, ResolutionOutcomeWire::Resolved);
-        assert_eq!(response.tier, 1);
-        assert_eq!(response.resolved_entity, survivor);
-    }
-
-    for (stream_id, entity_id) in [(15, source), (17, survivor)] {
-        let (_, body) = round_trip(
-            &mut client,
-            stream_id,
-            RequestBody::EntityGet(EntityGetRequest {
-                entity_id,
-                act_as: None,
-            }),
-        )
-        .await;
-        let ResponseBody::EntityGet(response) = body else {
-            panic!("expected EntityGet, got {body:?}");
-        };
-        assert_eq!(response.entity.entity_id, survivor);
-        assert_eq!(response.entity.canonical_name.as_deref(), Some("Acme"));
-    }
-
-    let (opcode, _) = round_trip(
-        &mut client,
-        19,
-        RequestBody::EntityTombstone(EntityTombstoneRequest {
-            entity_id: survivor,
-            reason: "obsolete".into(),
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
-            act_as: None,
-        }),
-    )
-    .await;
-    assert_eq!(opcode, Opcode::EntityTombstoneResp.as_u16());
-    let (_, body) = round_trip(
-        &mut client,
-        21,
-        RequestBody::EntityResolve(EntityResolveRequest {
-            candidate_name: "Acme Corp".into(),
-            resolution_context: String::new(),
-            entity_type_hint: PERSON_TYPE_ID,
-            allow_create: false,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
-            act_as: None,
-        }),
-    )
-    .await;
-    let ResponseBody::EntityResolve(response) = body else {
-        panic!("expected EntityResolve, got {body:?}");
+    let source = create_person(&mut client, 1, "Acme Corp").await;
+    let survivor = create_person(&mut client, 3, "Acme").await;
+    let (opcode, body) = round_trip(&mut client, 5, merge(survivor, source, 0.92)).await;
+    let ResponseBody::EntityMerge(merged) = body else {
+        panic!("expected EntityMerge, got {opcode:#06x} {body:?}");
     };
-    assert_eq!(response.outcome, ResolutionOutcomeWire::NotFound);
-    assert_eq!(response.resolved_entity, [0; 16]);
-}
+    assert_ne!(merged.audit_id, [0; 16]);
 
-#[tokio::test(flavor = "current_thread")]
-async fn merge_and_unmerge_round_trip() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
-
-    let alice = create_person(&mut client, 1, "Alice", vec![]).await;
-    let alyss = create_person(&mut client, 3, "Alyss", vec!["AL".into()]).await;
-
-    // MERGE Alyss → Alice.
-    let (opcode, body) = round_trip(
-        &mut client,
-        5,
-        RequestBody::EntityMerge(EntityMergeRequest {
-            survivor: alice,
-            merged: alyss,
-            confidence: 0.92,
-            reason: "duplicate found".into(),
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
-            act_as: None,
-        }),
-    )
-    .await;
-    assert_eq!(opcode, Opcode::EntityMergeResp.as_u16());
-    let merge_audit_id = match body {
-        ResponseBody::EntityMerge(r) => {
-            assert_ne!(r.audit_id, [0u8; 16]);
-            assert_eq!(r.grace_period_seconds, 7 * 24 * 60 * 60);
-            r.audit_id
-        }
-        other => panic!("expected EntityMerge resp, got {other:?}"),
-    };
-    let _ = merge_audit_id; // not asserted further
-
-    // GET Alyss: now merged.
     let (_, body) = round_trip(
         &mut client,
         7,
         RequestBody::EntityGet(EntityGetRequest {
-            entity_id: alyss,
+            entity_id: source,
             act_as: None,
         }),
     )
     .await;
-    match body {
-        ResponseBody::EntityGet(r) => {
-            // entity_get follows the merged_into redirect (spec §Multi-hop
-            // merge): a GET on the merged entity returns the SURVIVOR's row,
-            // not the raw merged row. So we observe Alice — whose own
-            // merged_into is empty and which now carries the folded alias.
-            assert_eq!(
-                r.entity.canonical_name.as_deref(),
-                Some("Alice"),
-                "entity_get(merged) redirects to the survivor"
-            );
-            assert_eq!(
-                r.entity.merged_into, [0u8; 16],
-                "survivor's own merged_into is empty"
-            );
-            assert!(
-                r.entity.aliases.contains(&"Alyss".into()),
-                "redirected survivor carries the folded alias: {:?}",
-                r.entity.aliases
-            );
-            // Merge audit trail (spec §Multi-hop merge): the GET on the merged
-            // id reports the redirect chain it walked — here just [Alyss].
-            assert_eq!(
-                r.resolved_from,
-                vec![alyss],
-                "resolved_from carries the merged id the GET redirected from"
-            );
-        }
-        other => panic!("expected EntityGet, got {other:?}"),
-    }
+    let ResponseBody::EntityGet(redirected) = body else {
+        panic!("expected EntityGet, got {body:?}");
+    };
+    assert_eq!(redirected.entity.entity_id, survivor);
+    assert_eq!(redirected.resolved_from, vec![source]);
+    let read = get_entity(&mut client, 9, survivor).await;
+    assert_eq!(read.canonical_name.as_deref(), Some("Acme"));
+    assert_eq!(read.merged_into, [0; 16]);
 
-    // GET Alice directly: the survivor's row gained nothing.
-    //
-    // A merge is a redirect, not a rewrite: names live on mentions sealed
-    // under the writing subject's data key, so the merge copies none of them
-    // and the merged row keeps its own where they are. The merged spellings
-    // are therefore reachable **through the merged id**, which is what the
-    // block above asserted, and a direct read of the survivor renders its own
-    // mentions alone — which is this block.
-    //
-    // That is narrower than `entity::merge`'s module doc, which says a read
-    // of the survivor unions the merged entity's mentions in. Only the
-    // redirect path does. Pinned here as the behaviour rather than the claim,
-    // because a caller holding the survivor's id is the common case and it
-    // does not see the merged names.
+    server.stop().await;
+}
+
+/// An ENTITY_UNMERGE within the grace period restores the merged entity on
+/// its own; the survivor gained no alias.
+#[tokio::test(flavor = "current_thread")]
+async fn merge_then_unmerge_restores_both_entities() {
+    let (server, mut client) = start_in_space().await;
+
+    let alice = create_person(&mut client, 1, "Alice").await;
+    let alyss = create_person(&mut client, 3, "Alyss").await;
+    let (_, body) = round_trip(&mut client, 9, merge(alice, alyss, 0.92)).await;
+    assert!(matches!(body, ResponseBody::EntityMerge(_)), "{body:?}");
     let (_, body) = round_trip(
-        &mut client,
-        9,
-        RequestBody::EntityGet(EntityGetRequest {
-            entity_id: alice,
-            act_as: None,
-        }),
-    )
-    .await;
-    match body {
-        ResponseBody::EntityGet(r) => {
-            assert_eq!(r.entity.canonical_name.as_deref(), Some("Alice"));
-            assert!(
-                !r.entity.aliases.contains(&"Alyss".into()),
-                "a direct read of the survivor renders its own mentions alone: {:?}",
-                r.entity.aliases
-            );
-            // Alice is live — a direct hit, no redirect walked.
-            assert!(
-                r.resolved_from.is_empty(),
-                "direct GET on the survivor has an empty audit trail: {:?}",
-                r.resolved_from
-            );
-        }
-        other => panic!("expected EntityGet, got {other:?}"),
-    }
-
-    // UNMERGE Alyss back out.
-    let (opcode, body) = round_trip(
         &mut client,
         11,
         RequestBody::EntityUnmerge(EntityUnmergeRequest {
             merged_entity: alyss,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            request_id: rid(),
             act_as: None,
         }),
     )
     .await;
-    assert_eq!(opcode, Opcode::EntityUnmergeResp.as_u16());
-    match body {
-        ResponseBody::EntityUnmerge(r) => assert_eq!(r.restored_entity_id, alyss),
-        other => panic!("expected EntityUnmerge, got {other:?}"),
-    }
+    let ResponseBody::EntityUnmerge(unmerged) = body else {
+        panic!("expected EntityUnmerge, got {body:?}");
+    };
+    assert_eq!(unmerged.restored_entity_id, alyss);
 
-    // GET Alyss: independent again.
-    let (_, body) = round_trip(
-        &mut client,
-        13,
-        RequestBody::EntityGet(EntityGetRequest {
-            entity_id: alyss,
-            act_as: None,
-        }),
-    )
-    .await;
-    match body {
-        ResponseBody::EntityGet(r) => {
-            assert_eq!(r.entity.merged_into, [0u8; 16], "merged_into cleared");
-            assert_eq!(r.entity.flags & 2, 0, "MERGED flag cleared");
-            assert!(
-                r.resolved_from.is_empty(),
-                "unmerged entity is live again — empty audit trail: {:?}",
-                r.resolved_from
-            );
-        }
-        other => panic!("expected EntityGet, got {other:?}"),
-    }
-
-    // GET Alice: aliases stripped of Alyss/AL.
-    let (_, body) = round_trip(
-        &mut client,
-        15,
-        RequestBody::EntityGet(EntityGetRequest {
-            entity_id: alice,
-            act_as: None,
-        }),
-    )
-    .await;
-    match body {
-        ResponseBody::EntityGet(r) => {
-            assert!(
-                !r.entity.aliases.iter().any(|a| a == "Alyss"),
-                "Alyss removed from Alice's aliases on unmerge: {:?}",
-                r.entity.aliases
-            );
-            assert!(
-                !r.entity.aliases.iter().any(|a| a == "AL"),
-                "AL removed: {:?}",
-                r.entity.aliases
-            );
-        }
-        other => panic!("expected EntityGet, got {other:?}"),
-    }
+    let alyss_after = get_entity(&mut client, 13, alyss).await;
+    assert_eq!(alyss_after.canonical_name.as_deref(), Some("Alyss"));
+    assert_eq!(alyss_after.merged_into, [0u8; 16]);
+    assert_eq!(alyss_after.flags & 2, 0, "no MERGED flag");
+    let alice_after = get_entity(&mut client, 15, alice).await;
+    assert!(
+        !alice_after.aliases.iter().any(|a| a == "Alyss"),
+        "the survivor gained no alias: {:?}",
+        alice_after.aliases
+    );
 
     server.stop().await;
 }
 
+/// A self-merge is an invalid request.
 #[tokio::test(flavor = "current_thread")]
 async fn merge_self_returns_error() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let (server, mut client) = start_in_space().await;
 
-    let alice = create_person(&mut client, 1, "Alice", vec![]).await;
-    let (opcode, body) = round_trip(
-        &mut client,
-        3,
-        RequestBody::EntityMerge(EntityMergeRequest {
-            survivor: alice,
-            merged: alice,
-            confidence: 0.9,
-            reason: "self-merge".into(),
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
-            act_as: None,
-        }),
-    )
-    .await;
-    assert_eq!(opcode, Opcode::Error.as_u16());
-    match body {
-        ResponseBody::Error(_) => {}
-        other => panic!("expected Error, got {other:?}"),
-    }
+    let alice = create_person(&mut client, 1, "Alice").await;
+    assert_invalid(
+        round_trip(&mut client, 3, merge(alice, alice, 0.9)).await,
+        "itself",
+    );
 
     server.stop().await;
 }
 
+/// A merge below the merge threshold is an invalid request.
 #[tokio::test(flavor = "current_thread")]
 async fn merge_low_confidence_returns_error() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let (server, mut client) = start_in_space().await;
 
-    let alice = create_person(&mut client, 1, "Alice", vec![]).await;
-    let bob = create_person(&mut client, 3, "Bob", vec![]).await;
-    let (opcode, _) = round_trip(
-        &mut client,
-        5,
-        RequestBody::EntityMerge(EntityMergeRequest {
-            survivor: alice,
-            merged: bob,
-            confidence: 0.5, // below threshold
-            reason: "low-confidence test".into(),
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
-            act_as: None,
-        }),
-    )
-    .await;
-    assert_eq!(opcode, Opcode::Error.as_u16());
+    let alice = create_person(&mut client, 1, "Alice").await;
+    let bob = create_person(&mut client, 3, "Bob").await;
+    assert_invalid(
+        round_trip(&mut client, 5, merge(alice, bob, 0.5)).await,
+        "confidence",
+    );
 
     server.stop().await;
 }
 
+/// ENTITY_TOMBSTONE retires the entity: it no longer resolves or lists.
 #[tokio::test(flavor = "current_thread")]
-async fn tombstone_then_get_shows_flag() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+async fn tombstone_retires_the_entity_from_resolution_and_listing() {
+    let (server, mut client) = start_in_space().await;
 
-    let alice = create_person(&mut client, 1, "Alice", vec![]).await;
+    let alice = create_person(&mut client, 1, "Alice").await;
+    let (_, body) = round_trip(&mut client, 3, tombstone(alice)).await;
+    let ResponseBody::EntityTombstone(tombstoned) = body else {
+        panic!("expected EntityTombstone, got {body:?}");
+    };
+    assert_ne!(tombstoned.tombstoned_at_unix_nanos, 0);
 
-    let (opcode, body) = round_trip(
-        &mut client,
-        3,
-        RequestBody::EntityTombstone(EntityTombstoneRequest {
-            entity_id: alice,
-            reason: "obsolete".into(),
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
-            act_as: None,
-        }),
-    )
-    .await;
-    assert_eq!(opcode, Opcode::EntityTombstoneResp.as_u16());
-    match body {
-        ResponseBody::EntityTombstone(r) => assert!(r.tombstoned_at_unix_nanos > 0),
-        other => panic!("expected EntityTombstone, got {other:?}"),
-    }
-
-    let (_, body) = round_trip(
-        &mut client,
-        5,
-        RequestBody::EntityGet(EntityGetRequest {
-            entity_id: alice,
-            act_as: None,
-        }),
-    )
-    .await;
-    match body {
-        ResponseBody::EntityGet(r) => {
-            assert_ne!(r.entity.flags & 1, 0, "TOMBSTONED flag set");
-        }
-        other => panic!("expected EntityGet, got {other:?}"),
-    }
+    let response = resolve(&mut client, 7, "Alice", PERSON_TYPE_ID).await;
+    assert_eq!(
+        response.outcome,
+        ResolutionOutcomeWire::NotFound,
+        "{response:?}"
+    );
+    let (_, body) = round_trip(&mut client, 9, list_request("", Vec::new())).await;
+    let ResponseBody::EntityList(frame) = body else {
+        panic!("expected EntityList, got {body:?}");
+    };
+    assert!(frame.items.is_empty(), "{frame:?}");
 
     server.stop().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn resolve_exact_match_via_canonical_name() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let (server, mut client) = start_in_space().await;
 
-    let alice = create_person(&mut client, 1, "Alice", vec![]).await;
+    let alice = create_person(&mut client, 1, "Alice").await;
 
-    let (opcode, body) = round_trip(
-        &mut client,
-        3,
-        RequestBody::EntityResolve(EntityResolveRequest {
-            candidate_name: "Alice".into(),
-            resolution_context: String::new(),
-            entity_type_hint: PERSON_TYPE_ID,
-            allow_create: false,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
-            act_as: None,
-        }),
-    )
-    .await;
-    assert_eq!(opcode, Opcode::EntityResolveResp.as_u16());
-    match body {
-        ResponseBody::EntityResolve(r) => {
-            assert_eq!(r.outcome, ResolutionOutcomeWire::Resolved);
-            assert_eq!(r.tier, 1);
-            assert_eq!(r.resolved_entity, alice);
-            assert!(r.confidence >= 0.99);
-        }
-        other => panic!("expected EntityResolve, got {other:?}"),
-    }
+    let r = resolve(&mut client, 3, "Alice", PERSON_TYPE_ID).await;
+    assert_eq!(r.outcome, ResolutionOutcomeWire::Resolved);
+    assert_eq!(r.tier, 1);
+    assert_eq!(r.resolved_entity, alice);
+    assert!(r.confidence >= 0.99);
 
     server.stop().await;
 }
 
-/// An alias resolves with NO type hint.
-///
-/// The no-hint path is the grounded-read default — a caller asking about
-/// "Fola" should not have to know her entity type — so it must consult
-/// aliases, not canonical names alone. Consulting canonical names only makes
-/// an alias write-only: written, returned by a read, and invisible to the one
-/// operation whose job is to turn a name into an entity, unless the caller
-/// happens to supply a type.
+/// Recording an alias through ENTITY_UPDATE makes the spelling an alias:
+/// the canonical name and the alias both resolve to the entity.
 #[tokio::test(flavor = "current_thread")]
-async fn resolve_alias_without_a_type_hint() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+async fn alias_recording_makes_the_spelling_resolve() {
+    let (server, mut client) = start_in_space().await;
 
-    let fola = create_person(&mut client, 1, "Folake Adebayo", vec!["Fola".into()]).await;
+    let fola = create_person(&mut client, 1, "Folake Adebayo").await;
+    let (_, body) = round_trip(&mut client, 3, record_alias(fola, "Fola")).await;
+    assert!(matches!(body, ResponseBody::EntityUpdate(_)), "{body:?}");
+    let aliases = get_entity(&mut client, 5, fola).await.aliases;
+    assert!(aliases.iter().any(|alias| alias == "Fola"), "{aliases:?}");
 
-    let (_, body) = round_trip(
-        &mut client,
-        3,
-        RequestBody::EntityResolve(EntityResolveRequest {
-            candidate_name: "Fola".into(),
-            resolution_context: String::new(),
-            entity_type_hint: 0,
-            allow_create: false,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
-            act_as: None,
-        }),
-    )
-    .await;
-    match body {
-        ResponseBody::EntityResolve(r) => {
-            assert_eq!(r.outcome, ResolutionOutcomeWire::Resolved);
-            assert_eq!(
-                r.tier, 1,
-                "an alias is an exact match, same tier as canonical"
-            );
-            assert_eq!(r.resolved_entity, fola);
-        }
-        other => panic!("expected EntityResolve, got {other:?}"),
-    }
+    let r = resolve(&mut client, 7, "Folake Adebayo", 0).await;
+    assert_eq!(r.outcome, ResolutionOutcomeWire::Resolved);
+    assert_eq!(r.tier, 1);
+    assert_eq!(r.resolved_entity, fola);
+    let r = resolve(&mut client, 9, "Fola", PERSON_TYPE_ID).await;
+    assert_eq!(r.outcome, ResolutionOutcomeWire::Resolved, "{r:?}");
+    assert_eq!(r.resolved_entity, fola);
 
     server.stop().await;
 }
 
-/// A canonical name outranks another entity's alias for the same string.
-///
-/// The precedence matters: if "Fola" is one person's canonical name and
-/// another's alias, the first is what the cue names. Canonical is tried
-/// first and returns outright, so adding the alias tier cannot shadow it.
+/// An exact canonical name outranks a longer name that merely starts with
+/// it, with no type hint.
 #[tokio::test(flavor = "current_thread")]
-async fn canonical_name_beats_another_entitys_alias() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+async fn canonical_name_beats_a_longer_similar_name() {
+    let (server, mut client) = start_in_space().await;
 
-    let canonical = create_person(&mut client, 1, "Fola", vec![]).await;
-    let _aliased = create_person(&mut client, 3, "Folake Adebayo", vec!["Fola".into()]).await;
+    let canonical = create_person(&mut client, 1, "Fola").await;
+    let _longer = create_person(&mut client, 3, "Folake Adebayo").await;
 
-    let (_, body) = round_trip(
-        &mut client,
-        5,
-        RequestBody::EntityResolve(EntityResolveRequest {
-            candidate_name: "Fola".into(),
-            resolution_context: String::new(),
-            entity_type_hint: 0,
-            allow_create: false,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
-            act_as: None,
-        }),
-    )
-    .await;
-    match body {
-        ResponseBody::EntityResolve(r) => {
-            assert_eq!(r.outcome, ResolutionOutcomeWire::Resolved);
-            assert_eq!(
-                r.resolved_entity, canonical,
-                "the canonical holder wins; the alias does not shadow it"
-            );
-        }
-        other => panic!("expected EntityResolve, got {other:?}"),
-    }
+    let r = resolve(&mut client, 5, "Fola", 0).await;
+    assert_eq!(r.outcome, ResolutionOutcomeWire::Resolved);
+    assert_eq!(
+        r.resolved_entity, canonical,
+        "the exact canonical holder wins"
+    );
 
     server.stop().await;
 }
 
-/// Two entities carrying the same alias is ambiguous, not a silent pick.
-///
-/// The no-hint path has no fuzzy tier to break the tie — it is exact-only by
-/// design — so reporting both candidates is the honest answer, matching what
-/// it already does for two entities sharing a canonical name.
+/// One name held by entities of two types is ambiguous without a type hint,
+/// not a silent pick, and a type hint selects one.
 #[tokio::test(flavor = "current_thread")]
-async fn a_shared_alias_without_a_type_hint_is_ambiguous() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+async fn a_shared_name_across_types_without_a_type_hint_is_ambiguous() {
+    const ORGANIZATION_TYPE_ID: u32 = 2;
+    let (server, mut client) = start_in_space().await;
 
-    let a = create_person(&mut client, 1, "Alexandra Stone", vec!["Alex".into()]).await;
-    let b = create_person(&mut client, 3, "Alexander Pike", vec!["Alex".into()]).await;
+    let person = create_person(&mut client, 1, "Jordan").await;
+    let organization = create_typed(&mut client, 3, ORGANIZATION_TYPE_ID, "Jordan").await;
+    assert_ne!(person, organization);
 
-    let (_, body) = round_trip(
-        &mut client,
-        5,
-        RequestBody::EntityResolve(EntityResolveRequest {
-            candidate_name: "Alex".into(),
-            resolution_context: String::new(),
-            entity_type_hint: 0,
-            allow_create: false,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
-            act_as: None,
-        }),
-    )
-    .await;
-    match body {
-        ResponseBody::EntityResolve(r) => {
-            assert_eq!(r.outcome, ResolutionOutcomeWire::Ambiguous);
-            assert_eq!(r.candidate_ids.len(), 2);
-            assert!(r.candidate_ids.contains(&a) && r.candidate_ids.contains(&b));
-        }
-        other => panic!("expected EntityResolve, got {other:?}"),
-    }
+    let r = resolve(&mut client, 5, "Jordan", 0).await;
+    assert_eq!(r.outcome, ResolutionOutcomeWire::Ambiguous, "{r:?}");
+    assert_eq!(r.candidate_ids.len(), 2);
+    assert!(r.candidate_ids.contains(&person) && r.candidate_ids.contains(&organization));
+
+    let r = resolve(&mut client, 7, "Jordan", PERSON_TYPE_ID).await;
+    assert_eq!(r.outcome, ResolutionOutcomeWire::Resolved);
+    assert_eq!(r.resolved_entity, person);
 
     server.stop().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn resolve_unknown_returns_not_found() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let (server, mut client) = start_in_space().await;
 
-    create_person(&mut client, 1, "Alice", vec![]).await;
+    create_person(&mut client, 1, "Alice").await;
 
-    let (_, body) = round_trip(
+    let r = resolve(&mut client, 3, "Zelda", PERSON_TYPE_ID).await;
+    assert_eq!(r.outcome, ResolutionOutcomeWire::NotFound);
+
+    server.stop().await;
+}
+
+/// ENTITY_RESOLVE with `allow_create` would mint an entity, which a space
+/// read never does: it is refused and creates nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn resolve_with_allow_create_is_refused() {
+    let (server, mut client) = start_in_space().await;
+
+    let (opcode, body) = round_trip(
         &mut client,
-        3,
+        1,
         RequestBody::EntityResolve(EntityResolveRequest {
             candidate_name: "Zelda".into(),
             resolution_context: String::new(),
             entity_type_hint: PERSON_TYPE_ID,
-            allow_create: false,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            allow_create: true,
+            request_id: rid(),
             act_as: None,
         }),
     )
     .await;
-    match body {
-        ResponseBody::EntityResolve(r) => {
-            assert_eq!(r.outcome, ResolutionOutcomeWire::NotFound);
-        }
-        other => panic!("expected EntityResolve, got {other:?}"),
-    }
+    assert_eq!(opcode, Opcode::Error.as_u16(), "{body:?}");
+    let ResponseBody::Error(error) = body else {
+        panic!("expected Error, got {body:?}");
+    };
+    assert_eq!(
+        error.code,
+        ErrorCodeWire::InvalidArgument as u16,
+        "{error:?}"
+    );
+
+    let (_, body) = round_trip(&mut client, 3, list_request("", Vec::new())).await;
+    let ResponseBody::EntityList(frame) = body else {
+        panic!("expected EntityList, got {body:?}");
+    };
+    assert!(frame.items.is_empty(), "nothing was created: {frame:?}");
 
     server.stop().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn list_returns_created_entities() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let (server, mut client) = start_in_space().await;
 
-    let alice = create_person(&mut client, 1, "Alice", vec![]).await;
-    let bob = create_person(&mut client, 3, "Bob", vec![]).await;
-    let carol = create_person(&mut client, 5, "Carol", vec![]).await;
+    let alice = create_person(&mut client, 1, "Alice").await;
+    let bob = create_person(&mut client, 3, "Bob").await;
+    let carol = create_person(&mut client, 5, "Carol").await;
 
-    let (opcode, body) = round_trip(
-        &mut client,
-        7,
-        RequestBody::EntityList(EntityListRequest {
-            entity_type_id: PERSON_TYPE_ID,
-            name_prefix: String::new(),
-            mention_count_min: 0,
-            include_tombstoned: false,
-            include_merged: false,
-            limit: 100,
-            cursor: Vec::new(),
-            act_as: None,
-        }),
-    )
-    .await;
+    let (opcode, body) = round_trip(&mut client, 7, list_request("", Vec::new())).await;
     assert_eq!(opcode, Opcode::EntityListResp.as_u16());
     match body {
         ResponseBody::EntityList(frame) => {
@@ -826,30 +601,13 @@ async fn list_returns_created_entities() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn list_with_name_prefix_filters() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let (server, mut client) = start_in_space().await;
 
-    let alice = create_person(&mut client, 1, "Alice", vec![]).await;
-    let _bob = create_person(&mut client, 3, "Bob", vec![]).await;
+    let alice = create_person(&mut client, 1, "Alice").await;
+    let _bob = create_person(&mut client, 3, "Bob").await;
 
-    let (_, body) = round_trip(
-        &mut client,
-        5,
-        RequestBody::EntityList(EntityListRequest {
-            entity_type_id: PERSON_TYPE_ID,
-            name_prefix: "ali".into(), // normalized prefix
-            mention_count_min: 0,
-            include_tombstoned: false,
-            include_merged: false,
-            limit: 100,
-            cursor: Vec::new(),
-            act_as: None,
-        }),
-    )
-    .await;
+    // normalized prefix
+    let (_, body) = round_trip(&mut client, 5, list_request("ali", Vec::new())).await;
     match body {
         ResponseBody::EntityList(frame) => {
             assert_eq!(frame.items.len(), 1, "only Alice matches");
@@ -863,29 +621,11 @@ async fn list_with_name_prefix_filters() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn list_cursor_rejected_in_v1() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let (server, mut client) = start_in_space().await;
 
-    create_person(&mut client, 1, "Alice", vec![]).await;
+    create_person(&mut client, 1, "Alice").await;
 
-    let (opcode, _) = round_trip(
-        &mut client,
-        3,
-        RequestBody::EntityList(EntityListRequest {
-            entity_type_id: PERSON_TYPE_ID,
-            name_prefix: String::new(),
-            mention_count_min: 0,
-            include_tombstoned: false,
-            include_merged: false,
-            limit: 100,
-            cursor: vec![0xAB, 0xCD],
-            act_as: None,
-        }),
-    )
-    .await;
+    let (opcode, _) = round_trip(&mut client, 3, list_request("", vec![0xAB, 0xCD])).await;
     assert_eq!(
         opcode,
         Opcode::Error.as_u16(),

@@ -4,11 +4,13 @@
 #[path = "resident_exact_recall.rs"]
 mod exact_recall;
 pub use exact_recall::{
-    ExactRecallInputs, ExactRecallMetrics, ExactRecallOutput, ExactRecallTimings, RecallLaneMetrics,
+    ClaimOutcome, ExactRecallInputs, ExactRecallMetrics, ExactRecallOutput, ExactRecallTimings,
+    RecallLaneMetrics,
 };
 
 #[path = "resident_space_postings.rs"]
 mod postings;
+pub use postings::ProcessLexicalAnalyzer;
 
 #[cfg(test)]
 #[path = "resident_space_records_tests.rs"]
@@ -17,12 +19,24 @@ mod tests;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use brain_core::bounds::SlotStoreBounds;
 use brain_core::{
-    EdgeKind, EdgeKindRef, MemoryId, NamespaceId, NodeRef, RequestId, SlotIndex, TxnId,
+    EdgeKind, EdgeKindRef, MemoryId, NamespaceId, NodeRef, RequestId, SlotIndex, SpaceId, TxnId,
     MAX_SLOT_INDEX, VECTOR_DIM,
 };
+use brain_metadata::space_edit::{
+    check_space_edit, commit_space_edit, SpaceEdit, SpaceEditAnswer, SpaceEditCorruption,
+    SpaceEditError, SpaceEditOutcome,
+};
+use brain_metadata::space_schema::{
+    check_space_schema, commit_space_schema, SpaceSchemaCorruption, SpaceSchemaError,
+    SpaceSchemaOutcome, SpaceSchemaRequest,
+};
+use brain_metadata::space_usage::{SpaceMemoryUsage, SpaceUsageError};
 use brain_metadata::{
-    read_space_encode_receipt, read_space_txn_receipt,
+    commit_space_claim,
+    memory_frames::GenerationFrameReader,
+    read_space_claim_receipt, read_space_encode_receipt, read_space_txn_receipt,
     registry::{self, RegistryError},
     tables::edge::{
         list_memory_edges_from, list_memory_edges_to, visit_memory_incident_edges, EdgeKey,
@@ -32,12 +46,18 @@ use brain_metadata::{
     tables::next_lsn::NEXT_LSN_TABLE,
     tables::slot_version::{version_for_next_occupant, SlotVersionError},
     tables::space::SpaceMetadata,
-    ActiveSpaceProvision, ActiveSpaceRequest, ArtifactReader, ContentHitRequest,
-    GenerationKeyError, MemoryPayloadError, MetadataDb, MetadataDbError, PublishedSpaceRecords,
-    RowScope, SpaceEncodeReceipt, SpaceEncodeReceiptError, SpacePlacement, SpaceRecordsError,
-    SpaceRegistrationError, SpaceTxnReceipt, SpaceTxnReceiptError, SubjectDataKeys, SubjectId,
-    TextReader,
+    verify_lexical_stamp, ActiveSpaceProvision, ActiveSpaceRequest, ArtifactReader,
+    ContentHitRequest, EntityKeys, ExtractionQueueError, GenerationKeyError, LexicalAnalyzer,
+    LexicalIndexing, LexicalPostingsError, MemoryPayloadError, MetadataDb, MetadataDbError,
+    PublishedSpaceRecords, RowScope, SpaceClaim, SpaceClaimError, SpaceClaimReceipt,
+    SpaceDerivation, SpaceDerivationApplied, SpaceDerivationBatchCheck, SpaceDerivationCorruption,
+    SpaceDerivationError, SpaceEncodeReceipt, SpaceEncodeReceiptError, SpacePlacement,
+    SpaceRecordsError, SpaceRegistrationError, SpaceTxnReceipt, SpaceTxnReceiptError,
+    SubjectDataKeys, SubjectId, TextReader,
 };
+use brain_metadata::{ConsolidationCommitted, SpaceConsolidation};
+use brain_storage::frames::SegmentHandles;
+use brain_storage::layout::SpacePaths;
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::{
     payload::{SpaceEncodePayload, SpaceTransactionPayload},
@@ -46,9 +66,15 @@ use brain_storage::wal::{
 use brain_storage::{
     GenerationFileIdentity, NamespaceCatalog, SpaceGenerationPaths, SpaceIdentity,
 };
+use parking_lot::Mutex;
 use redb::{ReadableTable, ReadableTableMetadata};
 
-use super::{SpaceUseDrain, SpaceUseGate, SpaceUsePermit, SpaceUsePermitError};
+use crate::query::{LexicalState, SpaceCounts, SpaceStats, SpaceStatsError, VectorResidency};
+
+use super::{
+    SpaceAccessDrain, SpaceAccessError, SpaceAccessGate, SpaceReadCapacity, SpaceReadPermit,
+    SpaceWritePermit,
+};
 
 /// Owned metadata, optional text, and optional vector from one resident snapshot.
 pub type ResidentMemoryContent = (MemoryMetadata, Option<String>, Option<[f32; VECTOR_DIM]>);
@@ -72,13 +98,13 @@ pub enum ResidentSpaceRecordsError {
     #[error(transparent)]
     Records(#[from] SpaceRecordsError),
     #[error(transparent)]
-    Admission(#[from] SpaceUsePermitError),
+    Access(#[from] SpaceAccessError),
     #[error(transparent)]
     Metadata(#[from] MetadataDbError),
     #[error(transparent)]
-    Registry(#[from] RegistryError),
+    Registry(Box<RegistryError>),
     #[error(transparent)]
-    Registration(#[from] SpaceRegistrationError),
+    Registration(Box<SpaceRegistrationError>),
     #[error(transparent)]
     EncodeReceipt(#[from] SpaceEncodeReceiptError),
     #[error(transparent)]
@@ -86,7 +112,15 @@ pub enum ResidentSpaceRecordsError {
     #[error(transparent)]
     EncodeCommit(#[from] MetadataSinkError),
     #[error(transparent)]
-    Schema(#[from] brain_metadata::schema::declared::ExactSchemaReadError),
+    Claim(#[from] SpaceClaimError),
+    #[error(transparent)]
+    Derivation(#[from] SpaceDerivationError),
+    #[error(transparent)]
+    Edit(#[from] SpaceEditError),
+    #[error(transparent)]
+    SpaceSchema(#[from] SpaceSchemaError),
+    #[error(transparent)]
+    Usage(#[from] SpaceUsageError),
     #[error("slot {slot} is outside the 48-bit memory identifier range")]
     SlotOutOfRange { slot: SlotIndex },
     #[error("slot {slot} has a zero version in the resident records")]
@@ -120,6 +154,39 @@ pub enum ResidentSpaceRecordsError {
     ZeroMemoryEdgeLimit,
     #[error("space search index: {0}")]
     SearchIndex(String),
+    #[error("lexical postings: {0}")]
+    LexicalPostings(#[from] LexicalPostingsError),
+    #[error("space statistics: {0}")]
+    Stats(#[from] SpaceStatsError),
+}
+
+impl ResidentSpaceRecordsError {
+    /// The generation refused admission because its read lane is full, its
+    /// writer is held or it is draining. Nothing was read or written; the
+    /// same request can be admitted once a held permit is released.
+    #[must_use]
+    pub fn is_admission_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Access(
+                SpaceAccessError::ReadersAtCapacity
+                    | SpaceAccessError::WriterHeld
+                    | SpaceAccessError::Draining
+            )
+        )
+    }
+}
+
+impl From<RegistryError> for ResidentSpaceRecordsError {
+    fn from(error: RegistryError) -> Self {
+        Self::Registry(Box::new(error))
+    }
+}
+
+impl From<SpaceRegistrationError> for ResidentSpaceRecordsError {
+    fn from(error: SpaceRegistrationError) -> Self {
+        Self::Registration(Box::new(error))
+    }
 }
 
 pub struct ResidentMemoryInspection<A> {
@@ -150,43 +217,159 @@ impl<A> ResidentMemoryInspection<A> {
     }
 }
 
-// Declaration order closes the engine before its independent descriptor pin.
+/// Segment descriptors one resident generation holds for its lifetime.
+///
+/// Segments open on first read and stay open across reads, bounded by the
+/// slot's segment handle and index budgets. The lock is held only inside a
+/// synchronous read and never across an await.
+struct FrameHandles(Mutex<SegmentHandles>);
+
+impl FrameHandles {
+    fn new(paths: SpacePaths, space: SpaceId, store: SlotStoreBounds) -> Self {
+        Self(Mutex::new(SegmentHandles::new(
+            paths,
+            space,
+            store.segment_handles().get(),
+            store.segment_index_bytes().get(),
+        )))
+    }
+
+    /// Revalidate the held segments once, then run `read` over one reader.
+    /// The work is reported whether or not `read` succeeds.
+    fn with_reader<T, E>(
+        &self,
+        rtxn: &redb::ReadTransaction,
+        scope: RowScope,
+        cache_budget_bytes: usize,
+        read: impl FnOnce(&mut GenerationFrameReader<'_, '_>) -> Result<T, E>,
+    ) -> (Result<T, E>, FrameReadWork) {
+        let mut handles = self.0.lock();
+        let opens_before = handles.opens();
+        let (result, decodes, hits) = {
+            let mut scan = handles.scan();
+            let mut reader = GenerationFrameReader::new(&mut scan, rtxn, scope, cache_budget_bytes);
+            let result = read(&mut reader);
+            (result, reader.decodes(), reader.hits())
+        };
+        let work = FrameReadWork {
+            segment_opens: handles.opens() - opens_before,
+            frame_decodes: decodes,
+            cache_hits: hits,
+        };
+        (result, work)
+    }
+}
+
+/// What one frame-reading phase cost: descriptors opened or reopened,
+/// frames authenticated and decoded, and reads served from a decoded frame.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FrameReadWork {
+    segment_opens: u64,
+    frame_decodes: u64,
+    cache_hits: u64,
+}
+
+impl FrameReadWork {
+    #[must_use]
+    pub const fn segment_opens(&self) -> u64 {
+        self.segment_opens
+    }
+
+    #[must_use]
+    pub const fn frame_decodes(&self) -> u64 {
+        self.frame_decodes
+    }
+
+    #[must_use]
+    pub const fn cache_hits(&self) -> u64 {
+        self.cache_hits
+    }
+}
+
+// Declaration order closes the engine, then the segment descriptors, before
+// the independent descriptor pin that anchors both.
 struct Records {
     db: MetadataDb,
+    frames: FrameHandles,
     pin: PublishedSpaceRecords,
     namespace: NamespaceId,
+}
+
+/// The shard owner's store bounds: its own page cache over the installed
+/// machine's per-space segment bounds.
+fn machine_store(cache_bytes: NonZeroUsize) -> SlotStoreBounds {
+    SlotStoreBounds::for_machine(brain_core::bounds::active()).with_page_cache_bytes(cache_bytes)
 }
 
 /// Unique resident authority, used only on an owning blocking worker. A future
 /// resolver must ensure only one such owner is admitted for each generation.
 pub struct ResidentSpaceRecords {
     records: Arc<Records>,
-    gate: SpaceUseGate,
+    access: SpaceAccessGate,
 }
 
 impl ResidentSpaceRecords {
+    /// Open with the default read lane, a page cache of `cache_bytes`, and
+    /// the installed machine's per-space segment bounds.
     pub fn open(
         published: PublishedSpaceRecords,
         namespace: NamespaceId,
         catalog: &NamespaceCatalog,
         cache_bytes: NonZeroUsize,
-        operation_capacity: usize,
     ) -> Result<Self, ResidentSpaceRecordsError> {
-        Self::open_with(published, namespace, catalog, operation_capacity, |pin| {
-            pin.open_clean_pinned(cache_bytes)
+        Self::open_with_readers(
+            published,
+            namespace,
+            catalog,
+            machine_store(cache_bytes),
+            SpaceReadCapacity::DEFAULT,
+        )
+    }
+
+    /// Open with `store`'s page cache and segment bounds and `readers`
+    /// concurrent read permits beside the single writer.
+    pub fn open_with_readers(
+        published: PublishedSpaceRecords,
+        namespace: NamespaceId,
+        catalog: &NamespaceCatalog,
+        store: SlotStoreBounds,
+        readers: SpaceReadCapacity,
+    ) -> Result<Self, ResidentSpaceRecordsError> {
+        Self::open_with(published, namespace, catalog, store, readers, |pin| {
+            pin.open_clean_pinned(store.page_cache_bytes())
         })
     }
 
-    /// The owner has persisted the attested repair intent before this writable open.
+    /// The owner has persisted the attested repair intent before this writable
+    /// open, which runs on a page cache of `cache_bytes` and the installed
+    /// machine's per-space segment bounds.
     pub fn open_after_wal_reconciliation(
         published: PublishedSpaceRecords,
         namespace: NamespaceId,
         catalog: &NamespaceCatalog,
         cache_bytes: NonZeroUsize,
-        operation_capacity: usize,
     ) -> Result<Self, ResidentSpaceRecordsError> {
-        Self::open_with(published, namespace, catalog, operation_capacity, |pin| {
-            pin.open_for_replay(cache_bytes)
+        Self::open_after_wal_reconciliation_with_readers(
+            published,
+            namespace,
+            catalog,
+            machine_store(cache_bytes),
+            SpaceReadCapacity::DEFAULT,
+        )
+    }
+
+    /// The owner has persisted the attested repair intent before this writable
+    /// open, which runs on `store`'s page cache and segment bounds and admits
+    /// `readers` concurrent read permits beside the writer.
+    pub fn open_after_wal_reconciliation_with_readers(
+        published: PublishedSpaceRecords,
+        namespace: NamespaceId,
+        catalog: &NamespaceCatalog,
+        store: SlotStoreBounds,
+        readers: SpaceReadCapacity,
+    ) -> Result<Self, ResidentSpaceRecordsError> {
+        Self::open_with(published, namespace, catalog, store, readers, |pin| {
+            pin.open_for_replay(store.page_cache_bytes())
         })
     }
 
@@ -194,7 +377,8 @@ impl ResidentSpaceRecords {
         published: PublishedSpaceRecords,
         namespace: NamespaceId,
         catalog: &NamespaceCatalog,
-        operation_capacity: usize,
+        store: SlotStoreBounds,
+        readers: SpaceReadCapacity,
         open: impl FnOnce(
             PublishedSpaceRecords,
         ) -> Result<(MetadataDb, PublishedSpaceRecords), SpaceRecordsError>,
@@ -207,11 +391,23 @@ impl ResidentSpaceRecords {
         if !locator_matches {
             return Err(ResidentSpaceRecordsError::NamespaceLocatorMismatch);
         }
-        let gate = SpaceUseGate::new(identity, operation_capacity)?;
+        let access = SpaceAccessGate::new(identity, readers);
         let (db, pin) = open(published)?;
+        let frames = FrameHandles::new(
+            pin.generation()
+                .frame_paths()
+                .map_err(SpaceRecordsError::from)?,
+            identity.space(),
+            store,
+        );
         Ok(Self {
-            records: Arc::new(Records { db, pin, namespace }),
-            gate,
+            records: Arc::new(Records {
+                db,
+                frames,
+                pin,
+                namespace,
+            }),
+            access,
         })
     }
 
@@ -245,27 +441,51 @@ impl ResidentSpaceRecords {
 
     #[must_use]
     pub fn identity(&self) -> SpaceIdentity {
-        self.gate.identity()
+        self.access.identity()
     }
 
-    pub fn try_acquire(
+    /// Admit one reader of this generation. A held write permit never
+    /// refuses it; only a full read lane or a draining generation does.
+    pub fn try_read(
         &self,
         identity: SpaceIdentity,
-    ) -> Result<ResidentSpaceUse, ResidentSpaceRecordsError> {
-        let permit = self.gate.admission().try_acquire(identity)?;
-        Ok(ResidentSpaceUse {
-            records: Arc::clone(&self.records),
-            permit: Arc::new(permit),
+    ) -> Result<ResidentSpaceRead, ResidentSpaceRecordsError> {
+        let permit = self.access.admission().try_read(identity)?;
+        Ok(ResidentSpaceRead {
+            resident: ResidentSpaceUse {
+                records: Arc::clone(&self.records),
+                permit: Arc::new(UseCharge::Read(permit)),
+            },
         })
     }
 
+    /// Admit this generation's single writer. A second writer is refused with
+    /// [`SpaceAccessError::WriterHeld`]; held readers never refuse it.
+    pub fn try_write(
+        &self,
+        identity: SpaceIdentity,
+    ) -> Result<ResidentSpaceWrite, ResidentSpaceRecordsError> {
+        let permit = self.access.admission().try_write(identity)?;
+        Ok(ResidentSpaceWrite {
+            resident: ResidentSpaceUse {
+                records: Arc::clone(&self.records),
+                permit: Arc::new(UseCharge::Write(permit)),
+            },
+        })
+    }
+
+    #[must_use]
+    pub fn read_capacity(&self) -> SpaceReadCapacity {
+        self.access.read_capacity()
+    }
+
     /// Read a terminal commit receipt from this exact generation while holding
-    /// the normal counted resident-use permit.
+    /// one read permit.
     pub fn transaction_receipt(
         &self,
         transaction_id: TxnId,
     ) -> Result<Option<SpaceTxnReceipt>, ResidentSpaceRecordsError> {
-        self.try_acquire(self.identity())?
+        self.try_read(self.identity())?
             .transaction_receipt(transaction_id)
     }
 
@@ -273,7 +493,7 @@ impl ResidentSpaceRecords {
     pub fn begin_close(self) -> DrainingSpaceRecords {
         DrainingSpaceRecords {
             records: self.records,
-            drain: self.gate.begin_drain(),
+            drain: self.access.begin_drain(),
         }
     }
 }
@@ -283,7 +503,22 @@ impl ResidentSpaceRecords {
 /// The records drop before the permit so zero counts imply no read owner.
 pub struct ResidentSpaceUse {
     records: Arc<Records>,
-    permit: Arc<SpaceUsePermit>,
+    permit: Arc<UseCharge>,
+}
+
+/// The counted permit a resident use holds: one reader or the single writer.
+enum UseCharge {
+    Read(SpaceReadPermit),
+    Write(SpaceWritePermit),
+}
+
+impl UseCharge {
+    fn identity(&self) -> SpaceIdentity {
+        match self {
+            Self::Read(permit) => permit.identity(),
+            Self::Write(permit) => permit.identity(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -309,6 +544,20 @@ pub struct RecordsPhaseSnapshot<'a> {
     txn: &'a redb::ReadTransaction,
 }
 
+/// One read transaction of an admitted generation, held for a whole query so
+/// that every phase reads the same committed state. A commit that lands while
+/// the query runs is invisible to every phase of it.
+pub struct PinnedRecordsSnapshot {
+    txn: redb::ReadTransaction,
+}
+
+impl PinnedRecordsSnapshot {
+    #[must_use]
+    pub fn phase(&self) -> RecordsPhaseSnapshot<'_> {
+        RecordsPhaseSnapshot { txn: &self.txn }
+    }
+}
+
 impl RecordsPhaseSnapshot<'_> {
     pub fn frontier(&self) -> Result<RecordsFrontier, ResidentSpaceRecordsError> {
         let next_lsn = self
@@ -323,6 +572,53 @@ impl RecordsPhaseSnapshot<'_> {
         })
     }
 
+    /// Statistics of the generation in this snapshot: its memory rows, edges and
+    /// claims, the last applied LSN, and whether its lexical postings match the
+    /// process analyzer. Every memory row carries a vector, and the vector lane
+    /// decrypts each from the generation's files. With no cue the lexical estimate
+    /// charges every row.
+    pub fn stats(&self) -> Result<SpaceStats, ResidentSpaceRecordsError> {
+        self.stats_with(|_| Ok(None))
+    }
+
+    /// [`Self::stats`] with the lexical posting estimate `cue_postings` reads from
+    /// this same snapshot, asked only when the postings match the process analyzer.
+    fn stats_with(
+        &self,
+        cue_postings: impl FnOnce(
+            &redb::ReadTransaction,
+        ) -> Result<Option<u64>, ResidentSpaceRecordsError>,
+    ) -> Result<SpaceStats, ResidentSpaceRecordsError> {
+        let frontier = self.frontier()?;
+        let edges = table_len(self.txn, EDGES_TABLE)?;
+        let claims = table_len(
+            self.txn,
+            brain_metadata::tables::statement::STATEMENTS_TABLE,
+        )?;
+        let lexical = match verify_lexical_stamp(self.txn, &ProcessLexicalAnalyzer.stamp()) {
+            Ok(()) => LexicalState::Ready,
+            Err(LexicalPostingsError::StampAbsent | LexicalPostingsError::StampMismatch { .. }) => {
+                LexicalState::Absent
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let rows = frontier.memory_rows();
+        let mut counts = SpaceCounts::new(rows, rows, edges, claims)?;
+        if lexical == LexicalState::Ready {
+            if let Some(postings) = cue_postings(self.txn)? {
+                counts = counts.with_lexical_postings_estimate(postings);
+            }
+        }
+        let applied_lsn = Lsn(frontier.next_lsn().saturating_sub(1));
+        Ok(SpaceStats::observed(
+            counts,
+            lexical,
+            VectorResidency::OnDisk,
+            applied_lsn,
+            0,
+        )?)
+    }
+
     fn read<T, E>(
         db: &MetadataDb,
         map_error: impl FnOnce(ResidentSpaceRecordsError) -> E,
@@ -332,6 +628,18 @@ impl RecordsPhaseSnapshot<'_> {
             .read_txn()
             .map_err(|error| map_error(MetadataDbError::from(error).into()))?;
         read(&RecordsPhaseSnapshot { txn: &txn })
+    }
+}
+
+/// Entries in `table`; a table this generation never wrote holds none.
+fn table_len<K: redb::Key + 'static, V: redb::Value + 'static>(
+    txn: &redb::ReadTransaction,
+    table: redb::TableDefinition<'_, K, V>,
+) -> Result<u64, ResidentSpaceRecordsError> {
+    match txn.open_table(table) {
+        Ok(table) => Ok(table.len()?),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(0),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -412,6 +720,31 @@ impl ResidentSpaceUse {
         }
     }
 
+    /// Statistics of the admitted generation, read in one snapshot.
+    pub fn stats(&self) -> Result<SpaceStats, ResidentSpaceRecordsError> {
+        RecordsPhaseSnapshot::read(&self.records.db, std::convert::identity, |snapshot| {
+            snapshot.stats()
+        })
+    }
+
+    /// Statistics of the admitted generation with the lexical estimate of `cue`:
+    /// the sum of its terms' document frequencies, read in the same snapshot as
+    /// the row counts and never more than the rows. `keys(None)` opens the space
+    /// key the term key is sealed under.
+    pub fn stats_for<K: SubjectDataKeys>(
+        &self,
+        cue: &str,
+        keys: impl FnOnce(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    ) -> Result<SpaceStats, ResidentSpaceRecordsError> {
+        let namespace_id = self.records.namespace.raw();
+        let space = self.identity().space();
+        RecordsPhaseSnapshot::read(&self.records.db, std::convert::identity, |snapshot| {
+            snapshot.stats_with(|txn| {
+                postings::cue_document_frequency(txn, cue, keys, namespace_id, space)
+            })
+        })
+    }
+
     /// Hold one read transaction on the admitted generation for the phase.
     pub fn with_phase_snapshot<T, E>(
         &self,
@@ -419,6 +752,57 @@ impl ResidentSpaceUse {
         read: impl FnOnce(&RecordsPhaseSnapshot<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
         RecordsPhaseSnapshot::read(&self.records.db, map_error, read)
+    }
+
+    /// Open the read transaction a query holds across all of its phases.
+    pub fn pin_snapshot(&self) -> Result<PinnedRecordsSnapshot, ResidentSpaceRecordsError> {
+        let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
+        Ok(PinnedRecordsSnapshot { txn })
+    }
+
+    /// Hold one read transaction of this generation's rows, scoped to the
+    /// generation's own namespace and space.
+    pub fn with_scoped_snapshot<T, E>(
+        &self,
+        map_error: impl FnOnce(ResidentSpaceRecordsError) -> E,
+        read: impl FnOnce(&redb::ReadTransaction, RowScope) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let txn = self
+            .records
+            .db
+            .read_txn()
+            .map_err(|error| map_error(MetadataDbError::from(error).into()))?;
+        read(
+            &txn,
+            RowScope::new(self.records.namespace, self.identity().space()),
+        )
+    }
+
+    /// Run `read` over this generation's held segment handles, revalidated
+    /// once for the call. Frames decode at most once per call while their rows
+    /// fit `cache_budget_bytes`. Concurrent calls on one resident take turns.
+    /// The counters are returned even when `read` fails.
+    pub fn with_frame_reader<T, E>(
+        &self,
+        rtxn: &redb::ReadTransaction,
+        cache_budget_bytes: usize,
+        read: impl FnOnce(&mut GenerationFrameReader<'_, '_>) -> Result<T, E>,
+    ) -> (Result<T, E>, FrameReadWork) {
+        let scope = RowScope::new(self.records.namespace, self.identity().space());
+        self.records
+            .frames
+            .with_reader(rtxn, scope, cache_budget_bytes, read)
+    }
+
+    /// The generation's vector frame directory, for readers that open
+    /// segments themselves.
+    pub fn frame_paths(&self) -> Result<SpacePaths, ResidentSpaceRecordsError> {
+        Ok(self
+            .records
+            .pin
+            .generation()
+            .frame_paths()
+            .map_err(SpaceRecordsError::from)?)
     }
 
     pub fn with_memory_snapshot<T, E>(
@@ -479,6 +863,277 @@ impl ResidentSpaceUse {
         )?)
     }
 
+    /// Look up the request in this generation's claim receipt table.
+    pub fn claim_receipt(
+        &self,
+        request_id: RequestId,
+    ) -> Result<Option<SpaceClaimReceipt>, ResidentSpaceRecordsError> {
+        let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
+        Ok(read_space_claim_receipt(
+            &txn,
+            self.identity(),
+            self.records.namespace,
+            request_id,
+        )?)
+    }
+
+    /// Refuses a claim that its generation would refuse at commit, and writes nothing; the
+    /// returned receipt describes how the commit would end the claim in its cell.
+    pub fn check_claim(
+        &self,
+        claim: &SpaceClaim,
+    ) -> Result<SpaceClaimReceipt, ResidentSpaceRecordsError> {
+        let txn = self.records.db.write_txn().map_err(MetadataDbError::from)?;
+        Ok(brain_metadata::apply_space_claim_in_txn(&txn, claim, Lsn(1))?.into_receipt())
+    }
+
+    /// Apply a synced standalone claim in one write transaction of the held generation.
+    /// The caller retains lifecycle custody through the commit.
+    pub fn commit_claim(
+        &self,
+        active: SpacePlacement,
+        lsn: Lsn,
+        claim: &SpaceClaim,
+    ) -> Result<SpaceClaimReceipt, ResidentSpaceRecordsError> {
+        let txn = self.records.db.write_txn().map_err(MetadataDbError::from)?;
+        self.records.pin.require_encode_owner(
+            &self.records.db,
+            &txn,
+            self.records.namespace,
+            active,
+        )?;
+        let outcome = commit_space_claim(txn, claim, lsn)?;
+        Ok(outcome.into_receipt())
+    }
+
+    /// Runs `check` in a write transaction of the held generation that is
+    /// never committed, so a usage batch is checked and nothing is written.
+    pub fn check_usage<T, E>(
+        &self,
+        map_error: impl FnOnce(ResidentSpaceRecordsError) -> E,
+        check: impl FnOnce(&redb::WriteTransaction) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let txn = self
+            .records
+            .db
+            .write_txn()
+            .map_err(|error| map_error(MetadataDbError::from(error).into()))?;
+        check(&txn)
+    }
+
+    /// Hands `commit` the write transaction that counts a synced usage batch,
+    /// once the generation is proven to still own `active`. `commit` commits
+    /// it; dropping it writes nothing.
+    pub fn commit_usage<T, E>(
+        &self,
+        active: SpacePlacement,
+        map_error: impl FnOnce(ResidentSpaceRecordsError) -> E,
+        commit: impl FnOnce(redb::WriteTransaction) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let owned = self
+            .records
+            .db
+            .write_txn()
+            .map_err(|error| ResidentSpaceRecordsError::from(MetadataDbError::from(error)))
+            .and_then(|txn| {
+                self.records
+                    .pin
+                    .require_encode_owner(&self.records.db, &txn, self.records.namespace, active)
+                    .map_err(ResidentSpaceRecordsError::from)?;
+                Ok(txn)
+            });
+        commit(owned.map_err(map_error)?)
+    }
+
+    /// Hands `commit` the generation's records and a write transaction of
+    /// them, once the generation is proven to still own `active`. `commit`
+    /// commits it; dropping it writes nothing.
+    pub fn commit_with_records<T, E>(
+        &self,
+        active: SpacePlacement,
+        map_error: impl FnOnce(ResidentSpaceRecordsError) -> E,
+        commit: impl FnOnce(&MetadataDb, redb::WriteTransaction) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.commit_usage(active, map_error, |txn| commit(&self.records.db, txn))
+    }
+
+    /// Answers what committing `edit` would answer, and writes nothing. An
+    /// edit naming another generation or namespace is refused.
+    pub fn check_edit(
+        &self,
+        edit: &SpaceEdit,
+        keys: &dyn EntityKeys,
+    ) -> Result<SpaceEditAnswer, ResidentSpaceRecordsError> {
+        check_edit_in(
+            &self.records.db,
+            self.identity(),
+            self.records.namespace,
+            edit,
+            keys,
+        )
+    }
+
+    /// Applies a synced edit and its receipt at `lsn` in one write
+    /// transaction of the held generation, once the generation is proven to
+    /// still own `active`. A refusal commits nothing. The caller retains
+    /// lifecycle custody through the commit.
+    pub fn commit_edit(
+        &self,
+        active: SpacePlacement,
+        lsn: Lsn,
+        edit: &SpaceEdit,
+        keys: &dyn EntityKeys,
+    ) -> Result<SpaceEditOutcome, ResidentSpaceRecordsError> {
+        let txn = self.owned_write_txn(active)?;
+        commit_edit_in(
+            txn,
+            self.identity(),
+            self.records.namespace,
+            edit,
+            keys,
+            lsn,
+        )
+    }
+
+    /// Answers what committing `request` would answer, and writes nothing. A
+    /// request naming another generation or namespace is refused.
+    pub fn check_schema(
+        &self,
+        request: &SpaceSchemaRequest,
+    ) -> Result<SpaceSchemaOutcome, ResidentSpaceRecordsError> {
+        check_schema_in(
+            &self.records.db,
+            self.identity(),
+            self.records.namespace,
+            request,
+        )
+    }
+
+    /// Applies a synced schema change and its receipt at `lsn` in one write
+    /// transaction of the held generation, once the generation is proven to
+    /// still own `active`. A refusal commits nothing. The caller retains
+    /// lifecycle custody through the commit.
+    pub fn commit_schema(
+        &self,
+        active: SpacePlacement,
+        lsn: Lsn,
+        request: &SpaceSchemaRequest,
+    ) -> Result<SpaceSchemaOutcome, ResidentSpaceRecordsError> {
+        let txn = self.owned_write_txn(active)?;
+        commit_schema_in(txn, self.identity(), self.records.namespace, request, lsn)
+    }
+
+    /// Up to `limit` usage rows of this space in ascending memory order,
+    /// starting after `after`. A page shorter than `limit` is the last one.
+    /// Reads at most `limit` rows; a limit outside the page bounds is refused.
+    pub fn usage_rows(
+        &self,
+        after: Option<MemoryId>,
+        limit: usize,
+    ) -> Result<Vec<(MemoryId, SpaceMemoryUsage)>, ResidentSpaceRecordsError> {
+        let scope = RowScope::new(self.records.namespace, self.identity().space());
+        usage_rows_in(&self.records.db, scope, after, limit)
+    }
+
+    fn owned_write_txn(
+        &self,
+        active: SpacePlacement,
+    ) -> Result<redb::WriteTransaction, ResidentSpaceRecordsError> {
+        let txn = self.records.db.write_txn().map_err(MetadataDbError::from)?;
+        self.records.pin.require_encode_owner(
+            &self.records.db,
+            &txn,
+            self.records.namespace,
+            active,
+        )?;
+        Ok(txn)
+    }
+
+    /// Refuses a derivation its generation would refuse at commit, and writes
+    /// nothing; the returned rows describe what the commit would write.
+    pub fn check_derivation(
+        &self,
+        derivation: &SpaceDerivation,
+        keys: &dyn EntityKeys,
+    ) -> Result<SpaceDerivationApplied, ResidentSpaceRecordsError> {
+        check_derivation_in(
+            &self.records.db,
+            self.identity(),
+            self.records.namespace,
+            derivation,
+            keys,
+        )
+    }
+
+    /// Checks a batch for one derivation record, member by member in one
+    /// write transaction that is never committed, so each member is checked
+    /// against the rows of the accepted members before it. A refused member is
+    /// dropped and the remaining members are checked again, so the accepted
+    /// members are exactly a set that commits together, in input order. A
+    /// batch naming another generation or namespace, or a store fault, is
+    /// refused whole.
+    pub fn check_derivations(
+        &self,
+        derivations: &[SpaceDerivation],
+        keys: &dyn EntityKeys,
+    ) -> Result<SpaceDerivationBatchCheck, ResidentSpaceRecordsError> {
+        check_derivations_in(
+            &self.records.db,
+            self.identity(),
+            self.records.namespace,
+            derivations,
+            keys,
+        )
+    }
+
+    /// Apply every member of a synced derivation record in one write
+    /// transaction of the held generation, at the record's `lsn`. Every member
+    /// commits or none does. The caller retains lifecycle custody through the
+    /// commit.
+    pub fn commit_derivations(
+        &self,
+        active: SpacePlacement,
+        lsn: Lsn,
+        derivations: &[SpaceDerivation],
+        keys: &dyn EntityKeys,
+    ) -> Result<Vec<SpaceDerivationApplied>, ResidentSpaceRecordsError> {
+        let txn = self.records.db.write_txn().map_err(MetadataDbError::from)?;
+        self.records.pin.require_encode_owner(
+            &self.records.db,
+            &txn,
+            self.records.namespace,
+            active,
+        )?;
+        commit_derivations_in(
+            txn,
+            self.identity(),
+            self.records.namespace,
+            derivations,
+            keys,
+            lsn,
+        )
+    }
+
+    /// At most `limit` memories of this generation still awaiting derivation,
+    /// in memory-id order.
+    pub fn derivation_queue(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<MemoryId>, ResidentSpaceRecordsError> {
+        derivation_queue_in(&self.records.db, limit)
+    }
+
+    /// How many memories of this generation await derivation, read from table
+    /// metadata without visiting queue rows.
+    pub fn derivation_queue_len(&self) -> Result<u64, ResidentSpaceRecordsError> {
+        let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
+        match brain_metadata::extraction_queue_len(&txn) {
+            Ok(queued) => Ok(queued),
+            Err(ExtractionQueueError::Table(redb::TableError::TableDoesNotExist(_))) => Ok(0),
+            Err(error) => Err(SpaceDerivationError::from(error).into()),
+        }
+    }
+
     /// Look up a terminal transaction response in this exact records store.
     pub fn transaction_receipt(
         &self,
@@ -490,19 +1145,6 @@ impl ResidentSpaceUse {
             self.identity(),
             transaction_id,
         )?)
-    }
-
-    /// A scoped empty declaration takes precedence over namespace inheritance.
-    pub fn declared_schema(
-        &self,
-        namespace_name: &str,
-    ) -> Result<Option<bool>, ResidentSpaceRecordsError> {
-        let txn = self.records.db.read_txn().map_err(MetadataDbError::from)?;
-        Ok(brain_metadata::schema::declared::declared_vocabulary_exact(
-            &txn,
-            brain_metadata::DeclScope::space(namespace_name, self.identity().space().into()),
-        )?
-        .map(|schema| !schema.is_empty()))
     }
 
     /// Observe one stored MAC slot without loading or creating key material.
@@ -550,13 +1192,42 @@ impl ResidentSpaceUse {
         payload: &SpaceEncodePayload,
         keys: &dyn SubjectDataKeys,
     ) -> Result<SpaceEncodeReceipt, ResidentSpaceRecordsError> {
-        Ok(self.records.pin.commit_space_encode_with_keys(
+        let analyzer = postings::ProcessLexicalAnalyzer;
+        let lexical = LexicalIndexing::new(&analyzer, keys);
+        Ok(self.records.pin.commit_space_encode_indexed(
             &self.records.db,
             self.records.namespace,
             active,
             lsn,
             payload,
             keys,
+            Some(&lexical),
+        )?)
+    }
+
+    /// Apply a synced consolidation step in the held generation. Its memory,
+    /// when its sources are still fresh, is written under `keys` with its text
+    /// filed in the generation's postings; `keys` is `None` only when the
+    /// memory's subject is erased from the generation, and the memory is then
+    /// left out. The caller retains lifecycle and exact key custody through
+    /// the commit.
+    pub fn commit_consolidation(
+        &self,
+        active: SpacePlacement,
+        lsn: Lsn,
+        step: &SpaceConsolidation,
+        keys: Option<&dyn SubjectDataKeys>,
+    ) -> Result<ConsolidationCommitted, ResidentSpaceRecordsError> {
+        let analyzer = postings::ProcessLexicalAnalyzer;
+        let lexical = keys.map(|keys| LexicalIndexing::new(&analyzer, keys));
+        Ok(self.records.pin.commit_space_consolidation(
+            &self.records.db,
+            self.records.namespace,
+            active,
+            lsn,
+            step,
+            keys,
+            lexical.as_ref(),
         )?)
     }
 
@@ -570,14 +1241,19 @@ impl ResidentSpaceUse {
         keys: Option<&dyn SubjectDataKeys>,
     ) -> Result<Vec<SpaceEncodeReceipt>, ResidentSpaceRecordsError> {
         let receipts = match keys {
-            Some(keys) => self.records.pin.commit_space_transaction_with_keys(
-                &self.records.db,
-                self.records.namespace,
-                active,
-                lsn,
-                transaction,
-                keys,
-            )?,
+            Some(keys) => {
+                let analyzer = postings::ProcessLexicalAnalyzer;
+                let lexical = LexicalIndexing::new(&analyzer, keys);
+                self.records.pin.commit_space_transaction_indexed(
+                    &self.records.db,
+                    self.records.namespace,
+                    active,
+                    lsn,
+                    transaction,
+                    keys,
+                    Some(&lexical),
+                )?
+            }
             None => self.records.pin.commit_space_transaction_without_keys(
                 &self.records.db,
                 self.records.namespace,
@@ -676,14 +1352,8 @@ impl ResidentSpaceUse {
         keys: &dyn SubjectDataKeys,
     ) -> Result<(Option<String>, Option<[f32; VECTOR_DIM]>), ResidentSpaceRecordsError> {
         let text = self.read_text(txn, row, keys)?;
-        let vector = brain_metadata::memory_frames::read_generation_memory_frame(
-            self.records.pin.generation(),
-            txn,
-            self.records.namespace,
-            row,
-            keys,
-        )?;
-        Ok((text, vector))
+        let (vector, _) = self.with_frame_reader(txn, 0, |reader| reader.read(row, keys));
+        Ok((text, vector?))
     }
 
     fn read_text(
@@ -918,12 +1588,399 @@ impl ResidentSpaceUse {
     }
 }
 
+/// A counted reader of one published generation: the shared records and one
+/// read permit. Clones share that one permit, which drops with the last clone.
+/// Every read runs on its own MVCC snapshot and never waits on the writer.
+/// It exposes no write.
+pub struct ResidentSpaceRead {
+    resident: ResidentSpaceUse,
+}
+
+impl Clone for ResidentSpaceRead {
+    fn clone(&self) -> Self {
+        Self {
+            resident: self.resident.share_for_blocking(),
+        }
+    }
+}
+
+impl ResidentSpaceRead {
+    #[must_use]
+    pub fn identity(&self) -> SpaceIdentity {
+        self.resident.identity()
+    }
+
+    /// Statistics with the lexical estimate of `cue`; see [`ResidentSpaceUse::stats_for`].
+    pub fn stats_for<K: SubjectDataKeys>(
+        &self,
+        cue: &str,
+        keys: impl FnOnce(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    ) -> Result<SpaceStats, ResidentSpaceRecordsError> {
+        self.resident.stats_for(cue, keys)
+    }
+
+    pub fn with_phase_snapshot<T, E>(
+        &self,
+        map_error: impl FnOnce(ResidentSpaceRecordsError) -> E,
+        read: impl FnOnce(&RecordsPhaseSnapshot<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.resident.with_phase_snapshot(map_error, read)
+    }
+
+    /// One read transaction of this generation's rows, scoped to the
+    /// generation's own namespace and space.
+    pub fn with_scoped_snapshot<T, E>(
+        &self,
+        map_error: impl FnOnce(ResidentSpaceRecordsError) -> E,
+        read: impl FnOnce(&redb::ReadTransaction, RowScope) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.resident.with_scoped_snapshot(map_error, read)
+    }
+
+    /// Run `read` over the generation's held segment handles; see
+    /// [`ResidentSpaceUse::with_frame_reader`].
+    pub fn with_frame_reader<T, E>(
+        &self,
+        rtxn: &redb::ReadTransaction,
+        cache_budget_bytes: usize,
+        read: impl FnOnce(&mut GenerationFrameReader<'_, '_>) -> Result<T, E>,
+    ) -> (Result<T, E>, FrameReadWork) {
+        self.resident
+            .with_frame_reader(rtxn, cache_budget_bytes, read)
+    }
+
+    /// The generation's vector frame directory.
+    pub fn frame_paths(&self) -> Result<SpacePaths, ResidentSpaceRecordsError> {
+        self.resident.frame_paths()
+    }
+
+    pub fn with_memory_snapshot<T, E>(
+        &self,
+        anchor: MemoryId,
+        map_error: impl Fn(ResidentSpaceRecordsError) -> E,
+        read: impl FnOnce(ResidentMemorySnapshot<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.resident.with_memory_snapshot(anchor, map_error, read)
+    }
+
+    pub fn memory_get(
+        &self,
+        id: MemoryId,
+    ) -> Result<Option<MemoryMetadata>, ResidentSpaceRecordsError> {
+        self.resident.memory_get(id)
+    }
+
+    pub fn memory_lifecycle(
+        &self,
+        id: MemoryId,
+    ) -> Result<ResidentMemoryLifecycle, ResidentSpaceRecordsError> {
+        self.resident.memory_lifecycle(id)
+    }
+
+    pub fn memory_hydrate(
+        &self,
+        ids: &[MemoryId],
+        budget: NonZeroUsize,
+    ) -> Result<Vec<Option<MemoryMetadata>>, ResidentSpaceRecordsError> {
+        self.resident.memory_hydrate(ids, budget)
+    }
+
+    pub fn memory_content_get(
+        &self,
+        id: MemoryId,
+        keys: &dyn SubjectDataKeys,
+    ) -> Result<Option<ResidentMemoryContent>, ResidentSpaceRecordsError> {
+        self.resident.memory_content_get(id, keys)
+    }
+
+    pub fn inspect_memory<K: SubjectDataKeys, A>(
+        &self,
+        id: MemoryId,
+        edge_limit: NonZeroUsize,
+        keys: impl FnOnce(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+        parse_artifact: impl FnOnce(&[u8]) -> Option<A>,
+    ) -> Result<Option<ResidentMemoryInspection<A>>, ResidentSpaceRecordsError> {
+        self.resident
+            .inspect_memory(id, edge_limit, keys, parse_artifact)
+    }
+
+    pub fn memory_edge_exists(
+        &self,
+        source: MemoryId,
+        kind: EdgeKind,
+        target: MemoryId,
+    ) -> Result<bool, ResidentSpaceRecordsError> {
+        self.resident.memory_edge_exists(source, kind, target)
+    }
+
+    pub fn memory_edges(
+        &self,
+        id: MemoryId,
+        limit: usize,
+    ) -> Result<Option<(MemoryEdgePage, MemoryEdgePage)>, ResidentSpaceRecordsError> {
+        self.resident.memory_edges(id, limit)
+    }
+
+    pub fn encode_receipt(
+        &self,
+        request_id: RequestId,
+    ) -> Result<Option<SpaceEncodeReceipt>, ResidentSpaceRecordsError> {
+        self.resident.encode_receipt(request_id)
+    }
+
+    pub fn claim_receipt(
+        &self,
+        request_id: RequestId,
+    ) -> Result<Option<SpaceClaimReceipt>, ResidentSpaceRecordsError> {
+        self.resident.claim_receipt(request_id)
+    }
+
+    pub fn transaction_receipt(
+        &self,
+        transaction_id: TxnId,
+    ) -> Result<Option<SpaceTxnReceipt>, ResidentSpaceRecordsError> {
+        self.resident.transaction_receipt(transaction_id)
+    }
+
+    pub fn content_hit_mac_present(
+        &self,
+        subject: Option<SubjectId>,
+    ) -> Result<bool, ResidentSpaceRecordsError> {
+        self.resident.content_hit_mac_present(subject)
+    }
+
+    pub fn derivation_queue(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<MemoryId>, ResidentSpaceRecordsError> {
+        self.resident.derivation_queue(limit)
+    }
+
+    pub fn derivation_queue_len(&self) -> Result<u64, ResidentSpaceRecordsError> {
+        self.resident.derivation_queue_len()
+    }
+
+    /// The identifier an already reserved shard slot takes in this
+    /// generation. Writes nothing.
+    pub fn memory_id_for_slot(
+        &self,
+        slot: SlotIndex,
+    ) -> Result<MemoryId, ResidentSpaceRecordsError> {
+        self.resident.memory_id_for_slot(slot)
+    }
+
+    pub fn registry_read(&self) -> Result<Option<SpaceMetadata>, ResidentSpaceRecordsError> {
+        self.resident.registry_read()
+    }
+
+    pub fn read_active_creation(
+        &self,
+        active: ActiveSpaceProvision,
+    ) -> Result<(bool, SpaceMetadata), ResidentSpaceRecordsError> {
+        self.resident.read_active_creation(active)
+    }
+
+    pub fn execute_exact_recall<K: SubjectDataKeys>(
+        &self,
+        plan: &crate::query::ExactRecallPlan,
+        deadline: super::QueryDeadline,
+        inputs: ExactRecallInputs<'_>,
+        accepts: impl Fn(&MemoryMetadata) -> bool,
+        keys: impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+        capture_trace: bool,
+    ) -> Result<ExactRecallOutput, super::QueryExecutionError> {
+        self.resident
+            .execute_exact_recall(plan, deadline, inputs, accepts, keys, capture_trace)
+    }
+}
+
+/// The generation's single writer: the shared records and the one write
+/// permit. Move-only; readers proceed beside it on their own snapshots.
+pub struct ResidentSpaceWrite {
+    resident: ResidentSpaceUse,
+}
+
+impl ResidentSpaceWrite {
+    #[must_use]
+    pub fn identity(&self) -> SpaceIdentity {
+        self.resident.identity()
+    }
+
+    /// The writer's full resident operations, held under its write permit.
+    #[must_use]
+    pub fn resident(&self) -> &ResidentSpaceUse {
+        &self.resident
+    }
+}
+
+fn require_derivation_owner(
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    derivation: &SpaceDerivation,
+) -> Result<(), ResidentSpaceRecordsError> {
+    if derivation.identity() != identity || derivation.namespace() != namespace {
+        return Err(SpaceDerivationError::from(SpaceDerivationCorruption::WrongOwner).into());
+    }
+    Ok(())
+}
+
+fn check_derivation_in(
+    db: &MetadataDb,
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    derivation: &SpaceDerivation,
+    keys: &dyn EntityKeys,
+) -> Result<SpaceDerivationApplied, ResidentSpaceRecordsError> {
+    require_derivation_owner(identity, namespace, derivation)?;
+    let txn = db.write_txn().map_err(MetadataDbError::from)?;
+    let applied = brain_metadata::apply_space_derivation_in_txn(&txn, derivation, keys, Lsn(1))?;
+    drop(txn);
+    Ok(applied)
+}
+
+fn check_derivations_in(
+    db: &MetadataDb,
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    derivations: &[SpaceDerivation],
+    keys: &dyn EntityKeys,
+) -> Result<SpaceDerivationBatchCheck, ResidentSpaceRecordsError> {
+    if let Some(first) = derivations.first() {
+        require_derivation_owner(identity, namespace, first)?;
+    }
+    brain_metadata::check_space_derivations_restarting(
+        || {
+            db.write_txn()
+                .map_err(|error| ResidentSpaceRecordsError::from(MetadataDbError::from(error)))
+        },
+        derivations,
+        keys,
+    )
+}
+
+fn commit_derivations_in(
+    txn: redb::WriteTransaction,
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    derivations: &[SpaceDerivation],
+    keys: &dyn EntityKeys,
+    lsn: Lsn,
+) -> Result<Vec<SpaceDerivationApplied>, ResidentSpaceRecordsError> {
+    if let Some(first) = derivations.first() {
+        require_derivation_owner(identity, namespace, first)?;
+    }
+    Ok(brain_metadata::commit_space_derivations(
+        txn,
+        derivations,
+        keys,
+        lsn,
+    )?)
+}
+
+fn require_edit_owner(
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    edit: &SpaceEdit,
+) -> Result<(), ResidentSpaceRecordsError> {
+    let origin = edit.origin();
+    if origin.identity != identity || origin.namespace != namespace {
+        return Err(SpaceEditError::from(SpaceEditCorruption::WrongOwner).into());
+    }
+    Ok(())
+}
+
+fn check_edit_in(
+    db: &MetadataDb,
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    edit: &SpaceEdit,
+    keys: &dyn EntityKeys,
+) -> Result<SpaceEditAnswer, ResidentSpaceRecordsError> {
+    require_edit_owner(identity, namespace, edit)?;
+    let txn = db.write_txn().map_err(MetadataDbError::from)?;
+    let answer = check_space_edit(&txn, edit, keys)?;
+    drop(txn);
+    Ok(answer)
+}
+
+fn commit_edit_in(
+    txn: redb::WriteTransaction,
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    edit: &SpaceEdit,
+    keys: &dyn EntityKeys,
+    lsn: Lsn,
+) -> Result<SpaceEditOutcome, ResidentSpaceRecordsError> {
+    require_edit_owner(identity, namespace, edit)?;
+    Ok(commit_space_edit(txn, edit, keys, lsn)?)
+}
+
+fn require_schema_owner(
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    request: &SpaceSchemaRequest,
+) -> Result<(), ResidentSpaceRecordsError> {
+    let origin = request.origin();
+    if origin.identity != identity || origin.namespace != namespace {
+        return Err(SpaceSchemaError::from(SpaceSchemaCorruption::WrongOwner).into());
+    }
+    Ok(())
+}
+
+fn check_schema_in(
+    db: &MetadataDb,
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    request: &SpaceSchemaRequest,
+) -> Result<SpaceSchemaOutcome, ResidentSpaceRecordsError> {
+    require_schema_owner(identity, namespace, request)?;
+    let txn = db.write_txn().map_err(MetadataDbError::from)?;
+    let outcome = check_space_schema(&txn, request)?;
+    drop(txn);
+    Ok(outcome)
+}
+
+fn commit_schema_in(
+    txn: redb::WriteTransaction,
+    identity: SpaceIdentity,
+    namespace: NamespaceId,
+    request: &SpaceSchemaRequest,
+    lsn: Lsn,
+) -> Result<SpaceSchemaOutcome, ResidentSpaceRecordsError> {
+    require_schema_owner(identity, namespace, request)?;
+    Ok(commit_space_schema(txn, request, lsn)?)
+}
+
+fn usage_rows_in(
+    db: &MetadataDb,
+    scope: RowScope,
+    after: Option<MemoryId>,
+    limit: usize,
+) -> Result<Vec<(MemoryId, SpaceMemoryUsage)>, ResidentSpaceRecordsError> {
+    let txn = db.read_txn().map_err(MetadataDbError::from)?;
+    Ok(brain_metadata::space_usage::usage_rows(
+        &txn, scope, after, limit,
+    )?)
+}
+
+fn derivation_queue_in(
+    db: &MetadataDb,
+    limit: usize,
+) -> Result<Vec<MemoryId>, ResidentSpaceRecordsError> {
+    let txn = db.read_txn().map_err(MetadataDbError::from)?;
+    match brain_metadata::extraction_queue_drain(&txn, limit) {
+        Ok(rows) => Ok(rows.into_iter().map(|(id, _)| id).collect()),
+        Err(ExtractionQueueError::Table(redb::TableError::TableDoesNotExist(_))) => Ok(Vec::new()),
+        Err(error) => Err(SpaceDerivationError::from(error).into()),
+    }
+}
+
 /// Pending close retains the database and its reservation obligation. Dropping
 /// this observer never revokes an accepted use; that use still owns the file.
 /// All owners must be dropped on a blocking worker, including cancellation.
 pub struct DrainingSpaceRecords {
     records: Arc<Records>,
-    drain: SpaceUseDrain,
+    drain: SpaceAccessDrain,
 }
 
 impl DrainingSpaceRecords {
@@ -945,7 +2002,9 @@ impl DrainingSpaceRecords {
         }
         let Self { records, drain } = self;
         // Admission is closed; operation Arcs drop before their final count.
-        let drained = drain.try_finish().expect("closed admission has zero uses");
+        let drained = drain
+            .try_finish()
+            .expect("closed admission has zero readers and no writer");
         let records = match Arc::try_unwrap(records) {
             Ok(records) => records,
             Err(_) => unreachable!("only counted operations share resident records"),
@@ -975,5 +2034,92 @@ impl ClosedSpaceRecords {
     #[must_use]
     pub fn file_identity(&self) -> GenerationFileIdentity {
         self.file_identity
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+    use brain_core::SpaceId;
+    use brain_storage::NamespaceUuid;
+    use uuid::Uuid;
+
+    fn identity() -> SpaceIdentity {
+        SpaceIdentity::new(
+            NamespaceUuid::from_bytes([1; 16]),
+            SpaceId(Uuid::from_bytes([2; 16])),
+            Uuid::from_bytes([3; 16]),
+        )
+        .unwrap()
+    }
+
+    fn access(readers: usize) -> SpaceAccessGate {
+        SpaceAccessGate::new(identity(), SpaceReadCapacity::new(readers).unwrap())
+    }
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn resident_space_records_read_and_write_handles_are_shareable() {
+        assert_send_sync::<ResidentSpaceRead>();
+        assert_send_sync::<ResidentSpaceWrite>();
+    }
+
+    #[test]
+    fn resident_space_records_shared_read_charge_counts_once_across_clones() {
+        let id = identity();
+        let access = access(1);
+        let charge = Arc::new(UseCharge::Read(access.admission().try_read(id).unwrap()));
+        let clones: Vec<_> = (0..8).map(|_| Arc::clone(&charge)).collect();
+        assert_eq!(charge.identity(), id);
+        assert_eq!(
+            access.state(),
+            super::super::SpaceAccessState::Accepting {
+                readers: 1,
+                writer: false
+            }
+        );
+        drop(charge);
+        drop(clones);
+        assert!(access.admission().try_read(id).is_ok());
+    }
+
+    #[test]
+    fn resident_space_records_write_charge_refuses_a_second_writer_until_dropped() {
+        let id = identity();
+        let access = access(1);
+        let writer = UseCharge::Write(access.admission().try_write(id).unwrap());
+        assert_eq!(writer.identity(), id);
+        assert_eq!(
+            access.admission().try_write(id).unwrap_err(),
+            SpaceAccessError::WriterHeld
+        );
+        drop(writer);
+        assert!(access.admission().try_write(id).is_ok());
+    }
+
+    /// Full or draining lanes are admission backpressure; a wrong
+    /// generation, a bad capacity or a storage fault is not.
+    #[test]
+    fn resident_space_records_admission_busy_is_only_full_or_draining_lanes() {
+        let id = identity();
+        let access = access(1);
+        let reader = access.admission().try_read(id).unwrap();
+        let readers_full = access.admission().try_read(id).unwrap_err();
+        assert!(ResidentSpaceRecordsError::from(readers_full).is_admission_busy());
+        drop(reader);
+        let writer = access.admission().try_write(id).unwrap();
+        let writer_held = access.admission().try_write(id).unwrap_err();
+        assert!(ResidentSpaceRecordsError::from(writer_held).is_admission_busy());
+        drop(writer);
+
+        assert!(ResidentSpaceRecordsError::Access(SpaceAccessError::Draining).is_admission_busy());
+        for refused in [
+            ResidentSpaceRecordsError::Access(SpaceAccessError::WrongGeneration),
+            ResidentSpaceRecordsError::Access(SpaceAccessError::InvalidReadCapacity),
+            ResidentSpaceRecordsError::InvalidWalCursor,
+        ] {
+            assert!(!refused.is_admission_busy(), "{refused}");
+        }
     }
 }

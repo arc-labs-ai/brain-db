@@ -67,8 +67,9 @@ use brain_storage::wal::payload::{
     SpaceEncodePayloadError, UnlinkPayload, UpdateKindPayload, UpdateSessionPayload, WalPayload,
 };
 
-use crate::apply::entity::mention_from_upsert_phase;
-use crate::apply::statement::statement_from_upsert_phase;
+use crate::upsert_phase::{
+    mention_from_upsert_phase, statement_from_upsert_phase, NO_CITING_MEMORY,
+};
 use crate::write::{
     Phase, SpaceEncodeIntent, SupersedeReplacement, SupersedeTarget, TombstoneTarget, Write,
 };
@@ -592,19 +593,6 @@ fn non_relation_phase_to_wal_payload(
             }
         },
 
-        // Restore rides the first-class RestoreMemory payload — the mirror
-        // of Forget. Recovery re-activates the row, re-inserts the timeline
-        // entry, and restores the dedup fingerprint idempotently. The
-        // request_id carries the WriteId for idempotency replay.
-        Phase::RestoreMemory { id, .. } => Some(WalPayload::RestoreMemory(
-            brain_storage::wal::payload::RestorePayload {
-                memory_id: *id,
-                request_id: brain_core::RequestId(write.write_id.as_uuid()),
-                space_id: write.space_id,
-                namespace_id: write.namespace,
-            },
-        )),
-
         Phase::UpdateKind { id, new_kind } => Some(WalPayload::UpdateKind(UpdateKindPayload {
             memory_id: *id,
             new_kind: *new_kind,
@@ -716,7 +704,7 @@ fn non_relation_phase_to_wal_payload(
                         .unwrap_or(brain_core::SubjectId::KNOWLEDGE_BASE)
                         .to_bytes(),
                     session_id: session.raw(),
-                    memory_id: crate::apply::entity::NO_CITING_MEMORY.to_be_bytes(),
+                    memory_id: NO_CITING_MEMORY.to_be_bytes(),
                     recorded_at_unix_nanos: *at_unix_nanos,
                     spelling: spelling.clone(),
                     attributes_blob: attributes_blob.clone(),
@@ -748,7 +736,7 @@ fn non_relation_phase_to_wal_payload(
                         .unwrap_or(brain_core::SubjectId::KNOWLEDGE_BASE)
                         .to_bytes(),
                     session_id: session.raw(),
-                    memory_id: crate::apply::entity::NO_CITING_MEMORY.to_be_bytes(),
+                    memory_id: NO_CITING_MEMORY.to_be_bytes(),
                     recorded_at_unix_nanos: *at_unix_nanos,
                     spelling: new_spelling.clone(),
                     attributes_blob: Vec::new(),
@@ -1122,19 +1110,6 @@ mod tests {
             panic!("expected Forget payload")
         };
         assert_eq!((p.namespace_id, p.space_id), expected, "forget scope");
-
-        let restore = Phase::RestoreMemory {
-            id,
-            at_unix_nanos: 2,
-        };
-        let w = write_as_tenant(restore.clone());
-        let WalPayload::RestoreMemory(p) = phase_to_wal_payload(&restore, &w, Some(&test_keys()))
-            .unwrap()
-            .unwrap()
-        else {
-            panic!("expected RestoreMemory payload")
-        };
-        assert_eq!((p.namespace_id, p.space_id), expected, "restore scope");
 
         let link = Phase::Link {
             from: brain_core::NodeRef::Memory(id),
@@ -1865,26 +1840,6 @@ mod tests {
         // The WAL's request_id field carries the WriteId.
         assert_eq!(fp.request_id.0, write_id.as_uuid());
         assert_eq!(fp.mode, brain_storage::wal::payload::ForgetMode::Soft);
-    }
-
-    #[test]
-    fn restore_memory_maps_to_restore_payload_with_write_id() {
-        let id = MemoryId::pack(0, 7, 0);
-        let phase = Phase::RestoreMemory {
-            id,
-            at_unix_nanos: 1_700_000_000_000,
-        };
-        let write_id = WriteId::new();
-        let w = Write::single(write_id, SpaceId::default(), phase.clone());
-        let WalPayload::RestoreMemory(rp) = phase_to_wal_payload(&phase, &w, Some(&test_keys()))
-            .unwrap()
-            .unwrap()
-        else {
-            panic!("expected RestoreMemory payload")
-        };
-        assert_eq!(rp.memory_id, id);
-        // The WAL's request_id field carries the WriteId for idempotency.
-        assert_eq!(rp.request_id.0, write_id.as_uuid());
     }
 
     #[test]

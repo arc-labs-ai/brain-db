@@ -25,6 +25,7 @@ const ROW_VERSION: u8 = 2;
 const RECORDS_LAYOUT_EPOCH: u32 = 2;
 const INTENT_LEN: usize = 74;
 const EVIDENCE_LEN: usize = 36;
+const RETIRE_REQUEST_LEN: usize = 16;
 const MAX_PAGE_ROWS: usize = 256;
 
 /// An authenticated create reserves this exact generation and request.
@@ -119,6 +120,14 @@ pub enum PlacementState {
     Initializing(RecordsEvidence),
     Prepared(RecordsEvidence),
     Active(RecordsEvidence),
+    /// A delete request has claimed the active generation. Readers and
+    /// writers are refused and a create of the same space waits; the row is
+    /// removed when the generation is erased, or returns to `Active` when the
+    /// delete was never logged.
+    Retiring {
+        evidence: RecordsEvidence,
+        request_id: [u8; 16],
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -137,6 +146,17 @@ impl SpacePlacement {
     pub fn state(self) -> PlacementState {
         self.state
     }
+}
+
+/// What removing one exact generation's placement row found.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlacementRemoval {
+    /// The generation's active or retiring row was removed.
+    Removed(SpacePlacement),
+    /// The space has no placement row.
+    Absent,
+    /// The row names another generation of the space, which stays.
+    OtherGeneration(SpacePlacement),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -196,6 +216,14 @@ pub enum PlacementError {
     NotPrepared,
     #[error("prepared or active placement already has different evidence")]
     EvidenceConflict,
+    #[error("space has no placement")]
+    Missing,
+    #[error("placement is still being created")]
+    CreationPending,
+    #[error("placement is retiring under another delete request")]
+    RetiringElsewhere,
+    #[error("placement is not retiring under this delete request")]
+    NotRetiring,
     #[error("namespace control pending placement capacity is exhausted")]
     PendingCapacity,
     #[error("placement page exceeds {0} rows")]
@@ -275,7 +303,9 @@ impl<'db> SpacePlacements<'db> {
             let mut placements = txn.open_table(PLACEMENTS)?;
             let mut pending = txn.open_table(PENDING)?;
             if let Some(existing) = read_placement(&placements, &pending, &key)? {
-                let result = if existing.intent.request_id == intent.request_id {
+                let result = if matches!(existing.state, PlacementState::Retiring { .. }) {
+                    ReservePlacement::Pending(existing)
+                } else if existing.intent.request_id == intent.request_id {
                     if existing.intent.request_digest != intent.request_digest {
                         return Err(PlacementError::RequestConflict);
                     }
@@ -331,6 +361,7 @@ impl<'db> SpacePlacements<'db> {
                 {
                     Ok(Change::Unchanged(existing))
                 }
+                PlacementState::Retiring { .. } => Err(PlacementError::StalePlacement),
                 _ => Err(PlacementError::EvidenceConflict),
             }
         })
@@ -367,6 +398,7 @@ impl<'db> SpacePlacements<'db> {
                 | PlacementState::Prepared(_)
                 | PlacementState::Active(_) => Err(PlacementError::EvidenceConflict),
                 PlacementState::Reserved => Err(PlacementError::NotInitializing),
+                PlacementState::Retiring { .. } => Err(PlacementError::StalePlacement),
             }
         })
     }
@@ -498,6 +530,150 @@ impl<'db> SpacePlacements<'db> {
     }
 }
 
+/// Claim the active generation `identity` for the delete `request_id` inside
+/// the caller's transaction. A repeat of the same request finds its own claim
+/// unchanged. A pending create, another delete's claim, another generation and
+/// a missing row are refused with nothing written.
+pub fn mark_retiring(
+    txn: &WriteTransaction,
+    identity: SpaceIdentity,
+    request_id: [u8; 16],
+) -> Result<SpacePlacement, PlacementError> {
+    let key = identity_key(identity)?;
+    let (mut placements, pending) = open_checked(txn)?;
+    let existing = exact(read_placement(&placements, &pending, &key)?, identity)?;
+    match existing.state {
+        PlacementState::Active(evidence) => {
+            let retiring = SpacePlacement {
+                state: PlacementState::Retiring {
+                    evidence,
+                    request_id,
+                },
+                ..existing
+            };
+            placements.insert(&key, encode(retiring).as_slice())?;
+            Ok(retiring)
+        }
+        PlacementState::Retiring {
+            request_id: claimed,
+            ..
+        } if claimed == request_id => Ok(existing),
+        PlacementState::Retiring { .. } => Err(PlacementError::RetiringElsewhere),
+        PlacementState::Reserved
+        | PlacementState::Initializing(_)
+        | PlacementState::Prepared(_) => Err(PlacementError::CreationPending),
+    }
+}
+
+/// Return the generation claimed by the delete `request_id` to `Active`
+/// inside the caller's transaction. An already active generation is
+/// unchanged; any other state is refused with nothing written.
+pub fn revert_retiring(
+    txn: &WriteTransaction,
+    identity: SpaceIdentity,
+    request_id: [u8; 16],
+) -> Result<SpacePlacement, PlacementError> {
+    let key = identity_key(identity)?;
+    let (mut placements, pending) = open_checked(txn)?;
+    let existing = exact(read_placement(&placements, &pending, &key)?, identity)?;
+    match existing.state {
+        PlacementState::Retiring {
+            evidence,
+            request_id: claimed,
+        } if claimed == request_id => {
+            let active = SpacePlacement {
+                state: PlacementState::Active(evidence),
+                ..existing
+            };
+            placements.insert(&key, encode(active).as_slice())?;
+            Ok(active)
+        }
+        PlacementState::Active(_) => Ok(existing),
+        _ => Err(PlacementError::NotRetiring),
+    }
+}
+
+/// Remove the active or retiring row of exactly `identity` inside the
+/// caller's transaction. A missing row and another generation's row are left
+/// as found; a generation still being created is refused.
+pub fn remove_exact(
+    txn: &WriteTransaction,
+    identity: SpaceIdentity,
+) -> Result<PlacementRemoval, PlacementError> {
+    let key = identity_key(identity)?;
+    let (mut placements, pending) = open_checked(txn)?;
+    let Some(existing) = read_placement(&placements, &pending, &key)? else {
+        return Ok(PlacementRemoval::Absent);
+    };
+    if existing.intent.identity != identity {
+        return Ok(PlacementRemoval::OtherGeneration(existing));
+    }
+    match existing.state {
+        PlacementState::Active(_) | PlacementState::Retiring { .. } => {
+            placements.remove(&key)?;
+            Ok(PlacementRemoval::Removed(existing))
+        }
+        PlacementState::Reserved
+        | PlacementState::Initializing(_)
+        | PlacementState::Prepared(_) => Err(PlacementError::CreationPending),
+    }
+}
+
+/// Whether the placement of `space` in `namespace` is retiring, read inside
+/// the caller's transaction. A control store without placement tables holds
+/// no placement.
+pub fn is_retiring(
+    txn: &WriteTransaction,
+    namespace: NamespaceUuid,
+    space: SpaceId,
+) -> Result<bool, PlacementError> {
+    if namespace.as_bytes() == &[0; 16] || space.0.is_nil() {
+        return Err(PlacementError::Scope);
+    }
+    match table_presence(txn)? {
+        (false, false) => return Ok(false),
+        (true, true) => {}
+        _ => return Err(PlacementCorruption::MissingTables.into()),
+    }
+    let placements = txn.open_table(PLACEMENTS)?;
+    let pending = txn.open_table(PENDING)?;
+    let placement = read_placement(&placements, &pending, &key(namespace, *space.0.as_bytes()))?;
+    Ok(matches!(
+        placement.map(SpacePlacement::state),
+        Some(PlacementState::Retiring { .. })
+    ))
+}
+
+type CheckedTables<'txn> = (
+    redb::Table<'txn, &'static Key, &'static [u8]>,
+    redb::Table<'txn, &'static Key, &'static [u8; 16]>,
+);
+
+fn open_checked(txn: &WriteTransaction) -> Result<CheckedTables<'_>, PlacementError> {
+    if table_presence(txn)? != (true, true) {
+        return Err(PlacementCorruption::MissingTables.into());
+    }
+    Ok((txn.open_table(PLACEMENTS)?, txn.open_table(PENDING)?))
+}
+
+fn identity_key(identity: SpaceIdentity) -> Result<Key, PlacementError> {
+    if identity.namespace().as_bytes() == &[0; 16] || identity.space().0.is_nil() {
+        return Err(PlacementError::Scope);
+    }
+    Ok(key(identity.namespace(), *identity.space().0.as_bytes()))
+}
+
+fn exact(
+    placement: Option<SpacePlacement>,
+    identity: SpaceIdentity,
+) -> Result<SpacePlacement, PlacementError> {
+    let placement = placement.ok_or(PlacementError::Missing)?;
+    if placement.intent.identity != identity {
+        return Err(PlacementError::StalePlacement);
+    }
+    Ok(placement)
+}
+
 enum Change<T> {
     Commit(T),
     Unchanged(T),
@@ -562,13 +738,21 @@ fn check_pending(
 }
 
 fn encode(placement: SpacePlacement) -> Vec<u8> {
-    let (tag, evidence) = match placement.state {
-        PlacementState::Reserved => (0, None),
-        PlacementState::Initializing(evidence) => (1, Some(evidence)),
-        PlacementState::Prepared(evidence) => (2, Some(evidence)),
-        PlacementState::Active(evidence) => (3, Some(evidence)),
+    let (tag, evidence, retire_request) = match placement.state {
+        PlacementState::Reserved => (0, None, None),
+        PlacementState::Initializing(evidence) => (1, Some(evidence), None),
+        PlacementState::Prepared(evidence) => (2, Some(evidence), None),
+        PlacementState::Active(evidence) => (3, Some(evidence), None),
+        PlacementState::Retiring {
+            evidence,
+            request_id,
+        } => (4, Some(evidence), Some(request_id)),
     };
-    let mut bytes = Vec::with_capacity(INTENT_LEN + evidence.map_or(0, |_| EVIDENCE_LEN));
+    let mut bytes = Vec::with_capacity(
+        INTENT_LEN
+            + evidence.map_or(0, |_| EVIDENCE_LEN)
+            + retire_request.map_or(0, |_| RETIRE_REQUEST_LEN),
+    );
     bytes.extend([ROW_VERSION, tag]);
     let intent = placement.intent;
     bytes.extend(intent.identity.generation().as_bytes());
@@ -580,6 +764,9 @@ fn encode(placement: SpacePlacement) -> Vec<u8> {
         bytes.extend(evidence.key_binding);
         bytes.extend(evidence.device.to_be_bytes());
         bytes.extend(evidence.inode.get().to_be_bytes());
+    }
+    if let Some(request_id) = retire_request {
+        bytes.extend(request_id);
     }
     bytes
 }
@@ -599,6 +786,7 @@ fn decode(key: &Key, bytes: &[u8]) -> Result<SpacePlacement, PlacementCorruption
     let expected_len = match tag {
         0 => INTENT_LEN,
         1..=3 => INTENT_LEN + EVIDENCE_LEN,
+        4 => INTENT_LEN + EVIDENCE_LEN + RETIRE_REQUEST_LEN,
         _ => return Err(PlacementCorruption::State(tag)),
     };
     if bytes.len() != expected_len {
@@ -633,8 +821,198 @@ fn decode(key: &Key, bytes: &[u8]) -> Result<SpacePlacement, PlacementCorruption
             1 => PlacementState::Initializing(evidence),
             2 => PlacementState::Prepared(evidence),
             3 => PlacementState::Active(evidence),
+            4 => PlacementState::Retiring {
+                evidence,
+                request_id: field(bytes, INTENT_LEN + EVIDENCE_LEN)?,
+            },
             _ => unreachable!("state tag validated before evidence"),
         }
     };
     Ok(SpacePlacement { intent, state })
+}
+
+#[cfg(test)]
+mod tests {
+    use uuid::Uuid;
+
+    use super::*;
+
+    const NAMESPACE: [u8; 16] = [7; 16];
+    const DELETE: [u8; 16] = [0xD1; 16];
+
+    fn fixture() -> (tempfile::TempDir, Database) {
+        let directory = tempfile::tempdir().unwrap();
+        let db = Database::create(directory.path().join("control.redb")).unwrap();
+        repo(&db).initialize().unwrap();
+        (directory, db)
+    }
+
+    fn repo(db: &Database) -> SpacePlacements<'_> {
+        SpacePlacements::new(
+            db,
+            NamespaceUuid::from_bytes(NAMESPACE),
+            NonZeroU64::new(8).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn identity(space: u8, generation: u8) -> SpaceIdentity {
+        SpaceIdentity::new(
+            NamespaceUuid::from_bytes(NAMESPACE),
+            SpaceId(Uuid::from_bytes([space; 16])),
+            Uuid::from_bytes([generation; 16]),
+        )
+        .unwrap()
+    }
+
+    fn intent(identity: SpaceIdentity, request: u8) -> CreatePlacement {
+        CreatePlacement::new(identity, [request; 16], [request; 32], 9)
+    }
+
+    fn evidence() -> RecordsEvidence {
+        RecordsEvidence::new([5; 16], 1, 42).unwrap()
+    }
+
+    fn activate(db: &Database, identity: SpaceIdentity) -> SpacePlacement {
+        let repo = repo(db);
+        let intent = intent(identity, 1);
+        repo.reserve(intent).unwrap();
+        repo.attest_initializing(intent, evidence()).unwrap();
+        let prepared = repo.prepare(intent, evidence()).unwrap();
+        repo.activate(prepared).unwrap()
+    }
+
+    fn in_txn<T>(db: &Database, action: impl FnOnce(&WriteTransaction) -> T) -> T {
+        let txn = db.begin_write().unwrap();
+        let result = action(&txn);
+        txn.commit().unwrap();
+        result
+    }
+
+    #[test]
+    fn a_retiring_row_round_trips_outside_the_pending_index() {
+        let (_directory, db) = fixture();
+        let target = identity(1, 1);
+        activate(&db, target);
+        let retiring = in_txn(&db, |txn| mark_retiring(txn, target, DELETE)).unwrap();
+        assert_eq!(
+            retiring.state(),
+            PlacementState::Retiring {
+                evidence: evidence(),
+                request_id: DELETE
+            }
+        );
+        let repo = repo(&db);
+        assert_eq!(repo.lookup(target.space()).unwrap(), Some(retiring));
+        let all = NonZeroUsize::new(8).unwrap();
+        let (pending, _) = repo.pending_page(None, all).unwrap().into_parts();
+        assert!(pending.is_empty());
+        let (rows, _) = repo.placement_page(None, all).unwrap().into_parts();
+        assert_eq!(rows, vec![retiring]);
+        let bytes = encode(retiring);
+        assert_eq!(bytes[1], 4);
+        assert_eq!(bytes.len(), INTENT_LEN + EVIDENCE_LEN + RETIRE_REQUEST_LEN);
+        let key = key(target.namespace(), *target.space().0.as_bytes());
+        assert_eq!(decode(&key, &bytes), Ok(retiring));
+        assert_eq!(
+            decode(&key, &bytes[..bytes.len() - 1]),
+            Err(PlacementCorruption::Length)
+        );
+    }
+
+    #[test]
+    fn a_create_of_a_retiring_space_waits() {
+        let (_directory, db) = fixture();
+        let target = identity(1, 1);
+        let active = activate(&db, target);
+        let retiring = in_txn(&db, |txn| mark_retiring(txn, target, DELETE)).unwrap();
+        let repo = repo(&db);
+        assert_eq!(
+            repo.reserve(intent(identity(1, 2), 2)).unwrap(),
+            ReservePlacement::Pending(retiring)
+        );
+        assert_eq!(
+            repo.reserve(active.intent()).unwrap(),
+            ReservePlacement::Pending(retiring)
+        );
+        assert!(matches!(
+            repo.prepare(active.intent(), evidence()),
+            Err(PlacementError::StalePlacement)
+        ));
+        assert!(matches!(
+            repo.attest_initializing(active.intent(), evidence()),
+            Err(PlacementError::StalePlacement)
+        ));
+    }
+
+    #[test]
+    fn only_an_exact_active_generation_can_be_marked() {
+        let (_directory, db) = fixture();
+        let target = identity(1, 1);
+        assert!(matches!(
+            in_txn(&db, |txn| mark_retiring(txn, target, DELETE)),
+            Err(PlacementError::Missing)
+        ));
+        repo(&db).reserve(intent(target, 1)).unwrap();
+        assert!(matches!(
+            in_txn(&db, |txn| mark_retiring(txn, target, DELETE)),
+            Err(PlacementError::CreationPending)
+        ));
+        let (_other, db) = fixture();
+        let active = activate(&db, target);
+        assert!(matches!(
+            in_txn(&db, |txn| mark_retiring(txn, identity(1, 2), DELETE)),
+            Err(PlacementError::StalePlacement)
+        ));
+        let retiring = in_txn(&db, |txn| mark_retiring(txn, target, DELETE)).unwrap();
+        assert_eq!(
+            in_txn(&db, |txn| mark_retiring(txn, target, DELETE)).unwrap(),
+            retiring
+        );
+        assert!(matches!(
+            in_txn(&db, |txn| mark_retiring(txn, target, [0xD2; 16])),
+            Err(PlacementError::RetiringElsewhere)
+        ));
+        assert!(matches!(
+            in_txn(&db, |txn| revert_retiring(txn, target, [0xD2; 16])),
+            Err(PlacementError::NotRetiring)
+        ));
+        assert_eq!(
+            in_txn(&db, |txn| revert_retiring(txn, target, DELETE)).unwrap(),
+            active
+        );
+        assert_eq!(repo(&db).lookup(target.space()).unwrap(), Some(active));
+    }
+
+    #[test]
+    fn remove_exact_touches_only_the_named_generation() {
+        let (_directory, db) = fixture();
+        let target = identity(1, 1);
+        let sibling = identity(2, 1);
+        let active = activate(&db, target);
+        let sibling_active = activate(&db, sibling);
+        assert_eq!(
+            in_txn(&db, |txn| remove_exact(txn, identity(1, 2))).unwrap(),
+            PlacementRemoval::OtherGeneration(active)
+        );
+        assert_eq!(
+            in_txn(&db, |txn| remove_exact(txn, target)).unwrap(),
+            PlacementRemoval::Removed(active)
+        );
+        assert_eq!(
+            in_txn(&db, |txn| remove_exact(txn, target)).unwrap(),
+            PlacementRemoval::Absent
+        );
+        let repo = repo(&db);
+        assert_eq!(repo.lookup(target.space()).unwrap(), None);
+        assert_eq!(repo.lookup(sibling.space()).unwrap(), Some(sibling_active));
+
+        let pending = identity(3, 1);
+        repo.reserve(intent(pending, 3)).unwrap();
+        assert!(matches!(
+            in_txn(&db, |txn| remove_exact(txn, pending)),
+            Err(PlacementError::CreationPending)
+        ));
+        assert!(repo.lookup(pending.space()).unwrap().is_some());
+    }
 }

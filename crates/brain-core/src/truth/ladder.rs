@@ -6,8 +6,14 @@
 //! 0. **Polarity** — the same object asserted and denied is a contest at once,
 //!    scoped to that object and not to the cell.
 //! 1. **Tier** — a higher trust tier wins outright, except against a claim
-//!    written through the subject's own delegated channel, which yields a
-//!    contest rather than losing silently.
+//!    written through the subject's own delegated channel that names a
+//!    different value of a single-valued cell, which yields a contest rather
+//!    than losing silently. Tier orders the values of a single-valued cell and
+//!    two claims naming one object in any cell. One object named at two tiers
+//!    is ordered by tier whichever channel wrote either claim: naming the same
+//!    value is no dispute. In a multi-valued cell, claims naming different
+//!    objects are different values and all stay current whatever their tiers,
+//!    so a contest never reaches the cell's other values.
 //! 2. **Refinement** — reached only when the tiers are equal, so a correction
 //!    at a higher tier is never filed as evidence for the claim it corrects.
 //!    The finer claim holds the cell and the coarser one is implied by it,
@@ -148,8 +154,8 @@ pub enum Outcome {
     /// one is implied by it rather than competing with it, so it is evidence
     /// and not a value. Reached only between equal tiers.
     Implies(Side),
-    /// Both are current. A multi-valued cell holding distinct objects, or a
-    /// plan whose time has not arrived.
+    /// Both are current. A multi-valued cell holding distinct objects at any
+    /// tiers, or a plan whose time has not arrived.
     Coexist,
     /// No claim is current over the contested scope.
     Contested(ContestScope),
@@ -214,15 +220,28 @@ pub fn resolve(
         return Verdict::at(Rung::Polarity, Outcome::Contested(ContestScope::Object));
     }
 
-    // Rung 1 — tier. Provenance decides, not content.
+    // Rung 1 — tier. Provenance decides, not content, among claims competing
+    // for one value: the values of a single-valued cell, or one object named
+    // twice. Distinct objects of a multi-valued cell do not compete, so no
+    // tier displaces another value there.
     if left.tier != right.tier {
+        if !same_object && !predicate.single_valued() {
+            return Verdict::at(Rung::Tier, Outcome::Coexist);
+        }
         let (holder, loser) = if left.tier > right.tier {
             (Side::Left, right)
         } else {
             (Side::Right, left)
         };
-        // The subject's own channel is never defeated silently.
-        if loser.writer.is_own_channel_for(loser.subject) {
+        // The subject's own channel is never defeated silently: a lower-tier
+        // claim through it that names a different value of a single-valued
+        // cell contests the cell. A pair naming one object disputes nothing —
+        // the value the subject's channel states holds either way — so the
+        // higher tier orders it in any cell.
+        if !same_object
+            && predicate.single_valued()
+            && loser.writer.is_own_channel_for(loser.subject)
+        {
             return Verdict::at(Rung::Tier, Outcome::Contested(ContestScope::Cell));
         }
         return Verdict::at(Rung::Tier, Outcome::Holds(holder));
@@ -353,12 +372,12 @@ pub struct SetVerdict {
     pub contest_rung: Option<Rung>,
     /// Index pairs the ladder found to be one claim asserted twice.
     ///
-    /// Both stay `Current`: the two name one object with one polarity, so the
-    /// cell holds ONE value, and the arity that forbids two values is the
-    /// cell's. Which of the two rows carries that value is not a question this
-    /// ladder has an input for — they are equal in object, polarity and tier —
-    /// so folding one into the other is the evidence fold on
-    /// `(source_group, memory_id)` and is reported here rather than decided.
+    /// Both are reported `Current` here: the two name one object with one
+    /// polarity at one tier, so the cell holds ONE value carried by two rows.
+    /// They must not both stay current. The caller folds the later-recorded
+    /// row into the earlier one and merges its evidence on
+    /// `(source_group, memory_id)`; record order is the caller's input, never
+    /// the ladder's.
     pub one_claim: Vec<(usize, usize)>,
 }
 
@@ -415,25 +434,24 @@ const fn ends(side: Side, left: usize, right: usize) -> (usize, usize) {
 /// A single claim is the degenerate case: no pair runs, and it stands as the
 /// record already holds it.
 ///
-/// **No caller: the merge path runs no pairwise ladder.** An entity merge
-/// reroutes the merged entity's claims into the survivor's cell and reindexes
-/// that cell, and every rerouted claim stays current — so two claims that
-/// would contest each other both report as current and the cell carries no
-/// contest row.
+/// **Caller: entity-merge re-resolution.** After a merge reroutes the merged
+/// entity's claims into the survivor's cell, `brain-metadata`'s
+/// `statement::cell_resettle` runs this over each cell where rerouted claims
+/// meet claims already there, on the merge's own write
+/// transaction. Its cell read carries the members of the cell's open contest
+/// beside the current claims, because a contest's own members are not
+/// current. It records every
+/// currency transition and the contest row's prior state in the merge audit,
+/// so the unmerge restores them within the grace window.
 ///
-/// A reconciler closing that gap runs on the merge's own write transaction and
-/// needs three things this function does not supply. Its cell read must carry
-/// non-current claims and the cell's already-open contest, because a contest's
-/// own members are not current. `one_claim` comes back undecided, so the
-/// caller chooses which of two identical rows carries the value and folds the
-/// other's evidence into it. And a merge is reversible within its grace
-/// window, so every currency transition the reconciler writes must be recorded
-/// in the merge audit for the unmerge to restore.
+/// A `one_claim` pair comes back with both rows `Current`, and the caller folds
+/// the later-recorded row into the earlier one: the later row is `Superseded`
+/// by the earlier, and its evidence joins the earlier row's.
 ///
-/// `Standing::Implied` is the disposal architecture.md section 6a withheld for
-/// the merged-set case, where both claims are already rows. It is stated here
-/// and not ratified there, so a caller must not be written against it until it
-/// is.
+/// The merge disposes of a `Standing::Implied` claim as it does a `Displaced`
+/// one: it becomes `Superseded` by the finer claim that holds the cell, and
+/// the record keeps it. That matches the write path, where an incoming finer
+/// claim that implies a stored row supersedes that row.
 #[must_use]
 pub fn resolve_set(
     cell: &[CellMember<'_>],
@@ -732,6 +750,147 @@ mod tests {
         assert_eq!(v.outcome, Outcome::Contested(ContestScope::Cell));
     }
 
+    /// Different objects of a multi-valued cell are different values: a
+    /// higher tier displaces none of them, from either side of the pair, and
+    /// the subject's own channel has nothing to contest. A whole cell of mixed
+    /// tiers stays current.
+    #[test]
+    fn multi_valued_higher_tier_keeps_both() {
+        let s = subj(1);
+        let (a, b, c) = (ent(20), ent(21), ent(22));
+        let high = B::new(&s, &a, TrustTier::Curated);
+        let low = B::new(&s, &b, TrustTier::Reported);
+        for (l, r) in [(&high, &low), (&low, &high)] {
+            let v = resolve(&l.c(), &r.c(), &multi(), &NoHierarchy, NOW);
+            assert_eq!(v.rung, Rung::Tier);
+            assert_eq!(v.outcome, Outcome::Coexist);
+        }
+
+        let own_low = B::new(&s, &b, TrustTier::Observed).by(own(s));
+        let v = resolve(&high.c(), &own_low.c(), &multi(), &NoHierarchy, NOW);
+        assert_eq!(
+            v.outcome,
+            Outcome::Coexist,
+            "no value was displaced, so the subject's channel contests nothing"
+        );
+
+        let mid = B::new(&s, &c, TrustTier::Asserted);
+        let built = [high, low, mid];
+        let set = resolve_set(&uncontested_cell(&built), &multi(), &NoHierarchy, NOW);
+        assert_eq!(set.standings, vec![Standing::Current; 3]);
+        assert_eq!(set.contest, None);
+        assert!(set.one_claim.is_empty());
+    }
+
+    /// In a single-valued cell the higher tier holds the cell and the other
+    /// value is displaced, from either side of the pair and in a whole-cell run.
+    #[test]
+    fn single_valued_higher_tier_supersedes() {
+        let s = subj(1);
+        let (a, b) = (ent(20), ent(21));
+        let high = B::new(&s, &a, TrustTier::Curated);
+        let low = B::new(&s, &b, TrustTier::Reported);
+        let v = resolve(&high.c(), &low.c(), &single(false), &NoHierarchy, NOW);
+        assert_eq!(v.rung, Rung::Tier);
+        assert_eq!(v.outcome, Outcome::Holds(Side::Left));
+        let v = resolve(&low.c(), &high.c(), &single(false), &NoHierarchy, NOW);
+        assert_eq!(v.outcome, Outcome::Holds(Side::Right));
+
+        let built = [low, high];
+        let set = resolve_set(&uncontested_cell(&built), &single(false), &NoHierarchy, NOW);
+        assert_eq!(set.standings, vec![Standing::Displaced, Standing::Current]);
+        assert_eq!(set.contest, None);
+    }
+
+    /// One object named twice at different tiers is one value: the higher tier
+    /// holds it in a multi-valued cell as in a single-valued one.
+    #[test]
+    fn one_object_at_two_tiers_is_ordered_by_tier_in_a_multi_valued_cell() {
+        let (s, o) = (subj(1), ent(7));
+        let high = B::new(&s, &o, TrustTier::Asserted);
+        let low = B::new(&s, &o, TrustTier::Observed);
+        let v = resolve(&low.c(), &high.c(), &multi(), &NoHierarchy, NOW);
+        assert_eq!(v.rung, Rung::Tier);
+        assert_eq!(v.outcome, Outcome::Holds(Side::Right));
+    }
+
+    /// In a multi-valued cell, the subject's own channel naming one object at a
+    /// lower tier than another claim naming that object is ordered by tier, not
+    /// contested: the value it states holds either way, and the cell's other
+    /// objects stay current.
+    #[test]
+    fn multi_valued_same_object_own_channel_is_ordered_not_contested() {
+        let s = subj(1);
+        let (shared, other) = (ent(7), ent(8));
+        let high = B::new(&s, &shared, TrustTier::Asserted);
+        let own_low = B::new(&s, &shared, TrustTier::Observed).by(own(s));
+
+        let v = resolve(&own_low.c(), &high.c(), &multi(), &NoHierarchy, NOW);
+        assert_eq!(v.rung, Rung::Tier);
+        assert_eq!(v.outcome, Outcome::Holds(Side::Right));
+        let v = resolve(&high.c(), &own_low.c(), &multi(), &NoHierarchy, NOW);
+        assert_eq!(v.outcome, Outcome::Holds(Side::Left));
+
+        let untouched = B::new(&s, &other, TrustTier::Reported);
+        let built = [own_low, high, untouched];
+        let set = resolve_set(&uncontested_cell(&built), &multi(), &NoHierarchy, NOW);
+        assert_eq!(set.contest, None, "no object of the cell is in dispute");
+        assert_eq!(
+            set.standings,
+            vec![Standing::Displaced, Standing::Current, Standing::Current],
+            "the higher tier holds the shared object and the other value stays current"
+        );
+        assert!(set.one_claim.is_empty());
+    }
+
+    /// In a single-valued cell, the subject's own channel naming the value a
+    /// higher-tier claim also names disputes nothing: tier orders the pair from
+    /// either side, and the cell holds that value uncontested.
+    #[test]
+    fn single_valued_same_object_own_channel_is_ordered_not_contested() {
+        let (s, shared) = (subj(1), ent(7));
+        let high = B::new(&s, &shared, TrustTier::Asserted);
+        let own_low = B::new(&s, &shared, TrustTier::Observed).by(own(s));
+
+        let v = resolve(&own_low.c(), &high.c(), &single(false), &NoHierarchy, NOW);
+        assert_eq!(v.rung, Rung::Tier);
+        assert_eq!(v.outcome, Outcome::Holds(Side::Right));
+        let v = resolve(&high.c(), &own_low.c(), &single(false), &NoHierarchy, NOW);
+        assert_eq!(v.rung, Rung::Tier);
+        assert_eq!(v.outcome, Outcome::Holds(Side::Left));
+
+        let built = [own_low, high];
+        let set = resolve_set(&uncontested_cell(&built), &single(false), &NoHierarchy, NOW);
+        assert_eq!(set.contest, None, "naming the same value is no dispute");
+        assert_eq!(set.standings, vec![Standing::Displaced, Standing::Current]);
+        assert!(set.one_claim.is_empty());
+    }
+
+    /// In a single-valued cell, the subject's own channel naming a different
+    /// value than a higher-tier claim contests the whole cell from either side
+    /// of the pair, and in a whole-cell run no value stays current.
+    #[test]
+    fn single_valued_different_object_own_channel_contests_the_cell() {
+        let s = subj(1);
+        let (backend_value, subject_value) = (ent(20), ent(21));
+        let high = B::new(&s, &backend_value, TrustTier::Asserted);
+        let own_low = B::new(&s, &subject_value, TrustTier::Observed).by(own(s));
+
+        for (l, r) in [(&own_low, &high), (&high, &own_low)] {
+            let v = resolve(&l.c(), &r.c(), &single(false), &NoHierarchy, NOW);
+            assert_eq!(v.rung, Rung::Tier);
+            assert_eq!(v.outcome, Outcome::Contested(ContestScope::Cell));
+        }
+
+        let built = [own_low, high];
+        let set = resolve_set(&uncontested_cell(&built), &single(false), &NoHierarchy, NOW);
+        assert!(
+            set.contest.is_some(),
+            "the subject's channel forces a contest"
+        );
+        assert!(!set.standings.contains(&Standing::Current));
+    }
+
     /// A delegated channel for a different subject carries no exception.
     #[test]
     fn a_channel_for_another_subject_loses_normally() {
@@ -1025,10 +1184,22 @@ mod tests {
                 B::new(&s, &b, TrustTier::Observed),
                 single(false),
             ),
+            // rung 1 — unequal tiers over distinct objects of a multi-valued cell
+            (
+                B::new(&s, &a, TrustTier::Curated),
+                B::new(&s, &b, TrustTier::Observed),
+                multi(),
+            ),
             // rung 1's exception — the subject's own channel on the losing side
             (
                 B::new(&s, &a, TrustTier::Asserted),
                 B::new(&s, &b, TrustTier::Observed).by(own(s)),
+                single(false),
+            ),
+            // rung 1 — the subject's own channel naming the same object lower
+            (
+                B::new(&s, &o, TrustTier::Asserted),
+                B::new(&s, &o, TrustTier::Observed).by(own(s)),
                 single(false),
             ),
             // rung 2 — one object asserted twice
@@ -1344,14 +1515,12 @@ mod tests {
         );
     }
 
-    /// Two rows asserting one object with one polarity leave both current, and
-    /// the pair is reported rather than resolved.
+    /// Two rows asserting one object with one polarity at one tier are
+    /// reported as a `one_claim` pair for the caller to fold.
     ///
-    /// The cell holds ONE value, and arity constrains values and not rows — so
-    /// a second row carrying that value is a record redundancy. The ladder has
-    /// no input that tells the two apart, since object, polarity and tier are
-    /// all equal, so folding one into the other is the evidence fold's call and
-    /// not a rung's.
+    /// The cell holds ONE value carried by two rows. Object, polarity and tier
+    /// are all equal, so the ladder reports both `Current` and names the pair;
+    /// the caller folds the later-recorded row into the earlier one.
     #[test]
     fn one_claim_asserted_twice_leaves_both_current_and_reports_the_pair() {
         let s = subj(1);

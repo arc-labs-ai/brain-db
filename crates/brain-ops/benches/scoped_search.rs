@@ -208,7 +208,11 @@ fn populate(ctx: &ExecutorContext, graph: &mut HnswIndex, published: usize) {
             }
             txn.commit().unwrap();
         }
-        assert_eq!(named_rows, 5);
+        assert_eq!(
+            named_rows,
+            if space_index == 3 { 0 } else { 5 },
+            "space {space_index} named-row count"
+        );
         start += rows;
     }
     assert_eq!(graph.len(), published);

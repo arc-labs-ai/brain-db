@@ -44,6 +44,7 @@
 //! runtime and the product-quantization bootstrap a computed codebook, and
 //! neither is a number this table could carry.
 
+use std::num::NonZeroUsize;
 use std::sync::OnceLock;
 
 // ---------------------------------------------------------------------------
@@ -198,10 +199,10 @@ pub const MIN_LLM_PAGE_CACHE_BYTES: u64 = 1024 * 1024;
 pub const MIN_PROVIDER_TRANSPORTS: usize = 8;
 
 /// The most distinct provider endpoints this process keeps a connection pool
-/// for. Each pooled transport holds up to four idle sockets per host, so 128
-/// endpoints occupy 512 descriptors — half the 1024-descriptor soft limit a
-/// container ships with, leaving the rest to the shards' data files and
-/// io_uring rings.
+/// for. Each pooled transport holds up to
+/// [`SOCKETS_PER_PROVIDER_TRANSPORT`] idle sockets per host, and every one of
+/// them is reserved out of the descriptor limit before resident spaces are
+/// given a share.
 pub const MAX_PROVIDER_TRANSPORTS: usize = 128;
 
 /// The share of process-wide provider capacity one tenant may hold. A quarter,
@@ -250,6 +251,45 @@ pub const MIN_TEXT_WRITER_HEAP_BYTES: u64 = 15_000_000;
 /// divides the share past that ceiling, and a refused writer is the one
 /// outcome worse than an undersized one.
 pub const MAX_TEXT_WRITER_HEAP_BYTES: u64 = (u32::MAX as u64) - 1_000_000 - 1;
+
+/// The descriptor soft limit a process that could not read its own is sized
+/// against: what a container ships with when nothing raises it.
+pub const DEFAULT_FD_SOFT_LIMIT: usize = 1024;
+
+/// Descriptors the process holds whatever its shard count: standard streams,
+/// the data-plane, admin and health listeners, every runtime's poller and
+/// wakers, the shared key and log files.
+pub const FD_RESERVE_PER_PROCESS: usize = 64;
+
+/// Descriptors one shard holds outside its resident spaces: the WAL segment,
+/// the metadata and LLM response databases, the lexical writers' open files,
+/// and the io_uring ring with its eventfd.
+pub const FD_RESERVE_PER_SHARD: usize = 16;
+
+/// Idle sockets one pooled provider transport may keep per host.
+pub const SOCKETS_PER_PROVIDER_TRANSPORT: usize = 4;
+
+/// The share of the descriptors left after the reserve that resident spaces
+/// may hold open, as a divisor: a quarter. Of the other three quarters,
+/// [`CONNECTION_FD_DIVISOR`] decides the client connections' part; the rest
+/// absorbs accept bursts and the lexical index readers.
+pub const SEGMENT_HANDLE_FD_DIVISOR: usize = 4;
+
+/// The share of the descriptors left after the reserve and the segment-handle
+/// share that live client connections may hold, as a divisor: a half. The
+/// other half holds a connection accepted past the cap for as long as it takes
+/// to shed it, and the lexical index readers.
+pub const CONNECTION_FD_DIVISOR: usize = 2;
+
+/// The fewest live client connections the process accepts at once. Never
+/// zero, because the connection gate reads a cap of zero as no cap at all.
+pub const MIN_CONNECTIONS: usize = 4;
+
+/// The most live client connections the process accepts at once, however high
+/// the descriptor limit. Each live connection holds a reader task, a writer
+/// task and a queue of outgoing frames, so the cap also bounds the memory the
+/// connection tier can hold.
+pub const MAX_CONNECTIONS: usize = 4096;
 
 /// A fan-out that does not fit inside the in-flight ceiling launches no
 /// micro-batch at all, so the ceiling can never be the narrower of the two.
@@ -326,10 +366,13 @@ pub struct Probe {
     /// Bytes the lexical index writer heaps may occupy, summed over every
     /// writer in the process, on the same terms.
     pub text_writer_heap_share_bytes: Option<u64>,
-    /// Bytes the per-space HNSW graphs on one shard may occupy, before any
-    /// floor. The share rule belongs to the server's machine sensor; this is
-    /// its result.
-    pub space_graph_share_bytes: Option<u64>,
+    /// Bytes the per-space record stores' page caches may occupy, summed over
+    /// every shard, before any floor. The share rule belongs to the server's
+    /// machine sensor; this is its result.
+    pub space_records_cache_share_bytes: Option<u64>,
+    /// The process's soft limit on open file descriptors. Every descriptor
+    /// budget is a share of it.
+    pub fd_soft_limit: Option<usize>,
     /// Shards this deployment runs. Every per-shard bound divides the
     /// process's cores and memory by it.
     pub shards: usize,
@@ -354,13 +397,14 @@ impl Probe {
         Self {
             cores: std::thread::available_parallelism()
                 .ok()
-                .map(std::num::NonZeroUsize::get),
+                .map(NonZeroUsize::get),
             available_memory_bytes: None,
             derivation_share_bytes: None,
             metadata_cache_share_bytes: None,
             llm_cache_share_bytes: None,
             text_writer_heap_share_bytes: None,
-            space_graph_share_bytes: None,
+            space_records_cache_share_bytes: None,
+            fd_soft_limit: None,
             shards: 1,
             blocking_pool_width: 1,
             text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
@@ -462,6 +506,29 @@ pub struct MachineBounds {
     /// [`MachineBounds::text_writers_per_shard`] of them. Always a heap
     /// tantivy accepts.
     pub text_writer_heap_bytes: u64,
+    /// Bytes one shard's resident space record stores may hold in page cache
+    /// and per-store state, together. `0` when memory could not be sensed,
+    /// which puts every bound derived from it on its floor.
+    pub space_records_cache_share_bytes: u64,
+    /// The descriptor soft limit sensed, or `None` when the machine would not
+    /// say and [`DEFAULT_FD_SOFT_LIMIT`] was sized against instead.
+    pub fd_soft_limit: Option<usize>,
+    /// Descriptors held back from resident spaces and client connections: the
+    /// process and per-shard reserves and every idle socket the provider
+    /// transports may pool. A request's own socket is one of
+    /// [`MachineBounds::max_connections`].
+    pub fd_reserve: usize,
+    /// Descriptors, across every shard, that resident spaces may hold open:
+    /// each one's record store plus its segment handles. A
+    /// [`SEGMENT_HANDLE_FD_DIVISOR`]th of what the limit leaves after
+    /// [`MachineBounds::fd_reserve`].
+    pub segment_handle_fd_share: usize,
+    /// Live client connections the process accepts at once; a connection past
+    /// it is shed at accept. A [`CONNECTION_FD_DIVISOR`]th of what the limit
+    /// leaves after [`MachineBounds::fd_reserve`] and
+    /// [`MachineBounds::segment_handle_fd_share`], between
+    /// [`MIN_CONNECTIONS`] and [`MAX_CONNECTIONS`]. Never zero.
+    pub max_connections: usize,
     /// Workers the connection runtime runs.
     pub conn_worker_threads: usize,
     /// Workers provider HTTP runs.
@@ -580,6 +647,34 @@ pub enum Violation {
     ThreadTotalDisagreesWithTiers { total: usize, tiers: usize },
 }
 
+/// A descriptor limit too low for the shard count to run at all.
+///
+/// Every shard keeps at least [`MIN_RESIDENT_SPACES`] spaces resident, each
+/// holding its record store and at least one segment handle. A limit whose
+/// segment-handle share cannot hold that for every shard would run each one
+/// past the process's descriptors, and the first open past the limit fails
+/// as a space fault rather than as a sizing error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "descriptor soft limit {fd_soft_limit} leaves {segment_handle_fd_share} descriptors for \
+     resident spaces after reserving {fd_reserve}, and {shards} shards need {needed}: raise \
+     the open-files limit (--ulimit nofile on docker run, ulimits: nofile in compose, \
+     LimitNOFILE in a systemd unit) or run fewer shards"
+)]
+pub struct DescriptorShortfall {
+    /// The soft limit sized against: the sensed one, or
+    /// [`DEFAULT_FD_SOFT_LIMIT`] when the machine would not say.
+    pub fd_soft_limit: usize,
+    /// Descriptors held back for everything other than resident spaces.
+    pub fd_reserve: usize,
+    /// Descriptors the limit leaves for resident spaces.
+    pub segment_handle_fd_share: usize,
+    /// Shards this deployment runs.
+    pub shards: usize,
+    /// Descriptors every shard at its residency and handle floors holds.
+    pub needed: usize,
+}
+
 // ---------------------------------------------------------------------------
 // The rule
 // ---------------------------------------------------------------------------
@@ -687,6 +782,22 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
     let tenant_llm_calls =
         (max_requests_in_flight / TENANT_SHARE_DIVISOR).max(MIN_TENANT_LLM_CALLS);
     let tenant_llm_budget_bytes = derivation_budget_bytes / TENANT_SHARE_DIVISOR as u64;
+    let space_records_cache_share_bytes =
+        per_unit_share(probe.space_records_cache_share_bytes, shards, 0);
+    // The socket an admitted request arrived on is one of `max_connections`,
+    // so the reserve holds only what no connection accounts for: the process,
+    // every shard's own files, and the idle sockets each pooled provider
+    // transport may keep.
+    let fd_reserve = FD_RESERVE_PER_PROCESS
+        .saturating_add(shards.saturating_mul(FD_RESERVE_PER_SHARD))
+        .saturating_add(provider_transports_max.saturating_mul(SOCKETS_PER_PROVIDER_TRANSPORT));
+    let fds_after_reserve = probe
+        .fd_soft_limit
+        .unwrap_or(DEFAULT_FD_SOFT_LIMIT)
+        .saturating_sub(fd_reserve);
+    let segment_handle_fd_share = fds_after_reserve / SEGMENT_HANDLE_FD_DIVISOR;
+    let max_connections = ((fds_after_reserve - segment_handle_fd_share) / CONNECTION_FD_DIVISOR)
+        .clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
 
     MachineBounds {
         cores: probe.cores,
@@ -731,6 +842,11 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
             MIN_TEXT_WRITER_HEAP_BYTES,
         )
         .min(MAX_TEXT_WRITER_HEAP_BYTES),
+        space_records_cache_share_bytes,
+        fd_soft_limit: probe.fd_soft_limit,
+        fd_reserve,
+        segment_handle_fd_share,
+        max_connections,
         // The connection tier is served first because it is the only one on
         // every request's path; the other two carry work that is a socket wait.
         conn_worker_threads,
@@ -827,6 +943,461 @@ pub fn check(bounds: &MachineBounds) -> Result<(), Violation> {
     Ok(())
 }
 
+/// Whether the descriptor limit holds every shard at its residency floor.
+///
+/// Not one of [`check`]'s invariants: [`resolve`] cannot repair a limit the
+/// machine imposes, so a table can be consistent and still not fit the
+/// process it describes. Startup refuses on this before any shard opens a
+/// file.
+pub fn check_descriptors(bounds: &MachineBounds) -> Result<(), DescriptorShortfall> {
+    let needed = bounds.shards.saturating_mul(MIN_SHARD_SLOT_FDS);
+    if bounds.segment_handle_fd_share < needed {
+        return Err(DescriptorShortfall {
+            fd_soft_limit: bounds.fd_soft_limit.unwrap_or(DEFAULT_FD_SOFT_LIMIT),
+            fd_reserve: bounds.fd_reserve,
+            segment_handle_fd_share: bounds.segment_handle_fd_share,
+            shards: bounds.shards,
+            needed,
+        });
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The per-space owner registry
+// ---------------------------------------------------------------------------
+
+const KIB: u64 = 1024;
+const MIB: u64 = 1024 * KIB;
+
+/// Fewest foreground jobs one space's write lane queues. One would turn every
+/// second writer to a space into a busy answer.
+const MIN_SPACE_LANE_DEPTH: usize = 2;
+
+/// Most foreground jobs one space's write lane queues, however wide the
+/// shard's request lane.
+const MAX_SPACE_LANE_DEPTH: usize = 64;
+
+/// Readers a space serves beyond the shard's request lane: the extractor's
+/// load, the link worker and the entity worker, with one to spare.
+const SPACE_BACKGROUND_READERS: usize = 4;
+
+/// The share of one shard's space record budget a single resident space's
+/// page cache is sized at, as a divisor.
+const SPACE_SLOT_CACHE_DIVISOR: u64 = 64;
+
+/// The smallest page cache a resident space record store runs with.
+const MIN_SPACE_SLOT_CACHE_BYTES: u64 = MIB;
+
+/// The largest page cache a resident space record store runs with.
+const MAX_SPACE_SLOT_CACHE_BYTES: u64 = 64 * MIB;
+
+/// Bytes a resident space holds beyond its page cache: open table handles,
+/// the published read state and its key caches.
+const SPACE_SLOT_OVERHEAD_BYTES: u64 = 256 * KIB;
+
+/// Fewest spaces a shard keeps resident. Two lets one space be served while
+/// another opens.
+const MIN_RESIDENT_SPACES: usize = 2;
+
+/// Most spaces a shard keeps resident, however large its budget. Each holds
+/// open files.
+const MAX_RESIDENT_SPACES: usize = 1024;
+
+/// Spaces one shard opens from cold at once.
+const SPACE_COLD_OPENS: usize = 2;
+
+/// Faulted spaces one shard remembers before it refuses to open more.
+const MAX_FAULTED_SPACES: usize = 16;
+
+/// Read payload keys one resident space caches.
+const SPACE_READ_KEYS_PER_SLOT: usize = 64;
+
+/// Write payload keys one resident space caches.
+const SPACE_WRITE_KEYS_PER_SLOT: usize = 16;
+
+/// How long a foreground write may wait in a space's lane before it is
+/// answered with backpressure.
+const SPACE_LANE_MAX_WAIT_MS: u64 = 2_000;
+
+/// The share of a resident space's page cache its segment offset indexes are
+/// sized at, as a divisor: a quarter, so between 256 KiB and 16 MiB. The
+/// indexes are charged to the slot beside its page cache.
+const SEGMENT_INDEX_SLOT_DIVISOR: u64 = 4;
+
+/// Descriptors a resident space's record store holds, outside its segments.
+const SLOT_STORE_FDS: usize = 1;
+
+/// Heap bytes one row of a resident space's warm vector index occupies: a
+/// `VECTOR_DIM`-lane `f32` vector, a 16-byte key, 16-byte partition and model
+/// tags, and the vector's norm.
+pub const WARM_VECTOR_ROW_BYTES: u64 = (crate::VECTOR_DIM * 4 + 16 + 16 + 16 + 4) as u64;
+
+/// The most rows one warm vector index holds, however large the slot: the
+/// rows an exact space scan admits.
+pub const MAX_WARM_VECTOR_ROWS: usize = 4096;
+
+/// The fewest rows one warm vector index holds: one warming step.
+pub const MIN_WARM_VECTOR_ROWS: usize = 512;
+
+/// Warm vector indexes one resident space holds: its memories and its
+/// entities.
+const WARM_VECTOR_INDEXES_PER_SLOT: u64 = 2;
+
+/// The fewest segment handles one resident space holds. With none, every
+/// frame read reopens its segment.
+const MIN_SEGMENT_HANDLES_PER_SLOT: usize = 1;
+
+/// The most segment handles one resident space holds, however few spaces
+/// share the descriptor budget.
+const MAX_SEGMENT_HANDLES_PER_SLOT: usize = 64;
+
+/// Descriptors one shard holds with its residency and every slot's handles
+/// at their floors. [`check_descriptors`] refuses a share below this per
+/// shard.
+const MIN_SHARD_SLOT_FDS: usize =
+    MIN_RESIDENT_SPACES * (SLOT_STORE_FDS + MIN_SEGMENT_HANDLES_PER_SLOT);
+
+/// A table [`check_descriptors`] admits leaves at least
+/// `SEGMENT_HANDLE_FD_DIVISOR × MIN_SHARD_SLOT_FDS` descriptors after the
+/// reserve, so the connection floor is paid for by the limit and the reserve,
+/// the segment-handle share and the connections together stay within it.
+const _: () = assert!(
+    (SEGMENT_HANDLE_FD_DIVISOR * MIN_SHARD_SLOT_FDS - MIN_SHARD_SLOT_FDS) / CONNECTION_FD_DIVISOR
+        >= MIN_CONNECTIONS,
+    "an admitted descriptor limit must pay for the connection floor"
+);
+
+const _: () = assert!(
+    MIN_SPACE_SLOT_CACHE_BYTES / SEGMENT_INDEX_SLOT_DIVISOR > 0,
+    "the smallest slot must still index a segment"
+);
+
+/// What one shard's per-space owner registry may hold and queue.
+///
+/// Derived from the shard's request lane and its slice of the space record
+/// cache share by [`space_registry_bounds`], and nowhere else. Every value is
+/// at or above its floor, so a registry built from it always admits a space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SpaceRegistryBounds {
+    lane_depth: usize,
+    lane_max_wait_ms: u64,
+    read_capacity: usize,
+    slot_cache_bytes: u64,
+    max_resident: usize,
+    cold_opens: usize,
+    open_waiters: usize,
+    max_faulted: usize,
+    read_keys_per_slot: usize,
+    write_keys_per_slot: usize,
+    segment_handles_per_slot: usize,
+    segment_index_bytes_per_slot: u64,
+}
+
+impl SpaceRegistryBounds {
+    /// Foreground jobs one space's write lane queues. About half the shard's
+    /// request lane, so one hot space leaves the rest free for other spaces.
+    #[must_use]
+    pub fn lane_depth(&self) -> usize {
+        self.lane_depth
+    }
+
+    /// Milliseconds a foreground write may wait in a space's lane before it is
+    /// answered with backpressure.
+    #[must_use]
+    pub fn lane_max_wait_ms(&self) -> u64 {
+        self.lane_max_wait_ms
+    }
+
+    /// Concurrent readers one space admits: every request the shard can
+    /// dispatch plus the background readers, so a foreground read never finds
+    /// the space at capacity.
+    #[must_use]
+    pub fn read_capacity(&self) -> usize {
+        self.read_capacity
+    }
+
+    /// Bytes of page cache one resident space record store runs with.
+    #[must_use]
+    pub fn slot_cache_bytes(&self) -> u64 {
+        self.slot_cache_bytes
+    }
+
+    /// Bytes one resident space is charged against the shard's budget: its
+    /// page cache, its segment offset indexes and its per-store state.
+    #[must_use]
+    pub fn slot_charge_bytes(&self) -> u64 {
+        slot_charge(self.slot_cache_bytes, self.segment_index_bytes_per_slot)
+    }
+
+    /// Segment file descriptors one resident space may hold open. Never zero.
+    #[must_use]
+    pub fn segment_handles_per_slot(&self) -> usize {
+        self.segment_handles_per_slot
+    }
+
+    /// Bytes one resident space's segment offset indexes may occupy, inside
+    /// its slot charge. A segment whose index would pass it is read without
+    /// an index. Never zero.
+    #[must_use]
+    pub fn segment_index_bytes_per_slot(&self) -> u64 {
+        self.segment_index_bytes_per_slot
+    }
+
+    /// Descriptors one resident space is charged: its record store plus its
+    /// segment handles. Every shard's resident spaces together stay inside
+    /// [`MachineBounds::segment_handle_fd_share`] on any table
+    /// [`check_descriptors`] accepts.
+    #[must_use]
+    pub fn slot_fds(&self) -> usize {
+        SLOT_STORE_FDS + self.segment_handles_per_slot
+    }
+
+    /// Spaces one shard keeps resident at once.
+    #[must_use]
+    pub fn max_resident(&self) -> usize {
+        self.max_resident
+    }
+
+    /// Spaces one shard opens from cold at once.
+    #[must_use]
+    pub fn cold_opens(&self) -> usize {
+        self.cold_opens
+    }
+
+    /// Requests that may wait for a cold open to finish. One lane's worth.
+    #[must_use]
+    pub fn open_waiters(&self) -> usize {
+        self.open_waiters
+    }
+
+    /// Faulted spaces one shard remembers.
+    #[must_use]
+    pub fn max_faulted(&self) -> usize {
+        self.max_faulted
+    }
+
+    /// Read payload keys one resident space caches.
+    #[must_use]
+    pub fn read_keys_per_slot(&self) -> usize {
+        self.read_keys_per_slot
+    }
+
+    /// Write payload keys one resident space caches.
+    #[must_use]
+    pub fn write_keys_per_slot(&self) -> usize {
+        self.write_keys_per_slot
+    }
+
+    /// What each resident space's record store opens with.
+    #[must_use]
+    pub fn slot_store(&self) -> SlotStoreBounds {
+        SlotStoreBounds {
+            page_cache_bytes: nonzero_usize(self.slot_cache_bytes),
+            segment_handles: NonZeroUsize::new(self.segment_handles_per_slot)
+                .unwrap_or(NonZeroUsize::MIN),
+            segment_index_bytes: nonzero_usize(self.segment_index_bytes_per_slot),
+            read_keys: NonZeroUsize::new(self.read_keys_per_slot).unwrap_or(NonZeroUsize::MIN),
+            warm_vector_rows: warm_vector_rows(self.slot_cache_bytes),
+        }
+    }
+
+    /// Entries the registry's map holds at most: resident spaces, spaces
+    /// opening, requests waiting on an open, and faulted spaces.
+    #[must_use]
+    pub fn map_entries(&self) -> usize {
+        self.max_resident
+            .saturating_add(self.cold_opens)
+            .saturating_add(self.open_waiters)
+            .saturating_add(self.max_faulted)
+    }
+}
+
+/// What one resident space's record store opens with: its page cache, the
+/// segment descriptors it may hold open, the bytes its segment offset indexes
+/// may occupy, and the read payload keys it caches. Every value is nonzero.
+///
+/// Built once from resolved bounds by [`SpaceRegistryBounds::slot_store`] or
+/// [`SlotStoreBounds::for_machine`] and handed to the store that opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotStoreBounds {
+    page_cache_bytes: NonZeroUsize,
+    segment_handles: NonZeroUsize,
+    segment_index_bytes: NonZeroUsize,
+    read_keys: NonZeroUsize,
+    warm_vector_rows: NonZeroUsize,
+}
+
+impl SlotStoreBounds {
+    /// The per-space store bounds every shard of `machine` opens with. They
+    /// do not depend on a shard's request lane.
+    #[must_use]
+    pub fn for_machine(machine: &MachineBounds) -> Self {
+        space_registry_bounds(machine, 0).slot_store()
+    }
+
+    /// The same segment and key bounds over a page cache of `bytes`.
+    #[must_use]
+    pub fn with_page_cache_bytes(self, bytes: NonZeroUsize) -> Self {
+        Self {
+            page_cache_bytes: bytes,
+            ..self
+        }
+    }
+
+    /// Bytes of page cache the record store opens with.
+    #[must_use]
+    pub fn page_cache_bytes(&self) -> NonZeroUsize {
+        self.page_cache_bytes
+    }
+
+    /// Segment file descriptors the space holds open at most.
+    #[must_use]
+    pub fn segment_handles(&self) -> NonZeroUsize {
+        self.segment_handles
+    }
+
+    /// Bytes the space's segment offset indexes occupy at most. A segment
+    /// whose index would pass it is read without an index.
+    #[must_use]
+    pub fn segment_index_bytes(&self) -> NonZeroUsize {
+        self.segment_index_bytes
+    }
+
+    /// Read payload keys the space caches.
+    #[must_use]
+    pub fn read_keys(&self) -> NonZeroUsize {
+        self.read_keys
+    }
+
+    /// Rows each of the space's warm vector indexes holds at most. A space
+    /// with more vectors than this is served without a warm index.
+    #[must_use]
+    pub fn warm_vector_rows(&self) -> NonZeroUsize {
+        self.warm_vector_rows
+    }
+
+    /// Heap bytes the space's warm vector indexes occupy at most.
+    #[must_use]
+    pub fn warm_vector_bytes(&self) -> u64 {
+        WARM_VECTOR_INDEXES_PER_SLOT
+            .saturating_mul(self.warm_vector_rows.get() as u64)
+            .saturating_mul(WARM_VECTOR_ROW_BYTES)
+    }
+}
+
+/// Rows per warm vector index for a slot whose page cache is
+/// `slot_cache_bytes`: both indexes together fit one page cache's worth,
+/// between [`MIN_WARM_VECTOR_ROWS`] and [`MAX_WARM_VECTOR_ROWS`] rows each.
+fn warm_vector_rows(slot_cache_bytes: u64) -> NonZeroUsize {
+    let rows = slot_cache_bytes / WARM_VECTOR_INDEXES_PER_SLOT / WARM_VECTOR_ROW_BYTES;
+    let rows = usize::try_from(rows)
+        .unwrap_or(usize::MAX)
+        .clamp(MIN_WARM_VECTOR_ROWS, MAX_WARM_VECTOR_ROWS);
+    NonZeroUsize::new(rows).unwrap_or(NonZeroUsize::MIN)
+}
+
+impl Default for SlotStoreBounds {
+    /// What an unsensed, unconfigured process opens each space with.
+    fn default() -> Self {
+        Self::for_machine(&MachineBounds::default())
+    }
+}
+
+fn nonzero_usize(value: u64) -> NonZeroUsize {
+    NonZeroUsize::new(usize::try_from(value).unwrap_or(usize::MAX)).unwrap_or(NonZeroUsize::MIN)
+}
+
+fn slot_charge(slot_cache_bytes: u64, segment_index_bytes: u64) -> u64 {
+    slot_cache_bytes
+        .saturating_add(segment_index_bytes)
+        .saturating_add(SPACE_SLOT_OVERHEAD_BYTES)
+}
+
+/// What one resident space holds, and how many a shard keeps, from the
+/// shard's space record budget and the shard count.
+struct SlotSizing {
+    slot_cache_bytes: u64,
+    segment_index_bytes_per_slot: u64,
+    segment_handles_per_slot: usize,
+    max_resident: usize,
+}
+
+impl SlotSizing {
+    /// Memory first: the page cache is a sixty-fourth of `share`, between
+    /// 1 MiB and 64 MiB, the segment indexes a quarter of that, and the shard
+    /// keeps as many spaces as `share` pays for at that charge, between 2 and
+    /// 1024.
+    ///
+    /// Then descriptors: `shards × max_resident × slot_fds` stays within
+    /// `fd_share`. Each shard's slice is divided among its resident spaces,
+    /// one descriptor for the record store and the rest as segment handles, at
+    /// least one and at most 64. When one handle per space does not fit, the
+    /// shard keeps fewer spaces resident. A share too small for two spaces per
+    /// shard is refused at startup by [`check_descriptors`].
+    fn solve(share: u64, shards: usize, fd_share: usize) -> Self {
+        let slot_cache_bytes = (share / SPACE_SLOT_CACHE_DIVISOR)
+            .clamp(MIN_SPACE_SLOT_CACHE_BYTES, MAX_SPACE_SLOT_CACHE_BYTES);
+        let segment_index_bytes_per_slot = slot_cache_bytes / SEGMENT_INDEX_SLOT_DIVISOR;
+        let affordable = share / slot_charge(slot_cache_bytes, segment_index_bytes_per_slot);
+        let memory_resident = usize::try_from(affordable).unwrap_or(usize::MAX);
+
+        let shard_fds = fd_share / shards.max(1);
+        let descriptor_resident = shard_fds / (SLOT_STORE_FDS + MIN_SEGMENT_HANDLES_PER_SLOT);
+        let max_resident = memory_resident
+            .min(descriptor_resident)
+            .clamp(MIN_RESIDENT_SPACES, MAX_RESIDENT_SPACES);
+        let segment_handles_per_slot = (shard_fds / max_resident)
+            .saturating_sub(SLOT_STORE_FDS)
+            .clamp(MIN_SEGMENT_HANDLES_PER_SLOT, MAX_SEGMENT_HANDLES_PER_SLOT);
+        Self {
+            slot_cache_bytes,
+            segment_index_bytes_per_slot,
+            segment_handles_per_slot,
+            max_resident,
+        }
+    }
+}
+
+/// Size one shard's per-space owner registry.
+///
+/// `requests_in_flight` is the number of requests the shard dispatches at
+/// once. The space record budget is the shard's slice of
+/// [`MachineBounds::space_records_cache_share_bytes`], and the shard count is
+/// [`MachineBounds::shards`]. Each resident space's page cache is a
+/// sixty-fourth of the budget, between 1 MiB and 64 MiB, and its segment
+/// indexes a quarter of that; the shard keeps as many spaces resident as the
+/// budget pays for, between 2 and 1024, and no more than its slice of
+/// [`MachineBounds::segment_handle_fd_share`] holds at
+/// [`SpaceRegistryBounds::slot_fds`] each.
+#[must_use]
+pub fn space_registry_bounds(
+    machine: &MachineBounds,
+    requests_in_flight: usize,
+) -> SpaceRegistryBounds {
+    let slot = SlotSizing::solve(
+        machine.space_records_cache_share_bytes,
+        machine.shards,
+        machine.segment_handle_fd_share,
+    );
+    let max_resident = slot.max_resident;
+    let lane_depth = (requests_in_flight / 2).clamp(MIN_SPACE_LANE_DEPTH, MAX_SPACE_LANE_DEPTH);
+    SpaceRegistryBounds {
+        lane_depth,
+        lane_max_wait_ms: SPACE_LANE_MAX_WAIT_MS,
+        read_capacity: requests_in_flight.saturating_add(SPACE_BACKGROUND_READERS),
+        slot_cache_bytes: slot.slot_cache_bytes,
+        max_resident,
+        cold_opens: SPACE_COLD_OPENS,
+        open_waiters: lane_depth,
+        max_faulted: MAX_FAULTED_SPACES,
+        read_keys_per_slot: SPACE_READ_KEYS_PER_SLOT,
+        write_keys_per_slot: SPACE_WRITE_KEYS_PER_SLOT,
+        segment_handles_per_slot: slot.segment_handles_per_slot,
+        segment_index_bytes_per_slot: slot.segment_index_bytes_per_slot,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The process-wide value
 // ---------------------------------------------------------------------------
@@ -883,7 +1454,8 @@ mod tests {
             metadata_cache_share_bytes: Some(memory_bytes / 100 * 15),
             llm_cache_share_bytes: Some(memory_bytes / 100 * 5),
             text_writer_heap_share_bytes: Some(memory_bytes / 10),
-            space_graph_share_bytes: Some(memory_bytes / 100 * 5),
+            space_records_cache_share_bytes: Some(memory_bytes / 100 * 10),
+            fd_soft_limit: Some(DEFAULT_FD_SOFT_LIMIT),
             shards,
             blocking_pool_width: 2,
             text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
@@ -950,7 +1522,8 @@ mod tests {
                 metadata_cache_share_bytes: None,
                 llm_cache_share_bytes: None,
                 text_writer_heap_share_bytes: None,
-                space_graph_share_bytes: None,
+                space_records_cache_share_bytes: None,
+                fd_soft_limit: None,
                 shards: 1,
                 blocking_pool_width: 1,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
@@ -1202,7 +1775,8 @@ mod tests {
                 metadata_cache_share_bytes: None,
                 llm_cache_share_bytes: None,
                 text_writer_heap_share_bytes: None,
-                space_graph_share_bytes: None,
+                space_records_cache_share_bytes: None,
+                fd_soft_limit: None,
                 shards: 9,
                 blocking_pool_width: 1,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
@@ -1302,7 +1876,8 @@ mod tests {
                 metadata_cache_share_bytes: None,
                 llm_cache_share_bytes: None,
                 text_writer_heap_share_bytes: None,
-                space_graph_share_bytes: None,
+                space_records_cache_share_bytes: None,
+                fd_soft_limit: None,
                 shards: 1,
                 blocking_pool_width: 2,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
@@ -1330,7 +1905,8 @@ mod tests {
                 metadata_cache_share_bytes: None,
                 llm_cache_share_bytes: None,
                 text_writer_heap_share_bytes: None,
-                space_graph_share_bytes: None,
+                space_records_cache_share_bytes: None,
+                fd_soft_limit: None,
                 shards: 1,
                 blocking_pool_width: 2,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
@@ -1443,7 +2019,8 @@ mod tests {
                 metadata_cache_share_bytes: None,
                 llm_cache_share_bytes: None,
                 text_writer_heap_share_bytes: None,
-                space_graph_share_bytes: None,
+                space_records_cache_share_bytes: None,
+                fd_soft_limit: None,
                 shards: 1,
                 blocking_pool_width: 1,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
@@ -1622,6 +2199,11 @@ mod tests {
             "metadata_page_cache_bytes",
             "llm_page_cache_bytes",
             "text_writer_heap_bytes",
+            "space_records_cache_share_bytes",
+            "fd_soft_limit",
+            "fd_reserve",
+            "segment_handle_fd_share",
+            "max_connections",
             "conn_worker_threads",
             "provider_worker_threads",
             "bridge_worker_threads",
@@ -1632,7 +2214,7 @@ mod tests {
         }
         assert_eq!(
             json.as_object().expect("an object").len(),
-            26,
+            31,
             "a field added to the table must be added to the report"
         );
     }
@@ -1725,7 +2307,8 @@ mod tests {
                 metadata_cache_share_bytes: None,
                 llm_cache_share_bytes: None,
                 text_writer_heap_share_bytes: None,
-                space_graph_share_bytes: None,
+                space_records_cache_share_bytes: None,
+                fd_soft_limit: None,
                 shards: 1,
                 blocking_pool_width: 1,
                 text_writers_per_shard: TEXT_WRITERS_PER_SHARD,
@@ -1779,6 +2362,486 @@ mod tests {
                 wanted,
                 in_flight: b.max_requests_in_flight,
             })
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // The per-space owner registry
+    // -----------------------------------------------------------------
+
+    fn space_registry_at(share_bytes: u64, requests_in_flight: usize) -> SpaceRegistryBounds {
+        let machine = MachineBounds {
+            space_records_cache_share_bytes: share_bytes,
+            ..consistent()
+        };
+        space_registry_bounds(&machine, requests_in_flight)
+    }
+
+    #[test]
+    fn space_registry_divides_the_shard_share_across_the_machine_shards() {
+        let memory = 24 * GIB;
+        let bounds = resolve(&probe(memory, 10, 9), &Overrides::default());
+        assert_eq!(
+            bounds.space_records_cache_share_bytes,
+            (memory / 100 * 10) / 9
+        );
+    }
+
+    #[test]
+    fn space_registry_an_unsensed_machine_lands_on_every_floor() {
+        let machine = resolve(
+            &Probe {
+                space_records_cache_share_bytes: None,
+                ..probe(8 * GIB, 4, 1)
+            },
+            &Overrides::default(),
+        );
+        assert_eq!(machine.space_records_cache_share_bytes, 0);
+        let b = space_registry_bounds(&machine, machine.requests_per_shard);
+        assert_eq!(b.slot_cache_bytes(), MIN_SPACE_SLOT_CACHE_BYTES);
+        assert_eq!(b.max_resident(), MIN_RESIDENT_SPACES);
+    }
+
+    #[test]
+    fn space_registry_the_default_lane_sizes_the_space_lane_and_readers() {
+        // Fifteen dispatch permits: a hot space may queue seven, and every
+        // permit plus the four background readers may read one space at once.
+        let b = space_registry_at(GIB, requests_per_shard_for(DEFAULT_WAL_BATCH_BYTES));
+        assert_eq!(b.lane_depth(), 7);
+        assert_eq!(b.open_waiters(), 7);
+        assert_eq!(b.read_capacity(), 19);
+        assert_eq!(b.lane_max_wait_ms(), 2_000);
+        assert_eq!(b.cold_opens(), 2);
+        assert_eq!(b.max_faulted(), 16);
+        assert_eq!(b.read_keys_per_slot(), 64);
+        assert_eq!(b.write_keys_per_slot(), 16);
+    }
+
+    #[test]
+    fn space_registry_lane_depth_is_held_between_its_floor_and_cap() {
+        assert_eq!(space_registry_at(GIB, 0).lane_depth(), 2);
+        assert_eq!(space_registry_at(GIB, 2).lane_depth(), 2);
+        assert_eq!(space_registry_at(GIB, 5).lane_depth(), 2);
+        assert_eq!(space_registry_at(GIB, 30).lane_depth(), 15);
+        assert_eq!(space_registry_at(GIB, 128).lane_depth(), 64);
+        assert_eq!(space_registry_at(GIB, 4096).lane_depth(), 64);
+        assert_eq!(space_registry_at(GIB, 0).read_capacity(), 4);
+        assert_eq!(
+            space_registry_at(GIB, usize::MAX).read_capacity(),
+            usize::MAX
+        );
+    }
+
+    #[test]
+    fn space_registry_slot_cache_is_a_sixty_fourth_of_the_share_within_bounds() {
+        assert_eq!(space_registry_at(0, 15).slot_cache_bytes(), MIB);
+        assert_eq!(space_registry_at(32 * MIB, 15).slot_cache_bytes(), MIB);
+        assert_eq!(space_registry_at(128 * MIB, 15).slot_cache_bytes(), 2 * MIB);
+        assert_eq!(space_registry_at(GIB, 15).slot_cache_bytes(), 16 * MIB);
+        assert_eq!(space_registry_at(4 * GIB, 15).slot_cache_bytes(), 64 * MIB);
+        assert_eq!(space_registry_at(u64::MAX, 15).slot_cache_bytes(), 64 * MIB);
+    }
+
+    #[test]
+    fn space_registry_residency_is_what_the_share_pays_for_within_bounds() {
+        // 1 GiB pays for 1024 MiB / (16 MiB + 4 MiB + 256 KiB) = 50 spaces.
+        let b = space_registry_at(GIB, 15);
+        assert_eq!(b.slot_charge_bytes(), 16 * MIB + 4 * MIB + 256 * 1024);
+        assert_eq!(b.max_resident(), 50);
+        assert!(b.max_resident() as u64 * b.slot_charge_bytes() <= GIB);
+
+        // A share too small for two spaces still keeps two resident.
+        let tiny = space_registry_at(MIB, 15);
+        assert_eq!(tiny.max_resident(), 2);
+
+        // At the 64 MiB cache ceiling one shard's descriptor slice binds: the
+        // default limit less a 140-descriptor reserve, quartered, is 221
+        // descriptors at two per space.
+        let huge = space_registry_at(1024 * GIB, 15);
+        assert_eq!(huge.slot_cache_bytes(), 64 * MIB);
+        assert_eq!(huge.max_resident(), 110);
+        assert_eq!(huge.segment_handles_per_slot(), 1);
+        assert_eq!(space_registry_at(u64::MAX, 15).max_resident(), 110);
+    }
+
+    #[test]
+    fn space_registry_map_entries_counts_every_kind_of_entry() {
+        let b = space_registry_at(GIB, 15);
+        assert_eq!(b.map_entries(), 50 + 2 + 7 + 16);
+    }
+
+    #[test]
+    fn space_registry_reports_every_field() {
+        let json = serde_json::to_value(space_registry_at(GIB, 15)).expect("bounds serialize");
+        for field in [
+            "lane_depth",
+            "lane_max_wait_ms",
+            "read_capacity",
+            "slot_cache_bytes",
+            "max_resident",
+            "cold_opens",
+            "open_waiters",
+            "max_faulted",
+            "read_keys_per_slot",
+            "write_keys_per_slot",
+            "segment_handles_per_slot",
+            "segment_index_bytes_per_slot",
+        ] {
+            assert!(json.get(field).is_some(), "{field} is not reported");
+        }
+        assert_eq!(
+            json.as_object().expect("an object").len(),
+            12,
+            "a field added to the registry bounds must be added to the report"
+        );
+    }
+
+    /// Descriptor limits the grid is held over: the container default, a
+    /// raised login limit, and two server-sized ones.
+    const GRID_FD_LIMITS: [usize; 4] = [DEFAULT_FD_SOFT_LIMIT, 4096, 65_536, 1 << 20];
+
+    fn probe_with_fds(memory_bytes: u64, shards: usize, fds: usize) -> Probe {
+        Probe {
+            fd_soft_limit: Some(fds),
+            ..probe(memory_bytes, 64, shards)
+        }
+    }
+
+    /// Every machine the descriptor invariant is held over: 1 to 64 shards,
+    /// 2 to 64 GiB, at every limit in [`GRID_FD_LIMITS`] that
+    /// [`check_descriptors`] admits.
+    fn registry_grid() -> impl Iterator<Item = (usize, u64, MachineBounds, SpaceRegistryBounds)> {
+        (1..=64usize).flat_map(|shards| {
+            GRID_FD_LIMITS.into_iter().flat_map(move |fds| {
+                [2u64, 3, 4, 8, 12, 16, 24, 32, 48, 64]
+                    .into_iter()
+                    .filter_map(move |gib| {
+                        let machine = resolve(
+                            &probe_with_fds(gib * GIB, shards, fds),
+                            &Overrides::default(),
+                        );
+                        check_descriptors(&machine).ok()?;
+                        let b = space_registry_bounds(&machine, machine.requests_per_shard);
+                        Some((shards, gib, machine, b))
+                    })
+            })
+        })
+    }
+
+    #[test]
+    fn slot_fds_every_shard_resident_together_stay_inside_the_fd_share() {
+        let mut held_over = 0;
+        for (shards, gib, machine, b) in registry_grid() {
+            let held = shards * b.max_resident() * b.slot_fds();
+            assert!(
+                held <= machine.segment_handle_fd_share,
+                "{shards} shards on {gib} GiB at {:?} descriptors hold {held}: \
+                 {} resident at {} each",
+                machine.fd_soft_limit,
+                b.max_resident(),
+                b.slot_fds()
+            );
+            assert_eq!(b.slot_fds(), 1 + b.segment_handles_per_slot());
+            held_over += 1;
+        }
+        // Every shard count fits a server-sized limit, so the grid is not
+        // vacuous at the top of its range.
+        assert!(held_over >= 64 * 10 * 2, "only {held_over} machines fit");
+    }
+
+    #[test]
+    fn fd_share_the_share_follows_the_sensed_limit() {
+        let at = |fds: usize| resolve(&probe_with_fds(16 * GIB, 1, fds), &Overrides::default());
+        let small = at(DEFAULT_FD_SOFT_LIMIT);
+        let large = at(65_536);
+        assert_eq!(small.fd_reserve, large.fd_reserve);
+        assert_eq!(
+            small.segment_handle_fd_share,
+            (DEFAULT_FD_SOFT_LIMIT - small.fd_reserve) / SEGMENT_HANDLE_FD_DIVISOR
+        );
+        assert_eq!(
+            large.segment_handle_fd_share,
+            (65_536 - large.fd_reserve) / SEGMENT_HANDLE_FD_DIVISOR
+        );
+        assert_eq!(large.fd_soft_limit, Some(65_536));
+
+        // The larger share buys segment handles, not just a larger number.
+        let small_slots = space_registry_bounds(&small, small.requests_per_shard);
+        let large_slots = space_registry_bounds(&large, large.requests_per_shard);
+        assert!(
+            large_slots.segment_handles_per_slot() > small_slots.segment_handles_per_slot(),
+            "{} handles at 64 Ki descriptors, {} at 1 Ki",
+            large_slots.segment_handles_per_slot(),
+            small_slots.segment_handles_per_slot()
+        );
+
+        // A limit that does not cover the reserve leaves nothing, never an
+        // underflow.
+        assert_eq!(at(10).segment_handle_fd_share, 0);
+        assert_eq!(at(usize::MAX).fd_soft_limit, Some(usize::MAX));
+    }
+
+    #[test]
+    fn fd_share_the_reserve_is_taken_before_the_share() {
+        // One shard with 15 pooled transports holds 64 + 16 + 15 × 4
+        // descriptors outside its resident spaces and client connections. The
+        // 15 requests it admits hold sockets counted in `max_connections`, not
+        // here.
+        let one = resolve(&probe_with_fds(8 * GIB, 1, 4096), &Overrides::default());
+        assert_eq!(one.max_requests_in_flight, 15);
+        assert_eq!(one.provider_transports_max, 15);
+        assert_eq!(one.fd_reserve, 140);
+        assert_eq!(one.segment_handle_fd_share, (4096 - 140) / 4);
+
+        // The reserve grows with the shards and the transports they pool.
+        let eight = resolve(&probe_with_fds(8 * GIB, 8, 4096), &Overrides::default());
+        assert_eq!(
+            eight.fd_reserve,
+            FD_RESERVE_PER_PROCESS
+                + 8 * FD_RESERVE_PER_SHARD
+                + eight.provider_transports_max * SOCKETS_PER_PROVIDER_TRANSPORT
+        );
+        assert_eq!(eight.fd_reserve, 64 + 8 * 16 + 120 * 4);
+        assert!(eight.fd_reserve > one.fd_reserve);
+    }
+
+    #[test]
+    fn fd_share_an_unsensed_machine_is_sized_against_the_default_limit() {
+        let sensed = resolve(
+            &probe_with_fds(8 * GIB, 2, DEFAULT_FD_SOFT_LIMIT),
+            &Overrides::default(),
+        );
+        let unsensed = resolve(
+            &Probe {
+                fd_soft_limit: None,
+                ..probe(8 * GIB, 64, 2)
+            },
+            &Overrides::default(),
+        );
+        assert_eq!(unsensed.fd_soft_limit, None);
+        assert_eq!(unsensed.fd_reserve, sensed.fd_reserve);
+        assert_eq!(
+            unsensed.segment_handle_fd_share,
+            sensed.segment_handle_fd_share
+        );
+        assert!(unsensed.segment_handle_fd_share > 0);
+        check_descriptors(&MachineBounds::default())
+            .expect("an unconfigured process fits the default limit");
+    }
+
+    #[test]
+    fn fd_share_a_limit_too_low_for_the_shards_is_refused() {
+        // Fourteen shards reserve 64 + 14 × 16 + 128 × 4 = 800, leaving a
+        // share of 56: exactly the 14 × 4 they need. Fifteen reserve 816 and
+        // leave 52 against the 60 they need.
+        let fits = resolve(
+            &probe_with_fds(8 * GIB, 14, DEFAULT_FD_SOFT_LIMIT),
+            &Overrides::default(),
+        );
+        assert_eq!(fits.fd_reserve, 800);
+        assert_eq!(fits.segment_handle_fd_share, 14 * MIN_SHARD_SLOT_FDS);
+        check_descriptors(&fits).expect("fourteen shards fit the default limit");
+
+        let over = resolve(
+            &probe_with_fds(8 * GIB, 15, DEFAULT_FD_SOFT_LIMIT),
+            &Overrides::default(),
+        );
+        assert_eq!(over.fd_reserve, 816);
+        assert_eq!(over.segment_handle_fd_share, 52);
+        let refusal = check_descriptors(&over).expect_err("fifteen shards do not");
+        assert_eq!(
+            refusal,
+            DescriptorShortfall {
+                fd_soft_limit: DEFAULT_FD_SOFT_LIMIT,
+                fd_reserve: over.fd_reserve,
+                segment_handle_fd_share: over.segment_handle_fd_share,
+                shards: 15,
+                needed: 15 * MIN_SHARD_SLOT_FDS,
+            }
+        );
+        let message = refusal.to_string();
+        assert!(message.contains("descriptor soft limit 1024"), "{message}");
+        assert!(message.contains("15 shards need 60"), "{message}");
+
+        // The same fifteen shards boot once the limit is raised.
+        let raised = resolve(&probe_with_fds(8 * GIB, 15, 4096), &Overrides::default());
+        check_descriptors(&raised).expect("fifteen shards fit a raised limit");
+    }
+
+    #[test]
+    fn fd_share_the_connection_cap_follows_the_limit() {
+        let at = |fds: usize| resolve(&probe_with_fds(16 * GIB, 1, fds), &Overrides::default());
+        let small = at(DEFAULT_FD_SOFT_LIMIT);
+        let after = DEFAULT_FD_SOFT_LIMIT - small.fd_reserve;
+        assert_eq!(
+            small.max_connections,
+            (after - small.segment_handle_fd_share) / CONNECTION_FD_DIVISOR
+        );
+        assert_eq!(small.max_connections, (1024 - 140 - 221) / 2);
+
+        // A raised limit buys connections up to the ceiling and no further.
+        let raised = at(4096);
+        assert!(raised.max_connections > small.max_connections);
+        assert_eq!(raised.max_connections, (4096 - 140 - 989) / 2);
+        assert_eq!(at(65_536).max_connections, MAX_CONNECTIONS);
+        assert_eq!(at(usize::MAX).max_connections, MAX_CONNECTIONS);
+
+        // A limit that does not cover the reserve still leaves the floor,
+        // never the zero the gate would read as no cap.
+        assert_eq!(at(10).max_connections, MIN_CONNECTIONS);
+        assert_eq!(
+            MachineBounds::default().max_connections,
+            small.max_connections
+        );
+    }
+
+    #[test]
+    fn fd_share_reserve_share_and_connections_stay_inside_the_limit() {
+        let mut held_over = 0;
+        for shards in 1..=64usize {
+            for fds in GRID_FD_LIMITS {
+                let machine = resolve(&probe_with_fds(8 * GIB, shards, fds), &Overrides::default());
+                if check_descriptors(&machine).is_err() {
+                    continue;
+                }
+                let held =
+                    machine.fd_reserve + machine.segment_handle_fd_share + machine.max_connections;
+                assert!(
+                    held <= fds,
+                    "{shards} shards at {fds} descriptors hold {held}: reserve {}, share {}, \
+                     connections {}",
+                    machine.fd_reserve,
+                    machine.segment_handle_fd_share,
+                    machine.max_connections
+                );
+                assert!(machine.max_connections >= MIN_CONNECTIONS);
+                held_over += 1;
+            }
+        }
+        // Every shard count fits the two server-sized limits.
+        assert!(held_over >= 64 * 2, "only {held_over} machines fit");
+    }
+
+    #[test]
+    fn slot_fds_no_registry_value_is_ever_zero() {
+        for (shards, gib, _, b) in registry_grid() {
+            let at = format!("{shards} shards on {gib} GiB");
+            assert!(b.max_resident() >= MIN_RESIDENT_SPACES, "{at}");
+            assert!(b.segment_handles_per_slot() >= 1, "{at}");
+            assert!(b.segment_index_bytes_per_slot() > 0, "{at}");
+            assert!(b.slot_cache_bytes() > 0, "{at}");
+            assert!(b.lane_depth() >= 1, "{at}");
+            assert!(b.read_capacity() >= 1, "{at}");
+        }
+        let unsensed = space_registry_at(0, 0);
+        assert_eq!(unsensed.max_resident(), MIN_RESIDENT_SPACES);
+        assert_eq!(
+            unsensed.segment_handles_per_slot(),
+            MAX_SEGMENT_HANDLES_PER_SLOT
+        );
+        assert_eq!(unsensed.segment_index_bytes_per_slot(), 256 * 1024);
+    }
+
+    #[test]
+    fn slot_fds_the_handle_floor_lowers_residency_rather_than_the_limit() {
+        // 16 GiB on 8 shards at 1696 descriptors: the reserve is 672, so the
+        // share is 256 and a shard's 32 hold only 16 spaces at two each,
+        // though the memory pays for 48.
+        let machine = resolve(&probe_with_fds(16 * GIB, 8, 1696), &Overrides::default());
+        assert_eq!(machine.fd_reserve, 672);
+        assert_eq!(machine.segment_handle_fd_share, 256);
+        let memory_only = machine.space_records_cache_share_bytes
+            / slot_charge(
+                (machine.space_records_cache_share_bytes / SPACE_SLOT_CACHE_DIVISOR)
+                    .clamp(MIN_SPACE_SLOT_CACHE_BYTES, MAX_SPACE_SLOT_CACHE_BYTES),
+                (machine.space_records_cache_share_bytes / SPACE_SLOT_CACHE_DIVISOR)
+                    .clamp(MIN_SPACE_SLOT_CACHE_BYTES, MAX_SPACE_SLOT_CACHE_BYTES)
+                    / SEGMENT_INDEX_SLOT_DIVISOR,
+            );
+        let b = space_registry_bounds(&machine, machine.requests_per_shard);
+        assert!(memory_only > 16, "memory pays for {memory_only}");
+        assert_eq!(b.max_resident(), 16);
+        assert_eq!(b.segment_handles_per_slot(), 1);
+        assert_eq!(b.slot_fds(), 2);
+
+        // One shard on the same machine keeps what memory pays for and spends
+        // the spare descriptors on segment handles: 389 over 50 spaces.
+        let one = resolve(&probe_with_fds(16 * GIB, 1, 1696), &Overrides::default());
+        assert_eq!(one.segment_handle_fd_share, 389);
+        let b = space_registry_bounds(&one, one.requests_per_shard);
+        assert_eq!(b.max_resident(), 50);
+        assert_eq!(b.segment_handles_per_slot(), 6);
+    }
+
+    #[test]
+    fn space_registry_segment_indexes_are_charged_to_the_slot() {
+        let a = resolve(&probe(16 * GIB, 8, 2), &Overrides::default());
+        let slots = space_registry_bounds(&a, a.requests_per_shard);
+        assert_eq!(
+            slots.segment_index_bytes_per_slot(),
+            slots.slot_cache_bytes() / 4
+        );
+        assert_eq!(
+            slots.slot_charge_bytes(),
+            slots.slot_cache_bytes() + slots.segment_index_bytes_per_slot() + 256 * 1024
+        );
+        assert!(
+            slots.max_resident() as u64 * slots.slot_charge_bytes()
+                <= a.space_records_cache_share_bytes
+        );
+    }
+
+    #[test]
+    fn slot_store_carries_the_registry_slot_values() {
+        for (shards, gib) in [(1, 2), (1, 64), (8, 16), (32, 8), (64, 64)] {
+            let machine = resolve(&probe(gib * GIB, 64, shards), &Overrides::default());
+            let b = space_registry_bounds(&machine, machine.requests_per_shard);
+            let store = b.slot_store();
+            assert_eq!(store.page_cache_bytes().get() as u64, b.slot_cache_bytes());
+            assert_eq!(store.segment_handles().get(), b.segment_handles_per_slot());
+            assert_eq!(
+                store.segment_index_bytes().get() as u64,
+                b.segment_index_bytes_per_slot()
+            );
+            assert_eq!(store.read_keys().get(), b.read_keys_per_slot());
+            assert_eq!(SlotStoreBounds::for_machine(&machine), store);
+            assert_eq!(space_registry_bounds(&machine, 1).slot_store(), store);
+        }
+    }
+
+    #[test]
+    fn slot_store_warm_vector_rows_fit_one_page_cache_within_bounds() {
+        assert_eq!(WARM_VECTOR_ROW_BYTES, 4148);
+        let rows = |share| {
+            space_registry_at(share, 15)
+                .slot_store()
+                .warm_vector_rows()
+                .get()
+        };
+        assert_eq!(rows(0), MIN_WARM_VECTOR_ROWS);
+        assert_eq!(rows(GIB), (16 * MIB / 2 / WARM_VECTOR_ROW_BYTES) as usize);
+        assert_eq!(rows(GIB), 2022);
+        assert_eq!(rows(4 * GIB), MAX_WARM_VECTOR_ROWS);
+        assert_eq!(rows(u64::MAX), MAX_WARM_VECTOR_ROWS);
+        let store = space_registry_at(GIB, 15).slot_store();
+        assert!(store.warm_vector_bytes() <= store.page_cache_bytes().get() as u64);
+        let owner = store.with_page_cache_bytes(NonZeroUsize::MIN);
+        assert_eq!(owner.warm_vector_rows(), store.warm_vector_rows());
+    }
+
+    #[test]
+    fn slot_store_page_cache_override_keeps_the_segment_bounds() {
+        let store =
+            SlotStoreBounds::for_machine(&resolve(&probe(16 * GIB, 8, 2), &Overrides::default()));
+        let cache = NonZeroUsize::new(3 * 1024 * 1024).unwrap();
+        let owner = store.with_page_cache_bytes(cache);
+        assert_eq!(owner.page_cache_bytes(), cache);
+        assert_eq!(owner.segment_handles(), store.segment_handles());
+        assert_eq!(owner.segment_index_bytes(), store.segment_index_bytes());
+        assert_eq!(owner.read_keys(), store.read_keys());
+        assert_eq!(
+            SlotStoreBounds::default(),
+            SlotStoreBounds::for_machine(&MachineBounds::default())
         );
     }
 }

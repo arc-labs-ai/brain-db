@@ -157,8 +157,9 @@ connection to Brain, they cannot spend anything upstream, and the database store
 - Registry table `spaces`: `(namespace_id, space_id) → { space_string, created_at, last_active,
   memory_count, session_count, metadata }`. The leading `namespace_id` makes each namespace's
   spaces a contiguous keyspace.
-- **MUST:** A space is creatable **two ways** — implicitly on first write (zero-ceremony) and
-  explicitly via `SPACE_CREATE` (pre-provision + metadata/quota).
+- **MUST:** A space is created only explicitly, via `SPACE_CREATE`, before any memory read or
+  write in it. A read or write in a space never created is refused with `InvalidArgument`
+  (code 64) and the message "space not found"; no write creates a space.
 - **Opcodes** (cognitive namespace, non-admin, scoped to the caller's namespace):
   `SPACE_CREATE 0x0070` · `SPACE_LIST 0x0071` · `SPACE_DELETE 0x0072` (resp `0x00F0–F2`).
 - **MUST:** `SPACE_LIST` returns only the caller's namespace's spaces.

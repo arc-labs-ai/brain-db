@@ -25,7 +25,9 @@ use brain_metadata::tables::contradiction::{
 use brain_metadata::tables::statement::{
     cell_index_bounds, StatementMetadata, STATEMENTS_BY_CELL_TABLE, STATEMENTS_TABLE,
 };
-use redb::ReadableTable;
+use brain_metadata::RowScope;
+use brain_planner::resolution::CELL_ROW_CAP;
+use redb::{ReadTransaction, ReadableTable};
 
 use crate::context::OpsContext;
 use crate::error::OpError;
@@ -39,37 +41,42 @@ use crate::error::OpError;
 /// gate bind: voiding a winner reverts the `valid_to` it wrote onto the rows
 /// it beat, so those rows are part of what the operation moves.
 ///
-/// Only the tiers are carried. The gate is the maximum over them and nothing
-/// reads an individual member, so a displaced claim is present here as its
-/// tier and not as its id.
+/// The gate is the maximum over the tiers. The displaced claims are also
+/// named, because they are exactly the rows a void of the target restores.
 ///
 /// Rows outside the caller's `(namespace, space)` are not in the contest, and
-/// a target outside it reads as absent.
-pub(crate) struct Contest {
+/// a target outside it reads as absent. A cell holding more than
+/// [`CELL_ROW_CAP`] claims is refused, never read in part.
+pub struct Contest {
     /// Every tier present, the target's included. Never empty.
-    pub tiers: Vec<TrustTier>,
+    tiers: Vec<TrustTier>,
+    /// The claims of the target's cell whose `superseded_by` is the target.
+    displaced: Vec<StatementId>,
 }
 
 impl Contest {
     /// The highest tier present. This is what the gate is taken against.
-    pub(crate) fn highest_tier(&self) -> TrustTier {
+    #[must_use]
+    pub fn highest_tier(&self) -> TrustTier {
         self.tiers
             .iter()
             .copied()
             .max()
             .unwrap_or(TrustTier::Curated)
     }
+
+    /// The claims of the target's cell the target displaced, in cell order.
+    #[must_use]
+    pub fn displaced(&self) -> &[StatementId] {
+        &self.displaced
+    }
 }
 
-/// Load the contest over `target`'s cell.
+/// Load the contest over `target`'s cell from the caller's tenant store.
 ///
 /// `Err(NotFound)` when the target does not exist or belongs to another
 /// tenant — a caller never learns which (**I5**).
-pub(crate) fn load_contest(ctx: &OpsContext, target: StatementId) -> Result<Contest, OpError> {
-    let absent = || OpError::NotFound {
-        what: "statement",
-        detail: format!("{target:?}"),
-    };
+pub fn load_contest(ctx: &OpsContext, target: StatementId) -> Result<Contest, OpError> {
     let store = ctx
         .executor
         .tenant_store()
@@ -77,9 +84,32 @@ pub(crate) fn load_contest(ctx: &OpsContext, target: StatementId) -> Result<Cont
     let rtxn = store
         .read_txn()
         .map_err(|e| OpError::Internal(format!("read txn: {e}")))?;
+    let scope = RowScope::from_bytes(
+        ctx.executor.caller_namespace.raw(),
+        <[u8; 16]>::from(ctx.executor.caller_space),
+    );
+    contest_in(&rtxn, scope, target)
+}
 
-    let namespace_id = ctx.executor.caller_namespace.raw();
-    let space_id_bytes = <[u8; 16]>::from(ctx.executor.caller_space);
+/// Load the contest over `target`'s cell as `rtxn` sees it, inside `scope`.
+/// A space's write lane reads it from the snapshot it stages an edit on.
+///
+/// `Err(NotFound)` when the target does not exist or belongs to another
+/// scope — a caller never learns which (**I5**). `Err(QuotaExceeded)` when
+/// the target's cell holds more than [`CELL_ROW_CAP`] claims.
+pub fn contest_in(
+    rtxn: &ReadTransaction,
+    scope: RowScope,
+    target: StatementId,
+) -> Result<Contest, OpError> {
+    let absent = || OpError::NotFound {
+        what: "statement",
+        detail: format!("{target:?}"),
+    };
+    let RowScope {
+        namespace_id,
+        space_id_bytes,
+    } = scope;
 
     let row = {
         let t = rtxn
@@ -102,6 +132,7 @@ pub(crate) fn load_contest(ctx: &OpsContext, target: StatementId) -> Result<Cont
     })?;
 
     let mut tiers = vec![target_tier];
+    let mut displaced = Vec::new();
 
     // The claims the open conflict row names, and the claims the target
     // displaced. Both are read out of the target's own cell.
@@ -111,10 +142,6 @@ pub(crate) fn load_contest(ctx: &OpsContext, target: StatementId) -> Result<Cont
             .map_err(|e| OpError::Internal(format!("contest table: {e}")))?;
         // The contest row is scoped: the same cell can be contested in two
         // spaces at once and the two disagreements are different rows.
-        let scope = brain_metadata::RowScope {
-            namespace_id,
-            space_id_bytes,
-        };
         let found: Option<ContradictionAudit> = t
             .get(&brain_metadata::tables::contradiction::contest_index_key(
                 scope,
@@ -129,7 +156,7 @@ pub(crate) fn load_contest(ctx: &OpsContext, target: StatementId) -> Result<Cont
         }
     };
 
-    let cell = cell_members(&rtxn, namespace_id, space_id_bytes, &row)?;
+    let cell = cell_members(rtxn, namespace_id, space_id_bytes, &row)?;
     let statements = rtxn
         .open_table(STATEMENTS_TABLE)
         .map_err(|e| OpError::Internal(format!("statements table: {e}")))?;
@@ -161,9 +188,13 @@ pub(crate) fn load_contest(ctx: &OpsContext, target: StatementId) -> Result<Cont
             ))
         })?;
         tiers.push(tier);
+        let member = StatementId::from_bytes(id);
+        if member_is_displaced && !displaced.contains(&member) {
+            displaced.push(member);
+        }
     }
 
-    Ok(Contest { tiers })
+    Ok(Contest { tiers, displaced })
 }
 
 fn contesting_ids_contains(contesting: &[[u8; 16]], id: &[u8; 16]) -> bool {
@@ -183,13 +214,16 @@ fn contesting_ids_contains(contesting: &[[u8; 16]], id: &[u8; 16]) -> bool {
 ///
 /// Both `is_current` halves are ranged: a displaced claim is still a member of
 /// the contest its displacement opened, and the bit is only a pre-filter.
+///
+/// A cell over [`CELL_ROW_CAP`] claims is refused as `QuotaExceeded`: a gate
+/// taken over part of a cell could miss its highest tier.
 fn cell_members(
-    rtxn: &redb::ReadTransaction,
+    rtxn: &ReadTransaction,
     namespace_id: u32,
     space_id_bytes: [u8; 16],
     row: &StatementMetadata,
 ) -> Result<Vec<[u8; 16]>, OpError> {
-    let scope = brain_metadata::RowScope::from_bytes(namespace_id, space_id_bytes);
+    let scope = RowScope::from_bytes(namespace_id, space_id_bytes);
     let (lo, hi) = cell_index_bounds(scope, row.subject_entity_bytes, row.predicate_id);
     let t = rtxn
         .open_table(STATEMENTS_BY_CELL_TABLE)
@@ -200,6 +234,12 @@ fn cell_members(
         .map_err(|e| OpError::Internal(format!("cell range: {e}")))?
     {
         let (_, v) = entry.map_err(|e| OpError::Internal(format!("cell scan: {e}")))?;
+        if out.len() == CELL_ROW_CAP {
+            return Err(OpError::QuotaExceeded(format!(
+                "the cell holds more than {CELL_ROW_CAP} claims; a currency move reads at most \
+                 {CELL_ROW_CAP}"
+            )));
+        }
         out.push(v.value());
     }
     Ok(out)
@@ -210,13 +250,22 @@ fn cell_members(
 /// `RESOLVE` is checked here as well as at dispatch: this is the only place
 /// that knows the contest, so a future call site that reaches a handler
 /// directly still cannot skip the whole gate.
-pub(crate) fn require_currency_move(
+pub fn require_currency_move(
     ctx: &OpsContext,
     op: &'static str,
     permissions: u32,
     contest: &Contest,
 ) -> Result<(), OpError> {
-    let actor = ctx.caller_trust_tier;
+    require_currency_move_as(ctx.caller_trust_tier, op, permissions, contest)
+}
+
+/// [`require_currency_move`] for an acting identity of tier `actor`.
+pub fn require_currency_move_as(
+    actor: TrustTier,
+    op: &'static str,
+    permissions: u32,
+    contest: &Contest,
+) -> Result<(), OpError> {
     let highest = contest.highest_tier();
     if brain_metadata::api_keys::bits::may_move_currency(permissions, actor, highest) {
         return Ok(());
@@ -226,10 +275,29 @@ pub(crate) fn require_currency_move(
             "API key lacks permission: {op} requires RESOLVE"
         )));
     }
-    Err(OpError::Unauthorized(format!(
+    Err(below_contest(op, actor, highest))
+}
+
+/// The tier half of the gate alone: the acting identity's tier is at least
+/// the highest tier present in the contest. A space SUPERSEDE needs this and
+/// not `RESOLVE`, because it replaces a claim rather than withdrawing one.
+pub fn require_tier_over(
+    actor: TrustTier,
+    op: &'static str,
+    contest: &Contest,
+) -> Result<(), OpError> {
+    let highest = contest.highest_tier();
+    if actor >= highest {
+        return Ok(());
+    }
+    Err(below_contest(op, actor, highest))
+}
+
+fn below_contest(op: &str, actor: TrustTier, highest: TrustTier) -> OpError {
+    OpError::Unauthorized(format!(
         "{op}: the acting identity's trust tier ({actor:?}) is below the highest tier \
          present in the contest ({highest:?})"
-    )))
+    ))
 }
 
 #[cfg(test)]
@@ -240,6 +308,7 @@ mod tests {
     fn contest(tiers: &[TrustTier]) -> Contest {
         Contest {
             tiers: tiers.to_vec(),
+            displaced: Vec::new(),
         }
     }
 
@@ -268,7 +337,10 @@ mod tests {
     /// than admitting anyone.
     #[test]
     fn an_empty_contest_fails_closed_at_the_top_tier() {
-        let empty = Contest { tiers: Vec::new() };
+        let empty = Contest {
+            tiers: Vec::new(),
+            displaced: Vec::new(),
+        };
         assert_eq!(empty.highest_tier(), TrustTier::Curated);
     }
 
@@ -291,5 +363,25 @@ mod tests {
             TrustTier::Curated,
             c.highest_tier()
         ));
+    }
+
+    /// The tier half alone admits an identity at or above the contest's
+    /// highest tier, and needs no capability bit.
+    #[test]
+    fn the_tier_gate_alone_needs_the_highest_tier_and_no_resolve() {
+        let c = contest(&[TrustTier::Observed, TrustTier::Asserted]);
+        assert!(require_tier_over(TrustTier::Asserted, "STATEMENT_SUPERSEDE", &c).is_ok());
+        assert!(matches!(
+            require_tier_over(TrustTier::Observed, "STATEMENT_SUPERSEDE", &c),
+            Err(OpError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            require_currency_move_as(TrustTier::Asserted, "STATEMENT_VOID", bits::ENCODE, &c),
+            Err(OpError::Unauthorized(reason)) if reason.contains("RESOLVE")
+        ));
+        assert!(
+            require_currency_move_as(TrustTier::Asserted, "STATEMENT_VOID", bits::RESOLVE, &c)
+                .is_ok()
+        );
     }
 }

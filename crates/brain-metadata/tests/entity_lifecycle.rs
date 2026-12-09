@@ -69,6 +69,38 @@ fn scope() -> RowScope {
     RowScope::from_bytes(brain_core::NamespaceId::SYSTEM.raw(), [0xAB; 16])
 }
 
+/// Active memory rows in the test scope for every id not already stored:
+/// the memories whose citations an entity's mention count admits.
+fn seed_memories(db: &MetadataDb, memories: impl IntoIterator<Item = u128>) {
+    let wtxn = db.write_txn().unwrap();
+    {
+        let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        for memory in memories {
+            let id = MemoryId::from_raw(memory);
+            if table.get(&id.to_be_bytes()).unwrap().is_some() {
+                continue;
+            }
+            let row = MemoryMetadata::new_active(
+                id,
+                scope().namespace(),
+                scope().space(),
+                SessionId::DEFAULT,
+                0,
+                0,
+                None,
+                TrustTier::Observed,
+                brain_core::MemoryKind::Episodic,
+                [0; 16],
+                0.5,
+                0,
+                NOW,
+            );
+            table.insert(&id.to_be_bytes(), &row).unwrap();
+        }
+    }
+    wtxn.commit().unwrap();
+}
+
 fn citation_rows(rtxn: &redb::ReadTransaction, entity_id: EntityId) -> Vec<MentionCitationRow> {
     let mut out = Vec::new();
     let citations = rtxn.open_table(ENTITY_MENTION_CITATIONS_TABLE).unwrap();
@@ -467,6 +499,7 @@ fn repeated_spelling_after_an_alias_keeps_canonical_name_live_and_on_wal_replay(
     };
     let create = body(1, 0, "Alice");
     let tag = name_tag_of(keys.as_ref(), person(), &create.spelling).unwrap();
+    seed_memories(&db, 1..=3);
     let wtxn = db.write_txn().unwrap();
     entity_put(
         &wtxn,
@@ -514,7 +547,7 @@ fn repeated_spelling_after_an_alias_keeps_canonical_name_live_and_on_wal_replay(
         assert_eq!(entity.aliases, ["A."]);
         assert_eq!(entity.created_at_unix_nanos, Some(NOW));
         assert_eq!(entity.updated_at_unix_nanos, Some(NOW + 2 * SEC));
-        assert_eq!(entity.mention_count, 2);
+        assert_eq!(entity.mention_count, 3, "one per citing memory");
         let rows = entity_mentions(&rtxn, id).unwrap();
         assert_eq!(rows.len(), 2);
         let citations = citation_rows(&rtxn, id);
@@ -526,6 +559,7 @@ fn repeated_spelling_after_an_alias_keeps_canonical_name_live_and_on_wal_replay(
     };
     assert_entity(&db);
     let recovered = replay_entity_update_phases(dir.path(), keys.clone(), phases);
+    seed_memories(&recovered, 1..=3);
     assert_entity(&recovered);
 }
 
@@ -594,6 +628,7 @@ impl MentionHistory {
     }
 
     fn sightings(&mut self, sightings: &[(u128, u64, &str, &[u8])]) {
+        seed_memories(&self.db, sightings.iter().map(|sighting| sighting.0));
         let txn = self.db.write_txn().unwrap();
         for &(memory, offset, spelling, attributes) in sightings {
             let mention = MentionBody {
@@ -684,6 +719,7 @@ impl MentionHistory {
         let replay_dir = tempfile::tempdir_in(self.dir.path()).unwrap();
         let replayed =
             replay_entity_phases(replay_dir.path(), self.keys.clone(), self.records.clone());
+        seed_memories(&replayed, rows.iter().map(|row| row.2));
         self.assert_state(&replayed, &expected, rows);
     }
 
@@ -712,9 +748,10 @@ impl MentionHistory {
             entity.mention_count as usize,
             rows.iter()
                 .filter(|row| !row.3)
-                .map(|row| row.1)
+                .map(|row| row.2)
                 .collect::<BTreeSet<_>>()
-                .len()
+                .len(),
+            "one per memory with a live citation"
         );
         let spellings = entity_mentions(&txn, self.id).unwrap();
         let actual: Vec<_> = citation_rows(&txn, self.id)
@@ -1103,6 +1140,7 @@ fn two_spellings_that_normalise_alike_are_one_entity() {
     // the NORMALISED name — and no exact-match form of it is offered.
     // Both spellings are kept, on their own mentions.
     let (_dir, db, keys) = store(&[alice(), bob()]);
+    seed_memories(&db, 1..=2);
     let first = EntityId::new();
     let wtxn = db.write_txn().unwrap();
     let a = entity_resolve_or_create(

@@ -89,14 +89,14 @@ fn decode_properties(p: &RelationLinkPayload) -> Result<Option<MentionSeal>, Met
         .map_err(|e| MetadataSinkError::Corruption(format!("relation sealed properties: {e}")))
 }
 
-impl MetadataDb {
-    pub(super) fn apply_relation_link(
+impl super::RelationReplay for MetadataDb {
+    fn apply_relation_link(
         &self,
         lsn: u64,
         timestamp_ns: u64,
         p: &RelationLinkPayload,
     ) -> Result<(), MetadataSinkError> {
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             replay_relation_create(&wtxn, lsn, p, timestamp_ns)?;
             self.bump_next_lsn_in_txn(&wtxn, lsn)?;
@@ -105,13 +105,13 @@ impl MetadataDb {
         Ok(())
     }
 
-    pub(super) fn apply_relation_supersede(
+    fn apply_relation_supersede(
         &self,
         lsn: u64,
         timestamp_ns: u64,
         p: &RelationSupersedePayload,
     ) -> Result<(), MetadataSinkError> {
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             replay_relation_supersede(&wtxn, lsn, p, timestamp_ns)?;
             self.bump_next_lsn_in_txn(&wtxn, lsn)?;
@@ -131,12 +131,12 @@ impl MetadataDb {
     /// current — and a tombstone naming no sidecar writes nothing. Either
     /// way one warning names the LSN and the relation id, and the boot
     /// completes.
-    pub(super) fn apply_relation_tombstone(
+    fn apply_relation_tombstone(
         &self,
         lsn: u64,
         p: &RelationTombstonePayload,
     ) -> Result<(), MetadataSinkError> {
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             let owner = {
                 let sidecar = wtxn

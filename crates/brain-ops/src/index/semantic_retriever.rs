@@ -23,7 +23,6 @@
 //!   tenant write ever touched, which returns nothing and reports nothing.
 
 use redb::ReadableTable;
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -55,11 +54,12 @@ use futures_lite::future::block_on;
 use parking_lot::RwLock;
 
 use super::frame_reader::FrameReader;
+use super::similarity::FrameScoreTimer;
 use super::space_scan::{Liveness, ScanError, ScanReport};
 
 #[cfg(test)]
 thread_local! {
-    static TRACE_TIP_READS: Cell<usize> = const { Cell::new(0) };
+    static TRACE_TIP_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Live ids admitted from the same metadata snapshot as the frame pointers.
@@ -147,34 +147,6 @@ fn rescore_with_pointer_refresh<L: Liveness>(
 thread_local! {
     static BEFORE_EXACT_FRAME_SCAN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static AFTER_EXACT_POINTER_REFRESH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
-}
-
-thread_local! {
-    static FRAME_SCORE_NANOS: Cell<Option<u64>> = const { Cell::new(None) };
-}
-
-/// Attribute the shared cosine arithmetic separately from frame retrieval.
-/// The scope restores its caller's timing state even when a frame read fails.
-struct FrameScoreTimer {
-    previous: Option<u64>,
-}
-
-impl FrameScoreTimer {
-    fn start() -> Self {
-        Self {
-            previous: FRAME_SCORE_NANOS.with(|nanos| nanos.replace(Some(0))),
-        }
-    }
-
-    fn nanos(&self) -> u64 {
-        FRAME_SCORE_NANOS.with(|nanos| nanos.get().unwrap_or(0))
-    }
-}
-
-impl Drop for FrameScoreTimer {
-    fn drop(&mut self) {
-        FRAME_SCORE_NANOS.with(|nanos| nanos.set(self.previous));
-    }
 }
 
 /// Cap on a space's scan cost (live rows plus unreclaimed tombstones) for
@@ -578,7 +550,7 @@ impl BrainSemanticRetriever {
                         self.brute_force_memory(vector, config, &narrow_to_space(filters, space))?
                     }
                     SpaceLane::SpaceGraph => {
-                        let trace = super::read_trace::enabled().then(|| {
+                        let trace = crate::read_capture::enabled().then(|| {
                             (
                                 std::time::Instant::now(),
                                 self.trace_tip(filters.namespace_id, space),
@@ -619,7 +591,7 @@ impl BrainSemanticRetriever {
         // The shared walk covers the spaces no per-space lane served. An empty
         // set here means the request named no space at all (a namespace-wide
         // read), which the walk reads as "any space in the namespace".
-        let shared_started = super::read_trace::enabled().then(std::time::Instant::now);
+        let shared_started = crate::read_capture::enabled().then(std::time::Instant::now);
         let shared_filters = narrow_to_spaces(filters, shared_spaces);
         let filters = &shared_filters;
         let shared_tips = shared_started.map(|_| {
@@ -725,7 +697,7 @@ impl BrainSemanticRetriever {
         hits: u64,
         started: std::time::Instant,
     ) {
-        super::read_trace::record_space(super::read_trace::SpaceRead {
+        crate::read_capture::record_space(super::read_trace::SpaceRead {
             space: space.into(),
             tip: tip.unwrap_or_else(brain_storage::frames::Tip::empty),
             coverage: if tip.is_some() {
@@ -1098,7 +1070,7 @@ impl BrainSemanticRetriever {
         let namespace_id = filters.namespace_id;
         let space_bytes: [u8; 16] = Into::<[u8; 16]>::into(filters.space_ids[0]);
 
-        let trace_tip = super::read_trace::enabled()
+        let trace_tip = crate::read_capture::enabled()
             .then(|| self.trace_tip(namespace_id, filters.space_ids[0]));
         let store = self.store(namespace_id)?;
         let rtxn = store
@@ -1366,7 +1338,7 @@ impl BrainSemanticRetriever {
         if let Some(tip) = trace_tip {
             let coverage =
                 tip.map(|tip| super::scan_plan::coverage(tip, brain_storage::frames::Tip::empty()));
-            super::read_trace::record_space(super::read_trace::SpaceRead {
+            crate::read_capture::record_space(super::read_trace::SpaceRead {
                 space: space_bytes,
                 tip: tip.unwrap_or_else(brain_storage::frames::Tip::empty),
                 coverage: coverage
@@ -2097,41 +2069,8 @@ fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// Cosine similarity between the query (with precomputed norm `a_norm`)
-/// and candidate `b`, SIMD-accelerated over 8-wide lanes. Returns 0.0 when
-/// either vector has zero magnitude (degenerate — never a real match).
-pub(crate) fn cosine_prenorm(a: &[f32; VECTOR_DIM], a_norm: f32, b: &[f32; VECTOR_DIM]) -> f32 {
-    use wide::f32x8;
-    let score_started =
-        FRAME_SCORE_NANOS.with(|nanos| nanos.get().map(|_| std::time::Instant::now()));
-    let mut dot = f32x8::ZERO;
-    let mut bsq = f32x8::ZERO;
-    for (ca, cb) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0.iter()) {
-        let va = f32x8::from([ca[0], ca[1], ca[2], ca[3], ca[4], ca[5], ca[6], ca[7]]);
-        let vb = f32x8::from([cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cb[6], cb[7]]);
-        dot += va * vb;
-        bsq += vb * vb;
-    }
-    let b_norm = bsq.reduce_add().sqrt();
-    let denom = a_norm * b_norm;
-    let score = if denom <= f32::EPSILON {
-        0.0
-    } else {
-        dot.reduce_add() / denom
-    };
-    if let Some(started) = score_started {
-        let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        FRAME_SCORE_NANOS.with(|nanos| {
-            nanos.set(nanos.get().map(|total| total.saturating_add(elapsed)));
-        });
-    }
-    score
-}
-
 fn memory_kind_to_u8(kind: brain_core::MemoryKind) -> u8 {
-    // Mirror brain-metadata::tables::memory::memory_kind_to_u8
-    // (which is `pub(crate)` so we duplicate the 3-arm match
-    // here rather than expose it crate-wide).
+    // The same byte per kind as brain-metadata's memory table.
     match kind {
         brain_core::MemoryKind::Episodic => 0,
         brain_core::MemoryKind::Semantic => 1,

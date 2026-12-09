@@ -21,7 +21,7 @@ use brain_metadata::{
 };
 use parking_lot::Mutex;
 
-pub(super) fn cache_get(
+pub fn cache_get(
     cache: &Arc<Mutex<LlmCacheDb>>,
     keys: &dyn SubjectDataKeys,
     keying: &LlmCacheKeying,
@@ -39,7 +39,7 @@ pub(super) fn cache_get(
     clippy::too_many_arguments,
     reason = "mirrors llm_cache_put, whose parameters are the cache entry itself"
 )]
-pub(super) fn cache_put(
+pub fn cache_put(
     cache: &Arc<Mutex<LlmCacheDb>>,
     keys: &dyn SubjectDataKeys,
     keying: &LlmCacheKeying,

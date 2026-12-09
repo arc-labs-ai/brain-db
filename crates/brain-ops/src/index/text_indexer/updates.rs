@@ -7,7 +7,8 @@
 //! - the writer, for every phase of every write it commits, through
 //!   [`LexicalChange::from_phase`];
 //! - the exact-space owner, for every ENCODE and transaction it commits;
-//! - the statement handlers and the extractor, for the statements they commit;
+//! - the statement handlers and the extractor, for the statements they commit,
+//!   and for every statement an exact-space derivation commits;
 //! - HyPE, when it appends a memory's questions to its document.
 //!
 //! An update never fails or undoes the write it follows. A change the indexer
@@ -17,7 +18,7 @@
 use std::sync::Arc;
 
 use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, StatementId};
-use brain_metadata::MetadataDb;
+use brain_metadata::{MetadataDb, SpaceStatementDocument};
 
 use super::memory::{MemoryTextDispatcher, MemoryTextOp};
 use super::statement::{StatementTextDispatcher, StatementTextOp};
@@ -55,6 +56,13 @@ pub enum LexicalChange {
     StatementWritten {
         namespace: NamespaceId,
         id: StatementId,
+    },
+    /// An exact-space statement was committed with its document already
+    /// rendered by the generation that holds it. The document replaces the
+    /// statement's document in that space's index.
+    StatementIndexed {
+        namespace: NamespaceId,
+        document: SpaceStatementDocument,
     },
     /// A statement stopped being live. Its document is removed.
     StatementRemoved {
@@ -104,9 +112,9 @@ impl LexicalChange {
                 space,
                 hard: matches!(mode, TombstoneMode::Hard),
             }),
-            Phase::RestoreMemory { id, .. }
-            | Phase::UpdateKind { id, .. }
-            | Phase::UpdateSession { id, .. } => Some(Self::MemoryRefreshed { id: *id, space }),
+            Phase::UpdateKind { id, .. } | Phase::UpdateSession { id, .. } => {
+                Some(Self::MemoryRefreshed { id: *id, space })
+            }
             Phase::SpaceDelete { .. } => Some(Self::SpaceErased { namespace, space }),
             _ => None,
         }
@@ -153,6 +161,7 @@ impl LexicalChange {
             | Self::MemoryRefreshed { space, .. }
             | Self::StatementRemoved { space, .. }
             | Self::SpaceErased { space, .. } => Some(*space),
+            Self::StatementIndexed { document, .. } => Some(document.space),
             Self::StatementWritten { .. } => None,
         }
     }
@@ -163,6 +172,7 @@ impl LexicalChange {
             Self::MemoryForgotten { .. } => "memory_forgotten",
             Self::MemoryRefreshed { .. } => "memory_refreshed",
             Self::StatementWritten { .. } => "statement_written",
+            Self::StatementIndexed { .. } => "statement_indexed",
             Self::StatementRemoved { .. } => "statement_removed",
             Self::SpaceErased { .. } => "space_erased",
         }
@@ -220,6 +230,7 @@ impl LexicalUpdates {
             | LexicalChange::MemoryForgotten { id, .. }
             | LexicalChange::MemoryRefreshed { id, .. } => id.namespace(),
             LexicalChange::StatementWritten { namespace, .. }
+            | LexicalChange::StatementIndexed { namespace, .. }
             | LexicalChange::StatementRemoved { namespace, .. }
             | LexicalChange::SpaceErased { namespace, .. } => *namespace,
         };
@@ -302,6 +313,13 @@ impl LexicalUpdates {
                     None => Ok(()),
                 }
             }
+            LexicalChange::StatementIndexed {
+                namespace,
+                document,
+            } => {
+                self.statement_op(statement_upsert(namespace, document))
+                    .await
+            }
             LexicalChange::StatementRemoved {
                 namespace,
                 space,
@@ -366,6 +384,34 @@ impl LexicalUpdates {
                 .map_err(|_| Unapplied::IndexerClosed("statement text")),
             None => Ok(()),
         }
+    }
+}
+
+fn statement_upsert(namespace: NamespaceId, document: SpaceStatementDocument) -> StatementTextOp {
+    let SpaceStatementDocument {
+        space,
+        id,
+        subject_name,
+        predicate_id,
+        predicate_name,
+        object_text,
+        kind,
+        confidence,
+        extracted_at_unix_ms,
+        session_id,
+    } = document;
+    StatementTextOp::Upsert {
+        namespace,
+        id,
+        subject_canonical_name: subject_name,
+        predicate_id,
+        predicate_name,
+        object_text,
+        kind,
+        confidence,
+        extracted_at_unix_ms,
+        space,
+        session_id,
     }
 }
 

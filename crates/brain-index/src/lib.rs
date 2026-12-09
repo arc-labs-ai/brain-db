@@ -29,6 +29,7 @@
 pub mod adjacency;
 pub mod codes;
 pub mod entity_hnsw;
+pub mod flat;
 pub mod graph_frontier;
 pub mod graph_retriever;
 pub mod hnsw;
@@ -48,6 +49,10 @@ pub mod tombstones;
 pub use entity_hnsw::{
     EntityHnswError, EntityHnswIndex, EntityHnswParams, EntityVectorIndex,
     RebuildReport as EntityRebuildReport,
+};
+pub use flat::{
+    cosine, FlatCapacityTooLarge, FlatIndexFull, FlatVectorIndex, SpaceVectorIndex, VectorTag,
+    FLAT_INDEX_MAX_ROWS,
 };
 pub use graph_retriever::{
     proximity_score, validate_depth as validate_graph_depth, Direction, GraphAnchor, GraphError,

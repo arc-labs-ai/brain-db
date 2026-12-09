@@ -19,7 +19,7 @@ use brain_metadata::tables::memory::{
 use redb::ReadableTable;
 
 /// Map a writer error to an `OpError`.
-pub(super) fn writer_err(e: brain_planner::WriterError) -> OpError {
+pub fn writer_err(e: brain_planner::WriterError) -> OpError {
     OpError::ExecError(brain_planner::ExecError::WriterFailed(e))
 }
 
@@ -30,7 +30,7 @@ pub(super) fn writer_err(e: brain_planner::WriterError) -> OpError {
 /// TODO(tenancy): a very large space delete should chunk this scan behind a
 /// resumable cursor (one WAL record with a cursor) rather than tombstoning
 /// every memory in one synchronous pass. v1 is synchronous.
-pub(super) async fn tombstone_space_memories(
+pub async fn tombstone_space_memories(
     ctx: &OpsContext,
     hard: bool,
     session_filter: Option<u64>,

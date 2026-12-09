@@ -3,16 +3,16 @@
 //! **The disaster-recovery contract is not met, and the first test is the
 //! measurement of what is met instead.** A snapshot bundle reflinks the
 //! shard-root `arena.bin`, the shard-root `metadata.redb` and the WAL tail;
-//! every tenant row lives in its namespace's own store under `ns/<id>/`, which
-//! the bundle never names. So a bundle holds no tenant row, a restore replaces
-//! no namespace store, and a restore to LSN X leaves every row written after X
+//! every tenant row lives in its space's generation records store under
+//! `ns/<id>/`, which the bundle never names. So a bundle holds no tenant row, a
+//! restore replaces no space store, and a restore to LSN X leaves every row written after X
 //! in place. Architecture **I2** states the same gap; the first test pins it.
 //!
 //! What the two tests cover:
 //!   - a snapshot taken at LSN X, after which the shard is mutated, does NOT
-//!     rewind the rows — the bundle's manifest names no namespace store, the
-//!     shard-root store it does carry holds no memory row, and the namespace
-//!     store keeps all four memories across the restore;
+//!     rewind the rows — the bundle's manifest names nothing under `ns/`, the
+//!     shard-root store it does carry holds no memory row, and the space's
+//!     records store keeps all four memories across the restore;
 //!   - corrupting one byte of a bundle file makes restore refuse it (BLAKE3
 //!     integrity), leaving the data dir untouched.
 
@@ -21,12 +21,11 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use brain_planner::executor::context::NamespaceStores;
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
-use brain_protocol::envelope::request::{EncodeRequest, RequestBody};
+use brain_protocol::envelope::request::{EncodeRequest, RequestBody, SpaceCreateRequest};
 use brain_protocol::envelope::response::ResponseBody;
 use brain_protocol::Frame;
 use tempfile::TempDir;
@@ -38,7 +37,7 @@ use brain_server::shard;
 
 mod support_harness;
 
-use support_harness::start_in;
+use support_harness::{start_with_real_keystore, Server};
 
 const FLAG_EOS: u8 = 1 << 7;
 
@@ -136,6 +135,49 @@ async fn handshake(client: &mut TcpStream, token: &[u8]) {
     assert_eq!(auth_ok.header.opcode_u16(), Opcode::AuthOk.as_u16());
 }
 
+/// Create the authenticated caller's space; every memory operation runs in it.
+async fn create_space(client: &mut TcpStream, stream_id: u32) {
+    let req = SpaceCreateRequest {
+        metadata: None,
+        request_id: *uuid::Uuid::now_v7().as_bytes(),
+        act_as: None,
+    };
+    let (opcode, body) = round_trip(client, stream_id, RequestBody::SpaceCreate(req)).await;
+    match body {
+        ResponseBody::SpaceCreate(r) if opcode == Opcode::SpaceCreateResp.as_u16() => {
+            assert!(r.created, "SPACE_CREATE must publish a fresh space")
+        }
+        other => panic!("SPACE_CREATE failed: opcode={opcode} body={other:?}"),
+    }
+}
+
+fn prepare_namespace(data_dir: &Path) {
+    let root = shard_root(data_dir);
+    brain_storage::ensure_dirs(&root).expect("shard directories");
+    let db = brain_metadata::MetadataDb::open(root.join("metadata.redb")).expect("shard registry");
+    let txn = db.write_txn().expect("write namespace");
+    brain_metadata::namespace::namespace_intern_or_get(&txn, "test", 1)
+        .expect("register test namespace");
+    txn.commit().expect("commit namespace");
+}
+
+/// Boot one shard on real key material, then connect as `space` in namespace
+/// "test" and create that space.
+async fn start_active_space(data_dir: &Path, space: [u8; 16]) -> (Server, TcpStream) {
+    prepare_namespace(data_dir);
+    let server = start_with_real_keystore(data_dir).await;
+    let mut client = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect");
+    handshake(
+        &mut client,
+        &server.mint("test", space, brain_metadata::api_keys::bits::FULL),
+    )
+    .await;
+    create_space(&mut client, 97).await;
+    (server, client)
+}
+
 async fn encode(client: &mut TcpStream, stream_id: u32, text: &str) -> u128 {
     let req = EncodeRequest {
         text: text.into(),
@@ -229,76 +271,52 @@ fn count_memory_rows_at(metadata_db: &Path) -> u64 {
     n
 }
 
-/// A tenant's memory rows live in that namespace's own store under `ns/<id>/`.
-/// The shard-root `metadata.redb` holds the namespace registry, the checkpoint
-/// log and the worker state, and no tenant row at all.
-fn count_namespace_memory_rows(dir: &Path, namespace: brain_core::NamespaceId) -> u64 {
+/// A tenant's memory rows live in its space's generation records store under
+/// `ns/<id>/`. The shard-root `metadata.redb` holds the namespace registry, the
+/// checkpoint log and the worker state, and no tenant row at all.
+fn count_space_memory_rows(dir: &Path, space: [u8; 16]) -> u64 {
     let root = shard_root(dir);
-    let shard = std::sync::Arc::new(
-        brain_metadata::MetadataDb::open(root.join("metadata.redb")).expect("open metadata"),
-    );
-    let stores = NamespaceStores::try_new(shard, &root).expect("reconcile shard catalog");
-    count_memory_rows_at(
-        &stores
-            .catalog()
-            .lookup(namespace)
-            .expect("namespace address")
-            .metadata_db(),
+    let namespace = {
+        let shard = brain_metadata::MetadataDb::open(root.join("metadata.redb"))
+            .expect("open shard registry");
+        let rtxn = shard.read_txn().expect("read namespace registry");
+        brain_metadata::namespace::namespace_lookup_by_name(&rtxn, "test")
+            .expect("lookup test namespace")
+            .expect("test namespace exists")
+    };
+    let entry = brain_storage::load_catalog(&root)
+        .expect("load namespace catalog")
+        .into_iter()
+        .find(|entry| entry.id == namespace.raw())
+        .expect("test namespace has a durable address");
+    let namespace_paths = brain_storage::NamespacePaths::at(&root, entry.uuid);
+    let control = brain_metadata::MetadataDb::open(namespace_paths.metadata_db())
+        .expect("open namespace placement store");
+    let placements = brain_metadata::SpacePlacements::new(
+        control.db(),
+        namespace_paths.uuid(),
+        std::num::NonZeroU64::MIN,
     )
+    .expect("open space placements");
+    let placement = placements
+        .lookup(brain_core::SpaceId::from(space))
+        .expect("read space placement")
+        .expect("SPACE_CREATE published a placement");
+    let identity = placement.intent().identity();
+    drop(control);
+    let paths = brain_storage::SpaceGenerationPaths::new(&root, &namespace_paths, identity)
+        .expect("derive space generation paths");
+    count_memory_rows_at(&paths.records())
 }
 
-/// Run the same WAL recovery the next shard spawn would run against the
-/// restored data dir, then return the memory-row count in the SHARD-ROOT store.
-/// This is the lightweight stand-in for a full second server: it replays the
-/// bundled WAL to the snapshot LSN through the real
-/// `brain_storage::recovery::recover`.
-///
-/// Replay routes each record to the store that owns its namespace, so a tenant
-/// row lands in `ns/<id>/metadata.redb` and the shard-root count this returns
-/// is a statement about what the shard store does NOT hold. That used to be
-/// true only because replay was handed the shard store and wrote tenant rows
-/// into it where no tenant read would find them; now it is a property of the
-/// routing.
-fn run_recovery(dir: &Path, uuid: [u8; 16], namespace: brain_core::NamespaceId) -> u64 {
-    use brain_storage::arena::ArenaFile;
-
-    let root = shard_root(dir);
-    let mut arena = ArenaFile::open(root.join("arena.bin"), uuid, 1024).expect("open arena");
-    let md = std::sync::Arc::new(
-        brain_metadata::MetadataDb::open(root.join("metadata.redb")).expect("open metadata"),
-    );
-    let stores = NamespaceStores::try_new(std::sync::Arc::clone(&md), &root)
-        .expect("reconcile shard catalog");
-    let tenant = std::sync::Arc::new(
-        brain_metadata::MetadataDb::open(
-            stores
-                .catalog()
-                .lookup(namespace)
-                .expect("namespace address")
-                .metadata_db(),
-        )
-        .expect("open namespace store"),
-    );
-    let wal_dir = root.join("wal");
-    let sinks = RestoreSinks {
-        namespace,
-        tenant,
-        shard: std::sync::Arc::clone(&md),
-    };
-    let (report, _alloc) =
-        brain_storage::recovery::recover(&mut arena, &wal_dir, uuid, &sinks).expect("recover");
-    // The report is informational; the durable truth is the row count.
-    let _ = report;
-    use brain_metadata::tables::memory::MEMORIES_TABLE;
-    use redb::ReadableTableMetadata;
-    let rtxn = md.read_txn().expect("read_txn");
-    let table = rtxn
-        .open_table(MEMORIES_TABLE)
-        .expect("open MEMORIES_TABLE");
-    let n = table.len().expect("table len");
-    drop(table);
-    drop(rtxn);
-    n
+/// Boot the shard on the restored data dir and stop it: the boot replays the
+/// bundled WAL through the production recovery sinks, routing each record to
+/// the store that owns it. Returns the memory-row count in the SHARD-ROOT store
+/// afterwards.
+async fn recover_by_boot(dir: &Path) -> u64 {
+    let server = start_with_real_keystore(dir).await;
+    server.stop().await;
+    count_memory_rows_at(&shard_root(dir).join("metadata.redb"))
 }
 
 // ---------------------------------------------------------------------------
@@ -309,13 +327,13 @@ fn run_recovery(dir: &Path, uuid: [u8; 16], namespace: brain_core::NamespaceId) 
 ///
 /// This pins the model the snapshot path actually implements, which is **not**
 /// the disaster-recovery contract the module header describes. A memory row
-/// lives in its namespace's own store under `ns/<id>/metadata.redb`; the bundle
+/// lives in its space's generation records store under `ns/<id>/`; the bundle
 /// reflinks the SHARD-ROOT `arena.bin`, the SHARD-ROOT `metadata.redb` and the
-/// WAL tail, and names no namespace store. Restore places that same set back.
+/// WAL tail, and names nothing under `ns/`. Restore places that same set back.
 /// So:
 ///
 /// - the shard-root store the bundle carries holds zero memory rows, and
-/// - the namespace store that holds all four is neither captured nor replaced,
+/// - the space store that holds all four is neither captured nor replaced,
 ///   so it still holds all four after a restore — the post-snapshot write is
 ///   still there and the rewind did not happen.
 ///
@@ -324,7 +342,7 @@ fn run_recovery(dir: &Path, uuid: [u8; 16], namespace: brain_core::NamespaceId) 
 /// derived structures from rows, because it has no rows to rebuild from"), and
 /// this test is the measurement behind it. It is deliberately written as the
 /// thing that is true rather than the thing that is intended: when the bundle
-/// learns to carry each namespace's store and recovery learns to route a
+/// learns to carry each space's store and recovery learns to route a
 /// record to the store its `MemoryId` names, this test must be rewritten to
 /// assert the rewind — it is not a specification of correct behaviour.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -340,28 +358,14 @@ async fn snapshot_bundle_carries_no_tenant_rows_so_a_restore_cannot_rewind_them(
     let post_snapshot = "the eclipse festival begins under the violet moon";
 
     let snapshot_id;
-    let namespace;
 
     // --- Instance 1: encode, snapshot, mutate, stop ---
     {
-        let server = start_in(dir.path(), 1).await;
-        let mut client = TcpStream::connect(server.data_plane_addr)
-            .await
-            .expect("connect 1");
-        handshake(
-            &mut client,
-            &server.mint("test", space_id, brain_metadata::api_keys::bits::FULL),
-        )
-        .await;
+        let (server, mut client) = start_active_space(dir.path(), space_id).await;
 
-        let mut first = None;
         for (i, text) in pre_snapshot.iter().enumerate() {
-            let id = encode(&mut client, 1 + (i as u32) * 2, text).await;
-            first.get_or_insert(id);
+            encode(&mut client, 1 + (i as u32) * 2, text).await;
         }
-        // Every id a write returns names the namespace holding its row, so the
-        // store under test is chosen from the data rather than guessed.
-        namespace = brain_core::MemoryId::from_raw(first.expect("three encodes")).namespace();
 
         // Take the snapshot over the admin HTTP plane.
         let (code, body) =
@@ -376,13 +380,12 @@ async fn snapshot_bundle_carries_no_tenant_rows_so_a_restore_cannot_rewind_them(
         server.stop().await;
     }
 
-    // Where the rows are: all four in the namespace's own store, none in the
+    // Where the rows are: all four in the space's records store, none in the
     // shard-root store the bundle copies.
     assert_eq!(
-        count_namespace_memory_rows(dir.path(), namespace),
+        count_space_memory_rows(dir.path(), space_id),
         4,
-        "pre-restore: all 3 pre-snapshot + 1 post-snapshot rows are in ns/{}/metadata.redb",
-        namespace.raw(),
+        "pre-restore: all 3 pre-snapshot + 1 post-snapshot rows are in the space's records store",
     );
     assert_eq!(
         count_memory_rows_at(&shard_root(dir.path()).join("metadata.redb")),
@@ -395,7 +398,7 @@ async fn snapshot_bundle_carries_no_tenant_rows_so_a_restore_cannot_rewind_them(
     assert!(snap.is_dir(), "snapshot dir {} exists", snap.display());
 
     // The bundle's own manifest is the evidence: it names the shard-root files
-    // and no namespace store, so no tenant row is inside it.
+    // and nothing under `ns/`, so no tenant row is inside it.
     let manifest = shard::snapshot_manifest::SnapshotManifest::read_from(
         &snap.join(shard::snapshot_manifest::MANIFEST_FILE),
     )
@@ -407,11 +410,11 @@ async fn snapshot_bundle_carries_no_tenant_rows_so_a_restore_cannot_rewind_them(
         .collect();
     assert!(
         tenant_entries.is_empty(),
-        "the bundle names no namespace store, so it carries no tenant row; got {tenant_entries:?}",
+        "the bundle names nothing under ns/, so it carries no tenant row; got {tenant_entries:?}",
     );
     assert!(
         !snap.join("ns").exists(),
-        "no namespace store was copied into the bundle directory either",
+        "no tenant store was copied into the bundle directory either",
     );
 
     // --- Offline restore: place the bundle's files into the data dir ---
@@ -419,25 +422,25 @@ async fn snapshot_bundle_carries_no_tenant_rows_so_a_restore_cannot_rewind_them(
         .expect("restore_snapshot");
     assert!(report.wal_segments_placed >= 1, "WAL tail placed");
 
-    // --- Recovery: replay the restored (bundled) WAL to the snapshot LSN ---
+    // --- Recovery: a boot replays the restored (bundled) WAL ---
     //
     // Replay routes each record to the store that owns its namespace, so the
     // shard-root store holds no tenant row before or after a restore — not
     // because replay missed them, but because that is not where they belong.
-    let recovered_rows = run_recovery(dir.path(), uuid, namespace);
+    let recovered_rows = recover_by_boot(dir.path()).await;
     assert_eq!(
         recovered_rows, 0,
         "the shard-root store holds no memory row before or after a restore: a \
          replayed memory goes to its own namespace's store; got {recovered_rows}"
     );
 
-    // The rewind did not reach the rows. The namespace store still carries the
+    // The rewind did not reach the rows. The space store still carries the
     // post-snapshot write, which a real restore-to-snapshot-LSN would have
     // removed.
     assert_eq!(
-        count_namespace_memory_rows(dir.path(), namespace),
+        count_space_memory_rows(dir.path(), space_id),
         4,
-        "a restore replaces no namespace store, so every tenant row — including \
+        "a restore replaces no space store, so every tenant row — including \
          the one written AFTER the snapshot — survives it unchanged",
     );
 }
@@ -451,15 +454,7 @@ async fn restore_rejects_corrupt_bundle() {
 
     let snapshot_id;
     {
-        let server = start_in(dir.path(), 1).await;
-        let mut client = TcpStream::connect(server.data_plane_addr)
-            .await
-            .expect("connect");
-        handshake(
-            &mut client,
-            &server.mint("test", space_id, brain_metadata::api_keys::bits::FULL),
-        )
-        .await;
+        let (server, mut client) = start_active_space(dir.path(), space_id).await;
         encode(
             &mut client,
             1,
@@ -502,55 +497,4 @@ async fn restore_rejects_corrupt_bundle() {
         before, after,
         "arena must be untouched on a rejected restore"
     );
-}
-
-/// The two stores a restored shard's replay routes between.
-///
-/// A tenant record goes to that namespace's own store; a checkpoint or a
-/// transaction bracket goes to the shard store. A record naming any other
-/// namespace is refused, which is what a production boot does with a namespace
-/// its shard does not own.
-struct RestoreSinks {
-    namespace: brain_core::NamespaceId,
-    tenant: std::sync::Arc<brain_metadata::MetadataDb>,
-    shard: std::sync::Arc<brain_metadata::MetadataDb>,
-}
-
-impl brain_storage::recovery::RecoverySinks for RestoreSinks {
-    fn durable_lsn(&self) -> u64 {
-        brain_storage::recovery::MetadataSink::durable_lsn(self.shard.as_ref())
-    }
-
-    fn namespace_sink(
-        &self,
-        namespace: brain_core::NamespaceId,
-    ) -> Result<
-        std::sync::Arc<dyn brain_storage::recovery::MetadataSink>,
-        brain_storage::recovery::SinkRouteError,
-    > {
-        if namespace != self.namespace {
-            return Err(brain_storage::recovery::SinkRouteError::UnknownNamespace(
-                namespace.raw(),
-            ));
-        }
-        Ok(std::sync::Arc::clone(&self.tenant)
-            as std::sync::Arc<
-                dyn brain_storage::recovery::MetadataSink,
-            >)
-    }
-
-    fn shard_sink(&self) -> std::sync::Arc<dyn brain_storage::recovery::MetadataSink> {
-        std::sync::Arc::clone(&self.shard)
-            as std::sync::Arc<dyn brain_storage::recovery::MetadataSink>
-    }
-
-    fn phase_body_namespace(
-        &self,
-        _record: &brain_storage::wal::payload::PhaseBodyRecord,
-    ) -> Result<brain_core::NamespaceId, brain_storage::recovery::SinkRouteError> {
-        // The bundled WAL carries this one tenant's writes, so a phase body in
-        // it was written under the same namespace. Stating that keeps the
-        // fixture independent of a body format it makes no assertion about.
-        Ok(self.namespace)
-    }
 }

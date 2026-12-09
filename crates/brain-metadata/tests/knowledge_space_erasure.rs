@@ -13,6 +13,8 @@
 //!
 //! - an entity CAN be created in the knowledge space, its mention names no
 //!   subject, and a subject named there is **refused** rather than carried;
+//!   an ordinary space takes a name written with no end user as the
+//!   tenant's own, under its space-level payload key;
 //! - erasing an end user who wrote into the knowledge space leaves the
 //!   entity named, un-orphaned and resolvable, and leaves the relation's
 //!   properties readable;
@@ -244,11 +246,11 @@ fn a_knowledge_space_entity_is_created_and_its_mention_names_no_subject() {
 }
 
 #[test]
-fn a_knowledge_space_mention_refuses_a_subject_and_an_ordinary_one_requires_it() {
-    // The gate, in both directions. Naming an end user in the knowledge
-    // space would seal the tenant's name under that one user's key; naming
-    // none in an ordinary space would put that user's own spelling beyond
-    // the reach of their erasure.
+fn a_knowledge_space_mention_refuses_a_subject_and_an_ordinary_one_takes_a_tenant_name() {
+    // Naming an end user in the knowledge space would seal the tenant's
+    // name under that one user's key, so it is refused. An ordinary space
+    // takes a name written with no end user as the tenant's own: it names
+    // no subject and seals under that space's payload key.
     let d = Deployment::new();
     let keys = d.keyed(KNOWLEDGE, &[alice()]);
     let (_dir, db) = store(&keys);
@@ -277,23 +279,31 @@ fn a_knowledge_space_mention_refuses_a_subject_and_an_ordinary_one_requires_it()
         ),
         "a knowledge-space entity may not be named under one end user: {attributed:?}"
     );
+    drop(wtxn);
 
-    let tenant_in_own_space = entity_resolve_or_create(
-        &wtxn,
-        keys.as_ref(),
+    let own_keys = d.keyed(OWN_SPACE, &[alice()]);
+    let (_own_dir, own_db) = store(&own_keys);
+    let id = name_it(
+        &own_db,
+        &own_keys,
         own_scope(),
-        EntityId::new(),
-        person(),
         &MentionWrite::tenant_named(SessionId::DEFAULT, MemoryId::from_raw(1), NOW, "Acme Corp"),
     );
+    assert_eq!(
+        rendered_name(&own_db, &own_keys, id).as_deref(),
+        Some("Acme Corp")
+    );
+    let rtxn = own_db.read_txn().unwrap();
+    let mentions = entity_mentions(&rtxn, id).unwrap();
+    assert_eq!(mentions.len(), 1);
+    assert_eq!(
+        mentions[0].subject(),
+        None,
+        "an ordinary space's tenant name names no contributing end user"
+    );
     assert!(
-        matches!(
-            tenant_in_own_space,
-            Err(brain_metadata::entity::ops::EntityOpError::Key(
-                MentionKeyError::SubjectScopeMismatch
-            ))
-        ),
-        "an ordinary space's entity must name the end user who spelled it: {tenant_in_own_space:?}"
+        mentions[0].sealed().is_space_keyed(),
+        "and its spelling is under the space-level payload key"
     );
 }
 

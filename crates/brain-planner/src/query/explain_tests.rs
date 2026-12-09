@@ -5,7 +5,10 @@ use brain_core::SpaceId;
 use brain_storage::{NamespaceUuid, SpaceIdentity};
 use uuid::Uuid;
 
-use super::super::{AnnTopK, BoundQuery, Fuse, LexicalTopK, OperatorBudget};
+use super::super::{
+    AnnTopK, BoundQuery, ClaimCell, ClaimLookup, Fuse, GraphExpand, Hydrate, LexicalTopK, Limit,
+    OperatorBudget, TxnOverlay,
+};
 use super::*;
 
 fn bound(cue: &str, vector: &[f32]) -> BoundQuery {
@@ -32,11 +35,13 @@ fn physical(bound: &BoundQuery) -> PhysicalPlan {
         PhysicalPlan::leaf(bound, bound.scope(), strategy, budget, estimate).expect("valid access")
     };
     let fuse = PhysicalPlan::fuse(
-        leaf(
-            AccessStrategy::ExactVectorScan { row_cap: 6 },
-            Estimate::Estimated(4),
-        ),
-        leaf(AccessStrategy::GenerationPostings, Estimate::Exact(0)),
+        vec![
+            leaf(
+                AccessStrategy::ExactVectorScan { row_cap: 6 },
+                Estimate::Estimated(4),
+            ),
+            leaf(AccessStrategy::GenerationPostings, Estimate::Exact(0)),
+        ],
         NonZeroU32::new(60).unwrap(),
         budget,
         Estimate::Unknown,
@@ -82,13 +87,22 @@ fn exact_recall_explain_marks_conditional_access_and_rank() {
         .unwrap(),
     );
     let conditional = ExactRecallPlan::Pipeline(physical(&bound));
-    let rendered = known.explain(bound.limit(), Some(&conditional));
+    let stats = SpaceStats::unknown();
+    let rendered = known.explain(bound.limit(), Some(&conditional), &stats);
+    let known_cost = format!(
+        "  effective_limit=1 cost={:.3}ms",
+        known.estimated_cost_ms(&stats, false)
+    );
+    let conditional_cost = format!(
+        "  If embedding is available choice=estimated/deferred cost={:.3}ms",
+        conditional.estimated_cost_ms(&stats, false)
+    );
     assert_eq!(
         rendered.lines().skip(1).collect::<Vec<_>>(),
         [
-            "  effective_limit=1 cost=unknown",
+            known_cost.as_str(),
             "  Access strategy=GenerationPostings budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=exact(0)",
-            "  If embedding is available choice=estimated/deferred",
+            conditional_cost.as_str(),
             "    Limit limit=1 budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=unknown",
             "      Fuse rrf_k=60 choice=estimated/deferred budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=unknown",
             "        Access strategy=ExactVectorScan row_cap=6 choice=estimated/deferred budget(rows=8, candidates=4, bytes=256, fanout=2) estimate=estimated(4)",
@@ -99,6 +113,107 @@ fn exact_recall_explain_marks_conditional_access_and_rank() {
     for component in vector {
         assert!(!rendered.contains(&component.to_string()));
     }
+}
+
+#[test]
+fn explain_renders_four_lane_fuse() {
+    let bound = bound("cue", &[1.0]);
+    let budget = OperatorBudget::new(8, 4, 256, 2);
+    let leaf = |strategy| {
+        PhysicalPlan::leaf(&bound, bound.scope(), strategy, budget, Estimate::Unknown)
+            .expect("valid access")
+    };
+    let plan = PhysicalPlan::fuse(
+        vec![
+            leaf(AccessStrategy::GenerationPostings),
+            leaf(AccessStrategy::ExactVectorScan { row_cap: 6 }),
+            leaf(AccessStrategy::Graph),
+            leaf(AccessStrategy::Claim),
+        ],
+        NonZeroU32::new(60).unwrap(),
+        budget,
+        Estimate::Unknown,
+    )
+    .expect("valid four-lane fusion");
+
+    let rendered = plan.explain();
+    let lines = rendered.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 6);
+    for (line, prefix) in lines.iter().skip(1).zip([
+        "  Fuse rrf_k=60 ",
+        "    Access strategy=GenerationPostings ",
+        "    Access strategy=ExactVectorScan row_cap=6 ",
+        "    Access strategy=Graph ",
+        "    Access strategy=Claim ",
+    ]) {
+        assert!(
+            line.starts_with(prefix),
+            "expected {prefix:?}, got {line:?}"
+        );
+    }
+}
+
+#[test]
+fn explain_renders_txn_overlay() {
+    let bound = bound("cue", &[1.0]);
+    let budget = OperatorBudget::default();
+    let input = PhysicalPlan::leaf(
+        &bound,
+        bound.scope(),
+        AccessStrategy::GenerationPostings,
+        budget,
+        Estimate::Unknown,
+    )
+    .unwrap();
+    let plan = PhysicalPlan::unary(input, UnaryOperator::TxnOverlay, budget, Estimate::Unknown);
+
+    let lines = plan
+        .explain()
+        .lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[1].starts_with("  TxnOverlay budget("));
+    assert!(lines[2].starts_with("    Access strategy=GenerationPostings"));
+}
+
+#[test]
+fn exact_recall_explain_renders_graph_overlay_and_claim_lane() {
+    let bound = bound("cue", &[1.0]);
+    let ann = || LogicalPlan::AnnTopK(AnnTopK::new(&bound, 1, 4).unwrap());
+    let lexical = || LogicalPlan::LexicalTopK(LexicalTopK::new(&bound, 4).unwrap());
+    let seeds = LogicalPlan::Fuse(Fuse::new(vec![ann(), lexical()]).unwrap());
+    let graph = LogicalPlan::GraphExpand(GraphExpand::new(seeds, 1, 1).unwrap());
+    let fused = LogicalPlan::Fuse(Fuse::new(vec![ann(), lexical(), graph]).unwrap());
+    let overlay = LogicalPlan::TxnOverlay(TxnOverlay::new(fused).unwrap());
+    let limited = LogicalPlan::Limit(Limit::new(overlay, 1).unwrap());
+    let logical = LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap());
+    let cell = ClaimCell::new([7; 16], "ns:private-predicate").unwrap();
+    let claim = ClaimLookup::new(&bound, cell).unwrap();
+    let plan = PhysicalPlan::lower_exact_recall_with_claims(&bound, &logical, Some(&claim))
+        .expect("valid claimed plan");
+
+    let rendered = plan.explain(bound.limit(), None, &SpaceStats::unknown());
+    let operators = rendered
+        .lines()
+        .skip(2)
+        .map(|line| line.split(" budget(").next().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        operators,
+        [
+            "  Hydrate include_edges=false",
+            "    Limit limit=1",
+            "      TxnOverlay",
+            "        Fuse rrf_k=30",
+            "          Access strategy=ExactVectorScan row_cap=4096",
+            "          Access strategy=GenerationPostings",
+            "          Access strategy=Graph",
+            "  ClaimLookup beside=ranked",
+            "    Access strategy=Claim",
+        ],
+    );
+    assert!(!rendered.contains("private-predicate"));
 }
 
 #[test]
@@ -161,4 +276,45 @@ fn explain_names_generation_identity() {
         physical(&bound).explain().lines().next().unwrap(),
         format!("PhysicalPlan {expected_scope}"),
     );
+}
+
+#[test]
+fn exact_recall_explain_renders_each_cost() {
+    use brain_storage::wal::Lsn;
+
+    use super::super::{LexicalState, SpaceCounts, SpaceStats, VectorResidency};
+
+    let bound = bound("cue", &[1.0, 2.0]);
+    let hydrated = |ranked| {
+        let limited = LogicalPlan::Limit(Limit::new(ranked, 1).unwrap());
+        LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap())
+    };
+    let lexical = || LogicalPlan::LexicalTopK(LexicalTopK::new(&bound, 1).unwrap());
+    let ann = LogicalPlan::AnnTopK(AnnTopK::new(&bound, 2, 1).unwrap());
+    let known = PhysicalPlan::lower_exact_recall(&bound, &hydrated(lexical())).unwrap();
+    let fused = LogicalPlan::Fuse(Fuse::new(vec![ann, lexical()]).unwrap());
+    let embedded = PhysicalPlan::lower_exact_recall(&bound, &hydrated(fused)).unwrap();
+    let stats = SpaceStats::observed(
+        SpaceCounts::new(1_000, 1_000, 0, 0).unwrap(),
+        LexicalState::Ready,
+        VectorResidency::OnDisk,
+        Lsn(1),
+        0,
+    )
+    .unwrap();
+
+    let rendered = known.explain(bound.limit(), Some(&embedded), &stats);
+    let known_cost = known.estimated_cost_ms(&stats, false);
+    let embedded_cost = embedded.estimated_cost_ms(&stats, false);
+    assert!(known_cost > 0.0 && embedded_cost > known_cost);
+    let lines = rendered.lines().collect::<Vec<_>>();
+    assert_eq!(
+        lines[1],
+        format!("  effective_limit=1 cost={known_cost:.3}ms")
+    );
+    assert!(lines.contains(
+        &format!("  If embedding is available choice=estimated/deferred cost={embedded_cost:.3}ms")
+            .as_str()
+    ));
+    assert!(!rendered.contains("cost=unknown"));
 }

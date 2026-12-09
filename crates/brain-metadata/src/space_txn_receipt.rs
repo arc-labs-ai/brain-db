@@ -1,4 +1,10 @@
 //! Durable exact-generation responses for native transaction commits.
+//!
+//! Receipts live in one generation's records file and are keyed by
+//! transaction id, with `__space_txn_receipts_by_lsn` ordering them by
+//! `lsn | transaction id`. Both tables together hold at most
+//! [`MAX_SPACE_TXN_RECEIPTS`] rows. The records file holds one space, so its
+//! receipts go with the file and no per-space erase reaches them.
 
 use brain_core::{SpaceId, TxnId};
 use brain_storage::wal::payload::SpaceTransactionPayload;
@@ -247,11 +253,7 @@ fn read_space_txn_receipt_with_policy(
     transaction_id: TxnId,
     policy: OrderedIndexPolicy,
 ) -> Result<Option<SpaceTxnReceipt>, SpaceTxnReceiptError> {
-    let table = match transaction.open_table(RECEIPTS) {
-        Ok(table) => table,
-        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
+    let table = transaction.open_table(RECEIPTS)?;
     let Some(value) = table.get(transaction_id.0.as_bytes())? else {
         return Ok(None);
     };
@@ -262,9 +264,7 @@ fn read_space_txn_receipt_with_policy(
     if receipt.identity != identity {
         return Err(SpaceTxnReceiptError::WrongOwner);
     }
-    let ordered = transaction
-        .open_table(ORDER)
-        .map_err(|_| SpaceTxnReceiptError::MissingOrderIndex)?;
+    let ordered = transaction.open_table(ORDER)?;
     let Some(indexed_transaction) = ordered.get(&receipt.order_key())? else {
         return Err(SpaceTxnReceiptError::MissingOrderIndex);
     };
@@ -274,6 +274,34 @@ fn read_space_txn_receipt_with_policy(
         return Err(SpaceTxnReceiptError::OrderIndexMismatch);
     }
     Ok(Some(receipt))
+}
+
+/// The LSN below which this generation has evicted transaction receipts.
+///
+/// Receipts are evicted only once the retained set is full, lowest LSN first,
+/// so a full set proves every committed transaction below its lowest LSN may
+/// have lost its receipt. `None` means nothing has been evicted.
+pub fn space_txn_receipt_eviction_floor(
+    transaction: &ReadTransaction,
+) -> Result<Option<Lsn>, SpaceTxnReceiptError> {
+    let ordered = transaction.open_table(ORDER)?;
+    if ordered.len()? < MAX_SPACE_TXN_RECEIPTS as u64 {
+        return Ok(None);
+    }
+    let Some((lowest, _)) = ordered.first()? else {
+        return Ok(None);
+    };
+    let mut lsn = [0; 8];
+    lsn.copy_from_slice(&lowest.value()[..8]);
+    Ok(Some(Lsn(u64::from_be_bytes(lsn))))
+}
+
+/// Creates the receipt table and its LSN order, so a read transaction finds
+/// both on a store no transaction has reached yet.
+pub fn materialize_space_txn_receipts(txn: &WriteTransaction) -> Result<(), redb::TableError> {
+    txn.open_table(RECEIPTS)?;
+    txn.open_table(ORDER)?;
+    Ok(())
 }
 
 /// Insert a terminal response and keep the per-generation receipt set bounded.
@@ -323,11 +351,10 @@ pub fn insert_space_txn_receipt(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brain_storage::NamespaceUuid;
 
     fn identity(space: u8, generation: u8) -> SpaceIdentity {
         SpaceIdentity::new(
-            NamespaceUuid::from_bytes([0xA1; 16]),
+            brain_storage::NamespaceUuid::from_bytes([0xA1; 16]),
             SpaceId::from([space; 16]),
             uuid::Uuid::from_bytes([generation; 16]),
         )
@@ -507,6 +534,10 @@ mod tests {
             read_space_txn_receipt(&read, owner, first.transaction_id()).unwrap(),
             None
         );
+        assert_eq!(
+            space_txn_receipt_eviction_floor(&read).unwrap(),
+            Some(Lsn(2))
+        );
         let newest = TxnId(uuid::Uuid::from_u128(MAX_SPACE_TXN_RECEIPTS as u128 + 1));
         assert!(read_space_txn_receipt(&read, owner, newest)
             .unwrap()
@@ -515,5 +546,22 @@ mod tests {
             read.open_table(ORDER).unwrap().len().unwrap(),
             MAX_SPACE_TXN_RECEIPTS as u64
         );
+    }
+
+    #[test]
+    fn space_txn_receipt_reads_on_a_fresh_store_are_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+        let read = db.read_txn().unwrap();
+        let transaction_id = TxnId(uuid::Uuid::from_bytes([3; 16]));
+        assert_eq!(
+            read_space_txn_receipt(&read, identity(1, 2), transaction_id).unwrap(),
+            None
+        );
+        assert_eq!(
+            read_space_txn_receipt_for_repair(&read, identity(1, 2), transaction_id).unwrap(),
+            None
+        );
+        assert_eq!(space_txn_receipt_eviction_floor(&read).unwrap(), None);
     }
 }

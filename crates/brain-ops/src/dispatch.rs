@@ -239,6 +239,31 @@ impl RequestCaller {
         }
     }
 
+    /// The writer an exact-space claim is stored and replayed under: the same tier, writer
+    /// channel and asserting subject a STATEMENT_CREATE through the shared store records.
+    ///
+    /// # Errors
+    /// `PermanentFault` when the caller's tier is one no claim may carry.
+    pub fn claim_writer(&self) -> Result<brain_storage::wal::payload::ClaimWriter, OpError> {
+        let writer = self.writer_channel();
+        brain_storage::wal::payload::ClaimWriter::new(
+            self.trust_tier() as u8,
+            writer.key_id,
+            writer.source_group_id,
+            writer
+                .acts_as
+                .map(|subject| match subject {
+                    brain_core::SubjectRef::Entity(entity) => Ok(entity.to_bytes()),
+                    other => Err(OpError::PermanentFault(format!(
+                        "a claim writer acts for an entity subject, not {other:?}"
+                    ))),
+                })
+                .transpose()?,
+            self.mention_subject().map(|subject| subject.to_bytes()),
+        )
+        .map_err(|error| OpError::PermanentFault(format!("claim writer: {error}")))
+    }
+
     /// Stamp the wire-level session id minted at HELLO/WELCOME. The
     /// connection layer calls this after `to_caller()` so the txn store
     /// can link buffered work back to the originating connection.
@@ -374,6 +399,13 @@ pub fn prepare_native_space_create(
     })
 }
 
+/// Check a native request's permission and target namespace against the
+/// authenticated, effective caller, as [`dispatch`] does before any work.
+pub fn authorize_native_request(caller: &RequestCaller, req: &RequestBody) -> Result<(), OpError> {
+    enforce_permission(caller, req)?;
+    enforce_namespace(caller, req)
+}
+
 /// Result of dispatching a single wire request.
 ///
 /// `Single` carries the one response body for ops that finish in a
@@ -504,6 +536,12 @@ pub async fn dispatch(
                 .await
                 .map(|b| single(ResponseBody::MemoryInspect(b)))
         }
+
+        // Feedback is counted only in a created space's exact generation,
+        // which the shard's space owner serves.
+        RequestBody::MemoryFeedback(_) => Err(OpError::InvalidRequest(
+            "MEMORY_FEEDBACK requires the exact space owner".into(),
+        )),
 
         RequestBody::GraphFetch(r) => crate::handlers::graph_fetch::handle_graph_fetch(r, ctx)
             .map(|b| single(ResponseBody::GraphFetch(b))),
@@ -890,27 +928,11 @@ pub fn build_per_request_ctx(
             });
         match read {
             Some(ns) => ns,
-            None => {
-                let wtxn = owned
-                    .executor
-                    .stores
-                    .shared()
-                    .write_txn()
-                    .map_err(|e| OpError::Internal(format!("namespace intern txn: {e}")))?;
-                let ns =
-                    brain_metadata::namespace::namespace_intern_or_get(&wtxn, &caller.namespace, 0)
-                        .map_err(|e| OpError::Internal(format!("namespace intern: {e}")))?;
-                wtxn.commit()
-                    .map_err(|e| OpError::Internal(format!("namespace intern commit: {e}")))?;
-                // The committed registry entry owns this name even if directory setup fails.
-                let address = owned.executor.stores.catalog().admit(ns, &caller.namespace);
-                if let Err(error) = address.and_then(|paths| {
-                    brain_storage::ensure_namespace_dirs_at(&paths).map_err(Into::into)
-                }) {
-                    tracing::warn!(%error, "namespace directory setup failed after metadata commit");
-                }
-                ns
-            }
+            None => owned
+                .executor
+                .stores
+                .admit_namespace(&caller.namespace)
+                .map_err(OpError::from)?,
         }
     };
     if ns == brain_core::NamespaceId::SYSTEM {
@@ -1117,6 +1139,7 @@ fn required_permission(req: &RequestBody) -> Option<(u32, &'static str)> {
         RequestBody::MemoryList(_) => (perm_bits::RECALL, "MEMORY_LIST"),
         // Per-memory inspection — same read capability.
         RequestBody::MemoryInspect(_) => (perm_bits::RECALL, "MEMORY_INSPECT"),
+        RequestBody::MemoryFeedback(_) => (perm_bits::ENCODE, "MEMORY_FEEDBACK"),
 
         // Streaming reads.
         RequestBody::Subscribe(_) | RequestBody::Unsubscribe(_) | RequestBody::CancelStream(_) => {
@@ -1353,6 +1376,60 @@ mod tests {
         });
     }
 
+    fn feedback_req(memory_id: u128) -> RequestBody {
+        RequestBody::MemoryFeedback(
+            brain_protocol::envelope::request::MemoryFeedbackRequest::new(
+                [3; 16],
+                None,
+                vec![brain_protocol::envelope::request::MemoryFeedbackItem {
+                    memory_id,
+                    verdict: brain_protocol::envelope::request::FeedbackVerdictWire::Used,
+                    statement_id: None,
+                }],
+                None,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn memory_feedback_requires_the_encode_bit() {
+        let memory = brain_core::MemoryId::pack(7, 1, 1).raw();
+        let recall_only = strict(perm_bits::RECALL, "acme", space(1));
+        assert!(matches!(
+            enforce_permission(&recall_only, &feedback_req(memory)),
+            Err(OpError::Unauthorized(_))
+        ));
+        let encode = strict(perm_bits::ENCODE, "acme", space(1));
+        enforce_permission(&encode, &feedback_req(memory)).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memory_feedback_is_routed_to_the_exact_space_owner() {
+        crate::test_support::run_in_glommio(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = crate::handlers::entity::entity_handler_test_context(dir.path());
+            let caller = RequestCaller::from_scope(
+                space(1),
+                [0; 16],
+                [7; 16],
+                "acme".into(),
+                perm_bits::ENCODE,
+            );
+            let memory = brain_core::MemoryId::pack(7, 1, 1).raw();
+            let answer = dispatch(feedback_req(memory), caller, &ctx).await;
+            assert!(
+                matches!(
+                    &answer,
+                    Err(OpError::InvalidRequest(reason))
+                        if reason == "MEMORY_FEEDBACK requires the exact space owner"
+                ),
+                "{answer:?}"
+            );
+        });
+    }
+
     fn supplied_create_selector() -> brain_protocol::ActAs {
         brain_protocol::ActAs {
             namespace: "other-tenant".into(),
@@ -1546,6 +1623,40 @@ mod tests {
                 other.writer_channel().source_group()
             );
         }
+    }
+
+    /// An exact-space claim stores the writer a shared-store STATEMENT_CREATE stores.
+    #[test]
+    fn statement_claim_writer_of_a_first_party_key_is_asserted_under_its_own_writer() {
+        let mut caller = full_caller();
+        caller.user_id = [0x42; 16];
+        let writer = caller.claim_writer().expect("first-party claim writer");
+        let channel = caller.writer_channel();
+        assert_eq!(writer.tier(), brain_core::TrustTier::Asserted);
+        assert_eq!(writer.key_id(), channel.key_id);
+        assert_eq!(writer.source_group_id(), channel.source_group_id);
+        assert_eq!(writer.acts_as(), None);
+        assert_eq!(writer.asserted_by(), Some(caller.user_id));
+    }
+
+    #[test]
+    fn statement_claim_writer_of_a_delegated_caller_is_observed_for_its_subject() {
+        let subject = brain_core::SubjectId::derive_from_string("acme", space(1), "alice").unwrap();
+        let caller = full_caller().delegated(Some(subject));
+        let writer = caller.claim_writer().expect("delegated claim writer");
+        let channel = caller.writer_channel();
+        assert_eq!(writer.tier(), brain_core::TrustTier::Observed);
+        assert_eq!(writer.key_id(), channel.key_id);
+        assert_eq!(writer.source_group_id(), channel.source_group_id);
+        assert_eq!(writer.acts_as(), Some(subject.to_bytes()));
+        assert_eq!(writer.asserted_by(), Some(subject.to_bytes()));
+        assert_ne!(
+            writer,
+            full_caller()
+                .claim_writer()
+                .expect("first-party claim writer"),
+            "a delegated claim is not the principal's own claim"
+        );
     }
 
     #[test]

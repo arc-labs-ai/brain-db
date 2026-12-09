@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use brain_metadata::frames::reclaim::FrameRefusalReason;
 use brain_ops::metrics::{BusyTimed, BusyWork, WorkerBusyIndex, BUSY_WORKER_COUNT};
 use brain_ops::OpsContext;
 use futures_lite::FutureExt;
@@ -68,6 +69,8 @@ const BUSY_WORKER_KINDS: [WorkerKind; BUSY_WORKER_COUNT] = [
     WorkerKind::AmbiguityResolver,
     WorkerKind::SpaceGraphWarm,
     WorkerKind::Residency,
+    WorkerKind::SpaceLink,
+    WorkerKind::SpaceConsolidation,
 ];
 const fn busy_worker_slot(kind: WorkerKind) -> usize {
     match kind {
@@ -102,7 +105,9 @@ const fn busy_worker_slot(kind: WorkerKind) -> usize {
         | WorkerKind::ConfidenceSweep
         | WorkerKind::AmbiguityResolver
         | WorkerKind::SpaceGraphWarm
-        | WorkerKind::Residency => kind as usize,
+        | WorkerKind::Residency
+        | WorkerKind::SpaceLink
+        | WorkerKind::SpaceConsolidation => kind as usize,
     }
 }
 
@@ -905,6 +910,7 @@ async fn worker_loop(
                             refusal,
                         } => {
                             let refusal = refusal.as_ref();
+                            let cause = FrameReclaimCause::of(refusal.reason());
                             tracing::warn_span!(
                                 "frame_reclaim_space",
                                 namespace = namespace.raw(),
@@ -916,7 +922,8 @@ async fn worker_loop(
                                     segment = refusal.segment,
                                     frame_offset = refusal.frame_offset,
                                     frame_index = refusal.frame_index,
-                                    reason = refusal.reason().code(),
+                                    reason = cause.code,
+                                    cause = %cause.text,
                                     "frame reclaim refused live frame"
                                 );
                             });
@@ -961,6 +968,21 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
+/// A refused frame reclaim's stable code and its typed cause text.
+struct FrameReclaimCause {
+    code: &'static str,
+    text: String,
+}
+
+impl FrameReclaimCause {
+    fn of(reason: &FrameRefusalReason) -> Self {
+        Self {
+            code: reason.code(),
+            text: reason.to_string(),
+        }
+    }
+}
+
 fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -977,6 +999,20 @@ mod tests {
     use brain_index::{HnswIndex, IndexParams, PendingCapacity, SharedHnsw};
 
     use super::*;
+
+    #[test]
+    fn frame_reclaim_warning_carries_cause() {
+        let io = FrameReclaimCause::of(&FrameRefusalReason::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "segment unreadable",
+        )));
+        assert_eq!(io.code, "io");
+        assert_eq!(io.text, "reading source segment failed: segment unreadable");
+
+        let boundary = FrameReclaimCause::of(&FrameRefusalReason::InvalidFrameBoundary);
+        assert_eq!(boundary.code, "invalid_frame_boundary");
+        assert_eq!(boundary.text, "pointer does not name a frame boundary");
+    }
 
     struct UnusedDispatcher;
 

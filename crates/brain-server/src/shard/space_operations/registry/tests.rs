@@ -1,0 +1,774 @@
+//! Registry tests against real published generations: one namespace whose
+//! spaces are provisioned and published through generation custody, then
+//! opened, read, written and evicted through the registry.
+
+use std::cell::Cell;
+use std::future::Future;
+use std::io::Write;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use brain_core::bounds::{resolve, MachineBounds, Overrides, Probe};
+use brain_core::{NamespaceId, SpaceId};
+use brain_metadata::{
+    MetadataDb, SpacePlacements, SpaceProvisionOutcome, SpacePublicationContinuation,
+    StagedSpaceRegistration,
+};
+use brain_ops::{BackpressureCause, OpError, RedbCommittedWatermark};
+use brain_planner::executor::context::NamespaceStores;
+use brain_planner::executor::{ResidentSpaceRecordsError, SpaceAccessError, SpaceReadCapacity};
+use brain_storage::{ShardPaths, SpaceIdentity};
+
+use super::super::custody::CustodyCache;
+use super::slot::{SlotPhase, SlotReadError};
+use super::*;
+use crate::shard::keys::KeystoreKeySources;
+
+const CACHE: NonZeroUsize = NonZeroUsize::new(4 * 1024 * 1024).unwrap();
+const PENDING_LIMIT: NonZeroU64 = NonZeroU64::new(2).unwrap();
+const NAMESPACE: &str = "registry_fixture";
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+/// A space record share smaller than one space's charge: the shard keeps its
+/// floor of two resident spaces, and its budget pays for exactly those two.
+const TWO_RESIDENT_SHARE: u64 = MIB;
+
+/// A namespace with `spaces` published spaces, each with a live generation.
+struct Fixture {
+    _root: tempfile::TempDir,
+    stores: NamespaceStores,
+    keys: Arc<KeystoreKeySources>,
+    namespace: NamespaceId,
+    spaces: Vec<SpaceIdentity>,
+}
+
+impl Fixture {
+    fn new(spaces: u8) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let shard_root = root.path().join("0");
+        brain_storage::ensure_dirs(&shard_root).unwrap();
+        let config = crate::config::KeystoreConfig {
+            dir: Some(root.path().join("keys")),
+            replica_dir: Some(root.path().join("replica")),
+            signing_seed: None,
+        };
+        let keys = Arc::new(crate::shard::keys::open(&config, root.path(), None).unwrap());
+        let shared = Arc::new(MetadataDb::open(ShardPaths::at(&shard_root).metadata_db()).unwrap());
+        let txn = shared.write_txn().unwrap();
+        let namespace =
+            brain_metadata::namespace::namespace_intern_or_get(&txn, NAMESPACE, 1).unwrap();
+        txn.commit().unwrap();
+        let stores = NamespaceStores::try_new(shared, &shard_root).unwrap();
+        let paths = stores.catalog().lookup(namespace).unwrap();
+        std::fs::create_dir_all(paths.root()).unwrap();
+        let control = stores.get(namespace).unwrap();
+        SpacePlacements::new(control.db(), paths.uuid(), PENDING_LIMIT)
+            .unwrap()
+            .initialize()
+            .unwrap();
+        // Provisioning uses its own custody, closed before any registry opens
+        // the namespace's keystore.
+        let custody = CustodyCache::new(Some(Arc::clone(&keys)))
+            .open_or_initialize(&paths, || Ok(false))
+            .unwrap();
+        let published = custody
+            .write(|keystore, ring| {
+                let mut publish = SpacePublicationContinuation::new(
+                    &control,
+                    stores.catalog(),
+                    namespace,
+                    keystore,
+                    ring,
+                    CACHE,
+                    PENDING_LIMIT,
+                )
+                .unwrap();
+                Ok((1..=spaces)
+                    .map(|number| {
+                        let registration = StagedSpaceRegistration::new(
+                            paths.uuid(),
+                            SpaceId::from([number; 16]),
+                            [number; 16],
+                            10,
+                            format!("space-{number}"),
+                            None,
+                        )
+                        .unwrap();
+                        let SpaceProvisionOutcome::Published(receipt) =
+                            publish.provision_first(registration).unwrap()
+                        else {
+                            panic!("a fresh namespace publishes a generation");
+                        };
+                        receipt.identity()
+                    })
+                    .collect::<Vec<_>>())
+            })
+            .unwrap();
+        drop(custody);
+        Self {
+            _root: root,
+            stores,
+            keys,
+            namespace,
+            spaces: published,
+        }
+    }
+
+    fn key(&self, index: usize) -> SlotKey {
+        SlotKey::new(self.namespace, self.spaces[index].space()).unwrap()
+    }
+
+    fn source(&self) -> SlotSource {
+        SlotSource::new(self.stores.clone(), RedbCommittedWatermark::new())
+    }
+
+    fn custody(&self) -> CustodyCache {
+        CustodyCache::new(Some(Arc::clone(&self.keys)))
+    }
+
+    fn registry(&self, bounds: RegistryBounds) -> Arc<SpaceRegistry<HeldWrite>> {
+        Arc::new(SpaceRegistry::new(self.source(), self.custody(), bounds).unwrap())
+    }
+}
+
+/// A lane job that stands for a write admitted to a space and not yet
+/// finished: it holds its lane seat until the lane is driven.
+struct HeldWrite;
+
+impl LaneWork for HeldWrite {
+    fn refuse(self, _refusal: OpError) {}
+}
+
+fn bounds(share_bytes: u64, requests_in_flight: usize) -> RegistryBounds {
+    let machine = MachineBounds {
+        space_records_cache_share_bytes: share_bytes,
+        ..resolve(&Probe::unconfigured(), &Overrides::default())
+    };
+    RegistryBounds::for_shard(&machine, requests_in_flight)
+}
+
+fn run_on_shard<F: Future<Output = ()> + 'static>(make: impl FnOnce() -> F + Send + 'static) {
+    glommio::LocalExecutorBuilder::default()
+        .spawn(move || async move {
+            glommio::timer::timeout(Duration::from_secs(20), async move {
+                make().await;
+                Ok(())
+            })
+            .await
+            .expect("registry test timed out");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn within(duration: Duration) -> Instant {
+    Instant::now() + duration
+}
+
+fn refusal<T>(answer: Result<T, OpError>) -> OpError {
+    match answer {
+        Ok(_) => panic!("expected the registry to refuse"),
+        Err(error) => error,
+    }
+}
+
+fn is_residency_full(error: &OpError) -> bool {
+    matches!(
+        error,
+        OpError::SpaceWriteBackpressure {
+            cause: BackpressureCause::ResidencyFull,
+            ..
+        }
+    )
+}
+
+/// Admit one write to `key`'s lane and leave it unfinished.
+fn hold_write(registry: &SpaceRegistry<HeldWrite>, key: SlotKey) {
+    let slot = registry.slot(key).unwrap();
+    let (admitted, _queued) = slot
+        .lane()
+        .try_submit(
+            HeldWrite,
+            JobClass::Foreground,
+            within(Duration::from_secs(60)),
+        )
+        .unwrap();
+    assert_eq!(admitted, LaneAdmission::StartDriver);
+}
+
+/// Finish every write held on `key`'s lane, as the lane's driver does.
+async fn finish_writes(registry: &Arc<SpaceRegistry<HeldWrite>>, key: SlotKey) {
+    let slot = registry.slot(key).unwrap();
+    registry
+        .drive_lane(Arc::clone(&slot), |_slot, _finished: HeldWrite| async {})
+        .await;
+    assert!(slot.lane().is_idle());
+}
+
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Write for LogBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The fields of the registry's summary line as it would log now.
+fn summary(registry: &SpaceRegistry<HeldWrite>) -> serde_json::Value {
+    let log = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_max_level(tracing::Level::INFO)
+        .with_writer({
+            let log = log.clone();
+            move || log.clone()
+        })
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        registry.report().log(ReportPhase::Shutdown);
+    });
+    let bytes = log.0.lock().unwrap();
+    let event: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    event["fields"].clone()
+}
+
+/// A `published(key)` call running beside the test, and whether it has
+/// answered.
+struct PublishedCall {
+    task: glommio::Task<Result<Arc<PublishedRead>, OpError>>,
+    answered: Rc<Cell<bool>>,
+}
+
+/// Run `published(key)` beside the test, recording when it answers.
+fn spawn_published(
+    registry: &Arc<SpaceRegistry<HeldWrite>>,
+    key: SlotKey,
+    deadline: Instant,
+) -> PublishedCall {
+    let answered = Rc::new(Cell::new(false));
+    let registry = Arc::clone(registry);
+    let flag = Rc::clone(&answered);
+    let task = glommio::spawn_local(async move {
+        let published = registry.published(key, deadline).await;
+        flag.set(true);
+        published
+    });
+    PublishedCall { task, answered }
+}
+
+#[test]
+fn eviction_never_takes_a_busy_slot() {
+    let fixture = Fixture::new(4);
+    run_on_shard(move || async move {
+        let (a, b, c, d) = (
+            fixture.key(0),
+            fixture.key(1),
+            fixture.key(2),
+            fixture.key(3),
+        );
+        let registry = fixture.registry(bounds(TWO_RESIDENT_SHARE, 15));
+        assert_eq!(registry.bounds.max_resident().get(), 2);
+        let long = Duration::from_secs(10);
+        let short = Duration::from_millis(60);
+
+        // A and C fill the shard, and each holds an unfinished write.
+        drop(registry.published(a, within(long)).await.unwrap());
+        drop(registry.published(c, within(long)).await.unwrap());
+        hold_write(&registry, a);
+        hold_write(&registry, c);
+
+        let refused = refusal(registry.published(b, within(short)).await);
+        assert!(is_residency_full(&refused), "{refused:?}");
+        assert!(registry.slot(b).is_none(), "a failed open leaves no slot");
+        assert_eq!(registry.slot(a).unwrap().phase(), SlotPhase::Ready);
+        assert_eq!(registry.slot(c).unwrap().phase(), SlotPhase::Ready);
+
+        // B waits for A's write; once it finishes, A is evicted and B opens.
+        let PublishedCall {
+            task: opening,
+            answered,
+        } = spawn_published(&registry, b, within(long));
+        glommio::timer::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !answered.get(),
+            "B opened while both resident slots were busy"
+        );
+        finish_writes(&registry, a).await;
+        let published_b = opening.await.unwrap();
+        assert_eq!(published_b.identity(), fixture.spaces[1]);
+        assert!(registry.slot(a).is_none(), "A was evicted");
+        assert_eq!(registry.slot(c).unwrap().phase(), SlotPhase::Ready);
+        let fields = summary(&registry);
+        assert_eq!(fields["evictions"], 1);
+        assert_eq!(fields["cold_opens"], 3);
+        assert!(fields["backpressure_residency_full"].as_u64().unwrap() >= 1);
+
+        // B now has an idle lane but a held reader: D waits for the reader.
+        let reader = published_b.read().unwrap();
+        drop(published_b);
+        let refused = refusal(registry.published(d, within(short)).await);
+        assert!(is_residency_full(&refused), "{refused:?}");
+        assert!(registry.slot(b).is_none(), "B's records drain once evicted");
+        let frontier = reader
+            .records()
+            .with_phase_snapshot(|error| error, |snapshot| snapshot.frontier())
+            .unwrap();
+        assert_eq!(
+            frontier.memory_rows(),
+            0,
+            "a draining generation still serves its reader"
+        );
+
+        let PublishedCall {
+            task: opening,
+            answered,
+        } = spawn_published(&registry, d, within(long));
+        glommio::timer::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !answered.get(),
+            "D opened while B's reader still held its charge"
+        );
+        drop(reader);
+        let published_d = opening.await.unwrap();
+        assert_eq!(published_d.identity(), fixture.spaces[3]);
+        assert_eq!(registry.slot(c).unwrap().phase(), SlotPhase::Ready);
+        assert_eq!(summary(&registry)["evictions"], 2);
+
+        finish_writes(&registry, c).await;
+    });
+}
+
+#[test]
+fn concurrent_first_reads_cold_open_once() {
+    let fixture = Fixture::new(1);
+    run_on_shard(move || async move {
+        let a = fixture.key(0);
+        let registry = fixture.registry(bounds(GIB, 16));
+        assert!(registry.bounds.open_waiters().get() >= 7);
+
+        let readers: Vec<_> = (0..8)
+            .map(|_| spawn_published(&registry, a, within(Duration::from_secs(10))).task)
+            .collect();
+        let mut published = Vec::new();
+        for reader in readers {
+            published.push(reader.await.unwrap());
+        }
+
+        assert!(published
+            .iter()
+            .all(|read| Arc::ptr_eq(read, &published[0])));
+        assert_eq!(published[0].identity(), fixture.spaces[0]);
+        assert_eq!(published[0].epoch(), 0);
+        let fields = summary(&registry);
+        assert_eq!(fields["cold_opens"], 1);
+        assert_eq!(fields["ready"], 1);
+        assert_eq!(registry.custody().opens(), 1);
+
+        let again = registry
+            .published(a, within(Duration::from_secs(1)))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&again, &published[0]));
+        assert!(Arc::ptr_eq(&registry.resident(a).unwrap(), &published[0]));
+        assert_eq!(summary(&registry)["cold_opens"], 1);
+        assert_eq!(registry.custody().opens(), 1);
+    });
+}
+
+#[test]
+fn a_space_that_was_never_created_leaves_no_slot() {
+    let fixture = Fixture::new(1);
+    run_on_shard(move || async move {
+        let registry = fixture.registry(bounds(GIB, 16));
+        let missing = SlotKey::new(fixture.namespace, SpaceId::from([0x7F; 16])).unwrap();
+
+        let refused = refusal(
+            registry
+                .published(missing, within(Duration::from_secs(1)))
+                .await,
+        );
+
+        assert!(
+            matches!(refused, OpError::NotFound { what: "space", .. }),
+            "{refused:?}"
+        );
+        assert!(registry.slot(missing).is_none());
+        assert!(registry.resident(missing).is_none());
+        assert_eq!(summary(&registry)["cold_opens"], 0);
+        assert_eq!(summary(&registry)["reserved_bytes"], 0);
+    });
+}
+
+fn open(fixture: &Fixture, readers: usize) -> (ReadySlot, PublishedRead) {
+    let custody = fixture.custody();
+    open_slot(
+        &fixture.source(),
+        &custody,
+        fixture.key(0),
+        &bounds(GIB, 16),
+        SpaceReadCapacity::new(readers).unwrap(),
+        |_| Ok(()),
+    )
+    .unwrap()
+    .into_parts()
+}
+
+fn refused_with(read: Result<SlotRead, SlotReadError>, expected: SpaceAccessError) -> bool {
+    matches!(
+        read,
+        Err(SlotReadError::Refused(ResidentSpaceRecordsError::Access(error))) if error == expected
+    )
+}
+
+#[test]
+fn read_and_write_permits_on_real_generation() {
+    let fixture = Fixture::new(1);
+    let identity = fixture.spaces[0];
+    let (ready, published) = open(&fixture, 3);
+    assert_eq!(published.identity(), identity);
+    assert_eq!(published.namespace(), fixture.namespace);
+    assert_eq!(published.epoch(), 0);
+
+    let writer = ready.records().try_write(identity).unwrap();
+    assert!(matches!(
+        ready.records().try_write(identity),
+        Err(ResidentSpaceRecordsError::Access(
+            SpaceAccessError::WriterHeld
+        ))
+    ));
+
+    // A held writer refuses no reader; the read lane admits three.
+    let first = published.read().unwrap();
+    let shared = first.clone();
+    let second = published.read().unwrap();
+    let third = published.read().unwrap();
+    assert!(refused_with(
+        published.read(),
+        SpaceAccessError::ReadersAtCapacity
+    ));
+    let frontier = second
+        .records()
+        .with_phase_snapshot(|error| error, |snapshot| snapshot.frontier())
+        .unwrap();
+    assert_eq!(
+        frontier.next_lsn().saturating_sub(1),
+        published.applied_lsn().raw()
+    );
+
+    // Clones share one permit: it frees with the last of them.
+    drop(first);
+    assert!(refused_with(
+        published.read(),
+        SpaceAccessError::ReadersAtCapacity
+    ));
+    drop(shared);
+    let fourth = published.read().unwrap();
+
+    drop(writer);
+    let writer = ready.records().try_write(identity).unwrap();
+    drop((writer, second, third, fourth));
+}
+
+#[test]
+fn close_waits_for_reader_and_writer() {
+    let fixture = Fixture::new(1);
+    let identity = fixture.spaces[0];
+    let (ready, published) = open(&fixture, 4);
+    let reader = published.read().unwrap();
+    let writer = ready.records().try_write(identity).unwrap();
+    drop(published);
+
+    let Ok(records) = Arc::try_unwrap(ready.into_records()) else {
+        panic!("the ready slot owns its records once no read is published");
+    };
+    let draining = records.begin_close();
+    assert_eq!(draining.identity(), identity);
+    let Err(draining) = draining.try_close() else {
+        panic!("closed under a held reader and writer");
+    };
+    reader
+        .records()
+        .with_phase_snapshot(|error| error, |snapshot| snapshot.frontier())
+        .unwrap();
+
+    drop(reader);
+    let Err(draining) = draining.try_close() else {
+        panic!("closed under a held writer");
+    };
+    drop(writer);
+    let closed = draining.try_close();
+    assert!(closed.is_ok(), "closes once its reader and writer finish");
+
+    // The closed generation's files are free: the space opens again.
+    let (_, reopened) = open(&fixture, 4);
+    assert_eq!(reopened.identity(), identity);
+}
+
+fn delete_request() -> brain_core::RequestId {
+    brain_core::RequestId(uuid::Uuid::from_bytes([0xD1; 16]))
+}
+
+fn is_space_not_found(error: &OpError) -> bool {
+    matches!(error, OpError::NotFound { what: "space", .. })
+}
+
+/// Close `generation` once nothing holds it, as a durable delete does.
+fn closed(mut generation: RetiringGeneration) -> RetiredGeneration {
+    for _ in 0..100 {
+        match generation.try_close() {
+            RetiringClose::Closed(retired) => return retired,
+            RetiringClose::Held(held) => generation = held,
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("a retiring generation nothing holds did not close");
+}
+
+#[test]
+fn retire_drains_a_held_reader_before_close_and_releases_the_charge() {
+    let fixture = Fixture::new(2);
+    run_on_shard(move || async move {
+        let (a, b) = (fixture.key(0), fixture.key(1));
+        let registry = fixture.registry(bounds(GIB, 16));
+        let published = registry
+            .published(a, within(Duration::from_secs(10)))
+            .await
+            .unwrap();
+        drop(
+            registry
+                .published(b, within(Duration::from_secs(10)))
+                .await
+                .unwrap(),
+        );
+        let reserved_by_two = summary(&registry)["reserved_bytes"].as_u64().unwrap();
+        let reader = published.read().unwrap();
+        let slot = registry.slot(a).unwrap();
+
+        let retirement = registry.begin_retire(&slot, delete_request()).unwrap();
+        assert_eq!(retirement.identity(), fixture.spaces[0]);
+        assert_eq!(retirement.request_id(), delete_request());
+        assert!(registry.is_retiring(a));
+        assert!(!registry.is_retiring(b));
+        assert!(registry.begin_retire(&slot, delete_request()).is_none());
+        assert!(registry.resident(a).is_none());
+        let refused = refusal(registry.published(a, within(Duration::from_secs(1))).await);
+        assert!(is_space_not_found(&refused), "{refused:?}");
+        let fields = summary(&registry);
+        assert_eq!(fields["retiring"], 1);
+        assert_eq!(fields["ready"], 1);
+
+        // The reader admitted before the delete still reads its generation.
+        drop(published);
+        let generation = registry.drain_retired(&slot).unwrap();
+        assert_eq!(generation.retirement(), retirement);
+        assert_eq!(
+            generation.custody().namespace(),
+            fixture.spaces[0].namespace()
+        );
+        assert!(registry.drain_retired(&slot).is_none());
+        assert!(
+            !registry.abort_retire(&slot),
+            "a durable delete cannot abort"
+        );
+        let RetiringClose::Held(generation) = generation.try_close() else {
+            panic!("a retiring generation closed under a held reader");
+        };
+        reader
+            .records()
+            .with_phase_snapshot(|error| error, |snapshot| snapshot.frontier())
+            .unwrap();
+        drop(reader);
+        let retired = closed(generation);
+        assert_eq!(retired.retirement(), retirement);
+        assert_eq!(retired.custody().namespace(), fixture.spaces[0].namespace());
+        assert!(
+            registry.is_retiring(a),
+            "the slot stays until it is removed"
+        );
+
+        registry.remove_retired(a, &slot, retired).unwrap();
+        assert!(registry.slot(a).is_none());
+        assert!(!registry.is_retiring(a));
+        assert!(
+            matches!(slot.begin_open(), OpenTurn::Retiring(_)),
+            "a caller still holding the removed slot is refused"
+        );
+        let fields = summary(&registry);
+        assert_eq!(fields["retiring"], 0);
+        assert_eq!(fields["retirements"], 1);
+        assert_eq!(fields["evictions"], 0);
+        let reserved_by_one = fields["reserved_bytes"].as_u64().unwrap();
+        assert!(
+            reserved_by_one < reserved_by_two,
+            "{reserved_by_one} >= {reserved_by_two}"
+        );
+        assert_eq!(registry.slot(b).unwrap().phase(), SlotPhase::Ready);
+    });
+}
+
+#[test]
+fn retire_keeps_the_slot_from_eviction() {
+    let fixture = Fixture::new(3);
+    run_on_shard(move || async move {
+        let (a, b, c) = (fixture.key(0), fixture.key(1), fixture.key(2));
+        let registry = fixture.registry(bounds(TWO_RESIDENT_SHARE, 15));
+        assert_eq!(registry.bounds.max_resident().get(), 2);
+        let long = Duration::from_secs(10);
+        drop(registry.published(a, within(long)).await.unwrap());
+        drop(registry.published(c, within(long)).await.unwrap());
+        let slot = registry.slot(a).unwrap();
+        registry.begin_retire(&slot, delete_request()).unwrap();
+        drop(slot);
+
+        // B needs room: only C is evictable.
+        let published_b = registry.published(b, within(long)).await.unwrap();
+        assert_eq!(published_b.identity(), fixture.spaces[1]);
+        assert!(registry.slot(c).is_none(), "C was evicted");
+        assert_eq!(registry.slot(a).unwrap().phase(), SlotPhase::Retiring);
+        assert_eq!(summary(&registry)["evictions"], 1);
+
+        // With A retiring and B in use, nothing is evictable.
+        let refused = refusal(
+            registry
+                .published(c, within(Duration::from_millis(60)))
+                .await,
+        );
+        assert!(is_residency_full(&refused), "{refused:?}");
+        assert_eq!(registry.slot(a).unwrap().phase(), SlotPhase::Retiring);
+    });
+}
+
+#[test]
+fn retire_abort_republishes_the_same_read() {
+    let fixture = Fixture::new(1);
+    run_on_shard(move || async move {
+        let a = fixture.key(0);
+        let registry = fixture.registry(bounds(GIB, 16));
+        let published = registry
+            .published(a, within(Duration::from_secs(10)))
+            .await
+            .unwrap();
+        let slot = registry.slot(a).unwrap();
+        assert!(
+            !registry.abort_retire(&slot),
+            "a ready slot has nothing to abort"
+        );
+
+        registry.begin_retire(&slot, delete_request()).unwrap();
+        assert!(registry.abort_retire(&slot));
+        assert!(!registry.is_retiring(a));
+        let again = registry
+            .published(a, within(Duration::from_secs(1)))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&again, &published));
+        let fields = summary(&registry);
+        assert_eq!(fields["retire_aborts"], 1);
+        assert_eq!(fields["retirements"], 0);
+        assert_eq!(fields["cold_opens"], 1);
+        drop(again.read().unwrap());
+    });
+}
+
+#[test]
+fn retire_staged_then_faulted_refuses_until_restart() {
+    let fixture = Fixture::new(1);
+    run_on_shard(move || async move {
+        let a = fixture.key(0);
+        let registry = fixture.registry(bounds(GIB, 16));
+        drop(
+            registry
+                .published(a, within(Duration::from_secs(10)))
+                .await
+                .unwrap(),
+        );
+        let slot = registry.slot(a).unwrap();
+        let retirement = registry.begin_retire(&slot, delete_request()).unwrap();
+
+        registry.fault_slot(
+            a,
+            &slot,
+            SlotFault::new(retirement.identity(), delete_request(), None),
+        );
+        assert_eq!(slot.phase(), SlotPhase::Faulted);
+        assert!(!registry.is_retiring(a));
+        assert!(registry.drain_retired(&slot).is_none());
+        let refused = refusal(registry.published(a, within(Duration::from_secs(1))).await);
+        assert!(!is_space_not_found(&refused), "{refused:?}");
+        assert_eq!(summary(&registry)["slot_faults"], 1);
+    });
+}
+
+#[test]
+fn retire_fault_after_close_releases_the_charge() {
+    let fixture = Fixture::new(1);
+    run_on_shard(move || async move {
+        let a = fixture.key(0);
+        let registry = fixture.registry(bounds(GIB, 16));
+        drop(
+            registry
+                .published(a, within(Duration::from_secs(10)))
+                .await
+                .unwrap(),
+        );
+        let slot = registry.slot(a).unwrap();
+        let retirement = registry.begin_retire(&slot, delete_request()).unwrap();
+        let retired = closed(registry.drain_retired(&slot).unwrap());
+
+        registry.fault_retired(
+            a,
+            &slot,
+            retired,
+            SlotFault::new(retirement.identity(), delete_request(), None),
+        );
+        assert_eq!(slot.phase(), SlotPhase::Faulted);
+        let fields = summary(&registry);
+        assert_eq!(fields["reserved_bytes"], 0);
+        assert_eq!(fields["slot_faults"], 1);
+        assert_eq!(fields["retirements"], 0);
+        assert!(registry
+            .published(a, within(Duration::from_secs(1)))
+            .await
+            .is_err());
+    });
+}
+
+#[test]
+fn unlogged_retiring_reverts() {
+    let fixture = Fixture::new(2);
+    let (target, sibling) = (fixture.spaces[0], fixture.spaces[1]);
+    let control = fixture.stores.get(fixture.namespace).unwrap();
+    let placements = || {
+        let paths = fixture.stores.catalog().lookup(fixture.namespace).unwrap();
+        let placements = SpacePlacements::new(control.db(), paths.uuid(), PENDING_LIMIT).unwrap();
+        (
+            placements.lookup(target.space()).unwrap().unwrap(),
+            placements.lookup(sibling.space()).unwrap().unwrap(),
+        )
+    };
+    let (active, sibling_before) = placements();
+    brain_metadata::begin_space_retirement(
+        control.db(),
+        target,
+        fixture.namespace,
+        *delete_request().0.as_bytes(),
+    )
+    .unwrap();
+    assert!(matches!(
+        placements().0.state(),
+        brain_metadata::PlacementState::Retiring { .. }
+    ));
+
+    let (_ready, published) = open(&fixture, 1);
+
+    assert_eq!(published.identity(), target);
+    assert_eq!(placements(), (active, sibling_before));
+}

@@ -19,12 +19,6 @@ pub struct ForgetCascadeMetrics {
     relations_tombstoned: Counter,
     relations_evidence_dropped: Counter,
     edges_unlinked: Counter,
-    // Revert-path counters (soft-FORGET reversal via the undo log).
-    revert_jobs_processed: Counter,
-    revert_statements_reverted: Counter,
-    revert_statements_untombstoned: Counter,
-    revert_relations_reverted: Counter,
-    revert_relations_untombstoned: Counter,
 }
 
 impl ForgetCascadeMetrics {
@@ -42,11 +36,6 @@ impl ForgetCascadeMetrics {
             relations_tombstoned: Counter::new(),
             relations_evidence_dropped: Counter::new(),
             edges_unlinked: Counter::new(),
-            revert_jobs_processed: Counter::new(),
-            revert_statements_reverted: Counter::new(),
-            revert_statements_untombstoned: Counter::new(),
-            revert_relations_reverted: Counter::new(),
-            revert_relations_untombstoned: Counter::new(),
         }
     }
 
@@ -96,32 +85,6 @@ impl ForgetCascadeMetrics {
         self.edges_unlinked.add(n);
     }
 
-    /// Bumped once per processed revert job after a successful commit.
-    #[inline]
-    pub fn add_revert_job_processed(&self) {
-        self.revert_jobs_processed.inc();
-    }
-
-    #[inline]
-    pub fn add_revert_statements_reverted(&self, n: u64) {
-        self.revert_statements_reverted.add(n);
-    }
-
-    #[inline]
-    pub fn add_revert_statements_untombstoned(&self, n: u64) {
-        self.revert_statements_untombstoned.add(n);
-    }
-
-    #[inline]
-    pub fn add_revert_relations_reverted(&self, n: u64) {
-        self.revert_relations_reverted.add(n);
-    }
-
-    #[inline]
-    pub fn add_revert_relations_untombstoned(&self, n: u64) {
-        self.revert_relations_untombstoned.add(n);
-    }
-
     #[must_use]
     pub fn snapshot(&self) -> ForgetCascadeMetricsSnapshot {
         ForgetCascadeMetricsSnapshot {
@@ -133,11 +96,6 @@ impl ForgetCascadeMetrics {
             relations_tombstoned: self.relations_tombstoned.get(),
             relations_evidence_dropped: self.relations_evidence_dropped.get(),
             edges_unlinked: self.edges_unlinked.get(),
-            revert_jobs_processed: self.revert_jobs_processed.get(),
-            revert_statements_reverted: self.revert_statements_reverted.get(),
-            revert_statements_untombstoned: self.revert_statements_untombstoned.get(),
-            revert_relations_reverted: self.revert_relations_reverted.get(),
-            revert_relations_untombstoned: self.revert_relations_untombstoned.get(),
         }
     }
 }
@@ -166,9 +124,4 @@ pub struct ForgetCascadeMetricsSnapshot {
     pub relations_tombstoned: u64,
     pub relations_evidence_dropped: u64,
     pub edges_unlinked: u64,
-    pub revert_jobs_processed: u64,
-    pub revert_statements_reverted: u64,
-    pub revert_statements_untombstoned: u64,
-    pub revert_relations_reverted: u64,
-    pub revert_relations_untombstoned: u64,
 }

@@ -38,7 +38,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use brain_core::edges::edge::EdgeWeight;
-use brain_core::{EdgeKindRef, MemoryId, MemoryKind, NodeRef, SessionId, SubjectId, VECTOR_DIM};
+use brain_core::{EdgeKindRef, MemoryId, MemoryKind, SessionId, SubjectId, VECTOR_DIM};
 use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_index::{PendingAdmissionError, PendingMutation};
 use brain_metadata::frame_crypto::FrameCrypto;
@@ -52,7 +52,8 @@ use brain_storage::wal::payload::WalPayload;
 use brain_storage::wal::record::{Lsn, WalRecord};
 
 use crate::apply::{dispatch, ApplyError, RedbFault, StorageFault};
-use crate::handlers::subscribe::{edge_payload_to_event, EventEnvelope};
+use crate::event_payload::{edge_payload_to_event, memory_id_from_node_ref};
+use crate::handlers::subscribe::EventEnvelope;
 use crate::metrics::{IdempotencyOutcome, SubmitOutcome, WriteStage, WriterMetrics};
 use crate::state::ack_codec;
 use crate::write::{Phase, PhaseAck, SupersedeTarget, TombstoneTarget, Write, WriteAck, WriteId};
@@ -65,37 +66,6 @@ use super::{RealWriterHandle, RedbCommittedWatermark};
 use crate::writer::wal_sink::WalSinkError;
 
 const MEMORY_FRAME_CLASS: &str = "memory_embedding";
-
-/// Both execution modes keep frame I/O off the task polling `submit`.
-#[derive(Clone, Copy)]
-pub(super) enum FrameIo {
-    Glommio,
-    Thread,
-}
-
-impl FrameIo {
-    pub async fn run<T, F>(self, job: F) -> Result<T, WriterError>
-    where
-        T: Send + 'static,
-        F: FnOnce() -> Result<T, WriterError> + Send + 'static,
-    {
-        match self {
-            Self::Glommio => glommio::executor().spawn_blocking(job).await,
-            Self::Thread => {
-                let (sender, receiver) = tokio::sync::oneshot::channel();
-                std::thread::Builder::new()
-                    .name("brain-frame-write".into())
-                    .spawn(move || {
-                        let _ = sender.send(job());
-                    })
-                    .map_err(|e| WriterError::Internal(format!("frame worker spawn: {e}")))?;
-                receiver
-                    .await
-                    .map_err(|e| WriterError::Internal(format!("frame worker stopped: {e}")))?
-            }
-        }
-    }
-}
 
 struct MemoryFrameRow {
     id: MemoryId,
@@ -664,12 +634,11 @@ impl RealWriterHandle {
             }
         }
 
-        // Restore and Forget must not pass an accepted reclaim while its WAL
-        // append is awaiting durability. Reject contention before appending.
+        // Forget must not pass an accepted reclaim while its WAL append is
+        // awaiting durability. Reject contention before appending.
         let lifecycle =
             self.reserve_memory_lifecycle(write.phases.iter().filter_map(|phase| match phase {
-                Phase::RestoreMemory { id, .. }
-                | Phase::Tombstone {
+                Phase::Tombstone {
                     target: TombstoneTarget::Memory { id, .. },
                     ..
                 } => Some(*id),
@@ -1013,17 +982,6 @@ impl RealWriterHandle {
                         memory_id: *id,
                         stage_kind: brain_protocol::StageKind::Extractor,
                     });
-                    // HyPE runs over every item the extractor batch
-                    // processes (idempotent on the memory's own question
-                    // vectors, independent of the extraction-audit gate —
-                    // see `run_hype_pass` in brain-workers), so it's
-                    // enqueued 1:1 with `Extractor`: whenever this memory
-                    // reaches the extractor pipeline, HyPE will eventually
-                    // publish its own `StageCompleted{Hype}` for it too.
-                    pending_stages.push(crate::write::PendingStage {
-                        memory_id: *id,
-                        stage_kind: brain_protocol::StageKind::Hype,
-                    });
                 }
             }
             // Tombstone(Memory) fans out to the FORGET cascade. Both
@@ -1048,7 +1006,6 @@ impl RealWriterHandle {
                 let job = crate::writer::ForgetCascadeJob {
                     memory_id: *id,
                     mode: cascade_mode,
-                    kind: crate::writer::ForgetCascadeKind::Apply,
                     forgot_at_unix_nanos: *at_unix_nanos,
                 };
                 let enqueued = super::try_enqueue_forget_cascade(self, job);
@@ -1057,26 +1014,6 @@ impl RealWriterHandle {
                     mode = ?mode,
                     enqueued,
                     "submit: post-commit forget cascade enqueue attempt",
-                );
-            }
-            // RestoreMemory fans out to the FORGET-cascade *revert*. The
-            // memory row is un-tombstoned by the phase apply above; this
-            // enqueue drives `cascade_revert_forget`, which replays the soft
-            // FORGET's undo journal to re-attach dependent statements and
-            // relations. Soft mode by construction — only a soft FORGET
-            // journals undo records, so only a soft FORGET is reversible.
-            if let Phase::RestoreMemory { id, at_unix_nanos } = phase {
-                let job = crate::writer::ForgetCascadeJob {
-                    memory_id: *id,
-                    mode: crate::writer::ForgetCascadeMode::Soft,
-                    kind: crate::writer::ForgetCascadeKind::Revert,
-                    forgot_at_unix_nanos: *at_unix_nanos,
-                };
-                let enqueued = super::try_enqueue_forget_cascade(self, job);
-                tracing::debug!(
-                    memory_id = ?id,
-                    enqueued,
-                    "submit: post-commit forget cascade revert enqueue attempt",
                 );
             }
             // UpsertSchema fans out to the SchemaMigrationWorker. The
@@ -1643,10 +1580,7 @@ fn phase_to_envelope(
         // Substrate phases without a subscribe-feed surface — their
         // observability is metrics-only. Kind and session changes do not
         // publish memory-subscribe events.
-        // RestoreMemory publishes no memory-subscribe event — it is an
-        // admin-plane lifecycle op, not a client write with a wire surface.
-        Phase::RestoreMemory { .. }
-        | Phase::UpdateKind { .. }
+        Phase::UpdateKind { .. }
         | Phase::UpdateSession { .. }
         // Registry phases publish no memory-subscribe event; their wire
         // response comes straight from the handler's WriteAck.
@@ -1660,17 +1594,6 @@ fn phase_to_envelope(
         | Phase::ResolveConflict { .. }
         | Phase::VoidStatement { .. }
         | Phase::RetierStatement { .. } => None,
-    }
-}
-
-pub(crate) fn memory_id_from_node_ref(n: NodeRef) -> MemoryId {
-    match n {
-        NodeRef::Memory(m) => m,
-        // For edges between non-memory nodes (entity↔entity, etc.)
-        // the envelope's `memory_id` field is informational — the
-        // edge_payload carries the real source/target. Substrate
-        // events historically zero this field for non-memory edges.
-        _ => MemoryId::NULL,
     }
 }
 
@@ -1730,8 +1653,7 @@ mod tests {
             Some(WriterFaultDiagnostic::new("redb_io", Some(5), None))
         );
         let archive = rkyv::from_bytes::<IdempotencyEntry, rkyv::rancor::Error>(&[])
-            .err()
-            .expect("empty archive must fail validation");
+            .expect_err("empty archive must fail validation");
         for (source, expected) in [
             (
                 IdempotencyLookupError::Redb(redb::Error::Io(io())),
@@ -1941,6 +1863,7 @@ mod tests {
     use crate::write::{
         EvidenceRefPhase, Phase, PhaseAck, SupersedeReplacement, TombstoneTarget, Write, WriteId,
     };
+    use crate::writer::frame_io::FrameIo;
     use crate::writer::RealWriterHandle;
     use brain_core::{
         EdgeKind, EdgeKindRef, EvidenceEntry, ExtractorId, MemoryId, MemoryKind, NodeRef,
@@ -3294,78 +3217,6 @@ mod tests {
             shared.is_tombstoned(id),
             "HNSW must mark the memory_id tombstoned after Phase::Tombstone(Memory)"
         );
-    }
-
-    #[tokio::test]
-    async fn submit_restore_reactivates_and_enqueues_revert_cascade() {
-        // The acked trigger: a RestoreMemory write un-tombstones the memory
-        // (WAL-durable) AND enqueues a ForgetCascadeJob{kind: Revert} so the
-        // dependent graph is re-attached. This asserts both halves.
-        let (_dir, mut writer, shared) = build_writer_with_shared();
-        let (tx, rx) = flume::unbounded::<crate::writer::ForgetCascadeJob>();
-        writer.set_forget_cascade_sender(tx);
-
-        let id = MemoryId::pack(0, 1, 0);
-        let space = SpaceId::new();
-        let upsert = Phase::UpsertMemory {
-            id,
-            text: "hi".into(),
-            vector: Box::new([0.5_f32; VECTOR_DIM]),
-            kind: MemoryKind::Episodic,
-            salience: brain_core::Salience::default(),
-            session_id: SessionId(0),
-            created_at_unix_nanos: 0,
-            arena_slot: 1,
-            embedding_model_fp: [0; 16],
-            content_hash: None,
-            occurred_at_unix_nanos: None,
-            deduplicate: false,
-            subject: None,
-            tier: brain_core::TrustTier::Observed,
-        };
-        writer
-            .submit(Write::single(WriteId::new(), space, upsert))
-            .await
-            .unwrap();
-
-        // Soft forget → Apply cascade job.
-        let tomb = Phase::Tombstone {
-            target: TombstoneTarget::Memory {
-                id,
-                mode: crate::write::phase::TombstoneMode::Soft,
-            },
-            reason: 0,
-            at_unix_nanos: 1_700_000_001_000,
-        };
-        writer
-            .submit(Write::single(WriteId::new(), space, tomb))
-            .await
-            .unwrap();
-        assert!(shared.is_tombstoned(id));
-        let apply_job = rx.try_recv().expect("forget cascade apply job");
-        assert_eq!(apply_job.kind, crate::writer::ForgetCascadeKind::Apply);
-
-        // Restore → the memory is active again AND a Revert job is enqueued.
-        let restore = Phase::RestoreMemory {
-            id,
-            at_unix_nanos: 1_700_000_002_000,
-        };
-        let ack = writer
-            .submit(Write::single(WriteId::new(), space, restore))
-            .await
-            .expect("restore submit");
-        assert!(matches!(
-            ack.single_phase(),
-            PhaseAck::MemoryRestored {
-                already_active: false,
-                ..
-            }
-        ));
-        let revert_job = rx.try_recv().expect("forget cascade revert job");
-        assert_eq!(revert_job.kind, crate::writer::ForgetCascadeKind::Revert);
-        assert_eq!(revert_job.memory_id, id);
-        assert_eq!(revert_job.mode, crate::writer::ForgetCascadeMode::Soft);
-        assert_eq!(revert_job.forgot_at_unix_nanos, 1_700_000_002_000);
     }
 
     /// A fresh-DB encode with `deduplicate=true` reaches a read-side

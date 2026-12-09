@@ -33,9 +33,8 @@ use brain_storage::frames::pipeline::{FrameBinding, FrameOpener, FrameSealer, Pi
 use brain_storage::frames::writer::FrameKey;
 use brain_storage::frames::FRAME_NONCE_BYTES;
 
-use crate::tables::entity_mention::{
-    push_hex, MentionKeyError, RowAad, SubjectDataKeys, SPACE_KEYED,
-};
+use crate::row_aad::{push_hex, SPACE_KEYED};
+use crate::tables::entity_mention::{MentionKeyError, RowAad, SubjectDataKeys};
 use crate::tables::scope::RowScope;
 
 /// Authenticated purpose of a vector frame, distinct from a single row's vector.

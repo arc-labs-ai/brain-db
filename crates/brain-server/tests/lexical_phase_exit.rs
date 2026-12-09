@@ -148,12 +148,12 @@ fn encode_request_in(text: &str, txn_id: Option<[u8; 16]>) -> RequestBody {
     })
 }
 
-fn forget_request(memory_id: u128, mode: ForgetMode, txn_id: [u8; 16]) -> RequestBody {
+fn forget_request(memory_id: u128, mode: ForgetMode, txn_id: Option<[u8; 16]>) -> RequestBody {
     RequestBody::Forget(ForgetRequest {
         memory_id,
         mode,
         request_id: *uuid::Uuid::now_v7().as_bytes(),
-        txn_id: Some(txn_id),
+        txn_id,
         act_as: None,
     })
 }
@@ -390,19 +390,16 @@ async fn forget_removes_memory_from_lexical_index() {
         _ => unreachable!(),
     };
 
-    // FORGET commits on exact space storage inside a transaction.
-    let txn_id = begin(&mut client, 3).await;
     let (opcode, body) = round_trip(
         &mut client,
-        5,
-        forget_request(memory_id_bytes, ForgetMode::Soft, txn_id),
+        3,
+        forget_request(memory_id_bytes, ForgetMode::Soft, None),
     )
     .await;
     assert!(
         matches!(&body, ResponseBody::Forget(r) if opcode == Opcode::ForgetResp.as_u16() && !r.was_already_forgotten),
         "FORGET must find the written memory: {body:?}",
     );
-    assert_eq!(commit(&mut client, 7, txn_id).await, 1);
 
     let space = server.default_space;
     server.stop().await;
@@ -452,7 +449,7 @@ async fn live_tantivy_rebuild_preserves_data_and_resumes_indexing() {
 
     // 2. Live rebuild of the lexical indexes on shard 0.
     server.handles[0]
-        .rebuild_index(shard::rebuild::RebuildTarget::TantivyMemory)
+        .rebuild_index(shard::RebuildTarget::TantivyMemory)
         .await
         .expect("live tantivy rebuild succeeds");
 
@@ -557,7 +554,7 @@ async fn transaction_committed_memories_are_indexed() {
     let (opcode, body) = round_trip(
         &mut client,
         7,
-        forget_request(dropped, ForgetMode::Hard, txn_id),
+        forget_request(dropped, ForgetMode::Hard, Some(txn_id)),
     )
     .await;
     assert_eq!(opcode, Opcode::ForgetResp.as_u16(), "{body:?}");

@@ -205,11 +205,11 @@ bundle** per memory — the friendly, per-stage view `MEMORY_INSPECT` returns fo
 
 - Key: MemoryId.
 - Value: JSON text of the wire `EncodeStageArtifact` — `{ record,
-  keyword_fields, hype_questions, graph }`.
+  keyword_fields, graph }`.
 
 The bundle exists because most stages' derived data is otherwise discarded
-once consumed: the analyzed lexical terms and the HyPE question *text* are
-dropped after indexing/embedding (only their tokens/vectors survive), and the
+once consumed: the analyzed lexical terms are dropped after indexing (only
+their tokens survive), and the
 graph is scattered across the entity/statement/relation tables.
 `memory_artifacts` keeps one renderable copy.
 
@@ -232,10 +232,10 @@ it runs under reserved a fresh MemoryId and so has no bundle to preserve:
   with the memory row — no extra transaction on the ack path.
 - **Async**, off the ack path: the extractor worker merges `graph` after its
   typed-graph commit (read back through the same enrichment resolver RECALL
-  uses); the HyPE worker merges `hype_questions`.
+  uses); the edge workers merge their edges into it.
 
 So `MEMORY_INSPECT` returns `found = true` with the sync fields immediately,
-and the graph / HyPE fields fill in as the workers settle.
+and the graph fills in as the workers settle.
 
 **Lifecycle.** The bundle's derived graph and the memory's stored embedding are
 recoverable information about the memory, so both rows are purged alongside the
@@ -255,7 +255,7 @@ There is **no name → id lookup table**, because `session_id` is a client-chose
 
 `spaces` is the matching registry one tier up: `(namespace_id, space_id) → SpaceMetadata`, so one namespace's spaces are contiguous and `SPACE_LIST` is a range scan over the 4-byte namespace prefix. The row carries the original structured space string — the 16-byte `space_id` is a non-invertible `UUIDv5` of it, so the registry row is the only place the string survives.
 
-Both registries are **derived, recomputable view state**: every row summarizes memory and graph data that stays authoritative. A write upserts the space and session rows in the *same* redb transaction as the memory, so the registry cannot drift from the data on a crash, and WAL recovery replays the same helper. The denormalized counts are display-only and are corrected by the counter-reconciliation worker.
+Both registries are **derived, recomputable view state**: every row summarizes memory and graph data that stays authoritative. `SPACE_CREATE` creates the space row before any write; a write upserts the session row and updates both rows' counts in the *same* redb transaction as the memory, so the registry cannot drift from the data on a crash, and WAL recovery replays the same helper. The denormalized counts are display-only and are corrected by the counter-reconciliation worker.
 
 ## 11. Idempotency table TTL
 

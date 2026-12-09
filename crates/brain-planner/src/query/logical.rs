@@ -1,6 +1,7 @@
 use std::num::NonZeroUsize;
 
 use super::scope::{BoundQuery, QueryScope, RowPredicateSummary};
+use crate::recall_limits;
 
 /// Logical operators for a generation-scoped query.
 #[derive(Debug, PartialEq, Eq)]
@@ -56,10 +57,18 @@ pub struct GraphExpand {
     fanout: NonZeroUsize,
 }
 
+/// The `(subject, predicate)` cell a caller declared for claim recall.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimCell {
+    subject: [u8; 16],
+    predicate: String,
+}
+
+/// Claim lane answer data: every row of one declared cell, outside ranked fusion.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ClaimLookup {
     scope: QueryScope,
-    k: NonZeroUsize,
+    cell: ClaimCell,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -101,7 +110,7 @@ pub struct Limit {
 pub const MAX_LOGICAL_K: usize = 4096;
 
 /// Maximum number of lanes in exact-space recall fusion.
-pub const MAX_FUSE_INPUTS: usize = 2;
+pub const MAX_FUSE_INPUTS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LogicalPlanError {
@@ -127,6 +136,20 @@ pub enum LogicalPlanError {
     IncompatibleInput { operator: &'static str },
     #[error("logical operator is unsupported")]
     Unsupported,
+    #[error("claim subject must not be nil")]
+    NilClaimSubject,
+    #[error("claim predicate must be a \"namespace:name\" qualified name")]
+    MalformedClaimPredicate,
+    #[error("claim cell holds more than {limit} rows")]
+    ClaimCellOverCap { limit: usize },
+    #[error("{parameter} must be positive")]
+    ZeroBound { parameter: &'static str },
+    #[error("{parameter} {actual} exceeds limit {limit}")]
+    BoundTooLarge {
+        parameter: &'static str,
+        actual: usize,
+        limit: usize,
+    },
 }
 
 fn checked_k(k: usize) -> Result<NonZeroUsize, LogicalPlanError> {
@@ -154,6 +177,7 @@ enum OutputShape {
     Empty,
     Rows,
     Ranked,
+    Claims,
     Hydrated,
 }
 
@@ -185,10 +209,10 @@ impl LogicalPlan {
             Self::AnnTopK(_)
             | Self::LexicalTopK(_)
             | Self::GraphExpand(_)
-            | Self::ClaimLookup(_)
             | Self::Fuse(_)
             | Self::Rerank(_)
             | Self::Diversify(_) => OutputShape::Ranked,
+            Self::ClaimLookup(_) => OutputShape::Claims,
             Self::Hydrate(_) => OutputShape::Hydrated,
             Self::Limit(node) => node.input.output_shape(),
         }
@@ -216,7 +240,10 @@ impl Filter {
         input: LogicalPlan,
         predicate: RowPredicateSummary,
     ) -> Result<Self, LogicalPlanError> {
-        if input.output_shape() == OutputShape::Hydrated {
+        if matches!(
+            input.output_shape(),
+            OutputShape::Hydrated | OutputShape::Claims
+        ) {
             return Err(LogicalPlanError::IncompatibleInput { operator: "Filter" });
         }
         Ok(Self {
@@ -344,71 +371,114 @@ impl Hydrate {
 }
 
 impl GraphExpand {
-    pub fn new(
-        _input: LogicalPlan,
-        _depth: usize,
-        _fanout: usize,
-    ) -> Result<Self, LogicalPlanError> {
-        Err(LogicalPlanError::Unsupported)
+    pub fn new(input: LogicalPlan, depth: usize, fanout: usize) -> Result<Self, LogicalPlanError> {
+        input.require_ranked("GraphExpand")?;
+        let depth = checked_bound("depth", depth, recall_limits::GRAPH_DEPTH)?;
+        let fanout = checked_bound("fanout", fanout, recall_limits::GRAPH_FANOUT)?;
+        Ok(Self {
+            input: Box::new(input),
+            depth,
+            fanout,
+        })
+    }
+
+    /// Ranked hits the expansion seeds from.
+    pub fn input(&self) -> &LogicalPlan {
+        &self.input
+    }
+
+    /// Hops walked from each seed.
+    pub fn depth(&self) -> NonZeroUsize {
+        self.depth
+    }
+
+    /// Neighbours admitted per seed.
+    pub fn fanout(&self) -> NonZeroUsize {
+        self.fanout
+    }
+}
+
+impl ClaimCell {
+    pub fn new(subject: [u8; 16], predicate: &str) -> Result<Self, LogicalPlanError> {
+        if subject == [0; 16] {
+            return Err(LogicalPlanError::NilClaimSubject);
+        }
+        let well_formed = predicate.split_once(':').is_some_and(|(namespace, name)| {
+            brain_core::validate_namespace_name(namespace).is_ok()
+                && brain_protocol::schema::validator::validate_predicate_name(name).is_ok()
+        });
+        if !well_formed {
+            return Err(LogicalPlanError::MalformedClaimPredicate);
+        }
+        Ok(Self {
+            subject,
+            predicate: predicate.to_owned(),
+        })
+    }
+
+    pub fn subject(&self) -> &[u8; 16] {
+        &self.subject
+    }
+
+    pub fn predicate(&self) -> &str {
+        &self.predicate
     }
 }
 
 impl ClaimLookup {
-    pub fn new(_bound: &BoundQuery, _k: usize) -> Result<Self, LogicalPlanError> {
-        Err(LogicalPlanError::Unsupported)
+    pub fn new(bound: &BoundQuery, cell: ClaimCell) -> Result<Self, LogicalPlanError> {
+        Ok(Self {
+            scope: bound.scope(),
+            cell,
+        })
+    }
+
+    pub fn cell(&self) -> &ClaimCell {
+        &self.cell
+    }
+
+    pub fn scope(&self) -> QueryScope {
+        self.scope
+    }
+
+    /// Admits one cell read: a read that hit the row cap is refused, never truncated.
+    pub fn admit_cell_read(&self, truncated: bool) -> Result<(), LogicalPlanError> {
+        if truncated {
+            return Err(LogicalPlanError::ClaimCellOverCap {
+                limit: recall_limits::CLAIM_ROWS,
+            });
+        }
+        Ok(())
     }
 }
 
 impl TxnOverlay {
-    pub fn new(_input: LogicalPlan) -> Result<Self, LogicalPlanError> {
-        Err(LogicalPlanError::Unsupported)
+    pub fn input(&self) -> &LogicalPlan {
+        &self.input
+    }
+
+    pub fn new(input: LogicalPlan) -> Result<Self, LogicalPlanError> {
+        input.require_ranked("TxnOverlay")?;
+        Ok(Self {
+            input: Box::new(input),
+        })
     }
 }
 
-#[cfg(test)]
-#[test]
-fn exact_recall_lowering_refuses_reserved_operators() {
-    use std::time::{Duration, Instant};
-
-    use brain_core::SpaceId;
-    use brain_storage::{NamespaceUuid, SpaceIdentity};
-    use uuid::Uuid;
-
-    use super::{ExactRecallLoweringError, PhysicalPlan};
-
-    let namespace = NamespaceUuid::parse_dir_name("00000000-0000-0000-0000-000000000001").unwrap();
-    let identity =
-        SpaceIdentity::new(namespace, SpaceId(Uuid::from_u128(2)), Uuid::from_u128(3)).unwrap();
-    let scope = QueryScope::from_authorized(identity);
-    let bound = BoundQuery::new(
-        scope,
-        Some("cue"),
-        None,
-        RowPredicateSummary::Filtered,
-        3,
-        Instant::now() + Duration::from_secs(60),
-    )
-    .unwrap();
-    let lexical = || LogicalPlan::LexicalTopK(LexicalTopK::new(&bound, 1).unwrap());
-    let one = NonZeroUsize::new(1).unwrap();
-    for lane in [
-        LogicalPlan::GraphExpand(GraphExpand {
-            input: Box::new(lexical()),
-            depth: one,
-            fanout: one,
-        }),
-        LogicalPlan::ClaimLookup(ClaimLookup { scope, k: one }),
-        LogicalPlan::TxnOverlay(TxnOverlay {
-            input: Box::new(lexical()),
-        }),
-    ] {
-        let limited = LogicalPlan::Limit(Limit::new(lane, 1).unwrap());
-        let logical = LogicalPlan::Hydrate(Hydrate::new(limited, false).unwrap());
-        assert_eq!(
-            PhysicalPlan::lower_exact_recall(&bound, &logical),
-            Err(ExactRecallLoweringError::InvalidShape),
-        );
+fn checked_bound(
+    parameter: &'static str,
+    value: usize,
+    limit: usize,
+) -> Result<NonZeroUsize, LogicalPlanError> {
+    let bound = NonZeroUsize::new(value).ok_or(LogicalPlanError::ZeroBound { parameter })?;
+    if value > limit {
+        return Err(LogicalPlanError::BoundTooLarge {
+            parameter,
+            actual: value,
+            limit,
+        });
     }
+    Ok(bound)
 }
 
 #[path = "rewrite.rs"]

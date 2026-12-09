@@ -142,10 +142,15 @@ fn docker_toml_ships_no_admin_token() {
     assert!(!cfg.admin.has_token());
 }
 
-/// A shipped image does not treat a loopback peer as a confidential transport,
-/// and a config that says nothing keeps the local-development behaviour.
+/// A loopback peer is not a confidential transport unless the config says so:
+/// an omitted key and the shipped image refuse a provider key over cleartext,
+/// and only the dev config accepts it.
 #[test]
-fn only_the_docker_image_distrusts_loopback_for_provider_keys() {
+fn only_dev_toml_trusts_loopback_for_provider_keys() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (omitted, _) = Config::load_with_env(write_tmp(&dir, MINIMAL_CONFIG), &HashMap::new())
+        .expect("minimal config must load");
+    assert!(!omitted.server.loopback_confidential);
     let (docker, _) =
         Config::load_with_env(docker_toml_path(), &HashMap::new()).expect("docker.toml must load");
     assert!(!docker.server.loopback_confidential);

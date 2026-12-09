@@ -4,21 +4,22 @@
 //! asserts it returns the built-in extractors registered by the
 //! system-schema bootstrap (`brain.entity_mentions`, `brain.gliner`,
 //! `brain.llm_predicate`). Extraction is always-on — there is no
-//! runtime enable/disable.
+//! runtime enable/disable: an ENCODE into a space is extracted, and the
+//! mentions it files resolve into that space's entities.
 
 #![cfg(target_os = "linux")]
 
-use std::io::{Read as _, Write as _};
-use std::net::TcpStream as StdTcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
-use brain_protocol::envelope::request::{EncodeRequest, RequestBody};
+use brain_protocol::envelope::request::{EncodeRequest, RequestBody, SpaceCreateRequest};
 use brain_protocol::envelope::response::ResponseBody;
-use brain_protocol::{ExtractorListRequest, Frame, WaitMode};
+use brain_protocol::{
+    EntityListRequest, EntityTypeListRequest, ExtractorListRequest, Frame, StageKind, WaitMode,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use uuid::Uuid;
@@ -27,9 +28,11 @@ use brain_server::config;
 
 mod support_harness;
 
-use support_harness::start;
+use support_harness::{start, start_with_real_keystore};
 
 const FLAG_EOS: u8 = 1 << 7;
+const POLL_DEADLINE: Duration = Duration::from_secs(30);
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 // ---------------------------------------------------------------------------
 // Wire helpers — copied from schema_wire.rs.
@@ -122,10 +125,51 @@ async fn round_trip(
     (resp_opcode, body)
 }
 
-/// Encode `text`, blocking until the async derivation (extraction) completes
-/// (`WaitMode::Derived`), so the resolution-audit rows are durable by the time
-/// the call returns.
-async fn encode_and_wait(client: &mut TcpStream, stream_id: u32, text: &str) {
+/// Send one request, retrying while the space owner answers "busy, retry
+/// after" (it is committing a derivation). Every request here is a read or
+/// carries a request id.
+async fn call(
+    client: &mut TcpStream,
+    stream_id: &mut u32,
+    req: RequestBody,
+) -> (u16, ResponseBody) {
+    let started = Instant::now();
+    loop {
+        let id = *stream_id;
+        *stream_id += 2;
+        let (opcode, body) = round_trip(client, id, req.clone()).await;
+        match &body {
+            ResponseBody::Error(error) if started.elapsed() < POLL_DEADLINE => {
+                match error.retry_after_ms {
+                    Some(wait_ms) => {
+                        tokio::time::sleep(Duration::from_millis(u64::from(wait_ms).min(1000)))
+                            .await
+                    }
+                    None => return (opcode, body),
+                }
+            }
+            _ => return (opcode, body),
+        }
+    }
+}
+
+/// Create the authenticated caller's space; every memory operation needs one.
+async fn create_space(client: &mut TcpStream, stream_id: &mut u32) {
+    let request = RequestBody::SpaceCreate(SpaceCreateRequest {
+        metadata: None,
+        request_id: *Uuid::now_v7().as_bytes(),
+        act_as: None,
+    });
+    match call(client, stream_id, request).await {
+        (_, ResponseBody::SpaceCreate(created)) => assert!(created.created),
+        (opcode, other) => panic!("SPACE_CREATE failed: opcode={opcode} {other:?}"),
+    }
+}
+
+/// Encode `text` into the caller's space. A space write acknowledges once the
+/// memory is durable and promises similarity links, the temporal link and
+/// extraction as its pending stages.
+async fn encode(client: &mut TcpStream, stream_id: &mut u32, text: &str) {
     let req = EncodeRequest {
         text: text.into(),
         session_id: 1,
@@ -133,88 +177,104 @@ async fn encode_and_wait(client: &mut TcpStream, stream_id: u32, text: &str) {
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
-        wait: WaitMode::Derived,
+        wait: WaitMode::Ack,
         allow_duplicates: false,
     };
-    let (opcode, _body) = round_trip(client, stream_id, RequestBody::Encode(req)).await;
-    assert_eq!(opcode, Opcode::EncodeResp.as_u16(), "encode should ack");
+    match call(client, stream_id, RequestBody::Encode(req)).await {
+        (_, ResponseBody::Encode(response)) => assert_eq!(
+            response.pending_stages,
+            [
+                StageKind::AutoEdge,
+                StageKind::TemporalEdge,
+                StageKind::Extractor
+            ],
+            "a space memory promises its derivation stages"
+        ),
+        (opcode, other) => panic!("ENCODE failed: opcode={opcode} {other:?}"),
+    }
 }
 
-/// Blocking GET against the admin listener with the test operator secret.
-/// Runs under `spawn_blocking` at the call site.
-fn http_get_authed(admin_addr: &str, path: &str) -> (u16, String) {
-    let mut stream = StdTcpStream::connect_timeout(
-        &admin_addr.parse().expect("admin addr"),
-        Duration::from_secs(5),
+/// Every entity name the caller's space lists, across every entity type.
+async fn entity_names(client: &mut TcpStream, stream_id: &mut u32) -> Vec<String> {
+    let types = match call(
+        client,
+        stream_id,
+        RequestBody::EntityTypeList(EntityTypeListRequest { act_as: None }),
     )
-    .expect("connect admin");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {admin_addr}\r\n\
-         Authorization: Bearer test-admin-token\r\n\
-         Connection: close\r\nAccept: */*\r\n\r\n",
-    );
-    stream.write_all(req.as_bytes()).unwrap();
-    stream.flush().unwrap();
-    let mut raw = Vec::with_capacity(1024);
-    stream.read_to_end(&mut raw).unwrap();
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("response delimiter");
-    let head = std::str::from_utf8(&raw[..split]).unwrap();
-    let status: u16 = head
-        .lines()
-        .next()
-        .unwrap()
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .parse()
-        .unwrap();
-    let body = String::from_utf8_lossy(&raw[split + 4..]).to_string();
-    (status, body)
+    .await
+    {
+        (_, ResponseBody::EntityTypeList(frame)) => frame.items,
+        (opcode, other) => panic!("ENTITY_TYPE_LIST failed: opcode={opcode} {other:?}"),
+    };
+    let mut names = Vec::new();
+    for entity_type in types {
+        let request = RequestBody::EntityList(EntityListRequest {
+            entity_type_id: entity_type.entity_type_id,
+            name_prefix: String::new(),
+            mention_count_min: 0,
+            include_tombstoned: false,
+            include_merged: false,
+            limit: 1000,
+            cursor: Vec::new(),
+            act_as: None,
+        });
+        match call(client, stream_id, request).await {
+            (_, ResponseBody::EntityList(frame)) => names.extend(
+                frame
+                    .items
+                    .into_iter()
+                    .filter_map(|item| item.entity.canonical_name),
+            ),
+            (opcode, other) => panic!("ENTITY_LIST failed: opcode={opcode} {other:?}"),
+        }
+    }
+    names
 }
 
 // ---------------------------------------------------------------------------
 // Tests.
 // ---------------------------------------------------------------------------
 
-/// End-to-end: an ENCODE runs the always-on pattern extractor, which files
-/// entity mentions that the apply path resolves — and each resolution now lands
-/// a per-mention audit row. Prove the whole derivation→log→query chain by
-/// reading the rows back through the admin `GET /v1/audit?by=resolution` route.
+/// End-to-end: an ENCODE into a space runs the always-on pattern extractor,
+/// which files entity mentions that the space derivation resolves into the
+/// space's own entities. Prove the whole encode -> extraction -> resolution
+/// chain by reading the resolved entity back through ENTITY_LIST.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn encode_extraction_emits_queryable_resolution_audit() {
-    let server = start(1).await;
+async fn encode_extraction_resolves_mentions_into_space_entities() {
+    let data_dir = tempfile::TempDir::new().expect("tmp");
+    let server = start_with_real_keystore(data_dir.path()).await;
     let mut client = TcpStream::connect(server.data_plane_addr)
         .await
         .expect("connect");
     complete_handshake(&mut client, &server.token).await;
-
-    // Proper nouns the model-free pattern tier lifts as entity mentions.
-    encode_and_wait(&mut client, 1, "A. Johnson works at Acme Corporation").await;
-
-    let admin_addr = server.admin_addr.to_string();
-    let (code, body) = tokio::task::spawn_blocking(move || {
-        http_get_authed(&admin_addr, "/v1/audit?by=resolution")
-    })
-    .await
-    .unwrap();
-
-    assert_eq!(code, 200, "body:\n{body}");
+    let mut stream_id = 1;
+    create_space(&mut client, &mut stream_id).await;
     assert!(
-        body.contains("\"kind\":\"resolution\""),
-        "resolution rows expected; body:\n{body}",
+        entity_names(&mut client, &mut stream_id).await.is_empty(),
+        "a new space lists no entity"
     );
-    // At least one proper-noun mention resolved into a durable, queryable
-    // derivation row.
-    assert!(
-        body.contains("\"resolved_entity\"") || body.contains("Acme") || body.contains("Johnson"),
-        "a resolved mention should appear; body:\n{body}",
-    );
+
+    // An initials-form proper noun the model-free pattern tier lifts as an
+    // entity mention.
+    encode(
+        &mut client,
+        &mut stream_id,
+        "A. Johnson works at Acme Corporation",
+    )
+    .await;
+
+    let started = Instant::now();
+    loop {
+        let names = entity_names(&mut client, &mut stream_id).await;
+        if names.iter().any(|name| name == "A. Johnson") {
+            break;
+        }
+        assert!(
+            started.elapsed() < POLL_DEADLINE,
+            "the mention never resolved into a space entity: {names:?}"
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
 
     server.stop().await;
 }

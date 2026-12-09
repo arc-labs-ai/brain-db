@@ -160,6 +160,8 @@ pub struct EntityListRequest {
     pub entity_type_id: u32,
     /// Empty = no filter.
     pub name_prefix: String,
+    /// Drop entities cited by fewer distinct memories than this; see
+    /// [`EntityView::mention_count`]. `0` = no filter.
     pub mention_count_min: u32,
     pub include_tombstoned: bool,
     pub include_merged: bool,
@@ -250,7 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn entity_get_response_roundtrips_with_resolved_from() {
+    fn entity_get_response_roundtrips_with_resolved_from_and_duplicate_candidates() {
         use crate::ops::entity::{EntityGetResponse, EntityView};
         let view = EntityView {
             entity_id: sample_uuid(1),
@@ -270,11 +272,13 @@ mod tests {
         resp_round_trip(ResponseBody::EntityGet(EntityGetResponse {
             entity: view.clone(),
             resolved_from: vec![sample_uuid(40), sample_uuid(41)],
+            duplicate_candidates: vec![sample_uuid(50), sample_uuid(51)],
         }));
         // Empty audit trail: direct hit on a live entity.
         resp_round_trip(ResponseBody::EntityGet(EntityGetResponse {
             entity: view,
             resolved_from: Vec::new(),
+            duplicate_candidates: Vec::new(),
         }));
     }
 }
@@ -300,6 +304,9 @@ pub struct EntityView {
     pub normalized_name: Option<String>,
     pub aliases: Vec<String>,
     pub attributes_blob: Vec<u8>,
+    /// How many distinct memories cite the entity, whatever the spelling or
+    /// subject. A forgotten memory does not count, and a direct entity write
+    /// cites no memory, so a named entity may report `0`. `0` when unnamed.
     pub mention_count: u32,
     /// The earliest and latest readable mention's `recorded_at`. `None` for
     /// an unnamed entity: the identity row records no time.
@@ -331,7 +338,17 @@ pub struct EntityGetResponse {
     /// For `A → B → C`, `ENTITY_GET(A)` returns `entity = C` and
     /// `resolved_from = [A, B]` — the two merges that were followed.
     pub resolved_from: Vec<WireUuid>,
+    /// Live entities of the caller's `(namespace, space)` that a merge
+    /// proposal pairs with `entity`, on either side: at most
+    /// `MAX_DUPLICATE_CANDIDATES`, distinct, never `entity` itself. A
+    /// non-empty list invites `ENTITY_MERGE`; a merge or tombstone of either
+    /// side removes the pair. Empty when no proposal names the entity.
+    pub duplicate_candidates: Vec<WireUuid>,
 }
+
+/// Most ids one `ENTITY_GET` reports in
+/// [`EntityGetResponse::duplicate_candidates`].
+pub const MAX_DUPLICATE_CANDIDATES: usize = 8;
 
 /// Reply to `ENTITY_UPDATE`. Carries the post-update view for the
 /// client's convenience (avoids a follow-up `ENTITY_GET`).
@@ -393,7 +410,7 @@ pub struct EntityResolveResponse {
     #[serde(with = "serde_bytes")]
     pub resolved_entity: WireUuid,
     /// Populated when outcome == Ambiguous; ranked by score.
-    #[serde(with = "crate::codec::cbor::vec_byte_array16")]
+    #[serde(with = "crate::cbor::vec_byte_array16")]
     pub candidate_ids: Vec<WireUuid>,
     /// `[0; 16]` unless an ambiguity audit was written.
     #[serde(with = "serde_bytes")]

@@ -39,8 +39,8 @@ use brain_core::{
 use brain_core::{EdgeKindRef, MemoryId, NodeRef, RelationId};
 use redb::{ReadableTable, WriteTransaction};
 
+use crate::evidence_reclaim::rescore_after_evidence_removal;
 use crate::relation::ops::{relation_tombstone, RelationOpError};
-use crate::statement::evidence::rescore_after_evidence_removal;
 use crate::statement::{
     add_to_predicate_index, flip_by_subject_to_current, rekey_predicate_index, StatementOpError,
 };
@@ -63,6 +63,11 @@ use crate::tables::statement::{
 /// confidence to `0.0`. The `ForgetCascadeWorker` uses this value and
 /// production never overrides it.
 pub const DEFAULT_CASCADE_CONFIDENCE_THRESHOLD: f32 = 0.2;
+
+/// How long a soft FORGET stays reversible. A restore inside this window
+/// brings the memory and its cascade back; slot reclamation and undo-row
+/// reaping start once it has passed.
+pub const FORGET_GRACE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
 
 /// Instructs the forward cascade to journal an undo record per mutated
 /// dependent row so the FORGET can be reversed within the grace window.
@@ -147,66 +152,165 @@ pub fn cascade_forget_to_statements(
             let (_, v) = entry?;
             let row = v.value();
             summary.scanned += 1;
-            if row.is_tombstoned() {
-                continue;
-            }
-            let inline_hit = row
-                .evidence_inline
-                .iter()
-                .any(|e| e.memory_id_bytes == memory_bytes);
-
-            let overflow_id = row.evidence_overflow_id_bytes.map(EvidenceOverflowId::from);
-
-            // The overflow row needs probing too — the inline list is
-            // empty when the row owns evidence-overflow form, so a
-            // pure inline check would silently miss those statements.
-            let (overflow_hit, overflow_entries) = if let Some(oid) = overflow_id {
-                load_overflow_entries(wtxn, row.scope(), oid)?
-                    .map(|entries| {
-                        let hit = entries.iter().any(|e| e.memory_id_bytes == memory_bytes);
-                        (hit, Some(entries))
-                    })
-                    .unwrap_or((false, None))
-            } else {
-                (false, None)
-            };
-
-            if !inline_hit && !overflow_hit {
-                continue;
-            }
-
-            // Build the surviving entries from whichever side holds
-            // the row's evidence. By construction these are mutually
-            // exclusive (see `metadata_from_statement`), so it's safe
-            // to source from inline OR overflow exclusively.
-            let source_entries: Vec<EvidenceEntryRow> = if let Some(over) = overflow_entries {
-                over
-            } else {
-                row.evidence_inline.clone()
-            };
-            // The entry the cascade is about to strip — captured so a soft
-            // FORGET can journal it for revert.
-            let dropped = source_entries
-                .iter()
-                .find(|e| e.memory_id_bytes == memory_bytes)
-                .cloned();
-            let remaining: Vec<EvidenceEntryRow> = source_entries
-                .into_iter()
-                .filter(|e| e.memory_id_bytes != memory_bytes)
-                .collect();
-
-            affected.push(AffectedStatement {
-                row,
-                remaining,
-                prior_overflow_id: overflow_id,
-                dropped,
-            });
-            if affected.len() >= batch_cap {
-                break;
+            if let Some(statement) = affected_statement(wtxn, row, memory_bytes)? {
+                affected.push(statement);
+                if affected.len() >= batch_cap {
+                    break;
+                }
             }
         }
     }
+    cascade_affected_statements(
+        wtxn,
+        affected,
+        memory_bytes,
+        confidence_threshold,
+        now_unix_nanos,
+        undo,
+        &mut summary,
+    )?;
+    Ok(summary)
+}
 
+/// Apply the cascade for `memory_id` to the live statements of `scope` that
+/// cite it, found through the evidence index rather than a table scan.
+///
+/// Every citing statement is handled: the work is proportional to the
+/// statements that cite the memory. `scanned` counts the index rows read.
+/// The outcomes per statement are those of [`cascade_forget_to_statements`].
+pub fn cascade_forget_to_cited_statements(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    memory_id: MemoryId,
+    confidence_threshold: f32,
+    now_unix_nanos: u64,
+    undo: Option<UndoWriteCtx>,
+) -> Result<CascadeSummary, StatementOpError> {
+    let mut summary = CascadeSummary::default();
+    let memory_bytes = memory_id.to_be_bytes();
+    let mut citing: Vec<[u8; 16]> = Vec::new();
+    {
+        let index = wtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE)?;
+        let lo = (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            memory_bytes,
+            [0u8; 16],
+        );
+        let hi = (
+            scope.namespace_id,
+            scope.space_id_bytes,
+            memory_bytes,
+            [0xFFu8; 16],
+        );
+        for entry in index.range(lo..=hi)? {
+            let (key, _) = entry?;
+            summary.scanned += 1;
+            citing.push(key.value().3);
+        }
+    }
+    let mut affected: Vec<AffectedStatement> = Vec::with_capacity(citing.len());
+    {
+        let table = wtxn.open_table(STATEMENTS_TABLE)?;
+        for statement_id in citing {
+            let Some(row) = table.get(&statement_id)?.map(|guard| guard.value()) else {
+                continue;
+            };
+            if row.scope() != scope {
+                continue;
+            }
+            if let Some(statement) = affected_statement(wtxn, row, memory_bytes)? {
+                affected.push(statement);
+            }
+        }
+    }
+    cascade_affected_statements(
+        wtxn,
+        affected,
+        memory_bytes,
+        confidence_threshold,
+        now_unix_nanos,
+        undo,
+        &mut summary,
+    )?;
+    Ok(summary)
+}
+
+/// The snapshot of one live statement that cites `memory_bytes`, or `None`
+/// when the statement is tombstoned or does not cite it.
+fn affected_statement(
+    wtxn: &WriteTransaction,
+    row: StatementMetadata,
+    memory_bytes: [u8; 16],
+) -> Result<Option<AffectedStatement>, StatementOpError> {
+    if row.is_tombstoned() {
+        return Ok(None);
+    }
+    let inline_hit = row
+        .evidence_inline
+        .iter()
+        .any(|e| e.memory_id_bytes == memory_bytes);
+
+    let overflow_id = row.evidence_overflow_id_bytes.map(EvidenceOverflowId::from);
+
+    // The overflow row needs probing too — the inline list is
+    // empty when the row owns evidence-overflow form, so a
+    // pure inline check would silently miss those statements.
+    let (overflow_hit, overflow_entries) = if let Some(oid) = overflow_id {
+        load_overflow_entries(wtxn, row.scope(), oid)?
+            .map(|entries| {
+                let hit = entries.iter().any(|e| e.memory_id_bytes == memory_bytes);
+                (hit, Some(entries))
+            })
+            .unwrap_or((false, None))
+    } else {
+        (false, None)
+    };
+
+    if !inline_hit && !overflow_hit {
+        return Ok(None);
+    }
+
+    // Build the surviving entries from whichever side holds
+    // the row's evidence. By construction these are mutually
+    // exclusive (see `metadata_from_statement`), so it's safe
+    // to source from inline OR overflow exclusively.
+    let source_entries: Vec<EvidenceEntryRow> = if let Some(over) = overflow_entries {
+        over
+    } else {
+        row.evidence_inline.clone()
+    };
+    // The entry the cascade is about to strip — captured so a soft
+    // FORGET can journal it for revert.
+    let dropped = source_entries
+        .iter()
+        .find(|e| e.memory_id_bytes == memory_bytes)
+        .cloned();
+    let remaining: Vec<EvidenceEntryRow> = source_entries
+        .into_iter()
+        .filter(|e| e.memory_id_bytes != memory_bytes)
+        .collect();
+
+    Ok(Some(AffectedStatement {
+        row,
+        remaining,
+        prior_overflow_id: overflow_id,
+        dropped,
+    }))
+}
+
+/// The mutate phase shared by both statement cascades: strip the forgotten
+/// entry, re-score, journal the undo record of a soft FORGET, and tombstone
+/// every statement whose evidence is gone.
+fn cascade_affected_statements(
+    wtxn: &WriteTransaction,
+    affected: Vec<AffectedStatement>,
+    memory_bytes: [u8; 16],
+    confidence_threshold: f32,
+    now_unix_nanos: u64,
+    undo: Option<UndoWriteCtx>,
+    summary: &mut CascadeSummary,
+) -> Result<(), StatementOpError> {
     // Statement and overflow write handles drop before deferred index re-keys
     // and tombstones reopen their tables in this transaction.
     let mut evidence_effects = Vec::new();
@@ -336,7 +440,7 @@ pub fn cascade_forget_to_statements(
         }
     }
 
-    Ok(summary)
+    Ok(())
 }
 
 /// Helper used by the snapshot phase. Pulls the overflow row's
@@ -556,6 +660,24 @@ pub fn cascade_forget_to_edges(
         }
     }
 
+    let relations = cascade_forget_to_relations(wtxn, scope, memory_id, now_unix_nanos, undo)?;
+    summary.relations_tombstoned = relations.relations_tombstoned;
+    summary.relations_evidence_dropped = relations.relations_evidence_dropped;
+    Ok(summary)
+}
+
+/// The typed-relation half of [`cascade_forget_to_edges`]: every relation of
+/// `scope` that cites `memory_id` through `RELATION_BY_EVIDENCE_TABLE` loses
+/// that evidence, and a relation left with none is tombstoned. Substrate and
+/// mention edges are untouched; `substrate_unlinked` is always zero.
+pub fn cascade_forget_to_relations(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    memory_id: MemoryId,
+    now_unix_nanos: u64,
+    undo: Option<UndoWriteCtx>,
+) -> Result<EdgeCascadeSummary, EdgeCascadeError> {
+    let mut summary = EdgeCascadeSummary::default();
     // Snapshot phase: typed relations citing this memory.
     let mut relation_ids: Vec<RelationId> = Vec::new();
     {

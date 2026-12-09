@@ -60,9 +60,8 @@ use brain_workers::wal_retention::{
 };
 use redb::ReadableTable;
 
-use crate::shard::snapshot_manifest::{
-    blake3_hex, parse_snapshot_id, staging_dir, FileDigest, SnapshotManifest, MANIFEST_FILE,
-};
+use crate::shard::snapshot_bundle::{parse_snapshot_id, staging_dir, NewSnapshotManifest};
+use crate::shard::snapshot_manifest::{blake3_hex, FileDigest, SnapshotManifest, MANIFEST_FILE};
 
 // ---------------------------------------------------------------------------
 // EntityVectorIndex — expose the per-shard entity HNSW to the resolver's
@@ -73,12 +72,12 @@ use crate::shard::snapshot_manifest::{
 /// [`brain_index::EntityVectorIndex`] the resolve handler holds. Reads under a
 /// short lock and returns an empty result on a wrong-width query or an empty
 /// index, matching the resolver's "no in-band hit ⇒ create fallback" contract.
-pub(crate) struct ShardEntityVectorIndex {
+pub struct ShardEntityVectorIndex {
     index: std::sync::Arc<parking_lot::RwLock<brain_index::entity_hnsw::EntityHnswIndex>>,
 }
 
 impl ShardEntityVectorIndex {
-    pub(crate) fn new(
+    pub fn new(
         index: std::sync::Arc<parking_lot::RwLock<brain_index::entity_hnsw::EntityHnswIndex>>,
     ) -> Self {
         Self { index }
@@ -142,14 +141,14 @@ impl brain_index::EntityVectorIndex for ShardEntityVectorIndex {
 /// concurrent writer on the shard can't tear an enumeration. One bounded
 /// segment-offset index is local to that scan. Cache churn or index overflow
 /// retains the exact point-read fallback and its O(rows * frames) worst case.
-pub(crate) struct RedbRebuildSource<const D: usize> {
+pub struct RedbRebuildSource<const D: usize> {
     stores: brain_planner::executor::context::NamespaceStores,
     shard_root: PathBuf,
     read_index_budget_bytes: usize,
 }
 
 impl<const D: usize> RedbRebuildSource<D> {
-    pub(crate) fn new(
+    pub fn new(
         stores: brain_planner::executor::context::NamespaceStores,
         shard_root: PathBuf,
     ) -> Self {
@@ -268,10 +267,10 @@ impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
 ///
 /// It takes the shared arena handle and drops it, so the shard's wiring is
 /// unchanged and nothing holds a borrow across an `.await`.
-pub(crate) struct ArenaSpaceVectorSource;
+pub struct ArenaSpaceVectorSource;
 
 impl ArenaSpaceVectorSource {
-    pub(crate) fn new(_arena: Rc<RefCell<ArenaFile>>) -> Self {
+    pub fn new(_arena: Rc<RefCell<ArenaFile>>) -> Self {
         Self
     }
 }
@@ -305,14 +304,14 @@ impl SpaceVectorSource for ArenaSpaceVectorSource {
 /// segment). `delete_segment` is `std::fs::remove_file` — the worker
 /// is expected to call it only with segment ids strictly below the
 /// active segment.
-pub(crate) struct WalDirRetentionSource {
+pub struct WalDirRetentionSource {
     wal_dir: PathBuf,
     shard_uuid: [u8; 16],
     metadata: SharedMetadataDb,
 }
 
 impl WalDirRetentionSource {
-    pub(crate) fn new(wal_dir: PathBuf, shard_uuid: [u8; 16], metadata: SharedMetadataDb) -> Self {
+    pub fn new(wal_dir: PathBuf, shard_uuid: [u8; 16], metadata: SharedMetadataDb) -> Self {
         Self {
             wal_dir,
             shard_uuid,
@@ -459,7 +458,7 @@ fn list_retention_segments(
 /// reactor, and the checkpoint sequence holds the reactor from the msync
 /// through the `durable_lsn` sample without awaiting, so the bytes msynced
 /// cover every write the sampled `durable_lsn` admits.
-pub(crate) struct ShardSnapshotSource {
+pub struct ShardSnapshotSource {
     shard_uuid: [u8; 16],
     snapshots_root: PathBuf,
     arena_path: PathBuf,
@@ -501,7 +500,7 @@ const SNAPSHOT_ID_HIGH_WATER_FILE: &str = "snapshot-id-high-water";
 
 impl ShardSnapshotSource {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub fn new(
         shard_uuid: [u8; 16],
         snapshots_root: PathBuf,
         arena_path: PathBuf,
@@ -726,14 +725,13 @@ fn publish_snapshot_bundle(
     staging.publish(final_dir).map_err(|e| {
         SnapshotSourceError::Failed(format!("publish snapshot {}: {e}", final_dir.display()))
     })?;
-    if let Err(error) = sync_root(snapshots_root) {
-        tracing::warn!(
-            snapshot_id = snap_id.0,
-            %error,
-            "published snapshot root sync failed"
-        );
-    }
-    Ok(())
+    sync_root(snapshots_root).map_err(|e| {
+        SnapshotSourceError::Failed(format!(
+            "sync snapshots root {} after publishing snapshot {}: {e}",
+            snapshots_root.display(),
+            snap_id.0
+        ))
+    })
 }
 
 fn now_unix_nanos() -> u64 {
@@ -1125,7 +1123,7 @@ impl SnapshotSource for ShardSnapshotSource {
 /// reported back is the shard's redb-committed frontier — the highest WAL record
 /// whose state a restart finds in metadata without replay — so retention never
 /// retires a segment holding a record redb has not committed.
-pub(crate) struct ShardCheckpointBarrier {
+pub struct ShardCheckpointBarrier {
     snapshot: Rc<dyn SnapshotSource>,
     redb_committed_watermark: RedbCommittedWatermark,
 }
@@ -1146,7 +1144,7 @@ impl brain_storage::wal::CheckpointBarrier for ShardCheckpointBarrier {
 /// A shard installs exactly one barrier for the whole log, over the same
 /// snapshot source its snapshot worker drives, so one shared log shrinks on a
 /// single LSN rather than on whichever namespace checkpointed last.
-pub(crate) fn install_wal_checkpoint_barrier(
+pub fn install_wal_checkpoint_barrier(
     wal: &Wal,
     snapshot: Rc<dyn SnapshotSource>,
     redb_committed_watermark: RedbCommittedWatermark,
@@ -1737,7 +1735,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_publish_succeeds_when_root_sync_fails_after_rename() {
+    fn snapshot_publish_fails_when_root_sync_fails_after_rename() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
         let snap_id = SnapshotId(1);
@@ -1755,13 +1753,20 @@ mod tests {
         let manifest = SnapshotManifest::new(1, snap_id.0, hex_lower(&[0; 16]), 1, files, false);
         let manifest_path = final_dir.join(MANIFEST_FILE);
 
-        publish_snapshot_bundle(staging, &manifest, &final_dir, root, snap_id, |path| {
+        let err = publish_snapshot_bundle(staging, &manifest, &final_dir, root, snap_id, |path| {
             assert_eq!(path, root);
             assert!(manifest_path.is_file());
             Err(std::io::Error::other("injected"))
         })
-        .expect("published snapshot remains selectable");
+        .expect_err("unsynced snapshot root is not a confirmed publish");
 
+        match err {
+            SnapshotSourceError::Failed(msg) => {
+                assert!(msg.contains(&root.display().to_string()), "{msg}");
+                assert!(msg.contains("injected"), "{msg}");
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
         assert!(manifest_path.is_file());
         assert!(std::fs::read_dir(root).unwrap().all(|entry| {
             let name = entry.unwrap().file_name();

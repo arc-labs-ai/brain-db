@@ -190,14 +190,20 @@ impl ClientPool {
     ) -> Option<Arc<dyn LlmClient>> {
         let http = self.transport(dialect, base_url);
         let client: Arc<dyn LlmClient> = match dialect {
-            Provider::OpenAi => Arc::new(
-                crate::providers::OpenAIClient::over(http, model, api_key, base_url)?
-                    .with_tenant_gate(self.gate(scope)),
-            ),
-            Provider::Anthropic => Arc::new(
-                crate::providers::AnthropicClient::over(http, model, api_key, base_url)?
-                    .with_tenant_gate(self.gate(scope)),
-            ),
+            Provider::OpenAi => Arc::new(crate::providers::OpenAIClient::over(
+                http,
+                self.gate(scope),
+                model,
+                api_key,
+                base_url,
+            )?),
+            Provider::Anthropic => Arc::new(crate::providers::AnthropicClient::over(
+                http,
+                self.gate(scope),
+                model,
+                api_key,
+                base_url,
+            )?),
             Provider::Unknown => return None,
         };
         Some(client)

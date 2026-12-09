@@ -21,7 +21,6 @@ use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
-#[cfg(feature = "wal-crash-test-hooks")]
 use brain_protocol::envelope::error::ErrorResponse;
 use brain_protocol::envelope::request::{
     EncodeRequest, MemoryInspectRequest, RecallRequest, RequestBody, SpaceCreateRequest,
@@ -38,6 +37,7 @@ use tokio::time::{sleep, Instant};
 use brain_server::config;
 use redb::ReadableTable;
 
+mod support_derived;
 mod support_harness;
 
 #[cfg(feature = "wal-crash-test-hooks")]
@@ -49,6 +49,44 @@ use support_harness::start_with_real_keystore;
 use support_harness::start_with_real_keystore_paused_after_sync;
 
 const FLAG_EOS: u8 = 1 << 7;
+
+/// Stops `server` once the link worker has settled every memory written to
+/// `spaces`. A server booted afterwards over `data_dir` finds no link work:
+/// it opens no generation and syncs no record before the test's own requests.
+#[cfg(feature = "wal-crash-test-hooks")]
+async fn stop_with_links_settled(
+    server: support_harness::Server,
+    data_dir: &std::path::Path,
+    spaces: &[[u8; 16]],
+) {
+    let scratch = tempfile::tempdir().expect("scratch for store copies");
+    for space in spaces {
+        support_derived::wait_hint_cleared(
+            data_dir,
+            "test",
+            *space,
+            brain_metadata::SpaceWork::Links,
+            scratch.path(),
+        )
+        .await;
+    }
+    server.stop().await;
+}
+
+/// [`start_with_real_keystore`] on a shard that derives no `SimilarTo` or
+/// `FollowedBy` edge, so every memory edge in a space is one a caller linked.
+#[cfg(feature = "wal-crash-test-hooks")]
+async fn start_with_caller_edges_only(data_dir: &std::path::Path) -> support_harness::Server {
+    support_harness::start_with_real_keystore_from_config(
+        data_dir,
+        support_harness::stub_dispatcher(),
+        |cfg| {
+            cfg.workers.auto_edge.enabled = false;
+            cfg.workers.temporal_edge.enabled = false;
+        },
+    )
+    .await
+}
 
 // ---------------------------------------------------------------------------
 // Wire helpers
@@ -566,7 +604,7 @@ async fn native_txn_precommitted_targets() {
     seed_test_namespace(data_dir.path());
     let target_space = [0xD1; 16];
     let sibling_space = [0xD2; 16];
-    let server = start_with_real_keystore(data_dir.path()).await;
+    let server = start_with_caller_edges_only(data_dir.path()).await;
     let mut target = TcpStream::connect(server.data_plane_addr)
         .await
         .expect("connect precommitted target");
@@ -611,7 +649,7 @@ async fn native_txn_precommitted_targets() {
         sibling_space,
     );
 
-    let server = start_with_real_keystore(data_dir.path()).await;
+    let server = start_with_caller_edges_only(data_dir.path()).await;
     let mut target = TcpStream::connect(server.data_plane_addr)
         .await
         .expect("reconnect precommitted target after copied sibling rows");
@@ -1088,7 +1126,6 @@ fn preview_requests(
     ]
 }
 
-#[cfg(feature = "wal-crash-test-hooks")]
 fn preview_error(response: (u16, ResponseBody), code: ErrorCodeWire) -> ErrorResponse {
     let (opcode, body) = response;
     assert_eq!(opcode, Opcode::Error.as_u16(), "{body:?}");
@@ -1111,7 +1148,7 @@ async fn assert_generation_preview_refusal(fault: PreviewGenerationFault) {
     let source = encode(&mut client, 3, "generation refusal source").await;
     let target = encode(&mut client, 5, "generation refusal target").await;
     drop(client);
-    server.stop().await;
+    stop_with_links_settled(server, root, &[space]).await;
 
     let (records, _) = generation_records_paths(root, space, space);
     let namespace = test_namespace_paths(root);
@@ -1631,6 +1668,15 @@ fn generation_data_snapshot(
 /// Recall the caller's own memories; returns the `memory_id`s in the result
 /// set. Scope is always the caller's own space — there is no client filter.
 async fn recall_ids(client: &mut TcpStream, stream_id: u32, cue: &str) -> Vec<u128> {
+    recall_ids_with_txn(client, stream_id, cue, None).await
+}
+
+async fn recall_ids_with_txn(
+    client: &mut TcpStream,
+    stream_id: u32,
+    cue: &str,
+    txn_id: Option<[u8; 16]>,
+) -> Vec<u128> {
     let req = RecallRequest {
         scope: Default::default(),
         trace: false,
@@ -1647,7 +1693,7 @@ async fn recall_ids(client: &mut TcpStream, stream_id: u32, cue: &str) -> Vec<u1
         include_graph: false,
         include_text: false,
         request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
-        txn_id: None,
+        txn_id,
         act_as: None,
         // No shape declared and no cell addressed: the answer is PASSAGES,
         // which is the honest shape for a question the engine was not given an
@@ -1669,6 +1715,374 @@ async fn recall_ids(client: &mut TcpStream, stream_id: u32, cue: &str) -> Vec<u1
         }
         other => panic!("expected RecallResp, got {other:?}"),
     }
+}
+
+struct TxnRecallFixture {
+    _data_dir: tempfile::TempDir,
+    server: Option<support_harness::Server>,
+    client: TcpStream,
+    foreign: TcpStream,
+    sibling: TcpStream,
+    first: [u8; 16],
+    space: [u8; 16],
+    second: [u8; 16],
+    cue: &'static str,
+}
+
+impl TxnRecallFixture {
+    async fn start() -> Self {
+        let data_dir = tempfile::tempdir().expect("isolated txn recall directory");
+        seed_test_namespace(data_dir.path());
+        let space = [0xB1u8; 16];
+        let sibling_space = [0xB2u8; 16];
+        let server = start_with_real_keystore(data_dir.path()).await;
+        let token = server.mint("test", space, brain_metadata::api_keys::bits::FULL);
+        let sibling_token =
+            server.mint("test", sibling_space, brain_metadata::api_keys::bits::FULL);
+        let mut client = TcpStream::connect(server.data_plane_addr)
+            .await
+            .expect("connect client");
+        let mut foreign = TcpStream::connect(server.data_plane_addr)
+            .await
+            .expect("connect foreign client");
+        let mut sibling = TcpStream::connect(server.data_plane_addr)
+            .await
+            .expect("connect sibling");
+        handshake_as(&mut client, &token).await;
+        handshake_as(&mut foreign, &token).await;
+        handshake_as(&mut sibling, &sibling_token).await;
+        create_space(&mut client, 1).await;
+        create_space(&mut sibling, 1).await;
+        Self {
+            _data_dir: data_dir,
+            server: Some(server),
+            client,
+            foreign,
+            sibling,
+            first: [0xB3; 16],
+            space,
+            second: [0xB4; 16],
+            cue: "buffered transaction recall marker",
+        }
+    }
+
+    async fn begin(client: &mut TcpStream, stream_id: u32, txn_id: [u8; 16]) {
+        let response = round_trip(
+            client,
+            stream_id,
+            RequestBody::TxnBegin(TxnBeginRequest {
+                txn_id,
+                timeout_seconds: 30,
+                act_as: None,
+            }),
+        )
+        .await;
+        assert_eq!(
+            response.0,
+            Opcode::TxnBeginResp.as_u16(),
+            "{:?}",
+            response.1
+        );
+    }
+
+    async fn abort(client: &mut TcpStream, stream_id: u32, txn_id: [u8; 16]) {
+        let response = round_trip(
+            client,
+            stream_id,
+            RequestBody::TxnAbort(TxnAbortRequest { txn_id }),
+        )
+        .await;
+        assert_eq!(
+            response.0,
+            Opcode::TxnAbortResp.as_u16(),
+            "{:?}",
+            response.1
+        );
+    }
+
+    async fn finish(mut self) {
+        self.server.take().expect("server is running").stop().await;
+    }
+}
+
+async fn txn_recall_response(
+    client: &mut TcpStream,
+    stream_id: u32,
+    cue: &str,
+    txn_id: Option<[u8; 16]>,
+) -> (u16, ResponseBody) {
+    round_trip(
+        client,
+        stream_id,
+        RequestBody::Recall(RecallRequest {
+            txn_id,
+            ..recall_request_for_test(cue)
+        }),
+    )
+    .await
+}
+
+fn recall_memory_ids(response: (u16, ResponseBody)) -> Vec<u128> {
+    assert_eq!(response.0, Opcode::RecallResp.as_u16(), "{:?}", response.1);
+    let ResponseBody::Recall(result) = response.1 else {
+        panic!("expected RECALL response")
+    };
+    result
+        .memories
+        .iter()
+        .map(|memory| memory.memory_id)
+        .collect()
+}
+
+fn recall_request_for_test(cue: &str) -> RecallRequest {
+    RecallRequest {
+        scope: Default::default(),
+        trace: false,
+        cue_text: cue.into(),
+        subject_name: String::new(),
+        max_results: 50,
+        confidence_threshold: 0.0,
+        session_filter: None,
+        age_bound_unix_nanos: None,
+        as_of_record_time_unix_nanos: None,
+        kind_filter: None,
+        salience_floor: 0.0,
+        include_edges: false,
+        include_graph: false,
+        include_text: false,
+        request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
+        txn_id: None,
+        act_as: None,
+        want: None,
+        resolved_cell: None,
+        claims_cursor: Vec::new(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn txn_recall_sees_buffered_writes() {
+    let mut fixture = TxnRecallFixture::start().await;
+    TxnRecallFixture::begin(&mut fixture.client, 3, fixture.first).await;
+    let (memory_id, _) = encode_in_transaction(
+        &mut fixture.client,
+        5,
+        fixture.cue,
+        [0xB5; 16],
+        fixture.first,
+    )
+    .await;
+    let pending =
+        txn_recall_response(&mut fixture.client, 7, fixture.cue, Some(fixture.first)).await;
+    assert_eq!(pending.0, Opcode::RecallResp.as_u16(), "{:?}", pending.1);
+    let ResponseBody::Recall(result) = pending.1 else {
+        panic!("expected RECALL response")
+    };
+    let memory = result
+        .memories
+        .iter()
+        .find(|memory| memory.memory_id == memory_id)
+        .expect("pending encode is recalled");
+    assert_eq!(memory.space_id, fixture.space);
+    assert_eq!(
+        memory.kind,
+        brain_protocol::shared::primitives::MemoryKindWire::Episodic
+    );
+    assert_eq!(memory.lsn, 0);
+    assert_eq!(memory.access_count, 0);
+    assert_eq!(memory.edges_out_count, 0);
+    assert_eq!(memory.edges_in_count, 0);
+    assert!(!recall_memory_ids(
+        txn_recall_response(&mut fixture.client, 9, fixture.cue, None).await
+    )
+    .contains(&memory_id));
+    TxnRecallFixture::abort(&mut fixture.client, 11, fixture.first).await;
+    fixture.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn txn_recall_never_sees_other_txn_or_space() {
+    let mut fixture = TxnRecallFixture::start().await;
+    TxnRecallFixture::begin(&mut fixture.client, 3, fixture.first).await;
+    TxnRecallFixture::begin(&mut fixture.client, 5, fixture.second).await;
+    let (memory_id, _) = encode_in_transaction(
+        &mut fixture.client,
+        7,
+        fixture.cue,
+        [0xB5; 16],
+        fixture.first,
+    )
+    .await;
+    assert!(!recall_memory_ids(
+        txn_recall_response(&mut fixture.client, 9, fixture.cue, Some(fixture.second)).await
+    )
+    .contains(&memory_id));
+    let foreign =
+        txn_recall_response(&mut fixture.foreign, 3, fixture.cue, Some(fixture.first)).await;
+    preview_error(foreign, ErrorCodeWire::TxnNotFound);
+    assert!(recall_memory_ids(
+        txn_recall_response(&mut fixture.foreign, 5, fixture.cue, None).await
+    )
+    .is_empty());
+    let sibling =
+        txn_recall_response(&mut fixture.sibling, 3, fixture.cue, Some(fixture.first)).await;
+    preview_error(sibling, ErrorCodeWire::TxnNotFound);
+    assert!(recall_memory_ids(
+        txn_recall_response(&mut fixture.sibling, 5, fixture.cue, None).await
+    )
+    .is_empty());
+    fixture.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn txn_recall_after_abort_sees_nothing() {
+    let mut fixture = TxnRecallFixture::start().await;
+    TxnRecallFixture::begin(&mut fixture.client, 3, fixture.first).await;
+    let (memory_id, _) = encode_in_transaction(
+        &mut fixture.client,
+        5,
+        fixture.cue,
+        [0xB5; 16],
+        fixture.first,
+    )
+    .await;
+    TxnRecallFixture::abort(&mut fixture.client, 7, fixture.first).await;
+    assert!(!recall_memory_ids(
+        txn_recall_response(&mut fixture.client, 9, fixture.cue, None).await
+    )
+    .contains(&memory_id));
+    preview_error(
+        txn_recall_response(&mut fixture.client, 11, fixture.cue, Some(fixture.first)).await,
+        ErrorCodeWire::TransactionTimeout,
+    );
+    assert!(recall_memory_ids(
+        txn_recall_response(&mut fixture.client, 13, fixture.cue, None).await
+    )
+    .is_empty());
+    fixture.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn txn_recall_rejects_bad_txn_id() {
+    let mut fixture = TxnRecallFixture::start().await;
+    preview_error(
+        txn_recall_response(&mut fixture.client, 3, fixture.cue, Some([0xBF; 16])).await,
+        ErrorCodeWire::TxnNotFound,
+    );
+    assert!(recall_memory_ids(
+        txn_recall_response(&mut fixture.client, 5, fixture.cue, None).await
+    )
+    .is_empty());
+    fixture.finish().await;
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn txn_recall_write_still_refused_while_pending_child() {
+    use tracing::Instrument as _;
+
+    let Some(data_dir) = std::env::var_os(TXN_PENDING_RECALL_CHILD_DATA_ENV) else {
+        return;
+    };
+    let data_dir = std::path::PathBuf::from(data_dir);
+    let space = [0xCD; 16];
+    let marker = data_dir.join("post-sync-transaction.marker");
+    let server = start_with_real_keystore_paused_after_sync(&data_dir, &marker).await;
+    let token = server.mint("test", space, brain_metadata::api_keys::bits::FULL);
+    let mut a = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect txn owner");
+    let mut b = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect writer peer");
+    handshake_as(&mut a, &token).await;
+    handshake_as(&mut b, &token).await;
+    create_space(&mut a, 1).await;
+    let txn_id = [0xCE; 16];
+    let (opcode, response) = round_trip(
+        &mut a,
+        3,
+        RequestBody::TxnBegin(TxnBeginRequest {
+            txn_id,
+            timeout_seconds: 30,
+            act_as: None,
+        }),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::TxnBeginResp.as_u16());
+    assert!(matches!(response, ResponseBody::TxnBegin(_)));
+    encode_in_transaction(&mut a, 5, "pending transaction encode", [0xCF; 16], txn_id).await;
+    let _commit = tokio::spawn(
+        async move {
+            round_trip(
+                &mut a,
+                7,
+                RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
+            )
+            .await
+        }
+        .instrument(tracing::Span::current()),
+    );
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    while !marker.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for pending transaction marker"
+        );
+        sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let (opcode, response) = round_trip(
+        &mut b,
+        1,
+        encode_request("write during pending", [0xD0; 16]),
+    )
+    .await;
+    assert_eq!(opcode, Opcode::Error.as_u16());
+    let ResponseBody::Error(error) = response else {
+        panic!("expected pending owner refusal")
+    };
+    assert_eq!(error.code, ErrorCodeWire::Overloaded as u16);
+    println!("pending transaction write refusal verified");
+    std::process::exit(0);
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn txn_recall_write_still_refused_while_pending() {
+    let data_dir = tempfile::tempdir().expect("isolated pending transaction directory");
+    seed_test_namespace(data_dir.path());
+    let child_exe = std::env::current_exe().expect("integration test executable");
+    let mut child = KillOnDrop(
+        std::process::Command::new(child_exe)
+            .arg("--exact")
+            .arg("txn_recall_write_still_refused_while_pending_child")
+            .arg("--nocapture")
+            .env(TXN_PENDING_RECALL_CHILD_DATA_ENV, data_dir.path())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("start pending transaction child"),
+    );
+    let deadline = Instant::now() + std::time::Duration::from_secs(45);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().expect("poll pending transaction child") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for pending transaction child"
+        );
+        sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert!(
+        status.success(),
+        "pending transaction child exited with {status}"
+    );
+    let mut output = String::new();
+    let mut stdout = child.0.stdout.take().expect("child stdout is captured");
+    std::io::Read::read_to_string(&mut stdout, &mut output).expect("read child output");
+    assert!(
+        output.contains("pending transaction write refusal verified"),
+        "{output}"
+    );
 }
 
 async fn inspect(client: &mut TcpStream, stream_id: u32, memory_id: u128) -> ResponseBody {
@@ -1773,24 +2187,6 @@ async fn assert_healthy_custody_restart(root: &std::path::Path) {
         ([0x72; 16], "the river crosses the southern meadow"),
     ];
     let server = start_with_real_keystore(root).await;
-    let mut client = connect_custody_scope(&server, scopes[0].0).await;
-    let (opcode, body) = round_trip(
-        &mut client,
-        1,
-        RequestBody::EntityCreate(brain_protocol::EntityCreateRequest {
-            entity_type_id: 1,
-            canonical_name: "Priya Raman".into(),
-            aliases: Vec::new(),
-            attributes_blob: Vec::new(),
-            session_id: 0,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
-            act_as: None,
-        }),
-    )
-    .await;
-    assert_eq!(opcode, Opcode::EntityCreateResp.as_u16(), "{body:?}");
-    drop(client);
-
     let mut ids = Vec::with_capacity(scopes.len());
     for (space, text) in scopes {
         let mut client = connect_custody_scope(&server, space).await;
@@ -2158,6 +2554,9 @@ const SIBLING_REQUEST_ID: [u8; 16] = [0x88; 16];
 const CRASH_TXN_CHILD_DATA_ENV: &str = "BRAIN_NATIVE_TXN_CRASH_CHILD_DATA";
 
 #[cfg(feature = "wal-crash-test-hooks")]
+const TXN_PENDING_RECALL_CHILD_DATA_ENV: &str = "BRAIN_TXN_PENDING_RECALL_CHILD_DATA";
+
+#[cfg(feature = "wal-crash-test-hooks")]
 const CRASH_FORGET_ONLY_CHILD_DATA_ENV: &str = "BRAIN_NATIVE_FORGET_ONLY_CRASH_CHILD_DATA";
 
 #[cfg(feature = "wal-crash-test-hooks")]
@@ -2291,7 +2690,7 @@ async fn native_encode_restart_child() {
     let (sibling_id, sibling_lsn) =
         encode_with_request_id(&mut b, 1, SIBLING_TEXT, SIBLING_REQUEST_ID).await;
     assert!(sibling_id > 0 && sibling_lsn > 0);
-    initial.stop().await;
+    stop_with_links_settled(initial, &data_dir, &[space_a, space_b]).await;
 
     let marker = data_dir.join("post-sync.marker");
     let server = start_with_real_keystore_paused_after_sync(&data_dir, &marker).await;
@@ -2685,7 +3084,7 @@ async fn native_txn_restart_child() {
     let data_dir = std::path::PathBuf::from(data_dir);
     let space_a = [0xACu8; 16];
     let space_b = [0xBCu8; 16];
-    let initial = start_with_real_keystore(&data_dir).await;
+    let initial = start_with_caller_edges_only(&data_dir).await;
     let mut a = TcpStream::connect(initial.data_plane_addr)
         .await
         .expect("connect transaction target");
@@ -2720,7 +3119,7 @@ async fn native_txn_restart_child() {
         CRASH_TXN_SIBLING_REQUEST_ID,
     )
     .await;
-    initial.stop().await;
+    stop_with_links_settled(initial, &data_dir, &[space_a, space_b]).await;
     TransactionCrashBaseline::write(
         &data_dir,
         space_b,
@@ -3139,7 +3538,7 @@ async fn native_txn_forget_only_restart_child() {
         CRASH_FORGET_ONLY_SIBLING_REQUEST_ID,
     )
     .await;
-    initial.stop().await;
+    stop_with_links_settled(initial, &data_dir, &[space_a, space_b]).await;
     TransactionCrashBaseline::write(
         &data_dir,
         space_b,
@@ -3418,4 +3817,394 @@ async fn native_txn_forget_only_restart() {
             .is_empty(),
         "the rejected LINK remains absent after the second restart"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Claim RECALL over the native request
+// ---------------------------------------------------------------------------
+
+use brain_protocol::{
+    AnswerShapeWire, EmptyReasonWire, EvidenceRefWire, ResolvedCell, ShapeDispositionWire,
+    StatementCreateRequest, StatementKindWire, StatementObjectWire, StatementValueWire, WantWire,
+};
+
+const CLAIM_PREDICATE: &str = "facts:likes";
+/// The built-in Person entity type.
+const PERSON: u32 = 1;
+
+/// A connection to a freshly created space, and the claim subject created in it.
+async fn claim_client(server: &support_harness::Server, space: [u8; 16]) -> (TcpStream, [u8; 16]) {
+    let token = server.mint("test", space, brain_metadata::api_keys::bits::FULL);
+    let mut client = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect claim client");
+    handshake_as(&mut client, &token).await;
+    create_space(&mut client, 1).await;
+    let request = RequestBody::EntityCreate(brain_protocol::EntityCreateRequest {
+        entity_type_id: PERSON,
+        canonical_name: "priya".into(),
+        aliases: Vec::new(),
+        attributes_blob: Vec::new(),
+        session_id: 0,
+        request_id: *uuid::Uuid::now_v7().as_bytes(),
+        act_as: None,
+    });
+    let subject = match round_trip(&mut client, 101, request).await {
+        (opcode, ResponseBody::EntityCreate(created))
+            if opcode == Opcode::EntityCreateResp.as_u16() =>
+        {
+            created.entity_id
+        }
+        (opcode, body) => panic!("ENTITY_CREATE failed: opcode={opcode} body={body:?}"),
+    };
+    (client, subject)
+}
+
+/// Writes one claim in the cell `subject`/`CLAIM_PREDICATE` and returns its statement id.
+async fn write_claim(
+    client: &mut TcpStream,
+    stream_id: u32,
+    subject: [u8; 16],
+    object: &str,
+    evidence: u128,
+) -> [u8; 16] {
+    let request = StatementCreateRequest {
+        kind: StatementKindWire::Fact,
+        subject,
+        predicate: CLAIM_PREDICATE.into(),
+        object: StatementObjectWire::Value(StatementValueWire::Text(object.into())),
+        confidence: 0.8,
+        evidence: EvidenceRefWire::Inline(vec![
+            brain_core::MemoryId::from_raw(evidence).to_be_bytes()
+        ]),
+        extractor_id: 0,
+        valid_from_unix_nanos: 0,
+        valid_to_unix_nanos: 0,
+        event_at_unix_nanos: 0,
+        schema_version: 0,
+        session_id: 0,
+        request_id: *uuid::Uuid::now_v7().as_bytes(),
+        act_as: None,
+    };
+    let (opcode, body) = round_trip(client, stream_id, RequestBody::StatementCreate(request)).await;
+    match body {
+        ResponseBody::StatementCreate(created)
+            if opcode == Opcode::StatementCreateResp.as_u16() =>
+        {
+            created.statement_id
+        }
+        other => panic!("claim write failed: opcode={opcode} body={other:?}"),
+    }
+}
+
+fn claim_recall_request(
+    subject: [u8; 16],
+    cue: &str,
+    want: Option<WantWire>,
+    predicate: &str,
+    cursor: Vec<u8>,
+    max_results: u32,
+) -> RecallRequest {
+    RecallRequest {
+        trace: true,
+        max_results,
+        want,
+        resolved_cell: Some(ResolvedCell {
+            subject,
+            predicate: predicate.into(),
+        }),
+        claims_cursor: cursor,
+        ..recall_request_for_test(cue)
+    }
+}
+
+async fn claim_recall(
+    client: &mut TcpStream,
+    stream_id: u32,
+    request: RecallRequest,
+) -> brain_protocol::envelope::response::RecallResponseFrame {
+    let (opcode, body) = round_trip(client, stream_id, RequestBody::Recall(request)).await;
+    assert_eq!(opcode, Opcode::RecallResp.as_u16(), "{body:?}");
+    let ResponseBody::Recall(frame) = body else {
+        panic!("expected RECALL response, got {body:?}");
+    };
+    frame
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recall_claims_over_native_request() {
+    let data_dir = tempfile::tempdir().expect("isolated claim recall directory");
+    seed_test_namespace(data_dir.path());
+    let server = start_with_real_keystore(data_dir.path()).await;
+    let (mut client, subject) = claim_client(&server, [0xC1; 16]).await;
+    let tea = encode(&mut client, 3, "the user drinks tea every morning").await;
+    let coffee = encode(&mut client, 5, "the user drinks coffee every evening").await;
+    let tea_claim = write_claim(&mut client, 7, subject, "tea", tea).await;
+    let coffee_claim = write_claim(&mut client, 9, subject, "coffee", coffee).await;
+
+    let frame = claim_recall(
+        &mut client,
+        11,
+        claim_recall_request(
+            subject,
+            "tea",
+            Some(WantWire::Set),
+            CLAIM_PREDICATE,
+            Vec::new(),
+            50,
+        ),
+    )
+    .await;
+    assert_eq!(frame.shape, AnswerShapeWire::Set);
+    assert_eq!(frame.shape_disposition, ShapeDispositionWire::Honoured);
+    assert_eq!(
+        frame.cell,
+        Some(ResolvedCell {
+            subject,
+            predicate: CLAIM_PREDICATE.into(),
+        })
+    );
+    assert!(frame.claims_next_cursor.is_empty());
+    let evidence_of = |statement: [u8; 16]| {
+        frame
+            .claims
+            .iter()
+            .find(|claim| claim.statement_id == statement)
+            .map(|claim| claim.evidence.clone())
+    };
+    assert_eq!(frame.claims.len(), 2);
+    assert_eq!(evidence_of(tea_claim), Some(vec![tea]));
+    assert_eq!(evidence_of(coffee_claim), Some(vec![coffee]));
+    let trace = frame.trace.as_deref().expect("traced claim recall");
+    assert!(
+        trace
+            .assembly
+            .statement_sourced
+            .iter()
+            .any(|source| source.memory_id == tea && source.statement_id == tea_claim),
+        "{:?}",
+        trace.assembly.statement_sourced
+    );
+
+    // Claim-only: the declared cell anchors a recall with no cue.
+    let frame = claim_recall(
+        &mut client,
+        13,
+        claim_recall_request(
+            subject,
+            "",
+            Some(WantWire::Set),
+            CLAIM_PREDICATE,
+            Vec::new(),
+            50,
+        ),
+    )
+    .await;
+    assert_eq!(frame.claims.len(), 2);
+    assert!(frame.memories.is_empty());
+
+    // A multi-valued cell displaces a SINGULAR request, naming the state.
+    let frame = claim_recall(
+        &mut client,
+        15,
+        claim_recall_request(
+            subject,
+            "tea",
+            Some(WantWire::Singular),
+            CLAIM_PREDICATE,
+            Vec::new(),
+            50,
+        ),
+    )
+    .await;
+    assert_eq!(frame.shape, AnswerShapeWire::Set);
+    assert_eq!(frame.shape_disposition, ShapeDispositionWire::Displaced);
+
+    // A predicate the generation never interned is an explicit empty cell.
+    let frame = claim_recall(
+        &mut client,
+        17,
+        claim_recall_request(
+            subject,
+            "tea",
+            Some(WantWire::Set),
+            "facts:unknown",
+            Vec::new(),
+            50,
+        ),
+    )
+    .await;
+    assert_eq!(frame.shape, AnswerShapeWire::Empty);
+    assert_eq!(frame.empty_reason, Some(EmptyReasonWire::NoCell));
+    assert!(frame.claims.is_empty());
+
+    // Another space never sees the cell.
+    let (mut sibling, _) = claim_client(&server, [0xC2; 16]).await;
+    let frame = claim_recall(
+        &mut sibling,
+        3,
+        claim_recall_request(
+            subject,
+            "tea",
+            Some(WantWire::Set),
+            CLAIM_PREDICATE,
+            Vec::new(),
+            50,
+        ),
+    )
+    .await;
+    assert_eq!(frame.shape, AnswerShapeWire::Empty);
+    assert_eq!(frame.empty_reason, Some(EmptyReasonWire::NoCell));
+
+    // An unaddressed claim want is refused naming the field; the connection stays open.
+    let unaddressed = RecallRequest {
+        want: Some(WantWire::Set),
+        ..recall_request_for_test("tea")
+    };
+    let error = preview_error(
+        round_trip(&mut client, 19, RequestBody::Recall(unaddressed)).await,
+        ErrorCodeWire::InvalidArgument,
+    );
+    assert!(error.message.contains("resolved_cell"), "{error:?}");
+    let scalar = RecallRequest {
+        want: Some(WantWire::Scalar),
+        ..recall_request_for_test("tea")
+    };
+    let error = preview_error(
+        round_trip(&mut client, 21, RequestBody::Recall(scalar)).await,
+        ErrorCodeWire::InvalidArgument,
+    );
+    assert!(error.message.contains("Scalar"), "{error:?}");
+    let named = RecallRequest {
+        subject_name: "someone".into(),
+        ..recall_request_for_test("tea")
+    };
+    let error = preview_error(
+        round_trip(&mut client, 23, RequestBody::Recall(named)).await,
+        ErrorCodeWire::InvalidArgument,
+    );
+    assert!(error.message.contains("subject_name"), "{error:?}");
+    assert!(recall_ids(&mut client, 25, "tea").await.contains(&tea));
+
+    drop(client);
+    drop(sibling);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recall_claims_cursor_is_generation_bound() {
+    let data_dir = tempfile::tempdir().expect("isolated claim cursor directory");
+    seed_test_namespace(data_dir.path());
+    let server = start_with_real_keystore(data_dir.path()).await;
+    let (mut client, subject) = claim_client(&server, [0xC3; 16]).await;
+    let memory = encode(&mut client, 3, "the user likes tea coffee and cocoa").await;
+    let mut written = Vec::new();
+    for (index, object) in ["tea", "coffee", "cocoa"].into_iter().enumerate() {
+        written.push(write_claim(&mut client, 5 + 2 * index as u32, subject, object, memory).await);
+    }
+    written.sort_unstable();
+
+    let first = claim_recall(
+        &mut client,
+        11,
+        claim_recall_request(
+            subject,
+            "",
+            Some(WantWire::Set),
+            CLAIM_PREDICATE,
+            Vec::new(),
+            2,
+        ),
+    )
+    .await;
+    assert_eq!(first.shape, AnswerShapeWire::Set);
+    assert_eq!(first.claims.len(), 2);
+    assert!(!first.claims_next_cursor.is_empty());
+    let second = claim_recall(
+        &mut client,
+        13,
+        claim_recall_request(
+            subject,
+            "",
+            Some(WantWire::Set),
+            CLAIM_PREDICATE,
+            first.claims_next_cursor.clone(),
+            2,
+        ),
+    )
+    .await;
+    assert_eq!(second.claims.len(), 1);
+    assert!(second.claims_next_cursor.is_empty());
+    let paged: Vec<[u8; 16]> = first
+        .claims
+        .iter()
+        .chain(&second.claims)
+        .map(|claim| claim.statement_id)
+        .collect();
+    assert_eq!(
+        paged, written,
+        "pages are complete and in statement-id order"
+    );
+
+    // The cursor is refused by any other generation, and when it is malformed.
+    let (mut other, _) = claim_client(&server, [0xC4; 16]).await;
+    let error = preview_error(
+        round_trip(
+            &mut other,
+            3,
+            RequestBody::Recall(claim_recall_request(
+                subject,
+                "",
+                Some(WantWire::Set),
+                CLAIM_PREDICATE,
+                first.claims_next_cursor.clone(),
+                2,
+            )),
+        )
+        .await,
+        ErrorCodeWire::InvalidArgument,
+    );
+    assert!(error.message.contains("another generation"), "{error:?}");
+    for malformed in [vec![1], vec![0; 33], {
+        let mut cursor = first.claims_next_cursor.clone();
+        cursor.push(0);
+        cursor
+    }] {
+        let error = preview_error(
+            round_trip(
+                &mut client,
+                15,
+                RequestBody::Recall(claim_recall_request(
+                    subject,
+                    "",
+                    Some(WantWire::Set),
+                    CLAIM_PREDICATE,
+                    malformed,
+                    2,
+                )),
+            )
+            .await,
+            ErrorCodeWire::InvalidArgument,
+        );
+        assert!(error.message.contains("claims_cursor"), "{error:?}");
+    }
+    // The refusals left the connection open and the cursor still valid at home.
+    let again = claim_recall(
+        &mut client,
+        17,
+        claim_recall_request(
+            subject,
+            "",
+            Some(WantWire::Set),
+            CLAIM_PREDICATE,
+            first.claims_next_cursor,
+            2,
+        ),
+    )
+    .await;
+    assert_eq!(again.claims.len(), 1);
+
+    drop(client);
+    drop(other);
+    server.stop().await;
 }

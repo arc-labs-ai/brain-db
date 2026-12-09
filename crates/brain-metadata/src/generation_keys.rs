@@ -2,17 +2,30 @@
 //! custody I/O, lifecycle authority and blocking execution; this facade opens
 //! no files and attaches no graph or payload source.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fmt::Write as _;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
 
+use brain_core::EntityTypeId;
 use brain_crypto::{
-    Binding, CryptoError, GenerationBindingId, GenerationInputError, GenerationKeyNames,
-    GenerationKeystore, GenerationProbe, GenerationRootProof, KeyId, KeyRing, KeystoreError,
-    SealedSecret, Tombstone, WriteOnceReplica,
+    Binding, CryptoError, Destroyed, GenerationBindingId, GenerationInputError, GenerationKeyNames,
+    GenerationKeyReader, GenerationKeystore, GenerationProbe, GenerationRootProof, KeyId, KeyRing,
+    KeystoreError, LogSigner, NameTagMacKey, SealedSecret, Tombstone, WriteOnceReplica,
 };
 use brain_storage::SpaceIdentity;
 use zeroize::Zeroizing;
 
-use crate::tables::entity_mention::{MentionKeyError, RowAad, SubjectDataKeys, SubjectId};
+use crate::row_aad::RowBinding;
+use crate::tables::entity_mention::{
+    name_tag_with, MentionKeyError, NameTag, NameTagKey, RowAad, SubjectDataKeys, SubjectId,
+    SubjectKeyState,
+};
+
+/// Payload keys one [`GenerationEntityKeys`] holds at once; the oldest is
+/// evicted first.
+const ENTITY_KEY_CACHE: usize = 16;
 use crate::tables::llm_credential::{CredentialPurpose, ProviderKind};
 
 #[derive(Debug, thiserror::Error)]
@@ -52,6 +65,35 @@ impl GenerationKeyScope {
     #[must_use]
     pub fn names(&self) -> &GenerationKeyNames {
         &self.names
+    }
+
+    /// The custody id of `subject`'s payload key in this generation.
+    #[must_use]
+    pub fn subject_data_key(&self, subject: SubjectId) -> KeyId {
+        KeyId::subject_data_key(
+            self.names.namespace(),
+            self.names.space(),
+            &subject_key_name(subject),
+        )
+    }
+
+    /// What a payload key lookup of `subject` says about its key: live when
+    /// it opened, erased only when custody cites the destruction of this
+    /// subject's key in this generation, unknown otherwise.
+    fn subject_key_state<T>(
+        &self,
+        subject: SubjectId,
+        lookup: &Result<T, GenerationKeyError>,
+    ) -> SubjectKeyState {
+        match lookup {
+            Ok(_) => SubjectKeyState::Live,
+            Err(GenerationKeyError::Custody(KeystoreError::KeyDestroyed { key_id, .. }))
+                if *key_id == self.subject_data_key(subject) =>
+            {
+                SubjectKeyState::Erased
+            }
+            Err(_) => SubjectKeyState::Unknown,
+        }
     }
 }
 
@@ -120,6 +162,34 @@ impl GenerationKeyDestruction {
     #[must_use]
     pub fn recorded_at_unix_ms(&self) -> u64 {
         self.tombstone.recorded_at_unix_ms
+    }
+}
+
+/// What erasing one subject from one generation's custody destroyed: the
+/// subject's payload key, proven by its destruction record, and how many
+/// row-key wrappings beneath it this erasure destroyed.
+#[derive(Debug)]
+pub struct GenerationSubjectDestruction {
+    data_key: Destroyed,
+    wrappings: usize,
+}
+
+impl GenerationSubjectDestruction {
+    /// The payload key's destruction, the licence every sweep of the
+    /// subject's rows in this generation cites.
+    #[must_use]
+    pub fn data_key(&self) -> &Destroyed {
+        &self.data_key
+    }
+    /// False when the key was already destroyed, or never held.
+    #[must_use]
+    pub fn key_was_live(&self) -> bool {
+        self.data_key.key_was_live
+    }
+    /// Row-key wrappings beneath the payload key this erasure destroyed.
+    #[must_use]
+    pub fn wrappings(&self) -> usize {
+        self.wrappings
     }
 }
 
@@ -208,6 +278,51 @@ impl<'a, R: WriteOnceReplica> GenerationRootKeys<'a, R> {
             subject_name.as_deref(),
         )?;
         Ok(GenerationPayloadKey { subject, ring })
+    }
+
+    /// Erase `subject` from this generation's custody: destroy its payload key
+    /// and every row-key wrapping beneath it, each with a signed record at
+    /// `at_unix_ms`. The root, the space payload key and every other subject
+    /// stay live. A repeat records nothing twice and answers the existing
+    /// destruction; a subject that never held a key gets a destruction record
+    /// all the same, so it can never be admitted in this generation.
+    pub fn destroy_subject_payload(
+        &mut self,
+        signer: &LogSigner,
+        binding: GenerationBindingId,
+        subject: SubjectId,
+        at_unix_ms: u64,
+    ) -> Result<GenerationSubjectDestruction, GenerationKeyError> {
+        let destroyed = self.custody.destroy_subject_payload(
+            self.ring,
+            signer,
+            self.scope.names(),
+            binding,
+            &subject_key_name(subject),
+            at_unix_ms,
+        )?;
+        Ok(GenerationSubjectDestruction {
+            wrappings: destroyed.wrappings().len(),
+            data_key: *destroyed.data_key(),
+        })
+    }
+
+    /// The entity key source for this exact root binding. Name tags are keyed
+    /// by the generation root; payload keys are opened only when they already
+    /// exist, so reading through this source never mints a key.
+    pub fn entity_keys(
+        &self,
+        binding: GenerationBindingId,
+    ) -> Result<GenerationEntityKeys<'_, 'a, R>, GenerationKeyError> {
+        let name_tag = self
+            .custody
+            .name_tag_mac_key(self.ring, self.scope.names(), binding)?;
+        Ok(GenerationEntityKeys {
+            root: self,
+            binding,
+            name_tag,
+            payloads: RefCell::new(VecDeque::with_capacity(ENTITY_KEY_CACHE)),
+        })
     }
 
     /// Admit the space-wide key under the exact live root for registration.
@@ -342,13 +457,16 @@ impl GenerationCredentialKey {
 }
 
 fn payload_subject_name(subject: Option<SubjectId>) -> Option<String> {
-    subject.map(|subject| {
-        let mut name = String::with_capacity(32);
-        for byte in subject.to_bytes() {
-            let _ = write!(name, "{byte:02x}");
-        }
-        name
-    })
+    subject.map(subject_key_name)
+}
+
+/// The custody name of a subject's payload key: its 16 bytes in lowercase hex.
+fn subject_key_name(subject: SubjectId) -> String {
+    let mut name = String::with_capacity(32);
+    for byte in subject.to_bytes() {
+        let _ = write!(name, "{byte:02x}");
+    }
+    name
 }
 
 /// The generation owner's key for one admitted live or replayed record.
@@ -410,5 +528,965 @@ impl SubjectDataKeys for GenerationPayloadKey {
             return Err(MentionKeyError::NoSpaceKey);
         }
         Ok(self.ring.open(sealed, aad.binding())?)
+    }
+}
+
+/// One generation's [`crate::tables::entity_mention::EntityKeys`]: name tags
+/// under the generation root, and the existing payload keys of at most
+/// [`ENTITY_KEY_CACHE`] subjects held at once. A subject whose key was never
+/// admitted is refused with [`MentionKeyError::NoSubjectKey`], and the space
+/// payload key likewise with [`MentionKeyError::NoSpaceKey`].
+pub struct GenerationEntityKeys<'k, 'a, R: WriteOnceReplica> {
+    root: &'k GenerationRootKeys<'a, R>,
+    binding: GenerationBindingId,
+    name_tag: NameTagMacKey,
+    payloads: RefCell<VecDeque<GenerationPayloadKey>>,
+}
+
+impl<R: WriteOnceReplica> GenerationEntityKeys<'_, '_, R> {
+    fn with_payload_key<T>(
+        &self,
+        subject: Option<SubjectId>,
+        apply: impl FnOnce(&GenerationPayloadKey) -> Result<T, MentionKeyError>,
+    ) -> Result<T, MentionKeyError> {
+        let mut payloads = self.payloads.borrow_mut();
+        if let Some(key) = payloads.iter().find(|key| key.subject == subject) {
+            return apply(key);
+        }
+        let key = self
+            .root
+            .replay_payload_key(self.binding, subject)
+            .map_err(|_| match subject {
+                Some(_) => MentionKeyError::NoSubjectKey,
+                None => MentionKeyError::NoSpaceKey,
+            })?;
+        let result = apply(&key);
+        if payloads.len() == ENTITY_KEY_CACHE {
+            payloads.pop_front();
+        }
+        payloads.push_back(key);
+        result
+    }
+}
+
+impl<R: WriteOnceReplica> NameTagKey for GenerationEntityKeys<'_, '_, R> {
+    fn name_tag(
+        &self,
+        entity_type: EntityTypeId,
+        normalized_name: &str,
+    ) -> Result<NameTag, MentionKeyError> {
+        Ok(name_tag_with(
+            self.name_tag.as_bytes(),
+            entity_type,
+            normalized_name,
+        ))
+    }
+}
+
+impl<R: WriteOnceReplica> SubjectDataKeys for GenerationEntityKeys<'_, '_, R> {
+    fn holds_subject(&self, subject: SubjectId) -> bool {
+        self.with_payload_key(Some(subject), |_| Ok(())).is_ok()
+    }
+
+    /// Erased only on custody's tombstone for this subject's key.
+    fn subject_key_state(&self, subject: SubjectId) -> SubjectKeyState {
+        let cached = self
+            .payloads
+            .borrow()
+            .iter()
+            .any(|key| key.subject == Some(subject));
+        if cached {
+            return SubjectKeyState::Live;
+        }
+        let lookup = self.root.replay_payload_key(self.binding, Some(subject));
+        self.root.scope.subject_key_state(subject, &lookup)
+    }
+
+    fn seal_subject_payload(
+        &self,
+        subject: SubjectId,
+        aad: &RowAad,
+        plaintext: &[u8],
+    ) -> Result<SealedSecret, MentionKeyError> {
+        self.with_payload_key(Some(subject), |key| {
+            key.seal_subject_payload(subject, aad, plaintext)
+        })
+    }
+
+    fn open_subject_payload(
+        &self,
+        subject: SubjectId,
+        aad: &RowAad,
+        sealed: &SealedSecret,
+    ) -> Result<Zeroizing<Vec<u8>>, MentionKeyError> {
+        self.with_payload_key(Some(subject), |key| {
+            key.open_subject_payload(subject, aad, sealed)
+        })
+    }
+
+    fn holds_space_payload_key(&self) -> bool {
+        self.with_payload_key(None, |_| Ok(())).is_ok()
+    }
+
+    fn seal_space_payload(
+        &self,
+        aad: &RowAad,
+        plaintext: &[u8],
+    ) -> Result<SealedSecret, MentionKeyError> {
+        self.with_payload_key(None, |key| key.seal_space_payload(aad, plaintext))
+    }
+
+    fn open_space_payload(
+        &self,
+        aad: &RowAad,
+        sealed: &SealedSecret,
+    ) -> Result<Zeroizing<Vec<u8>>, MentionKeyError> {
+        self.with_payload_key(None, |key| key.open_space_payload(aad, sealed))
+    }
+}
+
+/// A shareable, read-only key source for one exact generation root binding.
+///
+/// Opening it derives the name-tag key, which proves the root live under
+/// `binding`. Payload keys are opened only when they already exist: this
+/// source never mints, admits, rotates or destroys a key, so it needs no
+/// exclusive custody and serves any number of concurrent readers. Opened
+/// payload keys stay in a least-recently-used cache of at most the configured
+/// capacity; key material is zeroized when evicted or dropped and never
+/// appears in `Debug`. A subject whose key was never admitted is refused with
+/// [`MentionKeyError::NoSubjectKey`], the space payload key likewise with
+/// [`MentionKeyError::NoSpaceKey`]. Once a subject's key is destroyed,
+/// [`GenerationReadKeys::forget_subject`] drops its cached ring; no ring
+/// opened before that call is cached after it.
+pub struct GenerationReadKeys {
+    scope: GenerationKeyScope,
+    binding: GenerationBindingId,
+    ring: Arc<KeyRing>,
+    custody: Arc<dyn GenerationKeyReader + Send + Sync>,
+    name_tag: NameTagMacKey,
+    payloads: parking_lot::Mutex<ReadKeyCache>,
+}
+
+struct ReadKeyCache {
+    capacity: NonZeroUsize,
+    keys: VecDeque<Arc<GenerationPayloadKey>>,
+    /// Counts [`GenerationReadKeys::forget_subject`] calls. A ring opened
+    /// while it moved is served once and never cached.
+    forgets: u64,
+}
+
+impl ReadKeyCache {
+    fn get(&mut self, subject: Option<SubjectId>) -> Option<Arc<GenerationPayloadKey>> {
+        let index = self.keys.iter().position(|key| key.subject == subject)?;
+        let key = self.keys.remove(index)?;
+        self.keys.push_back(Arc::clone(&key));
+        Some(key)
+    }
+
+    fn insert(&mut self, key: GenerationPayloadKey) -> Arc<GenerationPayloadKey> {
+        if let Some(existing) = self.get(key.subject) {
+            return existing;
+        }
+        if self.keys.len() == self.capacity.get() {
+            self.keys.pop_front();
+        }
+        let key = Arc::new(key);
+        self.keys.push_back(Arc::clone(&key));
+        key
+    }
+}
+
+impl GenerationReadKeys {
+    pub fn open(
+        identity: SpaceIdentity,
+        binding: GenerationBindingId,
+        ring: Arc<KeyRing>,
+        custody: Arc<dyn GenerationKeyReader + Send + Sync>,
+        cache: NonZeroUsize,
+    ) -> Result<Self, GenerationKeyError> {
+        let scope = GenerationKeyScope::new(identity)?;
+        let name_tag = custody.name_tag_mac_key(&ring, scope.names(), binding)?;
+        Ok(Self {
+            scope,
+            binding,
+            ring,
+            custody,
+            name_tag,
+            payloads: parking_lot::Mutex::new(ReadKeyCache {
+                capacity: cache,
+                keys: VecDeque::with_capacity(cache.get()),
+                forgets: 0,
+            }),
+        })
+    }
+
+    #[must_use]
+    pub fn identity(&self) -> SpaceIdentity {
+        self.scope.identity()
+    }
+
+    #[must_use]
+    pub fn binding(&self) -> GenerationBindingId {
+        self.binding
+    }
+
+    #[must_use]
+    pub fn cache_capacity(&self) -> NonZeroUsize {
+        self.payloads.lock().capacity
+    }
+
+    /// The existing payload key of `subject`, or the space payload key for
+    /// `None`. Custody is consulted only on a cache miss, outside the cache lock.
+    pub fn payload_key(
+        &self,
+        subject: Option<SubjectId>,
+    ) -> Result<Arc<GenerationPayloadKey>, GenerationKeyError> {
+        let forgets = {
+            let mut cache = self.payloads.lock();
+            if let Some(key) = cache.get(subject) {
+                return Ok(key);
+            }
+            cache.forgets
+        };
+        let name = payload_subject_name(subject);
+        let ring = self.custody.payload_ring(
+            &self.ring,
+            self.scope.names(),
+            self.binding,
+            name.as_deref(),
+        )?;
+        let key = GenerationPayloadKey { subject, ring };
+        let mut cache = self.payloads.lock();
+        if cache.forgets != forgets {
+            return Ok(Arc::new(key));
+        }
+        Ok(cache.insert(key))
+    }
+
+    /// Drop `subject`'s cached ring once its key is destroyed. Later lookups
+    /// go to custody, which refuses a destroyed key, and a ring a lookup
+    /// opened before this call is not cached. Readers already holding the
+    /// ring keep it until they finish.
+    pub fn forget_subject(&self, subject: SubjectId) {
+        let mut cache = self.payloads.lock();
+        cache.keys.retain(|key| key.subject != Some(subject));
+        cache.forgets = cache.forgets.wrapping_add(1);
+    }
+
+    fn with_payload_key<T>(
+        &self,
+        subject: Option<SubjectId>,
+        apply: impl FnOnce(&GenerationPayloadKey) -> Result<T, MentionKeyError>,
+    ) -> Result<T, MentionKeyError> {
+        let key = self.payload_key(subject).map_err(|_| match subject {
+            Some(_) => MentionKeyError::NoSubjectKey,
+            None => MentionKeyError::NoSpaceKey,
+        })?;
+        apply(&key)
+    }
+}
+
+/// Prints identity, binding and cache occupancy only.
+impl std::fmt::Debug for GenerationReadKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let cache = self.payloads.lock();
+        f.debug_struct("GenerationReadKeys")
+            .field("identity", &self.scope.identity())
+            .field("binding", &self.binding)
+            .field("cached", &cache.keys.len())
+            .field("capacity", &cache.capacity)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NameTagKey for GenerationReadKeys {
+    fn name_tag(
+        &self,
+        entity_type: EntityTypeId,
+        normalized_name: &str,
+    ) -> Result<NameTag, MentionKeyError> {
+        Ok(name_tag_with(
+            self.name_tag.as_bytes(),
+            entity_type,
+            normalized_name,
+        ))
+    }
+}
+
+impl SubjectDataKeys for GenerationReadKeys {
+    fn holds_subject(&self, subject: SubjectId) -> bool {
+        self.with_payload_key(Some(subject), |_| Ok(())).is_ok()
+    }
+
+    /// Erased only on custody's tombstone for this subject's key.
+    fn subject_key_state(&self, subject: SubjectId) -> SubjectKeyState {
+        let lookup = self.payload_key(Some(subject));
+        self.scope.subject_key_state(subject, &lookup)
+    }
+
+    fn seal_subject_payload(
+        &self,
+        subject: SubjectId,
+        aad: &RowAad,
+        plaintext: &[u8],
+    ) -> Result<SealedSecret, MentionKeyError> {
+        self.with_payload_key(Some(subject), |key| {
+            key.seal_subject_payload(subject, aad, plaintext)
+        })
+    }
+
+    fn open_subject_payload(
+        &self,
+        subject: SubjectId,
+        aad: &RowAad,
+        sealed: &SealedSecret,
+    ) -> Result<Zeroizing<Vec<u8>>, MentionKeyError> {
+        self.with_payload_key(Some(subject), |key| {
+            key.open_subject_payload(subject, aad, sealed)
+        })
+    }
+
+    fn holds_space_payload_key(&self) -> bool {
+        self.with_payload_key(None, |_| Ok(())).is_ok()
+    }
+
+    fn seal_space_payload(
+        &self,
+        aad: &RowAad,
+        plaintext: &[u8],
+    ) -> Result<SealedSecret, MentionKeyError> {
+        self.with_payload_key(None, |key| key.seal_space_payload(aad, plaintext))
+    }
+
+    fn open_space_payload(
+        &self,
+        aad: &RowAad,
+        sealed: &SealedSecret,
+    ) -> Result<Zeroizing<Vec<u8>>, MentionKeyError> {
+        self.with_payload_key(None, |key| key.open_space_payload(aad, sealed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brain_core::SpaceId;
+    use brain_crypto::{generate_kek, LogSigner, MemoryReplica};
+    use brain_storage::NamespaceUuid;
+    use std::fs;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    fn identity(generation: u8) -> SpaceIdentity {
+        SpaceIdentity::new(
+            NamespaceUuid::from_bytes([1; 16]),
+            SpaceId(Uuid::from_bytes([2; 16])),
+            Uuid::from_bytes([generation; 16]),
+        )
+        .unwrap()
+    }
+
+    fn subject(byte: u8) -> SubjectId {
+        SubjectId::from_bytes([byte; 16])
+    }
+
+    fn aad() -> RowAad {
+        RowAad::new("ns".into(), "row".into(), "brain:test:v1")
+    }
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        ring: KeyRing,
+        signer: LogSigner,
+        replica: Arc<MemoryReplica>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self {
+                dir: tempfile::tempdir().unwrap(),
+                ring: KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap(),
+                signer: LogSigner::generate().unwrap(),
+                replica: Arc::new(MemoryReplica::new()),
+            }
+        }
+        fn path(&self) -> std::path::PathBuf {
+            self.dir.path().join("custody")
+        }
+        fn create(&self) -> GenerationKeystore<Arc<MemoryReplica>> {
+            GenerationKeystore::create(
+                &self.path(),
+                Arc::clone(&self.replica),
+                self.signer.verifier(),
+            )
+            .unwrap()
+        }
+        fn reopen(&self) -> GenerationKeystore<Arc<MemoryReplica>> {
+            GenerationKeystore::open_existing(
+                &self.path(),
+                Arc::clone(&self.replica),
+                self.signer.verifier(),
+            )
+            .unwrap()
+        }
+    }
+
+    fn mint(
+        custody: &mut GenerationKeystore<Arc<MemoryReplica>>,
+        ring: &KeyRing,
+        identity: SpaceIdentity,
+    ) -> GenerationBindingId {
+        GenerationRootKeys::new(identity, custody, ring)
+            .unwrap()
+            .mint_root()
+            .unwrap()
+            .binding()
+    }
+
+    fn tag(
+        custody: &mut GenerationKeystore<Arc<MemoryReplica>>,
+        ring: &KeyRing,
+        identity: SpaceIdentity,
+        binding: GenerationBindingId,
+    ) -> NameTag {
+        let root = GenerationRootKeys::new(identity, custody, ring).unwrap();
+        let keys = root.entity_keys(binding).unwrap();
+        keys.name_tag(EntityTypeId::from(1), "alice johnson")
+            .unwrap()
+    }
+
+    #[test]
+    fn two_generations_of_one_space_tag_differently() {
+        let f = Fixture::new();
+        let mut custody = f.create();
+        let first = mint(&mut custody, &f.ring, identity(3));
+        let second = mint(&mut custody, &f.ring, identity(4));
+        assert_ne!(
+            tag(&mut custody, &f.ring, identity(3), first),
+            tag(&mut custody, &f.ring, identity(4), second)
+        );
+    }
+
+    #[test]
+    fn one_generation_tags_alike_across_reopen() {
+        let f = Fixture::new();
+        let mut custody = f.create();
+        let binding = mint(&mut custody, &f.ring, identity(3));
+        let before = tag(&mut custody, &f.ring, identity(3), binding);
+        drop(custody);
+        let mut custody = f.reopen();
+        assert_eq!(tag(&mut custody, &f.ring, identity(3), binding), before);
+    }
+
+    #[test]
+    fn destroyed_root_refuses_entity_keys() {
+        let f = Fixture::new();
+        let mut custody = f.create();
+        let binding = mint(&mut custody, &f.ring, identity(3));
+        let names = GenerationKeyScope::new(identity(3)).unwrap();
+        custody.destroy_root(&f.signer, names.names(), 1).unwrap();
+        let root = GenerationRootKeys::new(identity(3), &mut custody, &f.ring).unwrap();
+        assert!(matches!(
+            root.entity_keys(binding),
+            Err(GenerationKeyError::Custody(
+                KeystoreError::SpaceKeyDestroyed { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn foreign_binding_and_absent_root_refuse_entity_keys() {
+        let f = Fixture::new();
+        let mut custody = f.create();
+        let binding = mint(&mut custody, &f.ring, identity(3));
+        let root = GenerationRootKeys::new(identity(3), &mut custody, &f.ring).unwrap();
+        assert!(matches!(
+            root.entity_keys(GenerationBindingId::from_bytes([9; 16]).unwrap()),
+            Err(GenerationKeyError::Custody(
+                KeystoreError::GenerationBindingMismatch
+            ))
+        ));
+        let root = GenerationRootKeys::new(identity(5), &mut custody, &f.ring).unwrap();
+        assert!(matches!(
+            root.entity_keys(binding),
+            Err(GenerationKeyError::Custody(
+                KeystoreError::UnknownSpaceKey { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn admitted_payloads_open_through_entity_keys() {
+        let f = Fixture::new();
+        let mut custody = f.create();
+        let binding = mint(&mut custody, &f.ring, identity(3));
+        let mut root = GenerationRootKeys::new(identity(3), &mut custody, &f.ring).unwrap();
+        let by_subject = root
+            .admit_payload_key(binding, Some(subject(7)))
+            .unwrap()
+            .seal_subject_payload(subject(7), &aad(), b"alice")
+            .unwrap();
+        let by_space = root
+            .admit_payload_key(binding, None)
+            .unwrap()
+            .seal_space_payload(&aad(), b"acme")
+            .unwrap();
+        let keys = root.entity_keys(binding).unwrap();
+        assert!(keys.holds_subject(subject(7)));
+        assert!(keys.holds_space_payload_key());
+        assert_eq!(
+            keys.open_subject_payload(subject(7), &aad(), &by_subject)
+                .unwrap()
+                .as_slice(),
+            b"alice"
+        );
+        assert_eq!(
+            keys.open_space_payload(&aad(), &by_space)
+                .unwrap()
+                .as_slice(),
+            b"acme"
+        );
+        let resealed = keys
+            .seal_subject_payload(subject(7), &aad(), b"bob")
+            .unwrap();
+        assert!(matches!(
+            keys.open_subject_payload(subject(8), &aad(), &resealed),
+            Err(MentionKeyError::NoSubjectKey)
+        ));
+    }
+
+    #[test]
+    fn unadmitted_keys_are_refused_and_never_minted() {
+        let f = Fixture::new();
+        let mut custody = f.create();
+        let binding = mint(&mut custody, &f.ring, identity(3));
+        let before = fs::read(f.path()).unwrap();
+        let root = GenerationRootKeys::new(identity(3), &mut custody, &f.ring).unwrap();
+        let keys = root.entity_keys(binding).unwrap();
+        assert!(!keys.holds_subject(subject(7)));
+        assert!(!keys.holds_space_payload_key());
+        assert!(matches!(
+            keys.seal_subject_payload(subject(7), &aad(), b"alice"),
+            Err(MentionKeyError::NoSubjectKey)
+        ));
+        assert!(matches!(
+            keys.seal_space_payload(&aad(), b"acme"),
+            Err(MentionKeyError::NoSpaceKey)
+        ));
+        assert!(keys.payloads.borrow().is_empty());
+        assert_eq!(fs::read(f.path()).unwrap(), before);
+    }
+
+    #[test]
+    fn payload_key_cache_is_bounded_oldest_first() {
+        let f = Fixture::new();
+        let mut custody = f.create();
+        let binding = mint(&mut custody, &f.ring, identity(3));
+        let mut root = GenerationRootKeys::new(identity(3), &mut custody, &f.ring).unwrap();
+        let count = u8::try_from(ENTITY_KEY_CACHE).unwrap() + 4;
+        for byte in 1..=count {
+            root.admit_payload_key(binding, Some(subject(byte)))
+                .unwrap();
+        }
+        let keys = root.entity_keys(binding).unwrap();
+        for byte in 1..=count {
+            assert!(keys.holds_subject(subject(byte)));
+        }
+        let cached: Vec<_> = keys
+            .payloads
+            .borrow()
+            .iter()
+            .map(|key| key.subject)
+            .collect();
+        assert_eq!(cached.len(), ENTITY_KEY_CACHE);
+        assert_eq!(cached.first(), Some(&Some(subject(5))));
+        assert_eq!(cached.last(), Some(&Some(subject(count))));
+        assert!(keys.holds_subject(subject(1)));
+        assert_eq!(keys.payloads.borrow().len(), ENTITY_KEY_CACHE);
+    }
+
+    #[test]
+    fn read_keys_open_what_the_custody_path_opens() {
+        let f = Fixture::new();
+        let mut custody = f.create();
+        let binding = mint(&mut custody, &f.ring, identity(3));
+        let mut root = GenerationRootKeys::new(identity(3), &mut custody, &f.ring).unwrap();
+        let by_subject = root
+            .admit_payload_key(binding, Some(subject(7)))
+            .unwrap()
+            .seal_subject_payload(subject(7), &aad(), b"alice")
+            .unwrap();
+        let by_space = root
+            .admit_payload_key(binding, None)
+            .unwrap()
+            .seal_space_payload(&aad(), b"acme")
+            .unwrap();
+        let owner = root.entity_keys(binding).unwrap();
+        let owner_tag = owner
+            .name_tag(EntityTypeId::from(1), "alice johnson")
+            .unwrap();
+        let owner_sealed = owner
+            .seal_subject_payload(subject(7), &aad(), b"bob")
+            .unwrap();
+        drop(owner);
+        drop(root);
+        let ring = Arc::new(f.ring);
+        let reader = GenerationReadKeys::open(
+            identity(3),
+            binding,
+            Arc::clone(&ring),
+            Arc::new(custody),
+            NonZeroUsize::new(4).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            reader
+                .name_tag(EntityTypeId::from(1), "alice johnson")
+                .unwrap(),
+            owner_tag
+        );
+        for (sealed, plain) in [(&by_subject, &b"alice"[..]), (&owner_sealed, &b"bob"[..])] {
+            assert_eq!(
+                reader
+                    .open_subject_payload(subject(7), &aad(), sealed)
+                    .unwrap()
+                    .as_slice(),
+                plain
+            );
+        }
+        assert_eq!(
+            reader
+                .open_space_payload(&aad(), &by_space)
+                .unwrap()
+                .as_slice(),
+            b"acme"
+        );
+        assert!(matches!(
+            reader.open_subject_payload(subject(8), &aad(), &by_subject),
+            Err(MentionKeyError::NoSubjectKey)
+        ));
+        assert!(!format!("{reader:?}").contains("ring"));
+    }
+
+    #[test]
+    fn read_keys_refuse_foreign_binding_and_absent_root() {
+        let f = Fixture::new();
+        let mut custody = f.create();
+        let binding = mint(&mut custody, &f.ring, identity(3));
+        let ring = Arc::new(KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap());
+        let custody: Arc<dyn GenerationKeyReader + Send + Sync> = Arc::new(custody);
+        let cache = NonZeroUsize::MIN;
+        assert!(GenerationReadKeys::open(
+            identity(3),
+            binding,
+            Arc::clone(&ring),
+            Arc::clone(&custody),
+            cache
+        )
+        .is_err());
+        let ring = Arc::new(f.ring);
+        assert!(matches!(
+            GenerationReadKeys::open(
+                identity(3),
+                GenerationBindingId::from_bytes([9; 16]).unwrap(),
+                Arc::clone(&ring),
+                Arc::clone(&custody),
+                cache
+            ),
+            Err(GenerationKeyError::Custody(
+                KeystoreError::GenerationBindingMismatch
+            ))
+        ));
+        assert!(matches!(
+            GenerationReadKeys::open(identity(5), binding, ring, custody, cache),
+            Err(GenerationKeyError::Custody(
+                KeystoreError::UnknownSpaceKey { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn read_keys_cache_is_bounded_least_recently_used() {
+        let f = Fixture::new();
+        let mut custody = f.create();
+        let binding = mint(&mut custody, &f.ring, identity(3));
+        let mut root = GenerationRootKeys::new(identity(3), &mut custody, &f.ring).unwrap();
+        for byte in 1..=5 {
+            root.admit_payload_key(binding, Some(subject(byte)))
+                .unwrap();
+        }
+        drop(root);
+        let path = f.path();
+        let before = fs::read(&path).unwrap();
+        let reader = GenerationReadKeys::open(
+            identity(3),
+            binding,
+            Arc::new(f.ring),
+            Arc::new(custody),
+            NonZeroUsize::new(3).unwrap(),
+        )
+        .unwrap();
+        for byte in [1, 2, 3, 1, 4, 5] {
+            assert!(reader.holds_subject(subject(byte)));
+        }
+        let cached: Vec<_> = reader
+            .payloads
+            .lock()
+            .keys
+            .iter()
+            .map(|key| key.subject)
+            .collect();
+        assert_eq!(
+            cached,
+            vec![Some(subject(1)), Some(subject(4)), Some(subject(5))]
+        );
+        assert_eq!(reader.cache_capacity().get(), 3);
+        assert!(!reader.holds_subject(subject(9)));
+        assert!(!reader.holds_space_payload_key());
+        assert_eq!(reader.payloads.lock().keys.len(), 3);
+        assert_eq!(fs::read(path).unwrap(), before);
+    }
+
+    #[test]
+    fn read_keys_serve_concurrent_readers() {
+        let f = Fixture::new();
+        let mut custody = f.create();
+        let binding = mint(&mut custody, &f.ring, identity(3));
+        let mut root = GenerationRootKeys::new(identity(3), &mut custody, &f.ring).unwrap();
+        let sealed = root
+            .admit_payload_key(binding, Some(subject(7)))
+            .unwrap()
+            .seal_subject_payload(subject(7), &aad(), b"alice")
+            .unwrap();
+        drop(root);
+        let reader = Arc::new(
+            GenerationReadKeys::open(
+                identity(3),
+                binding,
+                Arc::new(f.ring),
+                Arc::new(custody),
+                NonZeroUsize::new(2).unwrap(),
+            )
+            .unwrap(),
+        );
+        let sealed = Arc::new(sealed);
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let reader = Arc::clone(&reader);
+                let sealed = Arc::clone(&sealed);
+                std::thread::spawn(move || {
+                    reader
+                        .open_subject_payload(subject(7), &aad(), &sealed)
+                        .unwrap()
+                        .to_vec()
+                })
+            })
+            .collect();
+        for worker in workers {
+            assert_eq!(worker.join().unwrap(), b"alice");
+        }
+        assert_eq!(reader.payloads.lock().keys.len(), 1);
+    }
+    /// One keystore that a reader shares while its owner destroys keys, as
+    /// the shard's namespace custody is shared.
+    struct SharedCustody(parking_lot::RwLock<GenerationKeystore<Arc<MemoryReplica>>>);
+
+    impl GenerationKeyReader for SharedCustody {
+        fn payload_ring(
+            &self,
+            ring: &KeyRing,
+            names: &GenerationKeyNames,
+            binding: GenerationBindingId,
+            subject: Option<&str>,
+        ) -> Result<KeyRing, KeystoreError> {
+            self.0.read().payload_ring(ring, names, binding, subject)
+        }
+
+        fn name_tag_mac_key(
+            &self,
+            ring: &KeyRing,
+            names: &GenerationKeyNames,
+            binding: GenerationBindingId,
+        ) -> Result<NameTagMacKey, KeystoreError> {
+            self.0.read().name_tag_mac_key(ring, names, binding)
+        }
+    }
+
+    /// A reader whose custody forgets `subject` on the reader in the middle
+    /// of every payload lookup, as an erasure racing a cache miss does.
+    struct ForgetsMidLookup {
+        inner: SharedCustody,
+        reader: std::sync::OnceLock<std::sync::Weak<GenerationReadKeys>>,
+        subject: SubjectId,
+    }
+
+    impl GenerationKeyReader for ForgetsMidLookup {
+        fn payload_ring(
+            &self,
+            ring: &KeyRing,
+            names: &GenerationKeyNames,
+            binding: GenerationBindingId,
+            subject: Option<&str>,
+        ) -> Result<KeyRing, KeystoreError> {
+            let opened = self.inner.payload_ring(ring, names, binding, subject);
+            if let Some(reader) = self.reader.get().and_then(std::sync::Weak::upgrade) {
+                reader.forget_subject(self.subject);
+            }
+            opened
+        }
+
+        fn name_tag_mac_key(
+            &self,
+            ring: &KeyRing,
+            names: &GenerationKeyNames,
+            binding: GenerationBindingId,
+        ) -> Result<NameTagMacKey, KeystoreError> {
+            self.inner.name_tag_mac_key(ring, names, binding)
+        }
+    }
+
+    fn cached(reader: &GenerationReadKeys) -> Vec<Option<SubjectId>> {
+        reader
+            .payloads
+            .lock()
+            .keys
+            .iter()
+            .map(|key| key.subject)
+            .collect()
+    }
+
+    #[test]
+    fn forget_subject_drops_the_cached_ring_of_a_destroyed_key_only() {
+        let f = Fixture::new();
+        let mut custody = f.create();
+        let binding = mint(&mut custody, &f.ring, identity(3));
+        let mut root = GenerationRootKeys::new(identity(3), &mut custody, &f.ring).unwrap();
+        let sealed = root
+            .admit_payload_key(binding, Some(subject(7)))
+            .unwrap()
+            .seal_subject_payload(subject(7), &aad(), b"alice")
+            .unwrap();
+        root.admit_payload_key(binding, Some(subject(8))).unwrap();
+        drop(root);
+        let ring = Arc::new(f.ring);
+        let shared = Arc::new(SharedCustody(parking_lot::RwLock::new(custody)));
+        let reader = GenerationReadKeys::open(
+            identity(3),
+            binding,
+            Arc::clone(&ring),
+            Arc::clone(&shared) as Arc<dyn GenerationKeyReader + Send + Sync>,
+            NonZeroUsize::new(4).unwrap(),
+        )
+        .unwrap();
+        assert!(reader.holds_subject(subject(7)));
+        assert!(reader.holds_subject(subject(8)));
+
+        let destroyed = {
+            let mut custody = shared.0.write();
+            let mut root = GenerationRootKeys::new(identity(3), &mut custody, &ring).unwrap();
+            root.destroy_subject_payload(&f.signer, binding, subject(7), 5)
+                .unwrap()
+        };
+        assert!(destroyed.key_was_live());
+        assert_eq!(
+            destroyed.data_key().key_id,
+            GenerationKeyScope::new(identity(3))
+                .unwrap()
+                .subject_data_key(subject(7))
+        );
+        // The destroyed key's ring is still cached: it still opens.
+        assert_eq!(
+            reader
+                .open_subject_payload(subject(7), &aad(), &sealed)
+                .unwrap()
+                .as_slice(),
+            b"alice"
+        );
+
+        reader.forget_subject(subject(7));
+        assert_eq!(cached(&reader), vec![Some(subject(8))]);
+        assert!(matches!(
+            reader.open_subject_payload(subject(7), &aad(), &sealed),
+            Err(MentionKeyError::NoSubjectKey)
+        ));
+        assert!(!reader.holds_subject(subject(7)));
+        assert_eq!(cached(&reader), vec![Some(subject(8))]);
+        assert_eq!(
+            reader.subject_key_state(subject(7)),
+            SubjectKeyState::Erased
+        );
+        assert_eq!(reader.subject_key_state(subject(8)), SubjectKeyState::Live);
+        assert_eq!(
+            reader.subject_key_state(subject(9)),
+            SubjectKeyState::Unknown
+        );
+    }
+
+    #[test]
+    fn forget_subject_during_a_lookup_never_caches_the_ring_it_opened() {
+        let f = Fixture::new();
+        let mut custody = f.create();
+        let binding = mint(&mut custody, &f.ring, identity(3));
+        let mut root = GenerationRootKeys::new(identity(3), &mut custody, &f.ring).unwrap();
+        root.admit_payload_key(binding, Some(subject(7))).unwrap();
+        drop(root);
+        let racing = Arc::new(ForgetsMidLookup {
+            inner: SharedCustody(parking_lot::RwLock::new(custody)),
+            reader: std::sync::OnceLock::new(),
+            subject: subject(7),
+        });
+        let reader = Arc::new(
+            GenerationReadKeys::open(
+                identity(3),
+                binding,
+                Arc::new(f.ring),
+                Arc::clone(&racing) as Arc<dyn GenerationKeyReader + Send + Sync>,
+                NonZeroUsize::new(4).unwrap(),
+            )
+            .unwrap(),
+        );
+        racing.reader.set(Arc::downgrade(&reader)).unwrap();
+        assert!(reader.holds_subject(subject(7)));
+        assert!(cached(&reader).is_empty());
+    }
+
+    #[test]
+    fn forget_subject_tombstone_reads_erased_through_entity_keys() {
+        let f = Fixture::new();
+        let mut custody = f.create();
+        let binding = mint(&mut custody, &f.ring, identity(3));
+        let mut root = GenerationRootKeys::new(identity(3), &mut custody, &f.ring).unwrap();
+        for byte in [7, 8] {
+            root.admit_payload_key(binding, Some(subject(byte)))
+                .unwrap();
+        }
+        let first = root
+            .destroy_subject_payload(&f.signer, binding, subject(7), 5)
+            .unwrap();
+        let repeat = root
+            .destroy_subject_payload(&f.signer, binding, subject(7), 6)
+            .unwrap();
+        assert!(first.key_was_live());
+        assert!(!repeat.key_was_live());
+        assert_eq!(
+            repeat.data_key().tombstone.recorded_at_unix_ms,
+            first.data_key().tombstone.recorded_at_unix_ms
+        );
+        assert!(root.replay_payload_key(binding, Some(subject(7))).is_err());
+
+        let keys = root.entity_keys(binding).unwrap();
+        assert_eq!(keys.subject_key_state(subject(7)), SubjectKeyState::Erased);
+        assert_eq!(keys.subject_key_state(subject(8)), SubjectKeyState::Live);
+        assert_eq!(keys.subject_key_state(subject(9)), SubjectKeyState::Unknown);
+        assert!(!keys.holds_subject(subject(7)));
+        drop(keys);
+
+        // Another generation's destruction of the same subject is not this
+        // generation's tombstone.
+        let other = mint(&mut custody, &f.ring, identity(4));
+        let mut root = GenerationRootKeys::new(identity(4), &mut custody, &f.ring).unwrap();
+        root.admit_payload_key(other, Some(subject(7))).unwrap();
+        let keys = root.entity_keys(other).unwrap();
+        assert_eq!(keys.subject_key_state(subject(7)), SubjectKeyState::Live);
     }
 }

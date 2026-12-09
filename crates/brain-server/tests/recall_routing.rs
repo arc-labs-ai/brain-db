@@ -21,7 +21,9 @@ use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
-use brain_protocol::envelope::request::{EncodeRequest, RecallRequest, TxnBeginRequest};
+use brain_protocol::envelope::request::{
+    EncodeRequest, RecallRequest, SpaceCreateRequest, TxnBeginRequest,
+};
 use brain_protocol::envelope::response::{RecallResponseFrame, ResponseBody};
 use brain_protocol::Frame;
 use brain_protocol::RequestBody;
@@ -33,9 +35,14 @@ use brain_server::config;
 
 mod support_harness;
 
-use support_harness::start;
+use support_harness::{start_with_real_keystore, Server};
+use tempfile::TempDir;
 
 const FLAG_EOS: u8 = 1 << 7;
+const OWNER_BUSY_MAX_RETRIES: u32 = 400;
+const OWNER_BUSY_BACKOFF_CAP: std::time::Duration = std::time::Duration::from_millis(100);
+/// Even, so a resent request keeps an odd (client-initiated) stream id.
+const OWNER_BUSY_STREAM_STEP: u32 = 1_000_000;
 
 // Declares the caller's own namespace ("test", the default token's namespace):
 // a caller may only upload schema for its own namespace (tenant binding).
@@ -115,7 +122,7 @@ async fn complete_handshake(client: &mut TcpStream, token: &[u8]) {
     assert_eq!(auth_ok.header.opcode_u16(), Opcode::AuthOk.as_u16());
 }
 
-async fn round_trip(
+async fn round_trip_once(
     client: &mut TcpStream,
     stream_id: u32,
     req: RequestBody,
@@ -131,6 +138,33 @@ async fn round_trip(
     )
     .expect("decode resp");
     (resp_opcode, body)
+}
+
+/// One request, resent while the space owner answers Overloaded: the owner
+/// serves one operation at a time and asks the client to retry. Each resend
+/// takes a fresh odd stream id above every id these tests assign.
+async fn round_trip(
+    client: &mut TcpStream,
+    stream_id: u32,
+    req: RequestBody,
+) -> (u16, ResponseBody) {
+    let mut attempt_stream_id = stream_id;
+    for _ in 0..OWNER_BUSY_MAX_RETRIES {
+        match round_trip_once(client, attempt_stream_id, req.clone()).await {
+            (opcode, ResponseBody::Error(error))
+                if opcode == Opcode::Error.as_u16()
+                    && error.code
+                        == brain_protocol::shared::enums::ErrorCodeWire::Overloaded as u16 =>
+            {
+                let hint =
+                    std::time::Duration::from_millis(error.retry_after_ms.unwrap_or(50).into());
+                tokio::time::sleep(hint.min(OWNER_BUSY_BACKOFF_CAP)).await;
+                attempt_stream_id += OWNER_BUSY_STREAM_STEP;
+            }
+            answer => return answer,
+        }
+    }
+    panic!("the space owner stayed busy through {OWNER_BUSY_MAX_RETRIES} retries");
 }
 
 fn recall_request(txn_id: Option<[u8; 16]>) -> RecallRequest {
@@ -159,6 +193,38 @@ fn recall_request(txn_id: Option<[u8; 16]>) -> RecallRequest {
         resolved_cell: None,
         claims_cursor: Vec::new(),
     }
+}
+
+async fn create_space(client: &mut TcpStream) {
+    let response = round_trip(
+        client,
+        99,
+        RequestBody::SpaceCreate(SpaceCreateRequest {
+            metadata: None,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            act_as: None,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(&response, (opcode, ResponseBody::SpaceCreate(created))
+            if *opcode == Opcode::SpaceCreateResp.as_u16() && created.created),
+        "SPACE_CREATE failed: {response:?}"
+    );
+}
+
+/// Boot one shard on real key material and open a connection on the default
+/// key with its space created: every memory operation requires a created
+/// space.
+async fn start_active_space() -> (TempDir, Server, TcpStream) {
+    let data_dir = TempDir::new().expect("data dir");
+    let server = start_with_real_keystore(data_dir.path()).await;
+    let mut client = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect");
+    complete_handshake(&mut client, &server.token).await;
+    create_space(&mut client).await;
+    (data_dir, server, client)
 }
 
 async fn encode_text(client: &mut TcpStream, stream_id: u32, text: &str) {
@@ -249,11 +315,7 @@ async fn recall_until_hits(
 
 #[tokio::test(flavor = "current_thread")]
 async fn recall_without_schema_uses_retrieval_path() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let (_data_dir, server, mut client) = start_active_space().await;
 
     seed_fixture(&mut client).await;
 
@@ -267,11 +329,7 @@ async fn recall_without_schema_uses_retrieval_path() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn recall_after_schema_upload_uses_retrieval_path() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let (_data_dir, server, mut client) = start_active_space().await;
 
     let (opcode, _body) = round_trip(
         &mut client,
@@ -282,7 +340,7 @@ async fn recall_after_schema_upload_uses_retrieval_path() {
             allow_breaking: false,
             request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: None,
-            scope: brain_protocol::SchemaScope::Namespace,
+            scope: brain_protocol::SchemaScope::Space,
         }),
     )
     .await;
@@ -299,11 +357,7 @@ async fn recall_after_schema_upload_uses_retrieval_path() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn recall_inside_txn_returns_committed_pipeline_hits() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let (_data_dir, server, mut client) = start_active_space().await;
 
     let (opcode, _body) = round_trip(
         &mut client,
@@ -314,7 +368,7 @@ async fn recall_inside_txn_returns_committed_pipeline_hits() {
             allow_breaking: false,
             request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: None,
-            scope: brain_protocol::SchemaScope::Namespace,
+            scope: brain_protocol::SchemaScope::Space,
         }),
     )
     .await;
@@ -354,11 +408,7 @@ async fn recall_inside_txn_returns_committed_pipeline_hits() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn recall_against_zero_memories_returns_empty_response() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let (_data_dir, server, mut client) = start_active_space().await;
     // No seed_fixture: the shard has zero memories encoded.
 
     let (opcode, body) =
@@ -389,11 +439,7 @@ async fn recall_against_zero_memories_returns_empty_response() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn unicode_cue_text_roundtrips_through_retrieval_recall() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let (_data_dir, server, mut client) = start_active_space().await;
 
     let phrases = [
         "Niraj met Александра in 北京",
@@ -439,11 +485,7 @@ async fn txn_recall_invariants_hold_across_request_shapes() {
     use proptest::strategy::{Strategy, ValueTree};
     use proptest::test_runner::{Config, TestRunner};
 
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+    let (_data_dir, server, mut client) = start_active_space().await;
     seed_fixture(&mut client).await;
 
     // 16 cases — heavy fixture (server + handshake reused via

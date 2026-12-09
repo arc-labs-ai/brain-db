@@ -75,8 +75,8 @@ pub use namespace_catalog::{
 pub use reflink::reflink_or_copy;
 pub use space_catalog::{SpaceCatalogError, SpacePublication, SpacePublicationRecord};
 pub use space_generation_io::{
-    publish_space_generation, GenerationFileIdentity, GenerationIoError, GenerationPublication,
-    PinnedSpaceGeneration,
+    publish_space_generation, remove_retired_generation, GenerationFileIdentity, GenerationIoError,
+    GenerationPublication, PinnedSpaceGeneration, RemovedGeneration,
 };
 pub use space_stage::{NewSpaceRecords, NewSpaceStage, SpaceStage};
 

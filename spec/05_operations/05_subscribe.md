@@ -270,7 +270,7 @@ This is the recommended pattern for replication-like use cases.
 - **Replication**: keep a hot standby in sync.
 - **Reactive workflows**: trigger external systems on specific events.
 - **Data warehouse export**: ETL events to analytics systems.
-- **Live write-pipeline progress**: pair `ENCODE(wait: ack)` with a `memory_ids`-scoped subscription to watch one write's async derivation stages (`auto_edge`/`temporal_edge`/`extractor`/`hype`) complete in real time, without paying the blocking cost of `wait: derived`. See [02_write_pipeline.md](02_write_pipeline.md) §17e.
+- **Live write-pipeline progress**: pair `ENCODE(wait: ack)` with a `memory_ids`-scoped subscription to watch one write's async derivation stages (`auto_edge`/`temporal_edge`/`extractor`) complete in real time, without paying the blocking cost of `wait: derived`. See [02_write_pipeline.md](02_write_pipeline.md) §17e.
 
 ## 15. The "no historical" mode
 

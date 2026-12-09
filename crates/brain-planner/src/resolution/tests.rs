@@ -13,7 +13,7 @@ use brain_core::{
 use brain_index::RankedItemId;
 
 use super::cell::{CellClaim, CellReading, DeclaredCell};
-use super::logic::{resolve, Resolution, ScalarInput};
+use super::logic::{narrow_evidence, resolve, Resolution, ScalarInput};
 use super::shape::{
     DisplacingState, DropReason, EmptyReason, RefusalCause, Shape, ShapeOutcome, Want,
     PASSAGE_LIMIT, PASSAGE_LIMIT_MAX,
@@ -1048,4 +1048,27 @@ mod index {
         statement_create(&wtxn, scope(), SessionId::DEFAULT, &s, NOW).expect("create");
         wtxn.commit().expect("commit");
     }
+}
+
+/// A claim the shape no longer holds contributes neither evidence nor a gap.
+#[test]
+fn narrowing_a_set_drops_the_evidence_and_gaps_of_removed_claims() {
+    let kept = claim("penicillin", memory(1));
+    let removed = claim("aspirin", memory(2));
+    let kept_id = kept.statement.id;
+    let r = reading(vec![kept, removed], KindCardinality::Set);
+    let candidates = [RankedItemId::Memory(memory(1))];
+    let mut answer = resolve(&Resolution::of_cell(Want::Set, &r, NOW).with_candidates(&candidates))
+        .expect("not refused");
+    assert!(!answer.evidence_complete);
+    assert_eq!(answer.gaps.len(), 1);
+
+    match &mut answer.shape {
+        Shape::Set { claims, .. } => claims.retain(|s| s.id == kept_id),
+        other => panic!("a set, got {other:?}"),
+    }
+    narrow_evidence(&mut answer, &r);
+    assert!(answer.evidence_complete);
+    assert!(answer.gaps.is_empty());
+    assert_eq!(answer.evidence, vec![RankedItemId::Memory(memory(1))]);
 }

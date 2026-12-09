@@ -487,8 +487,7 @@ async fn do_auto_edge_cycle(
     // Merge the real per-source edge detail (target memory id + cosine
     // similarity, not just the count) into each source's durable
     // write-artifact bundle, so `MEMORY_INSPECT` can show it later —
-    // mirroring `extractor`'s `merge_graph_from_committed` and `hype`'s
-    // `merge_hype_questions`. Grouped by source so one bundle merge covers
+    // mirroring `extractor`'s `merge_graph_from_committed`. Grouped by source so one bundle merge covers
     // every edge that source produced this cycle. Best-effort: a merge
     // failure is logged and never blocks the cycle — the edges themselves
     // already committed via `submit(Write)` above.

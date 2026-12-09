@@ -24,15 +24,34 @@
 //! requested scope. Callers choose their own absence policy and decide how
 //! to handle lookup or construction faults.
 //!
+//! # A tenant's cues are cached under the tenant's own scope
+//!
+//! Every tenant dispatcher is a [`DispatcherScope::Tenant`] view of the
+//! process's one [`CueCache`], the store the operator's embedder caches in
+//! too: a tenant's repeated cue is answered from memory, and only from a row
+//! that tenant's own credential filled — never another tenant's, never one a
+//! credential on another space of the same tenant filled, never the
+//! operator's.
+//!
 //! # Rotation needs no invalidation protocol
 //!
-//! A rotation needs no invalidation protocol: the cache key carries the
-//! credential's registration instant, so a re-registered key is a new entry
-//! and the old one is unreachable.
+//! A rotation needs no invalidation protocol: the dispatcher key and the cue
+//! scope both carry the credential's registration instant, so a re-registered
+//! key is a new dispatcher and a new cue scope, and the old ones are
+//! unreachable.
+//!
+//! # The dispatcher map is bounded
+//!
+//! The resolver keeps at most a fixed number of built dispatchers and drops
+//! the least recently resolved one to make room, so rotated and idle
+//! credentials age out. Dropping one releases only the map's `Arc`: a request
+//! already holding that dispatcher keeps it until the request ends.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use brain_embed::dispatcher::{CachingDispatcher, CueCache, DispatcherScope};
 use brain_embed::{Dispatcher, EmbedBatchFuture, EmbedFuture, VECTOR_DIM};
 use brain_llm::embedding::{
     ApiDispatcher, EmbedTransport, OpenAiEmbeddings, ReqwestTransport, VectorSpaceIdentity,
@@ -40,6 +59,7 @@ use brain_llm::embedding::{
 use brain_llm::{EmbedEndpoint, EndpointError};
 use brain_metadata::llm_credential::{CredentialStatus, LlmCredentialAccess};
 use brain_metadata::tables::llm_credential::{CredentialPurpose, ProviderKind};
+use brain_metadata::tables::scope::SPACE_BASE;
 use brain_ops::embed_credential::{TenantEmbedderResolutionError, TenantEmbedderResolver};
 use parking_lot::Mutex;
 
@@ -87,6 +107,85 @@ pub struct SharedEgressTransports {
 /// different entry.
 type DispatcherKey = (String, [u8; 16], ProviderKind, String, String, u64);
 
+/// Built tenant dispatchers a shard's resolver keeps. Each entry is one
+/// credential's client; a miss costs one sealed key open and a client build,
+/// never a provider call.
+pub const DEFAULT_TENANT_DISPATCHERS: NonZeroUsize = match NonZeroUsize::new(256) {
+    Some(capacity) => capacity,
+    None => unreachable!(),
+};
+
+/// Built dispatchers bounded to a capacity, the least recently resolved
+/// dropped first. Lookup and insertion are `O(log n)` in the capacity.
+struct DispatcherLru {
+    capacity: NonZeroUsize,
+    /// Each dispatcher with the tick it was last resolved at.
+    entries: HashMap<DispatcherKey, (Arc<dyn Dispatcher>, u64)>,
+    /// Every entry's key under its last-resolved tick; the first is the
+    /// least recently resolved.
+    recency: BTreeMap<u64, DispatcherKey>,
+    clock: u64,
+}
+
+impl DispatcherLru {
+    fn new(capacity: NonZeroUsize) -> Self {
+        Self {
+            capacity,
+            entries: HashMap::new(),
+            recency: BTreeMap::new(),
+            clock: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// The dispatcher under `key`, now the most recently resolved.
+    fn get(&mut self, key: &DispatcherKey) -> Option<Arc<dyn Dispatcher>> {
+        let (dispatcher, used) = self.entries.get_mut(key)?;
+        let owned = self
+            .recency
+            .remove(used)
+            .expect("invariant: every entry holds its recency slot");
+        self.clock += 1;
+        *used = self.clock;
+        self.recency.insert(self.clock, owned);
+        Some(dispatcher.clone())
+    }
+
+    /// Keep `dispatcher` under `key` as the most recently resolved; answers
+    /// the dispatcher dropped to make room, if one was.
+    fn insert(
+        &mut self,
+        key: DispatcherKey,
+        dispatcher: Arc<dyn Dispatcher>,
+    ) -> Option<Arc<dyn Dispatcher>> {
+        self.clock += 1;
+        if let Some((held, used)) = self.entries.get_mut(&key) {
+            let owned = self
+                .recency
+                .remove(used)
+                .expect("invariant: every entry holds its recency slot");
+            *held = dispatcher;
+            *used = self.clock;
+            self.recency.insert(self.clock, owned);
+            return None;
+        }
+        let evicted = if self.entries.len() >= self.capacity.get() {
+            self.recency
+                .pop_first()
+                .and_then(|(_, oldest)| self.entries.remove(&oldest))
+                .map(|(dropped, _)| dropped)
+        } else {
+            None
+        };
+        self.recency.insert(self.clock, key.clone());
+        self.entries.insert(key, (dispatcher, self.clock));
+        evicted
+    }
+}
+
 /// Resolves tenant credentials into dispatchers bound to this shard's embedder.
 pub struct StoreTenantEmbedderResolver {
     /// The store that resolves and opens tenant embedding credentials.
@@ -98,8 +197,11 @@ pub struct StoreTenantEmbedderResolver {
     bound_identity: VectorSpaceIdentity,
     /// The fingerprint every dispatcher handed out by this resolver reports.
     shard_embedding_model_fp: [u8; 16],
-    /// Cached dispatchers keyed by the complete credential identity.
-    dispatchers: Mutex<HashMap<DispatcherKey, Arc<dyn Dispatcher>>>,
+    /// The cue store every dispatcher handed out by this resolver caches in,
+    /// each under its own tenant scope.
+    cue_cache: Arc<CueCache>,
+    /// Built dispatchers keyed by the complete credential identity, bounded.
+    dispatchers: Mutex<DispatcherLru>,
 }
 
 /// Hosts a tenant's embedder while answering the shard's bound fingerprint.
@@ -159,27 +261,36 @@ impl EmbedTransportPool for SharedEgressTransports {
 /// Renders the dispatcher cache with a count and never a credential.
 impl std::fmt::Debug for StoreTenantEmbedderResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let dispatchers = self.dispatchers.lock();
         f.debug_struct("StoreTenantEmbedderResolver")
-            .field("cached_dispatchers", &self.dispatchers.lock().len())
+            .field("cached_dispatchers", &dispatchers.len())
+            .field("dispatcher_capacity", &dispatchers.capacity)
             .finish_non_exhaustive()
     }
 }
 
 impl StoreTenantEmbedderResolver {
-    /// Creates a resolver bound to the shard's embedding fingerprint and vector space.
+    /// Creates a resolver bound to the shard's embedding fingerprint and
+    /// vector space, whose tenants cache their cues in `cue_cache` — the
+    /// process's one store, shared with the operator's embedder and every
+    /// other shard's resolver — and that keeps at most `dispatcher_capacity`
+    /// built dispatchers.
     #[must_use]
-    pub fn new(
+    pub fn with_cue_cache(
         credentials: Arc<LlmCredentialAccess>,
         transports: Arc<dyn EmbedTransportPool>,
         bound_identity: VectorSpaceIdentity,
         shard_embedding_model_fp: [u8; 16],
+        cue_cache: Arc<CueCache>,
+        dispatcher_capacity: NonZeroUsize,
     ) -> Self {
         Self {
             credentials,
             transports,
             bound_identity,
             shard_embedding_model_fp,
-            dispatchers: Mutex::new(HashMap::new()),
+            cue_cache,
+            dispatchers: Mutex::new(DispatcherLru::new(dispatcher_capacity)),
         }
     }
 
@@ -217,10 +328,19 @@ impl StoreTenantEmbedderResolver {
         }
         let api_key = std::str::from_utf8(&key).map_err(Error::InvalidCredential)?;
         let provider = OpenAiEmbeddings::new(endpoint, api_key).ok_or(Error::DispatcherBuild)?;
-        Ok(Arc::new(ShardBoundEmbedder {
+        let embedder = ShardBoundEmbedder {
             inner: ApiDispatcher::with_transport(provider, transport, &self.bound_identity),
             fingerprint: self.shard_embedding_model_fp,
-        }))
+        };
+        Ok(Arc::new(CachingDispatcher::scoped(
+            embedder,
+            self.cue_cache.clone(),
+            DispatcherScope::Tenant {
+                namespace: namespace.to_string(),
+                space: (status.space != SPACE_BASE).then_some(status.space),
+                credential_registered_at: status.created_at_unix_nanos,
+            },
+        )))
     }
 }
 
@@ -264,7 +384,10 @@ impl TenantEmbedderResolver for StoreTenantEmbedderResolver {
             return Ok(Some(dispatcher.clone()));
         }
         let dispatcher = self.build(namespace, space, &status)?;
-        self.dispatchers.lock().insert(key, dispatcher.clone());
+        let evicted = self.dispatchers.lock().insert(key, dispatcher.clone());
+        // The map's reference is released after the lock; a request still
+        // holding the evicted dispatcher keeps it alive.
+        drop(evicted);
         Ok(Some(dispatcher))
     }
 }
@@ -334,7 +457,7 @@ mod tests {
     use brain_llm::embedding::transport::{EmbedHttpFuture, EmbedHttpRequest, EmbedHttpResponse};
     use brain_llm::embedding::{VectorSpaceReference, IDENTITY_PROBE_INPUTS};
     use brain_metadata::llm_credential::{CredentialWrite, ShardNamespaceDirectory};
-    use brain_metadata::tables::scope::{DeclScope, SPACE_BASE};
+    use brain_metadata::tables::scope::DeclScope;
 
     const NS: &str = "acme";
     const OTHER_NS: &str = "globex";
@@ -510,11 +633,13 @@ mod tests {
         access: Arc<LlmCredentialAccess>,
         transport: &Arc<ScriptedTransport>,
     ) -> StoreTenantEmbedderResolver {
-        StoreTenantEmbedderResolver::new(
+        StoreTenantEmbedderResolver::with_cue_cache(
             access,
             Arc::new(OnePool(transport.clone())),
             bound_identity(),
             SHARD_FP,
+            shared_cue_cache(),
+            DEFAULT_TENANT_DISPATCHERS,
         )
     }
 
@@ -748,8 +873,14 @@ mod tests {
             "sk-tenant-embedding",
             NOW,
         );
-        let resolver =
-            StoreTenantEmbedderResolver::new(access, Arc::new(NoPool), bound_identity(), SHARD_FP);
+        let resolver = StoreTenantEmbedderResolver::with_cue_cache(
+            access,
+            Arc::new(NoPool),
+            bound_identity(),
+            SHARD_FP,
+            shared_cue_cache(),
+            DEFAULT_TENANT_DISPATCHERS,
+        );
         assert!(matches!(
             resolver.embedder_for(NS, SPACE_BASE),
             Err(TenantEmbedderResolutionError::TransportUnavailable)
@@ -835,5 +966,364 @@ mod tests {
         assert!(resolver.embedder_for(NS, TENANT_SPACE).unwrap().is_some());
         assert!(resolver.embedder_for(NS, ANOTHER_SPACE).unwrap().is_some());
         assert!(format!("{resolver:?}").contains("cached_dispatchers: 1"));
+    }
+
+    fn resolver_over(
+        access: Arc<LlmCredentialAccess>,
+        transport: &Arc<ScriptedTransport>,
+        cue_cache: Arc<CueCache>,
+        dispatcher_capacity: usize,
+    ) -> StoreTenantEmbedderResolver {
+        StoreTenantEmbedderResolver::with_cue_cache(
+            access,
+            Arc::new(OnePool(transport.clone())),
+            bound_identity(),
+            SHARD_FP,
+            cue_cache,
+            NonZeroUsize::new(dispatcher_capacity).expect("a capacity"),
+        )
+    }
+
+    fn shared_cue_cache() -> Arc<CueCache> {
+        Arc::new(CueCache::new(
+            64 * brain_embed::ENTRY_BYTES as u64,
+            NonZeroUsize::new(4).expect("four stripes"),
+        ))
+    }
+
+    fn recall_cue(resolver: &StoreTenantEmbedderResolver, namespace: &str) {
+        recall_cue_in(resolver, namespace, SPACE_BASE);
+    }
+
+    fn recall_cue_in(resolver: &StoreTenantEmbedderResolver, namespace: &str, space: [u8; 16]) {
+        let dispatcher = resolver
+            .embedder_for(namespace, space)
+            .expect("tenant resolution")
+            .expect("the tenant embedder");
+        let vector = futures_lite::future::block_on(dispatcher.embed_query("who owns billing"))
+            .expect("the scripted endpoint answers");
+        assert_eq!(vector[0], 1.0);
+    }
+
+    /// A BYO-key tenant's repeated cue is answered from the cue cache, on
+    /// this shard and on any other shard sharing the store.
+    #[test]
+    fn a_tenants_repeated_cue_is_answered_from_the_cue_cache() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let access = access(&dir, ring());
+        register(
+            &access,
+            DeclScope::base(NS),
+            CredentialPurpose::Embedding,
+            BASE_URL,
+            "sk-tenant-embedding",
+            NOW,
+        );
+        let transport = ScriptedTransport::new();
+        let cue_cache = shared_cue_cache();
+        let shard_a = resolver_over(access.clone(), &transport, cue_cache.clone(), 4);
+        let shard_b = resolver_over(access, &transport, cue_cache.clone(), 4);
+        recall_cue(&shard_a, NS);
+        recall_cue(&shard_a, NS);
+        recall_cue(&shard_b, NS);
+        assert_eq!(
+            transport.keys(),
+            vec!["sk-tenant-embedding"],
+            "one provider call; the repeats are cache hits",
+        );
+        assert_eq!(cue_cache.len(), 1);
+    }
+
+    /// Two tenants cueing the same text under credentials registered at the
+    /// same instant each reach their own endpoint on their own key: neither
+    /// is answered from the other's row.
+    #[test]
+    fn the_same_cue_under_two_tenants_never_answers_across() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let access = access(&dir, ring());
+        register(
+            &access,
+            DeclScope::base(NS),
+            CredentialPurpose::Embedding,
+            BASE_URL,
+            "sk-acme",
+            NOW,
+        );
+        register(
+            &access,
+            DeclScope::base(OTHER_NS),
+            CredentialPurpose::Embedding,
+            OTHER_BASE_URL,
+            "sk-globex",
+            NOW,
+        );
+        let transport = ScriptedTransport::new();
+        let cue_cache = shared_cue_cache();
+        let resolver = resolver_over(access, &transport, cue_cache.clone(), 4);
+        recall_cue(&resolver, NS);
+        recall_cue(&resolver, OTHER_NS);
+        recall_cue(&resolver, NS);
+        recall_cue(&resolver, OTHER_NS);
+        assert_eq!(
+            transport.keys(),
+            vec!["sk-acme", "sk-globex"],
+            "each tenant's first cue reaches its own key; repeats hit its own row",
+        );
+        assert_eq!(cue_cache.len(), 2, "one text, two tenants, two rows");
+    }
+
+    /// A rotated credential's first cue misses the rows the previous
+    /// credential filled and reaches the new key; its repeat hits.
+    #[test]
+    fn a_rotated_credential_misses_the_previous_credentials_cues() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let access = access(&dir, ring());
+        let transport = ScriptedTransport::new();
+        let cue_cache = shared_cue_cache();
+        let resolver = resolver_over(access.clone(), &transport, cue_cache.clone(), 4);
+        register(
+            &access,
+            DeclScope::base(NS),
+            CredentialPurpose::Embedding,
+            BASE_URL,
+            "sk-first-key",
+            NOW,
+        );
+        recall_cue(&resolver, NS);
+        register(
+            &access,
+            DeclScope::base(NS),
+            CredentialPurpose::Embedding,
+            BASE_URL,
+            "sk-second-key",
+            NOW + 1,
+        );
+        recall_cue(&resolver, NS);
+        recall_cue(&resolver, NS);
+        assert_eq!(transport.keys(), vec!["sk-first-key", "sk-second-key"]);
+        assert_eq!(cue_cache.len(), 2, "the old scope's row ages out by LRU");
+    }
+
+    /// The dispatcher map holds at most its capacity, dropping the least
+    /// recently resolved; a dispatcher a request still holds keeps working
+    /// after the map dropped it, and a later resolution builds a fresh one.
+    #[test]
+    fn map_eviction_keeps_in_flight_dispatchers_alive() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let access = access(&dir, ring());
+        register(
+            &access,
+            DeclScope::base(NS),
+            CredentialPurpose::Embedding,
+            BASE_URL,
+            "sk-acme",
+            NOW,
+        );
+        register(
+            &access,
+            DeclScope::base(OTHER_NS),
+            CredentialPurpose::Embedding,
+            OTHER_BASE_URL,
+            "sk-globex",
+            NOW,
+        );
+        let transport = ScriptedTransport::new();
+        let resolver = resolver_over(access, &transport, shared_cue_cache(), 1);
+        let in_flight = resolver
+            .embedder_for(NS, SPACE_BASE)
+            .expect("tenant resolution")
+            .expect("the first tenant's embedder");
+        assert_eq!(Arc::strong_count(&in_flight), 2, "the map and the request");
+
+        let other = resolver
+            .embedder_for(OTHER_NS, SPACE_BASE)
+            .expect("tenant resolution")
+            .expect("the second tenant's embedder");
+        assert!(format!("{resolver:?}").contains("cached_dispatchers: 1"));
+        assert_eq!(
+            Arc::strong_count(&in_flight),
+            1,
+            "eviction released only the map's reference",
+        );
+        embed_once(&in_flight);
+        embed_once(&other);
+        assert_eq!(transport.keys(), vec!["sk-acme", "sk-globex"]);
+
+        let rebuilt = resolver
+            .embedder_for(NS, SPACE_BASE)
+            .expect("tenant resolution")
+            .expect("the first tenant's embedder again");
+        assert!(
+            !Arc::ptr_eq(&rebuilt, &in_flight),
+            "an evicted entry is rebuilt"
+        );
+        assert!(format!("{resolver:?}").contains("cached_dispatchers: 1"));
+    }
+
+    /// The least recently resolved dispatcher is the one dropped: resolving
+    /// an entry again keeps it over one resolved since.
+    #[test]
+    fn the_map_drops_the_least_recently_resolved_dispatcher() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let access = access(&dir, ring());
+        register(
+            &access,
+            DeclScope::base(NS),
+            CredentialPurpose::Embedding,
+            BASE_URL,
+            "sk-acme",
+            NOW,
+        );
+        register(
+            &access,
+            DeclScope::space(NS, TENANT_SPACE),
+            CredentialPurpose::Embedding,
+            BASE_URL,
+            "sk-acme-space",
+            NOW + 1,
+        );
+        register(
+            &access,
+            DeclScope::base(OTHER_NS),
+            CredentialPurpose::Embedding,
+            OTHER_BASE_URL,
+            "sk-globex",
+            NOW,
+        );
+        let transport = ScriptedTransport::new();
+        let resolver = resolver_over(access, &transport, shared_cue_cache(), 2);
+        let base = resolver.embedder_for(NS, SPACE_BASE).unwrap().unwrap();
+        let space = resolver.embedder_for(NS, TENANT_SPACE).unwrap().unwrap();
+        // Touch the base entry, so the space entry is the oldest.
+        let base_again = resolver.embedder_for(NS, SPACE_BASE).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&base, &base_again));
+        resolver
+            .embedder_for(OTHER_NS, SPACE_BASE)
+            .unwrap()
+            .unwrap();
+
+        let base_kept = resolver.embedder_for(NS, SPACE_BASE).unwrap().unwrap();
+        assert!(
+            Arc::ptr_eq(&base, &base_kept),
+            "the recently resolved entry stays"
+        );
+        let space_rebuilt = resolver.embedder_for(NS, TENANT_SPACE).unwrap().unwrap();
+        assert!(
+            !Arc::ptr_eq(&space, &space_rebuilt),
+            "the least recently resolved entry was dropped",
+        );
+    }
+
+    /// A namespace-level and a space-level credential of one tenant,
+    /// registered at the same instant on the same endpoint, each fill and
+    /// read their own cue rows: the space credential's cue is never answered
+    /// from the row the namespace credential filled.
+    #[test]
+    fn a_space_credential_never_reads_the_namespace_credentials_cues() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let access = access(&dir, ring());
+        register(
+            &access,
+            DeclScope::base(NS),
+            CredentialPurpose::Embedding,
+            BASE_URL,
+            "sk-namespace-wide",
+            NOW,
+        );
+        register(
+            &access,
+            DeclScope::space(NS, TENANT_SPACE),
+            CredentialPurpose::Embedding,
+            BASE_URL,
+            "sk-space-scoped",
+            NOW,
+        );
+        let transport = ScriptedTransport::new();
+        let cue_cache = shared_cue_cache();
+        let resolver = resolver_over(access, &transport, cue_cache.clone(), 4);
+        recall_cue_in(&resolver, NS, SPACE_BASE);
+        recall_cue_in(&resolver, NS, TENANT_SPACE);
+        recall_cue_in(&resolver, NS, SPACE_BASE);
+        recall_cue_in(&resolver, NS, TENANT_SPACE);
+        assert_eq!(
+            transport.keys(),
+            vec!["sk-namespace-wide", "sk-space-scoped"],
+            "each credential's first cue reaches its own key; repeats hit its own row",
+        );
+        assert_eq!(cue_cache.len(), 2, "one text, two credentials, two rows");
+    }
+
+    /// The operator's embedder, answering on the operator's key.
+    struct OperatorEmbedder {
+        calls: std::sync::atomic::AtomicU64,
+    }
+
+    impl Dispatcher for OperatorEmbedder {
+        fn embed<'a>(&'a self, _text: &'a str) -> EmbedFuture<'a> {
+            Box::pin(async move {
+                self.calls
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok([0.5; VECTOR_DIM])
+            })
+        }
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+            Box::pin(async move { Ok(vec![[0.5; VECTOR_DIM]; texts.len()]) })
+        }
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+        fn fingerprint(&self) -> [u8; 16] {
+            SHARD_FP
+        }
+    }
+
+    /// The operator's embedder and a tenant resolver cache in one store: the
+    /// rows both fill are counted against the one budget, and the same text
+    /// under the two scopes is two rows, each answered by its own provider.
+    #[test]
+    fn the_operator_and_a_tenant_resolver_share_one_store() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let access = access(&dir, ring());
+        register(
+            &access,
+            DeclScope::base(NS),
+            CredentialPurpose::Embedding,
+            BASE_URL,
+            "sk-tenant-embedding",
+            NOW,
+        );
+        let transport = ScriptedTransport::new();
+        let cue_cache = shared_cue_cache();
+        let operator = CachingDispatcher::scoped(
+            OperatorEmbedder {
+                calls: std::sync::atomic::AtomicU64::new(0),
+            },
+            cue_cache.clone(),
+            DispatcherScope::Operator,
+        );
+        let resolver = resolver_over(access, &transport, cue_cache.clone(), 4);
+
+        futures_lite::future::block_on(operator.embed_query("who owns billing"))
+            .expect("the operator embeds");
+        assert_eq!(cue_cache.resident_bytes(), brain_embed::ENTRY_BYTES as u64);
+        recall_cue(&resolver, NS);
+        assert_eq!(
+            cue_cache.resident_bytes(),
+            2 * brain_embed::ENTRY_BYTES as u64,
+            "the tenant's row is held in the operator's store",
+        );
+        futures_lite::future::block_on(operator.embed_query("who owns billing"))
+            .expect("the operator embeds");
+        recall_cue(&resolver, NS);
+        assert_eq!(
+            operator
+                .inner()
+                .calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "the operator's repeat is its own row",
+        );
+        assert_eq!(transport.keys(), vec!["sk-tenant-embedding"]);
+        assert_eq!(cue_cache.len(), 2);
     }
 }

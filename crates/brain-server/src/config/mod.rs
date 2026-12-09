@@ -406,21 +406,20 @@ pub struct ServerConfig {
     pub admin_addr: SocketAddr,
     #[serde(default)]
     pub tls: TlsConfig,
-    /// Whether a loopback peer on the cleartext data-plane port may register
-    /// a provider key.
+    /// Whether a loopback peer on the cleartext data-plane port counts as a
+    /// confidential transport for registering a provider key.
     ///
-    /// On by default: nothing leaves the host, so a key sent from the same
-    /// machine crosses no network. Turn it off when a same-host forwarder
-    /// (socat, `kubectl port-forward`, a plain TCP proxy) fronts the port,
-    /// because every remote client then appears as a loopback peer and its
-    /// key would cross the network in cleartext. Off, a key is accepted over
-    /// TLS only.
+    /// Off by default: a loopback peer is not confidential, and a provider
+    /// key is accepted over TLS only. A same-host forwarder (socat,
+    /// `kubectl port-forward`, a plain TCP proxy) makes every remote client
+    /// appear as a loopback peer, so its key would cross the network in
+    /// cleartext. Turn it on only when nothing forwards to the port.
     #[serde(default = "default_loopback_confidential")]
     pub loopback_confidential: bool,
 }
 
 fn default_loopback_confidential() -> bool {
-    true
+    false
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -992,6 +991,49 @@ pub struct WorkersConfig {
     /// Section may be omitted.
     #[serde(default)]
     pub supersession_sweeper: SupersessionSweeperWorkerConfig,
+}
+
+impl WorkersConfig {
+    /// The exact-space link policy of `[workers.auto_edge]` and
+    /// `[workers.temporal_edge]`. A section with `enabled = false` disables
+    /// its stage, which then settles every queued memory `Empty`.
+    ///
+    /// # Errors
+    /// Refuses an enabled `auto_edge` whose `top_k` is outside
+    /// `1..=MAX_SIMILAR_PER_SOURCE` or whose `similarity_threshold` is not in
+    /// `(0, 1]`, and an enabled `temporal_edge` whose `window_seconds` is zero,
+    /// whose `weight_min` is not in `(0, 1)` or whose `topical_threshold` is
+    /// not in `[0, 1]`.
+    pub fn space_link_policy(&self) -> Result<brain_metadata::SpaceLinkPolicy, ConfigError> {
+        let invalid = |section: &str, error: brain_metadata::SpaceLinkInvalid| {
+            ConfigError::Invariant(format!("workers.{section}: {error}"))
+        };
+        let auto = self
+            .auto_edge
+            .enabled
+            .then(|| {
+                brain_metadata::AutoEdgePolicy::new(
+                    self.auto_edge.top_k,
+                    self.auto_edge.similarity_threshold,
+                )
+                .map_err(|error| invalid("auto_edge", error))
+            })
+            .transpose()?;
+        let temporal = self
+            .temporal_edge
+            .enabled
+            .then(|| {
+                brain_metadata::TemporalEdgePolicy::new(
+                    self.temporal_edge.window_seconds,
+                    self.temporal_edge.weight_min,
+                    self.temporal_edge.topical_threshold,
+                    self.temporal_edge.cross_session,
+                )
+                .map_err(|error| invalid("temporal_edge", error))
+            })
+            .transpose()?;
+        Ok(brain_metadata::SpaceLinkPolicy::new(auto, temporal))
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2583,6 +2625,7 @@ impl Config {
             "workers.temporal_edge.batch_size",
             w.temporal_edge.batch_size as u64,
         )?;
+        w.space_link_policy()?;
 
         require_nonzero("workers.causal_edge.interval_ms", w.causal_edge.interval_ms)?;
         require_nonzero(
@@ -2707,6 +2750,70 @@ mod tests {
     struct FrameReclaimTestConfig {
         #[serde(default)]
         workers: WorkersConfig,
+    }
+
+    #[test]
+    fn space_link_policy_resolves_both_edge_sections() {
+        let cfg: FrameReclaimTestConfig = toml::from_str(
+            "[workers.auto_edge]\ntop_k = 3\nsimilarity_threshold = 0.9\n\
+             [workers.temporal_edge]\nwindow_seconds = 60\nweight_min = 0.2\n\
+             topical_threshold = 0.5\ncross_session = true\n",
+        )
+        .unwrap();
+        let policy = cfg.workers.space_link_policy().unwrap();
+        let auto = policy.auto().expect("auto_edge is enabled");
+        assert_eq!((auto.top_k(), auto.threshold()), (3, 0.9));
+        let temporal = policy.temporal().expect("temporal_edge is enabled");
+        assert_eq!(temporal.window_nanos(), 60_000_000_000);
+        assert_eq!(temporal.weight_min(), 0.2);
+        assert_eq!(temporal.topical(), 0.5);
+        assert!(temporal.cross_session());
+
+        let defaults = WorkersConfig::default().space_link_policy().unwrap();
+        assert_eq!(defaults.auto().map(|a| a.top_k()), Some(5));
+        assert_eq!(
+            defaults.temporal().map(|t| t.window_nanos()),
+            Some(1_800_000_000_000)
+        );
+    }
+
+    #[test]
+    fn space_link_policy_disables_a_stage_and_ignores_its_knobs() {
+        let cfg: FrameReclaimTestConfig = toml::from_str(
+            "[workers.auto_edge]\nenabled = false\ntop_k = 0\n\
+             [workers.temporal_edge]\nenabled = false\nweight_min = 2.0\n",
+        )
+        .unwrap();
+        let policy = cfg.workers.space_link_policy().unwrap();
+        assert!(policy.auto().is_none());
+        assert!(policy.temporal().is_none());
+    }
+
+    #[test]
+    fn space_link_policy_refuses_an_enabled_stage_out_of_range() {
+        for (document, section) in [
+            ("[workers.auto_edge]\ntop_k = 9\n", "workers.auto_edge"),
+            (
+                "[workers.auto_edge]\nsimilarity_threshold = 0.0\n",
+                "workers.auto_edge",
+            ),
+            (
+                "[workers.temporal_edge]\nwindow_seconds = 0\n",
+                "workers.temporal_edge",
+            ),
+            (
+                "[workers.temporal_edge]\nweight_min = 1.0\n",
+                "workers.temporal_edge",
+            ),
+            (
+                "[workers.temporal_edge]\ntopical_threshold = 1.5\n",
+                "workers.temporal_edge",
+            ),
+        ] {
+            let cfg: FrameReclaimTestConfig = toml::from_str(document).unwrap();
+            let error = cfg.workers.space_link_policy().unwrap_err().to_string();
+            assert!(error.contains(section), "{document}: {error}");
+        }
     }
 
     #[test]

@@ -1,10 +1,16 @@
-//! Pointer-authoritative erasure of sealed memory frames.
+//! Pointer-authoritative erasure of sealed vector frames.
+//!
+//! A space's `vectors/` segments hold memory vector frames and entity vector
+//! frames. A frame row is live while a memory vector pointer or an entity
+//! vector pointer names it; every other row is erased. Each referenced frame
+//! is opened under the class of the pointer set that names it, and a frame
+//! named by both sets is refused.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::{fs, io};
 
-use brain_core::MemoryId;
+use brain_core::{EntityId, MemoryId, SubjectId};
 use brain_storage::frames::compact::{plan_rewrite, CompactionIntent, CompactionReport};
 use brain_storage::frames::format::{FormatError, SegmentHeader, SEGMENT_HEADER_BYTES};
 use brain_storage::frames::pipeline::{FrameBinding, FrameOpener, FrameSealer, PipelineError};
@@ -12,10 +18,16 @@ use brain_storage::frames::segment::{
     read_tip, write_tip, ReclaimSegment, SegmentError, SegmentFrame, VectorSegment,
 };
 use brain_storage::frames::writer::FrameKey;
-use brain_storage::frames::{row_ids, FrameError, Tip, FRAME_LEN_BYTES, FRAME_NONCE_BYTES};
+use brain_storage::frames::{
+    row_ids, FrameError, Tip, FRAME_LEN_BYTES, FRAME_MAX_ROWS, FRAME_NONCE_BYTES,
+};
 use brain_storage::layout::SpacePaths;
 use brain_storage::{timed_sync, DiskClass::Frames};
 
+use crate::space_entity_vectors::{
+    entity_vector_placements, entity_vector_pointer, entity_vector_pointer_relocate,
+    EntityVectorPlacements, SpaceEntityVectorsError, ENTITY_VECTOR_FRAME_CLASS,
+};
 use crate::tables::entity_mention::SubjectDataKeys;
 use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use crate::tables::vector_pointer::{
@@ -26,16 +38,151 @@ use crate::{
     SealedUnder, VectorPointer, VectorPointerOpError,
 };
 
-const CLASS: &str = "memory_embedding";
+const MEMORY_CLASS: &str = "memory_embedding";
 const RETIREMENT_BUDGET: u64 = 64;
 
 fn sync_frame_file(file: &fs::File) -> io::Result<()> {
     timed_sync(Frames, || file.sync_all())
 }
 
-/// A live row's id, the pointer naming where its vector sits, and the key
+/// The pointer set a frame belongs to, which names the class it is sealed under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum FrameClass {
+    Memory,
+    Entity,
+}
+
+impl FrameClass {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Memory => MEMORY_CLASS,
+            Self::Entity => ENTITY_VECTOR_FRAME_CLASS,
+        }
+    }
+
+    fn owner(self, row_id: u128) -> RowOwner {
+        match self {
+            Self::Memory => RowOwner::Memory(row_id),
+            Self::Entity => RowOwner::Entity(row_id),
+        }
+    }
+}
+
+/// The pointer that keeps a frame row live, by the row id the frame stores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum RowOwner {
+    Memory(u128),
+    Entity(u128),
+}
+
+impl RowOwner {
+    fn class(self) -> FrameClass {
+        match self {
+            Self::Memory(_) => FrameClass::Memory,
+            Self::Entity(_) => FrameClass::Entity,
+        }
+    }
+
+    fn row_id(self) -> u128 {
+        match self {
+            Self::Memory(id) | Self::Entity(id) => id,
+        }
+    }
+}
+
+/// A live row's owner, the pointer naming where its vector sits, and the key
 /// that sealed the frame holding it.
-type LiveRow = (u128, VectorPointer, FrameKey);
+type LiveRow = (RowOwner, VectorPointer, FrameKey);
+
+/// One live row found by position: its owner, its pointer, and the subject
+/// whose key seals it (`None` for the space payload key).
+struct LiveRef {
+    owner: RowOwner,
+    pointer: VectorPointer,
+    subject: Option<SubjectId>,
+}
+
+/// Every pointer that keeps a frame row live in one space and one snapshot:
+/// the memory vector pointers and the entity vector pointers.
+struct References<'txn> {
+    memories: PlacementReader<'txn>,
+    entities: EntityVectorPlacements<'txn>,
+}
+
+impl<'txn> References<'txn> {
+    fn open(rtxn: &'txn redb::ReadTransaction, scope: RowScope) -> Result<Self, ReclaimError> {
+        Ok(Self {
+            memories: PlacementReader::open(rtxn, scope)?,
+            entities: entity_vector_placements(rtxn, scope)?,
+        })
+    }
+
+    fn first_segment(&self, from: u64, through: u64) -> Result<Option<u64>, ReclaimError> {
+        let memory = self.memories.first_segment(from, through)?;
+        let entity = self.entities.first_segment(from, through)?;
+        Ok(memory.into_iter().chain(entity).min())
+    }
+
+    fn last_segment(&self) -> Result<Option<u64>, ReclaimError> {
+        let memory = self.memories.last_segment()?;
+        let entity = self.entities.last_segment()?;
+        Ok(memory.into_iter().chain(entity).max())
+    }
+
+    fn representative(&self, segment: u64) -> Result<Option<VectorPointer>, ReclaimError> {
+        match self.memories.representative(segment)? {
+            Some(pointer) => Ok(Some(pointer)),
+            None => Ok(self.entities.first_at_or_after(segment, 0)?),
+        }
+    }
+
+    fn first_at_or_after(
+        &self,
+        segment: u64,
+        offset: u64,
+    ) -> Result<Option<VectorPointer>, ReclaimError> {
+        let memory = self.memories.first_at_or_after(segment, offset)?;
+        let entity = self.entities.first_at_or_after(segment, offset)?;
+        Ok(memory
+            .into_iter()
+            .chain(entity)
+            .min_by_key(|pointer| pointer.frame_offset))
+    }
+
+    /// The live rows within the frame interval, at most the frame row bound
+    /// of them, and the first placement beyond that bound.
+    fn frame_rows(
+        &self,
+        segment: u64,
+        start: u64,
+        end: u64,
+    ) -> Result<(Vec<LiveRef>, Option<VectorPointer>), ReclaimError> {
+        let (memory, overflow) = self.memories.frame_rows(segment, start, end)?;
+        let mut rows: Vec<LiveRef> = memory
+            .into_iter()
+            .map(|(row, pointer)| LiveRef {
+                owner: RowOwner::Memory(row.memory_id().raw()),
+                pointer,
+                subject: row.subject(),
+            })
+            .collect();
+        if overflow.is_some() {
+            return Ok((rows, overflow));
+        }
+        let (entity, overflow) = self.entities.frame_rows(segment, start, end)?;
+        rows.extend(entity.into_iter().map(|placement| LiveRef {
+            owner: RowOwner::Entity(u128::from_be_bytes(placement.entity.to_bytes())),
+            pointer: placement.pointer,
+            subject: placement.sealed_under,
+        }));
+        if rows.len() > FRAME_MAX_ROWS {
+            let beyond = rows[FRAME_MAX_ROWS].pointer;
+            rows.truncate(FRAME_MAX_ROWS);
+            return Ok((rows, Some(beyond)));
+        }
+        Ok((rows, overflow))
+    }
+}
 
 /// A referenced frame whose segment, key, body, or pointer failed validation.
 #[derive(Debug, thiserror::Error)]
@@ -63,6 +210,8 @@ pub enum FrameRefusalReason {
     ConflictingSealingKeys,
     #[error("pointer row identity disagrees with frame")]
     PointerRowIdentity,
+    #[error("memory and entity pointers name the same frame")]
+    ConflictingFrameClasses,
     #[error("pointer does not name a frame boundary")]
     InvalidFrameBoundary,
     #[error("pointer names unpublished segment")]
@@ -89,6 +238,7 @@ impl FrameRefusalReason {
             Self::PointerSealingIdentity => "pointer_sealing_identity",
             Self::ConflictingSealingKeys => "conflicting_sealing_keys",
             Self::PointerRowIdentity => "pointer_row_identity",
+            Self::ConflictingFrameClasses => "conflicting_frame_classes",
             Self::InvalidFrameBoundary => "invalid_frame_boundary",
             Self::UnpublishedSegment => "unpublished_segment",
             Self::SegmentSequence => "segment_sequence",
@@ -155,6 +305,8 @@ pub enum ReclaimError {
     #[error(transparent)]
     Pointer(#[from] VectorPointerOpError),
     #[error(transparent)]
+    EntityVectors(#[from] SpaceEntityVectorsError),
+    #[error(transparent)]
     Transaction(#[from] redb::TransactionError),
     #[error(transparent)]
     Commit(#[from] redb::CommitError),
@@ -165,6 +317,7 @@ pub enum ReclaimError {
 }
 
 struct Group {
+    class: FrameClass,
     key: FrameKey,
     bodies: Vec<Vec<u8>>,
     rewritten: Vec<Vec<u8>>,
@@ -265,7 +418,7 @@ pub struct ReclaimCursor {
 }
 
 impl ReclaimCursor {
-    fn start(placements: &PlacementReader<'_>) -> Result<Self, VectorPointerOpError> {
+    fn start(placements: &References<'_>) -> Result<Self, ReclaimError> {
         let through_segment = placements.last_segment()?.unwrap_or(0);
         Ok(Self {
             through_segment,
@@ -294,8 +447,8 @@ impl ReclaimCursor {
     fn advance_segment(
         &mut self,
         sequence: u64,
-        placements: &PlacementReader<'_>,
-    ) -> Result<(), VectorPointerOpError> {
+        placements: &References<'_>,
+    ) -> Result<(), ReclaimError> {
         self.segment = match sequence.checked_add(1) {
             Some(from) => placements.first_segment(from, self.through_segment)?,
             None => None,
@@ -548,7 +701,7 @@ enum WatchMode {
 }
 
 struct PlannedPointer {
-    id: MemoryId,
+    owner: RowOwner,
     old: VectorPointer,
     key: FrameKey,
 }
@@ -566,9 +719,25 @@ impl PlannedPointer {
         memories: &impl redb::ReadableTable<[u8; 16], MemoryMetadata>,
         scope: RowScope,
     ) -> Result<PointerStatus, ReclaimError> {
-        let pointer = memory_vector_pointer_get(current, self.id)?;
+        let id = match self.owner {
+            RowOwner::Memory(id) => MemoryId::from_be_bytes(id.to_be_bytes()),
+            RowOwner::Entity(id) => {
+                let entity = EntityId::from_bytes(id.to_be_bytes());
+                return Ok(match entity_vector_pointer(current, entity)? {
+                    None => PointerStatus::Gone,
+                    Some(placement)
+                        if placement.pointer == self.old
+                            && placement.sealed_under == self.key.subject =>
+                    {
+                        PointerStatus::Current
+                    }
+                    Some(_) => PointerStatus::Changed,
+                });
+            }
+        };
+        let pointer = memory_vector_pointer_get(current, id)?;
         let row = memories
-            .get(self.id.to_be_bytes())
+            .get(id.to_be_bytes())
             .map_err(VectorPointerOpError::from)?
             .map(|row| row.value());
         Ok(match (pointer, row) {
@@ -602,7 +771,7 @@ impl Retirement {
         cursor: ReclaimCursor,
         tip: Tip,
         mut protected: BTreeSet<u64>,
-        placements: &PlacementReader<'_>,
+        placements: &References<'_>,
         retired: usize,
     ) -> Result<Self, ReclaimError> {
         let (mut from, end) = retirement_range(&cursor, tip.sequence, retired);
@@ -754,11 +923,17 @@ impl StagedReclaim {
             .map_err(VectorPointerOpError::from)?;
         for (planned, replacement) in pointers {
             match planned.status(&current, &memories, scope)? {
-                PointerStatus::Current => {
-                    if let Some(pointer) = replacement {
-                        memory_vector_pointer_put(&wtxn, planned.id, pointer)?;
+                PointerStatus::Current => match (planned.owner, replacement) {
+                    (_, None) => {}
+                    (RowOwner::Memory(id), Some(pointer)) => {
+                        let id = MemoryId::from_be_bytes(id.to_be_bytes());
+                        memory_vector_pointer_put(&wtxn, id, pointer)?;
                     }
-                }
+                    (RowOwner::Entity(id), Some(pointer)) => {
+                        let entity = EntityId::from_bytes(id.to_be_bytes());
+                        entity_vector_pointer_relocate(&wtxn, scope, entity, pointer)?;
+                    }
+                },
                 PointerStatus::Changed => report.skipped_changed += 1,
                 PointerStatus::Gone => report.skipped_gone += 1,
             }
@@ -813,7 +988,7 @@ impl CommittedReclaim {
         ) = (self.retirement, &mut self.outcome)
         {
             let snapshot = db.read_txn()?;
-            let placements = PlacementReader::open(&snapshot, self.scope)?;
+            let placements = References::open(&snapshot, self.scope)?;
             let next = retire_page(
                 paths,
                 &placements,
@@ -904,7 +1079,7 @@ fn stage_batch(
     } = traversal;
     let ReclaimRead { snapshot, tip } = transaction;
     let uncertified = |report| Ok(StagedBatch::Uncertified { report });
-    let placements = PlacementReader::open(&snapshot, scope)?;
+    let placements = References::open(&snapshot, scope)?;
     let active_path = paths.vector_segment(tip.sequence);
     let active_len = match fs::symlink_metadata(&active_path) {
         Ok(metadata) if metadata.is_file() => Some(metadata.len()),
@@ -941,8 +1116,13 @@ fn stage_batch(
     };
     let mut pointers = BTreeMap::new();
     let mut frames: BTreeMap<(u64, u64), Vec<LiveRow>> = BTreeMap::new();
-    for (row, pointer) in batch.rows {
-        let subject = match (pointer.sealed_under, row.subject()) {
+    for LiveRef {
+        owner,
+        pointer,
+        subject,
+    } in batch.rows
+    {
+        let subject = match (pointer.sealed_under, subject) {
             (SealedUnder::Space, None) => None,
             (SealedUnder::Subject, Some(subject)) => Some(subject),
             _ => {
@@ -959,11 +1139,11 @@ fn stage_batch(
             space: scope.space(),
             subject,
         };
-        pointers.insert(row.memory_id().raw(), (pointer, key));
+        pointers.insert(owner, (pointer, key));
         frames
             .entry((pointer.segment, pointer.frame_offset))
             .or_default()
-            .push((row.memory_id().raw(), pointer, key));
+            .push((owner, pointer, key));
     }
     let selected_segments: BTreeSet<_> = pointers.values().map(|(p, _)| p.segment).collect();
     let crypto = FrameCrypto::new(scope, keys);
@@ -976,8 +1156,18 @@ fn stage_batch(
                     frame.sealed.len() as u64;
                 continue;
             };
-            let (_, pointer, key) = wanted[0];
+            let (owner, pointer, key) = wanted[0];
+            let class = owner.class();
             let index = Some(frame.frame_index);
+            if wanted.iter().any(|(other, _, _)| other.class() != class) {
+                return uncertified(refused_batch(
+                    &cursor,
+                    tip,
+                    pointer,
+                    index,
+                    FrameRefusalReason::ConflictingFrameClasses,
+                ));
+            }
             if wanted.iter().any(|(_, _, other)| *other != key) {
                 return uncertified(refused_batch(
                     &cursor,
@@ -992,7 +1182,7 @@ fn stage_batch(
                 FrameBinding {
                     segment: sequence,
                     frame_index: frame.frame_index,
-                    class: CLASS,
+                    class: class.name(),
                 },
                 &frame.nonce,
                 &frame.sealed,
@@ -1020,8 +1210,8 @@ fn stage_batch(
                     ))
                 }
             };
-            for &(id, p, _) in &wanted {
-                if ids.get(usize::from(p.row_index())) != Some(&id) {
+            for &(owner, p, _) in &wanted {
+                if ids.get(usize::from(p.row_index())) != Some(&owner.row_id()) {
                     return uncertified(refused_batch(
                         &cursor,
                         tip,
@@ -1031,16 +1221,23 @@ fn stage_batch(
                     ));
                 }
             }
-            let group = match groups.iter().position(|group| group.key == key) {
+            let group = match groups
+                .iter()
+                .position(|group| group.class == class && group.key == key)
+            {
                 Some(group) => group,
                 None => {
                     groups.push(Group {
+                        class,
                         key,
                         bodies: Vec::new(),
                         rewritten: Vec::new(),
                         live: pointers
                             .iter()
-                            .filter_map(|(&id, (_, owner))| (*owner == key).then_some(id))
+                            .filter_map(|(&owner, (_, sealing))| {
+                                (owner.class() == class && *sealing == key)
+                                    .then_some(owner.row_id())
+                            })
                             .collect(),
                         occurrences: BTreeMap::new(),
                         selected: BTreeMap::new(),
@@ -1052,7 +1249,7 @@ fn stage_batch(
                 if !groups[group].live.contains(&id) {
                     continue;
                 }
-                let (p, _) = pointers[&id];
+                let (p, _) = pointers[&class.owner(id)];
                 let occurrence = groups[group].occurrences.entry(id).or_default();
                 let ordinal = *occurrence;
                 *occurrence += 1;
@@ -1131,11 +1328,7 @@ fn stage_batch(
             report,
             pointers: pointers
                 .into_iter()
-                .map(|(id, (old, key))| PlannedPointer {
-                    id: MemoryId::from_be_bytes(id.to_be_bytes()),
-                    old,
-                    key,
-                })
+                .map(|(owner, (old, key))| PlannedPointer { owner, old, key })
                 .collect(),
             watch: expected_watch.map(|expected| WatchArm {
                 expected,
@@ -1163,7 +1356,7 @@ fn stage_batch(
                 FrameBinding {
                     segment: sequence,
                     frame_index: replacement_tip.frames,
-                    class: CLASS,
+                    class: group.class.name(),
                 },
                 &body,
             )?;
@@ -1177,18 +1370,12 @@ fn stage_batch(
                 if group.selected.get(&id) != Some(&ordinal) {
                     continue;
                 }
-                let sealed_under = pointers[&id].0.sealed_under;
-                let pointer = VectorPointer::new(sequence, offset, row_index as u16, sealed_under)
-                    .expect("planner bounds frame rows");
-                let (old, key) = pointers[&id];
-                updated.push((
-                    PlannedPointer {
-                        id: MemoryId::from_be_bytes(id.to_be_bytes()),
-                        old,
-                        key,
-                    },
-                    pointer,
-                ));
+                let owner = group.class.owner(id);
+                let (old, key) = pointers[&owner];
+                let pointer =
+                    VectorPointer::new(sequence, offset, row_index as u16, old.sealed_under)
+                        .expect("planner bounds frame rows");
+                updated.push((PlannedPointer { owner, old, key }, pointer));
             }
         }
     }
@@ -1226,7 +1413,7 @@ fn stage_batch(
 
 struct BatchFrames {
     frames: BTreeMap<u64, Vec<SegmentFrame>>,
-    rows: Vec<(MemoryMetadata, VectorPointer)>,
+    rows: Vec<LiveRef>,
     examined: u64,
     dropped: u64,
     dead_bytes: u64,
@@ -1249,12 +1436,12 @@ fn refused_batch(
 }
 
 enum SegmentReadError {
-    Pointer(VectorPointerOpError),
+    Pointer(ReclaimError),
     Framing(FrameRefusalReason),
 }
 
-impl From<VectorPointerOpError> for SegmentReadError {
-    fn from(error: VectorPointerOpError) -> Self {
+impl From<ReclaimError> for SegmentReadError {
+    fn from(error: ReclaimError) -> Self {
         Self::Pointer(error)
     }
 }
@@ -1275,10 +1462,10 @@ fn read_batch(
     paths: &SpacePaths,
     scope: RowScope,
     tip: Tip,
-    placements: &PlacementReader<'_>,
+    placements: &References<'_>,
     cursor: &mut ReclaimCursor,
     ceiling: usize,
-) -> Result<Result<BatchFrames, ReclaimReport>, VectorPointerOpError> {
+) -> Result<Result<BatchFrames, ReclaimReport>, ReclaimError> {
     let mut batch = BatchFrames {
         frames: BTreeMap::new(),
         rows: Vec::new(),
@@ -1347,7 +1534,7 @@ fn read_batch(
                 batch.examined += 1;
                 if let Some(pointer) = rows
                     .iter()
-                    .map(|(_, pointer)| *pointer)
+                    .map(|row| row.pointer)
                     .chain(overflow)
                     .find(|pointer| pointer.frame_offset != offset)
                 {
@@ -1460,7 +1647,7 @@ fn retirement_range(cursor: &ReclaimCursor, active: u64, retired: usize) -> (u64
 
 fn retire_page(
     paths: &SpacePaths,
-    placements: &PlacementReader<'_>,
+    placements: &References<'_>,
     cursor: &ReclaimCursor,
     active: u64,
     protected: &BTreeSet<u64>,
@@ -1610,7 +1797,7 @@ mod tests {
                     FrameBinding {
                         segment: tip.sequence,
                         frame_index: tip.frames,
-                        class: CLASS,
+                        class: MEMORY_CLASS,
                     },
                     &body,
                 )
@@ -1724,7 +1911,7 @@ mod tests {
                 &FrameCrypto::new(self.scope, &self.keys),
                 self.key(row.subject()),
                 pointer.frame_offset,
-                CLASS,
+                MEMORY_CLASS,
             )
             .unwrap();
             assert_eq!(
@@ -1760,7 +1947,9 @@ mod tests {
         }
 
         fn reopen_appender(&self) {
-            drop(FrameAppender::open(self.paths.clone(), self.scope.space(), CLASS).unwrap());
+            drop(
+                FrameAppender::open(self.paths.clone(), self.scope.space(), MEMORY_CLASS).unwrap(),
+            );
         }
     }
 
@@ -1816,7 +2005,7 @@ mod tests {
                         &FrameCrypto::new(self.scope, &self.keys),
                         self.key(None),
                         frame.offset,
-                        CLASS,
+                        MEMORY_CLASS,
                     )
                     .unwrap();
                     rows.extend(
@@ -2292,7 +2481,7 @@ mod tests {
             &FrameCrypto::new(f.scope, &f.keys),
             f.key(None),
             old.frame_offset,
-            CLASS,
+            MEMORY_CLASS,
         )
         .unwrap();
         assert_eq!(
@@ -2646,7 +2835,7 @@ mod tests {
             &FrameCrypto::new(f.scope, &f.keys),
             f.key(None),
             old_pointer.frame_offset,
-            CLASS,
+            MEMORY_CLASS,
         )
         .unwrap();
         assert_eq!(
@@ -2754,7 +2943,7 @@ mod tests {
         let live_bytes = fs::read(f.paths.vector_segment(0)).unwrap();
         let tip_bytes = fs::read(f.paths.vector_segment(2)).unwrap();
         let snapshot = f.db.read_txn().unwrap();
-        let placements = PlacementReader::open(&snapshot, f.scope).unwrap();
+        let placements = References::open(&snapshot, f.scope).unwrap();
         let mut cursor = ReclaimCursor::start(&placements).unwrap();
         cursor.segment = None;
         for pass in 0..2 {
@@ -3063,7 +3252,7 @@ mod tests {
             &FrameCrypto::new(f.scope, &f.keys),
             f.key(None),
             p1.frame_offset,
-            CLASS,
+            MEMORY_CLASS,
         )
         .unwrap();
         assert_eq!(

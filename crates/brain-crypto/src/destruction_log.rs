@@ -402,7 +402,10 @@ pub fn verify_chain(
     Ok(expected_prev)
 }
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
+/// Lower-case hex of `bytes`: how key ids, bindings and verifiers are rendered
+/// wherever this crate prints one.
+#[must_use]
+pub fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         use std::fmt::Write as _;

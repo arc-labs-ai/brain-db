@@ -25,7 +25,6 @@ pub mod procedural;
 pub mod query;
 pub mod reason;
 pub mod recall;
-pub mod registry_cascade;
 pub mod relation;
 pub mod restore;
 pub mod schema;
@@ -42,12 +41,9 @@ pub mod txn;
 // sibling handlers ever need, so the module stays inside the `handlers`
 // tree rather than widening the crate's surface.
 mod currency;
+pub use currency::{contest_in, require_currency_move_as, require_tier_over, Contest};
 mod events;
 mod hype_vectors;
 pub use hype_vectors::{HypeCleanup, HypeWorkerError};
+mod registry_cascade;
 mod writer_handle;
-
-// `fetch_enrichment_for` is also the memory-artifact merge's projection,
-// and that runs at the crate root — so this one module is crate-visible
-// where its siblings above are not.
-pub(crate) mod graph_enrichment;

@@ -72,10 +72,6 @@ fn every_memory_phase_that_changes_indexed_fields_maps_to_its_change() {
         );
     }
     for phase in [
-        Phase::RestoreMemory {
-            id: memory(),
-            at_unix_nanos: 1,
-        },
         Phase::UpdateKind {
             id: memory(),
             new_kind: MemoryKind::Episodic,
@@ -222,4 +218,63 @@ fn a_refresh_without_records_sends_nothing() {
         None,
     ));
     assert!(memory_rx.try_recv().is_err());
+}
+
+fn space_statement_document() -> brain_metadata::SpaceStatementDocument {
+    brain_metadata::SpaceStatementDocument {
+        space: space(),
+        id: brain_core::StatementId::from_bytes([0x11; 16]),
+        subject_name: "Alice Johnson".into(),
+        predicate_id: 42,
+        predicate_name: "works_at".into(),
+        object_text: "Acme Corporation".into(),
+        kind: brain_core::StatementKind::Attribute,
+        confidence: 0.8,
+        extracted_at_unix_ms: 1_700_000_000_000,
+        session_id: 9,
+    }
+}
+
+/// An exact-space statement document reaches its space's index as an upsert
+/// carrying every field, and needs no namespace records.
+#[test]
+fn statement_indexed_upserts_the_rendered_document() {
+    let (updates, _memory_rx, statement_rx) = updates_with_queues();
+    futures_lite::future::block_on(updates.publish(
+        LexicalChange::StatementIndexed {
+            namespace: namespace(),
+            document: space_statement_document(),
+        },
+        None,
+    ));
+    let op = statement_rx
+        .try_recv()
+        .expect("the statement indexer received the document");
+    let StatementTextOp::Upsert {
+        namespace: op_namespace,
+        id,
+        subject_canonical_name,
+        predicate_id,
+        predicate_name,
+        object_text,
+        kind,
+        confidence,
+        extracted_at_unix_ms,
+        space: op_space,
+        session_id,
+    } = op
+    else {
+        panic!("expected an upsert, got {op:?}");
+    };
+    assert_eq!(op_namespace, namespace());
+    assert_eq!(op_space, space());
+    assert_eq!(id, brain_core::StatementId::from_bytes([0x11; 16]));
+    assert_eq!(subject_canonical_name, "Alice Johnson");
+    assert_eq!(predicate_id, 42);
+    assert_eq!(predicate_name, "works_at");
+    assert_eq!(object_text, "Acme Corporation");
+    assert_eq!(kind, brain_core::StatementKind::Attribute);
+    assert_eq!(confidence, 0.8);
+    assert_eq!(extracted_at_unix_ms, 1_700_000_000_000);
+    assert_eq!(session_id, 9);
 }

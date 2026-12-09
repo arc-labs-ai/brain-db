@@ -18,11 +18,11 @@ struct ActAs {
 
 The selector field is named `space`, not `space_id`. `space_id` is the derived 16-byte storage id (`UUIDv5(namespace, space)`) everywhere else in this protocol; the input string that it is derived from is a different value and carries a different name. The server derives `space_id` at request ingress and never parses the string for sub-scopes.
 
-`act_as: Option<ActAs>` appears on **every tenant-scoped request** — all 57 of them:
+`act_as: Option<ActAs>` appears on **every tenant-scoped request** — all 58 of them:
 
 | Family | Requests carrying `act_as` |
 |---|---|
-| Cognitive | `ENCODE`, `ENCODE_VECTOR_DIRECT`, `RECALL`, `PLAN`, `REASON`, `FORGET`, `LINK`, `UNLINK`, `MEMORY_LIST`, `MEMORY_INSPECT` |
+| Cognitive | `ENCODE`, `ENCODE_VECTOR_DIRECT`, `RECALL`, `PLAN`, `REASON`, `FORGET`, `LINK`, `UNLINK`, `MEMORY_LIST`, `MEMORY_INSPECT`, `MEMORY_FEEDBACK` |
 | Registry | `SPACE_CREATE`, `SPACE_LIST`, `SPACE_DELETE`, `SESSION_CREATE`, `SESSION_LIST`, `SESSION_DELETE` |
 | LLM credential | `LLM_CREDENTIAL_PUT`, `LLM_CREDENTIAL_GET`, `LLM_CREDENTIAL_DELETE`, `LLM_CREDENTIAL_VERIFY` |
 | Schema | `SCHEMA_UPLOAD`, `SCHEMA_GET`, `SCHEMA_LIST`, `SCHEMA_VALIDATE`, `SCHEMA_REPLACE`, `SCHEMA_DROP` |
@@ -116,7 +116,7 @@ When `text` is empty, the content-hash dedup path hashes the vector bytes instea
 ```rust
 struct RecallRequest {
     cue_text: String,                        // the query
-    subject_name: String,                    // optional explicit subject hint; "" = mine subjects from the cue
+    subject_name: String,                    // optional subject hint; never inferred from the cue
     max_results: u32,                        // safety cap on returned items; 0 = server default
     confidence_threshold: f32,               // [0, 1]; results below this are excluded
     session_filter: Option<Vec<SessionId>>,  // None = no filter
@@ -125,25 +125,25 @@ struct RecallRequest {
     kind_filter: Option<Vec<MemoryKind>>,    // None = all kinds
     salience_floor: f32,                     // [0, 1]; default 0
     include_edges: bool,                     // include each result's memory edges
-    include_graph: bool,                     // include per-result typed-graph enrichment
+    include_graph: bool,                     // opt in to bounded memory-to-memory edge expansion
     include_text: bool,                      // include the stored text
     request_id: Option<RequestId>,           // optional; for tracing
     txn_id: Option<TxnId>,                   // read-your-writes against a txn's pending buffer
     trace: bool,                             // opt-in structured RecallTrace on the final frame
     act_as: Option<ActAs>,                   // effective identity; None = the connection's own identity
-    scope: RecallScope,                      // Space (default) | Namespace
+    scope: RecallScope,                      // Space (default); Namespace is refused
 }
 
 enum RecallScope { Space, Namespace }
 ```
 
-RECALL is one verb with one server-side path-selection rule: a request that carries a `txn_id` runs the txn path (read-your-writes requires the per-txn buffer overlay, which the lexical and graph retrievers do not see); every other request runs the retrieval path (semantic + lexical + memory-edge graph, fused via RRF). The client cannot select between paths.
+RECALL uses one path: lexical and semantic (ANN) lanes run by default, graph expansion runs when `include_graph` is set, and claim lookup uses the declared `resolved_cell`. A `txn_id` overlays that transaction's buffered writes on all lanes.
 
-There is likewise **no read "mode"**. Recall always runs the episodic associative path and overlays a precise grounded value when one is named exactly; `subject_name` only adds an explicit subject candidate to that overlay instead of mining subjects from the cue.
+There is likewise **no read "mode"**. `subject_name` is a hint and never addresses a claim cell; the server does not infer subjects or cells from the cue.
 
 Fields:
 
-- `scope` — `Space` (wire default) or `Namespace`. `Space` serves the request on the single shard the caller's `(namespace, space)` hashes to. `Namespace` fans the request out across every shard, widening each shard's scope filter from `(namespace, space)` to `namespace_id` only, and shapes once over the globally-merged pool — spanning every space in the caller's own namespace and never another tenant's. Reuses the `RECALL` permission. Full semantics in [`../05_operations/03_read_pipeline.md`](../05_operations/03_read_pipeline.md) §"Recall scope"; the cross-shard RRF merge is noted in [`../13_retrievers/01_rrf_fusion.md`](../13_retrievers/01_rrf_fusion.md).
+- `scope` — `Space` is the wire default and reads one exact space generation. `Namespace` is refused. See [`../05_operations/03_read_pipeline.md`](../05_operations/03_read_pipeline.md) §"Recall scope".
 - `max_results` — a **safety cap on returned items**, not a ranking knob. The answer's shape comes from the data and the answer kind, never from a caller-supplied count. `0` means the server default.
 - `confidence_threshold` — results with confidence below this are filtered out. Default: 0.0.
 - `session_filter` — restrict to specific sessions. `None` means every session in the caller's space.
@@ -152,7 +152,10 @@ Fields:
 - `kind_filter` — restrict to specific kinds. None means all kinds.
 - `salience_floor` — minimum salience for inclusion. Default 0.0.
 - `include_edges` — if true, each result carries its memory edges. Default false.
-- `include_graph` — if true, each `MemoryResult` carries a populated `graph: GraphEnrichment` listing entities the memory mentions, statements sourced from it, and typed relations incident to those entities. If the memory was never extracted (no schema declared, no extractors registered, or a mention-less memory), the field stays `None` even with the flag set.
+- `include_graph` — when true, enables bounded memory-to-memory edge expansion seeded from direct ranked hits. Graph-reached memories that no direct lane found rank after direct hits, and their ids appear in `trace.assembly.graph_only_demoted`. When false (the default), the graph lane does not run. It does not request typed entity, statement, or relation enrichment.
+- `resolved_cell` — optional caller-declared `(subject, predicate)` address for claim lookup. The server does not infer the cell from `cue_text` or `subject_name`.
+- `want` and `claims_cursor` — select and page the declared cell's claim answer; claim rows are returned in the response's `claims`, with `cell` and shape fields describing the addressed answer.
+- `txn_id` — when set, lane reads include that transaction's buffered writes over the pinned generation snapshot.
 - `include_text` — if true, each result carries the memory's stored UTF-8 text, at the cost of one batched read against the per-shard `texts` table. When unset, `MemoryResult.text` is the empty string.
 - `trace` — opt-in structured observability. When true the **final** response frame carries a populated `trace: RecallTrace` (retriever lanes, filter-chain survivor counts, fusion scores, rerank outcome, total wall-time). Zero-cost when false. Distinct from the debug-only `QUERY_TRACE` op, which returns rendered text.
 - `request_id` — optional; for tracing/logging only, not for idempotency.
@@ -285,7 +288,7 @@ Notes:
 - `from_lsn` resumes a previously-disconnected subscription (per-shard LSN).
 - `max_inflight` is per-subscription rate control. The server stops sending events after this many unacked.
 - `spaces` is also an authorization boundary, not just a filter dimension: the server requires it to resolve to exactly the caller's own effective space (the connection principal's space, or — with `act_as` present — the effective identity's space named by `act_as`). Subscribing across spaces is not supported.
-- `memory_ids` scopes the stream to specific memories — e.g. watching one write's async derivation as it happens. This is the mechanism behind the live write-progress pattern: `ENCODE` with `wait: ack`, then `SUBSCRIBE` with `filter.memory_ids: [that memory_id]`, to receive that write's `StageCompleted` events (§43.2) as `auto_edge`/`temporal_edge`/`extractor`/`hype` each complete. See [05. Operations](../05_operations/02_write_pipeline.md) §17e.
+- `memory_ids` scopes the stream to specific memories — e.g. watching one write's async derivation as it happens. This is the mechanism behind the live write-progress pattern: `ENCODE` with `wait: ack`, then `SUBSCRIBE` with `filter.memory_ids: [that memory_id]`, to receive that write's `StageCompleted` events (§43.2) as `auto_edge`/`temporal_edge`/`extractor` each complete. See [05. Operations](../05_operations/02_write_pipeline.md) §17e.
 - `act_as` follows the standard mechanism (§10a of [`04_handshake.md`](04_handshake.md)), with one structural note: `SUBSCRIBE`/`UNSUBSCRIBE`/`CANCEL_STREAM` dispatch through a code path separate from the normal `act_as`-aware dispatch, so the effective identity is resolved explicitly in that branch rather than inherited from the shared mechanism. With `act_as` absent, the subscription observes the connection's own identity.
 
 ### 8. UNSUBSCRIBE_REQ (0x31)
@@ -448,6 +451,30 @@ Three outcomes, deliberately kept apart:
 
 A foreign-tenant id is deliberately indistinguishable from a missing one.
 
+### 28a. MEMORY_FEEDBACK_REQ (0x29)
+
+```rust
+struct MemoryFeedbackRequest {
+    request_id: RequestId,                   // nonzero; feedback is idempotent on it
+    recall_request_id: Option<RequestId>,    // optional (omitted when absent): the recall being judged
+    items: Vec<MemoryFeedbackItem>,          // 1..=64, each naming a distinct memory
+    act_as: Option<ActAs>,
+}
+
+struct MemoryFeedbackItem {
+    memory_id: MemoryId,
+    verdict: FeedbackVerdict,                // Used = 0 | NotUsed = 1 | Wrong = 2
+    statement_id: Option<StatementId>,       // optional (omitted when absent): the claim the verdict is about
+}
+```
+
+The caller's verdicts on memories a recall returned. They feed recall ranking in the caller's `(namespace, space)`; they change no memory and no claim. Requires the `ENCODE` permission bit, because the request writes.
+
+- A nil `request_id`, an empty `items`, more than 64 items, or a memory named twice refuses the whole frame as `MalformedPayload`. Nothing is recorded from a refused frame.
+- A `verdict` byte outside `0..=2` refuses the whole frame. There is no unknown-verdict fallback: a misread verdict would move ranking the wrong way.
+- `Wrong` is a ranking signal, not a correction. The response names the current claims the `Wrong` memories evidence; the caller changes them with `STATEMENT_SUPERSEDE` or `STATEMENT_RETRACT`.
+- A repeat of a `request_id` counts once and is answered from the first application's receipt.
+
 ### 29. GET_CAPABILITIES_REQ (0x32)
 
 ```rust
@@ -514,7 +541,7 @@ struct SpaceDeleteRequest {
 }
 ```
 
-`SPACE_CREATE` is idempotent: a create for an existing space returns the existing row with `created = false`. Spaces are also created lazily by the first write that names one, so an explicit create is for provisioning metadata ahead of time, not a precondition for writing.
+`SPACE_CREATE` is idempotent: a create for an existing space returns the existing row with `created = false`, and a retry with the `request_id` that created the space returns the original answer, `created = true`. A space must be created with `SPACE_CREATE` before any memory read or write in it; a read or write in a space never created is refused with `InvalidArgument` (code 64, `0x0040`) and the message "space not found". No write creates a space.
 
 `SPACE_DELETE` is GDPR erasure of the caller's effective space: every row under `(namespace, space)` is removed, hard and immediately. There is no soft mode.
 
@@ -720,7 +747,6 @@ enum EncodeTraceStageStatus {
 struct EncodeStageArtifact {
     vector: Vec<f32>,
     record: Option<EncodeStageRecord>,
-    hype_questions: Vec<String>,
     keyword_fields: Vec<EncodeStageKeywordField>,
     graph: Option<EncodeStageGraph>,
 }
@@ -805,7 +831,7 @@ struct MemoryResult {
     occurred_at_unix_nanos: Option<u64>,     // client event time, echoed from ENCODE; None if not supplied
     edges_out_count: u32,
     edges_in_count: u32,
-    graph: Option<GraphEnrichment>,          // None unless include_graph = true (and the memory was extracted)
+    graph: Option<GraphEnrichment>,          // typed-graph enrichment; exact-space RECALL leaves it None (include_graph controls memory-edge expansion)
 }
 
 struct EdgeView { target: MemoryId, kind: EdgeKind, weight: f32 }
@@ -825,7 +851,7 @@ Returned on the final frame when the request set `trace = true`. It is the read-
 
 ```rust
 struct RecallTrace {
-    retrievers: Vec<RecallTraceRetriever>,
+    retrievers: Vec<RecallTraceRetriever>, // Semantic, Lexical, or Graph lanes; Graph appears only with include_graph
     filter_chain: RecallTraceFilterChain,
     rerank: Option<RecallTraceRerank>,
     total_latency_ms: f64,
@@ -833,7 +859,7 @@ struct RecallTrace {
 }
 
 struct RecallTraceRetriever {
-    name: RetrieverName,                     // Semantic | Lexical | Graph
+    name: RetrieverName,                     // Semantic, Lexical, or Graph; Graph appears only when include_graph is set
     status: RecallTraceRetrieverStatus,      // Success | Skipped | Timeout | Failure
     status_detail: String,                   // why it was skipped or how it failed
     latency_ms: f64,
@@ -1040,7 +1066,6 @@ enum StageKind {
     AutoEdge = 0,      // `SimilarTo` edges derived from HNSW k-NN of the new memory
     TemporalEdge = 1,  // `FollowedBy` edges derived from session adjacency
     Extractor = 2,     // entities/statements/relations extracted via the three-tier pipeline
-    Hype = 3,          // write-time hypothetical questions generated, embedded, and indexed
 }
 
 #[repr(u8)]
@@ -1054,17 +1079,10 @@ enum StagePayload {
     AutoEdge(StageAutoEdgePayload),
     TemporalEdge(StageTemporalEdgePayload),
     Extractor(StageExtractorPayload),
-    Hype(StageHypePayload),
 }
 
 struct StageAutoEdgePayload { edges_written: u32 }
 struct StageTemporalEdgePayload { edges_written: u32 }
-
-struct StageHypePayload {
-    questions_written: u32,
-    cost_micro_usd: u64,                     // LLM cost; 0 on a cache hit
-    error_message: String,                   // why the stage failed; empty unless outcome = Failed
-}
 
 struct StageExtractorPayload {
     entity_count: u32,
@@ -1075,9 +1093,9 @@ struct StageExtractorPayload {
 }
 ```
 
-**`Empty` and `Failed` are different answers and MUST NOT be collapsed.** A stage that ran and found nothing to write (`Empty`, zero counts) and a stage that could not run at all (`Failed`, also zero counts) produce identical counters, and the difference is the whole story: the first is a property of the memory's content, the second is a broken or unconfigured deployment. `stage_outcome` carries the distinction and `error_message` carries the reason — this is how a client sees that HyPE was skipped because the namespace has no registered LLM credential (see [`07_error_handling.md`](07_error_handling.md) §3.9) rather than because the text yielded no questions.
+**`Empty` and `Failed` are different answers and MUST NOT be collapsed.** A stage that ran and found nothing to write (`Empty`, zero counts) and a stage that could not run at all (`Failed`, also zero counts) produce identical counters, and the difference is the whole story: the first is a property of the memory's content, the second is a broken or unconfigured deployment. `stage_outcome` carries the distinction and `error_message` carries the reason — this is how a client sees that extraction was skipped because the namespace's LLM credential could not be resolved (see [`07_error_handling.md`](07_error_handling.md) §3.9) rather than because the text yielded nothing.
 
-A write triggers at most one `StageCompleted` event per `StageKind` — up to four per `ENCODE` (`AutoEdge`, `TemporalEdge`, `Extractor`, `Hype`), matching the `pending_stages` list on the `ENCODE_RESP` — published by the background worker that owns that stage as soon as it commits, in whatever order the workers actually finish (they are independent; a subscriber MUST NOT assume a fixed sequence). This is the live counterpart to the `EncodeTrace` returned by `ENCODE(wait: derived)` (see [05. Operations](../05_operations/02_write_pipeline.md) §17): `wait: derived` blocks for the same events and returns one populated snapshot afterward, while a `memory_ids`-scoped SUBSCRIBE (§7) surfaces each one live as it happens, without blocking the write. See §17e there for the recommended pattern combining `wait: ack` with a scoped SUBSCRIBE.
+A write triggers at most one `StageCompleted` event per `StageKind` — up to three per `ENCODE` (`AutoEdge`, `TemporalEdge`, `Extractor`), matching the `pending_stages` list on the `ENCODE_RESP` — published by the background worker that owns that stage as soon as it commits, in whatever order the workers actually finish (they are independent; a subscriber MUST NOT assume a fixed sequence). This is the live counterpart to the `EncodeTrace` returned by `ENCODE(wait: derived)` (see [05. Operations](../05_operations/02_write_pipeline.md) §17): `wait: derived` blocks for the same events and returns one populated snapshot afterward, while a `memory_ids`-scoped SUBSCRIBE (§7) surfaces each one live as it happens, without blocking the write. See §17e there for the recommended pattern combining `wait: ack` with a scoped SUBSCRIBE.
 
 #### 43.3 Edge-change events
 
@@ -1258,6 +1276,19 @@ The budget is spent per direction rather than across the pair. A single combined
 
 There is no `found: bool` on this response. An absent, foreign or forgotten memory is `MemoryNotFound`; an empty `artifact` means the bundle has not been written yet.
 
+### 63a. MEMORY_FEEDBACK_RESP (0xA9)
+
+```rust
+struct MemoryFeedbackResponse {
+    recorded: u32,                           // items applied
+    unknown: Vec<MemoryId>,                  // memories absent from the caller's space; not recorded
+    wrong_claims: Vec<StatementId>,          // at most 32 current claims the Wrong memories evidence
+    recorded_at_unix_nanos: u64,             // when the feedback was first applied; a repeat answers the same time
+}
+```
+
+`recorded + unknown.len()` is at most 64, the item ceiling of the request, and `wrong_claims` carries at most 32 claims. A frame outside either bound is refused as `MalformedPayload`. Unary: one frame per request.
+
 ### 64. GET_CAPABILITIES_RESP (0xB2)
 
 ```rust
@@ -1324,7 +1355,7 @@ struct MaterializeProceduralResponse {
 ```rust
 struct SpaceCreateResponse {
     space: String,                           // the human-readable structured space string, not the derived id
-    created: bool,                           // false on an idempotent replay
+    created: bool,                           // false when the space already existed; a retry of the creating request_id answers true again
     created_at_unix_nanos: u64,
     last_active_unix_nanos: u64,
     memory_count: u64,

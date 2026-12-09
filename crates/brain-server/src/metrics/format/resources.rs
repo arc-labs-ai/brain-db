@@ -560,8 +560,8 @@ mod tests {
 
     #[test]
     fn executor_metric_families_render_before_the_first_sample() {
-        let (tx, _rx) = flume::unbounded::<crate::shard::ShardRequest>();
-        let shards = [ShardHandle::new_for_test(7, tx)];
+        let (handle, _inbox) = crate::shard::test_support::detached_handle(7);
+        let shards = [handle];
         let mut out = Exposition::with_capacity(1024);
         emit_shard_runtime_metrics(&mut out, &shards);
         let out = out.into_string();

@@ -452,10 +452,6 @@ fn sample_encode_response_trace() -> EncodeResponse {
                 latency_us: 42_000,
                 detail: "entities=2 statements=1 relations=0 audit=Succeeded".into(),
                 artifact: Some(EncodeStageArtifact {
-                    hype_questions: vec![
-                        "Who works on brain?".into(),
-                        "What does niraj work on?".into(),
-                    ],
                     keyword_fields: vec![EncodeStageKeywordField {
                         field: "memory_text".into(),
                         terms: vec!["niraj".into(), "brain".into(), "works".into()],
@@ -595,6 +591,7 @@ fn sample_entity_get() -> EntityGetResponse {
     EntityGetResponse {
         entity: sample_entity_view(),
         resolved_from: vec![[7u8; 16], [8u8; 16]],
+        duplicate_candidates: vec![[9u8; 16]],
     }
 }
 
@@ -911,7 +908,6 @@ fn sample_memory_inspect_response() -> MemoryInspectResponse {
                 text_len: 20,
                 lsn: 42,
             }),
-            hype_questions: vec!["Who works on brain?".into()],
             keyword_fields: vec![EncodeStageKeywordField {
                 field: "memory_text".into(),
                 terms: vec!["niraj".into(), "brain".into(), "works".into()],
@@ -3027,6 +3023,7 @@ fn corpus() -> Vec<Case> {
         // the requested id, still carrying merged_into), so no redirect hop
         // was walked to reach it — the chain is empty.
         resolved_from: Vec::new(),
+        duplicate_candidates: Vec::new(),
     };
     cases.push(resp_case(
         "resp_entity_get_merged",
@@ -4311,7 +4308,7 @@ fn corpus() -> Vec<Case> {
         created_at_unix_nanos: EVENT_AT,
         edges_out_count: 5,
         embedding_model_fp: FP,
-        pending_stages: vec![StageKind::Extractor, StageKind::Hype],
+        pending_stages: vec![StageKind::Extractor, StageKind::AutoEdge],
         has_active_schema: true,
         trace: None,
     };

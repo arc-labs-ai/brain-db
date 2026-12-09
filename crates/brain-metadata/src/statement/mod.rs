@@ -6,7 +6,7 @@
 //! txn; commit is the caller's responsibility, which keeps multi-table
 //! atomicity in the substrate's single-writer-per-shard discipline.
 //!
-//! - [`crud`]: create / get + the shared invariant + index helpers.
+//! - [`crud`]: create / get + index helpers.
 //! - [`supersede`]: supersession chain mechanics.
 //! - [`tombstone`]: soft-delete (`tombstone`) and retract.
 //! - [`list`]: listing, the cell read, history-walk, the contested-cell
@@ -14,15 +14,20 @@
 //! - [`evidence`]: inline/overflow evidence packing and reclamation.
 //! - [`resolve`]: the truth ladder over a `(subject, predicate)` cell,
 //!   and the contest index a contested cell is read from.
+//! - `cell`: the write path into a cell — the verdict and the rows it
+//!   writes.
+//! - `row_write`: the row writes every statement mutation shares.
 //! - [`embed_queue`]: statements awaiting an embedding.
 //! - [`embed_text`]: the canonical text the Statement HNSW embeds.
 
+mod cell;
 pub mod crud;
 pub mod embed_queue;
 pub mod embed_text;
 pub mod evidence;
 pub mod list;
 pub mod resolve;
+mod row_write;
 pub mod supersede;
 pub mod tombstone;
 pub mod vector_frames;
@@ -34,7 +39,8 @@ pub use crud::{
     add_to_predicate_index, allocate_evidence_overflow, cell_index_insert, cell_index_remove,
     cell_index_resubject, cell_index_set_current, evidence_overflow_load,
     flip_by_subject_to_current, rekey_predicate_index, remove_from_predicate_index,
-    remove_from_session_index, statement_create, statement_get,
+    remove_from_session_index, statement_create, statement_create_resolved, statement_get,
+    statement_schema_version, write_statement_rows,
 };
 pub use embed_queue::{
     statement_embed_queue_len, statement_embed_queue_peek, statement_embed_queue_remove,
@@ -53,9 +59,9 @@ pub use list::{
     StatementPageExtra, DEFAULT_LIST_LIMIT,
 };
 pub use resolve::{
-    contest_audit_id, contest_claims, contest_list_open, contest_names, contest_record,
-    contest_resolve, contest_restore, contest_resubject, currency_from_byte, currency_to_byte,
-    ContestMoved,
+    cell_resettle, cell_resettle_revert, contest_audit_id, contest_claims, contest_list_open,
+    contest_names, contest_record, contest_resolve, contest_restore, contest_resubject,
+    currency_from_byte, currency_to_byte, CellEnding, ContestMoved,
 };
 pub use supersede::{
     statement_supersede, JudgeError, JudgeFuture, JudgeVerdict, StatementJudge,

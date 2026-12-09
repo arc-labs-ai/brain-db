@@ -134,7 +134,7 @@ pub enum EventType {
     RelationSuperseded = 26,
     /// One *stage* of a write's pipeline completed. The same envelope
     /// is published by every background worker (auto-edge, temporal-
-    /// edge, extractor, HyPE) once it has committed its derived phases
+    /// edge, extractor) once it has committed its derived phases
     /// for a memory. Subscribers waiting on a write's completion count
     /// down their `pending_stages` checklist as `StageCompleted`
     /// events arrive. `stage_payload` carries the per-stage detail
@@ -185,9 +185,6 @@ pub enum StageKind {
     /// Entities, statements, relations extracted from memory text via
     /// the three-tier pipeline (pattern → classifier → LLM).
     Extractor = 2,
-    /// Hypothetical questions generated for the new memory (write-time
-    /// HyPE), embedded and inserted into the memory HNSW index.
-    Hype = 3,
 }
 
 /// Verdict of a completed stage. Carried on every `StageCompleted`
@@ -222,7 +219,6 @@ pub enum StagePayload {
     AutoEdge(StageAutoEdgePayload),
     TemporalEdge(StageTemporalEdgePayload),
     Extractor(StageExtractorPayload),
-    Hype(StageHypePayload),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -295,29 +291,6 @@ mod stage_extractor_payload_wire_keys {
         }
         assert_eq!(keys.len(), 9, "an unlisted key appeared: {keys:?}");
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StageHypePayload {
-    /// How many hypothetical questions were embedded, persisted, and
-    /// inserted into the memory HNSW index.
-    pub questions_written: u32,
-    /// LLM micro-USD spent generating the questions (`0` on a cache
-    /// hit).
-    pub cost_micro_usd: u64,
-    /// Why the stage failed. Populated whenever the parent outcome is
-    /// [`StageOutcome::Failed`], empty otherwise. HyPE either produced
-    /// questions or could not run, so it has no partial state of the kind
-    /// [`StageExtractorPayload::error_message`] also reports on.
-    ///
-    /// Without this a failed HyPE stage could not explain itself. The
-    /// outcome byte said `Failed` and the two counters said zero, which is
-    /// also what a namespace with no provider key, a budget too small for a
-    /// reasoning model, and a dead embedder all look like. The reason
-    /// existed — every failure path logs it — but it reached only the
-    /// server's own stdout, so an operator reading the stage record saw
-    /// that something broke and had nothing to act on.
-    pub error_message: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -920,7 +893,7 @@ impl ClaimStateWire {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::cbor::{from_cbor_bytes, to_cbor_bytes};
+    use crate::cbor::{from_cbor_bytes, to_cbor_bytes};
     use crate::connection::handshake::AuthMethod;
     use crate::error::ErrorCode;
     use crate::ops::entity::ResolutionOutcomeWire;

@@ -17,6 +17,7 @@
 
 use brain_core::{EntityId, StatementId, TombstoneReason};
 use brain_storage::recovery::MetadataSinkError;
+use brain_storage::wal::payload::PhaseBodyRecord;
 use redb::{ReadableTable, WriteTransaction};
 
 use crate::db::MetadataDb;
@@ -118,11 +119,7 @@ impl MetadataDb {
     /// Replay an `EntityCreate` body: rebuild the identity row and
     /// re-seal its first mention, so the replayed entity carries the
     /// same tag and the same name the write produced.
-    pub(super) fn apply_entity_create(
-        &self,
-        lsn: u64,
-        body: &[u8],
-    ) -> Result<(), MetadataSinkError> {
+    fn apply_entity_create(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
         let b = decode_entity_create(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_create decode: {e}")))?;
         // The WAL body carries the identity row, so it already carries
@@ -139,7 +136,7 @@ impl MetadataDb {
         let keys = self
             .entity_keys()
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_create keys: {e}")))?;
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             // `entity_put` refuses a duplicate name tag, so a naive
             // re-apply of an already-recovered create would error. On a
@@ -195,15 +192,11 @@ impl MetadataDb {
     /// tombstone naming no row writes nothing. Either way nothing is
     /// written, one warning names the LSN and the entity id, and the boot
     /// completes.
-    pub(super) fn apply_entity_tombstone(
-        &self,
-        lsn: u64,
-        body: &[u8],
-    ) -> Result<(), MetadataSinkError> {
+    fn apply_entity_tombstone(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
         let b = decode_entity_tombstone(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_tombstone decode: {e}")))?;
         let id = EntityId::from(b.id);
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             let owner = entity_row_owner(&wtxn, id)?;
             if names_another_tenants_row(owner, b.scope()) {
@@ -220,7 +213,7 @@ impl MetadataDb {
                     MetadataSinkError::Corruption(format!("entity_tombstone keys: {e}"))
                 })?;
                 match entity_tombstone(&wtxn, keys, id) {
-                    Ok(()) => {}
+                    Ok(_) => {}
                     Err(e) if entity_rejection_is_replayable(&e) => {
                         tracing::warn!(
                             target: "brain_metadata::recovery",
@@ -256,18 +249,14 @@ impl MetadataDb {
     /// `(namespace, space)` is refused the way the write path refused it,
     /// and one naming no row writes nothing. Either way one warning names
     /// the LSN and the entity id, and the boot completes.
-    pub(super) fn apply_entity_update(
-        &self,
-        lsn: u64,
-        body: &[u8],
-    ) -> Result<(), MetadataSinkError> {
+    fn apply_entity_update(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
         let b = decode_entity_update(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_update decode: {e}")))?;
         let id = EntityId::from(b.id);
         let keys = self
             .entity_keys()
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_update keys: {e}")))?;
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             let owner = entity_row_owner(&wtxn, id)?;
             if names_another_tenants_row(owner, b.scope()) || owner.is_none() {
@@ -319,11 +308,7 @@ impl MetadataDb {
     /// was — checking `(namespace, version)` alone would find the base's row
     /// and skip the space's replay, and that space's schema would never be
     /// applied.
-    pub(super) fn apply_schema_update(
-        &self,
-        lsn: u64,
-        body: &[u8],
-    ) -> Result<(), MetadataSinkError> {
+    fn apply_schema_update(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
         let b =
             decode_schema_update(body).map_err(|e| SchemaReplayError::from(e).into_sink_error())?;
         let already = {
@@ -336,7 +321,7 @@ impl MetadataDb {
             return self.bump_next_lsn(lsn);
         }
 
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         if let Err(error) = replay_schema_update(&wtxn, &b) {
             drop(wtxn);
             if schema_rejection_is_replayable(&error) {
@@ -400,11 +385,7 @@ impl MetadataDb {
     /// the same one named there: the WAL journals the attempt BEFORE the
     /// apply decides whether it is legal, so a merge the write path refused
     /// is in the log too and replays forever.
-    pub(super) fn apply_entity_merge(
-        &self,
-        lsn: u64,
-        body: &[u8],
-    ) -> Result<(), MetadataSinkError> {
+    fn apply_entity_merge(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
         let b = decode_entity_merge(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_merge decode: {e}")))?;
         let survivor = EntityId::from(b.target);
@@ -414,7 +395,7 @@ impl MetadataDb {
         } else {
             MergeActor::Space(b.actor_space)
         };
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             // Both endpoints are the record's to merge, or neither is: the
             // survivor adopts the merged row's edges, statements and the
@@ -477,11 +458,7 @@ impl MetadataDb {
     /// naming an entity in another `(namespace, space)` is refused the way
     /// the write path refused it — the merge stands — and one warning names
     /// the LSN and the merged id. The boot completes either way.
-    pub(super) fn apply_entity_unmerge(
-        &self,
-        lsn: u64,
-        body: &[u8],
-    ) -> Result<(), MetadataSinkError> {
+    fn apply_entity_unmerge(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
         let b = decode_entity_unmerge(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_unmerge decode: {e}")))?;
         let merged = EntityId::from(b.merged);
@@ -490,7 +467,7 @@ impl MetadataDb {
         } else {
             MergeActor::Space(b.actor_space)
         };
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             // The merged row's survivor shares its scope (a merge never
             // crosses tenants), so the merged row's owner settles both.
@@ -542,18 +519,14 @@ impl MetadataDb {
     /// the write path refused it — the row keeps its canonical name and its
     /// alias trail — and a rename naming no row writes nothing. Either way
     /// one warning names the LSN and the entity id, and the boot completes.
-    pub(super) fn apply_entity_rename(
-        &self,
-        lsn: u64,
-        body: &[u8],
-    ) -> Result<(), MetadataSinkError> {
+    fn apply_entity_rename(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
         let b = decode_entity_rename(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_rename decode: {e}")))?;
         let id = EntityId::from(b.id);
         let keys = self
             .entity_keys()
             .map_err(|e| MetadataSinkError::Corruption(format!("entity_rename keys: {e}")))?;
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             let owner = entity_row_owner(&wtxn, id)?;
             if names_another_tenants_row(owner, b.scope()) || owner.is_none() {
@@ -601,11 +574,7 @@ impl MetadataDb {
     /// writes the overflow evidence row the statement cites, then
     /// `statement_create`s the row and stamps `IMPLICIT_PREDICATE` —
     /// mirroring the live apply path.
-    pub(super) fn apply_statement_create(
-        &self,
-        lsn: u64,
-        body: &[u8],
-    ) -> Result<(), MetadataSinkError> {
+    fn apply_statement_create(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
         let b = decode_statement_create(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("statement_create decode: {e}")))?;
         let overflow = b
@@ -619,7 +588,7 @@ impl MetadataDb {
         // The WAL body's `meta` is the full StatementMetadata, so it
         // carries the owning scope verbatim.
         let scope = b.meta.scope();
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             // The overflow row goes in BEFORE the create and OUTSIDE the
             // already-present guard. Before, because `statement_create`
@@ -734,11 +703,7 @@ impl MetadataDb {
 
     /// Replay a `StatementSupersede` body: flip the old row's chain and
     /// write the new statement, via `statement_supersede`.
-    pub(super) fn apply_statement_supersede(
-        &self,
-        lsn: u64,
-        body: &[u8],
-    ) -> Result<(), MetadataSinkError> {
+    fn apply_statement_supersede(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
         let b = decode_statement_supersede(body).map_err(|e| {
             MetadataSinkError::Corruption(format!("statement_supersede decode: {e}"))
         })?;
@@ -751,7 +716,7 @@ impl MetadataDb {
             )
         })?;
         let old_id = StatementId::from(b.old_id);
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             // The replacement's overflow evidence, on the same terms as a
             // create's: `statement_supersede` inserts the new row through
@@ -816,17 +781,13 @@ impl MetadataDb {
     /// the write path refused it — the row it names stays current — and a
     /// tombstone naming no row writes nothing. Either way one warning names
     /// the LSN and the statement id, and the boot completes.
-    pub(super) fn apply_statement_tombstone(
-        &self,
-        lsn: u64,
-        body: &[u8],
-    ) -> Result<(), MetadataSinkError> {
+    fn apply_statement_tombstone(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
         let b = decode_statement_tombstone(body).map_err(|e| {
             MetadataSinkError::Corruption(format!("statement_tombstone decode: {e}"))
         })?;
         let id = StatementId::from(b.id);
         let reason = TombstoneReason::from_u8(b.reason).unwrap_or(TombstoneReason::UserRequest);
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             let owner = {
                 let t = wtxn.open_table(STATEMENTS_TABLE).map_err(transient)?;
@@ -902,7 +863,7 @@ impl MetadataDb {
     ///     write path refused the operation (`apply_resolve_conflict`
     ///     answers `NotFound`) and replay reproduces the refusal with one
     ///     warning naming the LSN and the survivor.
-    pub(super) fn apply_statement_resolve_conflict(
+    fn apply_statement_resolve_conflict(
         &self,
         lsn: u64,
         body: &[u8],
@@ -913,7 +874,7 @@ impl MetadataDb {
         let subject = EntityId::from(b.subject);
         let predicate = brain_core::PredicateId(b.predicate_id);
         let survivor = StatementId::from(b.survivor);
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             let outcome = {
                 let t = wtxn
@@ -984,15 +945,11 @@ impl MetadataDb {
     /// A record whose target is already voided writes nothing — which is
     /// what makes a second replay indistinguishable from the first, and in
     /// particular keeps the reverts from running twice.
-    pub(super) fn apply_statement_void(
-        &self,
-        lsn: u64,
-        body: &[u8],
-    ) -> Result<(), MetadataSinkError> {
+    fn apply_statement_void(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
         let b = decode_statement_void(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("statement_void decode: {e}")))?;
         let id = StatementId::from(b.id);
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             match void_statement(
                 &wtxn,
@@ -1035,11 +992,7 @@ impl MetadataDb {
     ///
     /// A row already at the record's tier is left alone, so replaying the
     /// record twice is indistinguishable from replaying it once.
-    pub(super) fn apply_statement_retier(
-        &self,
-        lsn: u64,
-        body: &[u8],
-    ) -> Result<(), MetadataSinkError> {
+    fn apply_statement_retier(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
         let b = decode_statement_retier(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("statement_retier decode: {e}")))?;
         let id = StatementId::from(b.id);
@@ -1049,7 +1002,7 @@ impl MetadataDb {
                 b.new_tier
             ))
         })?;
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             match retier_statement(&wtxn, b.scope(), id, new_tier, b.at_unix_nanos) {
                 Ok(RetierOutcome::Retiered { .. }) | Ok(RetierOutcome::AlreadyAtTier(_)) => {}
@@ -1106,7 +1059,8 @@ fn merge_rejection_is_replayable(e: &EntityMergeOpError) -> bool {
         | EntityMergeOpError::SelfMerge
         | EntityMergeOpError::TypeMismatch { .. }
         | EntityMergeOpError::LowConfidence(_)
-        | EntityMergeOpError::OutOfGracePeriod => true,
+        | EntityMergeOpError::OutOfGracePeriod
+        | EntityMergeOpError::BoundExceeded(_) => true,
         EntityMergeOpError::Storage(_)
         | EntityMergeOpError::Table(_)
         | EntityMergeOpError::TrigramOp(_)
@@ -1162,6 +1116,7 @@ fn entity_rejection_is_replayable(e: &EntityOpError) -> bool {
         | EntityOpError::Storage(_)
         | EntityOpError::Table(_)
         | EntityOpError::TrigramOp(_)
+        | EntityOpError::MergeProposal(_)
         | EntityOpError::MergeRedirectCycle(_) => false,
     }
 }
@@ -1260,14 +1215,10 @@ impl MetadataDb {
     /// completes the boot: there is no such thing as a space without a key, the
     /// destruction is irreversible, and the write path refused the same create
     /// when it was made.
-    pub(super) fn apply_space_create(
-        &self,
-        lsn: u64,
-        body: &[u8],
-    ) -> Result<(), MetadataSinkError> {
+    fn apply_space_create(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
         let b = decode_space_create(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("space_create decode: {e}")))?;
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             match crate::registry::space_create(
                 &wtxn,
@@ -1306,7 +1257,7 @@ impl MetadataDb {
 
     /// Replay a `SpaceDelete` body via `registry::space_delete_registry`
     /// (idempotent — deleting an already-gone space is a no-op).
-    pub(super) fn apply_space_delete(
+    fn apply_space_delete(
         &self,
         lsn: u64,
         timestamp_ns: u64,
@@ -1314,7 +1265,7 @@ impl MetadataDb {
     ) -> Result<(), MetadataSinkError> {
         let b = decode_space_delete(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("space_delete decode: {e}")))?;
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             crate::registry::space_delete_registry(
                 &wtxn,
@@ -1351,14 +1302,10 @@ impl MetadataDb {
     /// A session create brings its owning space row into being, so it mints
     /// that space's key. A session in a space whose key a purge destroyed
     /// provisions nothing and completes the boot.
-    pub(super) fn apply_session_create(
-        &self,
-        lsn: u64,
-        body: &[u8],
-    ) -> Result<(), MetadataSinkError> {
+    fn apply_session_create(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
         let b = decode_session_create(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("session_create decode: {e}")))?;
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             match crate::registry::session_create(
                 &wtxn,
@@ -1399,14 +1346,10 @@ impl MetadataDb {
     }
 
     /// Replay a `SessionDelete` body via `registry::session_delete_registry`.
-    pub(super) fn apply_session_delete(
-        &self,
-        lsn: u64,
-        body: &[u8],
-    ) -> Result<(), MetadataSinkError> {
+    fn apply_session_delete(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
         let b = decode_session_delete(body)
             .map_err(|e| MetadataSinkError::Corruption(format!("session_delete decode: {e}")))?;
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             crate::registry::session_delete_registry(
                 &wtxn,
@@ -1419,6 +1362,62 @@ impl MetadataDb {
         }
         wtxn.commit().map_err(transient)?;
         Ok(())
+    }
+}
+
+impl super::PhaseReplay for MetadataDb {
+    fn apply_phase_body(
+        &self,
+        lsn: u64,
+        timestamp_ns: u64,
+        record: &PhaseBodyRecord,
+    ) -> Result<(), MetadataSinkError> {
+        use brain_storage::wal::kinds::WalRecordKind;
+        match record.kind {
+            WalRecordKind::EntityCreate => self.apply_entity_create(lsn, &record.body),
+            WalRecordKind::EntityUpdate => self.apply_entity_update(lsn, &record.body),
+            WalRecordKind::EntityRename => self.apply_entity_rename(lsn, &record.body),
+            WalRecordKind::EntityMerge => self.apply_entity_merge(lsn, &record.body),
+            WalRecordKind::EntityUnmerge => self.apply_entity_unmerge(lsn, &record.body),
+            WalRecordKind::EntityTombstone => self.apply_entity_tombstone(lsn, &record.body),
+            WalRecordKind::StatementCreate => self.apply_statement_create(lsn, &record.body),
+            WalRecordKind::StatementSupersede => self.apply_statement_supersede(lsn, &record.body),
+            WalRecordKind::StatementTombstone => self.apply_statement_tombstone(lsn, &record.body),
+            WalRecordKind::SchemaUpdate => self.apply_schema_update(lsn, &record.body),
+            WalRecordKind::SpaceCreate => self.apply_space_create(lsn, &record.body),
+            WalRecordKind::SpaceDelete => self.apply_space_delete(lsn, timestamp_ns, &record.body),
+            WalRecordKind::SessionCreate => self.apply_session_create(lsn, &record.body),
+            WalRecordKind::SessionDelete => self.apply_session_delete(lsn, &record.body),
+            // The three currency-moving operations (§6c).
+            WalRecordKind::StatementResolveConflict => {
+                self.apply_statement_resolve_conflict(lsn, &record.body)
+            }
+            WalRecordKind::StatementVoid => self.apply_statement_void(lsn, &record.body),
+            WalRecordKind::StatementRetier => self.apply_statement_retier(lsn, &record.body),
+            // Two kinds carry no durable state and are the only
+            // phase bodies this sink advances past. `Audit` is an
+            // extractor/resolution audit entry; `StageCompleted` is
+            // a subscribe-replay change-feed record, which the
+            // recovery driver already drops on its
+            // `FLAG_SUBSCRIBE_EVENT` before the sink sees it.
+            WalRecordKind::Audit | WalRecordKind::StageCompleted => self.bump_next_lsn(lsn),
+            // A PHASE BODY THIS BUILD DOES NOT REPLAY IS A REFUSAL.
+            //
+            // The alternative — advance `next_lsn` and move on — is
+            // the defect this arm exists to close: a record that
+            // moves a claim's currency, skipped in silence, restores
+            // a claim to a state an operator deliberately left. A
+            // boot that stops is recoverable; a boot that silently
+            // disagrees with the log is not. There is no
+            // dual-read and no unknown-kind tolerance: the kind set
+            // is the format, and the format is versioned by
+            // `WAL_SEGMENT_FORMAT_VERSION`.
+            other => Err(MetadataSinkError::Corruption(format!(
+                "WAL record kind {other:?} (0x{:02X}) at LSN {lsn} carries a phase body \
+                 this build does not replay; skipping it would lose whatever state it moved",
+                other.as_u8()
+            ))),
+        }
     }
 }
 

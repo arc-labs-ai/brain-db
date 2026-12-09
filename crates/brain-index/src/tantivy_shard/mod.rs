@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::{OnceLock, RwLock};
 
@@ -750,6 +750,7 @@ pub const DEFAULT_WRITER_PERMITS: usize = 4;
 pub struct WriterPermits {
     total: usize,
     available: Arc<AtomicUsize>,
+    release_requested: Arc<AtomicBool>,
 }
 
 impl WriterPermits {
@@ -759,7 +760,26 @@ impl WriterPermits {
         Self {
             total,
             available: Arc::new(AtomicUsize::new(total)),
+            release_requested: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Record that a caller found no permit free. Every holder of an idle
+    /// writer sharing this pool sees the request and may give one back.
+    pub fn request_release(&self) {
+        self.release_requested.store(true, Ordering::Release);
+    }
+
+    /// Whether a caller is waiting for a permit that no one has released yet.
+    #[must_use]
+    pub fn release_requested(&self) -> bool {
+        self.release_requested.load(Ordering::Acquire)
+    }
+
+    /// Mark the outstanding request served. Called by the holder that gave a
+    /// permit back.
+    pub fn clear_release_request(&self) {
+        self.release_requested.store(false, Ordering::Release);
     }
 
     #[must_use]

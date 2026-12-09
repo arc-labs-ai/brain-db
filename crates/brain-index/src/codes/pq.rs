@@ -255,7 +255,7 @@ mod tests {
 
     #[test]
     fn training_is_deterministic_in_centroids_fingerprint_and_codes() {
-        let mut random = Xorshift(0xb58f_47ac_1362_9de0);
+        let mut random = Xorshift::new(0xb58f_47ac_1362_9de0);
         let sample: Vec<_> = (0..PQ_CENTROIDS.saturating_add(1))
             .map(|_| random.vector())
             .collect();
@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn random_normalized_vectors_preserve_shortlist_recall_and_mean_dot_accuracy() {
-        let mut random = Xorshift(0x9a53_e271_4f86_bc0d);
+        let mut random = Xorshift::new(0x9a53_e271_4f86_bc0d);
         let sample: Vec<_> = (0..PQ_CENTROIDS).map(|_| random.vector()).collect();
         let book = Codebook::train(&sample, 1).unwrap();
         let query = random.vector();

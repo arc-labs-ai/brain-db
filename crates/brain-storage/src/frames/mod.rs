@@ -36,10 +36,12 @@ pub mod pipeline;
 pub mod rebuild;
 pub mod rehydrate;
 pub mod segment;
+pub mod segment_reader;
 pub mod snapshot_set;
 pub mod writer;
 
 pub use segment::{SegmentError, SegmentFrame, VectorSegment};
+pub use segment_reader::{HandleScan, HeldSegment, SegmentHandles};
 
 /// Bytes one vector occupies inside a frame body.
 pub const VECTOR_BYTES: usize = VECTOR_DIM.saturating_mul(core::mem::size_of::<f32>());

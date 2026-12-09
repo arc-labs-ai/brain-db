@@ -45,7 +45,7 @@ use aws_lc_rs::hmac;
 use aws_lc_rs::rand::fill;
 use zeroize::Zeroizing;
 
-use crate::sealed::{CryptoError, KeyRing};
+use crate::sealed::{Binding, CryptoError, KeyRing, SealedSecret};
 
 /// Bytes in a space key: 256 bits of stored randomness, like every other key
 /// in the tree below the KEK.
@@ -88,19 +88,43 @@ impl SpaceKey {
         Ok(Self(key))
     }
 
-    /// Take a space key back from the bytes the keystore unwrapped.
+    /// Take a space key back from the buffer the keystore unwrapped it into.
+    /// The buffer is consumed, so the unwrapped bytes live on only inside
+    /// the returned key.
     ///
     /// # Errors
-    /// [`CryptoError::InvalidKek`] when `bytes` is not [`SPACE_KEY_LEN`]
+    /// [`CryptoError::InvalidKek`] when `material` is not [`SPACE_KEY_LEN`]
     /// long.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
-        let bytes: [u8; SPACE_KEY_LEN] = bytes.try_into().map_err(|_| CryptoError::InvalidKek)?;
-        Ok(Self(Zeroizing::new(bytes)))
+    pub fn from_unwrapped(material: Zeroizing<Vec<u8>>) -> Result<Self, CryptoError> {
+        if material.len() != SPACE_KEY_LEN {
+            return Err(CryptoError::InvalidKek);
+        }
+        let mut key = Zeroizing::new([0u8; SPACE_KEY_LEN]);
+        key.copy_from_slice(&material);
+        Ok(Self(key))
     }
 
-    /// The key material, for the keystore to wrap. Never leaves the crate.
-    pub(crate) fn expose(&self) -> &[u8; SPACE_KEY_LEN] {
-        &self.0
+    /// This key sealed under `ring`, the deployment key ring, for the
+    /// keystore slot `binding` names. The sealed form is the only form in
+    /// which a space key leaves this type.
+    ///
+    /// # Errors
+    /// [`CryptoError`] when `ring` cannot seal.
+    pub fn seal_under(
+        &self,
+        ring: &KeyRing,
+        binding: Binding<'_>,
+    ) -> Result<SealedSecret, CryptoError> {
+        ring.seal(self.0.as_ref(), binding)
+    }
+
+    /// The ring that wraps the subject data keys beneath this key at
+    /// `generation`. See [`wrapping_ring`].
+    ///
+    /// # Errors
+    /// [`CryptoError::InvalidKek`] when the derived subkey cannot form a ring.
+    pub fn wrapping_ring(&self, generation: u32) -> Result<KeyRing, CryptoError> {
+        wrapping_ring(self.0.as_ref(), generation)
     }
 
     /// The MAC key for this space's entity name tags.
@@ -252,7 +276,10 @@ impl TagReindex for NoEntityTags {
 /// generation becomes the ring's key id, so a wrapping made under an earlier
 /// generation of a rotated parent names the generation it needs instead of
 /// failing as a corrupt ciphertext.
-pub(crate) fn wrapping_ring(material: &[u8], generation: u32) -> Result<KeyRing, CryptoError> {
+///
+/// # Errors
+/// [`CryptoError::InvalidKek`] when the derived subkey cannot form a ring.
+pub fn wrapping_ring(material: &[u8], generation: u32) -> Result<KeyRing, CryptoError> {
     let subkey = Zeroizing::new(subkey(material, WRAPPING_DOMAIN));
     KeyRing::new(generation, subkey.as_ref())
 }
@@ -276,12 +303,13 @@ mod tests {
         let a = SpaceKey::generate().unwrap();
         let b = SpaceKey::generate().unwrap();
         assert_ne!(
-            a.expose(),
-            b.expose(),
+            a.0.as_slice(),
+            b.0.as_slice(),
             "a space key is minted random, never derived from its scope"
         );
-        assert_eq!(a.expose().len(), SPACE_KEY_LEN);
-        assert!(SpaceKey::from_bytes(&[0u8; 16]).is_err());
+        assert_eq!(a.0.len(), SPACE_KEY_LEN);
+        assert!(SpaceKey::from_unwrapped(Zeroizing::new(vec![0u8; SPACE_KEY_LEN - 1])).is_err());
+        assert!(SpaceKey::from_unwrapped(Zeroizing::new(vec![0u8; SPACE_KEY_LEN + 1])).is_err());
     }
 
     #[test]
@@ -293,11 +321,11 @@ mod tests {
         let tag_key = sk.name_tag_mac_key();
         assert_ne!(
             tag_key.as_bytes().as_slice(),
-            sk.expose().as_slice(),
+            sk.0.as_slice(),
             "the tag key is derived, not the space key itself"
         );
 
-        let wrapping = wrapping_ring(sk.expose(), 1).unwrap();
+        let wrapping = sk.wrapping_ring(1).unwrap();
         let as_tag_key = KeyRing::new(1, tag_key.as_bytes()).unwrap();
         let binding = crate::sealed::Binding::row("acme", "row-1", "test");
         let sealed = wrapping.seal(b"a data key", binding).unwrap();
@@ -305,6 +333,57 @@ mod tests {
             as_tag_key.open(&sealed, binding),
             Err(CryptoError::OpenFailed),
             "the name-tag MAC key must not open a wrapping made under the same space key"
+        );
+    }
+
+    #[test]
+    fn a_sealed_space_key_opens_only_under_its_own_slot() {
+        let sk = SpaceKey::generate().unwrap();
+        let ring = KeyRing::new(1, &[7u8; 32]).unwrap();
+        let slot = crate::sealed::Binding::row("acme", "space-key/prod", "test");
+        let other = crate::sealed::Binding::row("acme", "space-key/dev", "test");
+        let sealed = sk.seal_under(&ring, slot).unwrap();
+        let opened = ring.open(&sealed, slot).unwrap();
+        assert_eq!(
+            opened.as_slice(),
+            sk.0.as_slice(),
+            "the deployment ring opens the sealed space key back to its material"
+        );
+        assert_eq!(
+            ring.open(&sealed, other),
+            Err(CryptoError::OpenFailed),
+            "a sealed space key is bound to the slot it was sealed for"
+        );
+    }
+
+    #[test]
+    fn the_wrapping_ring_is_derived_from_the_space_key_and_its_generation() {
+        let sk = SpaceKey::generate().unwrap();
+        let binding = crate::sealed::Binding::row("acme", "row-1", "test");
+        let sealed = sk
+            .wrapping_ring(3)
+            .unwrap()
+            .seal(b"a data key", binding)
+            .unwrap();
+        let reopened = SpaceKey::from_unwrapped(Zeroizing::new(sk.0.to_vec())).unwrap();
+        assert_eq!(
+            reopened
+                .wrapping_ring(3)
+                .unwrap()
+                .open(&sealed, binding)
+                .unwrap()
+                .as_slice(),
+            b"a data key",
+            "the same space key derives the same wrapping ring"
+        );
+        assert!(
+            SpaceKey::generate()
+                .unwrap()
+                .wrapping_ring(3)
+                .unwrap()
+                .open(&sealed, binding)
+                .is_err(),
+            "another space key cannot unwrap what this one wrapped"
         );
     }
 

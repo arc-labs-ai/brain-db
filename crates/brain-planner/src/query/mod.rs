@@ -5,11 +5,21 @@ mod explain;
 mod logical;
 mod physical;
 mod scope;
+mod stats;
 
 pub use budget::{Estimate, OperatorBudget, OperatorMetrics, QueryBudget, QueryBudgetError};
 pub use logical::*;
+pub use physical::UnsupportedShape;
 pub use physical::{
-    AccessStrategy, ExactRecallLoweringError, ExactRecallPlan, PhysicalAccess, PhysicalFuse,
-    PhysicalPlan, PhysicalPlanError, PhysicalUnary, UnaryOperator,
+    AccessStrategy, ClaimLane, ClaimedRecall, ExactRecallLoweringError, ExactRecallPlan,
+    PhysicalAccess, PhysicalFuse, PhysicalPlan, PhysicalPlanError, PhysicalUnary, PlannedRecall,
+    UnaryOperator, EXACT_RECALL_BUDGET,
 };
 pub use scope::*;
+pub use stats::{
+    LexicalState, SpaceCounts, SpacePlanContext, SpaceStats, SpaceStatsError, VectorResidency,
+};
+
+#[cfg(test)]
+#[path = "lower_tests.rs"]
+mod lower_tests;

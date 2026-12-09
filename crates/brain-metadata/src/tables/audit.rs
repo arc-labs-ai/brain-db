@@ -6,9 +6,8 @@
 //! input hash, indexed three ways (by-memory / by-extractor / by-time).
 
 use crate::impl_redb_rkyv_value;
-use crate::tables::entity_mention::{
-    push_hex, MentionKeyError, RowAad, SubjectDataKeys, SubjectId,
-};
+use crate::row_aad::push_hex;
+use crate::tables::entity_mention::{MentionKeyError, RowAad, SubjectDataKeys, SubjectId};
 use crate::RowScope;
 use brain_core::{AuditId, EntityId, MemoryId};
 use brain_crypto::SealedSecret;

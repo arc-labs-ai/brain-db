@@ -94,14 +94,14 @@ fn validate_link(
     Ok(Ok(weight))
 }
 
-impl MetadataDb {
-    pub(super) fn apply_link(
+impl super::EdgeReplay for MetadataDb {
+    fn apply_link(
         &self,
         lsn: u64,
         timestamp_ns: u64,
         p: &LinkPayload,
     ) -> Result<(), MetadataSinkError> {
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             match validate_link(&wtxn, p)? {
                 Err(
@@ -162,13 +162,13 @@ impl MetadataDb {
         Ok(())
     }
 
-    pub(super) fn apply_unlink(
+    fn apply_unlink(
         &self,
         lsn: u64,
         _timestamp_ns: u64,
         p: &UnlinkPayload,
     ) -> Result<(), MetadataSinkError> {
-        let wtxn = self.db.begin_write().map_err(transient)?;
+        let wtxn = self.db().begin_write().map_err(transient)?;
         {
             let record = RowScope::from_bytes(p.namespace_id.raw(), <[u8; 16]>::from(p.space_id));
             if names_another_tenants_memory(&wtxn, p.source, p.target, record)? {

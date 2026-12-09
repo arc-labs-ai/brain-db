@@ -171,7 +171,7 @@
     "name": "resp_encode_trace",
     "opcode": "0x00A0",
     "kind": "response",
-    "payload_len": 1677
+    "payload_len": 1615
   },
   {
     "name": "resp_recall",
@@ -249,7 +249,7 @@
     "name": "resp_entity_get",
     "opcode": "0x01B1",
     "kind": "response",
-    "payload_len": 331
+    "payload_len": 370
   },
   {
     "name": "resp_entity_list",
@@ -291,13 +291,13 @@
     "name": "resp_memory_inspect",
     "opcode": "0x00A8",
     "kind": "response",
-    "payload_len": 741
+    "payload_len": 705
   },
   {
     "name": "resp_memory_inspect_truncated",
     "opcode": "0x00A8",
     "kind": "response",
-    "payload_len": 743
+    "payload_len": 707
   },
   {
     "name": "resp_graph_fetch",
@@ -807,7 +807,7 @@
     "name": "resp_entity_get_merged",
     "opcode": "0x01B1",
     "kind": "response",
-    "payload_len": 329
+    "payload_len": 351
   },
   {
     "name": "req_relation_get",

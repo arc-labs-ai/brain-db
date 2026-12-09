@@ -61,7 +61,7 @@ use crate::tables::contradiction::STATEMENT_CONTRADICTION_AUDIT_TABLE;
 use crate::tables::edge::{self, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::entity::{
     ENTITIES_TABLE, ENTITY_ALIAS_TAGS_TABLE, ENTITY_BY_NAME_TAG_TABLE, ENTITY_BY_TYPE_TABLE,
-    ENTITY_TRIGRAMS_TABLE, ENTITY_VECTORS_TABLE,
+    ENTITY_MERGED_FROM_TABLE, ENTITY_TRIGRAMS_TABLE, ENTITY_VECTORS_TABLE,
 };
 use crate::tables::entity_mention::{
     ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_BY_SUBJECT_TABLE, ENTITY_MENTIONS_TABLE,
@@ -178,6 +178,8 @@ pub enum SpacePurgeError {
     /// leave every backup of them decryptable.
     #[error("space key: {0}")]
     SpaceKey(#[from] crate::registry::keys::SpaceKeyError),
+    #[error("merge proposals: {0}")]
+    MergeProposal(#[from] crate::entity::duplicates::MergeProposalError),
 }
 
 /// Erases every row the `(namespace, space)` scope owns, in the caller's write
@@ -704,7 +706,8 @@ fn purge_relations(
     Ok(erased)
 }
 
-/// Erase each entity's primary row, its stored vector, and every edge at it.
+/// Erase each entity's primary row, its stored vector, every edge at it, and
+/// every merge proposal naming it on either side.
 fn purge_entities(
     wtxn: &WriteTransaction,
     space_id: [u8; 16],
@@ -725,7 +728,9 @@ fn purge_entities(
         }
         wtxn.open_table(ENTITIES_TABLE)?.remove(id)?;
         wtxn.open_table(ENTITY_VECTORS_TABLE)?.remove(id)?;
-        purge_node_edges(wtxn, NodeRef::Entity(EntityId::from_bytes(*id)))?;
+        let entity = EntityId::from_bytes(*id);
+        purge_node_edges(wtxn, NodeRef::Entity(entity))?;
+        crate::entity::duplicates::merge_proposals_remove_entity(wtxn, entity)?;
         erased += 1;
     }
     Ok(erased)
@@ -919,6 +924,12 @@ fn purge_scoped_indexes(
         ENTITY_BY_TYPE_TABLE,
         (ns, sp, 0u32, [0u8; 16]),
         (ns, sp, u32::MAX, [0xFFu8; 16])
+    );
+    purge_range!(
+        wtxn,
+        ENTITY_MERGED_FROM_TABLE,
+        (ns, sp, [0u8; 16], [0u8; 16]),
+        (ns, sp, [0xFFu8; 16], [0xFFu8; 16])
     );
     purge_range!(
         wtxn,
@@ -2101,6 +2112,10 @@ mod tests {
                 },
             )
             .expect("merge overflow row");
+        wtxn.open_table(ENTITY_MERGED_FROM_TABLE)
+            .expect("merged-from")
+            .insert(&(namespace_id, space, entities[0], [0xFFu8; 16]), &T0)
+            .expect("merged-from row");
 
         let proposal_id = MergeId::new();
         enqueue_merge_proposal(
@@ -2747,6 +2762,7 @@ mod tests {
             ),
             count!("entity_trigrams", ENTITY_TRIGRAMS_TABLE),
             count!("entity_by_type", ENTITY_BY_TYPE_TABLE),
+            count!("entity_merged_from", ENTITY_MERGED_FROM_TABLE),
             count!("entity_resolution_audit", ENTITY_RESOLUTION_AUDIT_TABLE),
             count!("merge_log", MERGE_LOG_TABLE),
             count!("entity_merge_audit_overflow", ENTITY_MERGE_AUDIT_OVERFLOW),
@@ -2962,7 +2978,7 @@ mod tests {
 
     /// The merge log carries the aliases and operator reason a merge folded
     /// in, and names the entities it merged. An erase leaves neither the
-    /// record nor its overflow chunks.
+    /// record, its overflow chunks, nor the survivor's merged-from rows.
     #[test]
     fn an_erased_space_leaves_no_merge_history() {
         let (_dir, db) = open_db();
@@ -2989,6 +3005,26 @@ mod tests {
                 "the erased space's own string survived in a merge record"
             );
         }
+        let merged_from = rtxn.open_table(ENTITY_MERGED_FROM_TABLE).unwrap();
+        assert!(
+            merged_from
+                .get(&(
+                    sibling.namespace_id,
+                    sibling.space,
+                    sibling.entities[0],
+                    [0xFFu8; 16]
+                ))
+                .unwrap()
+                .is_some(),
+            "a surviving space's merged-from row was erased"
+        );
+        for entry in merged_from.iter().unwrap() {
+            assert_ne!(
+                entry.unwrap().0.value().1,
+                doomed.space,
+                "a merged-from row of the erased space survived"
+            );
+        }
         let overflow = rtxn.open_table(ENTITY_MERGE_AUDIT_OVERFLOW).unwrap();
         assert!(
             overflow
@@ -3009,6 +3045,48 @@ mod tests {
     /// A merge proposal names the pair of entities it would merge, both of
     /// which the erase deletes. The proposals go with them, under every
     /// status, so nothing is left to dereference a deleted entity.
+    /// A duplicate proposal between two of the erased space's entities goes
+    /// with them; a sibling space's proposal stays.
+    #[test]
+    fn an_erased_space_leaves_no_duplicate_proposal() {
+        use crate::entity::duplicates::{
+            merge_proposal_put, merge_proposals_of, MergeProposal, ProposalRule,
+        };
+        let (_dir, db) = open_db();
+        let doomed = seed(&db, "acme", "u:1");
+        let sibling = seed(&db, "acme", "u:2");
+        let pair = |seeded: &Seeded| {
+            (
+                EntityId::from(seeded.entities[0]),
+                EntityId::from(seeded.entities[1]),
+            )
+        };
+        {
+            let wtxn = db.write_txn().expect("write txn");
+            for (new_entity, candidate) in [pair(&doomed), pair(&sibling)] {
+                let proposal = MergeProposal {
+                    candidate,
+                    score: 700,
+                    rule: ProposalRule::Extraction,
+                    at_unix_nanos: T0,
+                };
+                merge_proposal_put(&wtxn, new_entity, proposal).expect("proposal");
+            }
+            wtxn.commit().expect("commit proposals");
+        }
+        purge(&db, doomed.namespace_id, doomed.space);
+        let rtxn = db.read_txn().expect("read txn");
+        assert!(
+            merge_proposals_of(&rtxn, pair(&doomed).0)
+                .expect("proposals")
+                .is_empty(),
+            "a duplicate proposal of the erased space survived"
+        );
+        let kept = merge_proposals_of(&rtxn, pair(&sibling).0).expect("proposals");
+        assert_eq!(kept.len(), 1, "the sibling space's proposal was erased");
+        assert_eq!(kept[0].candidate, pair(&sibling).1);
+    }
+
     #[test]
     fn an_erased_space_leaves_no_merge_proposal() {
         let (_dir, db) = open_db();

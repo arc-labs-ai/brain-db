@@ -31,7 +31,7 @@ use brain_metadata::tables::extractor_audit::{
 use brain_ops::OpsContext;
 use brain_planner::SharedMetadataDb;
 use brain_protocol::shared::enums::{
-    EventType, StageAuditStatus, StageHypePayload, StageKind, StageOutcome, StagePayload,
+    EventType, StageAuditStatus, StageKind, StageOutcome, StagePayload,
 };
 use brain_workers::{ExtractorWorker, HypeGenerator, Worker, WorkerContext};
 use parking_lot::{Mutex as PLMutex, RwLock as PLRwLock};
@@ -791,22 +791,13 @@ async fn already_audited_memory_removes_stale_queue_row_without_reextracting() {
 struct FakeHypeLlmClient {
     reply: String,
     cost_micro_usd: u64,
-    /// When set, `complete` errors with this reason instead of replying.
-    /// Models the real failure shapes — no provider key for the namespace,
-    /// a completion budget too small for a reasoning model — which is the
-    /// only way to exercise the `Failed` publish path.
-    fail_with: Option<String>,
 }
 
 impl LlmClient for FakeHypeLlmClient {
     fn complete<'a>(&'a self, _request: LlmRequest) -> LlmFuture<'a> {
         let content = self.reply.clone();
         let cost_micro_usd = self.cost_micro_usd;
-        let fail_with = self.fail_with.clone();
         Box::pin(async move {
-            if let Some(reason) = fail_with {
-                return Err(brain_llm::LlmError::OutputDecodeFailed { reason });
-            }
             Ok(LlmResponse {
                 truncated: false,
                 content,
@@ -835,25 +826,6 @@ fn build_hype_generator(
     reply: &str,
     cost_micro_usd: u64,
 ) -> HypeGenerator {
-    build_hype_generator_inner(stores, tempdir, reply, cost_micro_usd, None)
-}
-
-/// As [`build_hype_generator`], but the LLM client fails with `reason`.
-fn build_failing_hype_generator(
-    stores: brain_planner::executor::context::NamespaceStores,
-    tempdir: &tempfile::TempDir,
-    reason: &str,
-) -> HypeGenerator {
-    build_hype_generator_inner(stores, tempdir, "", 0, Some(reason))
-}
-
-fn build_hype_generator_inner(
-    stores: brain_planner::executor::context::NamespaceStores,
-    tempdir: &tempfile::TempDir,
-    reply: &str,
-    cost_micro_usd: u64,
-    fail_with: Option<&str>,
-) -> HypeGenerator {
     let cache_path = tempdir.path().join("llm_cache.redb");
     let cache = LlmCacheDb::open(&cache_path).expect("open llm cache");
     let index = Arc::new(PLRwLock::new(
@@ -863,7 +835,6 @@ fn build_hype_generator_inner(
     let client: Arc<dyn LlmClient> = Arc::new(FakeHypeLlmClient {
         reply: reply.to_string(),
         cost_micro_usd,
-        fail_with: fail_with.map(str::to_string),
     });
     let (text_dispatcher, text_receiver) =
         brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
@@ -879,15 +850,11 @@ fn build_hype_generator_inner(
     )
 }
 
-/// A cycle whose worker has HyPE wired publishes exactly one
-/// `StageCompleted{Hype, Ok}` event per drained memory, carrying the
-/// memory-identifying `memory_id` field on the envelope (the same field
-/// the extractor's own `StageCompleted{Extractor}` publish uses) plus a
-/// `StagePayload::Hype` with the real question count and LLM cost the
-/// fake client reported. This is the event a `memory_ids`-scoped
-/// SUBSCRIBE filter matches against.
+/// A cycle whose worker has HyPE wired publishes exactly one stage
+/// completion per drained memory, the extractor's: HyPE is not a derivation
+/// stage, so a `--wait` caller's checklist never names it.
 #[tokio::test(flavor = "current_thread")]
-async fn hype_pass_publishes_one_ok_event_with_questions_and_cost() {
+async fn a_hype_wired_cycle_publishes_only_the_extractor_stage() {
     let registry = ExtractorRegistry::new();
     let fixture = build_fixture_with_registry_and_hype(
         registry,
@@ -909,186 +876,10 @@ async fn hype_pass_publishes_one_ok_event_with_questions_and_cost() {
     assert_eq!(drained, 1);
     tokio::time::sleep(Duration::from_millis(0)).await;
 
-    let events = drain_bus(&mut rx);
-    let hype_events: Vec<_> = events
-        .iter()
-        .filter(|e| {
-            e.event_type == EventType::StageCompleted && e.stage_kind == Some(StageKind::Hype)
-        })
+    let stages: Vec<_> = drain_bus(&mut rx)
+        .into_iter()
+        .filter(|e| e.event_type == EventType::StageCompleted && e.memory_id == memory_id)
+        .map(|e| e.stage_kind)
         .collect();
-    assert_eq!(
-        hype_events.len(),
-        1,
-        "expected exactly one StageCompleted{{Hype}}; got {}",
-        hype_events.len(),
-    );
-    let env = hype_events[0];
-    // The memory-identifying field: same `memory_id` field the sibling
-    // AutoEdge/TemporalEdge/Extractor `StageCompleted` publishes use, and
-    // the field a `memory_ids`-scoped SUBSCRIBE filter matches against.
-    assert_eq!(env.memory_id, memory_id);
-    assert_eq!(env.stage_outcome, Some(StageOutcome::Ok));
-    match env.stage_payload.as_ref().expect("payload populated") {
-        StagePayload::Hype(StageHypePayload {
-            questions_written,
-            cost_micro_usd,
-            error_message,
-        }) => {
-            assert_eq!(*questions_written, 3, "fake client returns 3 questions");
-            assert_eq!(*cost_micro_usd, 777, "fake client's cost, not a cache hit");
-            assert!(
-                error_message.is_empty(),
-                "a stage that succeeded carries no reason, got {error_message:?}",
-            );
-        }
-        other => panic!("unexpected stage payload: {other:?}"),
-    }
-}
-
-/// A memory whose HyPE pass yields zero questions (empty LLM reply)
-/// still publishes exactly one `StageCompleted{Hype, Empty}` event —
-/// mirroring how AutoEdge/TemporalEdge publish `Empty` rather than
-/// dropping the publish on a zero-output cycle, so a `--wait` caller
-/// never hangs.
-#[tokio::test(flavor = "current_thread")]
-async fn hype_pass_with_empty_reply_publishes_one_empty_event() {
-    let registry = ExtractorRegistry::new();
-    let fixture = build_fixture_with_registry_and_hype(
-        registry,
-        Some(&|stores, tempdir| build_hype_generator(stores, tempdir, "", 0)),
-    );
-    let mut rx = fixture.ops.events.receiver();
-
-    let memory_id = make_memory_id(201);
-    fixture.enqueue(memory_id, "text with no parseable questions");
-
-    let drained = run_cycle(&fixture).await;
-    assert_eq!(drained, 1);
-    tokio::time::sleep(Duration::from_millis(0)).await;
-
-    let events = drain_bus(&mut rx);
-    let hype_events: Vec<_> = events
-        .iter()
-        .filter(|e| {
-            e.event_type == EventType::StageCompleted && e.stage_kind == Some(StageKind::Hype)
-        })
-        .collect();
-    assert_eq!(hype_events.len(), 1);
-    let env = hype_events[0];
-    assert_eq!(env.memory_id, memory_id);
-    assert_eq!(env.stage_outcome, Some(StageOutcome::Empty));
-    match env.stage_payload.as_ref().expect("payload populated") {
-        StagePayload::Hype(StageHypePayload {
-            questions_written, ..
-        }) => {
-            assert_eq!(*questions_written, 0);
-        }
-        other => panic!("unexpected stage payload: {other:?}"),
-    }
-}
-
-/// A HyPE stage that could not run publishes `Failed` **with the reason**.
-///
-/// Without it, `Failed` plus `questions_written: 0` is the same record for a
-/// namespace with no provider key, a completion budget too small for a
-/// reasoning model, and a dead embedder — three faults with three different
-/// fixes. The cause is known at the failure site and logged, but with no field
-/// on the stage record to put it in, everything downstream (the write trace,
-/// the analytics row an operator actually reads) can say only that something
-/// broke.
-#[tokio::test(flavor = "current_thread")]
-async fn a_failed_hype_pass_publishes_the_reason_it_failed() {
-    let registry = ExtractorRegistry::new();
-    let fixture = build_fixture_with_registry_and_hype(
-        registry,
-        // The real text of the budget fault, so this test also pins that the
-        // provider's explanation survives the whole way to the stage record.
-        Some(&|stores, tempdir| {
-            build_failing_hype_generator(
-                stores,
-                tempdir,
-                "openai returned no content: the completion budget was spent before any \
-                 output (finish_reason=length)",
-            )
-        }),
-    );
-    let mut rx = fixture.ops.events.receiver();
-
-    let memory_id = make_memory_id(202);
-    fixture.enqueue(memory_id, "a memory whose hype pass cannot run");
-
-    let drained = run_cycle(&fixture).await;
-    assert_eq!(drained, 1);
-    tokio::time::sleep(Duration::from_millis(0)).await;
-
-    let events = drain_bus(&mut rx);
-    let hype_events: Vec<_> = events
-        .iter()
-        .filter(|e| {
-            e.event_type == EventType::StageCompleted && e.stage_kind == Some(StageKind::Hype)
-        })
-        .collect();
-    assert_eq!(hype_events.len(), 1);
-    let env = hype_events[0];
-    assert_eq!(env.memory_id, memory_id);
-    assert_eq!(
-        env.stage_outcome,
-        Some(StageOutcome::Failed),
-        "a stage that could not run is Failed, not Empty",
-    );
-    match env.stage_payload.as_ref().expect("payload populated") {
-        StagePayload::Hype(StageHypePayload {
-            questions_written,
-            error_message,
-            ..
-        }) => {
-            assert_eq!(*questions_written, 0);
-            assert!(
-                error_message.contains("finish_reason=length"),
-                "the failure must name its cause; got {error_message:?}",
-            );
-        }
-        other => panic!("unexpected stage payload: {other:?}"),
-    }
-}
-
-/// The `StageCompleted{Hype}` envelope carries the memory's real owning
-/// `space_id`, matching the sibling extractor-publish guarantee above —
-/// both publishers share the same `memory_scope` lookup in
-/// `run_hype_pass`, so this pins that the scope's space (not
-/// `SpaceId::default()`) actually reaches the envelope.
-#[tokio::test(flavor = "current_thread")]
-async fn hype_pass_publishes_real_owning_space_id() {
-    let registry = ExtractorRegistry::new();
-    let fixture = build_fixture_with_registry_and_hype(
-        registry,
-        Some(&|stores, tempdir| {
-            build_hype_generator(stores, tempdir, "Where does Priya work?", 42)
-        }),
-    );
-    let mut rx = fixture.ops.events.receiver();
-
-    let owner = SpaceId::new();
-    let memory_id = make_memory_id(202);
-    seed_memory_row(&fixture.metadata, memory_id, owner);
-    fixture.enqueue(memory_id, "Priya Sharma works at Stripe in San Francisco");
-
-    let drained = run_cycle(&fixture).await;
-    assert_eq!(drained, 1);
-    tokio::time::sleep(Duration::from_millis(0)).await;
-
-    let events = drain_bus(&mut rx);
-    let hype_events: Vec<_> = events
-        .iter()
-        .filter(|e| {
-            e.event_type == EventType::StageCompleted && e.stage_kind == Some(StageKind::Hype)
-        })
-        .collect();
-    assert_eq!(hype_events.len(), 1);
-    assert_eq!(
-        hype_events[0].space_id, owner,
-        "StageCompleted{{Hype}} must carry the memory's real owning \
-         space_id, not SpaceId::default()",
-    );
-    assert_ne!(hype_events[0].space_id, SpaceId::default());
+    assert_eq!(stages, vec![Some(StageKind::Extractor)]);
 }

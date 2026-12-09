@@ -522,12 +522,14 @@ Brain allocates **neither** id.
 - `space_id` is derived: `UUIDv5(namespace, space_string)`, computed at request ingress. The same string always derives the same id, so a client never has to store a handle.
 - `session_id` is the client's own `u64`. There is no allocator, no monotonic counter to exhaust, and no gap-free guarantee to maintain.
 
-### 5. Creation — implicit and explicit
+### 5. Creation
 
-Both rows are created two ways, and both are first-class:
+A space row is created only explicitly, via `SPACE_CREATE`, and must exist before any memory read or write in the space. A read or write in a space never created is refused with `InvalidArgument` (code 64) and the message "space not found"; no write creates a space. `SPACE_CREATE` is idempotent — a create for an existing row returns it with `created = false`.
 
-1. **Implicitly, on first write.** The apply path upserts the space and session rows in the *same* redb write transaction as the memory, stamping `created_at` on first sight and bumping `last_active` and the counts thereafter. Because it is one transaction, the registry cannot drift from the data on a crash: either both landed or neither did. WAL recovery replays the same helper, so a recovered shard rebuilds the registry rather than inheriting a stale one.
-2. **Explicitly**, via `SPACE_CREATE` / `SESSION_CREATE`. Idempotent — a create for an existing row returns it with `created = false`. This is for attaching metadata or a title ahead of the first write, never a precondition for writing.
+A session row is created two ways, and both are first-class:
+
+1. **Implicitly, on first write.** The apply path upserts the session row in the *same* redb write transaction as the memory, stamping `created_at` on first sight and bumping `last_active` and the counts of the session and its space thereafter. Because it is one transaction, the registry cannot drift from the data on a crash: either both landed or neither did. WAL recovery replays the same helper, so a recovered shard rebuilds the registry rather than inheriting a stale one.
+2. **Explicitly**, via `SESSION_CREATE`. Idempotent — a create for an existing row returns it with `created = false`. This is for attaching metadata or a title ahead of the first write, never a precondition for writing.
 
 ### 6. The default session
 
