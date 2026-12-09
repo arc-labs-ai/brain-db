@@ -1162,11 +1162,11 @@ mod tests {
     }
 
     fn recall_cue(resolver: &StoreTenantEmbedderResolver, cache: &CueCache, namespace: &str) {
-        recall_cue_in(resolver, cache, namespace, SPACE_BASE);
+        recall_cue_in(resolver, cache, namespace, TENANT_SPACE);
     }
 
     /// Resolve the tenant's embedder and cue through the cache scoped to the
-    /// namespace, as a RECALL does.
+    /// namespace and space, as a RECALL does.
     fn recall_cue_in(
         resolver: &StoreTenantEmbedderResolver,
         cache: &CueCache,
@@ -1177,7 +1177,7 @@ mod tests {
             .embedder_for(namespace, space)
             .expect("tenant resolution")
             .expect("the tenant embedder");
-        let scoped = cache.scoped(namespace, &dispatcher);
+        let scoped = cache.scoped(namespace, space, &dispatcher);
         let vector = futures_lite::future::block_on(scoped.embed_query("who owns billing"))
             .expect("the scripted endpoint answers");
         assert_eq!(vector[0], 1.0);
@@ -1427,9 +1427,9 @@ mod tests {
         let transport = ScriptedTransport::new();
         let cue_cache = shared_cue_cache();
         let resolver = resolver_over(access, &transport, 4);
-        recall_cue_in(&resolver, &cue_cache, NS, SPACE_BASE);
+        recall_cue_in(&resolver, &cue_cache, NS, ANOTHER_SPACE);
         recall_cue_in(&resolver, &cue_cache, NS, TENANT_SPACE);
-        recall_cue_in(&resolver, &cue_cache, NS, SPACE_BASE);
+        recall_cue_in(&resolver, &cue_cache, NS, ANOTHER_SPACE);
         recall_cue_in(&resolver, &cue_cache, NS, TENANT_SPACE);
         assert_eq!(
             transport.keys(),
@@ -1487,7 +1487,11 @@ mod tests {
         let operator_embedder = Arc::new(OperatorEmbedder {
             calls: std::sync::atomic::AtomicU64::new(0),
         });
-        let operator = cue_cache.scoped(NS, &(operator_embedder.clone() as Arc<dyn Dispatcher>));
+        let operator = cue_cache.scoped(
+            NS,
+            TENANT_SPACE,
+            &(operator_embedder.clone() as Arc<dyn Dispatcher>),
+        );
         let resolver = resolver_over(access, &transport, 4);
 
         futures_lite::future::block_on(operator.embed_query("who owns billing"))

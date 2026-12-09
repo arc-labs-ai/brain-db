@@ -2268,7 +2268,8 @@ mod tests {
         )
         .unwrap();
         let byo: std::sync::Arc<dyn brain_embed::Dispatcher> = std::sync::Arc::new(Byo);
-        let tenant = cache.scoped("acme", &byo);
+        let test_space = [7; 16];
+        let tenant = cache.scoped("acme", test_space, &byo);
         futures_lite::future::block_on(tenant.embed_query("cue")).unwrap();
         futures_lite::future::block_on(tenant.embed_query("cue")).unwrap();
 
