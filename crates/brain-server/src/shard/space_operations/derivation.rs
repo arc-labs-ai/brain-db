@@ -203,12 +203,26 @@ impl SpaceOperations {
         self.submit(key, write, JobClass::Foreground, None).await
     }
 
-    /// List up to `limit` cached hints, resident spaces first, plus one uncached durable hint.
+    /// List up to `limit` cached hints, resident spaces first, plus one distinct durable hint.
     pub async fn derivation_targets(
         self: Arc<Self>,
         limit: NonZeroUsize,
         cursor: &mut Option<(NamespaceId, Option<SpaceId>)>,
     ) -> Result<Vec<SpaceDerivationTarget>, SpaceDerivationPortError> {
+        if !self.hints.list(SpaceWork::Derivation).loaded() {
+            let operations = Arc::clone(&self);
+            let span = tracing::Span::current();
+            glommio::executor()
+                .spawn_blocking(move || {
+                    span.in_scope(|| {
+                        operations
+                            .hints
+                            .load(&operations.stores, SpaceWork::Derivation)
+                    })
+                })
+                .await
+                .map_err(port_error)?;
+        }
         let marked = self.hints.list(SpaceWork::Derivation);
         let (resident, cold): (Vec<_>, Vec<_>) = marked
             .spaces()
@@ -225,12 +239,12 @@ impl SpaceOperations {
             })
             .await;
         *cursor = next;
-        let durable = result?.filter(|key| marked.spaces().binary_search(key).is_err());
-        Ok(resident
+        let mut listed: Vec<_> = resident.into_iter().chain(cold).take(limit.get()).collect();
+        if let Some(key) = result?.filter(|key| !listed.contains(key)) {
+            listed.push(key);
+        }
+        Ok(listed
             .into_iter()
-            .chain(cold)
-            .take(limit.get())
-            .chain(durable)
             .map(|key| SpaceDerivationTarget::new(key.namespace(), key.space()))
             .collect())
     }

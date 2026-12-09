@@ -3509,6 +3509,13 @@ mod derivation {
                     SpaceId::from(bytes)
                 };
                 let cold_key = SlotKey::new(namespace, stored_space(0)).unwrap();
+                let limit = NonZeroUsize::MIN;
+                assert!(owner
+                    .clone()
+                    .derivation_targets(limit, &mut None)
+                    .await
+                    .unwrap()
+                    .is_empty());
                 let marking = owner.clone();
                 let span = tracing::Span::current();
                 glommio::executor()
@@ -3535,7 +3542,6 @@ mod derivation {
                     })
                     .await;
 
-                let limit = NonZeroUsize::MIN;
                 let mut cursor = None;
                 let cold = SpaceDerivationTarget::new(namespace, stored_space(0));
                 assert_eq!(
@@ -3607,8 +3613,14 @@ mod derivation {
                     })
                 };
 
-                mark(1, raw_row_count - 1).await;
                 let limit = NonZeroUsize::new(4).unwrap();
+                assert!(owner
+                    .clone()
+                    .derivation_targets(limit, &mut None)
+                    .await
+                    .unwrap()
+                    .is_empty());
+                mark(1, raw_row_count - 1).await;
                 let mut cursor = None;
                 for index in 1..=raw_row_count {
                     let page = owner
@@ -3693,21 +3705,79 @@ mod derivation {
     }
 
     #[test]
-    fn derivation_targets_reload_the_durable_hint_after_restart() {
+    fn derivation_durable_turn_reaches_a_third_hinted_space() {
+        use brain_metadata::SpaceWork;
+
+        let fixture = Fixture::new();
+        run_on_shard(move || async move {
+            let (owner, _drain) = fixture.owner();
+            let namespace = fixture.namespace;
+            let stores = fixture.stores.clone();
+            let space = |index| {
+                let mut bytes = [1; 16];
+                bytes[15] = index;
+                SpaceId::from(bytes)
+            };
+            let marking = owner.clone();
+            let span = tracing::Span::current();
+            glommio::executor()
+                .spawn_blocking(move || {
+                    span.in_scope(|| {
+                        for index in [0_u8, 1, 9] {
+                            let key = SlotKey::new(namespace, space(index)).unwrap();
+                            marking
+                                .hints
+                                .mark(&stores, key, SpaceWork::Derivation, 1)
+                                .unwrap();
+                        }
+                    });
+                })
+                .await;
+            let limit = NonZeroUsize::MIN.saturating_add(1);
+            let late = SpaceDerivationTarget::new(namespace, space(9));
+            let mut cursor = None;
+            let mut seen = false;
+            for _ in 0..3 {
+                let page = owner
+                    .clone()
+                    .derivation_targets(limit, &mut cursor)
+                    .await
+                    .unwrap();
+                seen |= page.contains(&late);
+            }
+            assert!(
+                seen,
+                "the third marked space was absent from all three calls"
+            );
+            owner.close().await;
+        });
+    }
+
+    #[test]
+    fn derivation_restart_backlog_listed_every_cycle() {
         let fixture = Fixture::new();
         run_on_shard(move || async move {
             let (owner, drain) = fixture.owner();
-            encode(&fixture, &owner, &drain, 1, 1).await;
+            for slot in 1..=3 {
+                encode(&fixture, &owner, &drain, slot, slot).await;
+            }
             owner.close().await;
             let (reopened, _drain) = fixture.owner();
-            let limit = NonZeroUsize::new(4).unwrap();
-            assert_eq!(
-                reopened
+            let first = target(&fixture, fixture.first);
+            let limit = NonZeroUsize::new(2).unwrap();
+            let mut cursor = None;
+            let mut hits = Vec::new();
+            for _ in 1..=6 {
+                let page = reopened
                     .clone()
-                    .derivation_targets(limit, &mut None)
+                    .derivation_targets(limit, &mut cursor)
                     .await
-                    .unwrap(),
-                [target(&fixture, fixture.first)]
+                    .unwrap();
+                hits.push(page.contains(&first));
+            }
+            assert_eq!(
+                hits, [true; 6],
+                "a backlogged space after restart is listed every cycle"
             );
             reopened.close().await;
         });
