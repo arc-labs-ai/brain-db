@@ -133,7 +133,7 @@ impl ResidentSpaceUse {
         accepts: &impl Fn(&MemoryMetadata) -> bool,
         keys: &mut impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
         traversal: LexicalTraversal<'_, impl FnMut() -> Result<(), E>>,
-        postings_elapsed: &mut Duration,
+        postings_elapsed: &mut Option<Duration>,
     ) -> Result<Vec<RankedItem>, E> {
         let LexicalTraversal {
             candidate_ceiling,
@@ -154,10 +154,13 @@ impl ResidentSpaceUse {
             self.identity().space(),
             &ProcessLexicalAnalyzer,
         )? {
-            LexicalLane::Empty => return Ok(Vec::new()),
+            LexicalLane::Empty => {
+                *postings_elapsed = Some(postings_timing.elapsed());
+                return Ok(Vec::new());
+            }
             LexicalLane::Ready { key, postings } => (key, postings),
         };
-        *postings_elapsed = postings_timing.elapsed();
+        *postings_elapsed = Some(postings_timing.elapsed());
         let mut matches = HashMap::new();
         let mut lookup_steps_left = LOOKUP_STEPS;
         for term in terms {

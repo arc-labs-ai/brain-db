@@ -2,7 +2,6 @@ use brain_telemetry::{CounterVec, Labels};
 
 brain_telemetry::label_enum! {
     pub enum RefusalReason {
-        OwnerBusy => "owner_busy",
         ScanBudget => "scan_budget",
         StreamLimit => "stream_limit",
     }

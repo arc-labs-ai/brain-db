@@ -7973,8 +7973,6 @@ mod tests {
             assert_eq!(stage.count, 0);
         }
         assert_eq!(recall.rows_scanned_total, 0);
-        assert_eq!(recall.postings_rebuild_total, 0);
-        assert_eq!(recall.postings_rebuild_duration.count, 0);
 
         let refusals = handle.refusal_metrics().snapshot();
         for count in refusals.totals.into_iter().flatten() {

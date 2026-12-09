@@ -6,12 +6,13 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use brain_core::{MemoryId, SubjectId};
 use brain_crypto::SealedSecret;
 use brain_metadata::{GenerationPayloadKey, MentionKeyError, RowAad, SubjectDataKeys};
 use brain_ops::handlers::capabilities::space_schema_namespaces;
-use brain_ops::metrics::RecallStage;
+use brain_ops::metrics::{RecallStage, RecallStageMetrics};
 use brain_ops::{OpError, OpsContext, RequestCaller};
 use brain_protocol::ops::memory::{RecallRequest, RecallResponseFrame};
 use brain_protocol::{
@@ -21,6 +22,44 @@ use zeroize::Zeroizing;
 
 use super::errors::unavailable;
 use super::{require_scope, SpaceOperations};
+
+/// Records lookup and reader admission as one sample, including on refusal.
+/// The clock is paused between those steps while the blocking job is queued.
+struct RecallOwnerWait {
+    metrics: Arc<RecallStageMetrics>,
+    started_at: Option<Instant>,
+    elapsed: Duration,
+}
+
+impl RecallOwnerWait {
+    fn start(metrics: &Option<Arc<RecallStageMetrics>>) -> Option<Self> {
+        if !brain_telemetry::at_least(brain_telemetry::Level::Timers) {
+            return None;
+        }
+        metrics.as_ref().map(|metrics| Self {
+            metrics: Arc::clone(metrics),
+            started_at: Some(Instant::now()),
+            elapsed: Duration::ZERO,
+        })
+    }
+
+    fn pause(&mut self) {
+        if let Some(started_at) = self.started_at.take() {
+            self.elapsed += started_at.elapsed();
+        }
+    }
+
+    fn resume(&mut self) {
+        self.started_at = Some(Instant::now());
+    }
+}
+
+impl Drop for RecallOwnerWait {
+    fn drop(&mut self) {
+        self.pause();
+        self.metrics.record(RecallStage::OwnerWait, self.elapsed);
+    }
+}
 
 pub struct RecallCancellation {
     token: Arc<AtomicBool>,
@@ -254,13 +293,12 @@ impl SpaceOperations {
             OpError::RecallInterrupted(brain_planner::executor::QueryInterrupted::Deadline)
         })??;
         deadline.check().map_err(OpError::RecallInterrupted)?;
-        let owner_wait = self
-            .recall_stages
-            .as_deref()
-            .map(|metrics| metrics.start(RecallStage::OwnerWait));
+        let mut owner_wait = RecallOwnerWait::start(&self.recall_stages);
         let key = self.slot_key(&caller).await?;
         let published = self.published(key, Some(deadline_at)).await?;
-        drop(owner_wait);
+        if let Some(wait) = &mut owner_wait {
+            wait.pause();
+        }
         let span = tracing::Span::current();
         glommio::executor()
             .spawn_blocking(move || {
@@ -269,8 +307,18 @@ impl SpaceOperations {
                     let reader = match pinned_reader {
                         Some(pinned) if pinned.identity() == published.identity() => pinned,
                         Some(_) => return Err(OpError::TxnNotFound),
-                        None => published.read()?.records().clone(),
+                        None => {
+                            if let Some(wait) = &mut owner_wait {
+                                wait.resume();
+                            }
+                            let read = published.read();
+                            if let Some(wait) = &mut owner_wait {
+                                wait.pause();
+                            }
+                            read?.records().clone()
+                        }
                     };
+                    drop(owner_wait);
                     let keys = published.keys();
                     let result = query.execute(&reader, deadline, txn_context, |subject| {
                         #[cfg(feature = "wal-crash-test-hooks")]

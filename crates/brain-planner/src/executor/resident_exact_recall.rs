@@ -558,11 +558,11 @@ impl ResidentMemoryHit {
 
 #[derive(Default)]
 pub struct ExactRecallTimings {
-    pub postings: Duration,
-    pub lexical: Duration,
-    pub semantic: Duration,
-    pub fuse: Duration,
-    pub hydrate: Duration,
+    pub postings: Option<Duration>,
+    pub lexical: Option<Duration>,
+    pub semantic: Option<Duration>,
+    pub fuse: Option<Duration>,
+    pub hydrate: Option<Duration>,
     pub rows_scanned: u64,
 }
 
@@ -1610,7 +1610,7 @@ impl ResidentSpaceUse {
                 HashSet::new()
             };
             let tokenize_elapsed = tokenize_start.map(|start| start.elapsed());
-            timings.lexical = tokenize_timing.map_or(Duration::ZERO, |start| start.elapsed());
+            timings.lexical = tokenize_timing.map(|start| start.elapsed());
 
             if pipeline.semantic.is_some() || !terms.is_empty() || pipeline.graph_budget.is_some() {
                 hits = context.with_snapshot(|snapshot| {
@@ -1682,8 +1682,12 @@ impl ResidentSpaceUse {
                         let ordering_start = lexical_start.map(|_| Instant::now());
                         order_lane(&mut lexical);
                         context.check()?;
-                        timings.lexical +=
-                            lexical_timing.elapsed().saturating_sub(timings.postings);
+                        timings.lexical = timings.lexical.map(|tokenize| {
+                            tokenize
+                                + lexical_timing
+                                    .elapsed()
+                                    .saturating_sub(timings.postings.unwrap_or_default())
+                        });
                         if let (
                             Some(metrics),
                             Some(work),
@@ -1772,7 +1776,7 @@ impl ResidentSpaceUse {
                         let ordering_start = start.map(|_| Instant::now());
                         order_lane(&mut semantic);
                         context.check()?;
-                        timings.semantic = semantic_timing.elapsed();
+                        timings.semantic = Some(semantic_timing.elapsed());
                         if let (Some(metrics), Some(work), Some(start), Some(ordering)) =
                             (&mut metrics, work, start, ordering_start)
                         {
@@ -1942,7 +1946,7 @@ impl ResidentSpaceUse {
                         );
                         metrics.limit = Some(observation(0, rows, 0, 0, elapsed));
                     }
-                    timings.fuse = fuse_timing.elapsed();
+                    timings.fuse = Some(fuse_timing.elapsed());
                     let hydrate_timing = Instant::now();
                     let hydrated = self.hydrate_recall(
                         read,
@@ -1955,7 +1959,7 @@ impl ResidentSpaceUse {
                         &mut payload_keys,
                         metrics.as_mut(),
                     );
-                    timings.hydrate = hydrate_timing.elapsed();
+                    timings.hydrate = Some(hydrate_timing.elapsed());
                     hydrated
                 })?;
             } else if let (Some(metrics), Some(elapsed)) = (&mut metrics, tokenize_elapsed) {

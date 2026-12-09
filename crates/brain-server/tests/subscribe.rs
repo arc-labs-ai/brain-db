@@ -1458,10 +1458,6 @@ async fn stream_limit_refusal_is_counted() {
         snapshot.count(RefusalReason::StreamLimit, RefusalOp::Encode),
         0
     );
-    assert_eq!(
-        snapshot.count(RefusalReason::OwnerBusy, RefusalOp::Subscribe),
-        0
-    );
     server.stop().await;
 }
 

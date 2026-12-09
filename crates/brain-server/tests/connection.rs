@@ -16,6 +16,8 @@ use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
+#[cfg(feature = "telemetry")]
+use brain_ops::metrics::{RefusalMetrics, RefusalOp, RefusalReason};
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload, ServerCapabilities,
@@ -110,12 +112,26 @@ fn start_with_topology(
     limits: ConnectionLimits,
     topology: Topology,
 ) -> Server {
+    start_with_connection_metrics(
+        tls,
+        limits,
+        topology,
+        Arc::new(connection::ConnectionMetrics::default()),
+    )
+}
+
+fn start_with_connection_metrics(
+    tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
+    limits: ConnectionLimits,
+    topology: Topology,
+    connection_metrics: Arc<connection::ConnectionMetrics>,
+) -> Server {
     let (trigger, signal) = ShutdownSignal::channel();
     let listener = ConnectionListener::new(
         "127.0.0.1:0".parse().unwrap(),
         tls,
         topology,
-        Arc::new(connection::ConnectionMetrics::default()),
+        connection_metrics,
         limits,
         signal,
     );
@@ -716,71 +732,90 @@ impl<S: Subscriber> Layer<S> for ShardCancellationLayer {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
-    let events = Arc::new(ShardCancellationEvents::default());
-    tracing::subscriber::set_global_default(
-        tracing_subscriber::registry().with(ShardCancellationLayer(events.clone())),
-    )
-    .expect("install shard cancellation event capture");
-    let data_dir = tempfile::TempDir::new().expect("shard directory");
-    let shard_root = data_dir.path().join("0");
-    brain_storage::ensure_dirs(&shard_root).expect("create isolated shard directories");
-    let namespace = {
-        let db = brain_metadata::MetadataDb::open(shard_root.join("metadata.redb"))
-            .expect("open isolated namespace registry");
-        let txn = db.write_txn().expect("begin namespace seed");
-        let namespace = brain_metadata::namespace::namespace_intern_or_get(&txn, "test", 0)
-            .expect("intern test namespace");
-        txn.commit().expect("commit namespace seed");
-        namespace
-    };
-    brain_storage::NamespaceCatalog::reconcile(
-        &shard_root,
-        &[(namespace.raw(), "test".to_owned())],
-    )
-    .expect("publish namespace storage address");
-    let keystore = brain_server::config::KeystoreConfig {
-        dir: Some(data_dir.path().join("keystore")),
-        replica_dir: Some(data_dir.path().join("destruction-log")),
-        signing_seed: None,
-    };
-    let sources = Arc::new(
-        shard::keys::open(&keystore, data_dir.path(), None)
-            .expect("open isolated keystore and destruction log"),
-    );
-    let dispatcher = Arc::new(GatedDispatcher::default());
-    let config = shard::ShardSpawnConfig::new(data_dir.path(), dispatcher.clone())
-        .with_key_sources(sources.clone())
-        .with_generation_custody(Some(sources))
-        .with_fixture_extractor_drain_disabled();
-    let (handle, joiner) = shard::spawn_shard(0, config).expect("start shard");
-    let mut topology = empty_topology();
-    let key = topology
-        .auth_store
-        .mint(
-            [1; 16],
-            [2; 16],
-            "test".to_owned(),
-            [3; 16],
-            brain_metadata::api_keys::bits::FULL,
-            Vec::new(),
-            1,
+struct GatedRequestFixture {
+    _data_dir: tempfile::TempDir,
+    dispatcher: Arc<GatedDispatcher>,
+    joiner: shard::ShardJoiner,
+    server: Server,
+    key: auth::MintedKey,
+}
+
+impl GatedRequestFixture {
+    fn start(connection_metrics: Arc<connection::ConnectionMetrics>) -> Self {
+        let data_dir = tempfile::TempDir::new().expect("shard directory");
+        let shard_root = data_dir.path().join("0");
+        brain_storage::ensure_dirs(&shard_root).expect("create isolated shard directories");
+        let namespace = {
+            let db = brain_metadata::MetadataDb::open(shard_root.join("metadata.redb"))
+                .expect("open isolated namespace registry");
+            let txn = db.write_txn().expect("begin namespace seed");
+            let namespace = brain_metadata::namespace::namespace_intern_or_get(&txn, "test", 0)
+                .expect("intern test namespace");
+            txn.commit().expect("commit namespace seed");
+            namespace
+        };
+        brain_storage::NamespaceCatalog::reconcile(
+            &shard_root,
+            &[(namespace.raw(), "test".to_owned())],
         )
-        .expect("mint test key");
-    topology.shards = Arc::new(vec![handle]);
-    let server = start_with_topology(
-        None,
-        ConnectionLimits {
-            max_concurrent_requests: 1,
-            ..ConnectionLimits::default()
-        },
-        topology,
-    );
+        .expect("publish namespace storage address");
+        let keystore = brain_server::config::KeystoreConfig {
+            dir: Some(data_dir.path().join("keystore")),
+            replica_dir: Some(data_dir.path().join("destruction-log")),
+            signing_seed: None,
+        };
+        let sources = Arc::new(
+            shard::keys::open(&keystore, data_dir.path(), None)
+                .expect("open isolated keystore and destruction log"),
+        );
+        let dispatcher = Arc::new(GatedDispatcher::default());
+        let config = shard::ShardSpawnConfig::new(data_dir.path(), dispatcher.clone())
+            .with_key_sources(sources.clone())
+            .with_generation_custody(Some(sources))
+            .with_fixture_extractor_drain_disabled();
+        let (handle, joiner) = shard::spawn_shard(0, config).expect("start shard");
+        let mut topology = empty_topology();
+        let key = topology
+            .auth_store
+            .mint(
+                [1; 16],
+                [2; 16],
+                "test".to_owned(),
+                [3; 16],
+                brain_metadata::api_keys::bits::FULL,
+                Vec::new(),
+                1,
+            )
+            .expect("mint test key");
+        topology.shards = Arc::new(vec![handle]);
+        let server = start_with_connection_metrics(
+            None,
+            ConnectionLimits {
+                max_concurrent_requests: 1,
+                ..ConnectionLimits::default()
+            },
+            topology,
+            connection_metrics,
+        );
+        Self {
+            _data_dir: data_dir,
+            dispatcher,
+            joiner,
+            server,
+            key,
+        }
+    }
+}
+
+async fn connect_gated_client(
+    server: &Server,
+    key: &auth::MintedKey,
+    client_name: &str,
+) -> TcpStream {
     let mut client = TcpStream::connect(server.addr).await.expect("connect");
     client.set_nodelay(true).expect("set TCP_NODELAY");
     client
-        .write_all(&hello_frame("cancel-stream-test".into()).encode())
+        .write_all(&hello_frame(client_name.into()).encode())
         .await
         .expect("send HELLO");
     cancellation_reply(&mut client, 0, Opcode::Welcome).await;
@@ -794,9 +829,12 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
     )
     .await;
     cancellation_reply(&mut client, 0, Opcode::AuthOk).await;
+    client
+}
 
+async fn create_gated_space(client: &mut TcpStream) {
     send_request(
-        &mut client,
+        client,
         15,
         RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
@@ -805,7 +843,7 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
         }),
     )
     .await;
-    let frame = cancellation_reply(&mut client, 15, Opcode::SpaceCreateResp).await;
+    let frame = cancellation_reply(client, 15, Opcode::SpaceCreateResp).await;
     let ResponseBody::SpaceCreate(space) =
         ResponseBody::decode(Opcode::SpaceCreateResp, &frame.payload)
             .expect("decode space creation")
@@ -813,28 +851,29 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
         panic!("expected space creation response");
     };
     assert!(space.created, "authenticated space was created");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
+    let events = Arc::new(ShardCancellationEvents::default());
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::registry().with(ShardCancellationLayer(events.clone())),
+    )
+    .expect("install shard cancellation event capture");
+    let GatedRequestFixture {
+        _data_dir,
+        dispatcher,
+        joiner,
+        server,
+        key,
+    } = GatedRequestFixture::start(Arc::new(connection::ConnectionMetrics::default()));
+    let mut client = connect_gated_client(&server, &key, "cancel-stream-test").await;
+    create_gated_space(&mut client).await;
 
     cancel_target(&mut client, 3, 1).await;
     assert_cancel_ack(&mut client, 3, 1).await;
 
-    send_request(
-        &mut client,
-        1,
-        RequestBody::Encode(EncodeRequest {
-            text: WRITE_TEXT.into(),
-            session_id: 0,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
-            txn_id: None,
-            occurred_at_unix_nanos: None,
-            act_as: None,
-            wait: brain_protocol::WaitMode::Ack,
-            allow_duplicates: false,
-        }),
-    )
-    .await;
-    tokio::time::timeout(Duration::from_secs(5), dispatcher.write.entered.notified())
-        .await
-        .expect("write reached the embedder");
+    start_gated_write(&mut client, &dispatcher).await;
     cancel_target(&mut client, 5, 1).await;
     assert_cancel_ack(&mut client, 5, 1).await;
     send_request(
@@ -958,6 +997,93 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
         expected_cancellations
     );
     assert_eq!(events.warnings.load(Ordering::Relaxed), 0);
+}
+
+#[cfg(feature = "telemetry")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stream_limit_refusal_counts_once() {
+    let refusals = Arc::new(RefusalMetrics::new());
+    let connection_metrics =
+        Arc::new(connection::ConnectionMetrics::default().with_refusal_metrics(refusals.clone()));
+    let GatedRequestFixture {
+        _data_dir,
+        dispatcher,
+        joiner,
+        server,
+        key,
+    } = GatedRequestFixture::start(connection_metrics);
+
+    let mut setup_client = connect_gated_client(&server, &key, "stream-limit-setup").await;
+    create_gated_space(&mut setup_client).await;
+    drop(setup_client);
+
+    let mut client = connect_gated_client(&server, &key, "stream-limit-test").await;
+    start_gated_write(&mut client, &dispatcher).await;
+    assert_eq!(
+        refusals
+            .snapshot()
+            .count(RefusalReason::StreamLimit, RefusalOp::MemoryInspect),
+        0
+    );
+
+    for (stream_id, expected_count) in [(3, 1), (5, 2)] {
+        send_request(
+            &mut client,
+            stream_id,
+            RequestBody::MemoryInspect(MemoryInspectRequest {
+                memory_id: Default::default(),
+                act_as: None,
+            }),
+        )
+        .await;
+        let frame = cancellation_reply(&mut client, stream_id, Opcode::Error).await;
+        assert_wire_error(&frame, ErrorCodeWire::StreamLimitExceeded as u16);
+
+        let snapshot = refusals.snapshot();
+        for op in RefusalOp::ALL {
+            let expected = if op == RefusalOp::MemoryInspect {
+                expected_count
+            } else {
+                0
+            };
+            assert_eq!(
+                snapshot.count(RefusalReason::StreamLimit, op),
+                expected,
+                "{op:?}"
+            );
+        }
+    }
+
+    dispatcher.write.release.add_permits(1);
+    cancellation_reply(&mut client, 1, Opcode::EncodeResp).await;
+    drop(client);
+    server.stop().await;
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || span.in_scope(|| joiner.join()))
+        .await
+        .expect("join worker")
+        .expect("join shard");
+}
+
+async fn start_gated_write(client: &mut TcpStream, dispatcher: &GatedDispatcher) {
+    send_request(
+        client,
+        1,
+        RequestBody::Encode(EncodeRequest {
+            text: WRITE_TEXT.into(),
+            session_id: 0,
+            request_id: *uuid::Uuid::now_v7().as_bytes(),
+            txn_id: None,
+            occurred_at_unix_nanos: None,
+            act_as: None,
+            wait: brain_protocol::WaitMode::Ack,
+            allow_duplicates: false,
+        }),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), dispatcher.write.entered.notified())
+        .await
+        .expect("write reached the embedder");
 }
 
 async fn send_gated_recall(client: &mut TcpStream, stream_id: u32) {

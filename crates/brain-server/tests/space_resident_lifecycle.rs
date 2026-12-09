@@ -3843,14 +3843,49 @@ fn exact_recall_reports_stage_timings() {
             .unwrap();
         let timings = &output.timings;
         assert_eq!(timings.rows_scanned, 1);
-        assert!(!timings.postings.is_zero());
-        assert!(!timings.lexical.is_zero());
-        assert!(!timings.semantic.is_zero());
-        assert!(!timings.fuse.is_zero());
-        assert!(!timings.hydrate.is_zero());
+        assert!(timings.postings.is_some_and(|elapsed| !elapsed.is_zero()));
+        assert!(timings.lexical.is_some_and(|elapsed| !elapsed.is_zero()));
+        assert!(timings.semantic.is_some_and(|elapsed| !elapsed.is_zero()));
+        assert!(timings.fuse.is_some_and(|elapsed| !elapsed.is_zero()));
+        assert!(timings.hydrate.is_some_and(|elapsed| !elapsed.is_zero()));
 
         let (hits, trace) = output.into_parts();
         assert_eq!(hits.len(), 1);
+        assert!(trace.is_none());
+    }
+}
+
+#[test]
+fn exact_recall_skipped_stages_report_none() {
+    let fixture = Fixture::new();
+    let published = fixture.publish(2);
+    let identity = published.paths.identity();
+    let resident = fixture.open(&published);
+    let operation_write = resident.try_write(identity).unwrap();
+    let operation = operation_write.resident();
+
+    for (cue, has_pipeline) in [("", false), ("orchard", true)] {
+        let query = RecallFixtureQuery::lexical(cue);
+        let output = operation
+            .execute_exact_recall(
+                &query.plan(identity),
+                QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
+                query.inputs(),
+                |_| true,
+                recall_keys,
+                false,
+            )
+            .unwrap();
+        let timings = &output.timings;
+        assert_eq!(timings.rows_scanned, 0);
+        assert!(timings.semantic.is_none());
+        assert_eq!(timings.postings.is_some(), has_pipeline);
+        assert_eq!(timings.lexical.is_some(), has_pipeline);
+        assert_eq!(timings.fuse.is_some(), has_pipeline);
+        assert_eq!(timings.hydrate.is_some(), has_pipeline);
+
+        let (hits, trace) = output.into_parts();
+        assert!(hits.is_empty());
         assert!(trace.is_none());
     }
 }

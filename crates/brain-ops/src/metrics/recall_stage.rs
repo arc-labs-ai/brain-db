@@ -32,8 +32,6 @@ pub const RECALL_STAGE_LABELS: &[&str] = RecallStage::NAMES;
 /// Stage metrics with storage sized by the fixed RECALL stage set.
 pub struct RecallStageMetrics {
     latency_ms: HistogramVec<RecallStage>,
-    postings_rebuild_total: Counter,
-    postings_rebuild_duration: Histogram,
     rows_scanned_total: Counter,
 }
 
@@ -43,8 +41,6 @@ impl RecallStageMetrics {
     pub fn new() -> Self {
         Self {
             latency_ms: HistogramVec::new(&RECALL_STAGE_BUCKETS),
-            postings_rebuild_total: Counter::new(),
-            postings_rebuild_duration: Histogram::new(&RECALL_STAGE_BUCKETS),
             rows_scanned_total: Counter::new(),
         }
     }
@@ -64,13 +60,6 @@ impl RecallStageMetrics {
         }
     }
 
-    /// Records a rebuild and its supplied duration without reading a clock.
-    #[inline]
-    pub fn record_postings_rebuild(&self, elapsed: Duration) {
-        self.postings_rebuild_total.inc();
-        self.postings_rebuild_duration.observe_duration(elapsed);
-    }
-
     /// Adds scanned rows to the counter without allocating.
     #[inline]
     pub fn record_rows_scanned(&self, rows: u64) {
@@ -88,8 +77,6 @@ impl RecallStageMetrics {
                     .next()
                     .unwrap_or_else(|| Histogram::new(&RECALL_STAGE_BUCKETS).snapshot())
             }),
-            postings_rebuild_total: self.postings_rebuild_total.get(),
-            postings_rebuild_duration: self.postings_rebuild_duration.snapshot(),
             rows_scanned_total: self.rows_scanned_total.get(),
         }
     }
@@ -100,8 +87,6 @@ impl std::fmt::Debug for RecallStageMetrics {
         formatter
             .debug_struct("RecallStageMetrics")
             .field("latency_ms", &self.latency_ms)
-            .field("postings_rebuild_total", &self.postings_rebuild_total.get())
-            .field("postings_rebuild_duration", &self.postings_rebuild_duration)
             .field("rows_scanned_total", &self.rows_scanned_total.get())
             .finish()
     }
@@ -123,10 +108,6 @@ pub struct RecallStageTimer<'a> {
 pub struct RecallStageMetricsSnapshot {
     /// Histograms in [`RECALL_STAGE_LABELS`] order.
     pub latency_ms: [HistogramSnapshot; RECALL_STAGE_LABELS.len()],
-    /// Number of observed postings rebuilds.
-    pub postings_rebuild_total: u64,
-    /// Rebuild duration in milliseconds.
-    pub postings_rebuild_duration: HistogramSnapshot,
     /// Total rows scanned by the recall planner.
     pub rows_scanned_total: u64,
 }
@@ -146,16 +127,11 @@ mod tests {
     #[test]
     fn fresh_snapshot_is_zeroed() {
         let snapshot = RecallStageMetrics::new().snapshot();
-        for histogram in snapshot
-            .latency_ms
-            .iter()
-            .chain([&snapshot.postings_rebuild_duration])
-        {
+        for histogram in &snapshot.latency_ms {
             assert_eq!(histogram.count, 0);
             assert_eq!(histogram.sum, 0.0);
             assert!(histogram.cumulative.iter().all(|&count| count == 0));
         }
-        assert_eq!(snapshot.postings_rebuild_total, 0);
         assert_eq!(snapshot.rows_scanned_total, 0);
     }
 
@@ -200,23 +176,10 @@ mod tests {
     fn planner_observations_update_their_own_metrics() {
         let metrics = RecallStageMetrics::new();
         let enabled = brain_telemetry::ENABLED;
-        let rebuild_count = u64::from(enabled);
-        metrics.record_postings_rebuild(Duration::from_micros(500));
-        let snapshot = metrics.snapshot();
-        assert_eq!(snapshot.postings_rebuild_total, rebuild_count);
-        assert_eq!(snapshot.postings_rebuild_duration.count, rebuild_count);
-        assert_eq!(
-            snapshot.postings_rebuild_duration.sum,
-            if enabled { 0.5 } else { 0.0 }
-        );
-        assert_eq!(snapshot.rows_scanned_total, 0);
-
         metrics.record_rows_scanned(3);
         metrics.record_rows_scanned(4);
         let snapshot = metrics.snapshot();
         assert_eq!(snapshot.rows_scanned_total, if enabled { 7 } else { 0 });
-        assert_eq!(snapshot.postings_rebuild_total, rebuild_count);
-        assert_eq!(snapshot.postings_rebuild_duration.count, rebuild_count);
         assert!(snapshot.latency_ms.iter().all(|stage| stage.count == 0));
     }
 }

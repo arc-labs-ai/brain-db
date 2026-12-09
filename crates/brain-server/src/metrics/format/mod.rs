@@ -27,8 +27,7 @@ mod resources;
 mod workers;
 
 use pipeline::{
-    emit_connection_refusals_total, emit_encode_stage_duration_ms,
-    emit_postings_rebuild_duration_ms, emit_postings_rebuild_total, emit_query_metrics,
+    emit_connection_refusals_total, emit_encode_stage_duration_ms, emit_query_metrics,
     emit_read_degrade_metrics, emit_recall_rows_scanned_total, emit_recall_stage_duration_ms,
     emit_refusals_total, emit_retriever_metrics, emit_shard_active_tasks,
     emit_shard_admission_wait_ms, emit_shard_dispatch_wait_ms, emit_shard_queue_depth,
@@ -331,8 +330,6 @@ pub async fn format(snap: &Snapshot<'_>) -> String {
     emit_encode_stage_duration_ms(&mut s, snap.shards);
     emit_recall_stage_duration_ms(&mut s, &recall_snapshots);
     emit_recall_rows_scanned_total(&mut s, &recall_snapshots);
-    emit_postings_rebuild_total(&mut s, &recall_snapshots);
-    emit_postings_rebuild_duration_ms(&mut s, &recall_snapshots);
     emit_refusals_total(&mut s, snap.shards);
     emit_connection_refusals_total(&mut s, snap.connections);
     emit_shard_queue_depth(&mut s, snap.shards);

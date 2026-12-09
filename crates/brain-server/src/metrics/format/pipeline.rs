@@ -153,18 +153,6 @@ const RECALL_ROWS_SCANNED_TOTAL: Family = Family {
     kind: Kind::Counter,
 };
 
-const POSTINGS_REBUILD_TOTAL: Family = Family {
-    name: "brain_postings_rebuild_total",
-    help: "Postings rebuilds during native RECALL.",
-    kind: Kind::Counter,
-};
-
-const POSTINGS_REBUILD_DURATION_MS: Family = Family {
-    name: "brain_postings_rebuild_duration_ms",
-    help: "Postings rebuild duration in milliseconds.",
-    kind: Kind::Histogram,
-};
-
 const REFUSALS_TOTAL: Family = Family {
     name: "brain_refusals_total",
     help: "Shard refusals by reason and operation.",
@@ -197,7 +185,8 @@ const SHARD_DISPATCH_WAIT_MS: Family = Family {
 
 const SHARD_ADMISSION_WAIT_MS: Family = Family {
     name: "brain_shard_admission_wait_ms",
-    help: "Wait for a shard dispatch permit, in milliseconds.",
+    help:
+        "Time from a request's admission until it starts executing on the shard, in milliseconds.",
     kind: Kind::Histogram,
 };
 
@@ -431,54 +420,20 @@ pub fn emit_recall_rows_scanned_total(
     }
 }
 
-/// Emits postings rebuild counters from the supplied shard snapshots.
-pub fn emit_postings_rebuild_total(
-    out: &mut Exposition,
-    snapshots: &[(ShardId, RecallStageMetricsSnapshot)],
-) {
-    out.family(&POSTINGS_REBUILD_TOTAL);
-    for (shard_id, snap) in snapshots {
-        let shard_id = shard_id.to_string();
-        out.counter(
-            &POSTINGS_REBUILD_TOTAL,
-            &[("shard", &shard_id)],
-            snap.postings_rebuild_total,
-        );
-    }
-}
-
-/// Emits postings rebuild latency histograms from the supplied shard snapshots.
-pub fn emit_postings_rebuild_duration_ms(
-    out: &mut Exposition,
-    snapshots: &[(ShardId, RecallStageMetricsSnapshot)],
-) {
-    out.family(&POSTINGS_REBUILD_DURATION_MS);
-    for (shard_id, snap) in snapshots {
-        let shard_id = shard_id.to_string();
-        out.histogram(
-            &POSTINGS_REBUILD_DURATION_MS,
-            &[("shard", &shard_id)],
-            &snap.postings_rebuild_duration,
-        );
-    }
-}
-
 /// Emits shard refusal counters by reason and operation.
 pub fn emit_refusals_total(out: &mut Exposition, shards: &[ShardHandle]) {
     out.family(&REFUSALS_TOTAL);
+    let reason_idx = RefusalReason::ScanBudget as usize;
+    let reason = REFUSAL_REASON_LABELS[reason_idx];
     for shard in shards {
         let shard_id = shard.shard_id().to_string();
         let snap = shard.refusal_metrics().snapshot();
-        for reason in [RefusalReason::OwnerBusy, RefusalReason::ScanBudget] {
-            let reason_idx = reason as usize;
-            let reason = REFUSAL_REASON_LABELS[reason_idx];
-            for (op, total) in REFUSAL_OP_LABELS.iter().zip(snap.totals[reason_idx]) {
-                out.counter(
-                    &REFUSALS_TOTAL,
-                    &[("shard", &shard_id), ("reason", reason), ("op", op)],
-                    total,
-                );
-            }
+        for (op, total) in REFUSAL_OP_LABELS.iter().zip(snap.totals[reason_idx]) {
+            out.counter(
+                &REFUSALS_TOTAL,
+                &[("shard", &shard_id), ("reason", reason), ("op", op)],
+                total,
+            );
         }
     }
 }
@@ -541,7 +496,7 @@ pub fn emit_shard_dispatch_wait_ms(out: &mut Exposition, shards: &[ShardHandle])
     }
 }
 
-/// Emits dispatch permit wait histograms per shard.
+/// Emits admission-to-execution wait histograms per shard.
 pub fn emit_shard_admission_wait_ms(out: &mut Exposition, shards: &[ShardHandle]) {
     out.family(&SHARD_ADMISSION_WAIT_MS);
     for shard in shards {

@@ -723,6 +723,145 @@ fn run_on_shard<F: Future<Output = ()> + 'static>(make: impl FnOnce() -> F + Sen
 }
 
 #[test]
+fn recall_owner_wait_records_once() {
+    use brain_protocol::{RecallRequest, TxnBeginRequest};
+    use std::time::Instant;
+
+    let fixture = Fixture::new();
+    run_on_shard(move || async move {
+        let metrics = Arc::new(RecallStageMetrics::new());
+        let (wal, _drain) = channel_wal_sink();
+        let owner = Arc::new(
+            SpaceOperations::new(
+                fixture.stores.clone(),
+                Some(Arc::clone(&fixture.keys)),
+                wal,
+                RedbCommittedWatermark::new(),
+            )
+            .unwrap()
+            .with_stage_metrics(Arc::new(EncodeStageMetrics::new()), Arc::clone(&metrics)),
+        );
+        let (index, writer) =
+            brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+        let writer = Arc::new(brain_ops::RealWriterHandle::new(
+            fixture.stores.clone(),
+            writer,
+        ));
+        let executor = brain_planner::ExecutorContext::new(
+            Arc::new(NativeFixtureEmbedder::default()),
+            index,
+            fixture.stores.clone(),
+            writer,
+        );
+        let ctx = brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor);
+        let caller = fixture
+            .first_party_caller(fixture.first)
+            .with_session_id([0xE5; 16]);
+        let mut request = RecallRequest {
+            cue_text: TEXT.into(),
+            subject_name: String::new(),
+            max_results: 10,
+            confidence_threshold: 0.0,
+            session_filter: None,
+            age_bound_unix_nanos: None,
+            as_of_record_time_unix_nanos: None,
+            kind_filter: None,
+            salience_floor: 0.0,
+            include_edges: false,
+            include_graph: false,
+            include_text: false,
+            request_id: Some([0x51; 16]),
+            txn_id: None,
+            trace: false,
+            act_as: None,
+            scope: Default::default(),
+            want: None,
+            resolved_cell: None,
+            claims_cursor: Vec::new(),
+        };
+        let count = || {
+            metrics
+                .snapshot()
+                .count(brain_ops::metrics::RecallStage::OwnerWait)
+        };
+        let expected = u64::from(brain_telemetry::ENABLED);
+        let deadline = || Instant::now() + Duration::from_secs(3);
+
+        let before = count();
+        Box::pin(
+            owner
+                .clone()
+                .recall(caller.clone(), request.clone(), &ctx, deadline()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(count() - before, expected);
+
+        let missing = RequestCaller::from_scope(
+            SpaceId::from([0xF5; 16]),
+            [7; 16],
+            [8; 16],
+            NAMESPACE.into(),
+            brain_metadata::api_keys::bits::RECALL,
+        );
+        let before = count();
+        assert!(matches!(
+            Box::pin(
+                owner
+                    .clone()
+                    .recall(missing, request.clone(), &ctx, deadline())
+            )
+            .await,
+            Err(OpError::NotFound { .. })
+        ));
+        assert_eq!(count() - before, expected);
+
+        let store = Arc::new(brain_ops::TxnStore::new());
+        let txn_id = [0xE6; 16];
+        owner
+            .clone()
+            .begin_transaction(
+                caller.clone(),
+                TxnBeginRequest {
+                    txn_id,
+                    timeout_seconds: 30,
+                    act_as: None,
+                },
+                &store,
+            )
+            .await
+            .unwrap();
+        let (authority, reader) = owner
+            .clone()
+            .authorize_transaction_request_with_reader(caller.clone(), txn_id, Arc::clone(&store))
+            .await
+            .unwrap();
+        let ctx = ctx
+            .with_txn_store(Arc::clone(&store))
+            .with_transaction_authority(authority)
+            .with_transaction_space_reader(reader)
+            .unwrap();
+        request.txn_id = Some(txn_id);
+        let sibling = fixture
+            .first_party_caller(fixture.sibling)
+            .with_session_id([0xE5; 16]);
+        let before = count();
+        assert!(matches!(
+            Box::pin(owner.clone().recall(sibling, request, &ctx, deadline())).await,
+            Err(OpError::TxnNotFound)
+        ));
+        assert_eq!(count() - before, expected);
+        drop(ctx);
+        owner
+            .clone()
+            .abort_transaction(caller, txn_id, store)
+            .await
+            .unwrap();
+        owner.close().await;
+    });
+}
+
+#[test]
 fn txn_owner_authority_pins_active_generation_before_admission() {
     use brain_ops::{handlers::txn::TxnAuthority, TxnStore};
     use brain_protocol::TxnBeginRequest;
@@ -1809,6 +1948,221 @@ async fn exact_space_refuses_namespace_writes_that_skip_its_generation() {
         Err(error) => panic!("{error}"),
     };
     assert_eq!(rows, 0, "no memory reaches the namespace store");
+}
+
+fn spawn_encode_stage_fixture(
+    fixture: Fixture,
+    llm: super::super::LlmSpawnConfig,
+) -> (
+    tempfile::TempDir,
+    super::super::ShardHandle,
+    super::super::ShardJoiner,
+) {
+    use super::super::{spawn_shard, ShardSpawnConfig};
+
+    let Fixture {
+        _root: root,
+        stores,
+        keys,
+        ..
+    } = fixture;
+    drop(stores);
+    let config = ShardSpawnConfig::new(root.path(), Arc::new(NativeFixtureEmbedder::default()))
+        .with_fixture_key_sources()
+        .with_generation_custody(Some(keys))
+        .with_fixture_extractor_drain_disabled()
+        .with_llm(llm);
+    let (handle, joiner) = spawn_shard(0, config).unwrap();
+    (root, handle, joiner)
+}
+
+fn encode_stage_request() -> EncodeRequest {
+    EncodeRequest {
+        text: TEXT.into(),
+        session_id: 9,
+        request_id: [40; 16],
+        txn_id: None,
+        occurred_at_unix_nanos: Some(81),
+        act_as: None,
+        wait: WaitMode::Ack,
+        allow_duplicates: false,
+    }
+}
+
+async fn dispatch_stage_encode(
+    handle: &super::super::ShardHandle,
+    caller: RequestCaller,
+    request: EncodeRequest,
+) -> Result<brain_ops::DispatchOutcome, super::super::DispatchError> {
+    handle
+        .dispatch_op(
+            brain_protocol::RequestBody::Encode(request),
+            caller,
+            tracing::Span::current(),
+        )
+        .await
+}
+
+async fn join_encode_stage_fixture(
+    handle: super::super::ShardHandle,
+    joiner: super::super::ShardJoiner,
+) {
+    drop(handle);
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || span.in_scope(|| joiner.join()))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+fn assert_encode_stage_delta(
+    before: &brain_ops::metrics::EncodeStageMetricsSnapshot,
+    after: &brain_ops::metrics::EncodeStageMetricsSnapshot,
+    entered: &[EncodeStage],
+) {
+    for stage in EncodeStage::ALL {
+        let expected = u64::from(brain_telemetry::ENABLED && entered.contains(&stage));
+        assert_eq!(
+            after.count(stage),
+            before.count(stage) + expected,
+            "{stage:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encode_stage_counts_fresh_and_dedup() {
+    use brain_ops::DispatchOutcome;
+    use brain_protocol::ResponseBody;
+
+    let fixture = Fixture::new();
+    let caller = fixture.caller(fixture.first, None);
+    let (_root, handle, joiner) = spawn_encode_stage_fixture(fixture, Default::default());
+    let metrics = handle.encode_stage_metrics();
+    let mut request = encode_stage_request();
+
+    let before = metrics.snapshot();
+    let fresh = dispatch_stage_encode(&handle, caller.clone(), request.clone()).await;
+    let after_fresh = metrics.snapshot();
+
+    request.request_id = [41; 16];
+    let dedup = dispatch_stage_encode(&handle, caller, request).await;
+    let after_dedup = metrics.snapshot();
+    join_encode_stage_fixture(handle, joiner).await;
+
+    let DispatchOutcome::Single(ResponseBody::Encode(fresh)) = fresh.unwrap() else {
+        panic!("expected fresh ENCODE acknowledgment");
+    };
+    let DispatchOutcome::Single(ResponseBody::Encode(dedup)) = dedup.unwrap() else {
+        panic!("expected deduplicated ENCODE acknowledgment");
+    };
+    assert!(fresh.lsn > 0);
+    assert!(!fresh.was_deduplicated);
+    assert!(dedup.was_deduplicated);
+    assert_eq!(dedup.lsn, 0);
+    assert_eq!(dedup.memory_id, fresh.memory_id);
+    assert_encode_stage_delta(&before, &after_fresh, &EncodeStage::ALL);
+    assert_encode_stage_delta(
+        &after_fresh,
+        &after_dedup,
+        &[
+            EncodeStage::Validate,
+            EncodeStage::Owner,
+            EncodeStage::Select,
+            EncodeStage::Dedup,
+        ],
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encode_stage_counts_transactional() {
+    use brain_ops::DispatchOutcome;
+    use brain_protocol::{RequestBody, ResponseBody, TxnBeginRequest};
+
+    let fixture = Fixture::new();
+    let caller = fixture
+        .first_party_caller(fixture.first)
+        .with_session_id([0x91; 16]);
+    let (_root, handle, joiner) = spawn_encode_stage_fixture(fixture, Default::default());
+    let txn_id = [0x92; 16];
+    let begin = handle
+        .dispatch_op(
+            RequestBody::TxnBegin(TxnBeginRequest {
+                txn_id,
+                timeout_seconds: 30,
+                act_as: None,
+            }),
+            caller.clone(),
+            tracing::Span::current(),
+        )
+        .await;
+    let metrics = handle.encode_stage_metrics();
+    let before = metrics.snapshot();
+    let mut request = encode_stage_request();
+    request.txn_id = Some(txn_id);
+    let buffered = dispatch_stage_encode(&handle, caller, request).await;
+    let after = metrics.snapshot();
+    join_encode_stage_fixture(handle, joiner).await;
+
+    assert!(matches!(
+        begin.unwrap(),
+        DispatchOutcome::Single(ResponseBody::TxnBegin(response)) if response.txn_id == txn_id
+    ));
+    let DispatchOutcome::Single(ResponseBody::Encode(buffered)) = buffered.unwrap() else {
+        panic!("expected buffered ENCODE acknowledgment");
+    };
+    assert_eq!(buffered.lsn, 0);
+    assert!(!buffered.was_deduplicated);
+    assert!(buffered.pending_stages.is_empty());
+    assert_encode_stage_delta(
+        &before,
+        &after,
+        &[
+            EncodeStage::Validate,
+            EncodeStage::Owner,
+            EncodeStage::Select,
+            EncodeStage::Dedup,
+            EncodeStage::Embed,
+            EncodeStage::Stage,
+        ],
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encode_stage_counts_missing_credential() {
+    use super::super::{credential_resolver::ShardCredentials, DispatchError, LlmSpawnConfig};
+
+    let fixture = Fixture::new();
+    let caller = fixture.caller(fixture.first, None);
+    let key = brain_crypto::generate_kek().unwrap();
+    let ring = brain_crypto::KeyRing::new(1, key.as_ref()).unwrap();
+    let llm = LlmSpawnConfig {
+        credentials: Some(Arc::new(ShardCredentials::new(Arc::new(ring)))),
+        ..Default::default()
+    };
+    let (_root, handle, joiner) = spawn_encode_stage_fixture(fixture, llm);
+    let metrics = handle.encode_stage_metrics();
+    let before = metrics.snapshot();
+    let refused = dispatch_stage_encode(&handle, caller, encode_stage_request()).await;
+    let after = metrics.snapshot();
+    join_encode_stage_fixture(handle, joiner).await;
+
+    assert!(
+        matches!(
+            &refused,
+            Err(DispatchError::Op(OpError::LlmCredentialMissing { namespace, .. })) if namespace == NAMESPACE
+        ),
+        "{refused:?}"
+    );
+    assert_encode_stage_delta(
+        &before,
+        &after,
+        &[
+            EncodeStage::Validate,
+            EncodeStage::Owner,
+            EncodeStage::Select,
+        ],
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

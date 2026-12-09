@@ -758,11 +758,19 @@ impl ResidentRecall {
             .inspect(|output| {
                 if let Some(metrics) = self.stage_metrics.as_deref() {
                     let timings = &output.timings;
-                    metrics.record(RecallStage::Postings, timings.postings);
-                    metrics.record(RecallStage::Lexical, timings.lexical);
-                    metrics.record(RecallStage::Semantic, timings.semantic);
-                    metrics.record(RecallStage::Fuse, timings.fuse);
-                    metrics.record(RecallStage::Hydrate, timings.hydrate);
+                    if brain_telemetry::at_least(brain_telemetry::Level::Timers) {
+                        for (stage, elapsed) in [
+                            (RecallStage::Postings, timings.postings),
+                            (RecallStage::Lexical, timings.lexical),
+                            (RecallStage::Semantic, timings.semantic),
+                            (RecallStage::Fuse, timings.fuse),
+                            (RecallStage::Hydrate, timings.hydrate),
+                        ] {
+                            if let Some(elapsed) = elapsed {
+                                metrics.record(stage, elapsed);
+                            }
+                        }
+                    }
                     metrics.record_rows_scanned(timings.rows_scanned);
                 }
             })
@@ -4841,6 +4849,7 @@ pub mod tests {
 
         assert!(response.trace.is_none());
         let snapshot = metrics.snapshot();
+        let recorded = u64::from(brain_telemetry::ENABLED);
         for stage in [
             RecallStage::Embed,
             RecallStage::Bind,
@@ -4851,7 +4860,7 @@ pub mod tests {
             RecallStage::Hydrate,
             RecallStage::Answer,
         ] {
-            assert_eq!(snapshot.count(stage), 1, "{stage:?}");
+            assert_eq!(snapshot.count(stage), recorded, "{stage:?}");
         }
         assert_eq!(snapshot.count(RecallStage::OwnerWait), 0);
     }
@@ -4877,11 +4886,12 @@ pub mod tests {
             })
         ));
         let snapshot = metrics.snapshot();
+        let recorded = u64::from(brain_telemetry::ENABLED);
         assert_eq!(
             snapshot.count(RefusalReason::ScanBudget, RefusalOp::Recall),
-            1
+            recorded
         );
-        assert_eq!(snapshot.totals.iter().flatten().sum::<u64>(), 1);
+        assert_eq!(snapshot.totals.iter().flatten().sum::<u64>(), recorded);
     }
 
     #[test]

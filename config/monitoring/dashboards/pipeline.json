@@ -68,33 +68,21 @@
       ]
     },
     {
-      "id": 4,
-      "title": "Postings Rebuild Rate by Shard",
+      "id": 9,
+      "title": "Write-lane backpressure by cause",
       "type": "timeseries",
       "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8},
       "datasource": {"type": "prometheus", "uid": "prometheus"},
-      "fieldConfig": {"defaults": {"unit": "suffix: rebuilds/s"}, "overrides": []},
+      "fieldConfig": {"defaults": {"unit": "suffix: refusals/s"}, "overrides": []},
       "targets": [
-        {"expr": "sum by (shard) (rate(brain_postings_rebuild_total[5m]))", "legendFormat": "shard {{shard}}", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}}
-      ]
-    },
-    {
-      "id": 5,
-      "title": "Postings Rebuild Duration by Shard",
-      "type": "timeseries",
-      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 16},
-      "datasource": {"type": "prometheus", "uid": "prometheus"},
-      "fieldConfig": {"defaults": {"unit": "ms"}, "overrides": []},
-      "targets": [
-        {"expr": "histogram_quantile(0.50, sum by (shard, le) (rate(brain_postings_rebuild_duration_ms_bucket[5m])))", "legendFormat": "p50 · shard {{shard}}", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}},
-        {"expr": "histogram_quantile(0.99, sum by (shard, le) (rate(brain_postings_rebuild_duration_ms_bucket[5m])))", "legendFormat": "p99 · shard {{shard}}", "refId": "B", "datasource": {"type": "prometheus", "uid": "prometheus"}}
+        {"expr": "sum by (shard, cause) (rate(brain_space_write_backpressure_total[5m]))", "legendFormat": "shard {{shard}} · {{cause}}", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}}
       ]
     },
     {
       "id": 6,
       "title": "Queue Depth and Active Tasks by Shard",
       "type": "timeseries",
-      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 16},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 16},
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
       "targets": [
@@ -106,7 +94,7 @@
       "id": 7,
       "title": "Dispatch Wait by Shard",
       "type": "timeseries",
-      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 24},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 16},
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "fieldConfig": {"defaults": {"unit": "ms"}, "overrides": []},
       "targets": [
@@ -118,7 +106,7 @@
       "id": 8,
       "title": "Admission Wait by Shard",
       "type": "timeseries",
-      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 24},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 24},
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "fieldConfig": {"defaults": {"unit": "ms"}, "overrides": []},
       "targets": [
