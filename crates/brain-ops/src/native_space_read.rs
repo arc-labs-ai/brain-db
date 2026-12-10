@@ -40,7 +40,7 @@ use crate::handlers::procedural::materialize_procedural_in;
 use crate::handlers::relation::{
     relation_get_in, relation_list_from_in, relation_list_to_in, relation_traverse_in,
 };
-use crate::handlers::schema::{schema_get_in, schema_list_in};
+use crate::handlers::schema::{namespace_schema_get, schema_get_in, schema_list_in};
 use crate::handlers::session::session_list_in;
 use crate::handlers::statement::{statement_get_in, statement_history_in, statement_list_in};
 
@@ -150,6 +150,20 @@ impl NativeSpaceRead {
         scope: RowScope,
         keys: &dyn EntityKeys,
     ) -> Result<ResponseBody, OpError> {
+        self.read_with_namespace_schema(txn, scope, keys, |namespace, version| {
+            namespace_schema_get(txn, namespace, version)
+        })
+    }
+
+    /// Serves an exact-space read, resolving the namespace schema only when
+    /// SCHEMA_GET finds no declaration in the generation.
+    pub fn read_with_namespace_schema(
+        self,
+        txn: &redb::ReadTransaction,
+        scope: RowScope,
+        keys: &dyn EntityKeys,
+        namespace_schema: impl FnOnce(&str, u32) -> Result<brain_protocol::SchemaGetResponse, OpError>,
+    ) -> Result<ResponseBody, OpError> {
         Ok(match self.0 {
             SpaceRead::MemoryList(request) => {
                 // A text that exists and does not open refuses: an erased
@@ -204,9 +218,13 @@ impl NativeSpaceRead {
             SpaceRead::MaterializeProcedural(request) => {
                 ResponseBody::MaterializeProcedural(materialize_procedural_in(txn, scope, request)?)
             }
-            SpaceRead::SchemaGet(request, namespace) => {
-                ResponseBody::SchemaGet(schema_get_in(txn, scope, &namespace, request)?)
-            }
+            SpaceRead::SchemaGet(request, namespace) => ResponseBody::SchemaGet(schema_get_in(
+                txn,
+                scope,
+                &namespace,
+                request,
+                namespace_schema,
+            )?),
             SpaceRead::SchemaList(request, namespace) => {
                 ResponseBody::SchemaList(schema_list_in(txn, scope, &namespace, request)?)
             }

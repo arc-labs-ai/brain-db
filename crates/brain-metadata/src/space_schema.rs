@@ -28,16 +28,20 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use brain_core::{NamespaceId, Predicate, PredicateId, RequestId, StatementKind};
 use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
 use redb::{ReadTransaction, ReadableTable, WriteTransaction};
 
+use crate::relation::ops::relation_reference_count_by_type;
+use crate::relation::types::relation_type_lookup_by_qname_wtxn;
+use crate::schema::predicate::predicate_id_by_qname;
+use crate::statement::crud::statement_any_reference_by_predicate;
 use crate::statement::StatementOpError;
 use crate::tables::predicate::PREDICATES_TABLE;
-use crate::tables::scope::{RowScope, SPACE_BASE};
+use crate::tables::scope::{DeclScope, RowScope, SPACE_BASE};
 use crate::tables::statement::{
     statement_flags, STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_TABLE,
 };
@@ -84,6 +88,10 @@ pub enum SpaceSchemaRefusal {
     NotDeclared(String),
     #[error("the resulting schema would declare more than {limit} {kind}")]
     TooMany { kind: &'static str, limit: usize },
+    #[error("{kind} {name:?} already has a different declaration")]
+    DeclarationConflict { kind: &'static str, name: String },
+    #[error("{kind} {name:?} still has referencing rows")]
+    VocabularyInUse { kind: &'static str, name: String },
     #[error("relation type {relation:?} names undeclared entity type {endpoint:?}")]
     UndeclaredEndpoint { relation: String, endpoint: String },
 }
@@ -119,6 +127,14 @@ pub enum SpaceSchemaError {
     Corruption(#[from] SpaceSchemaCorruption),
     #[error("predicate {0:?} has no registry row")]
     UnknownPredicate(PredicateId),
+    #[error("predicate registry: {0}")]
+    Predicate(#[from] crate::schema::predicate::PredicateOpError),
+    #[error("statement references: {0}")]
+    Statement(#[from] StatementOpError),
+    #[error("relation type registry: {0}")]
+    RelationType(#[from] crate::relation::types::RelationTypeOpError),
+    #[error("relation references: {0}")]
+    Relation(#[from] crate::relation::ops::RelationOpError),
     #[error("redb table: {0}")]
     Table(#[from] redb::TableError),
     #[error("redb storage: {0}")]
@@ -282,7 +298,7 @@ pub fn check_space_schema(
     if let Some(version) = receipt::repeat_version(txn, request)? {
         return Ok(SpaceSchemaOutcome::ExactRepeat { version });
     }
-    apply(txn, request).map(|version| SpaceSchemaOutcome::Applied { version })
+    apply(txn, request, Admission::Check).map(|version| SpaceSchemaOutcome::Applied { version })
 }
 
 /// Applies `request` and its receipt, advances the generation's next LSN past
@@ -299,7 +315,7 @@ pub fn commit_space_schema(
     let outcome = match receipt::repeat_version(&txn, request)? {
         Some(version) => SpaceSchemaOutcome::ExactRepeat { version },
         None => {
-            let version = apply(&txn, request)?;
+            let version = apply(&txn, request, Admission::Accepted)?;
             receipt::write(&txn, request, lsn, version)?;
             SpaceSchemaOutcome::Applied { version }
         }
@@ -313,9 +329,18 @@ pub fn commit_space_schema(
     Ok(outcome)
 }
 
+enum Admission {
+    Check,
+    Accepted,
+}
+
 /// Writes the schema `request` produces and returns its version. Every check
 /// runs before the first write.
-fn apply(txn: &WriteTransaction, request: &SpaceSchemaRequest) -> Result<u32, SpaceSchemaError> {
+fn apply(
+    txn: &WriteTransaction,
+    request: &SpaceSchemaRequest,
+    admission: Admission,
+) -> Result<u32, SpaceSchemaError> {
     let scope = request.scope();
     let active = store::read(&txn.open_table(store::SCHEMAS)?, scope)?;
     let next_version = active
@@ -342,9 +367,87 @@ fn apply(txn: &WriteTransaction, request: &SpaceSchemaRequest) -> Result<u32, Sp
     if let Some((relation, endpoint)) = next.undeclared_endpoint() {
         return Err(SpaceSchemaRefusal::UndeclaredEndpoint { relation, endpoint }.into());
     }
+    if let (Admission::Check, Some(prior), false) = (
+        admission,
+        prior,
+        matches!(request.mode, SpaceSchemaMode::Drop { .. }),
+    ) {
+        check_vocabulary(txn, scope, &request.mode, prior, &next)?;
+    }
     store::write(txn, scope, prior, next_version, &next)?;
     flag_statements_outside(txn, scope, prior, &next)?;
     Ok(next_version)
+}
+
+/// An additive change cannot redefine a declaration. A destructive change
+/// can remove or redefine vocabulary only while no rows reference it.
+fn check_vocabulary(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    mode: &SpaceSchemaMode,
+    prior: &SpaceSchemaDecls,
+    next: &SpaceSchemaDecls,
+) -> Result<(), SpaceSchemaError> {
+    for predicate in prior.predicates() {
+        if next.predicate(predicate.name().as_str()) == Some(predicate) {
+            continue;
+        }
+        check_vocabulary_change(
+            scope,
+            mode,
+            "predicate",
+            predicate.name(),
+            |scope, local| match predicate_id_by_qname(txn, scope, local)? {
+                Some(id) => Ok(statement_any_reference_by_predicate(txn, id)?),
+                None => Ok(false),
+            },
+        )?;
+    }
+    let relations: BTreeMap<_, _> = next
+        .relation_types()
+        .map(|relation| (relation.name().as_str(), relation))
+        .collect();
+    for relation in prior.relation_types() {
+        if relations.get(relation.name().as_str()).copied() == Some(relation) {
+            continue;
+        }
+        check_vocabulary_change(
+            scope,
+            mode,
+            "relation type",
+            relation.name(),
+            |scope, local| match relation_type_lookup_by_qname_wtxn(txn, scope, local)? {
+                Some(row) => Ok(relation_reference_count_by_type(txn, row.id, 1)? != 0),
+                None => Ok(false),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn check_vocabulary_change(
+    scope: RowScope,
+    mode: &SpaceSchemaMode,
+    kind: &'static str,
+    name: &QualifiedName,
+    in_use: impl FnOnce(DeclScope<'_>, &str) -> Result<bool, SpaceSchemaError>,
+) -> Result<(), SpaceSchemaError> {
+    if matches!(mode, SpaceSchemaMode::Merge(_)) {
+        return Err(SpaceSchemaRefusal::DeclarationConflict {
+            kind,
+            name: name.local_name().to_owned(),
+        }
+        .into());
+    }
+    let (namespace, local) = name.as_str().split_once(':').expect("qualified name");
+    if in_use(DeclScope::space(namespace, scope.space_id_bytes), local)? {
+        return Err(SpaceSchemaRefusal::VocabularyInUse {
+            kind,
+            name: name.as_str().to_owned(),
+        }
+        .into());
+    }
+    Ok(())
 }
 
 /// Sets [`statement_flags::OUTSIDE_ACTIVE_SCHEMA`] on each of `scope`'s

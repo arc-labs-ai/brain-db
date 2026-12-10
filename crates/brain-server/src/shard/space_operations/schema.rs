@@ -11,7 +11,9 @@
 //! A document is parsed and its namespace bound to the caller's before the
 //! space's lane is entered. On the lane it is validated against the system
 //! schema and, for an upload, the space's active declarations, so a document
-//! may reference what the space already declares. A space schema holds entity
+//! may reference what the space already declares. Before the first upload,
+//! relation endpoints may reference namespace entity types. The upload owns
+//! those referenced types in its generation. A space schema holds entity
 //! type names, each predicate's cardinality, volatility and statement kind,
 //! and each relation type's endpoints. A document declaring an extractor, a
 //! user kind, entity attributes, relation properties, a hierarchy, a
@@ -30,11 +32,12 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use brain_core::{RequestId, StatementKind};
-use brain_metadata::schema::store::declared_context;
+use brain_metadata::schema::store::{declared_context, effective_schema};
 use brain_metadata::space_schema::{
-    read_space_schema, PredicateCardinality, PredicateDecl, QualifiedName, RelationTypeDecl,
-    SpaceSchemaCorruption, SpaceSchemaDecls, SpaceSchemaError, SpaceSchemaMode, SpaceSchemaOrigin,
-    SpaceSchemaOutcome, SpaceSchemaRefusal, SpaceSchemaRequest,
+    read_space_schema, read_space_schema_receipt, PredicateCardinality, PredicateDecl,
+    QualifiedName, RelationTypeDecl, SpaceSchemaCorruption, SpaceSchemaDecls, SpaceSchemaError,
+    SpaceSchemaMode, SpaceSchemaModeKind, SpaceSchemaOrigin, SpaceSchemaOutcome,
+    SpaceSchemaRefusal, SpaceSchemaRequest,
 };
 use brain_metadata::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 use brain_metadata::DeclScope;
@@ -91,8 +94,9 @@ impl SpaceOperations {
         brain_ops::dispatch::authorize_native_request(&caller, &request)?;
         require_scope(&caller)?;
         let preparing = caller.clone();
+        let span = tracing::Span::current();
         let prepared = glommio::executor()
-            .spawn_blocking(move || SchemaWrite::prepare(&preparing, request))
+            .spawn_blocking(move || span.in_scope(|| SchemaWrite::prepare(&preparing, request)))
             .await?;
         let write = match prepared {
             PreparedSchema::Answer(answer) => return Ok(answer),
@@ -377,12 +381,41 @@ impl SchemaWrite {
         ctx: &LaneCtx<'_>,
     ) -> Result<Stage<ResponseBody, PendingSchema>, StageError> {
         let operation = ctx.records();
-        let (active, system) = operation.with_scoped_snapshot(unavailable, |txn, scope| {
+        let snapshot = operation.with_scoped_snapshot(unavailable, |txn, scope| {
+            if matches!(self.change, Change::Upload { .. }) {
+                let receipt = read_space_schema_receipt(
+                    txn,
+                    ctx.identity(),
+                    ctx.namespace(),
+                    self.request_id,
+                )
+                .map_err(unavailable)?;
+                if let Some(receipt) = receipt {
+                    return Ok(Err(receipt));
+                }
+            }
             let active = read_space_schema(txn, scope).map_err(unavailable)?;
             let system = declared_context(txn, DeclScope::base(SYSTEM_SCHEMA_NAMESPACE))
                 .map_err(unavailable)?;
-            Ok((active, system))
+            Ok(Ok((active, system)))
         })?;
+        let (active, system) = match snapshot {
+            Ok(snapshot) => snapshot,
+            Err(receipt) => {
+                let answer = if receipt.request_digest() == self.digest
+                    && receipt.mode() == SpaceSchemaModeKind::Merge
+                {
+                    Ok(Answered {
+                        namespace: self.namespace,
+                        kind: AnswerKind::Upload,
+                    }
+                    .version(receipt.version()))
+                } else {
+                    Err(schema_repeat_conflict())
+                };
+                return Ok(Stage::Answer(answer));
+            }
+        };
         let prior = active.as_ref().map(|active| active.decls());
         let expected_version = active
             .as_ref()
@@ -394,7 +427,7 @@ impl SchemaWrite {
                 schema,
                 dry_run,
             } => {
-                let decls = match declarations(&document, &schema, &system, prior)? {
+                let decls = match merge_declarations(ctx, &document, &schema, &system, prior)? {
                     Ok(decls) => decls,
                     Err(errors) => {
                         return Ok(Stage::Answer(Ok(rejected(
@@ -407,7 +440,7 @@ impl SchemaWrite {
                 (SpaceSchemaMode::Merge(decls), AnswerKind::Upload, dry_run)
             }
             Change::Validate { document, schema } => {
-                let decls = match declarations(&document, &schema, &system, prior)? {
+                let decls = match merge_declarations(ctx, &document, &schema, &system, prior)? {
                     Ok(decls) => decls,
                     Err(errors) => {
                         return Ok(Stage::Answer(Ok(rejected(
@@ -549,13 +582,28 @@ fn refusal(answer: Answered, error: ResidentSpaceRecordsError) -> Result<Respons
                 "schema change expects version {expected}; the space's next version is {next}"
             )))
         }
+        SpaceSchemaError::Refused(SpaceSchemaRefusal::DeclarationConflict { kind, name }) => {
+            Err(OpError::SchemaConflict {
+                kind,
+                name,
+                namespace: answer.namespace,
+                conflict: "the declaration differs from the active schema".into(),
+            })
+        }
+        SpaceSchemaError::Refused(refused @ SpaceSchemaRefusal::VocabularyInUse { .. }) => {
+            Err(OpError::Conflict(refused.to_string()))
+        }
         SpaceSchemaError::Refused(refused) => Err(OpError::InvalidRequest(refused.to_string())),
         SpaceSchemaError::Invalid(invalid) => Err(OpError::InvalidRequest(invalid.to_string())),
-        SpaceSchemaError::Corruption(SpaceSchemaCorruption::ConflictingRepeat) => Err(
-            OpError::Conflict("schema request_id was used with different inputs".into()),
-        ),
+        SpaceSchemaError::Corruption(SpaceSchemaCorruption::ConflictingRepeat) => {
+            Err(schema_repeat_conflict())
+        }
         other => Err(unavailable(other)),
     }
+}
+
+fn schema_repeat_conflict() -> OpError {
+    OpError::Conflict("schema request_id was used with different inputs".into())
 }
 
 impl Change {
@@ -634,6 +682,65 @@ fn parse_document(
         )));
     }
     Ok(Ok(schema))
+}
+
+/// Resolves merge references against the space schema or, before the
+/// first upload, the namespace schema. The resulting declaration set owns
+/// any inherited endpoints so the WAL carries everything replay will need.
+fn merge_declarations(
+    ctx: &LaneCtx<'_>,
+    document: &str,
+    schema: &Schema,
+    system: &DeclaredContext,
+    prior: Option<&SpaceSchemaDecls>,
+) -> Result<Result<SpaceSchemaDecls, Vec<SchemaValidationErrorWire>>, OpError> {
+    if prior.is_some() {
+        return declarations(document, schema, system, prior);
+    }
+    let store = ctx.stores().get(ctx.namespace()).map_err(unavailable)?;
+    let txn = store.read_txn().map_err(unavailable)?;
+    let scope = DeclScope::base(&schema.namespace);
+    let Some(base) = effective_schema(&txn, scope).map_err(unavailable)? else {
+        return declarations(document, schema, system, None);
+    };
+    let declared_here: BTreeSet<_> = schema
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            SchemaItem::EntityType(entity) => Some(entity.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let endpoints: BTreeSet<_> = schema
+        .items
+        .iter()
+        .flat_map(|item| match item {
+            SchemaItem::RelationType(relation) => {
+                Some([relation.from_type.as_str(), relation.to_type.as_str()])
+            }
+            _ => None,
+        })
+        .flatten()
+        .filter(|endpoint| *endpoint != ANY_ENTITY_TYPE)
+        .collect();
+    let inherited = Schema {
+        namespace: schema.namespace.clone(),
+        items: base.schema().items.iter().filter(|item| {
+            matches!(item, SchemaItem::EntityType(entity)
+                if endpoints.contains(entity.name.as_str()) && !declared_here.contains(entity.name.as_str()))
+        }).cloned().collect(),
+        source: None,
+    };
+    let inherited = space_declarations(&inherited, None)?;
+    let mut declared = declared_context(&txn, scope).map_err(unavailable)?;
+    declared
+        .entity_types
+        .extend(system.entity_types.iter().cloned());
+    declared
+        .relation_types
+        .extend(system.relation_types.iter().cloned());
+    declarations(document, schema, &declared, Some(&inherited))
+        .map(|result| result.map(|decls| inherited.merged(&decls)))
 }
 
 /// The declarations `schema` makes, validated against the system schema and,

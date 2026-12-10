@@ -1776,7 +1776,11 @@ fn schema_refusal(
         }
         SpaceSchemaError::Refused(_)
         | SpaceSchemaError::Corruption(_)
-        | SpaceSchemaError::UnknownPredicate(_) => MetadataSinkError::Corruption(detail),
+        | SpaceSchemaError::UnknownPredicate(_)
+        | SpaceSchemaError::Predicate(_)
+        | SpaceSchemaError::Statement(_)
+        | SpaceSchemaError::RelationType(_)
+        | SpaceSchemaError::Relation(_) => MetadataSinkError::Corruption(detail),
         SpaceSchemaError::Invalid(_) | SpaceSchemaError::MissingLsn => {
             MetadataSinkError::ScopeMismatch(detail)
         }
