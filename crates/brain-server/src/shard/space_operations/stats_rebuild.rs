@@ -7,7 +7,11 @@ use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use brain_metadata::space_stats::{StatsRebuildError, StatsRebuildProgress, StatsReconcile};
+#[cfg(test)]
+use brain_metadata::space_stats::StatsReconcile;
+use brain_metadata::space_stats::{
+    SpaceStatsError, SpaceStatsHeader, StatsRebuildError, StatsRebuildProgress,
+};
 use brain_storage::SpaceIdentity;
 use parking_lot::Mutex;
 use tracing::Instrument;
@@ -287,6 +291,8 @@ enum AttemptError {
     #[error(transparent)]
     ScanFailed(#[from] crate::machine::StatsScanFailure),
     #[error(transparent)]
+    Scan(StatsRebuildError),
+    #[error(transparent)]
     Operation(#[from] OpError),
 }
 
@@ -332,13 +338,26 @@ impl Generation {
         answer.await.map_err(|_| AttemptError::Unanswered)?
     }
 
-    async fn readiness(&self) -> Result<StatsReconcile, AttemptError> {
+    async fn readiness(&self) -> Result<Readiness, AttemptError> {
         self.step(|published| {
-            Ok(published
+            published
                 .read()
                 .map_err(OpError::from)?
                 .records()
-                .stats_readiness()?)
+                .with_scoped_snapshot(AttemptError::from, |txn, scope| {
+                    match SpaceStatsHeader::read_scoped(txn, scope) {
+                        Ok(None) => Ok(Readiness::NeedsRebuild(RebuildReason::FirstBuild)),
+                        Ok(Some(header)) if header.ready_bank().is_some() => Ok(Readiness::Exact),
+                        Ok(Some(header)) if header.is_quarantined() => {
+                            Ok(Readiness::NeedsRebuild(RebuildReason::Quarantined))
+                        }
+                        Ok(Some(_)) => Ok(Readiness::NeedsRebuild(RebuildReason::Interrupted)),
+                        Err(SpaceStatsError::CorruptHeader) => {
+                            Ok(Readiness::NeedsRebuild(RebuildReason::CorruptHeader))
+                        }
+                        Err(error) => Err(StatsRebuildError::from(error).into()),
+                    }
+                })
         })
         .await
     }
@@ -438,7 +457,7 @@ impl Generation {
         #[cfg(test)]
         let completed = if let Some((paused, resume)) = gate {
             // The empty fixture streams only the final publication marker.
-            completion.as_mut().await??;
+            completion.as_mut().await?.map_err(AttemptError::Scan)?;
             paused.send_async(()).await.expect("publish observer");
             resume.recv_async().await.expect("publish gate");
             true
@@ -451,7 +470,7 @@ impl Generation {
         // The scan streams through a capacity-one channel. Drain it while
         // the worker runs so a full channel cannot hold up the rebuild.
         loop {
-            let (next, progress) = self
+            let advance = self
                 .step(move |published| {
                     let writer = published
                         .records()
@@ -460,7 +479,17 @@ impl Generation {
                     let progress = writer.advance_stats_rebuild(&mut candidate)?;
                     Ok((candidate, progress))
                 })
-                .await?;
+                .await;
+            let (next, progress) = match advance {
+                Err(error @ AttemptError::Rebuild(StatsRebuildError::Disconnected))
+                    if !completed =>
+                {
+                    // The continuation dropped its candidate and writer before replying.
+                    completion.await?.map_err(AttemptError::Scan)?;
+                    return Err(error);
+                }
+                other => other?,
+            };
             candidate = next;
             match progress {
                 StatsRebuildProgress::WaitingForScan => glommio::timer::sleep(SCAN_POLL).await,
@@ -469,9 +498,72 @@ impl Generation {
             }
         }
         if !completed {
-            completion.await??;
+            completion.await?.map_err(AttemptError::Scan)?;
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RebuildReason {
+    FirstBuild,
+    Quarantined,
+    CorruptHeader,
+    Interrupted,
+}
+
+enum Readiness {
+    Exact,
+    NeedsRebuild(RebuildReason),
+}
+
+enum RebuildEvent<'a> {
+    Started(RebuildReason),
+    Published(RebuildReason),
+    Deferred(&'a AttemptError),
+    ScanFailed(&'a AttemptError),
+}
+
+struct RebuildSummary {
+    key: SlotKey,
+}
+
+impl RebuildSummary {
+    fn emit(&self, event: RebuildEvent<'_>) {
+        let space_id = self.key.space().0;
+        let namespace_id = self.key.namespace().raw();
+        match event {
+            RebuildEvent::Started(RebuildReason::Quarantined) => {
+                tracing::warn!(%space_id, namespace_id, cause = "index corruption", "space stats quarantined");
+            }
+            RebuildEvent::Started(RebuildReason::CorruptHeader) => {
+                tracing::warn!(%space_id, namespace_id, cause = "corrupt control row", "space stats control corrupt");
+            }
+            RebuildEvent::Started(RebuildReason::FirstBuild) => {
+                tracing::debug!(%space_id, namespace_id, "space stats initialization started");
+            }
+            RebuildEvent::Started(RebuildReason::Interrupted) => {
+                tracing::debug!(%space_id, namespace_id, "space stats rebuild resumed");
+            }
+            RebuildEvent::Published(RebuildReason::Quarantined) => {
+                tracing::warn!(%space_id, namespace_id, cause = "index corruption", "space stats repaired");
+            }
+            RebuildEvent::Published(RebuildReason::CorruptHeader) => {
+                tracing::warn!(%space_id, namespace_id, cause = "corrupt control row", "space stats repaired");
+            }
+            RebuildEvent::Published(RebuildReason::FirstBuild) => {
+                tracing::debug!(%space_id, namespace_id, "space stats built");
+            }
+            RebuildEvent::Published(RebuildReason::Interrupted) => {
+                tracing::debug!(%space_id, namespace_id, "space stats rebuild completed");
+            }
+            RebuildEvent::Deferred(error) => {
+                tracing::debug!(%space_id, namespace_id, cause = %error, "space stats rebuild deferred");
+            }
+            RebuildEvent::ScanFailed(error) => {
+                tracing::warn!(%space_id, namespace_id, cause = %error, "space stats scan failed");
+            }
+        }
     }
 }
 
@@ -486,37 +578,52 @@ async fn coordinate(
         key,
         identity,
     };
-    let space = generation.identity.space().space();
+    let summary = RebuildSummary { key };
     let mut backoff = FIRST_RETRY;
-    let mut unavailable = false;
+    let mut active_reason = None;
     loop {
         let result = match generation.readiness().await {
-            Ok(readiness) if readiness != StatsReconcile::NeedsRebuild => {
+            Ok(Readiness::Exact) => {
+                active_reason = None;
+                backoff = FIRST_RETRY;
                 if wake.recv_async().await.is_err() {
                     return;
                 }
                 continue;
             }
-            Ok(_) => {
-                if !unavailable {
-                    tracing::debug!(space_id = %space.0, "space stats need a rebuild");
-                    unavailable = true;
+            Ok(Readiness::NeedsRebuild(observed)) => {
+                let reason = match observed {
+                    RebuildReason::Interrupted => active_reason.unwrap_or(observed),
+                    _ => observed,
+                };
+                if active_reason != Some(reason) {
+                    summary.emit(RebuildEvent::Started(reason));
                 }
-                generation.rebuild().await
+                active_reason = Some(reason);
+                generation.rebuild().await.map(|()| reason)
             }
             Err(error) => Err(error),
         };
         match result {
-            Ok(()) => {
-                tracing::warn!(space_id = %space.0, "space stats rebuilt");
-                unavailable = false;
+            Ok(reason) => {
+                summary.emit(RebuildEvent::Published(reason));
+                active_reason = None;
                 backoff = FIRST_RETRY;
             }
             Err(AttemptError::Withdrawn | AttemptError::Admission(ContinuationRefusal::Stale)) => {
-                return
+                return;
             }
             Err(error) => {
-                tracing::debug!(space_id = %space.0, error = %error, "space stats rebuild deferred");
+                let event = match error {
+                    AttemptError::Scan(
+                        StatsRebuildError::Stale | StatsRebuildError::Disconnected,
+                    ) => RebuildEvent::Deferred(&error),
+                    AttemptError::Scan(_) | AttemptError::ScanFailed(_) => {
+                        RebuildEvent::ScanFailed(&error)
+                    }
+                    _ => RebuildEvent::Deferred(&error),
+                };
+                summary.emit(event);
                 glommio::timer::sleep(backoff).await;
                 backoff = (backoff * 2).min(MAX_RETRY);
             }
@@ -558,7 +665,10 @@ mod tests {
     use std::path::PathBuf;
 
     use brain_core::{MemoryId, MemoryKind, RequestId, Salience, SessionId, TrustTier};
-    use brain_metadata::space_stats::{RedbSpaceStats, StatsAnswer, StatsDimension, StatsProvider};
+    use brain_metadata::space_stats::{
+        record_transition, RedbSpaceStats, StatsAnswer, StatsBudget, StatsDimension, StatsImage,
+        StatsProvider, SPACE_STATS_TABLE,
+    };
     use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE};
     use brain_metadata::tables::scope::RowScope;
     use brain_metadata::{MetadataDb, SpacePlacements};
@@ -825,6 +935,105 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Default)]
+    struct Trace(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Trace {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Trace {
+        fn capture(&self) -> tracing::subscriber::DefaultGuard {
+            let writer = self.clone();
+            tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .json()
+                    .with_max_level(tracing::Level::DEBUG)
+                    .with_writer(move || writer.clone())
+                    .finish(),
+            )
+        }
+
+        async fn wait_for(&self, message: &str) {
+            while self.events(message).is_empty() {
+                glommio::timer::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        fn events(&self, message: &str) -> Vec<serde_json::Value> {
+            std::str::from_utf8(&self.0.lock())
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|event| event["fields"]["message"] == message)
+                .collect()
+        }
+
+        fn assert_event(&self, message: &str, level: &str, key: SlotKey, cause: Option<&str>) {
+            let events = self.events(message);
+            assert_eq!(events.len(), 1, "{message}: {events:?}");
+            let event = &events[0];
+            assert_eq!(event["level"], level);
+            assert_eq!(event["fields"]["space_id"], key.space().0.to_string());
+            assert_eq!(event["fields"]["namespace_id"], key.namespace().raw());
+            assert_eq!(event["fields"]["cause"].as_str(), cause);
+        }
+    }
+
+    fn stage_quarantine(fixture: &Fixture, commit: bool) {
+        let db = MetadataDb::open(&fixture.records).unwrap();
+        let scope = RowScope::new(fixture.key.namespace(), fixture.key.space());
+        // Stats control and kind cardinality row keys for bank A.
+        let header_key = (scope.namespace_id, scope.space_id_bytes, 0xff, 0, 0);
+        let kind_count = (scope.namespace_id, scope.space_id_bytes, 0x40, 0, 0);
+        let write = db.write_txn().unwrap();
+        let mut table = write.open_table(SPACE_STATS_TABLE).unwrap();
+        let bank = SpaceStatsHeader::default().control().0;
+        let header = SpaceStatsHeader::ready(bank).encode_for(&header_key);
+        table.insert(header_key, header.as_slice()).unwrap();
+        table.insert(kind_count, b"corrupt".as_slice()).unwrap();
+        drop(table);
+        write.commit().unwrap();
+
+        let read = db.read_txn().unwrap();
+        let memory = read
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .first()
+            .unwrap()
+            .unwrap()
+            .1
+            .value();
+        let write = db.write_txn().unwrap();
+        let _work = record_transition(
+            &write,
+            &StatsBudget::PER_SPACE,
+            None,
+            Some(StatsImage::of(&memory)),
+        )
+        .unwrap();
+        if commit {
+            write.commit().unwrap();
+        } else {
+            write.abort().unwrap();
+        }
+        let read = db.read_txn().unwrap();
+        assert_eq!(
+            SpaceStatsHeader::read_scoped(&read, scope)
+                .unwrap()
+                .unwrap()
+                .is_quarantined(),
+            commit
+        );
+    }
+
     fn run<F: Future<Output = ()> + 'static>(make: impl FnOnce() -> F + Send + 'static) {
         run_with_timeout(Duration::from_secs(10), make);
     }
@@ -863,13 +1072,77 @@ mod tests {
     #[test]
     fn stats_rebuild_owner_transient_failure_retries() {
         run(|| async {
+            let trace = Trace::default();
+            let _subscriber = trace.capture();
             let fixture = Fixture::new(test_executor(), true);
+            let key = fixture.key;
             let (fail, failed) = flume::bounded(1);
             fixture.owner.stats.0.lock().scan_fault = Some(fail);
             assert_eq!(fixture.readiness().await, StatsReconcile::NeedsRebuild);
             failed.recv_async().await.unwrap();
             fixture.wait_exact().await;
+            trace.wait_for("space stats built").await;
             fixture.close_and_recount(3).await;
+
+            trace.assert_event("space stats initialization started", "DEBUG", key, None);
+            trace.assert_event(
+                "space stats scan failed",
+                "WARN",
+                key,
+                Some("temporary stats file must be a new empty file"),
+            );
+            trace.assert_event("space stats built", "DEBUG", key, None);
+            assert!(trace.events("space stats repaired").is_empty());
+            assert!(trace.events("space stats rebuild resumed").is_empty());
+        });
+    }
+
+    #[test]
+    fn stats_rebuild_owner_quarantine_commit_and_repair() {
+        run(|| async {
+            let trace = Trace::default();
+            let _subscriber = trace.capture();
+            let fixture = Fixture::new(test_executor(), true);
+            let key = fixture.key;
+            stage_quarantine(&fixture, true);
+            assert!(trace.events("space stats quarantined").is_empty());
+            assert!(trace
+                .events("space stats index corruption detected")
+                .is_empty());
+            fixture.wait_exact().await;
+            trace.wait_for("space stats repaired").await;
+            fixture.close_and_recount(3).await;
+
+            trace.assert_event(
+                "space stats quarantined",
+                "WARN",
+                key,
+                Some("index corruption"),
+            );
+            trace.assert_event(
+                "space stats repaired",
+                "WARN",
+                key,
+                Some("index corruption"),
+            );
+            assert!(trace.events("space stats built").is_empty());
+        });
+    }
+
+    #[test]
+    fn stats_rebuild_owner_aborted_quarantine_is_quiet() {
+        run(|| async {
+            let trace = Trace::default();
+            let _subscriber = trace.capture();
+            let fixture = Fixture::new(test_executor(), true);
+            stage_quarantine(&fixture, false);
+            assert_eq!(fixture.readiness().await, StatsReconcile::Exact);
+            fixture.owner.close().await;
+            assert!(trace.events("space stats quarantined").is_empty());
+            assert!(trace
+                .events("space stats index corruption detected")
+                .is_empty());
+            assert!(trace.events("space stats repaired").is_empty());
         });
     }
 

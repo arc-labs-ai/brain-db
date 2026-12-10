@@ -4,7 +4,7 @@
 //! flag. Container keys hold the high 32 bits of a packed slot, and their
 //! bitmaps hold the low 16 bits.
 
-use redb::{ReadableTable, Table, TableDefinition, WriteTransaction};
+use redb::{ReadTransaction, ReadableTable, Table, TableDefinition, WriteTransaction};
 use roaring::RoaringBitmap;
 
 pub use super::header::StatsKey;
@@ -237,13 +237,6 @@ pub fn record_transition(
             return Err(error);
         }
         write_control(&mut table, delta.scope, SpaceStatsHeader::default())?;
-        tracing::warn!(
-            target: "brain_metadata::space_stats",
-            namespace = delta.scope.namespace_id,
-            space = %uuid::Uuid::from_bytes(delta.scope.space_id_bytes),
-            cause = %error,
-            "space stats index corruption detected",
-        );
     }
     Ok(work)
 }
@@ -262,6 +255,24 @@ pub fn load_control(
     let key = header_key(scope);
     let row = table.get(key)?;
     decode_control(&key, row.as_ref().map(|row| row.value()))
+}
+
+impl SpaceStatsHeader {
+    /// Read the checksummed control row from a committed snapshot.
+    pub fn read_scoped(
+        txn: &ReadTransaction,
+        scope: RowScope,
+    ) -> Result<Option<Self>, SpaceStatsError> {
+        match txn.open_table(SPACE_STATS_TABLE) {
+            Ok(table) => load_control(&table, scope),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn is_quarantined(&self) -> bool {
+        matches!(self.control().1, ControlState::Unavailable)
+    }
 }
 
 pub fn write_control(
