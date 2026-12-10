@@ -466,11 +466,19 @@ async fn do_consolidation_cycle(
             // Embed. The summary is billed to the same namespace that paid
             // for the memories it consolidates; a namespace that registered
             // no embedding credential embeds on the operator's key.
-            let embedder = brain_ops::handlers::embed_credential::embedder_for(
+            let embedder = match brain_ops::handlers::embed_credential::embedder_for(
                 &ctx.ops,
                 &bucket_namespace,
                 bucket.space().into(),
-            );
+                brain_ops::handlers::embed_credential::EmbedUse::Read,
+            )
+            .await
+            {
+                Ok(embedder) => embedder,
+                // Unstamped sources are eligible again on the next cycle.
+                Err(brain_ops::OpError::Overloaded(_)) => break,
+                Err(error) => return Err(WorkerError::Ops(format!("embed: {error}"))),
+            };
             let vector = brain_ops::embedding::embed_reactor_safe(&embedder, &summary)
                 .await
                 .map_err(|e| WorkerError::Ops(format!("embed: {e:?}")))?;
@@ -801,4 +809,171 @@ fn now_unix_nanos() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brain_embed::{Dispatcher, EmbedBatchFuture, EmbedFuture};
+    use brain_metadata::llm_credential::LlmCredentialError;
+    use brain_metadata::tables::memory::MemoryMetadata;
+    use brain_ops::embed_credential::{TenantEmbedderResolutionError, TenantEmbedderResolver};
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Debug, Default)]
+    struct CountingEmbedder(AtomicUsize);
+
+    impl Dispatcher for CountingEmbedder {
+        fn embed<'a>(&'a self, _: &'a str) -> EmbedFuture<'a> {
+            Box::pin(async move {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok([1.0; VECTOR_DIM])
+            })
+        }
+
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> EmbedBatchFuture<'a> {
+            Box::pin(async move {
+                self.0.fetch_add(texts.len(), Ordering::Relaxed);
+                Ok(vec![[1.0; VECTOR_DIM]; texts.len()])
+            })
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+
+        fn fingerprint(&self) -> [u8; 16] {
+            [0xCD; 16]
+        }
+    }
+
+    #[derive(Debug)]
+    struct Resolver {
+        busy: AtomicBool,
+        space: SpaceId,
+        tenant: Arc<CountingEmbedder>,
+    }
+
+    impl TenantEmbedderResolver for Resolver {
+        fn embedder_for(
+            &self,
+            namespace: &str,
+            space: [u8; 16],
+        ) -> Result<Option<Arc<dyn Dispatcher>>, TenantEmbedderResolutionError> {
+            assert_eq!((namespace, space), ("acme", self.space.into()));
+            if self.busy.load(Ordering::Relaxed) {
+                return Err(TenantEmbedderResolutionError::CredentialLookup(
+                    LlmCredentialError::StoresBusy,
+                ));
+            }
+            Ok(Some(self.tenant.clone()))
+        }
+    }
+
+    struct Summary;
+
+    impl Summarizer for Summary {
+        fn enabled(&self) -> bool {
+            true
+        }
+
+        fn summarize<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [&'a str],
+        ) -> Pin<Box<dyn Future<Output = Result<String, SummarizerError>> + 'a>> {
+            Box::pin(async { Ok("summary".into()) })
+        }
+    }
+
+    #[test]
+    fn credential_overload_defers_consolidation_summary() {
+        brain_ops::test_support::run_in_glommio(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let operator = Arc::new(CountingEmbedder::default());
+            let tenant = Arc::new(CountingEmbedder::default());
+            let crate::test_support::ShardParts {
+                shard,
+                stores,
+                index,
+                hnsw_writer,
+            } = crate::test_support::shard_parts(dir.path());
+            let writer = Arc::new(RealWriterHandle::new(stores.clone(), hnsw_writer));
+            let executor =
+                crate::test_support::executor_over(&stores, index, operator.clone(), writer);
+            let now = now_unix_nanos();
+            let wtxn = shard.write_txn().unwrap();
+            let namespace =
+                brain_metadata::namespace::namespace_intern_or_get(&wtxn, "acme", now).unwrap();
+            wtxn.commit().unwrap();
+            let store = stores.get(namespace).unwrap();
+            let space = SpaceId(Uuid::from_bytes([0xA1; 16]));
+            let mut sources = Vec::new();
+            for _ in 0..2 {
+                let id = executor.writer.reserve_memory_id(namespace).await.unwrap();
+                let wtxn = store.write_txn().unwrap();
+                wtxn.open_table(MEMORIES_TABLE)
+                    .unwrap()
+                    .insert(
+                        id.to_be_bytes(),
+                        MemoryMetadata::new_active(
+                            id,
+                            namespace,
+                            space,
+                            SessionId(1),
+                            id.slot(),
+                            id.version(),
+                            None,
+                            brain_core::TrustTier::Observed,
+                            MemoryKind::Episodic,
+                            [0; 16],
+                            0.5,
+                            16,
+                            now,
+                        ),
+                    )
+                    .unwrap();
+                let mut vector = [0.0; VECTOR_DIM];
+                vector[0] = 1.0;
+                brain_metadata::memory_frames::append_memory_frame(&store, &wtxn, id, &vector)
+                    .unwrap();
+                wtxn.commit().unwrap();
+                sources.push(id);
+            }
+
+            let resolver = Arc::new(Resolver {
+                busy: AtomicBool::new(true),
+                space,
+                tenant: tenant.clone(),
+            });
+            let ctx = WorkerContext {
+                ops: Rc::new(
+                    brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor)
+                        .with_tenant_embedder_resolver(Some(resolver.clone())),
+                ),
+                shutdown: Arc::new(AtomicBool::new(false)),
+            };
+            let worker = ConsolidationWorker::new(Arc::new(Summary));
+
+            assert_eq!(
+                worker
+                    .run_cycle(&ctx)
+                    .await
+                    .expect("overload defers consolidation"),
+                0
+            );
+            assert_eq!(operator.0.load(Ordering::Relaxed), 0);
+            assert_eq!(tenant.0.load(Ordering::Relaxed), 0);
+            assert!(!any_already_consolidated(&ctx, &sources).unwrap());
+
+            resolver.busy.store(false, Ordering::Relaxed);
+            assert_eq!(worker.run_cycle(&ctx).await.unwrap(), 1);
+            assert_eq!(operator.0.load(Ordering::Relaxed), 0);
+            assert_eq!(tenant.0.load(Ordering::Relaxed), 1);
+            for id in sources {
+                assert!(any_already_consolidated(&ctx, &[id]).unwrap());
+            }
+        });
+    }
 }

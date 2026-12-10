@@ -468,8 +468,18 @@ impl StatementEmbedWorker {
         let mut blocked_spaces = BTreeSet::new();
         let chunk = self.knobs.batch_size.clamp(1, MAX_RETRY_ENTRIES);
         'spaces: for (space, rows) in to_embed {
-            let embedder =
-                brain_ops::handlers::embed_credential::embedder_for(&ctx.ops, namespace, space);
+            let Ok(embedder) = brain_ops::handlers::embed_credential::embedder_for(
+                &ctx.ops,
+                namespace,
+                space,
+                brain_ops::handlers::embed_credential::EmbedUse::Read,
+            )
+            .await
+            else {
+                // Credential admission leaves both queues pending for this space.
+                blocked_spaces.insert(space);
+                continue;
+            };
             let mut offset = 0;
             while offset < rows.len() {
                 if self.out_of_budget(ctx, tick.started) {
@@ -720,8 +730,18 @@ impl StatementEmbedWorker {
                 deferred.push(*id);
                 continue;
             }
-            let embedder =
-                brain_ops::handlers::embed_credential::embedder_for(&ctx.ops, namespace, *space);
+            let Ok(embedder) = brain_ops::handlers::embed_credential::embedder_for(
+                &ctx.ops,
+                namespace,
+                *space,
+                brain_ops::handlers::embed_credential::EmbedUse::Read,
+            )
+            .await
+            else {
+                blocked_spaces.insert(*space);
+                deferred.push(*id);
+                continue;
+            };
             let owned = questions.iter().map(|(_, q)| q.clone()).collect();
             let vectors = match embed_checked(&embedder, owned).await {
                 Ok(vectors) => vectors,
@@ -1246,11 +1266,29 @@ mod tests {
     ) -> (WorkerContext, Arc<MetadataDb>, Arc<MetadataDb>) {
         // Credential resolution and the operator fallback use this same
         // context in tests and in the shard scheduler.
-        let fx = crate::test_support::shard_fixture(shard_root, dispatcher);
-        let metadata = fx.tenant.clone();
-        let shard = fx.shard.clone();
-        let ops =
-            Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(fx.executor));
+        let crate::test_support::ShardParts {
+            shard,
+            stores,
+            index,
+            hnsw_writer,
+        } = crate::test_support::shard_parts(shard_root);
+        let bounds = brain_core::bounds::MachineBounds {
+            open_namespace_stores_per_shard: 3,
+            ..Default::default()
+        };
+        let stores = stores.with_admission(
+            brain_planner::executor::context::NamespaceStorePartition::new(
+                brain_core::MemoryBudget::from_sensed(None),
+                &bounds,
+            ),
+        );
+        let writer = Arc::new(brain_ops::writer::RealWriterHandle::new(
+            stores.clone(),
+            hnsw_writer,
+        ));
+        let executor = crate::test_support::executor_over(&stores, index, dispatcher, writer);
+        let metadata = crate::test_support::tenant_store(&executor);
+        let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         (
             WorkerContext {
                 ops,
@@ -1819,6 +1857,74 @@ mod tests {
         assert_eq!(queue_len(&metadata), 0);
         assert_routed_texts(&tenant, &[1]);
         assert_eq!(operator.embed_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn credential_overload_defers_statement_rows() {
+        use brain_metadata::llm_credential::LlmCredentialError;
+        use brain_ops::embed_credential::{TenantEmbedderResolutionError, TenantEmbedderResolver};
+
+        #[derive(Debug)]
+        struct Resolver {
+            calls: AtomicUsize,
+            busy_from_call: usize,
+            tenant: Arc<HashDispatcher>,
+        }
+
+        impl TenantEmbedderResolver for Resolver {
+            fn embedder_for(
+                &self,
+                namespace: &str,
+                space: [u8; 16],
+            ) -> Result<Option<Arc<dyn Dispatcher>>, TenantEmbedderResolutionError> {
+                assert_eq!((namespace, space), ("acme", [0xA1; 16]));
+                let call = self.calls.fetch_add(1, Ordering::Relaxed);
+                if call >= self.busy_from_call {
+                    return Err(TenantEmbedderResolutionError::CredentialLookup(
+                        LlmCredentialError::StoresBusy,
+                    ));
+                }
+                Ok(Some(self.tenant.clone()))
+            }
+        }
+
+        // Exercise overload at both selection sites. The bridge-only
+        // case pauses after the statement vector has already been installed.
+        for busy_from_call in [0, 1] {
+            let operator = Arc::new(HashDispatcher::new());
+            let tenant = Arc::new(HashDispatcher::new());
+            let mut fx = fixture_with_dispatcher(operator.clone());
+            let (metadata, scope) = namespace_store(&fx, "acme");
+            let id = seed_statement_in_scope(&metadata, 1, scope);
+            Rc::get_mut(&mut fx.worker_ctx.ops)
+                .unwrap()
+                .tenant_embedder_resolver = Some(Arc::new(Resolver {
+                calls: AtomicUsize::new(0),
+                busy_from_call,
+                tenant: tenant.clone(),
+            }));
+            let worker = StatementEmbedWorker::new(fx.stores.clone(), fx.hnsw.clone())
+                .with_question_bridge(question_bridge());
+
+            assert_eq!(
+                on_shard(worker.tick(&fx.worker_ctx)).unwrap(),
+                busy_from_call
+            );
+            assert_eq!(operator.embed_count.load(Ordering::Relaxed), 0);
+            assert_eq!(tenant.embed_count.load(Ordering::Relaxed), busy_from_call);
+            assert_eq!(queue_len(&metadata), 1, "overload must keep the queue row");
+
+            let mut recovered = CredentialResolver::default();
+            recovered
+                .credentials
+                .insert(("acme".into(), [0; 16]), tenant.clone());
+            install_credentials(&mut fx, recovered);
+            assert_eq!(on_shard(worker.tick(&fx.worker_ctx)).unwrap(), 1);
+            assert!(fx.hnsw.read().contains(id));
+            assert_eq!(queue_len(&metadata), 0);
+            assert_routed_texts(&tenant, &[1]);
+            assert_eq!(operator.embed_count.load(Ordering::Relaxed), 0);
+        }
     }
 
     #[test]
