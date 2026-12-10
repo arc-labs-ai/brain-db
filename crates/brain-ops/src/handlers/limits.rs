@@ -44,11 +44,6 @@ const _: () = assert!(
 /// redb index keys, which the same cap keeps small.
 pub const ENTITY_NAME_MAX_BYTES: usize = IDENTIFIER_STRING_MAX_BYTES;
 
-/// Maximum bytes in a session title — the spec's identifier-ish cap. A title is
-/// a short label a caller names a session by and reads back on every
-/// `SESSION_LIST` row, which is the field shape that table governs.
-pub const SESSION_TITLE_MAX_BYTES: usize = IDENTIFIER_STRING_MAX_BYTES;
-
 /// Maximum bytes in one audit reason message — the spec's free-form text cap.
 /// A reason is prose an operator writes and another operator reads off a
 /// tombstone row.
