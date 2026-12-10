@@ -9413,8 +9413,9 @@ mod tests {
     #[test]
     fn kind_writeback_moves_the_slot_between_kind_bitmaps() {
         use brain_metadata::space_stats::{
-            reconcile_space_stats, record_transition, RedbSpaceStats, StatsAnswer, StatsBudget,
-            StatsDimension, StatsImage, StatsProvider, StatsReconcile,
+            reconcile_space_stats, record_transition, RedbSpaceStats, SpaceStatsHeader,
+            StatsAnswer, StatsBudget, StatsDimension, StatsImage, StatsProvider, StatsReconcile,
+            SPACE_STATS_TABLE,
         };
         use brain_metadata::tables::memory::{
             memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE,
@@ -9445,6 +9446,12 @@ mod tests {
                 .insert(&id.to_be_bytes(), &row)
                 .unwrap();
             memory_scope_index_put(&wtxn, 3, [5; 16], id.to_be_bytes()).unwrap();
+            let key = (scope.namespace_id, scope.space_id_bytes, 0xff, 0, 0);
+            let ready = SpaceStatsHeader::ready(Default::default());
+            wtxn.open_table(SPACE_STATS_TABLE)
+                .unwrap()
+                .insert(key, ready.encode_for(&key).as_slice())
+                .unwrap();
             record_transition(
                 &wtxn,
                 &StatsBudget::PER_SPACE,
@@ -9456,23 +9463,41 @@ mod tests {
         }
         let store: super::MetadataStore = std::sync::Arc::new(db);
 
-        // No statement names the memory as evidence, so it is reclassified
-        // from the Episodic default to Semantic.
-        super::writeback_memory_kind(&store, id);
-
         let kind_members = |kind: u8| {
             let rtxn = store.read_txn().unwrap();
             RedbSpaceStats::new(&rtxn, scope)
                 .cardinality(StatsDimension::Kind(kind))
                 .unwrap()
         };
+        let kind_slots = |kind: u8| {
+            let rtxn = store.read_txn().unwrap();
+            RedbSpaceStats::new(&rtxn, scope)
+                .members(StatsDimension::Kind(kind))
+                .unwrap()
+        };
+        let slot = [id.slot()].into_iter().collect();
+        assert_eq!(kind_slots(0), StatsAnswer::Exact(slot));
+
+        // With no Event statements naming the memory as evidence, writeback
+        // reclassifies it from Episodic to Semantic.
+        super::writeback_memory_kind(&store, id);
+
+        assert_eq!(kind_slots(0), StatsAnswer::Exact(Default::default()));
+        assert_eq!(
+            kind_slots(1),
+            StatsAnswer::Exact([id.slot()].into_iter().collect())
+        );
         assert_eq!(kind_members(0), StatsAnswer::Exact(0));
         assert_eq!(kind_members(1), StatsAnswer::Exact(1));
         let wtxn = store.write_txn().unwrap();
+        let memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        let stored = memories.get(id.to_be_bytes()).unwrap().unwrap().value();
+        assert_eq!(stored.kind().unwrap(), brain_core::MemoryKind::Semantic);
+        drop(memories);
         assert_eq!(
             reconcile_space_stats(&wtxn, &StatsBudget::PER_SPACE, scope).unwrap(),
             StatsReconcile::Exact,
-            "the stats equal a recount of the rows"
+            "kind writeback keeps the stats bank ready"
         );
         wtxn.abort().unwrap();
     }
