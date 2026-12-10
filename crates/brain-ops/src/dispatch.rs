@@ -459,21 +459,6 @@ pub async fn dispatch(
     };
     let per_request_ctx = build_per_request_ctx(&caller, ctx)?;
     let ctx = per_request_ctx.as_ref().unwrap_or(ctx);
-    let executor = &ctx.executor;
-    let namespace = executor.caller_namespace;
-    let uses_unscoped_store = matches!(
-        &req,
-        RequestBody::SpaceList(_) | RequestBody::ExtractorList(_)
-    );
-    let _store = if !namespace.is_system() || uses_unscoped_store {
-        #[cfg(target_os = "linux")]
-        let store = executor.stores.admit(namespace, blocking_storage).await?;
-        #[cfg(not(target_os = "linux"))]
-        let store = executor.stores.get(namespace)?;
-        Some(store)
-    } else {
-        None
-    };
     let single = DispatchOutcome::single;
     match req {
         RequestBody::Forget(r) => crate::forget::handle_forget(r, ctx)
@@ -493,14 +478,18 @@ pub async fn dispatch(
 
         // Extractor introspection (read-only).
         RequestBody::ExtractorList(r) => {
+            let _store = admit_catalog_store(ctx).await?;
             crate::handlers::extractor_admin::handle_extractor_list(r, &caller, ctx)
                 .await
                 .map(|b| single(ResponseBody::ExtractorList(b)))
         }
 
-        RequestBody::SpaceList(r) => crate::handlers::space::handle_space_list(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::SpaceList(b))),
+        RequestBody::SpaceList(r) => {
+            let _store = admit_catalog_store(ctx).await?;
+            crate::handlers::space::handle_space_list(r, ctx)
+                .await
+                .map(|b| single(ResponseBody::SpaceList(b)))
+        }
         // -----------------------------------------------------------
         // A tenant's own LLM provider key. These take the caller directly:
         // the namespace a credential belongs to is the authenticated one, and
@@ -559,6 +548,16 @@ pub async fn dispatch(
         }
         _ => unreachable!("dispatch accepts only catalog and exact transaction requests"),
     }
+}
+
+async fn admit_catalog_store(ctx: &OpsContext) -> Result<brain_planner::SharedMetadataDb, OpError> {
+    let executor = &ctx.executor;
+    let namespace = executor.caller_namespace;
+    #[cfg(target_os = "linux")]
+    let store = executor.stores.admit(namespace, blocking_storage).await?;
+    #[cfg(not(target_os = "linux"))]
+    let store = executor.stores.get(namespace)?;
+    Ok(store)
 }
 
 /// Run a synchronous storage operation in the request's tracing span.
@@ -843,7 +842,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn dispatch_admits_namespace_off_reactor() {
+    fn native_route_admits_only_catalog_store_off_reactor() {
         use std::sync::{Arc, Mutex};
 
         use brain_planner::executor::context::{
@@ -892,6 +891,7 @@ mod tests {
             let stores =
                 NamespaceStores::new(shared, root.to_path_buf()).with_key_sources(keys.clone());
             let namespace = stores.admit_namespace("cold-tenant").unwrap();
+            let extractor_namespace = stores.admit_namespace("extractor-tenant").unwrap();
             assert!(stores.sweep_namespaces().is_empty());
             let (index, writer_index) =
                 brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
@@ -902,31 +902,147 @@ mod tests {
                 stores,
                 writer,
             );
-            let ctx = crate::test_support::ops_context_for_tests(executor, root);
+            let ctx = crate::test_support::ops_context_for_tests(
+                executor.with_caller_namespace(namespace),
+                root,
+            );
             let reactor = std::thread::current().id();
+
+            let nil = strict(0, "cold-tenant", SpaceId::NIL);
+            assert!(matches!(
+                dispatch(encode_req(), nil, &ctx).await,
+                Err(OpError::Unauthorized(_))
+            ));
+            let nil = strict(perm_bits::FULL, "cold-tenant", SpaceId::NIL);
+            assert!(matches!(
+                dispatch(encode_req(), nil.clone(), &ctx).await,
+                Err(OpError::SpaceRequired)
+            ));
+            assert!(keys.0.lock().unwrap().is_empty());
+
+            let (_root, _resident, reader) =
+                crate::handlers::recall::tests::recall_test_resident_holding(2);
+            let identity = reader.identity();
+            let caller = strict(perm_bits::FULL, "cold-tenant", identity.space());
+            let authority = crate::txn::TxnAuthority::new(
+                identity,
+                namespace,
+                identity.space(),
+                caller.space_string.clone(),
+                caller.mention_subject(),
+                caller.trust_tier(),
+                caller.connection_id,
+            )
+            .unwrap();
+            let txn_id = [42; 16];
+            let transactions = Arc::new(crate::txn::TxnStore::new());
+            transactions
+                .begin_scoped(txn_id, 30, authority.clone())
+                .unwrap();
+            let transaction_ctx = ctx
+                .clone()
+                .with_txn_store(transactions)
+                .with_transaction_authority(authority)
+                .with_transaction_space_reader(reader)
+                .unwrap();
+            let source = brain_core::MemoryId::pack(7, 1, 1).raw();
+            let target = brain_core::MemoryId::pack(7, 2, 1).raw();
+            use brain_protocol::envelope::request::{
+                EdgeKindWire, ForgetMode, ForgetRequest, LinkRequest, UnlinkRequest,
+            };
+            let result = dispatch(
+                RequestBody::Link(LinkRequest {
+                    source,
+                    target,
+                    kind: EdgeKindWire::Caused,
+                    weight: 0.5,
+                    request_id: [1; 16],
+                    txn_id: Some(txn_id),
+                    act_as: None,
+                }),
+                caller.clone(),
+                &transaction_ctx,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                result,
+                DispatchOutcome::Single(ResponseBody::Link(_))
+            ));
+            let result = dispatch(
+                RequestBody::Unlink(UnlinkRequest {
+                    source,
+                    target,
+                    kind: EdgeKindWire::Caused,
+                    request_id: [2; 16],
+                    txn_id: Some(txn_id),
+                    act_as: None,
+                }),
+                caller.clone(),
+                &transaction_ctx,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                result, DispatchOutcome::Single(ResponseBody::Unlink(response)) if response.removed
+            ));
+            let result = dispatch(
+                RequestBody::Forget(ForgetRequest {
+                    memory_id: source,
+                    mode: ForgetMode::Soft,
+                    request_id: [3; 16],
+                    txn_id: Some(txn_id),
+                    act_as: None,
+                }),
+                caller,
+                &transaction_ctx,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                result,
+                DispatchOutcome::Single(ResponseBody::Forget(_))
+            ));
+            assert!(
+                keys.0.lock().unwrap().is_empty(),
+                "transaction opened namespace metadata"
+            );
+
             for _ in 0..2 {
                 let request =
                     RequestBody::SpaceList(brain_protocol::envelope::request::SpaceListRequest {
                         limit: 1,
                         act_as: None,
                     });
-                dispatch(
-                    request,
-                    strict(perm_bits::FULL, "cold-tenant", space(1)),
-                    &ctx,
-                )
-                .await
-                .unwrap();
+                dispatch(request, nil.clone(), &ctx).await.unwrap();
             }
-            let threads = keys.0.lock().unwrap();
-            assert_eq!(threads.len(), 1);
-            assert_ne!(threads[0], reactor);
+            assert_eq!(keys.0.lock().unwrap().len(), 1);
+
             assert!(ctx
                 .executor
                 .stores
                 .sweep_namespaces()
                 .iter()
                 .any(|(id, _)| *id == namespace));
+
+            let mut extractor_ctx = ctx.clone();
+            extractor_ctx.executor = extractor_ctx
+                .executor
+                .with_caller_namespace(extractor_namespace);
+            let result = dispatch(
+                RequestBody::ExtractorList(brain_protocol::ExtractorListRequest { act_as: None }),
+                strict(perm_bits::FULL, "extractor-tenant", SpaceId::NIL),
+                &extractor_ctx,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                result,
+                DispatchOutcome::Single(ResponseBody::ExtractorList(_))
+            ));
+            let threads = keys.0.lock().unwrap();
+            assert_eq!(threads.len(), 2);
+            assert!(threads.iter().all(|thread| *thread != reactor));
         });
     }
 
