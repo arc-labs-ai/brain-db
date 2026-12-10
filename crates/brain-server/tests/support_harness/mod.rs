@@ -305,6 +305,19 @@ pub async fn start_with_real_keystore(data_dir: &Path) -> Server {
     start_with_real_keystore_and(data_dir, stub_dispatcher(), |config| config).await
 }
 
+#[cfg(feature = "telemetry")]
+pub async fn start_with_sampled_tracing(data_dir: &Path) -> Server {
+    start_with_real_keystore_and(data_dir, stub_dispatcher(), |config| {
+        config.with_telemetry_switches(Arc::new(brain_telemetry::TelemetrySwitches::new(
+            true,
+            true,
+            1_000_000,
+            u32::MAX,
+        )))
+    })
+    .await
+}
+
 /// [`start_with_real_keystore`] with the extractor's queues left undrained:
 /// every memory a write enqueues, in a namespace or an exact space, stays
 /// queued while this server runs.
