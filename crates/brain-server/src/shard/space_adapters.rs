@@ -175,10 +175,11 @@ pub async fn read_space(
     {
         return Ok(lexical);
     }
-    let embedder = brain_ops::handlers::embed_credential::embedder_for_reactor_safe(
+    let embedder = brain_ops::handlers::embed_credential::embedder_for(
         ops,
         &caller.namespace,
         caller.space_id.into(),
+        brain_ops::handlers::embed_credential::EmbedUse::Write,
     )
     .await?;
     let query = brain_ops::embedding::embed_reactor_safe(&embedder, &vector_tier.embed_text())

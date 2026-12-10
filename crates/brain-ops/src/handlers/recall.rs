@@ -459,24 +459,27 @@ impl ResidentRecall {
         ctx: &OpsContext,
     ) -> Result<Self, OpError> {
         let claim = refuse_unsupported_resident_recall(&mut req)?;
-        let embedder = crate::handlers::embed_credential::embedder_for(
-            ctx,
-            &caller.namespace,
-            caller.space_id.into(),
-        );
-        let embed_started = (req.trace && !req.cue_text.is_empty()).then(Instant::now);
-        let query_vector = if !req.cue_text.is_empty() {
-            embed_query_or_report(&embedder, &req.cue_text)
+        let (query_vector, embed_ms) = if !req.cue_text.is_empty() {
+            let embedder = crate::handlers::embed_credential::embedder_for(
+                ctx,
+                &caller.namespace,
+                caller.space_id.into(),
+                crate::handlers::embed_credential::EmbedUse::Read,
+            )
+            .await?;
+            let embed_started = req.trace.then(Instant::now);
+            let query_vector = embed_query_or_report(&embedder, &req.cue_text)
                 .await
-                .map(|vector| (embedder.fingerprint(), vector))
+                .map(|vector| (embedder.fingerprint(), vector));
+            (query_vector, elapsed_ms(embed_started))
         } else {
-            None
+            (None, 0.0)
         };
         Ok(Self {
             request: req,
             claim,
             query_vector,
-            embed_ms: elapsed_ms(embed_started),
+            embed_ms,
         })
     }
 

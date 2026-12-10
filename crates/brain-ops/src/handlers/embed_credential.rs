@@ -53,6 +53,7 @@ use crate::context::OpsContext;
 use crate::dispatch::{blocking_storage, RequestCaller};
 use crate::embed_credential::{
     EmbedBilling, EmbedProbeResult, EmbedProvider, KeyVerdict, NoEmbedCredentialPolicy,
+    TenantEmbedderResolutionError,
 };
 use crate::error::OpError;
 
@@ -357,7 +358,7 @@ pub fn resolve_embed_credential(
 /// Estimate embedding billing from credential status.
 ///
 /// This advisory lookup retains its operator estimate if storage is
-/// unavailable. ENCODE uses [`embedder_for_reactor_safe`] to make the actual
+/// unavailable. ENCODE uses [`embedder_for`] to make the actual
 /// dispatcher and write-admission decision.
 ///
 /// # Errors
@@ -388,85 +389,7 @@ pub fn embed_billing_for_write(
     }
 }
 
-/// Select the embedder for a read on behalf of `(namespace, space)`, scoped
-/// to `(namespace, space)` in the cue cache.
-///
-/// Reads can use the shard embedder when tenant resolution is absent or
-/// unavailable. The write credential policy applies to write selection.
-#[must_use]
-pub fn embedder_for(
-    ctx: &OpsContext,
-    namespace: &str,
-    space: [u8; 16],
-) -> std::sync::Arc<dyn brain_embed::Dispatcher> {
-    read_embedder(ctx, namespace, space)
-}
-
-/// Select the read embedder for the authenticated caller's namespace and space.
-#[must_use]
-pub fn caller_embedder_for(ctx: &OpsContext) -> std::sync::Arc<dyn brain_embed::Dispatcher> {
-    let id = ctx.executor.caller_namespace;
-    match ctx.caller_namespace_name(id) {
-        Some(name) => embedder_for(ctx, name, ctx.executor.caller_space.into()),
-        None => std::sync::Arc::new(UnnamedReadNamespace),
-    }
-}
-
-struct UnnamedReadNamespace;
-
-impl brain_embed::Dispatcher for UnnamedReadNamespace {
-    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
-        Box::pin(async { Err(unnamed_read_namespace()) })
-    }
-
-    fn embed_batch<'a>(&'a self, _: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
-        Box::pin(async { Err(unnamed_read_namespace()) })
-    }
-
-    fn query_prefix(&self) -> &str {
-        ""
-    }
-
-    fn occupies_calling_thread(&self) -> bool {
-        false
-    }
-
-    fn fingerprint(&self) -> [u8; 16] {
-        [0; 16]
-    }
-}
-
-fn unnamed_read_namespace() -> brain_embed::EmbedError {
-    brain_embed::EmbedError::ProviderTransport {
-        provider: "tenant credential resolver",
-        detail: "embedding namespace name unavailable".into(),
-    }
-}
-
-/// The read embedder for credentials and cues under `namespace`.
-fn read_embedder(
-    ctx: &OpsContext,
-    namespace: &str,
-    space: [u8; 16],
-) -> std::sync::Arc<dyn brain_embed::Dispatcher> {
-    let epoch = ctx.cue_cache.epoch(namespace);
-    if let Some(resolver) = ctx.tenant_embedder_resolver.as_deref() {
-        match resolver.embedder_for(namespace, space) {
-            Ok(Some(dispatcher)) => return ctx.cue_cache.scoped_at(space, &dispatcher, epoch),
-            Ok(None) => {}
-            Err(error) => tracing::warn!(
-                target: "brain_ops::embed_credential",
-                namespace,
-                %error,
-                "tenant embedding unavailable for read; using shard embedder"
-            ),
-        }
-    }
-    ctx.cue_cache
-        .scoped_at(space, &ctx.executor.embedder, epoch)
-}
-
-/// The operator's embedder for PATH, REASON and extractor neighbour lookup.
+/// The operator's embedder for extractor neighbour lookup.
 /// Cues use the caller's space and the bound name for `id`, when available.
 #[must_use]
 pub fn operator_embedder_in(
@@ -496,64 +419,72 @@ fn scoped(
     }
 }
 
-/// Resolve the write dispatcher outside the shard reactor and retain its
-/// identity, scoped to `(namespace, space)` in the cue cache.
-/// Only an absent credential may use the configured operator fallback.
-///
-/// # Errors
-/// `NamespaceStorageUnavailable` when the tenant's credential cannot be
-/// resolved; `LlmCredentialMissing` when none is registered and the policy
-/// refuses credential-free writes.
-pub async fn embedder_for_reactor_safe(
+/// Credential policy for the operation selecting an embedder.
+pub enum EmbedUse {
+    Read,
+    Write,
+}
+
+/// Resolve on the blocking pool and scope the selected dispatcher to the
+/// namespace and space. Credential store admission failures are retryable.
+pub async fn embedder_for(
     ctx: &OpsContext,
     namespace: &str,
     space: [u8; 16],
-) -> Result<std::sync::Arc<dyn brain_embed::Dispatcher>, OpError> {
-    write_embedder(ctx, namespace, space).await
-}
-
-/// Resolve the caller's namespace and select its write embedder.
-pub async fn caller_embedder_for_reactor_safe(
-    ctx: &OpsContext,
-) -> Result<std::sync::Arc<dyn brain_embed::Dispatcher>, OpError> {
-    let name = namespace_name_for(ctx).await?;
-    embedder_for_reactor_safe(ctx, &name, ctx.executor.caller_space.into()).await
-}
-
-/// The write embedder for credentials and cues under `namespace`.
-async fn write_embedder(
-    ctx: &OpsContext,
-    namespace: &str,
-    space: [u8; 16],
+    usage: EmbedUse,
 ) -> Result<std::sync::Arc<dyn brain_embed::Dispatcher>, OpError> {
     let epoch = ctx.cue_cache.epoch(namespace);
     let resolved = if let Some(resolver) = ctx.tenant_embedder_resolver.clone() {
         let scope_namespace = namespace.to_owned();
-        blocking_storage(move || resolver.embedder_for(&scope_namespace, space))
-            .await
-            .map_err(|error| {
-                tracing::warn!(
-                    target: "brain_ops::embed_credential",
-                    namespace,
-                    %error,
-                    "tenant embedding unavailable for write"
-                );
-                OpError::NamespaceStorageUnavailable {
-                    detail: error.to_string(),
-                }
-            })?
+        blocking_storage(move || resolver.embedder_for(&scope_namespace, space)).await
     } else {
-        None
+        Ok(None)
     };
-    match (resolved, ctx.no_embed_credential_policy) {
-        (Some(dispatcher), _) => Ok(ctx.cue_cache.scoped_at(space, &dispatcher, epoch)),
-        (None, NoEmbedCredentialPolicy::FallbackToOperator) => {
-            Ok(ctx
-                .cue_cache
-                .scoped_at(space, &ctx.executor.embedder, epoch))
+    let dispatcher = match (resolved, usage) {
+        (Ok(Some(dispatcher)), _) => dispatcher,
+        (Ok(None), EmbedUse::Write)
+            if ctx.no_embed_credential_policy == NoEmbedCredentialPolicy::RefuseWrite =>
+        {
+            return Err(missing_embed_credential(namespace));
         }
-        (None, NoEmbedCredentialPolicy::RefuseWrite) => Err(missing_embed_credential(namespace)),
-    }
+        (Ok(None), _) => ctx.executor.embedder.clone(),
+        (
+            Err(TenantEmbedderResolutionError::CredentialLookup(
+                error @ (LlmCredentialError::StoresBusy | LlmCredentialError::CacheBudget(_)),
+            )),
+            _,
+        ) => return Err(error.into()),
+        (Err(error), EmbedUse::Read) => {
+            tracing::warn!(
+                target: "brain_ops::embed_credential",
+                namespace,
+                %error,
+                "tenant embedding unavailable for read; using shard embedder"
+            );
+            ctx.executor.embedder.clone()
+        }
+        (Err(error), EmbedUse::Write) => {
+            tracing::warn!(
+                target: "brain_ops::embed_credential",
+                namespace,
+                %error,
+                "tenant embedding unavailable for write"
+            );
+            return Err(OpError::NamespaceStorageUnavailable {
+                detail: error.to_string(),
+            });
+        }
+    };
+    Ok(ctx.cue_cache.scoped_at(space, &dispatcher, epoch))
+}
+
+/// Resolve the caller's namespace and select its embedder.
+pub async fn caller_embedder_for(
+    ctx: &OpsContext,
+    usage: EmbedUse,
+) -> Result<std::sync::Arc<dyn brain_embed::Dispatcher>, OpError> {
+    let name = namespace_name_for(ctx).await?;
+    embedder_for(ctx, &name, ctx.executor.caller_space.into(), usage).await
 }
 
 fn missing_embed_credential(namespace: &str) -> OpError {

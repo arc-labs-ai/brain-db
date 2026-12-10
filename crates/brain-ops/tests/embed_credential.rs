@@ -37,7 +37,7 @@ use brain_ops::embed_credential::{
     NoEmbedCredentialPolicy, ProbeFuture, TenantEmbedderResolver,
 };
 use brain_ops::handlers::embed_credential::{
-    caller_embedder_for, embed_billing_for_write, embedder_for, embedder_for_reactor_safe,
+    caller_embedder_for, embed_billing_for_write, embedder_for, EmbedUse,
 };
 use brain_ops::handlers::encode::ValidatedNativeEncode;
 use brain_ops::handlers::recall::ResidentRecall;
@@ -964,7 +964,9 @@ fn a_write_runs_through_the_tenants_embedder_when_one_resolves() {
                 namespace: NS.to_string(),
             })));
 
-        let tenant = embedder_for(&fix.ctx, NS, SPACE_BASE);
+        let tenant = embedder_for(&fix.ctx, NS, SPACE_BASE, EmbedUse::Write)
+            .await
+            .unwrap();
         let vector = tenant.embed("anything").await.unwrap();
         assert!(
             (vector[0] - 1.0).abs() < f32::EPSILON,
@@ -977,7 +979,9 @@ fn a_write_runs_through_the_tenants_embedder_when_one_resolves() {
             "the operator's embedder must not be called"
         );
 
-        let other = embedder_for(&fix.ctx, "globex", SPACE_BASE);
+        let other = embedder_for(&fix.ctx, "globex", SPACE_BASE, EmbedUse::Write)
+            .await
+            .unwrap();
         other.embed("anything").await.unwrap();
         assert_eq!(
             fix.operator_embeds.load(Ordering::Relaxed),
@@ -993,7 +997,9 @@ fn a_write_uses_the_operators_embedder_when_no_resolver_is_wired() {
     // exactly as they did before this tier existed.
     brain_ops::test_support::run_in_glommio(|| async {
         let fix = build(VerifyOutcome::Ok, Some(HOUSE_SPACE));
-        let e = embedder_for(&fix.ctx, NS, SPACE_BASE);
+        let e = embedder_for(&fix.ctx, NS, SPACE_BASE, EmbedUse::Write)
+            .await
+            .unwrap();
         e.embed("anything").await.unwrap();
         assert_eq!(fix.operator_embeds.load(Ordering::Relaxed), 1);
     });
@@ -1256,21 +1262,15 @@ fn per_read_resolution_costs_a_namespace_read_and_a_point_read() {
                     }),
                 })));
 
-        let resolve = |ctx: &OpsContext| {
-            let e = caller_embedder_for(ctx);
-            e.fingerprint()
-        };
-
-        // Warm the page cache so the figure is the steady-state cost rather
-        // than a first-touch one.
+        // Warm the page cache before timing steady-state resolution.
         for _ in 0..100 {
-            let _ = resolve(&fix.ctx);
+            caller_embedder_for(&fix.ctx, EmbedUse::Read).await.unwrap();
         }
 
         const ROUNDS: u32 = 2_000;
         let start = std::time::Instant::now();
         for _ in 0..ROUNDS {
-            let _ = resolve(&fix.ctx);
+            caller_embedder_for(&fix.ctx, EmbedUse::Read).await.unwrap();
         }
         let per_call = start.elapsed() / ROUNDS;
         println!("per-read embedder resolution: {per_call:?}");
@@ -1327,7 +1327,9 @@ fn build_cached(outcome: VerifyOutcome, measured: Option<&str>, entries: u64) ->
 
 /// Embed `cue` as a query in `namespace` through the read path's selection.
 async fn cue(ctx: &OpsContext, namespace: &str, text: &str) {
-    embedder_for(ctx, namespace, SPACE_BASE)
+    embedder_for(ctx, namespace, SPACE_BASE, EmbedUse::Read)
+        .await
+        .unwrap()
         .embed_query(text)
         .await
         .expect("the embedder answers");
@@ -1510,12 +1512,19 @@ fn one_namespaces_selections_share_one_scoped_provider() {
                 namespace: NS.to_string(),
             })));
 
-        let read = embedder_for(&fix.ctx, NS, SPACE_BASE);
-        assert!(Arc::ptr_eq(&read, &embedder_for(&fix.ctx, NS, SPACE_BASE)));
-        let write = embedder_for_reactor_safe(&fix.ctx, NS, SPACE_BASE)
+        let read = embedder_for(&fix.ctx, NS, SPACE_BASE, EmbedUse::Read)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &read,
+            &embedder_for(&fix.ctx, NS, SPACE_BASE, EmbedUse::Read)
+                .await
+                .unwrap()
+        ));
+        let write = embedder_for(&fix.ctx, NS, SPACE_BASE, EmbedUse::Write)
             .await
             .expect("the tenant's embedder");
-        let again = embedder_for_reactor_safe(&fix.ctx, NS, SPACE_BASE)
+        let again = embedder_for(&fix.ctx, NS, SPACE_BASE, EmbedUse::Write)
             .await
             .expect("the tenant's embedder");
         assert!(
@@ -1527,16 +1536,23 @@ fn one_namespaces_selections_share_one_scoped_provider() {
             "read and write share the tenant's"
         );
 
-        let operator = embedder_for(&fix.ctx, "globex", SPACE_BASE);
+        let operator = embedder_for(&fix.ctx, "globex", SPACE_BASE, EmbedUse::Read)
+            .await
+            .unwrap();
         assert!(Arc::ptr_eq(
             &operator,
-            &embedder_for_reactor_safe(&fix.ctx, "globex", SPACE_BASE)
+            &embedder_for(&fix.ctx, "globex", SPACE_BASE, EmbedUse::Write)
                 .await
                 .expect("the operator's embedder"),
         ));
         assert!(!Arc::ptr_eq(&operator, &read), "another provider");
         assert!(
-            !Arc::ptr_eq(&operator, &embedder_for(&fix.ctx, "initech", SPACE_BASE)),
+            !Arc::ptr_eq(
+                &operator,
+                &embedder_for(&fix.ctx, "initech", SPACE_BASE, EmbedUse::Read)
+                    .await
+                    .unwrap()
+            ),
             "another namespace on the same provider"
         );
     });
@@ -1544,6 +1560,7 @@ fn one_namespaces_selections_share_one_scoped_provider() {
 
 struct ParkedCredentialDirectory {
     inner: ShardNamespaceDirectory,
+    namespace: &'static str,
     entered: std::sync::atomic::AtomicBool,
     release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
 }
@@ -1556,7 +1573,7 @@ impl brain_metadata::llm_credential::NamespaceDirectory for ParkedCredentialDire
         brain_storage::NamespacePaths,
         brain_metadata::llm_credential::NamespaceDirectoryError,
     > {
-        if namespace == NS && !self.entered.swap(true, Ordering::AcqRel) {
+        if namespace == self.namespace && !self.entered.swap(true, Ordering::AcqRel) {
             self.release
                 .lock()
                 .unwrap()
@@ -1589,6 +1606,7 @@ fn credential_store_ingress_parked_mutation_keeps_sibling_progress_and_revokes_c
                     fixture.metadata.clone(),
                     fixture.ctx.executor.stores.catalog().clone(),
                 ),
+                namespace: NS,
                 entered: std::sync::atomic::AtomicBool::new(false),
                 release: std::sync::Mutex::new(wait),
             });
@@ -1733,4 +1751,307 @@ fn credential_store_ingress_busy_refusal_uses_the_standard_retry_hint() {
     let error = OpError::from(brain_metadata::llm_credential::LlmCredentialError::StoresBusy);
     assert_eq!(error.error_code(), brain_ops::error::ErrorCode::Overloaded);
     assert_eq!(error.retry_after_ms(), Some(1000));
+}
+
+#[test]
+fn credential_store_recall_parked_open_keeps_sibling_progress() {
+    use brain_core::{Ceiling, MemoryBudget};
+    use futures_lite::future::poll_once;
+    use futures_lite::FutureExt;
+    use std::num::{NonZeroU64, NonZeroUsize};
+    use std::time::Duration;
+    use tracing::Instrument;
+
+    glommio::LocalExecutorBuilder::default()
+        .blocking_thread_pool_placement(glommio::PoolPlacement::Unbound(2))
+        .spawn(|| async {
+            for cancel in [false, true] {
+                let (fixture, operator_calls) = published_operator();
+                let caller = fixture.caller(fixture.space(EXACT_SPACE), bits::FULL);
+                let store = &fixture.context().executor.stores;
+                store.admit_namespace(NS).unwrap();
+                let make_directory = || {
+                    ShardNamespaceDirectory::new(store.shared().clone(), store.catalog().clone())
+                };
+                let root = tempfile::tempdir().unwrap();
+                let ring = Arc::new(brain_crypto::load_or_create(root.path()).unwrap());
+                LlmCredentialAccess::new(ring.clone(), Arc::new(make_directory()))
+                    .put(
+                        DeclScope::base(NAMESPACE_NAME),
+                        CredentialWrite {
+                            purpose: CredentialPurpose::Embedding,
+                            kind: brain_metadata::tables::llm_credential::ProviderKind::OpenAi,
+                            provider: "house-openai",
+                            base_url: "https://house.example/v1",
+                            model: "text-embedding-3-small",
+                            api_key: "sk-tenant-base",
+                        },
+                        1,
+                    )
+                    .unwrap();
+                let (release, wait) = std::sync::mpsc::channel();
+                let directory = Arc::new(ParkedCredentialDirectory {
+                    inner: make_directory(),
+                    namespace: NAMESPACE_NAME,
+                    entered: std::sync::atomic::AtomicBool::new(false),
+                    release: std::sync::Mutex::new(wait),
+                });
+                let tenant_calls = Arc::new(AtomicUsize::new(0));
+                let cache_bytes = brain_metadata::llm_credential::LlmCredentialDb::CACHE_BYTES;
+                let budget = MemoryBudget::new(Ceiling::Sensed(
+                    NonZeroU64::new(cache_bytes as u64).unwrap(),
+                ));
+                let credentials = Arc::new(
+                    LlmCredentialAccess::new(ring, directory.clone()).with_admission(
+                        budget,
+                        NonZeroUsize::new(cache_bytes).unwrap(),
+                        NonZeroUsize::MIN,
+                    ),
+                );
+                let ctx = fixture
+                    .context()
+                    .clone()
+                    .with_tenant_embedder_resolver(Some(Arc::new(StoreBackedTenantEmbedder {
+                        credentials: credentials.clone(),
+                        embedder: Arc::new(TaggedDispatcher {
+                            tag: 1.0,
+                            calls: tenant_calls.clone(),
+                        }),
+                    })));
+
+                let mut recall = Box::pin(ResidentRecall::prepare(
+                    recall_body("who owns billing"),
+                    &caller,
+                    &ctx,
+                ));
+                async {
+                    while !directory.entered.load(Ordering::Acquire) {
+                        assert!(
+                            poll_once(recall.as_mut()).await.is_none(),
+                            "cold open must park"
+                        );
+                        glommio::timer::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+                .or(async {
+                    glommio::timer::sleep(Duration::from_secs(2)).await;
+                    panic!("RECALL did not reach the cold credential open");
+                })
+                .await;
+                let sibling = glommio::spawn_local(async { "sibling completed" }.in_current_span());
+                assert_eq!(sibling.await, "sibling completed");
+                assert!(
+                    poll_once(recall.as_mut()).await.is_none(),
+                    "RECALL is still parked"
+                );
+                assert_eq!(tenant_calls.load(Ordering::Relaxed), 0);
+                if cancel {
+                    drop(recall);
+                    release.send(()).unwrap();
+                    ResidentRecall::prepare(recall_body("next cue"), &caller, &ctx)
+                        .or(async {
+                            glommio::timer::sleep(Duration::from_secs(2)).await;
+                            panic!("RECALL after cancellation stalled");
+                        })
+                        .await
+                        .unwrap();
+                    async {
+                        loop {
+                            let credentials = credentials.clone();
+                            match brain_ops::dispatch::blocking_storage(move || {
+                                credentials.list(NS)
+                            })
+                            .await
+                            {
+                                Ok(_) => break,
+                                Err(
+                                    brain_metadata::llm_credential::LlmCredentialError::StoresBusy,
+                                ) => {
+                                    glommio::timer::sleep(Duration::from_millis(5)).await;
+                                }
+                                Err(error) => panic!("opening the sibling store failed: {error}"),
+                            }
+                        }
+                    }
+                    .or(async {
+                        glommio::timer::sleep(Duration::from_secs(2)).await;
+                        panic!("the cancelled RECALL must release its credential slot");
+                    })
+                    .await;
+                } else {
+                    release.send(()).unwrap();
+                    recall.await.unwrap();
+                }
+                assert_eq!(tenant_calls.load(Ordering::Relaxed), 1);
+                assert_eq!(operator_calls.load(Ordering::Relaxed), 0);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+struct BusyTenantEmbedder {
+    credentials: Arc<LlmCredentialAccess>,
+}
+
+impl std::fmt::Debug for BusyTenantEmbedder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BusyTenantEmbedder").finish_non_exhaustive()
+    }
+}
+
+impl TenantEmbedderResolver for BusyTenantEmbedder {
+    fn embedder_for(
+        &self,
+        namespace: &str,
+        space: [u8; 16],
+    ) -> Result<
+        Option<Arc<dyn Dispatcher>>,
+        brain_ops::embed_credential::TenantEmbedderResolutionError,
+    > {
+        use brain_metadata::llm_credential::LlmCredentialError;
+        use brain_ops::embed_credential::TenantEmbedderResolutionError;
+        use std::time::{Duration, Instant};
+
+        let span = tracing::Span::current();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let finished = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|threads| {
+            let (ready, started) = std::sync::mpsc::channel();
+            let finished = &finished;
+            let holder = threads.spawn(move || {
+                span.in_scope(|| {
+                    self.credentials.list(NS).unwrap();
+                    ready.send(()).unwrap();
+                    while !finished.load(Ordering::Acquire) && Instant::now() < deadline {
+                        match self.credentials.list(NS) {
+                            Ok(_) | Err(LlmCredentialError::StoresBusy) => {}
+                            Err(error) => panic!("listing the competing tenant failed: {error}"),
+                        }
+                    }
+                });
+            });
+            started.recv().unwrap();
+            let refusal = loop {
+                match self
+                    .credentials
+                    .resolve(namespace, space, CredentialPurpose::Embedding)
+                {
+                    Ok(_) if Instant::now() < deadline => std::thread::yield_now(),
+                    Ok(_) => break Ok(None),
+                    Err(error) => {
+                        break Err(TenantEmbedderResolutionError::CredentialLookup(error))
+                    }
+                }
+            };
+            finished.store(true, Ordering::Release);
+            holder.join().unwrap();
+            assert!(
+                matches!(
+                    refusal,
+                    Err(TenantEmbedderResolutionError::CredentialLookup(
+                        LlmCredentialError::StoresBusy
+                    ))
+                ),
+                "the occupied credential slot must refuse admission: {refusal:?}",
+                refusal = refusal.as_ref().map(|_| ())
+            );
+            refusal
+        })
+    }
+}
+
+async fn assert_recall_admission_refusal(usage: EmbedUse) {
+    use brain_core::{CacheConsumer, Ceiling, MemoryBudget};
+    use std::num::{NonZeroU64, NonZeroUsize};
+
+    let (fixture, operator_calls) = published_operator();
+    let caller = fixture.caller(fixture.space(EXACT_SPACE), bits::FULL);
+    let store = &fixture.context().executor.stores;
+    let cache_bytes = brain_metadata::llm_credential::LlmCredentialDb::CACHE_BYTES;
+    let budget = MemoryBudget::new(Ceiling::Sensed(
+        NonZeroU64::new(cache_bytes as u64).unwrap(),
+    ));
+    let _grant = budget
+        .reserve(CacheConsumer::LlmCredentialsPageCaches, cache_bytes as u64)
+        .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let credentials = LlmCredentialAccess::new(
+        Arc::new(brain_crypto::load_or_create(root.path()).unwrap()),
+        Arc::new(ShardNamespaceDirectory::new(
+            store.shared().clone(),
+            store.catalog().clone(),
+        )),
+    )
+    .with_admission(
+        budget,
+        NonZeroUsize::new(cache_bytes).unwrap(),
+        NonZeroUsize::MIN,
+    );
+    store.admit_namespace(NS).unwrap();
+    let busy_credentials = LlmCredentialAccess::new(
+        Arc::new(brain_crypto::load_or_create(root.path()).unwrap()),
+        Arc::new(ShardNamespaceDirectory::new(
+            store.shared().clone(),
+            store.catalog().clone(),
+        )),
+    )
+    .with_admission(
+        MemoryBudget::new(Ceiling::Sensed(
+            NonZeroU64::new(cache_bytes as u64 * 2).unwrap(),
+        )),
+        NonZeroUsize::new(cache_bytes).unwrap(),
+        NonZeroUsize::MIN,
+    );
+    let tenant_calls = Arc::new(AtomicUsize::new(0));
+    let budget_resolver = StoreBackedTenantEmbedder {
+        credentials: Arc::new(credentials),
+        embedder: Arc::new(TaggedDispatcher {
+            tag: 1.0,
+            calls: tenant_calls.clone(),
+        }),
+    };
+
+    for resolver in [
+        Arc::new(BusyTenantEmbedder {
+            credentials: Arc::new(busy_credentials),
+        }) as Arc<dyn TenantEmbedderResolver>,
+        Arc::new(budget_resolver),
+    ] {
+        let ctx = fixture
+            .context()
+            .clone()
+            .with_tenant_embedder_resolver(Some(resolver));
+        let result = match &usage {
+            EmbedUse::Read => {
+                ResidentRecall::prepare(recall_body("who owns billing"), &caller, &ctx)
+                    .await
+                    .map(drop)
+            }
+            EmbedUse::Write => embedder_for(
+                &ctx,
+                &caller.namespace,
+                caller.space_id.into(),
+                EmbedUse::Write,
+            )
+            .await
+            .map(drop),
+        };
+        let error = result.expect_err("admission must refuse selection");
+        assert!(matches!(error, OpError::Overloaded(_)), "{error}");
+        assert_eq!(error.retry_after_ms(), Some(1000));
+    }
+    assert_eq!(operator_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(tenant_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn credential_store_recall_full_table_is_overloaded() {
+    brain_ops::test_support::run_in_glommio(|| assert_recall_admission_refusal(EmbedUse::Read));
+}
+
+#[test]
+fn credential_store_recall_write_full_table_is_overloaded() {
+    brain_ops::test_support::run_in_glommio(|| assert_recall_admission_refusal(EmbedUse::Write));
 }
