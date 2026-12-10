@@ -50,7 +50,7 @@ use brain_protocol::ops::embed_credential::{
 use brain_protocol::ops::llm_credential::VerifyOutcome;
 
 use crate::context::OpsContext;
-use crate::dispatch::RequestCaller;
+use crate::dispatch::{blocking_storage, RequestCaller};
 use crate::embed_credential::{
     EmbedBilling, EmbedProbeResult, EmbedProvider, KeyVerdict, NoEmbedCredentialPolicy,
 };
@@ -68,10 +68,6 @@ fn credentials(
         .ok_or(OpError::CapabilityNotEnabled {
             capability: "llm_credential_store",
         })
-}
-
-fn storage_error(e: LlmCredentialError) -> OpError {
-    OpError::Internal(format!("embedding credential store: {e}"))
 }
 
 /// The named registry entry, or a refusal that lists what the operator has
@@ -155,7 +151,8 @@ fn refuse_foreign_vector_space(
 /// unknown provider, a key that is too short, a key the provider rejected, an
 /// endpoint measured into another vector space, or one whose vector space was
 /// not measured at all; `CapabilityNotEnabled` when no store, no registry or
-/// no probe is wired; `Internal` on a storage or sealing failure.
+/// no probe is wired; `Overloaded` if the credential store cannot be admitted;
+/// `Internal` on a storage or sealing failure.
 pub async fn handle_embed_credential_put(
     req: EmbedCredentialPutRequest,
     caller: &RequestCaller,
@@ -216,11 +213,13 @@ pub async fn handle_embed_credential_put(
         .expect("invariant: a measured space, or the refusal above returned");
 
     let namespace = caller.namespace.as_str();
-    let scope = DeclScope::base(namespace);
+    let store_namespace = namespace.to_owned();
+    let store = credentials(ctx)?.clone();
+    let cue_cache = ctx.cue_cache.clone();
 
-    let (status, replaced) = credentials(ctx)?
-        .put(
-            scope,
+    let (status, replaced, purged_cues) = blocking_storage(move || {
+        let (status, replaced) = store.put(
+            DeclScope::base(&store_namespace),
             CredentialWrite {
                 purpose: PURPOSE,
                 kind: ProviderKind::OpenAi,
@@ -230,10 +229,12 @@ pub async fn handle_embed_credential_put(
                 api_key: &req.api_key,
             },
             now_unix_nanos(),
-        )
-        .map_err(storage_error)?;
+        )?;
+        let purged_cues = cue_cache.purge_namespace(&store_namespace);
+        Ok::<_, LlmCredentialError>((status, replaced, purged_cues))
+    })
+    .await?;
 
-    let purged_cues = ctx.cue_cache.purge_namespace(namespace);
     tracing::info!(
         target: "brain_ops::embed_credential",
         namespace,
@@ -261,18 +262,18 @@ pub async fn handle_embed_credential_put(
 /// `EMBED_CREDENTIAL_GET` — what this tenant resolves.
 ///
 /// # Errors
-/// `CapabilityNotEnabled` when no store is wired; `Internal` on a storage
-/// failure.
-pub fn handle_embed_credential_get(
+/// `CapabilityNotEnabled` when no store is wired; `Overloaded` if the credential
+/// store cannot be admitted; `Internal` on a storage failure.
+pub async fn handle_embed_credential_get(
     caller: &RequestCaller,
     ctx: &OpsContext,
 ) -> Result<EmbedCredentialGetResponse, OpError> {
-    let namespace = caller.namespace.as_str();
+    let namespace = caller.namespace.clone();
     let space: [u8; 16] = ctx.executor.caller_space.into();
+    let store = credentials(ctx)?.clone();
 
-    let found = credentials(ctx)?
-        .resolve(namespace, space, PURPOSE)
-        .map_err(storage_error)?
+    let found = blocking_storage(move || store.resolve(&namespace, space, PURPOSE))
+        .await?
         .map(|status| {
             let inherited = status.space != space;
             // Registration measured this endpoint into the shard's space, so
@@ -297,19 +298,28 @@ pub fn handle_embed_credential_get(
 /// `EMBED_CREDENTIAL_DELETE` — revoke this tenant's embedding key.
 ///
 /// # Errors
-/// `CapabilityNotEnabled` when no store is wired; `Internal` on a storage
-/// failure.
-pub fn handle_embed_credential_delete(
+/// `CapabilityNotEnabled` when no store is wired; `Overloaded` if the credential
+/// store cannot be admitted; `Internal` on a storage failure.
+pub async fn handle_embed_credential_delete(
     caller: &RequestCaller,
     ctx: &OpsContext,
 ) -> Result<EmbedCredentialDeleteResponse, OpError> {
     let namespace = caller.namespace.as_str();
-    let existed = credentials(ctx)?
-        .delete(DeclScope::base(namespace), PURPOSE)
-        .map_err(storage_error)?;
+    let store_namespace = namespace.to_owned();
+    let store = credentials(ctx)?.clone();
+    let cue_cache = ctx.cue_cache.clone();
+    let (existed, purged_cues) = blocking_storage(move || {
+        let existed = store.delete(DeclScope::base(&store_namespace), PURPOSE)?;
+        let purged_cues = if existed {
+            cue_cache.purge_namespace(&store_namespace)
+        } else {
+            0
+        };
+        Ok::<_, LlmCredentialError>((existed, purged_cues))
+    })
+    .await?;
 
     if existed {
-        let purged_cues = ctx.cue_cache.purge_namespace(namespace);
         tracing::info!(
             target: "brain_ops::embed_credential",
             namespace,
@@ -329,7 +339,8 @@ pub fn handle_embed_credential_delete(
 /// writes on it would take a whole tenant offline over a local fault.
 ///
 /// # Errors
-/// `Internal` on a storage failure.
+/// `Overloaded` if the credential store cannot be admitted; `Internal` on a
+/// storage failure.
 pub fn resolve_embed_credential(
     ctx: &OpsContext,
     namespace: &str,
@@ -340,7 +351,7 @@ pub fn resolve_embed_credential(
     };
     store
         .resolve(namespace, space, PURPOSE)
-        .map_err(storage_error)
+        .map_err(OpError::from)
 }
 
 /// Estimate embedding billing from credential status.
@@ -518,11 +529,7 @@ async fn write_embedder(
     let epoch = ctx.cue_cache.epoch(namespace);
     let resolved = if let Some(resolver) = ctx.tenant_embedder_resolver.clone() {
         let scope_namespace = namespace.to_owned();
-        let span = tracing::Span::current();
-        glommio::executor()
-            .spawn_blocking(move || {
-                span.in_scope(|| resolver.embedder_for(&scope_namespace, space))
-            })
+        blocking_storage(move || resolver.embedder_for(&scope_namespace, space))
             .await
             .map_err(|error| {
                 tracing::warn!(

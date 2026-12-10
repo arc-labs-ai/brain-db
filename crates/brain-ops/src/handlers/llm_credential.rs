@@ -33,7 +33,6 @@
 //! operator.
 
 use brain_metadata::llm_credential::CredentialWrite;
-use brain_metadata::llm_credential::LlmCredentialError;
 use brain_metadata::tables::llm_credential::{CredentialPurpose, ProviderKind};
 use brain_metadata::tables::scope::DeclScope;
 
@@ -52,7 +51,7 @@ use brain_protocol::ops::llm_credential::{
 };
 
 use crate::context::OpsContext;
-use crate::dispatch::RequestCaller;
+use crate::dispatch::{blocking_storage, RequestCaller};
 use crate::error::OpError;
 
 const MIN_API_KEY_LEN: usize = 8;
@@ -83,10 +82,6 @@ fn credentials(
         })
 }
 
-fn storage_error(e: LlmCredentialError) -> OpError {
-    OpError::Internal(format!("llm credential store: {e}"))
-}
-
 /// `LLM_CREDENTIAL_PUT` — register or replace this tenant's provider key.
 ///
 /// # Errors
@@ -96,8 +91,9 @@ fn storage_error(e: LlmCredentialError) -> OpError {
 /// is not an absolute http(s) URL with a host, that is http to anything but
 /// the loopback, or that names a known vendor host without the version
 /// segment that host serves its API under;
-/// `NotYetImplemented` `Internal` on a storage or sealing failure.
-pub fn handle_llm_credential_put(
+/// `Overloaded` if the credential store cannot be admitted; `Internal` on a
+/// storage or sealing failure.
+pub async fn handle_llm_credential_put(
     req: LlmCredentialPutRequest,
     caller: &RequestCaller,
     ctx: &OpsContext,
@@ -146,23 +142,23 @@ pub fn handle_llm_credential_put(
     }
 
     let namespace = caller.namespace.as_str();
-    let scope = DeclScope::base(namespace);
-    let now = now_unix_nanos();
-
-    let (status, replaced) = credentials(ctx)?
-        .put(
-            scope,
+    let store_namespace = namespace.to_owned();
+    let store = credentials(ctx)?.clone();
+    let (status, replaced) = blocking_storage(move || {
+        store.put(
+            DeclScope::base(&store_namespace),
             CredentialWrite {
                 purpose: PURPOSE,
                 kind,
-                provider,
+                provider: req.provider.trim(),
                 base_url: base_url.as_str(),
-                model,
+                model: req.model.trim(),
                 api_key: &req.api_key,
             },
-            now,
+            now_unix_nanos(),
         )
-        .map_err(storage_error)?;
+    })
+    .await?;
 
     tracing::info!(
         target: "brain_ops::llm_credential",
@@ -189,17 +185,16 @@ pub fn handle_llm_credential_put(
 /// `LLM_CREDENTIAL_GET` — what this tenant has installed.
 ///
 /// # Errors
-/// `Internal` on a storage failure.
-pub fn handle_llm_credential_get(
+/// `Overloaded` if the credential store cannot be admitted; `Internal` on a
+/// storage failure.
+pub async fn handle_llm_credential_get(
     caller: &RequestCaller,
     ctx: &OpsContext,
 ) -> Result<LlmCredentialGetResponse, OpError> {
-    let namespace = caller.namespace.as_str();
-    let scope = DeclScope::base(namespace);
-
-    let found = credentials(ctx)?
-        .get_exact(scope, PURPOSE)
-        .map_err(storage_error)?
+    let namespace = caller.namespace.clone();
+    let store = credentials(ctx)?.clone();
+    let found = blocking_storage(move || store.get_exact(DeclScope::base(&namespace), PURPOSE))
+        .await?
         .map(|status| LlmCredentialView {
             kind: status.kind.as_str().to_owned(),
             provider: status.provider,
@@ -219,17 +214,17 @@ pub fn handle_llm_credential_get(
 /// `LLM_CREDENTIAL_DELETE` — revoke this tenant's key.
 ///
 /// # Errors
-/// `Internal` on a storage failure.
-pub fn handle_llm_credential_delete(
+/// `Overloaded` if the credential store cannot be admitted; `Internal` on a
+/// storage failure.
+pub async fn handle_llm_credential_delete(
     caller: &RequestCaller,
     ctx: &OpsContext,
 ) -> Result<LlmCredentialDeleteResponse, OpError> {
     let namespace = caller.namespace.as_str();
-    let scope = DeclScope::base(namespace);
-
-    let existed = credentials(ctx)?
-        .delete(scope, PURPOSE)
-        .map_err(storage_error)?;
+    let store_namespace = namespace.to_owned();
+    let store = credentials(ctx)?.clone();
+    let existed =
+        blocking_storage(move || store.delete(DeclScope::base(&store_namespace), PURPOSE)).await?;
 
     if existed {
         tracing::info!(
@@ -254,20 +249,24 @@ pub fn handle_llm_credential_delete(
 /// The registered endpoint's response body never appears in it.
 ///
 /// # Errors
-/// `Internal` on a storage failure.
+/// `Overloaded` if the credential store cannot be admitted; `Internal` on a
+/// storage failure.
 pub async fn handle_llm_credential_verify(
     caller: &RequestCaller,
     ctx: &OpsContext,
 ) -> Result<LlmCredentialVerifyResponse, OpError> {
     let namespace = caller.namespace.as_str();
 
-    let Some(status) = credentials(ctx)?
-        .resolve(
-            namespace,
+    let store_namespace = namespace.to_owned();
+    let store = credentials(ctx)?.clone();
+    let Some(status) = blocking_storage(move || {
+        store.resolve(
+            &store_namespace,
             brain_metadata::tables::scope::SPACE_BASE,
             PURPOSE,
         )
-        .map_err(storage_error)?
+    })
+    .await?
     else {
         return Ok(LlmCredentialVerifyResponse {
             outcome: VerifyOutcome::NoCredential,

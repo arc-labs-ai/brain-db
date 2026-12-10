@@ -467,12 +467,7 @@ pub async fn dispatch(
     );
     let _store = if !namespace.is_system() || uses_unscoped_store {
         #[cfg(target_os = "linux")]
-        let store = executor
-            .stores
-            .admit(namespace, |job| async move {
-                glommio::executor().spawn_blocking(job).await
-            })
-            .await?;
+        let store = executor.stores.admit(namespace, blocking_storage).await?;
         #[cfg(not(target_os = "linux"))]
         let store = executor.stores.get(namespace)?;
         Some(store)
@@ -516,16 +511,19 @@ pub async fn dispatch(
         // -----------------------------------------------------------
         RequestBody::LlmCredentialPut(r) => {
             crate::handlers::llm_credential::handle_llm_credential_put(r, &caller, ctx)
+                .await
                 .map(|b| single(ResponseBody::LlmCredentialPut(b)))
         }
 
         RequestBody::LlmCredentialGet(_) => {
             crate::handlers::llm_credential::handle_llm_credential_get(&caller, ctx)
+                .await
                 .map(|b| single(ResponseBody::LlmCredentialGet(b)))
         }
 
         RequestBody::LlmCredentialDelete(_) => {
             crate::handlers::llm_credential::handle_llm_credential_delete(&caller, ctx)
+                .await
                 .map(|b| single(ResponseBody::LlmCredentialDelete(b)))
         }
 
@@ -550,15 +548,28 @@ pub async fn dispatch(
 
         RequestBody::EmbedCredentialGet(_) => {
             crate::handlers::embed_credential::handle_embed_credential_get(&caller, ctx)
+                .await
                 .map(|b| single(ResponseBody::EmbedCredentialGet(b)))
         }
 
         RequestBody::EmbedCredentialDelete(_) => {
             crate::handlers::embed_credential::handle_embed_credential_delete(&caller, ctx)
+                .await
                 .map(|b| single(ResponseBody::EmbedCredentialDelete(b)))
         }
         _ => unreachable!("dispatch accepts only catalog and exact transaction requests"),
     }
+}
+
+/// Run a synchronous storage operation in the request's tracing span.
+pub async fn blocking_storage<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> T {
+    let span = tracing::Span::current();
+    #[cfg(target_os = "linux")]
+    return glommio::executor()
+        .spawn_blocking(move || span.in_scope(job))
+        .await;
+    #[cfg(not(target_os = "linux"))]
+    span.in_scope(job)
 }
 
 /// Build the per-request `OpsContext` for a caller: stamp the caller's wire

@@ -1264,3 +1264,52 @@ async fn query_explicit_retriever_list_overflow_is_rejected() {
     drop(client);
     server.stop().await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn credential_store_ingress_failed_open_can_retry_over_tcp() {
+    use brain_protocol::LlmCredentialGetRequest;
+    use support_harness::{start_with_real_keystore_and_provider, stub_dispatcher, ProviderKey};
+
+    let data = tempfile::tempdir().unwrap();
+    let server = start_with_real_keystore_and_provider(
+        data.path(),
+        stub_dispatcher(),
+        ProviderKey {
+            namespace: "test",
+            provider: "openai",
+            base_url: "https://api.openai.com/v1",
+            model: "fixture-model",
+            api_key: "fixture-key-only",
+        },
+    )
+    .await;
+    let mut client = connect(&server, &server.token).await;
+    let shard_root = data.path().join("0");
+    let namespace = brain_storage::load_catalog(&shard_root)
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.name == "test")
+        .unwrap();
+    let path = brain_storage::NamespacePaths::at(&shard_root, namespace.uuid).llm_credentials_db();
+    let backup = path.with_extension("saved");
+    std::fs::rename(&path, &backup).unwrap();
+    std::fs::create_dir(&path).unwrap();
+
+    let get = || RequestBody::LlmCredentialGet(LlmCredentialGetRequest { act_as: None });
+    let error = expect_error(
+        round_trip(&mut client, 1, get()).await,
+        ErrorCodeWire::Internal,
+    );
+    assert_eq!(error.retry_after_ms, None);
+    assert!(!error.message.contains("fixture-key-only"));
+
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&backup, &path).unwrap();
+    for stream in [3, 5] {
+        let (_, response) = round_trip(&mut client, stream, get()).await;
+        assert!(matches!(response, ResponseBody::LlmCredentialGet(response)
+                if response.credential.as_ref().is_some_and(|value| value.model == "fixture-model")),);
+    }
+    drop(client);
+    server.stop().await;
+}

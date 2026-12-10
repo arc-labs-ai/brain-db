@@ -1541,3 +1541,196 @@ fn one_namespaces_selections_share_one_scoped_provider() {
         );
     });
 }
+
+struct ParkedCredentialDirectory {
+    inner: ShardNamespaceDirectory,
+    entered: std::sync::atomic::AtomicBool,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl brain_metadata::llm_credential::NamespaceDirectory for ParkedCredentialDirectory {
+    fn paths_for(
+        &self,
+        namespace: &str,
+    ) -> Result<
+        brain_storage::NamespacePaths,
+        brain_metadata::llm_credential::NamespaceDirectoryError,
+    > {
+        if namespace == NS && !self.entered.swap(true, Ordering::AcqRel) {
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .map_err(|error| {
+                    brain_metadata::llm_credential::NamespaceDirectoryError::Unavailable(
+                        error.to_string(),
+                    )
+                })?;
+        }
+        self.inner.paths_for(namespace)
+    }
+}
+
+#[test]
+fn credential_store_ingress_parked_mutation_keeps_sibling_progress_and_revokes_cues() {
+    use futures_lite::future::poll_once;
+    use futures_lite::FutureExt;
+    use std::time::Duration;
+
+    glommio::LocalExecutorBuilder::default()
+        .blocking_thread_pool_placement(glommio::PoolPlacement::Unbound(2))
+        .spawn(|| async {
+            let mut fixture = build_cached(VerifyOutcome::Ok, Some(HOUSE_SPACE), 16);
+            let tenant = fixture.ctx.executor.stores.admit_namespace(NS).unwrap();
+            fixture.ctx.executor.stores.get(tenant).unwrap();
+            let (release, wait) = std::sync::mpsc::channel();
+            let directory = Arc::new(ParkedCredentialDirectory {
+                inner: ShardNamespaceDirectory::new(
+                    fixture.metadata.clone(),
+                    fixture.ctx.executor.stores.catalog().clone(),
+                ),
+                entered: std::sync::atomic::AtomicBool::new(false),
+                release: std::sync::Mutex::new(wait),
+            });
+            fixture.credentials = Arc::new(LlmCredentialAccess::new(
+                Arc::new(brain_crypto::load_or_create(fixture._dir.path()).unwrap()),
+                directory.clone(),
+            ));
+            fixture.ctx = fixture
+                .ctx
+                .with_llm_credentials(Some(fixture.credentials.clone()));
+            cue(&fixture.ctx, NS, "who owns billing").await;
+            assert_eq!(fixture.ctx.cue_cache.stats().entries(), 1);
+
+            let mut put = Box::pin(send(
+                &fixture.ctx,
+                caller(NS, bits::FULL),
+                put_body("house-openai", KEY),
+            ));
+            let step = Duration::from_millis(5);
+            let until_parked = async {
+                while !directory.entered.load(Ordering::Acquire) {
+                    assert!(
+                        poll_once(put.as_mut()).await.is_none(),
+                        "cold open must park"
+                    );
+                    glommio::timer::sleep(step).await;
+                }
+            };
+            until_parked
+                .or(async {
+                    glommio::timer::sleep(Duration::from_secs(2)).await;
+                    panic!("credential directory lookup did not park");
+                })
+                .await;
+
+            for _ in 0..2 {
+                let sibling_get = send(&fixture.ctx, caller(NS, bits::FULL), get_body());
+                let response = sibling_get
+                    .or(async {
+                        glommio::timer::sleep(Duration::from_secs(2)).await;
+                        panic!("sibling request stalled behind a parked cold open");
+                    })
+                    .await
+                    .unwrap();
+                let ResponseBody::EmbedCredentialGet(view) = response else {
+                    panic!("sibling request did not return a credential view");
+                };
+                assert!(view.credential.is_none());
+            }
+            drop(put);
+            release.send(()).unwrap();
+
+            let completed = async {
+                loop {
+                    let response = send(&fixture.ctx, caller(NS, bits::FULL), get_body())
+                        .await
+                        .unwrap();
+                    let ResponseBody::EmbedCredentialGet(view) = response else {
+                        panic!("a follow-up GET did not return a credential view");
+                    };
+                    if view.credential.is_some() && fixture.ctx.cue_cache.stats().entries() == 0 {
+                        break;
+                    }
+                    glommio::timer::sleep(step).await;
+                }
+            };
+            completed
+                .or(async {
+                    glommio::timer::sleep(Duration::from_secs(2)).await;
+                    panic!("the submitted mutation must commit and revoke cues together");
+                })
+                .await;
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn credential_store_ingress_budget_refusal_preserves_cues_and_storage() {
+    use brain_core::{CacheConsumer, Ceiling, MemoryBudget};
+    use std::num::{NonZeroU64, NonZeroUsize};
+
+    brain_ops::test_support::run_in_glommio(|| async {
+        let mut fixture = build_cached(VerifyOutcome::Ok, Some(HOUSE_SPACE), 16);
+        let cache_bytes = brain_metadata::llm_credential::LlmCredentialDb::CACHE_BYTES;
+        let budget = MemoryBudget::new(Ceiling::Sensed(
+            NonZeroU64::new(cache_bytes as u64).unwrap(),
+        ));
+        let grant = budget
+            .reserve(CacheConsumer::LlmCredentialsPageCaches, cache_bytes as u64)
+            .unwrap();
+        fixture.credentials = Arc::new(
+            LlmCredentialAccess::new(
+                Arc::new(brain_crypto::load_or_create(fixture._dir.path()).unwrap()),
+                Arc::new(ShardNamespaceDirectory::new(
+                    fixture.metadata.clone(),
+                    fixture.ctx.executor.stores.catalog().clone(),
+                )),
+            )
+            .with_admission(
+                budget.clone(),
+                NonZeroUsize::new(cache_bytes).unwrap(),
+                NonZeroUsize::MIN,
+            ),
+        );
+        fixture.ctx = fixture
+            .ctx
+            .with_llm_credentials(Some(fixture.credentials.clone()));
+        cue(&fixture.ctx, NS, "who owns billing").await;
+
+        for body in [
+            put_body("house-openai", KEY),
+            get_body(),
+            delete_body(),
+            RequestBody::LlmCredentialGet(LlmCredentialGetRequest { act_as: None }),
+        ] {
+            let error = send(&fixture.ctx, caller(NS, bits::FULL), body)
+                .await
+                .unwrap_err();
+            assert_eq!(error.error_code(), brain_ops::error::ErrorCode::Overloaded);
+            assert_eq!(error.retry_after_ms(), Some(1000));
+            assert_eq!(
+                error.to_string(),
+                "overloaded: credential store is temporarily unavailable; retry"
+            );
+        }
+        assert_eq!(fixture.ctx.cue_cache.stats().entries(), 1);
+        assert_eq!(budget.reserved_bytes(), cache_bytes as u64);
+        drop(grant);
+        let response = send(&fixture.ctx, caller(NS, bits::FULL), get_body())
+            .await
+            .unwrap();
+        assert!(
+            matches!(response, ResponseBody::EmbedCredentialGet(view) if view.credential.is_none())
+        );
+    });
+}
+
+#[test]
+fn credential_store_ingress_busy_refusal_uses_the_standard_retry_hint() {
+    let error = OpError::from(brain_metadata::llm_credential::LlmCredentialError::StoresBusy);
+    assert_eq!(error.error_code(), brain_ops::error::ErrorCode::Overloaded);
+    assert_eq!(error.retry_after_ms(), Some(1000));
+}

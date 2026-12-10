@@ -1326,6 +1326,18 @@ impl From<ExactRecallLoweringError> for OpError {
     }
 }
 
+impl From<brain_metadata::llm_credential::LlmCredentialError> for OpError {
+    fn from(error: brain_metadata::llm_credential::LlmCredentialError) -> Self {
+        use brain_metadata::llm_credential::LlmCredentialError;
+        match error {
+            LlmCredentialError::StoresBusy | LlmCredentialError::CacheBudget(_) => {
+                Self::Overloaded("credential store is temporarily unavailable; retry".into())
+            }
+            other => Self::Internal(format!("credential store: {other}")),
+        }
+    }
+}
+
 impl From<brain_metadata::MetadataDbError> for OpError {
     fn from(error: brain_metadata::MetadataDbError) -> Self {
         match error {
