@@ -1,0 +1,197 @@
+#![cfg(target_os = "linux")]
+
+mod receipt_support;
+mod support_harness;
+
+use brain_server::config;
+
+use brain_protocol::envelope::request::{EncodeRequest, RecallRequest, RequestBody};
+use brain_protocol::envelope::response::ResponseBody;
+use brain_protocol::envelope::RequestEnvelope;
+use brain_protocol::receipt::ReceiptOutcome;
+use brain_protocol::{ErrorCodeWire, Opcode, SchemaScope, SchemaUploadRequest, WaitMode};
+
+use receipt_support::{call, connect, create_space, raw_call};
+
+const TEXT: &str = "receipt evidence about meeting preferences";
+
+fn encode(text: &str) -> RequestBody {
+    RequestBody::Encode(EncodeRequest {
+        text: text.into(),
+        session_id: 0,
+        txn_id: None,
+        occurred_at_unix_nanos: None,
+        act_as: None,
+        wait: WaitMode::Ack,
+        allow_duplicates: false,
+    })
+}
+
+#[tokio::test]
+async fn every_response_carries_server_request_id_and_receipt() {
+    let dir = tempfile::tempdir().expect("data dir");
+    let server = support_harness::start_with_real_keystore(dir.path()).await;
+    let mut client = connect(&server).await;
+    create_space(&mut client).await;
+    let (success, body) = call(&mut client, 3, encode(TEXT), RequestEnvelope::default()).await;
+    assert!(matches!(body, ResponseBody::Encode(_)));
+    assert_ne!(success.server_request_id.0, 0);
+    assert_eq!(success.server_request_id, success.receipt.server_request_id);
+    assert_eq!(success.receipt.outcome, ReceiptOutcome::Ok);
+
+    let (refusal, body) = call(&mut client, 5, encode(""), RequestEnvelope::default()).await;
+    let ResponseBody::Error(error) = body else {
+        panic!("expected ENCODE refusal: {body:?}")
+    };
+    assert_ne!(refusal.server_request_id, success.server_request_id);
+    assert_eq!(refusal.server_request_id, refusal.receipt.server_request_id);
+    assert_eq!(
+        refusal.receipt.outcome,
+        ReceiptOutcome::Refused { code: error.code }
+    );
+
+    let (failure, body) = raw_call(&mut client, 7, Opcode::EncodeReq, vec![0xff]).await;
+    assert!(
+        matches!(body, ResponseBody::Error(error) if error.code == ErrorCodeWire::MalformedPayload as u16)
+    );
+    assert_ne!(failure.server_request_id, refusal.server_request_id);
+    assert_eq!(failure.server_request_id, failure.receipt.server_request_id);
+    assert_eq!(
+        failure.receipt.outcome,
+        ReceiptOutcome::Failed {
+            code: ErrorCodeWire::MalformedPayload as u16
+        }
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn receipt_counts_are_exact() {
+    let dir = tempfile::tempdir().expect("data dir");
+    let server = support_harness::start_with_real_keystore(dir.path()).await;
+    let mut client = connect(&server).await;
+    create_space(&mut client).await;
+
+    let (schema, body) = call(
+        &mut client,
+        3,
+        RequestBody::SchemaUpload(SchemaUploadRequest {
+            schema_document: "namespace test\ndefine entity_type ReceiptEvidence {}\n".into(),
+            dry_run: false,
+            allow_breaking: false,
+            act_as: None,
+            scope: SchemaScope::Space,
+        }),
+        RequestEnvelope::default(),
+    )
+    .await;
+    assert!(matches!(body, ResponseBody::SchemaUpload(response) if response.schema_version == 1));
+    assert_eq!(schema.receipt.schema_version, Some(1));
+
+    let (written, body) = call(&mut client, 5, encode(TEXT), RequestEnvelope::default()).await;
+    assert!(matches!(body, ResponseBody::Encode(response) if !response.was_deduplicated));
+    assert_eq!(written.receipt.memories_written, Some(1));
+    assert_eq!(written.receipt.schema_version, Some(1));
+    assert_eq!(written.receipt.memories_read, None);
+    assert_eq!(written.receipt.embed_tokens, None);
+
+    let (dedup, body) = call(&mut client, 7, encode(TEXT), RequestEnvelope::default()).await;
+    assert!(matches!(body, ResponseBody::Encode(response) if response.was_deduplicated));
+    assert_eq!(dedup.receipt.memories_written, Some(0));
+
+    let (read, body) = call(
+        &mut client,
+        9,
+        RequestBody::Recall(RecallRequest {
+            scope: Default::default(),
+            trace: false,
+            cue_text: TEXT.into(),
+            subject_name: String::new(),
+            max_results: 5,
+            confidence_threshold: 0.0,
+            session_filter: None,
+            age_bound_unix_nanos: None,
+            as_of_record_time_unix_nanos: None,
+            kind_filter: None,
+            salience_floor: 0.0,
+            include_edges: false,
+            include_graph: false,
+            include_text: true,
+            txn_id: None,
+            act_as: None,
+            want: None,
+            resolved_cell: None,
+            claims_cursor: Vec::new(),
+        }),
+        RequestEnvelope::default(),
+    )
+    .await;
+    assert!(
+        matches!(body, ResponseBody::Recall(response) if response.memories.len() == 1 && response.memories[0].text == TEXT)
+    );
+    assert_eq!(read.receipt.memories_read, Some(1));
+    assert_eq!(read.receipt.memories_written, None);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn replay_receipt_points_to_original() {
+    let dir = tempfile::tempdir().expect("data dir");
+    let server = support_harness::start_with_real_keystore(dir.path()).await;
+    let mut client = connect(&server).await;
+    create_space(&mut client).await;
+    let metadata = RequestEnvelope {
+        idempotency_key: Some([7; 16]),
+        ..RequestEnvelope::default()
+    };
+    let (original, body) = call(&mut client, 3, encode(TEXT), metadata.clone()).await;
+    let (replay, replayed_body) = call(&mut client, 5, encode(TEXT), metadata.clone()).await;
+    assert_eq!(body.encode(), replayed_body.encode());
+    let (ResponseBody::Encode(body), ResponseBody::Encode(replayed_body)) = (body, replayed_body)
+    else {
+        panic!("original and replay must both answer ENCODE");
+    };
+    assert_eq!(body.memory_id, replayed_body.memory_id);
+    assert_ne!(original.server_request_id, replay.server_request_id);
+    assert!(!original.receipt.replayed);
+    assert_eq!(replay.receipt, original.receipt.into_replayed());
+
+    let (_, conflict) = call(&mut client, 7, encode("changed inputs"), metadata).await;
+    assert!(
+        matches!(conflict, ResponseBody::Error(error) if error.code == ErrorCodeWire::IdempotencyConflict as u16)
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn one_unreplayed_receipt_per_operation() {
+    let dir = tempfile::tempdir().expect("data dir");
+    let server = support_harness::start_with_real_keystore(dir.path()).await;
+    let mut client = connect(&server).await;
+    create_space(&mut client).await;
+    let metadata = RequestEnvelope {
+        idempotency_key: Some([8; 16]),
+        ..RequestEnvelope::default()
+    };
+    let (original, body) = call(&mut client, 3, encode(TEXT), metadata.clone()).await;
+    assert!(matches!(body, ResponseBody::Encode(_)));
+
+    let mut retry_a = connect(&server).await;
+    let mut retry_b = connect(&server).await;
+    let ((first, body_a), (second, body_b)) = tokio::join!(
+        call(&mut retry_a, 1, encode(TEXT), metadata.clone()),
+        call(&mut retry_b, 1, encode(TEXT), metadata),
+    );
+    assert!(matches!(body_a, ResponseBody::Encode(_)));
+    assert!(matches!(body_b, ResponseBody::Encode(_)));
+    assert_eq!(first.receipt.server_request_id, original.server_request_id);
+    assert_eq!(second.receipt.server_request_id, original.server_request_id);
+    assert_eq!(
+        [original, first, second]
+            .iter()
+            .filter(|answer| !answer.receipt.replayed)
+            .count(),
+        1
+    );
+    server.stop().await;
+}

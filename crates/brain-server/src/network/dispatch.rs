@@ -1088,7 +1088,7 @@ pub async fn run_op_dispatch(
     let (result, envelope) = match completed {
         Ok(reply) => {
             let envelope = ResponseEnvelope {
-                server_request_id: reply.receipt.server_request_id,
+                server_request_id: reply.server_request_id,
                 receipt: reply.receipt,
                 trace_id: reply.trace_id,
             };
@@ -1527,11 +1527,13 @@ pub fn receipt_outcome(result: &Result<brain_ops::DispatchOutcome, OpError>) -> 
 
 fn outcome_for_code(code: ErrorCode) -> ReceiptOutcome {
     let wire = ErrorCodeWire::from(code) as u16;
-    if matches!(
-        code.category(),
-        brain_protocol::error::ErrorCategory::Internal
-            | brain_protocol::error::ErrorCategory::OperatorIntervention
-    ) {
+    if code == ErrorCode::MalformedPayload
+        || matches!(
+            code.category(),
+            brain_protocol::error::ErrorCategory::Internal
+                | brain_protocol::error::ErrorCategory::OperatorIntervention
+        )
+    {
         ReceiptOutcome::Failed { code: wire }
     } else {
         ReceiptOutcome::Refused { code: wire }
@@ -1539,9 +1541,16 @@ fn outcome_for_code(code: ErrorCode) -> ReceiptOutcome {
 }
 
 pub fn attach_ingress_receipt(frame: &mut Frame, opcode: u16, id: ServerRequestId) {
-    let outcome = match ResponseBody::decode(Opcode::Error, &frame.payload) {
-        Ok(ResponseBody::Error(error)) => ReceiptOutcome::Refused { code: error.code },
-        _ => ReceiptOutcome::Ok,
+    let outcome = if frame.header.opcode_u16() == Opcode::Error.as_u16() {
+        match ResponseBody::decode(Opcode::Error, &frame.payload) {
+            Ok(ResponseBody::Error(error)) => match ErrorCodeWire::try_from(error.code) {
+                Ok(code) => outcome_for_code(code.into()),
+                Err(_) => ReceiptOutcome::Failed { code: error.code },
+            },
+            _ => outcome_for_code(ErrorCode::Internal),
+        }
+    } else {
+        ReceiptOutcome::Ok
     };
     attach_envelope(
         frame,

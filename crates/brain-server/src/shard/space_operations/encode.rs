@@ -100,11 +100,45 @@ pub struct PendingEncode {
     payload: SpaceEncodePayload,
     request_id: RequestId,
     lexical: Vec<LexicalChange>,
+    schema: EncodeSchema,
+}
+
+#[derive(Default)]
+struct EncodeSchema {
+    version: Option<u32>,
+    has_declarations: bool,
+}
+
+pub enum AppliedEncode {
+    Existing(SpaceEncodeReceipt),
+    Inserted {
+        receipt: SpaceEncodeReceipt,
+        schema_version: Option<u32>,
+    },
+}
+
+impl AppliedEncode {
+    fn response(self) -> (EncodeResponse, Option<u64>, Option<u64>) {
+        match self {
+            Self::Existing(receipt) => (encode_ack(&receipt), Some(0), None),
+            Self::Inserted {
+                receipt,
+                schema_version,
+            } => (encode_ack(&receipt), Some(1), schema_version.map(u64::from)),
+        }
+    }
+
+    #[cfg(test)]
+    fn into_receipt(self) -> SpaceEncodeReceipt {
+        match self {
+            Self::Existing(receipt) | Self::Inserted { receipt, .. } => receipt,
+        }
+    }
 }
 
 enum Probe {
     Receipt(SpaceEncodeReceipt),
-    Insert { has_active_schema: bool },
+    Insert(EncodeSchema),
 }
 
 impl ContentHitQuery {
@@ -181,7 +215,7 @@ impl SpaceOperations {
         request: EncodeRequest,
         ctx: &OpsContext,
         writer: Arc<RealWriterHandle>,
-    ) -> Result<EncodeResponse, OpError> {
+    ) -> Result<(EncodeResponse, Option<u64>, Option<u64>), OpError> {
         let (txn_id, wait) = (request.txn_id, request.wait);
         let validated = ValidatedNativeEncode::new(request, &caller, &ctx.planner_ctx)?;
         if wait != WaitMode::Ack {
@@ -195,14 +229,15 @@ impl SpaceOperations {
         if let Some(txn_id) = txn_id {
             return self
                 .encode_in_transaction(caller, txn_id, prepared, ctx, writer)
-                .await;
+                .await
+                .map(|response| (response, None, None));
         }
         let probe = ContentHitWrite::Native {
             caller: caller.clone(),
             facts: Box::new(EncodeFacts::of(&prepared)),
         };
         if let Some(receipt) = self.submit(key, probe, JobClass::Foreground, None).await? {
-            return Ok(encode_ack(&receipt));
+            return Ok(AppliedEncode::Existing(receipt).response());
         }
         if writer
             .embedding_model_fp_active()
@@ -219,8 +254,8 @@ impl SpaceOperations {
             vector,
             writer,
         };
-        let receipt = self.submit(key, write, JobClass::Foreground, None).await?;
-        Ok(encode_ack(&receipt))
+        let applied = self.submit(key, write, JobClass::Foreground, None).await?;
+        Ok(applied.response())
     }
 
     async fn encode_in_transaction(
@@ -253,7 +288,7 @@ impl SpaceOperations {
         let preflight_read = read.clone();
         let (replay, has_active_schema) = glommio::executor()
             .spawn_blocking(move || {
-                let has_active_schema = schema_presence(preflight_read.records());
+                let has_active_schema = encode_schema(preflight_read.records()).has_declarations;
                 let replay = store.scoped_encode_replay(
                     txn_id,
                     &authority_for_preflight,
@@ -346,6 +381,7 @@ impl SpaceOperations {
             None,
         )
         .await
+        .map(AppliedEncode::into_receipt)
     }
 
     /// A reader of the caller's generation, held across a transactional
@@ -369,14 +405,14 @@ impl SpaceOperations {
 impl EncodeWrite {
     /// Answer a prior receipt or a content hit, or admit the request's
     /// payload key, mark the space for derivation and yield its WAL record.
-    pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<SpaceEncodeReceipt, PendingEncode> {
+    pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<AppliedEncode, PendingEncode> {
         self.try_stage(ctx).into()
     }
 
     fn try_stage(
         self,
         ctx: &mut LaneCtx<'_>,
-    ) -> Result<Stage<SpaceEncodeReceipt, PendingEncode>, StageError> {
+    ) -> Result<Stage<AppliedEncode, PendingEncode>, StageError> {
         match self {
             Self::Native {
                 caller,
@@ -384,9 +420,11 @@ impl EncodeWrite {
                 vector,
                 writer,
             } => {
-                let has_active_schema = match probe(ctx, &caller, &EncodeFacts::of(&prepared))? {
-                    Probe::Receipt(receipt) => return Ok(Stage::Answer(Ok(receipt))),
-                    Probe::Insert { has_active_schema } => has_active_schema,
+                let schema = match probe(ctx, &caller, &EncodeFacts::of(&prepared))? {
+                    Probe::Receipt(receipt) => {
+                        return Ok(Stage::Answer(Ok(AppliedEncode::Existing(receipt))));
+                    }
+                    Probe::Insert(schema) => schema,
                 };
                 let slot = writer.reserve_memory_slot().map_err(|error| {
                     OpError::ExecError(brain_planner::ExecError::WriterFailed(error))
@@ -403,7 +441,7 @@ impl EncodeWrite {
                 let intent =
                     SpaceEncodeIntent::new(identity, ctx.stores().catalog(), request_id, write)
                         .map_err(unavailable)?;
-                stage_intent(ctx, &intent, subject, has_active_schema)
+                stage_intent(ctx, &intent, subject, schema)
             }
             #[cfg(test)]
             Self::Intent { intent, subject } => {
@@ -412,7 +450,7 @@ impl EncodeWrite {
                 if let Some(receipt) =
                     repeated_encode(ctx.records(), request.request_id(), intent.request_hash())?
                 {
-                    return Ok(Stage::Answer(Ok(receipt)));
+                    return Ok(Stage::Answer(Ok(AppliedEncode::Existing(receipt))));
                 }
                 let candidate = ctx
                     .records()
@@ -423,7 +461,7 @@ impl EncodeWrite {
                         OpError::Conflict("ENCODE memory slot version has changed".into()).into(),
                     );
                 }
-                stage_intent(ctx, &intent, subject, false)
+                stage_intent(ctx, &intent, subject, EncodeSchema::default())
             }
         }
     }
@@ -444,7 +482,7 @@ impl ContentHitWrite {
         let receipt = match self {
             Self::Native { caller, facts } => match probe(ctx, &caller, &facts)? {
                 Probe::Receipt(receipt) => Some(receipt),
-                Probe::Insert { .. } => None,
+                Probe::Insert(_) => None,
             },
             #[cfg(test)]
             Self::Query(query) => {
@@ -466,12 +504,13 @@ impl PendingEncode {
         self,
         ctx: &LaneCtx<'_>,
         outcome: Result<Lsn, WalSinkError>,
-    ) -> (Effect, Result<SpaceEncodeReceipt, OpError>) {
+    ) -> (Effect, Result<AppliedEncode, OpError>) {
         let Self {
             keys,
             payload,
             request_id,
             lexical,
+            schema,
         } = self;
         let lsn = match outcome {
             Ok(lsn) => lsn,
@@ -488,7 +527,10 @@ impl PendingEncode {
                         lsn: receipt.lsn(),
                         lexical,
                     },
-                    Ok(receipt),
+                    Ok(AppliedEncode::Inserted {
+                        receipt,
+                        schema_version: schema.version,
+                    }),
                 )
             }
             Err(error) => {
@@ -523,13 +565,13 @@ fn probe(
     {
         return Ok(Probe::Receipt(receipt));
     }
-    let has_active_schema = schema_presence(ctx.reader());
+    let schema = encode_schema(ctx.reader());
     if let Some(query) = facts.query {
-        if let Some(receipt) = bind_content(ctx, &query.with_schema(has_active_schema))? {
+        if let Some(receipt) = bind_content(ctx, &query.with_schema(schema.has_declarations))? {
             return Ok(Probe::Receipt(receipt));
         }
     }
-    Ok(Probe::Insert { has_active_schema })
+    Ok(Probe::Insert(schema))
 }
 
 fn require_generation(ctx: &LaneCtx<'_>, identity: SpaceIdentity) -> Result<(), OpError> {
@@ -601,8 +643,8 @@ fn stage_intent(
     ctx: &mut LaneCtx<'_>,
     intent: &SpaceEncodeIntent,
     subject: Option<SubjectId>,
-    has_active_schema: bool,
-) -> Result<Stage<SpaceEncodeReceipt, PendingEncode>, StageError> {
+    schema: EncodeSchema,
+) -> Result<Stage<AppliedEncode, PendingEncode>, StageError> {
     let request = intent.request_key();
     let identity = request.identity();
     let binding = ctx.binding();
@@ -626,7 +668,7 @@ fn stage_intent(
     };
     let payload = space_encode_to_wal_payload(intent, &keys)
         .map_err(unavailable)?
-        .with_effects(SpaceEncodeEffects::derivations(has_active_schema));
+        .with_effects(SpaceEncodeEffects::derivations(schema.has_declarations));
     let record = payload.wal_record();
     ctx.mark_derivation()?;
     ctx.mark_links()?;
@@ -637,24 +679,29 @@ fn stage_intent(
             payload,
             request_id: request.request_id(),
             lexical: LexicalChange::of_write(intent.write()),
+            schema,
         },
     })
 }
 
-/// Whether the space declares a schema with at least one declaration. An
-/// unresolved read counts as no schema.
-fn schema_presence(operation: &ResidentSpaceRead) -> bool {
+/// The schema selected for this ENCODE in the owning generation.
+fn encode_schema(operation: &ResidentSpaceRead) -> EncodeSchema {
     let presence = operation.with_scoped_snapshot(
         |error| error.to_string(),
         |txn, scope| {
             brain_metadata::space_schema::read_space_schema(txn, scope)
-                .map(|schema| schema.is_some_and(|schema| !schema.decls().is_empty()))
+                .map(|schema| {
+                    schema.map_or_else(EncodeSchema::default, |schema| EncodeSchema {
+                        version: Some(schema.version()),
+                        has_declarations: !schema.decls().is_empty(),
+                    })
+                })
                 .map_err(|error| error.to_string())
         },
     );
     presence.unwrap_or_else(|error| {
         tracing::warn!(%error, "space schema presence unresolved for ENCODE");
-        false
+        EncodeSchema::default()
     })
 }
 
