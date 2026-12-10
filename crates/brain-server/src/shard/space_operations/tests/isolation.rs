@@ -364,6 +364,39 @@ fn writes_of_one_space_apply_in_admission_order() {
         encode_committed(&fixture, &owner, &drain, a, 1, 1).await;
         encode_committed(&fixture, &owner, &drain, a, 2, 2).await;
 
+        answers("A's stats rebuild", async {
+            let slot_key = key(&fixture, a);
+            while let Some(published) = owner.registry.resident(slot_key) {
+                let identity = published.identity();
+                if owner.stats.attempt(identity).is_none() {
+                    break;
+                }
+                let read = published.read().unwrap();
+                drop(published);
+                let span = tracing::Span::current();
+                let readiness = glommio::executor()
+                    .spawn_blocking(move || span.in_scope(|| read.records().stats_readiness()))
+                    .await
+                    .unwrap();
+                if readiness == brain_metadata::space_stats::StatsReconcile::Exact {
+                    break;
+                }
+                glommio::timer::sleep(Duration::from_millis(1)).await;
+            }
+            // A published index can still have readiness work on the lane.
+            // Require an empty lane across consecutive census samples.
+            loop {
+                lane_holds(&owner, 0).await;
+                let before = summary(&owner);
+                glommio::timer::sleep(Duration::from_millis(10)).await;
+                let after = summary(&owner);
+                if after["max_lane_depth"] == 0 && after["write_jobs"] == before["write_jobs"] {
+                    break;
+                }
+            }
+        })
+        .await;
+
         // Five LINKs, each admitted to A's lane before the next is submitted.
         let answered = Rc::new(RefCell::new(Vec::new()));
         let mut links = Vec::new();
