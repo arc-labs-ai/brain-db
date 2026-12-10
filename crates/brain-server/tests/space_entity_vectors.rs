@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use brain_metadata::SpaceWork;
-use brain_protocol::ResolutionOutcomeWire;
+use brain_protocol::{ResolutionOutcomeWire, StageKind, StageOutcome};
 
 use brain_server::config;
 
@@ -29,7 +29,7 @@ mod support_harness;
 
 use support_derived::{
     active_records, control_store, embed_queue_len, entity_vectors, hint_pending, open_copy,
-    Client, Space, ORGANIZATION, PERSON, POLL_DEADLINE, POLL_INTERVAL,
+    Client, Space, Subscription, ORGANIZATION, PERSON, POLL_DEADLINE, POLL_INTERVAL,
 };
 use support_harness::{start_with_real_keystore_with_dispatcher, KeywordDispatcher};
 
@@ -83,10 +83,25 @@ async fn entities_resolve_by_vector_only_in_their_own_space() {
 
     // Extraction names A. Johnson; ENTITY_CREATE names Acme. Both reach a
     // stored vector.
-    svc.encode(TARGET, SUBJECT, "A. Johnson met B. Smith on 2024-03-01.")
-        .await;
-    let acme = svc.create_entity(TARGET, SUBJECT, ORGANIZATION, ACME).await;
+    let mut events = Subscription::open(&server, TARGET).await;
+    let memory = svc
+        .encode(TARGET, SUBJECT, "A. Johnson met B. Smith on 2024-03-01.")
+        .await
+        .memory_id;
+    let deadline = Instant::now() + POLL_DEADLINE;
+    loop {
+        let event = events
+            .next_stage(deadline.saturating_duration_since(Instant::now()))
+            .await
+            .expect("the encoded memory's extractor stage must complete");
+        if event.memory == memory && event.kind == StageKind::Extractor {
+            assert_eq!(event.outcome, StageOutcome::Ok, "{event:?}");
+            break;
+        }
+    }
+    drop(events);
     let (extracted, person) = svc.wait_extracted(TARGET, "A. Johnson").await;
+    let acme = svc.create_entity(TARGET, SUBJECT, ORGANIZATION, ACME).await;
     let johnson = svc
         .wait_resolved_by_vector(TARGET, JOHNSON_VARIANT, person)
         .await;
