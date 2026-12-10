@@ -14,7 +14,7 @@
 //! detection.
 
 use crate::clock::{SystemTxnClock, TxnClock};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -238,44 +238,6 @@ impl TxnRequestScope {
             && self.subject == authority.subject
             && self.tier == authority.tier
             && self.connection_id == authority.connection_id
-    }
-}
-
-struct PendingHypeCleanup {
-    namespace: brain_core::NamespaceId,
-    remaining: Mutex<VecDeque<MemoryId>>,
-    pass: tokio::sync::Semaphore,
-}
-
-impl PendingHypeCleanup {
-    fn new(namespace: brain_core::NamespaceId, ids: HashSet<MemoryId>) -> Option<Arc<Self>> {
-        if ids.is_empty() {
-            return None;
-        }
-        Some(Arc::new(Self {
-            namespace,
-            remaining: Mutex::new(ids.into_iter().collect()),
-            pass: tokio::sync::Semaphore::new(1),
-        }))
-    }
-
-    async fn run_pass(&self, ctx: &OpsContext) {
-        let attempts = self.remaining.lock().len();
-        for _ in 0..attempts {
-            let memory_id = *self.remaining.lock().front().expect("pending cleanup ID");
-            let result =
-                crate::handlers::hype_vectors::delete_hype_vectors(ctx, self.namespace, memory_id)
-                    .await;
-            let mut remaining = self.remaining.lock();
-            remaining.pop_front();
-            if result.is_err() {
-                remaining.push_back(memory_id);
-            }
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.remaining.lock().is_empty()
     }
 }
 
@@ -1026,10 +988,7 @@ mod entries {
 /// What a `TXN_COMMIT` found when it tried to claim the transaction.
 enum CommitClaim {
     /// The txn already committed; the cached response answers the retry.
-    Replay {
-        response: TxnCommitResponse,
-        cleanup: Option<Arc<PendingHypeCleanup>>,
-    },
+    Replay(TxnCommitResponse),
     /// This call owns the commit. The buffer is out of the entry and the
     /// entry is `Committing`. The buffer is boxed so a `Replay` — the
     /// common retry path — doesn't pay for the buffer's footprint.
@@ -1470,14 +1429,11 @@ impl TxnStore {
             }
             // Replay support.
             if let Some(TxnFinalResponse::Commit(c)) = entry.final_response() {
-                return Ok(CommitClaim::Replay {
-                    response: TxnCommitResponse {
-                        txn_id,
-                        committed_at_unix_nanos: c.committed_at_unix_nanos,
-                        operations_applied: c.operations_applied,
-                    },
-                    cleanup: entry.pending_hype_cleanup(),
-                });
+                return Ok(CommitClaim::Replay(TxnCommitResponse {
+                    txn_id,
+                    committed_at_unix_nanos: c.committed_at_unix_nanos,
+                    operations_applied: c.operations_applied,
+                }));
             }
             let buffer = entry.mark_committing()?;
             // The identity frozen at begin. `None` for a non-delegated txn.
@@ -1594,27 +1550,10 @@ impl TxnStore {
             .update(txn_id, |entry| entry.restore_active_after_refusal(buffer))
     }
 
-    fn mark_committed(
-        &self,
-        txn_id: TxnId,
-        response: TxnFinalCommit,
-        cleanup: Option<Arc<PendingHypeCleanup>>,
-    ) -> Result<(), OpError> {
+    fn mark_committed(&self, txn_id: TxnId, response: TxnFinalCommit) -> Result<(), OpError> {
         self.entries.lock().update(txn_id, |entry| {
-            entry.mark_committed(response, self.clock.monotonic_now())?;
-            entry.set_pending_hype_cleanup(cleanup);
-            Ok(())
+            entry.mark_committed(response, self.clock.monotonic_now())
         })
-    }
-
-    fn clear_completed_hype(&self, txn_id: TxnId, cleanup: &Arc<PendingHypeCleanup>) {
-        if cleanup.is_empty() {
-            // An expired entry has already released its cleanup reference.
-            let _ = self.entries.lock().update(txn_id, |entry| {
-                entry.clear_pending_hype_cleanup(cleanup);
-                Ok(())
-            });
-        }
     }
 }
 
@@ -1704,19 +1643,10 @@ where
 {
     let store = &*ctx.txn_store;
 
-    let (mut buffer, delegated) =
-        match store.claim_for_commit(req.txn_id, ctx.caller_connection_id)? {
-            CommitClaim::Replay { response, cleanup } => {
-                if let Some(cleanup) = cleanup {
-                    if let Ok(_pass) = cleanup.pass.try_acquire() {
-                        cleanup.run_pass(ctx).await;
-                        store.clear_completed_hype(req.txn_id, &cleanup);
-                    }
-                }
-                return Ok(response);
-            }
-            CommitClaim::Claimed { buffer, delegated } => (*buffer, delegated),
-        };
+    let (buffer, delegated) = match store.claim_for_commit(req.txn_id, ctx.caller_connection_id)? {
+        CommitClaim::Replay(response) => return Ok(response),
+        CommitClaim::Claimed { buffer, delegated } => (*buffer, delegated),
+    };
 
     let ops_applied = buffer.ops_count();
 
@@ -1792,12 +1722,6 @@ where
         }
     }
 
-    // The writer removed the tombstoned memories' lexical documents when the
-    // write committed; their HyPE question vectors are retired here.
-    let cleanup = PendingHypeCleanup::new(namespace, std::mem::take(&mut buffer.tombstoned));
-    let _pass = cleanup
-        .as_ref()
-        .map(|cleanup| cleanup.pass.try_acquire().expect("new cleanup pass"));
     let committed_at = store.clock.unix_nanos();
     record_commit_bookkeeping(
         "commit",
@@ -1807,7 +1731,6 @@ where
                 committed_at_unix_nanos: committed_at,
                 operations_applied: ops_applied,
             },
-            cleanup.clone(),
         ),
     );
 
@@ -1816,11 +1739,6 @@ where
         committed_at_unix_nanos: committed_at,
         operations_applied: ops_applied,
     };
-    drop(buffer);
-    if let Some(cleanup) = cleanup.as_ref() {
-        cleanup.run_pass(ctx).await;
-        store.clear_completed_hype(req.txn_id, cleanup);
-    }
     Ok(response)
 }
 
@@ -3151,7 +3069,7 @@ mod tests {
             .expect("active txn must be claimable")
         {
             CommitClaim::Claimed { buffer, .. } => assert_eq!(buffer.ops_count(), 2),
-            CommitClaim::Replay { .. } => panic!("active txn must not replay a commit"),
+            CommitClaim::Replay(_) => panic!("active txn must not replay a commit"),
         }
 
         assert!(matches!(
@@ -3341,7 +3259,6 @@ mod tests {
                             committed_at_unix_nanos: 1,
                             operations_applied: 0,
                         },
-                        None,
                     )
                     .unwrap();
             }
@@ -3594,7 +3511,6 @@ mod tests {
                             committed_at_unix_nanos: base + i as u64,
                             operations_applied: 0,
                         },
-                        None,
                     )
                     .unwrap();
             }
@@ -3719,7 +3635,6 @@ mod tests {
                         committed_at_unix_nanos: 1,
                         operations_applied: 0,
                     },
-                    None,
                 ),
                 Err(OpError::TxnExpired)
             ));
@@ -3845,7 +3760,6 @@ mod tests {
                     committed_at_unix_nanos: 7,
                     operations_applied: 0,
                 },
-                None,
             )
             .unwrap();
         assert_eq!(

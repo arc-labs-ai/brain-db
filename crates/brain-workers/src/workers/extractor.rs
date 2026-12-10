@@ -17573,6 +17573,47 @@ define kind audit_entry {
             assert_eq!(env.runs.load(Ordering::SeqCst), 3);
         }
 
+        #[test]
+        fn exact_space_derivation_never_generates_hype() {
+            let mut env = setup(brain_core::ExtractorKind::Pattern, None);
+            let store = env
+                .ctx
+                .ops
+                .executor
+                .stores
+                .get(target().namespace())
+                .unwrap();
+            let aids = store.aids().expect("the owning namespace has an aid cache");
+            let cache_dir = tempfile::tempdir().unwrap();
+            let client = Arc::new(super::InterruptibleHypeClient::default());
+            let (dispatcher, _rx) =
+                brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
+            env.worker = env.worker.with_hype(super::test_hype(
+                &env.ctx,
+                cache_dir.path(),
+                client.clone(),
+                dispatcher,
+            ));
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![(target(), vec![input(1), input(2), input(3)])],
+            );
+            env.worker = env.worker.with_space_derivation(port.clone());
+            let drained = glommio::LocalExecutor::default()
+                .run(async { env.worker.run_cycle(&env.ctx).await.unwrap() });
+            assert_eq!(drained, 3, "all three exact-space memories were derived");
+            assert_eq!(port.commits().len(), 3);
+            assert_eq!(
+                client.calls.load(Ordering::Relaxed),
+                0,
+                "the HyPE provider was asked for an exact-space memory",
+            );
+            let rtxn = aids.read_txn().unwrap();
+            for slot in 1..=3 {
+                assert!(!brain_metadata::hype_has_vectors(&rtxn, input(slot).memory_id()).unwrap());
+            }
+        }
+
         /// What a tier saw of the space's vocabulary for one memory: its
         /// entity-type block, its kind taxonomy and its declared block.
         type SeenVocabulary = Arc<std::sync::Mutex<Vec<(String, String, String)>>>;
