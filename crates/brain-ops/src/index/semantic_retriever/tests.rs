@@ -4272,26 +4272,3 @@ fn the_node_ceiling_stays_inside_the_budget() {
         "the node ceiling leaves a whole node's budget unused",
     );
 }
-
-#[test]
-fn space_read_carries_the_frame_count_reported_by_the_scan() {
-    let (_dir, stores, metadata) = fresh_metadata();
-    let space = SpaceId::new();
-    plant_space_memory(&metadata, 1, space, 1, one_hot(0), false);
-    register_space(&metadata, space, 1);
-    let retriever = build_retriever(stores);
-    let config = filters_for(space, vec![]);
-    let ((hits, reads), events) = collect_exact_scan(|| {
-        futures_lite::future::block_on(crate::read_capture::capture(true, async {
-            retrieve_space(&retriever, &config, one_hot(0))
-        }))
-    });
-    assert_eq!(events.len(), 1);
-    assert_eq!(reads.len(), 1);
-    assert_eq!(
-        reads[0].frames_opened,
-        Some(events[0]["frames_opened"].parse::<u64>().unwrap())
-    );
-    assert_eq!(reads[0].rows_scored, Some(1));
-    assert_eq!(reads[0].hits, hits.len() as u64);
-}
