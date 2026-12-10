@@ -22,10 +22,10 @@
           "uid": "prometheus"
         },
         "query": {
-          "query": "label_values(brain_busy_seconds_total, instance)",
+          "query": "label_values(brain_up, instance)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
-        "definition": "label_values(brain_busy_seconds_total, instance)",
+        "definition": "label_values(brain_up, instance)",
         "refresh": 1,
         "includeAll": true,
         "multi": true,

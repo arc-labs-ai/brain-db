@@ -22,10 +22,10 @@
           "uid": "prometheus"
         },
         "query": {
-          "query": "label_values(brain_busy_seconds_total, instance)",
+          "query": "label_values(brain_up, instance)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
-        "definition": "label_values(brain_busy_seconds_total, instance)",
+        "definition": "label_values(brain_up, instance)",
         "refresh": 1,
         "includeAll": true,
         "multi": true,
@@ -63,10 +63,10 @@
           "uid": "prometheus"
         },
         "query": {
-          "query": "label_values(brain_shard_queue_depth{instance=~\"$instance\"}, shard)",
+          "query": "label_values(brain_space_write_queue_depth_max{instance=~\"$instance\"}, shard)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
-        "definition": "label_values(brain_shard_queue_depth{instance=~\"$instance\"}, shard)",
+        "definition": "label_values(brain_space_write_queue_depth_max{instance=~\"$instance\"}, shard)",
         "refresh": 1,
         "current": {
           "text": "All",

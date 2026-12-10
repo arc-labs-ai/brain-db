@@ -23,7 +23,7 @@
       "description": "Mean recorded stage time per shard-served request over five minutes.",
       "fieldConfig": {"defaults": {"unit": "s", "custom": {"drawStyle": "bars", "fillOpacity": 85, "stacking": {"mode": "normal", "group": "A"}}}, "overrides": []},
       "targets": [
-        {"expr": "sum by (stage) (rate(brain_stage_duration_seconds_sum{op=\"encode\"}[5m])) / sum(rate(brain_requests_total{op=\"encode\",shard!=\"none\"}[5m]))", "legendFormat": "{{stage}}", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}}
+        {"expr": "sum by (stage) (rate(brain_stage_duration_seconds_sum{op=\"encode\"}[5m])) / on () group_left sum(rate(brain_requests_total{op=\"encode\",shard!=\"none\"}[5m]))", "legendFormat": "{{stage}}", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}}
       ]
     },
     {
@@ -35,7 +35,7 @@
       "description": "Mean recorded stage time per shard-served request over five minutes.",
       "fieldConfig": {"defaults": {"unit": "s", "custom": {"drawStyle": "bars", "fillOpacity": 85, "stacking": {"mode": "normal", "group": "A"}}}, "overrides": []},
       "targets": [
-        {"expr": "sum by (stage) (rate(brain_stage_duration_seconds_sum{op=\"recall\"}[5m])) / sum(rate(brain_requests_total{op=\"recall\",shard!=\"none\"}[5m]))", "legendFormat": "{{stage}}", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}}
+        {"expr": "sum by (stage) (rate(brain_stage_duration_seconds_sum{op=\"recall\"}[5m])) / on () group_left sum(rate(brain_requests_total{op=\"recall\",shard!=\"none\"}[5m]))", "legendFormat": "{{stage}}", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"}}
       ]
     },
     {
