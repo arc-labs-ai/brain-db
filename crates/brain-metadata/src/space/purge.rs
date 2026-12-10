@@ -2308,7 +2308,9 @@ mod tests {
 
     #[test]
     fn purge_drops_space_stats() {
-        use crate::space_stats::{reconcile_space_stats, StatsBudget, SPACE_STATS_TABLE};
+        use crate::space_stats::{
+            record_transition, SpaceStatsHeader, StatsBudget, StatsImage, SPACE_STATS_TABLE,
+        };
 
         let (_dir, db) = open_db();
         let ns = 10;
@@ -2337,26 +2339,42 @@ mod tests {
                 .insert(&row.memory_id_bytes, &row)
                 .unwrap();
             memory_scope_index_put(&wtxn, ns, space, row.memory_id_bytes).unwrap();
-            reconcile_space_stats(
+            let header_key = (ns, space, 0xff, 0, 0);
+            let header = SpaceStatsHeader::ready(Default::default());
+            wtxn.open_table(SPACE_STATS_TABLE)
+                .unwrap()
+                .insert(header_key, header.encode_for(&header_key).as_slice())
+                .expect("publish stats header");
+            record_transition(
                 &wtxn,
                 &StatsBudget::PER_SPACE,
-                crate::RowScope::from_bytes(ns, space),
+                None,
+                Some(StatsImage::of(&row)),
             )
-            .expect("build stats");
+            .expect("write stats rows");
         }
         wtxn.commit().expect("commit seed");
 
+        let stats_rows = |space| {
+            let rtxn = db.read_txn().expect("read txn");
+            let stats = rtxn.open_table(SPACE_STATS_TABLE).unwrap();
+            stats
+                .range((ns, space, 0, 0, 0)..=(ns, space, u8::MAX, u64::MAX, u32::MAX))
+                .unwrap()
+                .map(|entry| {
+                    let (key, value) = entry.unwrap();
+                    (key.value(), value.value().to_vec())
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(stats_rows(doomed).len(), 7, "doomed stats before purge");
+        let sibling_before = stats_rows(sibling);
+        assert_eq!(sibling_before.len(), 7, "sibling stats before purge");
+
         purge(&db, ns, doomed);
 
-        let rtxn = db.read_txn().expect("read txn");
-        let stats = rtxn.open_table(SPACE_STATS_TABLE).unwrap();
-        let spaces: Vec<[u8; 16]> = stats
-            .iter()
-            .unwrap()
-            .map(|entry| entry.unwrap().0.value().1)
-            .collect();
-        // The sibling keeps its header, three cardinalities and three containers.
-        assert_eq!(spaces, vec![sibling; 7]);
+        assert!(stats_rows(doomed).is_empty(), "doomed stats survived purge");
+        assert_eq!(stats_rows(sibling), sibling_before);
     }
 
     #[test]
