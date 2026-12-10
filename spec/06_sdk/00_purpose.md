@@ -1,12 +1,12 @@
 # 06. Client Interface
 
-> **TL;DR.** **This repository ships the database and nothing else** — one binary, `brain-server`, whose public interface is the wire protocol in [§04](../04_wire_protocol/00_purpose.md). First-party SDKs and an HTTP front **do** exist, each as its own OSS repository with its own release cycle and its own documentation: `brain-sdk` (Rust / Python / TypeScript, roughly 63 operations, thirteen of them single-shot verbs) and `brain-edge` (which owns the HTTP/JSON API — 58 routes: 53 data-plane plus 5 credential). None of them is required: any language speaks the protocol with a stock CBOR library. This section is a stub on purpose, and it points at the owning repo rather than re-specifying a surface this spec does not own.
+> **TL;DR.** **This repository ships the database and nothing else** — one binary, `brain-server`, whose public interface is the wire protocol in [§04](../04_wire_protocol/00_purpose.md). First-party SDKs and an HTTP front **do** exist, each as its own OSS repository with its own release cycle and its own documentation: `brain-sdk` (Rust / Python / TypeScript) and `brain-edge` (which owns the HTTP/JSON API — 58 routes: 53 data-plane plus 5 credential). None of them is required: any language speaks the protocol with a stock CBOR library. This section summarizes how clients expose the request and response envelopes.
 
 ## Status
 
 | Field | Value |
 |---|---|
-| Status | Stub — the normative client contract is [§04](../04_wire_protocol/00_purpose.md); SDK and HTTP surfaces are specified in their own repos |
+| Status | Overview — the normative wire contract is [§04](../04_wire_protocol/00_purpose.md); SDK and HTTP surfaces are specified in their own repos |
 | Audience | Third-party client implementers |
 | Depends on | [04. Wire Protocol](../04_wire_protocol/00_purpose.md) |
 | Referenced by | — |
@@ -35,9 +35,42 @@ where they belong:
 
 - Connection lifecycle, keepalive, TLS — [§04.01 Design and Transport](../04_wire_protocol/01_design.md).
 - Which errors are retryable, and how the server signals back-off — [§04.07 Error Handling](../04_wire_protocol/07_error_handling.md) and [§05 Operations](../05_operations/00_purpose.md).
-- Idempotency (per-space `RequestId`, 24 h TTL) — [§05 Operations](../05_operations/00_purpose.md) and [§10 Metadata](../10_metadata/00_purpose.md).
+- Idempotency (per-space envelope `idempotency_key`) — [§05 Operations](../05_operations/00_purpose.md) and [§10 Metadata](../10_metadata/00_purpose.md).
 - Streaming framing (per-frame EOS, stream IDs, cancellation) — [§04.06 Streaming](../04_wire_protocol/06_streaming.md).
 
-There is nothing else in this section. A client author reads §04 (the bytes) and
-§05 (the meaning); a client *user* reads the SDK's or `brain-edge`'s own
-documentation.
+## Request options and answered results
+
+Every native Rust verb takes `&CallOptions` and returns `Answered<T>` on
+success. Python and TypeScript expose the corresponding options and results,
+with `serverRequestId` in TypeScript.
+
+| Type | Field | Type or meaning |
+|---|---|---|
+| `CallOptions` | `idempotency_key` | `Option<[u8; 16]>` |
+| | `trace_context` | `Option<TraceContext>` |
+| `Answered<T>` | `value` | Operation result of type `T` |
+| | `server_request_id` | Brain-assigned `ServerRequestId` |
+| | `receipt` | Typed `Receipt` |
+| | `trace_id` | `Option<[u8; 16]>` |
+
+Both fields in `CallOptions::default()` are absent. For each mutating call,
+the SDK uses the supplied idempotency key or generates a fresh 16-byte key.
+Retries of that call reuse the same envelope and key. The server error type
+exposes `server_request_id` and `receipt` too. A replay of a recorded answer
+carries the original receipt id and `replayed=true`. A repeated mutating key
+can also receive `IdempotencyConflict`, as described in
+[§04.07 Error Handling](../04_wire_protocol/07_error_handling.md).
+
+With OpenTelemetry available, the SDK picks up the current span context and
+sends it as `trace_context` with W3C `traceparent` and optional `tracestate`.
+An explicit `CallOptions.trace_context` takes precedence. Rust uses the
+`otel` feature, Python optionally imports `opentelemetry-api`, and TypeScript
+uses the optional `@opentelemetry/api` peer dependency.
+
+Rust exposes `space_state` (`0x007D` request, `0x00FD` response) and
+`receipt_lookup` (`0x007E` request, `0x00FE` response).
+
+HTTP client results and `BrainHttpError` expose `server_request_id` from the
+`brain-server-request-id` response header and `receipt` from the response body.
+HTTP mutations use `Idempotency-Key` with a 32-character lowercase hexadecimal
+key, with a caller-supplied key taking precedence over the generated one.

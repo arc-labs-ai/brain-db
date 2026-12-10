@@ -92,16 +92,28 @@ treating a breach as a regression.
 
 ### Steps
 
-1. Identify which operations are slow:
+1. For a customer report, collect the server request id from the SDK result
+   or server error, or from the HTTP `brain-server-request-id` header. Search
+   Brain logs for that 32-character lowercase hexadecimal id. If the caller
+   has the response's `trace_id`, open it in the trace backend and match the
+   request span by its `brain.server_request_id` attribute. Inspect the stage
+   spans or use the receipt's `stages_us` and `total_us` for request timings.
+   For a keyed operation in the affected space, `RECEIPT_LOOKUP`
+   (`0x007E` request, `0x00FE` response) by server request id can recover the
+   stored receipt while retained. On a replay, use the receipt's
+   `server_request_id` to find the original operation.
+
+   To compare the affected request with other traffic, break down stage p99
+   in seconds by shard, operation and stage.
+
+   ```promql
+   histogram_quantile(0.99, sum by (le, shard, op, stage) (rate(brain_stage_duration_seconds_bucket[5m])))
    ```
-   histogram_quantile(0.99, sum by (le, op) (rate(brain_request_duration_ms_bucket[5m])))
-   ```
-   The `by` clause belongs to the inner aggregation, not after
-   `histogram_quantile`, and the buckets need `rate()` — a quantile taken over
-   raw cumulative buckets answers "since process start", not "right now".
-   `op` is the only label on this family besides `le`; there is no `shard`
-   label on the request metrics, so a shard cannot be selected here. Pin the
-   shard by scraping that instance, or use the per-shard families below.
+
+   Use the receipt for the individual request's total. Requests refused
+   before shard service are counted in
+   `brain_requests_total{shard="none",outcome="refused"}` and have no stage
+   timings or trace id.
 
 2. Check for resource exhaustion:
    - CPU: `top`. (`brain_executor_latency_ms` is deferred, not emitted.)
@@ -128,26 +140,19 @@ treating a breach as a regression.
    the right proxy: tombstones are what leave neighbour lists pointing at
    deleted nodes.
 
-4. Check for embedder slowness. The `brain_embedder_*` family is deferred and
-   not emitted; an embedder stall surfaces as encode latency:
+4. Check the ENCODE embed stage for slowness.
+
+   ```promql
+   histogram_quantile(0.99, sum by (le, shard) (rate(brain_stage_duration_seconds_bucket{op="encode",stage="embed"}[5m])))
    ```
-   histogram_quantile(0.99, sum by (le) (rate(brain_request_duration_ms_bucket{op="encode"}[5m])))
-   ```
+
    If embedding is the bottleneck, `[embedder] cache_size` is the only knob a
    deployment has: the request-path batch window's width is compiled in, and
    the intra-op width is derived from the core and shard counts at startup.
 
-5. Check for a hot agent. There is no metric path to this: `space_id` is never
-   a metric label and neither is `shard` on the request family, so no PromQL
-   query can attribute traffic to a tenant. Per-space attribution comes from
-   the request logs: every dispatched request opens a `client.request` span
-   carrying `brain.space_id` — the effective identity, with the acting
-   principal recorded alongside it under delegation
-   (`crates/brain-server/src/network/dispatch.rs:873-885`). Run the log
-   stream through `jq`, counting that field, to rank callers. The audit trail
-   answers the same question over a longer window. The
-   cardinality rule behind this is deliberate, not an omission — a `space_id`
-   label on a counter multiplies every series by the tenant count.
+5. Check gateway receipt analytics for traffic concentrated in one space.
+   Brain's request and stage metrics aggregate by operational labels. Use
+   the receipt's namespace and space for tenant attribution.
 
 6. If still unresolved: profile the shard thread from outside the process.
    `POST /v1/diagnostics/profile` answers `501` — the in-process Glommio
