@@ -4397,6 +4397,7 @@ fn spawn_shard_with_bounds(
         None => {
             let bounds = brain_core::bounds::MachineBounds {
                 shards: 1,
+                blocking_pool_width: crate::machine::SHARD_BLOCKING_THREADS,
                 ..*bounds
             };
             let memory = crate::machine::reserve_boot_memory(None, &bounds)
@@ -8547,15 +8548,44 @@ mod tests {
         assert!(before.4.is_none());
 
         let consumer = CacheConsumer::SpacePublicationPageCaches;
-        let bounds = brain_core::bounds::active();
+        let bounds = brain_core::bounds::MachineBounds {
+            blocking_pool_width: 1,
+            ..*brain_core::bounds::active()
+        };
         let bytes = bounds.space_publication_cache_bytes_per_store;
-        let boot = crate::machine::reserve_boot_memory(None, bounds).unwrap();
+        let boot = crate::machine::reserve_boot_memory(None, &bounds).unwrap();
         let budget = boot.runtime_envelope(0, consumer).unwrap();
-        let occupied = budget.reserve(consumer, bytes).unwrap();
         let config = stub_spawn_config(root.path())
             .with_generation_custody(Some(keys))
             .with_runtime_memory(&boot, 0);
         let (handle, joiner) = spawn_shard(0, config).unwrap();
+        let admitted_caller = brain_ops::RequestCaller::from_scope(
+            brain_core::SpaceId::from([46; 16]),
+            [7; 16],
+            [8; 16],
+            caller.namespace.clone(),
+            brain_metadata::api_keys::bits::ENCODE,
+        )
+        .with_space_string("publication-admitted".into());
+        let admitted = handle
+            .dispatch_op(
+                RequestBody::SpaceCreate(SpaceCreateRequest {
+                    metadata: None,
+                    act_as: None,
+                }),
+                admitted_caller,
+                tracing::Span::none(),
+            )
+            .await
+            .expect("create fits with one publication cache available");
+        assert!(matches!(
+            admitted,
+            brain_ops::DispatchOutcome::Single(brain_protocol::ResponseBody::SpaceCreate(response))
+                if response.created
+        ));
+        assert_eq!(budget.reserved_by(consumer), 0);
+
+        let occupied = budget.reserve(consumer, bytes).unwrap();
         let new_caller = brain_ops::RequestCaller::from_scope(
             new_space,
             [7; 16],
@@ -8584,6 +8614,7 @@ mod tests {
                 refused,
                 Err(DispatchError::Op(ref error))
                     if error.error_code() == brain_ops::ErrorCode::Overloaded
+                        && error.retry_after_ms() == Some(1000)
             ),
             "expected typed admission refusal, got {:?}",
             refused.err()
@@ -8592,6 +8623,124 @@ mod tests {
         assert_eq!(budget.reserved_by(consumer), bytes);
         drop(occupied);
         assert_eq!(budget.reserved_by(consumer), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn publication_cache_create_delete_cycles_return_to_baseline() {
+        use brain_core::CacheConsumer;
+        use brain_ops::{DispatchOutcome, RequestCaller};
+        use brain_protocol::{ResponseBody, SpaceCreateRequest, SpaceDeleteRequest};
+
+        let (root, keys, caller) = space_operations::published_encode_fixture();
+        let consumer = CacheConsumer::SpacePublicationPageCaches;
+        let boot = crate::machine::reserve_boot_memory(None, brain_core::bounds::active()).unwrap();
+        let budget = boot.runtime_envelope(0, consumer).unwrap();
+        let baseline = budget.reserved_by(consumer);
+        let config = stub_spawn_config(root.path())
+            .with_generation_custody(Some(keys))
+            .with_runtime_memory(&boot, 0);
+        let (handle, joiner) = spawn_shard(0, config).unwrap();
+        let cycle_caller = RequestCaller::from_scope(
+            brain_core::SpaceId::from([48; 16]),
+            [7; 16],
+            [8; 16],
+            caller.namespace,
+            brain_metadata::api_keys::bits::FULL,
+        )
+        .with_space_string("publication-cycles".into());
+        for cycle in 1..=100_u8 {
+            let created = handle
+                .dispatch_op(
+                    RequestBody::SpaceCreate(SpaceCreateRequest {
+                        metadata: None,
+                        act_as: None,
+                    }),
+                    cycle_caller.clone().with_operation_key([cycle; 16]),
+                    tracing::Span::none(),
+                )
+                .await
+                .expect("publish generation");
+            assert!(matches!(
+                created,
+                DispatchOutcome::Single(ResponseBody::SpaceCreate(response)) if response.created
+            ));
+            assert_eq!(
+                budget.reserved_by(consumer),
+                baseline,
+                "after create {cycle}"
+            );
+            let deleted = handle
+                .dispatch_op(
+                    RequestBody::SpaceDelete(SpaceDeleteRequest { act_as: None }),
+                    cycle_caller.clone().with_operation_key([cycle + 100; 16]),
+                    tracing::Span::none(),
+                )
+                .await
+                .expect("delete generation");
+            assert!(matches!(
+                deleted,
+                DispatchOutcome::Single(ResponseBody::SpaceDelete(response)) if response.existed
+            ));
+            assert_eq!(
+                budget.reserved_by(consumer),
+                baseline,
+                "after delete {cycle}"
+            );
+        }
+        drop(handle);
+        let span = tracing::Span::current();
+        tokio::task::spawn_blocking(move || span.in_scope(|| joiner.join()))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn publication_cache_failed_create_releases_grant() {
+        use brain_core::CacheConsumer;
+        use brain_ops::RequestCaller;
+        use brain_protocol::SpaceCreateRequest;
+
+        let root = tempfile::tempdir().unwrap();
+        let consumer = CacheConsumer::SpacePublicationPageCaches;
+        let boot = crate::machine::reserve_boot_memory(None, brain_core::bounds::active()).unwrap();
+        let budget = boot.runtime_envelope(0, consumer).unwrap();
+        let config = stub_spawn_config(root.path()).with_runtime_memory(&boot, 0);
+        let (handle, joiner) = spawn_shard(0, config).unwrap();
+        let caller = RequestCaller::from_scope(
+            brain_core::SpaceId::from([49; 16]),
+            [7; 16],
+            [8; 16],
+            "publication-failure".into(),
+            brain_metadata::api_keys::bits::ENCODE,
+        )
+        .with_space_string("publication-failure".into());
+        let failed = handle
+            .dispatch_op(
+                RequestBody::SpaceCreate(SpaceCreateRequest {
+                    metadata: None,
+                    act_as: None,
+                }),
+                caller,
+                tracing::Span::none(),
+            )
+            .await
+            .expect_err("publication requires generation custody");
+        assert!(
+            matches!(
+                failed,
+                DispatchError::Op(brain_ops::OpError::NamespaceStorageUnavailable { ref detail })
+                    if detail == "generation custody is unavailable"
+            ),
+            "{failed:?}"
+        );
+        assert_eq!(budget.reserved_by(consumer), 0);
+        drop(handle);
+        let span = tracing::Span::current();
+        tokio::task::spawn_blocking(move || span.in_scope(|| joiner.join()))
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     async fn encode_with_model_and_stop(

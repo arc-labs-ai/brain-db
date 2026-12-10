@@ -425,10 +425,11 @@ pub fn reserve_boot_memory(
         C::StatsRebuildScans,
         bounds.stats_rebuild_scan_cache_capacity(&metadata)?,
     );
+    // Each blocking worker can open one temporary publication database.
     let publication = size(
         C::SpacePublicationPageCaches,
         bounds.space_publication_cache_bytes_per_store,
-        1,
+        bounds.blocking_pool_width as u64,
     )?;
     let namespace = size(
         C::NamespaceMetadataPageCaches,
@@ -1741,6 +1742,8 @@ mod tests {
             let count = shards as u64;
             let records =
                 bounds.space_records_cache_bytes_per_store * registry.max_resident() as u64;
+            let publication_bytes =
+                bounds.space_publication_cache_bytes_per_store * bounds.blocking_pool_width as u64;
             let scan_bytes = bounds.stats_rebuild_scan_cache_bytes_per_store
                 * bounds.stats_rebuild_scans_per_shard as u64;
             let metadata = bounds.api_keys_cache_bytes_per_store
@@ -1748,7 +1751,7 @@ mod tests {
                 + count
                     * (records
                         + bounds.shard_metadata_cache_bytes_per_store
-                        + bounds.space_publication_cache_bytes_per_store
+                        + publication_bytes
                         + scan_bytes
                         + capacity
                             * (bounds.namespace_metadata_cache_bytes_per_store
@@ -1766,7 +1769,7 @@ mod tests {
             );
             assert_eq!(
                 boot.granted(C::SpacePublicationPageCaches),
-                bounds.space_publication_cache_bytes_per_store * count
+                publication_bytes * count
             );
 
             assert_eq!(boot.granted(C::StatsRebuildScans), scan_bytes * count);
@@ -1801,7 +1804,7 @@ mod tests {
                 (
                     C::SpacePublicationPageCaches,
                     bounds.space_publication_cache_bytes_per_store,
-                    1,
+                    bounds.blocking_pool_width as u64,
                 ),
                 (
                     C::StatsRebuildScans,
@@ -1839,10 +1842,7 @@ mod tests {
                 .reserve(C::SpacePublicationPageCaches, 1)
                 .expect("one byte fits");
             drop(boot);
-            assert_eq!(
-                process_budget.reserved_bytes(),
-                bounds.space_publication_cache_bytes_per_store,
-            );
+            assert_eq!(process_budget.reserved_bytes(), publication_bytes);
             drop(grant);
             assert_eq!(process_budget.reserved_bytes(), 0);
         }

@@ -881,11 +881,14 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
         );
     let scan_cache_bytes =
         stats_rebuild_scan_cache_bytes_per_store.checked_mul(stats_rebuild_scans_per_shard as u64);
+    let publication_cache_bytes = slot
+        .slot_cache_bytes
+        .checked_mul(blocking_pool_width as u64);
     let slot_records = slot.slot_cache_bytes.checked_mul(slot.max_resident as u64);
     let fixed_metadata = slot_records.and_then(|bytes| {
         bytes
             .checked_add(MIN_METADATA_PAGE_CACHE_BYTES)?
-            .checked_add(slot.slot_cache_bytes)?
+            .checked_add(publication_cache_bytes?)?
             .checked_add(scan_cache_bytes?)
     });
     let process_store_bytes = API_KEYS_CACHE_BYTES.checked_add(ERASURE_RECEIPTS_CACHE_BYTES);
@@ -922,7 +925,7 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
             let fixed_shard_bytes = resident_space_bytes.and_then(|resident_space_bytes| {
                 [
                     (MIN_METADATA_PAGE_CACHE_BYTES, 1),
-                    (slot.slot_cache_bytes, 1),
+                    (publication_cache_bytes?, 1),
                     (scan_cache_bytes?, 1),
                     (resident_space_bytes, slot.max_resident as u64),
                     (space_graph_cache_bytes_per_store, 1),
@@ -1995,6 +1998,7 @@ mod tests {
                 + bounds.api_keys_cache_bytes_per_store
                 + bounds.erasure_receipts_cache_bytes_per_store
                 + bounds.space_publication_cache_bytes_per_store
+                    * bounds.blocking_pool_width as u64
                 + bounds.stats_rebuild_scan_cache_bytes_per_store
                     * bounds.stats_rebuild_scans_per_shard as u64
                 + bounds.space_records_cache_bytes_per_store * slot.max_resident() as u64
