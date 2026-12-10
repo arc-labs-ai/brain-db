@@ -821,10 +821,11 @@ fn render_space_registry_metrics(
         "histogram",
     );
     for (shard_id, sample) in samples {
+        let inner = format!("shard=\"{shard_id}\"");
         emit_worker_histogram(
             out,
             "brain_space_cold_open_seconds",
-            &format!("shard=\"{shard_id}\""),
+            &inner,
             sample.cold_open(),
         );
     }
