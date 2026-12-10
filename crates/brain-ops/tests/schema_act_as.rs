@@ -10,9 +10,8 @@ use std::sync::Arc;
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::api_keys::bits;
-use brain_ops::dispatch::authorize_native_request;
 use brain_ops::test_support::{run_in_glommio, single_body};
-use brain_ops::{dispatch, NativeSpaceRead, OpError, RequestCaller};
+use brain_ops::{dispatch, NativeRoute, NativeSpaceRead, OpError, OwnerRequest, RequestCaller};
 use brain_protocol::envelope::{request::RequestBody, response::ResponseBody};
 use brain_protocol::{
     ActAs, ExtractorListRequest, SchemaDropRequest, SchemaGetRequest, SchemaReplaceRequest,
@@ -99,6 +98,13 @@ fn get(namespace: &str, grant: u32) -> RequestBody {
     })
 }
 
+fn assert_schema_owner(caller: &RequestCaller, request: RequestBody) {
+    assert_eq!(
+        NativeRoute::for_caller(request.clone(), caller).unwrap(),
+        NativeRoute::Owner(OwnerRequest::Schema(request)),
+    );
+}
+
 #[test]
 fn a_delegation_that_names_nothing_can_do_nothing() {
     run_in_glommio(|| async {
@@ -106,11 +112,11 @@ fn a_delegation_that_names_nothing_can_do_nothing() {
         let caller = delegated(&fixture, 0);
         assert_eq!(caller.permissions, 0);
         assert_unauthorized(
-            authorize_native_request(&caller, &upload(0)),
+            NativeRoute::for_caller(upload(0), &caller),
             "upload under a grant that names nothing",
         );
         assert_unauthorized(
-            authorize_native_request(&caller, &replace(0)),
+            NativeRoute::for_caller(replace(0), &caller),
             "replace under a grant that names nothing",
         );
         assert_unauthorized(
@@ -123,8 +129,7 @@ fn a_delegation_that_names_nothing_can_do_nothing() {
             act_as: act_as(bits::RECALL),
             scope: SchemaScope::Space,
         });
-        authorize_native_request(&delegated(&fixture, bits::RECALL), &validate)
-            .expect("RECALL permits schema validation");
+        assert_schema_owner(&delegated(&fixture, bits::RECALL), validate);
     })
 }
 
@@ -133,15 +138,39 @@ fn delegated_schema_ops_with_grant_are_scoped_to_the_tenant() {
     run_in_glommio(|| async {
         let fixture = fixture();
         let su = bits::SCHEMA_UPLOAD;
-        authorize_native_request(&delegated(&fixture, su), &upload(su)).unwrap();
+        assert_schema_owner(&delegated(&fixture, su), upload(su));
 
         let recall = delegated(&fixture, bits::RECALL);
-        NativeSpaceRead::prepare(&recall, get(NAMESPACE_NAME, bits::RECALL)).unwrap();
+        let read = fixture.read(fixture.space(SPACE));
+        let prepared = NativeSpaceRead::prepare(
+            &recall,
+            get(
+                brain_metadata::system_schema::SYSTEM_SCHEMA_NAMESPACE,
+                bits::RECALL,
+            ),
+        )
+        .unwrap();
+        let keys = brain_metadata::tables::entity_mention::fixture_entity_keys();
+        let result = read
+            .with_scoped_snapshot(
+                |error| OpError::Internal(error.to_string()),
+                |txn, scope| prepared.read(txn, scope, &keys),
+            )
+            .expect("delegated RECALL can read the system schema in its generation");
+        assert!(matches!(
+            result,
+            ResponseBody::SchemaGet(response) if response.schema_version > 0
+        ));
         assert_unauthorized(
             NativeSpaceRead::prepare(&recall, get("globex", bits::RECALL)),
             "cross-tenant get",
         );
 
+        let frontier = || {
+            read.with_phase_snapshot(|error| error, |snapshot| snapshot.frontier())
+                .unwrap()
+        };
+        let before = frontier();
         for (grant, label) in [
             (su, "replace with only SCHEMA_UPLOAD"),
             (bits::ADMIN, "replace under a grant naming ADMIN"),
@@ -153,10 +182,10 @@ fn delegated_schema_ops_with_grant_are_scoped_to_the_tenant() {
                 0,
                 "{label}: ADMIN must not survive the hop"
             );
-            assert_unauthorized(authorize_native_request(&caller, &replace(grant)), label);
+            assert_unauthorized(NativeRoute::for_caller(replace(grant), &caller), label);
         }
         let admin = delegated(&fixture, bits::SCHEMA_ADMIN);
-        authorize_native_request(&admin, &replace(bits::SCHEMA_ADMIN)).unwrap();
+        assert_schema_owner(&admin, replace(bits::SCHEMA_ADMIN));
 
         let drop = |grant| {
             RequestBody::SchemaDrop(SchemaDropRequest {
@@ -170,13 +199,24 @@ fn delegated_schema_ops_with_grant_are_scoped_to_the_tenant() {
             })
         };
         assert_unauthorized(
-            authorize_native_request(
+            NativeRoute::for_caller(
+                drop(bits::READ_WRITE),
                 &delegated(&fixture, bits::READ_WRITE),
-                &drop(bits::READ_WRITE),
             ),
             "drop with the write bundle",
         );
-        authorize_native_request(&admin, &drop(bits::SCHEMA_ADMIN)).unwrap();
+        assert_schema_owner(&admin, drop(bits::SCHEMA_ADMIN));
+        assert_eq!(frontier(), before);
+        let active = read
+            .with_scoped_snapshot(
+                |error| error.to_string(),
+                |txn, scope| {
+                    brain_metadata::space_schema::read_space_schema(txn, scope)
+                        .map_err(|error| error.to_string())
+                },
+            )
+            .unwrap();
+        assert!(active.is_none());
     })
 }
 
