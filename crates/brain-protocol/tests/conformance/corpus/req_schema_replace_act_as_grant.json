@@ -1,28 +1,13 @@
 {
-  "schema_document": "namespace org\ndefine entity_type Person { attributes { joined_at: timestamp } }\n",
-  "force_drop_existing": true,
-  "request_id": [
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17
-  ],
-  "act_as": {
-    "namespace": "org",
-    "space": "support-bot:user123",
-    "grant": 32
-  },
-  "scope": 1
+  "envelope": {},
+  "body": {
+    "schema_document": "namespace org\ndefine entity_type Person { attributes { joined_at: timestamp } }\n",
+    "force_drop_existing": true,
+    "act_as": {
+      "namespace": "org",
+      "space": "support-bot:user123",
+      "grant": 32
+    },
+    "scope": 1
+  }
 }

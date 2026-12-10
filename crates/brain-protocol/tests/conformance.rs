@@ -7,7 +7,7 @@
 //! How it works:
 //!
 //! - Each case constructs a fixed `RequestBody`, `ResponseBody`, or `Frame`
-//!   value (no clock, no randomness — fixed byte patterns only), encodes it,
+//!   value with fixed operation metadata where applicable, encodes it,
 //!   and compares the bytes against a committed golden file.
 //! - Run with `BRAIN_CONFORMANCE_BLESS=1` to (re)generate the corpus. Without
 //!   the env var (the CI default) a missing or mismatched fixture FAILS.
@@ -17,13 +17,13 @@
 //! Fixture layout under `tests/conformance/corpus/`:
 //!
 //! - `<name>.bin`  — the exact wire bytes (the contract).
-//! - `<name>.json` — a `serde_json` mirror of the payload struct so an
-//!   implementer can read the expected field-map without a CBOR decoder.
+//! - `<name>.json` — a JSON mirror of the envelope and body, or the frame header
+//!   and payload hex for full frames.
 //! - `index.json`  — manifest: every case's name, opcode (hex), kind, length.
 //!
 //! `RequestBody` / `ResponseBody` do not implement `Serialize` (they dispatch
-//! to CBOR via `encode()`), so the JSON mirror is produced from the inner
-//! payload struct, which does derive `Serialize`.
+//! to CBOR via `encode()`). The body portion of the JSON mirror comes from
+//! the serializable inner payload struct.
 //!
 //! Determinism: ciborium serializes a fixed value reproducibly. Each case is
 //! built and encoded twice and the bytes are compared, so any nondeterministic
@@ -40,6 +40,9 @@ use brain_protocol::connection::handshake::{
 };
 use brain_protocol::envelope::error::{ErrorDetails, ErrorResponse};
 use brain_protocol::envelope::response::{ErrorCategoryWire, ErrorCodeWire};
+use brain_protocol::envelope::{
+    carries_envelope, RequestEnvelope, ResponseEnvelope, ServerRequestId, TraceContext,
+};
 use brain_protocol::error::{ErrorCategory, ErrorCode};
 use brain_protocol::ops::admin::{
     AdminApproveMergeRequest, AdminApproveMergeResponse, AdminListMergeProposalsRequest,
@@ -59,6 +62,7 @@ use brain_protocol::ops::query::{
     FusionConfigWire, QueryExplainRequest, QueryExplainResponse, QueryRequest, QueryTraceRequest,
     QueryTraceResponse, RetrieverSelectionWire, RetrieverWire, TimeRangeWire,
 };
+use brain_protocol::receipt::{Receipt, ReceiptOutcome};
 use brain_protocol::{
     ActAs, AnswerShapeWire, ByeRequest, CancelStreamAck, CancelStreamRequest, CancellationReason,
     ClaimStateWire, ClaimView, ClientPongRequest, EdgeDirectionWire, EdgeKindWire, EmptyReasonWire,
@@ -173,14 +177,102 @@ struct Case {
     reencode: ReencodeFn,
 }
 
-/// Build a request case. `json` is a serialized mirror of the inner payload
-/// struct (since `RequestBody` itself is not `Serialize`).
+fn request_envelope(opcode: Opcode) -> Option<RequestEnvelope> {
+    carries_envelope(opcode).then(|| {
+        if opcode == Opcode::EncodeReq {
+            RequestEnvelope {
+                trace_context: Some(TraceContext {
+                    traceparent: *b"00-11111111111111111111111111111111-2222222222222222-01",
+                    tracestate: Some("fixture=conformance".into()),
+                }),
+                idempotency_key: Some([0x33; 16]),
+            }
+        } else {
+            RequestEnvelope::default()
+        }
+    })
+}
+
+fn response_envelope(body: &ResponseBody) -> Option<ResponseEnvelope> {
+    let opcode = body.opcode();
+    // Subscription events follow a separate envelope-only opening frame.
+    if !carries_envelope(opcode) || opcode == Opcode::SubscribeEvent {
+        return None;
+    }
+    let (op, outcome) = match body {
+        ResponseBody::Error(error) => {
+            let outcome = if error.category == ErrorCategoryWire::Internal as u8
+                || error.category == ErrorCategoryWire::OperatorIntervention as u8
+            {
+                ReceiptOutcome::Failed { code: error.code }
+            } else {
+                ReceiptOutcome::Refused { code: error.code }
+            };
+            (Opcode::EncodeReq.as_u16(), outcome)
+        }
+        _ => (opcode.as_u16() & !0x80, ReceiptOutcome::Ok),
+    };
+    let server_request_id = ServerRequestId(u128::from_be_bytes(RID));
+    Some(ResponseEnvelope {
+        server_request_id,
+        receipt: Receipt::new(op, server_request_id, outcome),
+        trace_id: Some(RID),
+    })
+}
+
+fn encode_request(body: &RequestBody, envelope: Option<&RequestEnvelope>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if let Some(envelope) = envelope {
+        envelope
+            .encode_into(&mut bytes)
+            .expect("encode request envelope");
+    }
+    bytes.extend(body.encode());
+    bytes
+}
+
+fn encode_response(body: &ResponseBody, envelope: Option<&ResponseEnvelope>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if let Some(envelope) = envelope {
+        envelope.encode_into(&mut bytes);
+    }
+    bytes.extend(body.encode());
+    bytes
+}
+
+fn checked_body<'a, E: PartialEq + std::fmt::Debug>(
+    golden: &'a [u8],
+    expected: Option<&E>,
+    decode: impl FnOnce(&'a [u8]) -> Result<(E, &'a [u8]), brain_protocol::ProtocolError>,
+) -> Result<&'a [u8], String> {
+    let Some(expected) = expected else {
+        return Ok(golden);
+    };
+    let (got, body) = decode(golden).map_err(|error| format!("envelope decode failed: {error}"))?;
+    if &got != expected {
+        return Err(format!("envelope mismatch: {got:?} != {expected:?}"));
+    }
+    Ok(body)
+}
+
+fn payload_json<E: Serialize, P: Serialize>(envelope: Option<&E>, body: &P) -> String {
+    #[derive(Serialize)]
+    struct PayloadMirror<'a, E, P> {
+        envelope: &'a E,
+        body: &'a P,
+    }
+    match envelope {
+        Some(envelope) => json_of(&PayloadMirror { envelope, body }),
+        None => json_of(body),
+    }
+}
+
 fn req_case<P: Serialize>(name: &'static str, body: RequestBody, payload_mirror: &P) -> Case {
     let opcode = body.opcode();
-    let bytes = body.encode();
-    let json = json_of(payload_mirror);
+    let envelope = request_envelope(opcode);
+    let bytes = encode_request(&body, envelope.as_ref());
+    let json = payload_json(envelope.as_ref(), payload_mirror);
     let expected = body.clone();
-    let reenc = body.clone();
     Case {
         name,
         opcode,
@@ -188,25 +280,25 @@ fn req_case<P: Serialize>(name: &'static str, body: RequestBody, payload_mirror:
         bytes,
         json,
         roundtrip: Box::new(move |golden| {
+            let payload = checked_body(golden, envelope.as_ref(), RequestEnvelope::decode_prefix)?;
             let got =
-                RequestBody::decode(opcode, golden).map_err(|e| format!("decode failed: {e}"))?;
+                RequestBody::decode(opcode, payload).map_err(|e| format!("decode failed: {e}"))?;
             if got == expected {
                 Ok(())
             } else {
                 Err(format!("round-trip mismatch: {got:?} != {expected:?}"))
             }
         }),
-        reencode: Box::new(move || reenc.encode()),
+        reencode: Box::new(move || encode_request(&body, request_envelope(opcode).as_ref())),
     }
 }
 
-/// Build a response case. `json` is a serialized mirror of the inner payload.
 fn resp_case<P: Serialize>(name: &'static str, body: ResponseBody, payload_mirror: &P) -> Case {
     let opcode = body.opcode();
-    let bytes = body.encode();
-    let json = json_of(payload_mirror);
+    let envelope = response_envelope(&body);
+    let bytes = encode_response(&body, envelope.as_ref());
+    let json = payload_json(envelope.as_ref(), payload_mirror);
     let expected = body.clone();
-    let reenc = body.clone();
     Case {
         name,
         opcode,
@@ -214,15 +306,16 @@ fn resp_case<P: Serialize>(name: &'static str, body: ResponseBody, payload_mirro
         bytes,
         json,
         roundtrip: Box::new(move |golden| {
+            let payload = checked_body(golden, envelope.as_ref(), ResponseEnvelope::decode_prefix)?;
             let got =
-                ResponseBody::decode(opcode, golden).map_err(|e| format!("decode failed: {e}"))?;
+                ResponseBody::decode(opcode, payload).map_err(|e| format!("decode failed: {e}"))?;
             if got == expected {
                 Ok(())
             } else {
                 Err(format!("round-trip mismatch: {got:?} != {expected:?}"))
             }
         }),
-        reencode: Box::new(move || reenc.encode()),
+        reencode: Box::new(move || encode_response(&body, response_envelope(&body).as_ref())),
     }
 }
 
@@ -2626,7 +2719,10 @@ fn corpus() -> Vec<Case> {
         Opcode::EncodeReq,
         0x00,
         2,
-        RequestBody::Encode(sample_encode()).encode(),
+        encode_request(
+            &RequestBody::Encode(sample_encode()),
+            request_envelope(Opcode::EncodeReq).as_ref(),
+        ),
     ));
     // ENCODE_VECTOR_DIRECT: the encoded payload is CBOR followed by a raw
     // little-endian f32 trailer (appended by RequestBody::encode). This is
@@ -2636,7 +2732,10 @@ fn corpus() -> Vec<Case> {
         Opcode::EncodeVectorDirectReq,
         0x00,
         3,
-        RequestBody::EncodeVectorDirect(sample_encode_vector_direct()).encode(),
+        encode_request(
+            &RequestBody::EncodeVectorDirect(sample_encode_vector_direct()),
+            request_envelope(Opcode::EncodeVectorDirectReq).as_ref(),
+        ),
     ));
     // Error frame on a per-op stream.
     let err_frame_body = ResponseBody::Error(ErrorResponse {
@@ -2651,30 +2750,30 @@ fn corpus() -> Vec<Case> {
         Opcode::Error,
         0x00,
         2,
-        err_frame_body.encode(),
+        encode_response(&err_frame_body, response_envelope(&err_frame_body).as_ref()),
     ));
     // Final streaming RECALL_RESP frame (EOS flag set in the header).
+    let recall_eos = ResponseBody::Recall(RecallResponseFrame {
+        trace: None,
+        shape: AnswerShapeWire::Passages,
+        shape_disposition: ShapeDispositionWire::NotDeclared,
+        empty_reason: None,
+        emptied_by_state: None,
+        cell: None,
+        claims: Vec::new(),
+        claims_next_cursor: Vec::new(),
+        evidence_complete: true,
+        memories: Vec::new(),
+        is_final: true,
+        cumulative_count: 0,
+        estimated_remaining: Some(0),
+    });
     cases.push(frame_case(
         "frame_recall_eos",
         Opcode::RecallResp,
         0x80,
         2,
-        ResponseBody::Recall(RecallResponseFrame {
-            trace: None,
-            shape: AnswerShapeWire::Passages,
-            shape_disposition: ShapeDispositionWire::NotDeclared,
-            empty_reason: None,
-            emptied_by_state: None,
-            cell: None,
-            claims: Vec::new(),
-            claims_next_cursor: Vec::new(),
-            evidence_complete: true,
-            memories: Vec::new(),
-            is_final: true,
-            cumulative_count: 0,
-            estimated_remaining: Some(0),
-        })
-        .encode(),
+        encode_response(&recall_eos, response_envelope(&recall_eos).as_ref()),
     ));
 
     const ENT_DUP: [u8; 16] = [0x66; 16];
@@ -4420,6 +4519,39 @@ struct ManifestEntry {
 }
 
 #[test]
+fn envelope_roundtrip() {
+    let request = RequestBody::EncodeVectorDirect(sample_encode_vector_direct());
+    let request_case = req_case("vector", request.clone(), &sample_encode_vector_direct());
+    (request_case.roundtrip)(&request_case.bytes).expect("round-trip envelope and vector tail");
+    let wrong_request = RequestEnvelope {
+        idempotency_key: Some(RID),
+        ..RequestEnvelope::default()
+    };
+    let wrong_request_bytes = encode_request(&request, Some(&wrong_request));
+    assert!((request_case.roundtrip)(&wrong_request_bytes)
+        .unwrap_err()
+        .starts_with("envelope mismatch:"));
+
+    let response = ResponseBody::Encode(sample_encode_response());
+    let response_case = resp_case("response", response.clone(), &sample_encode_response());
+    (response_case.roundtrip)(&response_case.bytes).expect("round-trip envelope and response");
+    let mut wrong_response = response_envelope(&response).expect("operation envelope");
+    wrong_response.receipt = Receipt::new(
+        Opcode::RecallReq.as_u16(),
+        wrong_response.server_request_id,
+        ReceiptOutcome::Ok,
+    );
+    let wrong_response_bytes = encode_response(&response, Some(&wrong_response));
+    assert!((response_case.roundtrip)(&wrong_response_bytes)
+        .unwrap_err()
+        .starts_with("envelope mismatch:"));
+    for malformed in [&[0xa1][..], &[0xff][..]] {
+        assert!(RequestEnvelope::decode_prefix(malformed).is_err());
+        assert!(ResponseEnvelope::decode_prefix(malformed).is_err());
+    }
+}
+
+#[test]
 fn wire_encoding_matches_golden_corpus_bytes() {
     let dir = corpus_dir();
     let cases = corpus();
@@ -4460,6 +4592,11 @@ fn wire_encoding_matches_golden_corpus_bytes() {
                     case.name,
                     bin_path.display()
                 )),
+            }
+            match fs::read_to_string(&json_path) {
+                Ok(golden) if golden == format!("{}\n", case.json) => {}
+                Ok(_) => failures.push(format!("{}: JSON mirror differs from golden", case.name)),
+                Err(error) => failures.push(format!("{}: {error}", json_path.display())),
             }
         }
 

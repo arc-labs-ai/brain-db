@@ -1,12 +1,79 @@
 {
-  "spaces": [
-    {
-      "space": "support-bot:user123",
-      "created_at_unix_nanos": 1700000000000000000,
-      "last_active_unix_nanos": 1700000000500000000,
-      "memory_count": 42,
-      "session_count": 3
-    }
-  ],
-  "cross_shard_complete": false
+  "envelope": {
+    "server_request_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ],
+    "receipt": {
+      "op": 113,
+      "server_request_id": [
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17
+      ],
+      "replayed": false,
+      "stages_us": {},
+      "total_us": 0,
+      "outcome": {
+        "kind": "ok"
+      }
+    },
+    "trace_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ]
+  },
+  "body": {
+    "spaces": [
+      {
+        "space": "support-bot:user123",
+        "created_at_unix_nanos": 1700000000000000000,
+        "last_active_unix_nanos": 1700000000500000000,
+        "memory_count": 42,
+        "session_count": 3
+      }
+    ],
+    "cross_shard_complete": false
+  }
 }

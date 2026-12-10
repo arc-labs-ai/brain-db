@@ -1,34 +1,101 @@
 {
-  "shape": 4,
-  "shape_disposition": 1,
-  "empty_reason": 1,
-  "emptied_by_state": 1,
-  "cell": {
-    "subject": [
-      68,
-      68,
-      68,
-      68,
-      68,
-      68,
-      68,
-      68,
-      68,
-      68,
-      68,
-      68,
-      68,
-      68,
-      68,
-      68
+  "envelope": {
+    "server_request_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
     ],
-    "predicate": "acme:sky_color"
+    "receipt": {
+      "op": 33,
+      "server_request_id": [
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17
+      ],
+      "replayed": false,
+      "stages_us": {},
+      "total_us": 0,
+      "outcome": {
+        "kind": "ok"
+      }
+    },
+    "trace_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ]
   },
-  "claims": [],
-  "claims_next_cursor": [],
-  "evidence_complete": true,
-  "memories": [],
-  "is_final": true,
-  "cumulative_count": 0,
-  "estimated_remaining": 0
+  "body": {
+    "shape": 4,
+    "shape_disposition": 1,
+    "empty_reason": 1,
+    "emptied_by_state": 1,
+    "cell": {
+      "subject": [
+        68,
+        68,
+        68,
+        68,
+        68,
+        68,
+        68,
+        68,
+        68,
+        68,
+        68,
+        68,
+        68,
+        68,
+        68,
+        68
+      ],
+      "predicate": "acme:sky_color"
+    },
+    "claims": [],
+    "claims_next_cursor": [],
+    "evidence_complete": true,
+    "memories": [],
+    "is_final": true,
+    "cumulative_count": 0,
+    "estimated_remaining": 0
+  }
 }

@@ -1,8 +1,75 @@
 {
-  "source": 33059591799037110662230,
-  "target": 33059591799037110662230,
-  "kind": 0,
-  "weight": 0.9,
-  "created_at_unix_nanos": 1700000000000000000,
-  "already_existed": false
+  "envelope": {
+    "server_request_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ],
+    "receipt": {
+      "op": 37,
+      "server_request_id": [
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17
+      ],
+      "replayed": false,
+      "stages_us": {},
+      "total_us": 0,
+      "outcome": {
+        "kind": "ok"
+      }
+    },
+    "trace_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ]
+  },
+  "body": {
+    "source": 33059591799037110662230,
+    "target": 33059591799037110662230,
+    "kind": 0,
+    "weight": 0.9,
+    "created_at_unix_nanos": 1700000000000000000,
+    "already_existed": false
+  }
 }

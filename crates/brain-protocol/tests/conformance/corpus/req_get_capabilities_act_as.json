@@ -1,6 +1,9 @@
 {
-  "act_as": {
-    "namespace": "tenant-acme",
-    "space": "support-bot:user123"
+  "envelope": {},
+  "body": {
+    "act_as": {
+      "namespace": "tenant-acme",
+      "space": "support-bot:user123"
+    }
   }
 }
