@@ -1,0 +1,26 @@
+target: all
+architecture_storage: v2
+multitenancy_enabled: false
+
+limits:
+  write_path: segment-writer
+  async_ingest: false
+
+storage:
+  backend: filesystem
+  filesystem:
+    dir: /data/v2/shared
+
+metastore:
+  min_ready_duration: 0s
+  data_dir: /data/v2/metastore/data
+  raft:
+    dir: /data/v2/metastore/raft
+    snapshots_dir: /data/v2/metastore/raft
+
+segment_writer:
+  lifecycler:
+    min_ready_duration: 0s
+
+analytics:
+  reporting_enabled: false

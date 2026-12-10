@@ -1,0 +1,36 @@
+otelcol.receiver.otlp "ingress_traces" {
+	grpc {
+		endpoint = "0.0.0.0:4317"
+	}
+
+	http {
+		endpoint = "0.0.0.0:4318"
+	}
+
+	output {
+		// This receiver drops OTLP logs. The Docker log pipeline in logs.alloy sends container logs to Loki.
+		logs    = []
+		metrics = [otelcol.exporter.prometheus.otlp_metrics.input]
+		traces  = [otelcol.processor.batch.tempo_traces.input]
+	}
+}
+
+otelcol.exporter.prometheus "otlp_metrics" {
+	forward_to = [prometheus.remote_write.monitoring_metrics.receiver]
+}
+
+otelcol.processor.batch "tempo_traces" {
+	output {
+		traces = [otelcol.exporter.otlp.tempo_traces.input]
+	}
+}
+
+otelcol.exporter.otlp "tempo_traces" {
+	client {
+		endpoint = "tempo:4317"
+
+		tls {
+			insecure = true
+		}
+	}
+}
