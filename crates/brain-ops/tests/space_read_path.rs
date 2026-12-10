@@ -10,7 +10,6 @@ mod tests {
     use brain_index::tombstones::TombstoneBitmap;
     use brain_metadata::frame_crypto::FrameCrypto;
     use brain_metadata::tables::entity_mention::MintingFixtureKeys;
-    use brain_metadata::tables::memory::MEMORIES_TABLE;
     use brain_metadata::tables::scope::RowScope;
     use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
     use brain_metadata::tables::vector_pointer::{
@@ -20,7 +19,6 @@ mod tests {
     use brain_ops::cache::result::{
         CacheStats, CueDigest, FilterDigest, ResultCache, ResultKey, SpaceState,
     };
-    use brain_ops::handlers::encode_vector_direct::handle_encode_vector_direct;
     use brain_ops::handlers::limits::{SPACE_LIST_MAX_LIMIT, SPACE_METADATA_MAX_BYTES};
     use brain_ops::handlers::space::{handle_space_create, handle_space_delete, handle_space_list};
     use brain_ops::index::frame_reader::FrameReader;
@@ -29,21 +27,19 @@ mod tests {
     use brain_ops::index::space_scan::{Liveness, ScanReport};
     use brain_ops::test_support::{
         executor_sharing_stores, keyed_ops_context_for_tests, keyed_stores_for_tests,
-        ops_context_for_tests, run_in_glommio, tenant_store_for,
+        ops_context_for_tests, tenant_store_for,
     };
     use brain_ops::writer::wal_sink::RecordingWalSink;
     use brain_ops::{ErrorCode, OpError, RealWriterHandle};
     use brain_planner::executor::context::NamespaceStores;
     use brain_protocol::envelope::request::{
-        EncodeVectorDirectRequest, MemoryKindWire, SpaceCreateRequest, SpaceDeleteRequest,
-        SpaceListRequest,
+        SpaceCreateRequest, SpaceDeleteRequest, SpaceListRequest,
     };
     use brain_storage::frames::pipeline::{open_frame, FrameAppender};
     use brain_storage::frames::segment::VectorSegment;
     use brain_storage::frames::writer::FrameKey;
     use brain_storage::frames::{score_body, Tip, FRAME_MAX_ROWS, ROW_ID_BYTES};
     use brain_storage::layout::SpacePaths;
-    use redb::ReadableTableMetadata;
 
     const SPACE: SpaceId = SpaceId(uuid::Uuid::from_bytes([7; 16]));
     const CLASS: &str = "memory_embedding";
@@ -141,68 +137,6 @@ mod tests {
             "space name was deleted and cannot be re-created"
         );
         assert_eq!(wal.len(), wal_len);
-    }
-
-    #[test]
-    fn encoding_into_a_deleted_space_reports_state_conflict_without_storing_memory() {
-        run_in_glommio(|| async {
-            let directory = tempfile::tempdir().unwrap();
-            let (mut ctx, _) =
-                space_create_fixture(directory.path(), "deleted-space", keyed_stores_for_tests);
-            ctx.caller_subject = Some(SubjectId::from_bytes([1; 16]));
-            let created = handle_space_create(
-                SpaceCreateRequest {
-                    request_id: *uuid::Uuid::now_v7().as_bytes(),
-                    act_as: None,
-                    metadata: None,
-                },
-                &ctx,
-            )
-            .await
-            .unwrap();
-            assert!(created.created);
-
-            let deleted = handle_space_delete(
-                SpaceDeleteRequest {
-                    request_id: *uuid::Uuid::now_v7().as_bytes(),
-                    act_as: None,
-                },
-                &ctx,
-            )
-            .await
-            .unwrap();
-            assert!(deleted.existed);
-
-            let tenant = tenant_store_for(&ctx, ctx.executor.caller_namespace);
-            let memory_count = || {
-                let rtxn = tenant.read_txn().unwrap();
-                rtxn.open_table(MEMORIES_TABLE).unwrap().len().unwrap()
-            };
-            let before = memory_count();
-            let mut vector = vec![0.0; VECTOR_DIM];
-            vector[0] = 1.0;
-            let error = handle_encode_vector_direct(
-                EncodeVectorDirectRequest {
-                    text: "write into a deleted space".into(),
-                    vector,
-                    model_fingerprint: [0; 16],
-                    session_id: 0,
-                    kind: MemoryKindWire::Episodic,
-                    salience_hint: 0.5,
-                    edges: vec![],
-                    request_id: *uuid::Uuid::now_v7().as_bytes(),
-                    txn_id: None,
-                    deduplicate: false,
-                    act_as: None,
-                },
-                &ctx,
-            )
-            .await
-            .expect_err("writes into the deleted space must be refused");
-            assert_eq!(error.error_code(), ErrorCode::StateConflict);
-            assert_eq!(error.to_string(), "writer rejected: space was deleted");
-            assert_eq!(memory_count(), before);
-        });
     }
 
     #[tokio::test]

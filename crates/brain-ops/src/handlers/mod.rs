@@ -10,7 +10,6 @@ pub mod capabilities;
 pub mod cursor;
 pub mod embed_credential;
 pub mod encode;
-pub mod encode_vector_direct;
 pub mod entity;
 pub mod extractor_admin;
 pub mod forget;

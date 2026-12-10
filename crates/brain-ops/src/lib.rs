@@ -62,17 +62,14 @@ mod upsert_phase;
 pub use handlers::query::MAX_SESSION_FILTER;
 pub use handlers::restore::AdminRestoreOutcome;
 pub use handlers::{
-    encode, encode_vector_direct, entity, extractor_admin, forget, link, plan, query, reason,
-    recall, relation, restore, schema, statement, subscribe, txn,
+    encode, entity, extractor_admin, forget, link, plan, query, reason, recall, relation, restore,
+    schema, statement, subscribe, txn,
 };
 
 pub use brain_planner::PlannerContext;
 pub use context::{CrossEncoderSlot, OpsContext};
 pub use dispatch::{dispatch, DispatchOutcome, RequestCaller};
 pub use error::{BackpressureCause, ErrorCode, OpError};
-pub use handlers::recall::{
-    merge_namespace_partials, merge_recall_pools, MergedNamespaceRecall, NamespaceRecallPartial,
-};
 pub use handlers::subscribe::{
     parse_filter, EventBus, EventEnvelope, LsnAllocator, ParsedFilter, SimilarityMatch,
     SubscriptionHandle, SubscriptionRegistry, DEFAULT_EVENT_CHANNEL_CAPACITY,
@@ -276,111 +273,5 @@ mod tests {
         let s = format!("{e}");
         assert!(s.contains("conflict"));
         assert!(s.contains("request_id replay"));
-    }
-
-    // -----------------------------------------------------------------
-    // Dispatcher behaviour (with stub handlers).
-    // -----------------------------------------------------------------
-
-    /// Build a minimal `OpsContext` for dispatcher tests. We don't
-    /// actually need a live executor — every handler returns
-    /// `NotYetImplemented` before touching `ctx.executor`.
-    fn fake_context() -> OpsContext {
-        use std::sync::Arc;
-
-        use brain_embed::{Dispatcher, VECTOR_DIM};
-        use brain_index::{IndexParams, SharedHnsw};
-        use brain_planner::{
-            ExecutorContext, SharedMetadataDb, WriterError as PlannerWriterError, WriterHandle,
-        };
-
-        struct NopDispatcher;
-        impl Dispatcher for NopDispatcher {
-            fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
-                Box::pin(async move { Ok([0.0; VECTOR_DIM]) })
-            }
-            fn embed_batch<'a>(
-                &'a self,
-                texts: &'a [&'a str],
-            ) -> brain_embed::EmbedBatchFuture<'a> {
-                Box::pin(async move { Ok(vec![[0.0; VECTOR_DIM]; texts.len()]) })
-            }
-            fn query_prefix(&self) -> &str {
-                ""
-            }
-            fn fingerprint(&self) -> [u8; 16] {
-                [0; 16]
-            }
-        }
-
-        struct NopWriter;
-        impl WriterHandle for NopWriter {
-            fn reserve_memory_id<'a>(
-                &'a self,
-                _namespace: brain_core::NamespaceId,
-            ) -> std::pin::Pin<
-                Box<
-                    dyn std::future::Future<
-                            Output = Result<brain_core::MemoryId, PlannerWriterError>,
-                        > + 'a,
-                >,
-            > {
-                Box::pin(
-                    async move { Err(PlannerWriterError::Internal("unused in 7.1 tests".into())) },
-                )
-            }
-        }
-
-        let tempdir = tempfile::tempdir().unwrap();
-        let db_path = tempdir.path().join("metadata.redb");
-        let metadata: SharedMetadataDb =
-            Arc::new(brain_metadata::MetadataDb::open(&db_path).unwrap());
-        let (shared, _writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-        let executor = ExecutorContext::new(
-            Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-            shared,
-            brain_planner::executor::context::NamespaceStores::new(
-                metadata,
-                tempdir.path().to_path_buf(),
-            ),
-            Arc::new(NopWriter) as Arc<dyn WriterHandle>,
-        );
-        // Leak the tempdir so the DB file stays alive for the test
-        // duration. The OnceLock pattern would be cleaner, but we
-        // construct a fresh context per test — leaking the dir for a
-        // few µs is fine.
-        std::mem::forget(tempdir);
-        crate::test_support::ops_context_for_tests_owning_tempdir(executor)
-    }
-
-    fn encode_req() -> brain_protocol::envelope::request::EncodeRequest {
-        brain_protocol::envelope::request::EncodeRequest {
-            text: "hi".into(),
-            session_id: 1,
-            request_id: [1; 16],
-            txn_id: None,
-            occurred_at_unix_nanos: None,
-            act_as: None,
-            wait: brain_protocol::WaitMode::Ack,
-            allow_duplicates: false,
-        }
-    }
-
-    #[test]
-    fn dispatch_encode_routes_to_handler() {
-        use crate::test_support::run_in_glommio;
-        run_in_glommio(|| async {
-            // The real ENCODE handler runs here. The unified path needs
-            // a `RealWriterHandle`; the `NopWriter` fixture fails the
-            // downcast with `OpError::Internal`, which is sufficient to
-            // prove the dispatcher reaches `handle_encode` rather than
-            // a stub. Either of those error shapes confirms routing.
-            let ctx = fake_context();
-            let req = brain_protocol::envelope::request::RequestBody::Encode(encode_req());
-            match dispatch(req, RequestCaller::for_tests(), &ctx).await {
-                Err(OpError::ExecError(_)) | Err(OpError::Internal(_)) => {}
-                other => panic!("expected ExecError or Internal from NopWriter, got {other:?}"),
-            }
-        })
     }
 }
