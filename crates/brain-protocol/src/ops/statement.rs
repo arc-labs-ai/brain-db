@@ -172,8 +172,6 @@ pub struct StatementCreateRequest {
     /// this statement alongside its session's memories.
     #[serde(default)]
     pub session_id: u64,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Effective identity this statement-create runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own
@@ -209,8 +207,6 @@ pub struct StatementSupersedeRequest {
     #[serde(with = "serde_bytes")]
     pub old_statement_id: WireUuid,
     pub new_statement: StatementCreateRequest,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Effective identity this supersede runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own
@@ -235,8 +231,6 @@ pub struct StatementTombstoneRequest {
     pub statement_id: WireUuid,
     pub reason: u8,
     pub reason_message: String,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Effective identity this tombstone runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own
@@ -256,8 +250,6 @@ pub struct StatementRetractRequest {
     pub statement_id: WireUuid,
     pub reason: u8,
     pub reason_message: String,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Effective identity this retraction runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own
@@ -286,8 +278,6 @@ pub struct StatementResolveConflictRequest {
     pub survivor_statement_id: WireUuid,
     /// Audit note recorded with the resolution. Capped at 4 KiB.
     pub reason_message: String,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Effective identity this resolution runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own
@@ -318,8 +308,6 @@ pub struct StatementVoidRequest {
     pub statement_id: WireUuid,
     /// Why the interval was never valid. Audit-only; capped at 4 KiB.
     pub reason_message: String,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Effective identity this void runs as, on behalf of the authenticated
     /// connection principal. `None` (the common case, and omitted on the
     /// wire) means the op runs as the connection's own key-bound identity.
@@ -346,8 +334,6 @@ pub struct StatementRetierRequest {
     pub new_tier: u8,
     /// Audit note recorded with the change. Capped at 4 KiB.
     pub reason_message: String,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Effective identity this re-tier runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own
@@ -444,7 +430,6 @@ mod tests_req {
             event_at_unix_nanos: 0,
             schema_version: 1,
             session_id: 0,
-            request_id: sample_uuid(2),
             act_as: None,
         }
     }

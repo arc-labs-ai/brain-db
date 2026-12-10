@@ -37,8 +37,6 @@ pub struct RelationCreateRequest {
     /// stamps it onto the relation row for session-scoped read coherence.
     #[serde(default)]
     pub session_id: u64,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Effective identity this relation-create runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own
@@ -68,8 +66,6 @@ pub struct RelationSupersedeRequest {
     #[serde(with = "serde_bytes")]
     pub old_relation_id: WireUuid,
     pub new_relation: RelationCreateRequest,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Effective identity this supersede runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own
@@ -96,8 +92,6 @@ pub struct RelationTombstoneRequest {
     pub relation_id: WireUuid,
     pub reason: u8,
     pub reason_message: String,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Effective identity this tombstone runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own
@@ -164,8 +158,6 @@ pub struct RelationTraverseRequest {
     pub max_nodes: u32,
     pub time_at_unix_nanos: u64,
     pub include_superseded: bool,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Effective identity this traversal runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own

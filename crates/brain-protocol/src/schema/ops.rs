@@ -3,7 +3,6 @@
 //! Per-namespace versioning. No migrations in v1; breaking schema
 //! changes are made in place.
 
-use crate::envelope::request::WireUuid;
 use crate::ops::memory::ActAs;
 
 /// The scope a `SCHEMA_UPLOAD` declares AT.
@@ -60,8 +59,6 @@ pub struct SchemaUploadRequest {
     /// Reserved for forward-compat with future migration support.
     /// Ignored in v1.
     pub allow_breaking: bool,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Optional effective identity (`act_as`), on behalf of the
     /// authenticated connection principal. When present the op runs as
     /// that `(namespace, space)` — every namespace check below binds to
@@ -168,8 +165,6 @@ pub struct SchemaReplaceRequest {
     /// Confirmation flag — MUST be `true`. Reserved name to keep the
     /// client ergonomics symmetric with the destructive intent.
     pub force_drop_existing: bool,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Optional effective identity (`act_as`), on behalf of the
     /// authenticated connection principal. When present the op runs as
     /// that `(namespace, space)` — every namespace check below binds to
@@ -236,8 +231,6 @@ pub struct SchemaDropRequest {
     /// Confirmation flag required only when the target still has live
     /// rows. `false` with live rows present → `Conflict`, no mutation.
     pub force: bool,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Optional effective identity (`act_as`), on behalf of the
     /// authenticated connection principal. When present the op runs as
     /// that `(namespace, space)` — every namespace check below binds to

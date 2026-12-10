@@ -28,7 +28,6 @@
 //! it: a read answers with the provider, the model, the vector space and a
 //! display fingerprint.
 
-use crate::envelope::request::WireUuid;
 use crate::ops::llm_credential::VerifyOutcome;
 use crate::ops::memory::ActAs;
 
@@ -73,8 +72,6 @@ pub struct EmbedCredentialPutRequest {
     pub provider: String,
     /// The provider key. Sealed on arrival and never returned.
     pub api_key: String,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Optional effective identity, on behalf of the authenticated
     /// connection principal. See [`ActAs`].
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -145,8 +142,6 @@ pub struct EmbedCredentialGetResponse {
 /// embedding key.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EmbedCredentialDeleteRequest {
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,
 }
@@ -171,7 +166,6 @@ mod tests {
         let req = EmbedCredentialPutRequest {
             provider: "house-openai".into(),
             api_key: "sk-tenant-key".into(),
-            request_id: [7u8; 16],
             act_as: None,
         };
         let encoded = serde_json::to_value(&req).unwrap();
@@ -193,7 +187,6 @@ mod tests {
         let req = EmbedCredentialPutRequest {
             provider: "house-openai".into(),
             api_key: "sk-must-not-appear".into(),
-            request_id: [0u8; 16],
             act_as: None,
         };
         let rendered = format!("{req:?}");

@@ -21,7 +21,6 @@
 //! — one was offered briefly and could only ever be refused, which left a
 //! field whose single other value was a trap.
 
-use crate::envelope::request::WireUuid;
 use crate::ops::memory::ActAs;
 
 /// What a read reports about an installed credential.
@@ -75,8 +74,6 @@ pub struct LlmCredentialPutRequest {
     pub model: String,
     /// The provider key. Sealed on arrival and never returned.
     pub api_key: String,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Optional effective identity, on behalf of the authenticated
     /// connection principal. See [`ActAs`].
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -143,8 +140,6 @@ pub struct LlmCredentialGetResponse {
 /// `LLM_CREDENTIAL_DELETE_REQ`. Removes the authenticated namespace's key.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LlmCredentialDeleteRequest {
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,
 }
@@ -185,8 +180,6 @@ pub enum VerifyOutcome {
 /// recall, several derivation stages downstream, where nobody is looking.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LlmCredentialVerifyRequest {
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,
 }

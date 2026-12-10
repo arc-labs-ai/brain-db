@@ -23,8 +23,6 @@ pub struct EntityCreateRequest {
     /// it. A grouping column, never an isolation boundary.
     #[serde(default)]
     pub session_id: u64,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Effective identity this entity-create runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own
@@ -61,8 +59,6 @@ pub struct EntityUpdateRequest {
     pub canonical_name: String,
     pub aliases: Vec<String>,
     pub attributes_blob: Vec<u8>,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Effective identity this update runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own
@@ -86,8 +82,6 @@ pub struct EntityRenameRequest {
     pub entity_id: WireUuid,
     pub new_canonical_name: String,
     pub move_to_alias: bool,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Effective identity this rename runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own
@@ -105,8 +99,6 @@ pub struct EntityMergeRequest {
     pub merged: WireUuid,
     pub confidence: f32,
     pub reason: String,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Effective identity this merge runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own
@@ -121,8 +113,6 @@ pub struct EntityMergeRequest {
 pub struct EntityUnmergeRequest {
     #[serde(with = "serde_bytes")]
     pub merged_entity: WireUuid,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Effective identity this unmerge runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own
@@ -139,8 +129,6 @@ pub struct EntityResolveRequest {
     /// `0` = no hint; otherwise an EntityTypeId.
     pub entity_type_hint: u32,
     pub allow_create: bool,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Effective identity this resolve runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own
@@ -185,8 +173,6 @@ pub struct EntityTombstoneRequest {
     #[serde(with = "serde_bytes")]
     pub entity_id: WireUuid,
     pub reason: String,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Effective identity this tombstone runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own

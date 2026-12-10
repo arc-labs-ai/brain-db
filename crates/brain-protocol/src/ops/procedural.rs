@@ -26,7 +26,6 @@ use crate::ActAs;
 /// - `categories` — optional predicate-suffix filter (`["tone",
 ///   "style"]` matches `behavior_tone` and `behavior_style`). Empty
 ///   means "every brain:behavior_* predicate".
-/// - `request_id` — idempotency / tracing id.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MaterializeProceduralRequest {
     #[serde(with = "serde_bytes")]
@@ -35,8 +34,6 @@ pub struct MaterializeProceduralRequest {
     pub top_k: u32,
     pub min_confidence: f32,
     pub categories: Vec<String>,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     /// Effective identity this materialization runs as, on behalf of the
     /// authenticated connection principal. `None` (the common case, and
     /// omitted on the wire) means the op runs as the connection's own
@@ -67,7 +64,6 @@ mod tests_req {
             top_k: 0,
             min_confidence: 0.0,
             categories: Vec::new(),
-            request_id: sample_uuid(6),
             act_as: None,
         };
         let body = RequestBody::MaterializeProcedural(req.clone());

@@ -123,8 +123,6 @@ pub struct AdminListMergeProposalsResponse {
 pub struct AdminApproveMergeRequest {
     #[serde(with = "serde_bytes")]
     pub proposal_id: WireUuid,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
 }
 
 /// `ADMIN_APPROVE_MERGE` (0x01F1) response — the proposal decided and the
@@ -145,8 +143,6 @@ pub struct AdminApproveMergeResponse {
 pub struct AdminRejectMergeRequest {
     #[serde(with = "serde_bytes")]
     pub proposal_id: WireUuid,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
 }
 
 /// `ADMIN_REJECT_MERGE` (0x01F2) response — the proposal stamped.
