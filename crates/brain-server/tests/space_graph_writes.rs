@@ -1316,10 +1316,13 @@ async fn relation_create_refuses_bad_evidence_properties_and_endpoints() {
     properties.properties_blob = b"{\"since\":2020}".to_vec();
     let refusal = refused(
         svc.call(RequestBody::RelationCreate(properties)).await,
-        ErrorCodeWire::InvalidArgument,
+        ErrorCodeWire::ExactSpaceUnsupported,
         "a properties blob",
     );
-    assert!(refusal.message.contains("properties"), "{refusal:?}");
+    assert_eq!(
+        refusal.message,
+        "invalid request: RELATION_CREATE properties are not supported on an exact space"
+    );
 
     refused(
         svc.call(relation_create(TARGET, alice, rid(), &memories[..1], rid()))

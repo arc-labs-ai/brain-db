@@ -558,8 +558,12 @@ async fn resolve_with_allow_create_is_refused() {
     };
     assert_eq!(
         error.code,
-        ErrorCodeWire::InvalidArgument as u16,
+        ErrorCodeWire::ExactSpaceUnsupported as u16,
         "{error:?}"
+    );
+    assert_eq!(
+        error.message,
+        "invalid request: ENTITY_RESOLVE is not supported on an exact space: its graph is written by extraction, ENTITY_CREATE and RELATION_CREATE"
     );
 
     let (_, body) = round_trip(&mut client, 3, list_request("", Vec::new())).await;

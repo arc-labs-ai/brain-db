@@ -383,7 +383,7 @@ async fn create_asymmetric_round_trips_and_properties_are_refused() {
     assert_error(
         op,
         body,
-        ErrorCodeWire::InvalidArgument,
+        ErrorCodeWire::ExactSpaceUnsupported,
         "RELATION_CREATE properties are not supported on an exact space",
     );
     let (_, body) = round_trip(&mut client, 7, list_from(a, true)).await;
