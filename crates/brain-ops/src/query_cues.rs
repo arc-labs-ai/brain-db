@@ -10,7 +10,7 @@ use brain_planner::ExecError;
 use crate::context::OpsContext;
 use crate::embedding::{embed_query_batch_reactor_safe, embed_query_reactor_safe};
 use crate::error::OpError;
-use crate::handlers::embed_credential::caller_embedder_for_reactor_safe;
+use crate::handlers::embed_credential::{caller_embedder_for, EmbedUse};
 
 /// A request's text cues after embedding them under its wall budget.
 pub enum CuePreparation {
@@ -42,8 +42,8 @@ pub async fn prepare_query_cues(
     let started = Instant::now();
     let embedded = glommio::timer::timeout(wall_budget, async {
         let prepared = async {
-            let embedder = match caller_embedder_for_reactor_safe(ctx).await {
-                // The operator can serve reads when the tenant has no credential.
+            let embedder = match caller_embedder_for(ctx, EmbedUse::Write).await {
+                // The operator can serve cues when the tenant has no credential.
                 Err(OpError::LlmCredentialMissing { namespace, .. }) => ctx.cue_cache.scoped(
                     &namespace,
                     ctx.executor.caller_space.into(),

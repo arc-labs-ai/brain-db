@@ -1037,7 +1037,9 @@ mod tests {
                 .executor
                 .with_caller_namespace(brain_core::NamespaceId::from(4_000_000));
             assert!(matches!(
-                crate::handlers::embed_credential::caller_embedder_for_reactor_safe(&ctx).await,
+                crate::handlers::embed_credential::caller_embedder_for(
+                    &ctx, crate::handlers::embed_credential::EmbedUse::Write
+                ).await,
                 Err(OpError::NamespaceStorageUnavailable { detail })
                     if detail == "embedding namespace name unavailable"
             ));

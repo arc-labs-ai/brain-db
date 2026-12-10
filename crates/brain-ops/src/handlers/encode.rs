@@ -111,10 +111,11 @@ impl ValidatedNativeEncode {
                 .spawn_blocking(move || require_llm_for_encode(resolver.as_ref(), &namespace))
                 .await?;
         }
-        let dispatcher = crate::handlers::embed_credential::embedder_for_reactor_safe(
+        let dispatcher = crate::handlers::embed_credential::embedder_for(
             ctx,
             &self.namespace_name,
             self.space.into(),
+            crate::handlers::embed_credential::EmbedUse::Write,
         )
         .await?;
         self.prepare(namespace, identity, dispatcher)
