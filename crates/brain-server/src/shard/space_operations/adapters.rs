@@ -3,12 +3,12 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use brain_core::{MemoryId, SubjectId};
+use brain_core::{MemoryId, NamespaceId, SpaceId, SubjectId};
 use brain_metadata::entity::FuzzyVerdict;
 use brain_metadata::{DerivationSettlement, QualifiedName};
 use brain_workers::workers::{
     DerivationMemberOutcome, PortFuture, SpaceDerivationInput, SpaceDerivationPort,
-    SpaceDerivationTarget, SpaceVocabulary,
+    SpaceDerivationPortError, SpaceDerivationTarget, SpaceVocabulary,
 };
 
 use super::SpaceOperations;
@@ -25,8 +25,12 @@ impl SpaceDerivationAdapter {
 }
 
 impl SpaceDerivationPort for SpaceDerivationAdapter {
-    fn pending_spaces(&self, limit: NonZeroUsize) -> PortFuture<'_, Vec<SpaceDerivationTarget>> {
-        Box::pin(Arc::clone(&self.owner).derivation_targets(limit))
+    fn pending_spaces<'a>(
+        &'a self,
+        limit: NonZeroUsize,
+        cursor: &'a mut Option<(NamespaceId, Option<SpaceId>)>,
+    ) -> PortFuture<'a, Vec<SpaceDerivationTarget>> {
+        Box::pin(Arc::clone(&self.owner).derivation_targets(limit, cursor))
     }
 
     /// Reads the target's queued memories from its generation; a drained
@@ -37,6 +41,22 @@ impl SpaceDerivationPort for SpaceDerivationAdapter {
         limit: NonZeroUsize,
     ) -> PortFuture<'_, Vec<SpaceDerivationInput>> {
         Box::pin(Arc::clone(&self.owner).derivation_inputs(target, limit))
+    }
+
+    fn load_tracked(
+        &self,
+        target: SpaceDerivationTarget,
+        ids: Vec<MemoryId>,
+    ) -> PortFuture<'_, Vec<SpaceDerivationInput>> {
+        if ids.len() > SpaceDerivationInput::MAX_TRACKED_IDS {
+            return Box::pin(async {
+                Err(SpaceDerivationPortError::Refused(format!(
+                    "a tracked derivation read holds at most {} memory IDs",
+                    SpaceDerivationInput::MAX_TRACKED_IDS
+                )))
+            });
+        }
+        Box::pin(Arc::clone(&self.owner).derivation_tracked_inputs(target, ids))
     }
 
     /// Reads the target's labels, kinds and schema from its published

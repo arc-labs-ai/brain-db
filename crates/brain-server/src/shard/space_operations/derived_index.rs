@@ -14,11 +14,12 @@ use brain_metadata::{
 };
 use brain_ops::writer::WalSinkError;
 use brain_ops::OpError;
-use brain_planner::executor::WarmVector;
+use brain_planner::executor::{PlannedSpaceLinks, WarmVector};
 use brain_storage::layout::SpacePaths;
 use brain_storage::wal::payload::{SpaceEntityVectorsPayload, SpaceLinkPayload};
 use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
+use brain_workers::workers::space_link::LinkCommit;
 use brain_workers::workers::{SpaceDerivationPortError, SpaceDerivationTarget};
 
 use super::errors::{port_error, unavailable};
@@ -28,7 +29,7 @@ use super::{now_unix_nanos, SpaceOperations};
 
 /// A link batch planned against a published read of its generation.
 pub struct LinkWrite {
-    batch: SpaceLinkBatch,
+    planned: PlannedSpaceLinks,
 }
 
 /// A checked link batch waiting for its WAL record's disposition.
@@ -50,25 +51,38 @@ pub struct PendingEntityVectors {
 }
 
 impl SpaceOperations {
-    /// Commit a planned link batch to the target's generation as one WAL
-    /// record, a background write of the space.
-    ///
-    /// The batch is checked against the generation as the writer sees it,
-    /// then appended and applied; apply re-checks every edge, so a plan that
-    /// went stale writes only what still holds. The answer settles each
-    /// source in record order. A batch already applied answers its recorded
-    /// receipt with no settlement and no record; the same batch id with
-    /// other content is refused. A batch naming another generation is
-    /// refused.
+    /// Commit a proposal whose memory revision is current on the write lane.
+    /// A stale revision asks for a fresh proposal before any WAL record is staged.
+    pub async fn commit_link_proposal(
+        self: Arc<Self>,
+        target: SpaceDerivationTarget,
+        planned: PlannedSpaceLinks,
+    ) -> Result<LinkCommit<SpaceLinkApplied>, SpaceDerivationPortError> {
+        let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
+        self.submit(key, LinkWrite { planned }, JobClass::Background, None)
+            .await
+            .map_err(port_error)
+    }
+
+    /// Submit a synthetic batch from an owner fixture through the guarded lane.
+    #[cfg(test)]
     pub async fn commit_links(
         self: Arc<Self>,
         target: SpaceDerivationTarget,
         batch: SpaceLinkBatch,
     ) -> Result<SpaceLinkApplied, SpaceDerivationPortError> {
         let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
-        self.submit(key, LinkWrite { batch }, JobClass::Background, None)
-            .await
-            .map_err(port_error)
+        let published = self.published(key, None).await.map_err(port_error)?;
+        let revision = published
+            .vectors()
+            .memory_revision()
+            .expect("fixture transition");
+        let planned = PlannedSpaceLinks::new(batch, revision);
+        drop(published);
+        match self.commit_link_proposal(target, planned).await? {
+            LinkCommit::Committed(applied) => Ok(applied),
+            LinkCommit::Retry => panic!("synthetic batch invalidated in fixture"),
+        }
     }
 
     /// Commit queued entities' vectors to the target's generation as one WAL
@@ -101,26 +115,29 @@ impl LinkWrite {
     /// rolled back, and yield its WAL record. A batch already applied is
     /// answered without one. A batch that can queue memories for
     /// consolidation marks the space's `Consolidation` hint first.
-    pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<SpaceLinkApplied, PendingLinks> {
+    pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<LinkCommit<SpaceLinkApplied>, PendingLinks> {
         self.try_stage(ctx).into()
     }
 
     fn try_stage(
         self,
         ctx: &mut LaneCtx<'_>,
-    ) -> Result<Stage<SpaceLinkApplied, PendingLinks>, StageError> {
-        let Self { batch } = self;
+    ) -> Result<Stage<LinkCommit<SpaceLinkApplied>, PendingLinks>, StageError> {
+        let (batch, revision) = self.planned.into_parts();
         if batch.identity() != ctx.identity() || batch.namespace() != ctx.namespace() {
             return Err(OpError::InvalidRequest(
                 "a link batch names another generation than its space's".into(),
             )
             .into());
         }
+        if !ctx.vectors().memory_revision_is_current(&revision) {
+            return Ok(Stage::Answer(Ok(LinkCommit::Retry)));
+        }
         let checked = ctx.records().check_usage(unavailable, |txn| {
             check_space_link(txn, &batch).map_err(link_error)
         })?;
         if matches!(checked.outcome(), SpaceLinkOutcome::ExactRepeat(_)) {
-            return Ok(Stage::Answer(Ok(checked)));
+            return Ok(Stage::Answer(Ok(LinkCommit::Committed(checked))));
         }
         let payload = SpaceLinkPayload::new(
             batch.identity(),
@@ -147,7 +164,7 @@ impl PendingLinks {
         self,
         ctx: &LaneCtx<'_>,
         outcome: Result<Lsn, WalSinkError>,
-    ) -> (Effect, Result<SpaceLinkApplied, OpError>) {
+    ) -> (Effect, Result<LinkCommit<SpaceLinkApplied>, OpError>) {
         let request_id = batch_request_id(self.batch.batch());
         let lsn = match outcome {
             Ok(lsn) => lsn,
@@ -164,7 +181,7 @@ impl PendingLinks {
                     lsn,
                     lexical: Vec::new(),
                 },
-                Ok(applied),
+                Ok(LinkCommit::Committed(applied)),
             ),
             Err(error) => {
                 tracing::error!(wal_lsn = lsn.raw(), error = %error, "synced space link needs replay reconciliation");

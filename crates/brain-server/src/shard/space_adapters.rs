@@ -10,12 +10,14 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use brain_core::MemoryId;
-use brain_metadata::{SpaceLinkApplied, SpaceLinkBatch, SpaceLinkPolicy};
+use brain_metadata::{SpaceLinkApplied, SpaceLinkPolicy};
 use brain_ops::{NativeSpaceRead, OpError, OpsContext, RequestCaller};
+use brain_planner::executor::PlannedSpaceLinks;
 use brain_protocol::envelope::response::ResponseBody;
 use brain_workers::workers::space_entity_index::{
     EntityEmbedLoad, EntityVector, SpaceEntityIndexPort,
 };
+use brain_workers::workers::space_link::LinkCommit;
 use brain_workers::workers::{PortFuture, SpaceDerivationPortError, SpaceDerivationTarget};
 use brain_workers::{LinkSettled, SpaceLinkPort, SpaceLinkProposal};
 
@@ -60,17 +62,29 @@ impl SpaceLinkPort for SpaceLinkAdapter {
         Box::pin(Arc::clone(&self.owner).propose_links(target, sources.to_vec(), self.policy))
     }
 
-    /// Commits the batch as one record on the target's write lane and answers
-    /// one settlement per source, in record order.
+    /// Commits a current proposal and answers one settlement per source in record order.
+    /// A stale proposal receives a retry.
     fn commit(
         &self,
         target: SpaceDerivationTarget,
-        batch: SpaceLinkBatch,
-    ) -> PortFuture<'_, Vec<LinkSettled>> {
+        planned: PlannedSpaceLinks,
+    ) -> PortFuture<'_, LinkCommit<Vec<LinkSettled>>> {
         Box::pin(async move {
-            let sources: Vec<MemoryId> = batch.sources().iter().map(|s| s.source()).collect();
-            let applied = Arc::clone(&self.owner).commit_links(target, batch).await?;
-            settled_in_record_order(&sources, &applied)
+            let sources: Vec<MemoryId> = planned
+                .batch()
+                .sources()
+                .iter()
+                .map(|source| source.source())
+                .collect();
+            match Arc::clone(&self.owner)
+                .commit_link_proposal(target, planned)
+                .await?
+            {
+                LinkCommit::Committed(applied) => {
+                    settled_in_record_order(&sources, &applied).map(LinkCommit::Committed)
+                }
+                LinkCommit::Retry => Ok(LinkCommit::Retry),
+            }
         })
     }
 
@@ -194,7 +208,9 @@ pub async fn read_space(
 #[cfg(test)]
 mod tests {
     use brain_core::{NamespaceId, SpaceId};
-    use brain_metadata::{apply_space_link_in_txn, link_queue_enqueue, MetadataDb, SourceLinks};
+    use brain_metadata::{
+        apply_space_link_in_txn, link_queue_enqueue, MetadataDb, SourceLinks, SpaceLinkBatch,
+    };
     use brain_storage::wal::Lsn;
     use brain_storage::{NamespaceUuid, SpaceIdentity};
 

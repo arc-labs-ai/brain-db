@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use brain_core::{MemoryId, NamespaceId, RequestId, SessionId, SpaceId, TxnId};
+use brain_core::{NamespaceId, RequestId, SessionId, SpaceId, TxnId};
 use brain_metadata::legal_hold::legal_holds_in_space_in_write;
 use brain_metadata::{select_session_forget, RowScope};
 use brain_ops::index::text_indexer::LexicalChange;
@@ -64,12 +64,9 @@ impl SessionForgetBatch {
     }
 }
 
-/// A staged session FORGET: its one-member transaction, the memories it
-/// lists and the batch it answers once applied.
+/// A staged session FORGET: its one-member transaction and batch answer.
 pub struct PendingSessionForget {
     transaction: PendingTransaction,
-    memories: Vec<MemoryId>,
-    hard: bool,
     answer: SessionForgetBatch,
 }
 
@@ -146,13 +143,17 @@ impl SessionForgetWrite {
         let answer = SessionForgetBatch {
             forgotten: u16::try_from(memories.len()).map_err(unavailable)?,
         };
+        let lexical = memories
+            .iter()
+            .map(|&id| LexicalChange::MemoryForgotten { id, space, hard })
+            .collect();
         let now = now_unix_nanos()?;
         let member = SpaceTransactionOperation::forget_session(
             namespace,
             space,
             self.session,
             self.mode,
-            memories.clone(),
+            memories,
             RequestId(Uuid::now_v7()),
             request_hash(namespace, space, &self),
             now,
@@ -168,9 +169,7 @@ impl SessionForgetWrite {
         Ok(Stage::Append {
             record: transaction.wal_record(),
             pending: PendingSessionForget {
-                transaction: PendingTransaction::admin(transaction),
-                memories,
-                hard,
+                transaction: PendingTransaction::admin_with_lexical(transaction, lexical),
                 answer,
             },
         })
@@ -178,32 +177,24 @@ impl SessionForgetWrite {
 }
 
 impl PendingSessionForget {
-    /// Apply the batch at its synced LSN, then remove each forgotten memory
-    /// from the keyword indexes.
+    /// Whether the staged transaction retires any memory.
+    pub fn retires_memories(&self) -> bool {
+        self.transaction.retires_memories()
+    }
+
+    /// Apply the batch at its synced LSN and return its lexical removals.
     pub fn finish(
         self,
         ctx: &LaneCtx<'_>,
         outcome: Result<Lsn, WalSinkError>,
     ) -> (Effect, Result<SessionForgetBatch, OpError>) {
-        let (mut effect, settled) = self.transaction.finish(ctx, outcome);
+        let (effect, settled) = self.transaction.finish(ctx, outcome);
         let answer = settled.and_then(|settled| match settled {
             SettledTransaction::Admin => Ok(self.answer),
             SettledTransaction::Scoped(_) | SettledTransaction::Single(_) => Err(
                 OpError::Internal("session FORGET settled as a client operation".into()),
             ),
         });
-        if let Effect::Applied { lexical, .. } = &mut effect {
-            let space = ctx.identity().space();
-            lexical.extend(
-                self.memories
-                    .iter()
-                    .map(|&id| LexicalChange::MemoryForgotten {
-                        id,
-                        space,
-                        hard: self.hard,
-                    }),
-            );
-        }
         (effect, answer)
     }
 }

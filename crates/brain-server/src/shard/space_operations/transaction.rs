@@ -391,14 +391,29 @@ impl SingleWrite {
 impl PendingTransaction {
     /// An operator write's one-member transaction, answered by its staging.
     pub fn admin(payload: SpaceTransactionPayload) -> Self {
+        Self::admin_with_lexical(payload, Vec::new())
+    }
+
+    /// An operator transaction with the lexical changes it publishes on apply.
+    pub fn admin_with_lexical(
+        payload: SpaceTransactionPayload,
+        lexical: Vec<LexicalChange>,
+    ) -> Self {
         let transaction_id = *payload.transaction_id().0.as_bytes();
         Self {
             keys: None,
             payload,
             transaction_id,
             settlement: TransactionSettlement::Admin,
-            lexical: Vec::new(),
+            lexical,
         }
+    }
+
+    /// Whether the staged transaction retires any memory.
+    pub fn retires_memories(&self) -> bool {
+        self.lexical
+            .iter()
+            .any(|change| matches!(change, LexicalChange::MemoryForgotten { .. }))
     }
 
     /// Apply the transaction at its synced LSN and settle it. An unresolved

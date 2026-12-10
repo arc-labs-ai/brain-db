@@ -29,6 +29,7 @@ use brain_storage::layout::SpacePaths;
 use brain_storage::wal::{Lsn, WalRecord};
 use brain_storage::{SpaceGenerationPaths, SpaceIdentity};
 use brain_workers::workers::space_consolidation::ConsolidationApplied;
+use brain_workers::workers::space_link::LinkCommit;
 use brain_workers::workers::SpaceDerivationTarget;
 
 use super::admin::{PendingRequeue, PendingRestore, RequeueWrite, RestoreWrite};
@@ -113,7 +114,7 @@ pub enum SlotWrite {
     /// One batch of a SESSION_DELETE: a session FORGET of up to 1000 memories.
     SessionForget(SessionForgetWrite, LaneReply<SessionForgetBatch>),
     /// A planned link batch: one record of similarity and temporal edges.
-    Links(LinkWrite, LaneReply<SpaceLinkApplied>),
+    Links(LinkWrite, LaneReply<LinkCommit<SpaceLinkApplied>>),
     /// A batch of entity vectors: one record of sealed vectors.
     EntityVectors(EntityVectorsWrite, LaneReply<SpaceEntityVectorsApplied>),
     /// One consolidation step: one record of at most one consolidated memory
@@ -234,7 +235,7 @@ impl SlotJob for SessionForgetWrite {
 }
 
 impl SlotJob for LinkWrite {
-    type Output = SpaceLinkApplied;
+    type Output = LinkCommit<SpaceLinkApplied>;
 
     fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
         SlotWrite::Links(self, reply)
@@ -600,8 +601,8 @@ enum Reply {
         Result<SessionForgetBatch, OpError>,
     ),
     Links(
-        LaneReply<SpaceLinkApplied>,
-        Result<SpaceLinkApplied, OpError>,
+        LaneReply<LinkCommit<SpaceLinkApplied>>,
+        Result<LinkCommit<SpaceLinkApplied>, OpError>,
     ),
     EntityVectors(
         LaneReply<SpaceEntityVectorsApplied>,
@@ -667,12 +668,34 @@ pub enum PendingWrite {
     SubjectErase(Box<PendingSubjectErase>, LaneReply<SpaceSubjectErasure>),
     Requeue(Box<PendingRequeue>, LaneReply<SpaceRequeueOutcome>),
     SessionForget(Box<PendingSessionForget>, LaneReply<SessionForgetBatch>),
-    Links(Box<PendingLinks>, LaneReply<SpaceLinkApplied>),
+    Links(Box<PendingLinks>, LaneReply<LinkCommit<SpaceLinkApplied>>),
     EntityVectors(
         Box<PendingEntityVectors>,
         LaneReply<SpaceEntityVectorsApplied>,
     ),
     Consolidation(Box<PendingConsolidation>, LaneReply<ConsolidationApplied>),
+}
+
+enum MemoryTransition {
+    Retire,
+    Invalidate,
+}
+
+impl PendingWrite {
+    fn memory_transition(&self) -> Option<MemoryTransition> {
+        match self {
+            Self::Restore(..) | Self::SubjectErase(..) => Some(MemoryTransition::Invalidate),
+            Self::Transaction(pending, _) | Self::Single(pending, _)
+                if pending.retires_memories() =>
+            {
+                Some(MemoryTransition::Retire)
+            }
+            Self::SessionForget(pending, _) if pending.retires_memories() => {
+                Some(MemoryTransition::Retire)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// A finished write: its effect on the space and its caller's answer.
@@ -801,6 +824,10 @@ pub fn finish(
     pending: PendingWrite,
     outcome: Result<Lsn, WalSinkError>,
 ) -> Finished {
+    let memory_change = pending
+        .memory_transition()
+        .filter(|_| outcome.is_ok())
+        .map(|transition| (ctx.vectors().begin_memory_change(), transition));
     let finished = match pending {
         PendingWrite::Encode(pending, reply) => {
             let (effect, result) = pending.finish(ctx, outcome);
@@ -927,21 +954,14 @@ pub fn finish(
             }
         }
     };
-    if let Effect::Applied { lexical, .. } = &finished.effect {
-        for change in lexical {
-            if let LexicalChange::MemoryForgotten { id, .. } = change {
-                if let Err(error) = ctx
-                    .vectors()
-                    .forget_committed_memories(ctx.identity(), std::slice::from_ref(id))
-                {
-                    tracing::warn!(
-                        %error,
-                        memory_id = %format_args!("{:032x}", id.raw()),
-                        "committed memory vector removal failed"
-                    );
-                }
-            }
-        }
+    if let (Some((change, transition)), Effect::Applied { lexical, .. }) =
+        (memory_change, &finished.effect)
+    {
+        let retired = lexical.iter().filter_map(|change| match change {
+            LexicalChange::MemoryForgotten { id, .. } => Some(*id),
+            _ => None,
+        });
+        change.finish(retired, matches!(transition, MemoryTransition::Invalidate));
     }
     finished
 }

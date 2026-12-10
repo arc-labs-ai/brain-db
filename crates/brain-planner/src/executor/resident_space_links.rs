@@ -1,10 +1,9 @@
 //! Planning of a space generation's derived memory links: similarity
 //! (`SimilarTo`) and temporal succession (`FollowedBy`).
 //!
-//! Planning reads one snapshot and the generation's warm memory index and
-//! takes no lock beyond the index's own. The plan may be stale by the time it
-//! is applied; apply re-checks every edge against the generation state, so a
-//! plan only proposes. Only memories of the same subject are ever linked.
+//! Planning checks the revision of its snapshot against the resident memory
+//! index. Apply rechecks edges against generation state. Only memories of
+//! the same subject are ever linked.
 
 use brain_core::{MemoryId, VECTOR_DIM};
 use brain_metadata::tables::memory::{
@@ -18,8 +17,8 @@ use brain_metadata::{
 use redb::ReadableTable;
 
 use super::resident_space_vectors::{
-    subject_partition, with_vector_snapshot, ResidentSpaceVectors, SpaceVectorSnapshot,
-    SpaceVectorsError, WarmStep, WarmVector,
+    subject_partition, with_vector_snapshot, MemoryRevision, ResidentSpaceVectors,
+    SpaceVectorSnapshot, SpaceVectorsError, WarmStep, WarmVector,
 };
 use super::ResidentSpaceRead;
 
@@ -34,10 +33,31 @@ const SIMILAR_QUERIES: usize = 3;
 #[derive(Clone, Debug, PartialEq)]
 pub enum SpaceLinkPlan {
     /// The memory index warmed `rows` more rows and nothing was planned; the
-    /// same sources are planned again.
+    /// same sources are planned again. A superseded snapshot returns zero rows.
     Warming { rows: u32 },
     /// The batch to commit.
-    Planned(SpaceLinkBatch),
+    Planned(PlannedSpaceLinks),
+}
+
+/// One batch and the resident memory revision that its snapshot observed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlannedSpaceLinks {
+    batch: SpaceLinkBatch,
+    revision: MemoryRevision,
+}
+
+impl PlannedSpaceLinks {
+    pub fn new(batch: SpaceLinkBatch, revision: MemoryRevision) -> Self {
+        Self { batch, revision }
+    }
+
+    pub fn batch(&self) -> &SpaceLinkBatch {
+        &self.batch
+    }
+
+    pub fn into_parts(self) -> (SpaceLinkBatch, MemoryRevision) {
+        (self.batch, self.revision)
+    }
 }
 
 /// One queued source as the planning snapshot holds it.
@@ -65,6 +85,7 @@ struct Source {
 pub fn plan_space_links(
     snapshot: &mut SpaceVectorSnapshot<'_, '_, '_>,
     vectors: &ResidentSpaceVectors,
+    revision: &MemoryRevision,
     policy: &SpaceLinkPolicy,
     sources: &[MemoryId],
     batch: [u8; 16],
@@ -73,9 +94,35 @@ pub fn plan_space_links(
     if vectors.identity() != snapshot.identity() {
         return Err(SpaceVectorsError::ForeignGeneration);
     }
+    let result = plan_at_revision(
+        snapshot,
+        vectors,
+        revision,
+        policy,
+        sources,
+        batch,
+        derived_at_unix_nanos,
+    );
+    if !vectors.memory_revision_is_current(revision)
+        || matches!(&result, Err(SpaceVectorsError::MemoryRevisionChanged))
+    {
+        return Ok(SpaceLinkPlan::Warming { rows: 0 });
+    }
+    result
+}
+
+fn plan_at_revision(
+    snapshot: &mut SpaceVectorSnapshot<'_, '_, '_>,
+    vectors: &ResidentSpaceVectors,
+    revision: &MemoryRevision,
+    policy: &SpaceLinkPolicy,
+    sources: &[MemoryId],
+    batch: [u8; 16],
+    derived_at_unix_nanos: u64,
+) -> Result<SpaceLinkPlan, SpaceVectorsError> {
     let warm = match policy.auto() {
         None => WarmStep::Warm,
-        Some(_) => match vectors.warm_memories(snapshot)? {
+        Some(_) => match vectors.warm_memories(snapshot, revision)? {
             WarmStep::Warming { rows } => return Ok(SpaceLinkPlan::Warming { rows }),
             step => step,
         },
@@ -110,7 +157,7 @@ pub fn plan_space_links(
                     .map(|v| WarmVector::new(s.id, s.row.subject(), s.row.embedding_model_fp, v))
             })
             .collect();
-        over_capacity = !vectors.admit_memories(snapshot, &admitted)?;
+        over_capacity = !vectors.admit_memories(snapshot, revision, &admitted)?;
     }
 
     for (at, source) in &live {
@@ -120,7 +167,7 @@ pub fn plan_space_links(
                 LinkStageOutcome::Failed(LinkFailure::SpaceTooLarge),
                 Vec::new(),
             ),
-            Some(auto) => similar_links(snapshot, vectors, auto, source)?,
+            Some(auto) => similar_links(snapshot, vectors, revision, auto, source)?,
         };
         let (temporal, followed) = match policy.temporal() {
             None => (LinkStageOutcome::Empty, None),
@@ -139,13 +186,17 @@ pub fn plan_space_links(
         .zip(planned)
         .map(|(id, links)| links.map_or_else(|| SourceLinks::empty(*id), Ok))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(SpaceLinkPlan::Planned(SpaceLinkBatch::new(
+    let batch = SpaceLinkBatch::new(
         snapshot.identity(),
         snapshot.scope().namespace(),
         batch,
         derived_at_unix_nanos,
         sources,
-    )?))
+    )?;
+    Ok(SpaceLinkPlan::Planned(PlannedSpaceLinks::new(
+        batch,
+        revision.clone(),
+    )))
 }
 
 /// [`plan_space_links`] over one snapshot of `read`'s generation opened with
@@ -162,10 +213,17 @@ pub fn propose_space_links(
     batch: [u8; 16],
     derived_at_unix_nanos: u64,
 ) -> Result<SpaceLinkPlan, SpaceVectorsError> {
+    if vectors.identity() != read.identity() {
+        return Err(SpaceVectorsError::ForeignGeneration);
+    }
+    let Some(revision) = vectors.memory_revision() else {
+        return Ok(SpaceLinkPlan::Warming { rows: 0 });
+    };
     with_vector_snapshot(read, keys, |snapshot| {
         plan_space_links(
             snapshot,
             vectors,
+            &revision,
             policy,
             sources,
             batch,
@@ -180,6 +238,7 @@ pub fn propose_space_links(
 fn similar_links(
     snapshot: &SpaceVectorSnapshot<'_, '_, '_>,
     vectors: &ResidentSpaceVectors,
+    revision: &MemoryRevision,
     policy: &AutoEdgePolicy,
     source: &Source,
 ) -> Result<(LinkStageOutcome, Vec<SimilarLink>), SpaceVectorsError> {
@@ -219,7 +278,7 @@ fn similar_links(
             break;
         }
         retired_total += retired.len();
-        vectors.forget_memories(snapshot, &retired)?;
+        vectors.forget_memories(snapshot, revision, &retired)?;
     }
     let outcome = if links.is_empty() {
         LinkStageOutcome::Empty
@@ -335,6 +394,24 @@ mod tests {
         SpaceLinkPolicy::new(Some(auto(4, 0.8)), Some(temporal(1800, 0.4, false)))
     }
 
+    #[test]
+    fn warm_index_revision_rejects_a_stale_temporal_plan() {
+        let g = Generation::new(1);
+        g.add(&[Memory::new(1, axis(0))]);
+        let v = vectors(&g);
+        let policy = SpaceLinkPolicy::new(None, Some(temporal(1800, 0.0, false)));
+        let revision = v.memory_revision().unwrap();
+
+        let result = g.snapshot(|snapshot| {
+            let change = v.begin_memory_change();
+            g.forget(1);
+            change.finish(std::iter::once(id(1)), false);
+            plan_space_links(snapshot, &v, &revision, &policy, &[id(1)], BATCH, AT)
+        });
+
+        assert_eq!(result.unwrap(), SpaceLinkPlan::Warming { rows: 0 });
+    }
+
     /// Plan until the index is warm; panics if warming never ends.
     fn plan(
         g: &Generation,
@@ -343,11 +420,12 @@ mod tests {
         sources: &[MemoryId],
     ) -> SpaceLinkBatch {
         for _ in 0..16 {
+            let revision = v.memory_revision().unwrap();
             match g
-                .snapshot(|s| plan_space_links(s, v, policy, sources, BATCH, AT))
+                .snapshot(|s| plan_space_links(s, v, &revision, policy, sources, BATCH, AT))
                 .unwrap()
             {
-                SpaceLinkPlan::Planned(batch) => return batch,
+                SpaceLinkPlan::Planned(planned) => return planned.into_parts().0,
                 SpaceLinkPlan::Warming { .. } => {}
             }
         }
@@ -372,7 +450,8 @@ mod tests {
         g.add(&[Memory::new(1, axis(5))]);
         let v = vectors(&g);
         // Both sources are committed after the index warmed.
-        g.snapshot(|s| v.warm_memories(s)).unwrap();
+        let revision = v.memory_revision().unwrap();
+        g.snapshot(|s| v.warm_memories(s, &revision)).unwrap();
         g.add(&[Memory::new(2, axis(0)), Memory::new(3, toward(0, 1, 0.95))]);
         let batch = plan(&g, &v, &both(), &[id(2), id(3)]);
         assert_eq!(batch.identity(), g.identity);
@@ -465,12 +544,14 @@ mod tests {
         let memories: Vec<_> = (1..=count).map(|s| Memory::new(s, random(s))).collect();
         g.add(&memories);
         let v = vectors(&g);
+        let revision = v.memory_revision().unwrap();
         let first = g
-            .snapshot(|s| plan_space_links(s, &v, &both(), &[id(1)], BATCH, AT))
+            .snapshot(|s| plan_space_links(s, &v, &revision, &both(), &[id(1)], BATCH, AT))
             .unwrap();
         assert_eq!(first, SpaceLinkPlan::Warming { rows: 512 });
+        let revision = v.memory_revision().unwrap();
         let second = g
-            .snapshot(|s| plan_space_links(s, &v, &both(), &[id(1)], BATCH, AT))
+            .snapshot(|s| plan_space_links(s, &v, &revision, &both(), &[id(1)], BATCH, AT))
             .unwrap();
         assert!(matches!(second, SpaceLinkPlan::Planned(_)), "{second:?}");
     }
@@ -587,10 +668,13 @@ mod tests {
         g.add(&[Memory::new(1, axis(0))]);
         sibling.add(&[Memory::new(1, axis(0)), Memory::new(2, axis(0))]);
         let v = vectors(&g);
-        let refused = sibling.snapshot(|s| plan_space_links(s, &v, &both(), &[id(2)], BATCH, AT));
+        let revision = v.memory_revision().unwrap();
+        let refused =
+            sibling.snapshot(|s| plan_space_links(s, &v, &revision, &both(), &[id(2)], BATCH, AT));
         assert!(matches!(refused, Err(SpaceVectorsError::ForeignGeneration)));
+        let revision = v.memory_revision().unwrap();
         let refused = g.snapshot_as(sibling.identity, &keys(), |s| {
-            plan_space_links(s, &v, &both(), &[id(1)], BATCH, AT)
+            plan_space_links(s, &v, &revision, &both(), &[id(1)], BATCH, AT)
         });
         assert!(matches!(refused, Err(SpaceVectorsError::ForeignGeneration)));
         let batch = plan(&g, &v, &both(), &[id(1)]);

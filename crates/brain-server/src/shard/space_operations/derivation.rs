@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use brain_core::{
     EntityId, EntityTypeId, ExtractorId, MemoryId, MemoryKind, NamespaceId, RelationId, RequestId,
-    SessionId, StatementId, StatementKind, SubjectId,
+    SessionId, SpaceId, StatementId, StatementKind, SubjectId,
 };
 use brain_metadata::entity::FuzzyVerdict;
+use brain_metadata::tables::extraction_queue::EXTRACTION_QUEUE_TABLE;
 use brain_metadata::{
     extraction_entity_verdicts, read_space_derivation_receipt, DerivationOrigin,
     DerivationSettlement, DerivedEntity, DerivedGraph, DerivedNode, DerivedRelation, EntityKeys,
@@ -40,6 +41,8 @@ use brain_workers::workers::{
     DerivationMemberOutcome, SpaceDerivationCommitted, SpaceDerivationInput,
     SpaceDerivationPortError, SpaceDerivationTarget, SpaceVocabulary,
 };
+
+use redb::ReadableTable;
 
 use super::custody::CustodyError;
 use super::errors::{
@@ -200,12 +203,97 @@ impl SpaceOperations {
         self.submit(key, write, JobClass::Foreground, None).await
     }
 
-    /// The spaces with memories awaiting derivation, resident spaces first.
+    /// List up to `limit` cached hints, resident spaces first, plus one distinct durable hint.
     pub async fn derivation_targets(
         self: Arc<Self>,
         limit: NonZeroUsize,
+        cursor: &mut Option<(NamespaceId, Option<SpaceId>)>,
     ) -> Result<Vec<SpaceDerivationTarget>, SpaceDerivationPortError> {
-        self.hinted_targets(SpaceWork::Derivation, limit).await
+        if !self.hints.list(SpaceWork::Derivation).loaded() {
+            let operations = Arc::clone(&self);
+            let span = tracing::Span::current();
+            glommio::executor()
+                .spawn_blocking(move || {
+                    span.in_scope(|| {
+                        operations
+                            .hints
+                            .load(&operations.stores, SpaceWork::Derivation)
+                    })
+                })
+                .await
+                .map_err(port_error)?;
+        }
+        let marked = self.hints.list(SpaceWork::Derivation);
+        let (resident, cold): (Vec<_>, Vec<_>) = marked
+            .spaces()
+            .iter()
+            .copied()
+            .partition(|&key| self.registry.resident(key).is_some());
+
+        let mut next = *cursor;
+        let span = tracing::Span::current();
+        let (next, result) = glommio::executor()
+            .spawn_blocking(move || {
+                let result = span.in_scope(|| self.derivation_hint_page(&mut next));
+                (next, result)
+            })
+            .await;
+        *cursor = next;
+        let mut listed: Vec<_> = resident.into_iter().chain(cold).take(limit.get()).collect();
+        if let Some(key) = result?.filter(|key| !listed.contains(key)) {
+            listed.push(key);
+        }
+        Ok(listed
+            .into_iter()
+            .map(|key| SpaceDerivationTarget::new(key.namespace(), key.space()))
+            .collect())
+    }
+
+    fn derivation_hint_page(
+        &self,
+        cursor: &mut Option<(NamespaceId, Option<SpaceId>)>,
+    ) -> Result<Option<SlotKey>, SpaceDerivationPortError> {
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        let catalog = self.stores.catalog();
+        let namespaces = catalog.snapshot();
+        let selected = match *cursor {
+            Some((namespace, Some(after))) if namespaces.contains_key(&namespace) => {
+                Some((namespace, Some(after)))
+            }
+            previous => {
+                let lower = previous.map_or(NamespaceId::SYSTEM, |(namespace, _)| namespace);
+                namespaces
+                    .range((Excluded(lower), Unbounded))
+                    .next()
+                    .map(|(&namespace, _)| (namespace, None))
+            }
+        };
+        let Some((namespace, after)) = selected else {
+            *cursor = None;
+            return Ok(None);
+        };
+
+        *cursor = Some((namespace, None));
+        if !catalog
+            .lookup(namespace)
+            .is_some_and(|paths| paths.metadata_db().is_file())
+        {
+            return Ok(None);
+        }
+        let control = self.stores.get(namespace).map_err(port_unavailable)?;
+        let txn = control.read_txn().map_err(port_unavailable)?;
+        let row = brain_metadata::work_pending_list(&txn, None, after, 1)
+            .map_err(port_unavailable)?
+            .pop();
+        let Some((space, hint)) = row else {
+            return Ok(None);
+        };
+        *cursor = Some((namespace, Some(space)));
+        if !hint.is_pending(SpaceWork::Derivation) {
+            return Ok(None);
+        }
+        SlotKey::new(namespace, space).map(Some).map_err(port_error)
     }
 
     /// At most `limit` queued memories of the target's generation, with their
@@ -226,8 +314,17 @@ impl SpaceOperations {
             Err(error) => return Err(self.port_refusal(target, error).await),
         };
         let operations = Arc::clone(&self);
+        let span = tracing::Span::current();
         let inputs = glommio::executor()
-            .spawn_blocking(move || operations.load_inputs(&read, target, limit))
+            .spawn_blocking(move || {
+                span.in_scope(|| {
+                    let queued = read
+                        .records()
+                        .derivation_queue(limit.get())
+                        .map_err(port_unavailable)?;
+                    operations.load_inputs(&read, target, queued)
+                })
+            })
             .await?;
         if !inputs.is_empty() {
             return Ok(inputs);
@@ -244,6 +341,51 @@ impl SpaceOperations {
             Ok(_) => Ok(Vec::new()),
             Err(error) => Err(self.port_refusal(target, error).await),
         }
+    }
+
+    /// Read only the requested memories still queued in the target generation.
+    pub async fn derivation_tracked_inputs(
+        self: Arc<Self>,
+        target: SpaceDerivationTarget,
+        ids: Vec<MemoryId>,
+    ) -> Result<Vec<SpaceDerivationInput>, SpaceDerivationPortError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let key = SlotKey::new(target.namespace(), target.space()).map_err(port_error)?;
+        let read = match self
+            .registry
+            .acquire_read(key, self.wait_until(None), None)
+            .await
+        {
+            Ok((_published, read)) => read,
+            Err(error) => return Err(self.port_refusal(target, error).await),
+        };
+        let span = tracing::Span::current();
+        glommio::executor()
+            .spawn_blocking(move || {
+                span.in_scope(|| {
+                    let queued =
+                        read.records()
+                            .with_scoped_snapshot(port_unavailable, |txn, _| {
+                                let table = match txn.open_table(EXTRACTION_QUEUE_TABLE) {
+                                    Ok(table) => table,
+                                    Err(redb::TableError::TableDoesNotExist(_)) => {
+                                        return Ok(Vec::new())
+                                    }
+                                    Err(error) => return Err(port_unavailable(error)),
+                                };
+                                queued_retry_ids(ids, |id| {
+                                    table
+                                        .get(id.to_be_bytes())
+                                        .map(|row| row.is_some())
+                                        .map_err(port_unavailable)
+                                })
+                            })?;
+                    self.load_inputs(&read, target, queued)
+                })
+            })
+            .await
     }
 
     /// What extraction in the target reads from its published generation:
@@ -369,18 +511,14 @@ impl SpaceOperations {
         SpaceDerivationPortError::SpaceGone
     }
 
-    /// Read at most `limit` queued memories of the target's generation and
-    /// decrypt their plaintext with its read keys.
+    /// Materialize queued memories of the target's generation with its read keys.
     fn load_inputs(
         &self,
         read: &super::registry::SlotRead,
         target: SpaceDerivationTarget,
-        limit: NonZeroUsize,
+        queued: Vec<MemoryId>,
     ) -> Result<Vec<SpaceDerivationInput>, SpaceDerivationPortError> {
         let records: &ResidentSpaceRead = read.records();
-        let queued = records
-            .derivation_queue(limit.get())
-            .map_err(port_unavailable)?;
         if queued.is_empty() {
             return Ok(Vec::new());
         }
@@ -1489,5 +1627,57 @@ fn derivation_request_id(origin: DerivationOrigin) -> RequestId {
             RequestId(uuid::Uuid::from_bytes(memory_id.to_be_bytes()))
         }
         DerivationOrigin::Request { request_id, .. } => request_id,
+    }
+}
+
+fn queued_retry_ids(
+    ids: Vec<MemoryId>,
+    mut contains: impl FnMut(MemoryId) -> Result<bool, SpaceDerivationPortError>,
+) -> Result<Vec<MemoryId>, SpaceDerivationPortError> {
+    let mut queued = Vec::with_capacity(ids.len());
+    for id in ids {
+        if contains(id)? {
+            queued.push(id);
+        }
+    }
+    Ok(queued)
+}
+
+#[cfg(test)]
+mod tracked_queue_tests {
+    use std::collections::BTreeSet;
+
+    use super::{queued_retry_ids, MemoryId, SpaceDerivationPortError};
+
+    #[test]
+    fn derivation_tracked_id_lookup_is_bounded() {
+        for depth in [2, 8_192] {
+            let id = |slot| MemoryId::pack(7, slot, 1);
+            let queue: BTreeSet<_> = (1..=depth).map(id).collect();
+            let requested = [id(depth), id(depth + 1), id(1)];
+            let mut calls = Vec::new();
+            let found = queued_retry_ids(requested.to_vec(), |id| {
+                calls.push(id);
+                Ok(queue.contains(&id))
+            })
+            .unwrap();
+            assert_eq!(calls, requested);
+            assert_eq!(found, [id(depth), id(1)]);
+
+            calls.clear();
+            let result = queued_retry_ids(requested.to_vec(), |id| {
+                calls.push(id);
+                if calls.len() == 2 {
+                    return Err(SpaceDerivationPortError::Unavailable(
+                        "lookup failed".into(),
+                    ));
+                }
+                Ok(queue.contains(&id))
+            });
+            assert_eq!(calls, requested[..2]);
+            assert!(
+                matches!(result, Err(SpaceDerivationPortError::Unavailable(message)) if message == "lookup failed")
+            );
+        }
     }
 }

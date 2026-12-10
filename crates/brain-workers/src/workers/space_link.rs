@@ -22,10 +22,9 @@ use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use brain_core::{MemoryId, MemoryKind, SessionId};
-use brain_metadata::{
-    LinkFailure, LinkStageOutcome, SourceSettlement, SpaceLinkBatch, MAX_LINK_SOURCES,
-};
+use brain_metadata::{LinkFailure, LinkStageOutcome, SourceSettlement, MAX_LINK_SOURCES};
 use brain_ops::EventEnvelope;
+use brain_planner::executor::PlannedSpaceLinks;
 use brain_protocol::shared::enums::{
     EventType, StageAutoEdgePayload, StageKind, StageOutcome, StagePayload,
     StageTemporalEdgePayload,
@@ -43,18 +42,27 @@ use crate::worker::Worker;
 /// Spaces listed per pass; the owner lists the resident space first.
 pub const SPACE_LINK_TARGETS_PER_CYCLE: usize = 2;
 
-/// Index-warming answers a pass accepts across all its spaces. A space that
-/// is still warming when they are spent keeps its queue for the next pass.
+/// Warming answers and commit retries a pass accepts across all its spaces.
+/// Once a space spends the remaining steps, later spaces wait for the next pass.
 pub const SPACE_LINK_WARM_STEPS_PER_CYCLE: usize = 8;
 
 /// The owner's answer to a link proposal.
 #[derive(Debug)]
 pub enum SpaceLinkProposal {
-    /// The owner warmed `rows` more rows of the space's similarity index and
-    /// planned nothing; the same sources are proposed again.
+    /// The owner warmed `rows` more rows of the similarity index or found
+    /// that its snapshot was invalidated (`rows` is then zero). The same
+    /// sources are proposed again.
     Warming { rows: u32 },
     /// Links planned for the proposed sources, ready to commit.
-    Planned(SpaceLinkBatch),
+    Planned(PlannedSpaceLinks),
+}
+
+/// The result of trying to stage one link proposal.
+#[derive(Debug)]
+pub enum LinkCommit<T> {
+    Committed(T),
+    /// The proposal's memory revision changed before staging.
+    Retry,
 }
 
 /// What one commit settled for one source: each stage's outcome and the
@@ -137,7 +145,8 @@ fn wire_outcome(outcome: LinkStageOutcome, written: u32) -> StageOutcome {
 /// - `propose` plans the links of `sources` against the space's published
 ///   state without holding its write lane.
 /// - `commit` appends and applies the batch as one record and answers one
-///   settlement per source, in record order. An error commits nothing.
+///   settlement per source, in record order. A retry stages nothing and
+///   requires a fresh proposal. An error commits nothing.
 /// - `clear_pending` clears the space's `Links` hint only when its link
 ///   queue is still empty at the clear, and answers whether it cleared.
 /// - `QueueFull` from any call means the space's write queue is full; the
@@ -158,8 +167,8 @@ pub trait SpaceLinkPort {
     fn commit(
         &self,
         target: SpaceDerivationTarget,
-        batch: SpaceLinkBatch,
-    ) -> PortFuture<'_, Vec<LinkSettled>>;
+        planned: PlannedSpaceLinks,
+    ) -> PortFuture<'_, LinkCommit<Vec<LinkSettled>>>;
     fn clear_pending(&self, target: SpaceDerivationTarget) -> PortFuture<'_, bool>;
 }
 
@@ -222,9 +231,9 @@ struct LinkPassReport {
     spaces: usize,
     /// Sources committed, each with its two stage events published.
     settled: usize,
-    /// Commit records sent to the owner.
+    /// Commit attempts that succeeded or returned an error.
     batches: usize,
-    /// Warming answers, and the index rows they warmed.
+    /// Warming answers and commit retries, and the index rows warmed.
     warm_steps: usize,
     warm_rows: u64,
     /// Spaces whose hint the owner cleared.
@@ -324,7 +333,7 @@ async fn run_link_pass(
         stop,
     };
     for target in targets.into_iter().take(targets_limit.get()) {
-        if stop() || pass.sources == 0 {
+        if stop() || pass.sources == 0 || pass.warm_steps == 0 {
             break;
         }
         if !backoff.borrow().space_due(target, now) {
@@ -389,29 +398,38 @@ async fn drain_space(
             };
         }
         sources.truncate(limit.get());
-        let batch = loop {
-            match port.propose(target, &sources).await {
-                Ok(SpaceLinkProposal::Planned(batch)) => break batch,
-                Ok(SpaceLinkProposal::Warming { rows }) => {
-                    report.warm_steps += 1;
-                    report.warm_rows = report.warm_rows.saturating_add(u64::from(rows));
-                    pass.warm_steps = pass.warm_steps.saturating_sub(1);
-                    if pass.warm_steps == 0 || (pass.stop)() {
-                        return SpaceEnd::Paused;
+        let settled = loop {
+            let rows = match port.propose(target, &sources).await {
+                Ok(SpaceLinkProposal::Warming { rows }) => rows,
+                Ok(SpaceLinkProposal::Planned(planned)) => {
+                    let batch = planned.batch();
+                    if batch.namespace() != target.namespace()
+                        || batch.identity().space() != target.space()
+                    {
+                        return SpaceEnd::Failed(SpaceDerivationPortError::Refused(
+                            "the proposed batch names another space".into(),
+                        ));
+                    }
+                    match port.commit(target, planned).await {
+                        Ok(LinkCommit::Committed(settled)) => {
+                            report.batches += 1;
+                            break settled;
+                        }
+                        Ok(LinkCommit::Retry) => 0,
+                        Err(error) => {
+                            report.batches += 1;
+                            return SpaceEnd::Failed(error);
+                        }
                     }
                 }
                 Err(error) => return SpaceEnd::Failed(error),
+            };
+            report.warm_steps += 1;
+            report.warm_rows = report.warm_rows.saturating_add(u64::from(rows));
+            pass.warm_steps = pass.warm_steps.saturating_sub(1);
+            if pass.warm_steps == 0 || (pass.stop)() {
+                return SpaceEnd::Paused;
             }
-        };
-        if batch.namespace() != target.namespace() || batch.identity().space() != target.space() {
-            return SpaceEnd::Failed(SpaceDerivationPortError::Refused(
-                "the proposed batch names another space".into(),
-            ));
-        }
-        report.batches += 1;
-        let settled = match port.commit(target, batch).await {
-            Ok(settled) => settled,
-            Err(error) => return SpaceEnd::Failed(error),
         };
         pass.sources = pass.sources.saturating_sub(sources.len());
         report.settled += settled.len();
@@ -502,13 +520,14 @@ mod tests {
         LinkFailure, LinkStageOutcome, SourceLinks, SpaceLinkBatch, MAX_LINK_SOURCES,
     };
     use brain_ops::EventEnvelope;
+    use brain_planner::executor::ResidentSpaceVectors;
     use brain_protocol::shared::enums::{EventType, StageKind, StageOutcome, StagePayload};
     use brain_storage::{NamespaceUuid, SpaceIdentity};
     use futures_lite::future::block_on;
 
     use super::{
-        run_link_pass, LinkPassReport, LinkSettled, SpaceBackoff, SpaceLinkPort, SpaceLinkProposal,
-        StageEvents,
+        run_link_pass, LinkCommit, LinkPassReport, LinkSettled, PlannedSpaceLinks, SpaceBackoff,
+        SpaceLinkPort, SpaceLinkProposal, StageEvents,
     };
     use crate::workers::space_backoff::FAULT_BACKOFF_BASE_MS;
     use crate::workers::space_derivation::{
@@ -560,6 +579,7 @@ mod tests {
         queues: RefCell<HashMap<SpaceDerivationTarget, VecDeque<MemoryId>>>,
         hinted: RefCell<Vec<SpaceDerivationTarget>>,
         warming: Cell<u32>,
+        retry_commits: Cell<bool>,
         pending_errors: RefCell<VecDeque<SpaceDerivationPortError>>,
         commit_errors: RefCell<HashMap<SpaceDerivationTarget, VecDeque<SpaceDerivationPortError>>>,
         calls: RefCell<Vec<Call>>,
@@ -576,6 +596,7 @@ mod tests {
                         .collect(),
                 ),
                 warming: Cell::new(0),
+                retry_commits: Cell::new(false),
                 pending_errors: RefCell::new(VecDeque::new()),
                 commit_errors: RefCell::new(HashMap::new()),
                 calls: RefCell::new(Vec::new()),
@@ -661,16 +682,21 @@ mod tests {
                 let batch =
                     SpaceLinkBatch::new(identity(target), target.namespace(), [9; 16], NOW, links)
                         .unwrap();
-                Ok(SpaceLinkProposal::Planned(batch))
+                let vectors = ResidentSpaceVectors::new(identity(target), Default::default());
+                let revision = vectors.memory_revision().unwrap();
+                Ok(SpaceLinkProposal::Planned(PlannedSpaceLinks::new(
+                    batch, revision,
+                )))
             })
         }
 
         fn commit(
             &self,
             target: SpaceDerivationTarget,
-            batch: SpaceLinkBatch,
-        ) -> PortFuture<'_, Vec<LinkSettled>> {
+            planned: PlannedSpaceLinks,
+        ) -> PortFuture<'_, LinkCommit<Vec<LinkSettled>>> {
             Box::pin(async move {
+                let batch = planned.batch();
                 self.calls
                     .borrow_mut()
                     .push(Call::Commit(target, batch.sources().len()));
@@ -682,30 +708,35 @@ mod tests {
                 {
                     return Err(error);
                 }
+                if self.retry_commits.get() {
+                    return Ok(LinkCommit::Retry);
+                }
                 let committed: HashSet<MemoryId> =
                     batch.sources().iter().map(SourceLinks::source).collect();
                 if let Some(queue) = self.queues.borrow_mut().get_mut(&target) {
                     queue.retain(|m| !committed.contains(m));
                 }
-                Ok(batch
-                    .sources()
-                    .iter()
-                    .enumerate()
-                    .map(|(at, source)| {
-                        let similar = u32::from(at % 2 == 0);
-                        LinkSettled::new(
-                            source.source(),
-                            if similar > 0 {
-                                LinkStageOutcome::Linked
-                            } else {
-                                LinkStageOutcome::Empty
-                            },
-                            similar,
-                            LinkStageOutcome::Empty,
-                            0,
-                        )
-                    })
-                    .collect())
+                Ok(LinkCommit::Committed(
+                    batch
+                        .sources()
+                        .iter()
+                        .enumerate()
+                        .map(|(at, source)| {
+                            let similar = u32::from(at % 2 == 0);
+                            LinkSettled::new(
+                                source.source(),
+                                if similar > 0 {
+                                    LinkStageOutcome::Linked
+                                } else {
+                                    LinkStageOutcome::Empty
+                                },
+                                similar,
+                                LinkStageOutcome::Empty,
+                                0,
+                            )
+                        })
+                        .collect(),
+                ))
             })
         }
 
@@ -855,6 +886,53 @@ mod tests {
         assert_eq!(report.settled, 0);
         assert!(port.is_hinted(space_a()));
         assert!(events.events.borrow().is_empty());
+    }
+
+    #[test]
+    fn link_revision_retries_share_the_warming_budget() {
+        let budget = super::SPACE_LINK_WARM_STEPS_PER_CYCLE;
+        for size in [3, 100] {
+            let port = FakePort::new(vec![(space_a(), mems(1, size)), (space_b(), mems(101, 1))]);
+            port.warming.set(1);
+            port.retry_commits.set(true);
+            let events = Recorded::default();
+            let backoff = RefCell::new(SpaceBackoff::default());
+
+            let report = pass(&port, &events, &backoff, 256, NOW);
+            let calls = port.take_calls();
+
+            assert_eq!(report.warm_steps, budget);
+            assert_eq!(report.warm_rows, 512);
+            assert_eq!(report.batches, 0);
+            assert_eq!(report.settled, 0);
+            assert_eq!(port.queued(space_a()), size as usize);
+            assert_eq!(port.queued(space_b()), 1);
+            assert!(port.is_hinted(space_b()));
+            assert!(port.is_hinted(space_a()));
+            assert!(events.events.borrow().is_empty());
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|call| matches!(call, Call::Propose(..)))
+                    .count(),
+                budget
+            );
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|call| matches!(call, Call::Commit(..)))
+                    .count(),
+                budget - 1
+            );
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|call| matches!(call, Call::Load(..)))
+                    .count(),
+                1
+            );
+            assert!(!calls.iter().any(|call| matches!(call, Call::Clear(..))));
+        }
     }
 
     #[test]

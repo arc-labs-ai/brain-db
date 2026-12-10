@@ -29,7 +29,7 @@ pub use path::{execute_path, execute_path_stream};
 pub use query_context::{ExecutionContext, QueryDeadline, QueryExecutionError, QueryInterrupted};
 pub use reason::{execute_reason, execute_reason_stream};
 pub use resident_space_links::{
-    plan_space_links, propose_space_links, SpaceLinkPlan, TEMPORAL_PROBE_ROWS,
+    plan_space_links, propose_space_links, PlannedSpaceLinks, SpaceLinkPlan, TEMPORAL_PROBE_ROWS,
 };
 pub use resident_space_records::{
     ClaimOutcome, ClosedSpaceRecords, DrainingSpaceRecords, ExactRecallInputs, ExactRecallMetrics,
@@ -38,8 +38,8 @@ pub use resident_space_records::{
     ResidentSpaceRecords, ResidentSpaceRecordsError, ResidentSpaceUse, ResidentSpaceWrite,
 };
 pub use resident_space_vectors::{
-    with_vector_snapshot, EntityHits, ResidentSpaceVectors, SpaceVectorSnapshot, SpaceVectorsError,
-    WarmState, WarmStep, WarmVector, WARM_ROWS_PER_STEP,
+    with_vector_snapshot, EntityHits, MemoryChange, MemoryRevision, ResidentSpaceVectors,
+    SpaceVectorSnapshot, SpaceVectorsError, WarmState, WarmStep, WarmVector, WARM_ROWS_PER_STEP,
 };
 pub use result::{
     DerivedInference, EncodeResult, EvidenceItem, ForgetResult, InferenceKind, InferenceStep,
