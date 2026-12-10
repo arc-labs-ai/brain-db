@@ -48,6 +48,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(spaces: u8) -> Self {
+        Self::with_namespaces(spaces, None).0
+    }
+
+    fn with_namespaces(spaces: u8, second: Option<&str>) -> (Self, Option<SlotKey>) {
         let root = tempfile::tempdir().unwrap();
         let shard_root = root.path().join("0");
         brain_storage::ensure_dirs(&shard_root).unwrap();
@@ -61,8 +65,47 @@ impl Fixture {
         let txn = shared.write_txn().unwrap();
         let namespace =
             brain_metadata::namespace::namespace_intern_or_get(&txn, NAMESPACE, 1).unwrap();
+        let second = second
+            .map(|name| brain_metadata::namespace::namespace_intern_or_get(&txn, name, 1).unwrap());
         txn.commit().unwrap();
-        let stores = NamespaceStores::try_new(shared, &shard_root).unwrap();
+        let mut stores = NamespaceStores::try_new(shared, &shard_root).unwrap();
+        if second.is_some() {
+            let machine = MachineBounds {
+                open_namespace_stores_per_shard: 1,
+                namespace_metadata_cache_bytes_per_store: CACHE.get() as u64,
+                aids_cache_bytes_per_store: CACHE.get() as u64,
+                ..Default::default()
+            };
+            stores = stores.with_admission(
+                brain_planner::executor::context::NamespaceStorePartition::new(
+                    brain_core::MemoryBudget::from_sensed(None),
+                    &machine,
+                ),
+            );
+        }
+        let published = Self::provision(&stores, &keys, namespace, spaces);
+        let second = second.map(|id| {
+            let published = Self::provision(&stores, &keys, id, 1);
+            SlotKey::new(id, published[0].space()).unwrap()
+        });
+        (
+            Self {
+                _root: root,
+                stores,
+                keys,
+                namespace,
+                spaces: published,
+            },
+            second,
+        )
+    }
+
+    fn provision(
+        stores: &NamespaceStores,
+        keys: &Arc<KeystoreKeySources>,
+        namespace: NamespaceId,
+        spaces: u8,
+    ) -> Vec<SpaceIdentity> {
         let paths = stores.catalog().lookup(namespace).unwrap();
         std::fs::create_dir_all(paths.root()).unwrap();
         let control = stores.get(namespace).unwrap();
@@ -72,10 +115,10 @@ impl Fixture {
             .unwrap();
         // Provisioning uses its own custody, closed before any registry opens
         // the namespace's keystore.
-        let custody = CustodyCache::new(Some(Arc::clone(&keys)))
+        let custody = CustodyCache::new(Some(Arc::clone(keys)))
             .open_or_initialize(&paths, || Ok(false))
             .unwrap();
-        let published = custody
+        custody
             .write(|keystore, ring| {
                 let mut publish = SpacePublicationContinuation::new(
                     &control,
@@ -107,15 +150,7 @@ impl Fixture {
                     })
                     .collect::<Vec<_>>())
             })
-            .unwrap();
-        drop(custody);
-        Self {
-            _root: root,
-            stores,
-            keys,
-            namespace,
-            spaces: published,
-        }
+            .unwrap()
     }
 
     fn key(&self, index: usize) -> SlotKey {
@@ -273,6 +308,75 @@ fn spawn_published(
         published
     });
     PublishedCall { task, answered }
+}
+
+#[test]
+fn an_idle_namespace_store_is_evicted_for_the_next_namespace() {
+    let (fixture, second) = Fixture::with_namespaces(1, Some("registry_second"));
+    run_on_shard(move || async move {
+        let registry = fixture.registry(bounds(GIB, 16));
+        let first = fixture.key(0);
+        let second = second.unwrap();
+        let kind = brain_metadata::SpaceWork::Derivation;
+        let writer = SpaceWorkHints::new();
+        let deadline = within(Duration::from_secs(10));
+
+        drop(registry.published(first, deadline).await.unwrap());
+        hold_write(&registry, first);
+        let held = fixture.stores.get(first.namespace()).unwrap();
+        writer.mark(&fixture.stores, first, kind, 1).unwrap();
+        let error = refusal(registry.published(second, deadline).await);
+        assert_eq!(
+            error.error_code(),
+            brain_ops::ErrorCode::Overloaded,
+            "{error:?}"
+        );
+        assert!(Arc::ptr_eq(
+            &held,
+            &fixture.stores.get(first.namespace()).unwrap()
+        ));
+        finish_writes(&registry, first).await;
+        drop(held);
+
+        drop(registry.published(second, deadline).await.unwrap());
+        hold_write(&registry, second);
+        writer.mark(&fixture.stores, second, kind, 2).unwrap();
+        finish_writes(&registry, second).await;
+        assert!(registry.resident(first).is_some());
+        assert!(registry.resident(second).is_some());
+
+        let loaded = SpaceWorkHints::new();
+        loaded.load(&fixture.stores, kind).unwrap();
+        let snapshot = loaded.list(kind);
+        assert!(snapshot.loaded(), "a prior namespace pinned its store");
+        assert_eq!(snapshot.spaces().len(), 2);
+        assert!(snapshot.spaces().contains(&second));
+    });
+}
+
+#[test]
+fn hint_load_keeps_other_namespaces_when_one_is_saturated() {
+    let (fixture, second) = Fixture::with_namespaces(1, Some("registry_second"));
+    let first = fixture.key(0);
+    let second = second.unwrap();
+    let kind = brain_metadata::SpaceWork::Derivation;
+    let writer = SpaceWorkHints::new();
+    for key in [second, first] {
+        writer.mark(&fixture.stores, key, kind, 1).unwrap();
+    }
+    assert!(first.namespace() < second.namespace());
+    for available in [first, second] {
+        let held = fixture.stores.get(available.namespace()).unwrap();
+        let hints = SpaceWorkHints::new();
+        hints.load(&fixture.stores, kind).unwrap();
+        assert!(!hints.list(kind).loaded());
+        assert_eq!(hints.list(kind).spaces(), &[available]);
+
+        drop(held);
+        hints.load(&fixture.stores, kind).unwrap();
+        assert!(hints.list(kind).loaded());
+        assert_eq!(hints.list(kind).spaces(), &[first, second]);
+    }
 }
 
 #[test]
