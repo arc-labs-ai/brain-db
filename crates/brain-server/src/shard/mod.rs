@@ -115,7 +115,9 @@ use brain_ops::error::OpError;
 use brain_ops::subscribe::EventEnvelope;
 use brain_ops::writer::WalSinkError;
 use brain_ops::{OpsContext, RealWriterHandle, RedbCommittedWatermark};
-use brain_planner::executor::context::{NamespaceStores, NamespaceStoresError};
+use brain_planner::executor::context::{
+    NamespaceStorePartition, NamespaceStores, NamespaceStoresError,
+};
 use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
 use brain_protocol::envelope::request::RequestBody;
 use brain_storage::arena::{
@@ -544,6 +546,23 @@ impl ShardRuntimeMemory {
         self.envelopes
             .iter()
             .find_map(|(class, budget)| (*class == consumer).then_some(budget))
+    }
+
+    fn namespace_store_partition(
+        &self,
+        bounds: &brain_core::bounds::MachineBounds,
+    ) -> NamespaceStorePartition {
+        use brain_core::CacheConsumer as C;
+
+        let envelope_bytes = |consumer| {
+            self.runtime_envelope(consumer)
+                .and_then(|budget| budget.ceiling().bytes())
+                .expect("boot ledger provides a bounded namespace store envelope")
+        };
+        let bytes = envelope_bytes(C::NamespaceMetadataPageCaches)
+            .checked_add(envelope_bytes(C::AidsPageCaches))
+            .expect("namespace store envelopes fit the boot ledger");
+        NamespaceStorePartition::new(brain_core::MemoryBudget::from_sensed(Some(bytes)), bounds)
     }
 }
 
@@ -2637,7 +2656,7 @@ fn extraction_pending_work(stores: &brain_planner::executor::context::NamespaceS
     depth
 }
 
-/// Measure open namespace queues against the catalog as of collection, and
+/// Measure namespace queues one store at a time against the catalog as of collection, and
 /// add the memories queued in this shard's space generations. Age is the
 /// oldest scanned namespace queue entry; space queues carry no age.
 fn extraction_backlog(
@@ -2645,14 +2664,16 @@ fn extraction_backlog(
     spaces: &space_operations::SpaceDerivationBacklog,
 ) -> Option<ExtractionBacklogSnapshot> {
     let catalog = stores.catalog().snapshot();
-    let open = stores.sweep_namespaces();
-    let open_count = open.len();
     let now = brain_ops::clock::now_unix_nanos();
     let mut measured = 0;
-    let mut measured_catalog = 0;
     let mut depth = 0u64;
     let mut oldest_age_secs = 0u64;
-    for (namespace, store) in open {
+    for &namespace in catalog.keys() {
+        let Ok(store) = stores.get(namespace).inspect_err(|error| {
+            warn!(namespace = namespace.raw(), %error, "extraction backlog store open failed");
+        }) else {
+            continue;
+        };
         let Ok(rtxn) = store.read_txn().inspect_err(|error| {
             warn!(namespace = namespace.raw(), %error, "extraction backlog read_txn failed");
         }) else {
@@ -2668,18 +2689,16 @@ fn extraction_backlog(
             continue;
         };
         measured += 1;
-        measured_catalog += usize::from(catalog.contains_key(&namespace));
         depth += backlog.depth;
         oldest_age_secs = oldest_age_secs.max(backlog.oldest_age_secs(now));
     }
-    let coverage =
-        if measured == open_count && measured_catalog == catalog.len() && spaces.complete() {
-            BacklogCoverage::Complete
-        } else if measured > 0 {
-            BacklogCoverage::Partial
-        } else {
-            return None;
-        };
+    let coverage = if measured == catalog.len() && spaces.complete() {
+        BacklogCoverage::Complete
+    } else if measured > 0 {
+        BacklogCoverage::Partial
+    } else {
+        return None;
+    };
     Some(ExtractionBacklogSnapshot {
         depth: depth.saturating_add(spaces.depth()),
         oldest_age_secs,
@@ -3520,9 +3539,12 @@ fn activate_namespace_stores(
     shard_id: ShardId,
     shard_root: &Path,
     metadata: SharedMetadataDb,
+    partition: NamespaceStorePartition,
 ) -> Result<NamespaceStores, ShardError> {
     let activation_error = |source| ShardError::NamespaceCatalogActivation { shard_id, source };
-    let stores = NamespaceStores::try_new(metadata, shard_root).map_err(activation_error)?;
+    let stores = NamespaceStores::try_new(metadata, shard_root)
+        .map_err(activation_error)?
+        .with_admission(partition);
     let scan = || -> std::io::Result<()> {
         let entries = stores.catalog().snapshot();
         let addressed: std::collections::HashSet<_> =
@@ -4271,6 +4293,14 @@ pub fn spawn_shard(
     shard_id: ShardId,
     cfg: ShardSpawnConfig,
 ) -> Result<(ShardHandle, ShardJoiner), ShardError> {
+    spawn_shard_with_bounds(shard_id, cfg, brain_core::bounds::active())
+}
+
+fn spawn_shard_with_bounds(
+    shard_id: ShardId,
+    cfg: ShardSpawnConfig,
+    bounds: &brain_core::bounds::MachineBounds,
+) -> Result<(ShardHandle, ShardJoiner), ShardError> {
     let init_started = std::time::Instant::now();
     let span = tracing::info_span!("shard", shard_id);
     let _entered = span.enter();
@@ -4282,7 +4312,7 @@ pub fn spawn_shard(
         None => {
             let bounds = brain_core::bounds::MachineBounds {
                 shards: 1,
-                ..*brain_core::bounds::active()
+                ..*bounds
             };
             let memory = crate::machine::reserve_boot_memory(None, &bounds)
                 .map_err(|error| ShardError::Spawn(error.to_string()))?;
@@ -4405,7 +4435,12 @@ pub fn spawn_shard(
     // That is the state to be in, named at boot rather than discovered on a
     // first write.
     let stores = {
-        let resolver = activate_namespace_stores(shard_id, &dir, metadata.clone())?;
+        let resolver = activate_namespace_stores(
+            shard_id,
+            &dir,
+            metadata.clone(),
+            runtime_memory.namespace_store_partition(bounds),
+        )?;
         match cfg.key_sources.clone() {
             Some(sources) => resolver.with_key_sources(sources),
             None => {
@@ -6449,10 +6484,12 @@ async fn shard_main_loop(
                 if reply_tx.is_disconnected() {
                     continue;
                 }
-                let backlog = extraction_backlog(
-                    &shard.ops.executor.stores,
-                    shard.space_operations.derivation_backlog(),
-                );
+                let stores = shard.ops.executor.stores.clone();
+                let spaces = shard.space_operations.derivation_backlog().clone();
+                let span = tracing::Span::current();
+                let backlog = glommio::executor()
+                    .spawn_blocking(move || span.in_scope(|| extraction_backlog(&stores, &spaces)))
+                    .await;
                 if reply_tx.send_async(backlog).await.is_err() {
                     debug!("ExtractionBacklog reply dropped (caller gone)");
                 }
@@ -7915,7 +7952,8 @@ mod tests {
         let (directory, metadata) = catalog_fixture();
         let good_id = intern_ns(&metadata, "worker-depth-good");
         let bad_id = intern_ns(&metadata, "worker-depth-bad");
-        let stores = activate_namespace_stores(0, directory.path(), metadata).unwrap();
+        let stores =
+            activate_namespace_stores(0, directory.path(), metadata, fixture_partition(2)).unwrap();
         let good = stores.get(brain_core::NamespaceId::from(good_id)).unwrap();
         let bad = stores.get(brain_core::NamespaceId::from(bad_id)).unwrap();
         let write = good.write_txn().unwrap();
@@ -7969,31 +8007,21 @@ mod tests {
         let (directory, metadata) = catalog_fixture();
         let ready_id = brain_core::NamespaceId::from(intern_ns(&metadata, "queue-ready"));
         let late_id = brain_core::NamespaceId::from(intern_ns(&metadata, "queue-late"));
-        let stores = activate_namespace_stores(0, directory.path(), metadata).unwrap();
-        assert!(extraction_backlog(&stores, &Default::default()).is_none());
-
-        for &namespace in stores.catalog().snapshot().keys() {
-            if namespace != late_id {
-                stores.get(namespace).unwrap();
-            }
-        }
+        let stores =
+            activate_namespace_stores(0, directory.path(), metadata, fixture_partition(2)).unwrap();
         let ready = stores.get(ready_id).unwrap();
         let write = ready.write_txn().unwrap();
         brain_metadata::extraction_queue_enqueue(&write, MemoryId::from(1u128), 1).unwrap();
         write.commit().unwrap();
 
-        let unopened =
-            extraction_backlog(&stores, &Default::default()).expect("some queues were measured");
-        assert!(!unopened.is_complete());
-        assert_eq!(unopened.depth, 1);
-
-        let late = stores.get(late_id).unwrap();
+        assert_eq!(stores.unopened(), vec![late_id]);
         let complete =
             extraction_backlog(&stores, &Default::default()).expect("every queue was measured");
         assert!(complete.is_complete());
         assert_eq!(complete.depth, 1);
         assert!(complete.oldest_age_secs > 0);
 
+        let late = stores.get(late_id).unwrap();
         let write = late.write_txn().unwrap();
         write.delete_table(EXTRACTION_QUEUE_TABLE).unwrap();
         write.commit().unwrap();
@@ -10064,6 +10092,111 @@ mod tests {
         id.raw()
     }
 
+    fn fixture_namespace_bounds(capacity: usize) -> brain_core::bounds::MachineBounds {
+        brain_core::bounds::MachineBounds {
+            shards: 1,
+            open_namespace_stores_per_shard: capacity,
+            ..*brain_core::bounds::active()
+        }
+    }
+
+    fn fixture_partition(capacity: usize) -> NamespaceStorePartition {
+        let bounds = fixture_namespace_bounds(capacity);
+        let boot = crate::machine::reserve_boot_memory(None, &bounds).unwrap();
+        ShardRuntimeMemory::from_boot(&boot, 0).namespace_store_partition(&bounds)
+    }
+
+    #[test]
+    fn shard_namespace_store_capacity_matches_the_boot_ledger() {
+        use brain_metadata::{db::StoreAdmission, MetadataDbError};
+        use brain_planner::executor::context::FixtureKeySources;
+
+        let bounds = fixture_namespace_bounds(2);
+        let capacity = bounds.open_namespace_stores_per_shard;
+        let boot = crate::machine::reserve_boot_memory(Some(8 << 30), &bounds).unwrap();
+        let dir = TempDir::new().unwrap();
+        let cfg = stub_spawn_config(dir.path())
+            .with_key_sources(Arc::new(FixtureKeySources))
+            .with_runtime_memory(&boot, 0);
+        let (handle, joiner) = spawn_shard_with_bounds(0, cfg, &bounds).expect("spawn");
+        let stores = handle.namespace_stores.as_ref().unwrap();
+        let namespaces: Vec<_> = (0..=capacity)
+            .map(|n| {
+                stores
+                    .admit_namespace(&format!("ledger-tenant-{n}"))
+                    .unwrap()
+            })
+            .collect();
+        let held: Vec<_> = namespaces[..capacity]
+            .iter()
+            .map(|&namespace| stores.get(namespace))
+            .collect::<Result<_, _>>()
+            .expect("admit every slot reserved in the boot ledger");
+        let Err(error) = stores.get(namespaces[capacity]) else {
+            panic!("admitted a store beyond the boot ledger");
+        };
+        assert!(matches!(
+            error,
+            MetadataDbError::Admission(StoreAdmission::Saturated { capacity: bound })
+                if bound.get() == capacity
+        ));
+        assert_eq!(
+            brain_ops::OpError::from(error).error_code(),
+            brain_ops::ErrorCode::Overloaded
+        );
+        assert_eq!(stores.sweep_namespaces().len(), held.len());
+        drop(held);
+        drop(handle);
+        joiner.join().expect("join");
+    }
+
+    #[test]
+    fn catalog_backlog_finishes_with_more_namespaces_than_store_capacity() {
+        use brain_planner::executor::context::FixtureKeySources;
+
+        let (dir, metadata) = catalog_fixture();
+        let namespaces: Vec<_> = (0..3)
+            .map(|n| intern_ns(&metadata, &format!("backlog-tenant-{n}")).into())
+            .collect();
+        let stores = activate_namespace_stores(0, dir.path(), metadata, fixture_partition(1))
+            .unwrap()
+            .with_key_sources(Arc::new(FixtureKeySources));
+        let executor = LocalExecutorBuilder::new(Placement::Unbound)
+            .make()
+            .unwrap();
+        let events = crate::logging::capture_json(|| {
+            executor.run(open_namespace_backlog(
+                stores.clone(),
+                Rc::new(Cell::new(false)),
+            ));
+        });
+        let summary = events
+            .iter()
+            .find(|event| event["fields"]["message"] == "namespace stores opened")
+            .expect("activation backlog summary");
+        assert_eq!(summary["fields"]["opened"], 3);
+        assert_eq!(summary["fields"]["failed"], 0);
+        assert_eq!(stores.sweep_namespaces().len(), 1);
+
+        for (index, &namespace) in namespaces.iter().enumerate() {
+            let store = stores.get(namespace).unwrap();
+            let txn = store.write_txn().unwrap();
+            brain_metadata::extraction_queue_enqueue(&txn, MemoryId::from(index as u128 + 1), 1)
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        let held = stores.get(namespaces[0]).unwrap();
+        let partial = extraction_backlog(&stores, &Default::default()).unwrap();
+        assert!(!partial.is_complete());
+        assert_eq!(partial.depth, 1);
+        drop(held);
+
+        let backlog = extraction_backlog(&stores, &Default::default()).unwrap();
+        assert!(backlog.is_complete());
+        assert_eq!(backlog.depth, 3);
+        assert_eq!(stores.sweep_namespaces().len(), 1);
+    }
+
     #[test]
     fn shard_activation_opens_the_catalog_backlog_on_blocking_threads() {
         use brain_planner::executor::context::{
@@ -10101,7 +10234,8 @@ mod tests {
 
         let (opened, opens) = flume::unbounded();
         let cfg = stub_spawn_config(dir.path()).with_key_sources(Arc::new(RecordingKeys(opened)));
-        let (handle, joiner) = spawn_shard(7, cfg).expect("spawn");
+        let bounds = fixture_namespace_bounds(2);
+        let (handle, joiner) = spawn_shard_with_bounds(7, cfg, &bounds).expect("spawn");
         let wait = std::time::Duration::from_secs(5);
         for _ in 0..expected {
             let thread = opens.recv_timeout(wait).expect("namespace open");
@@ -10189,7 +10323,7 @@ mod tests {
     fn shard_namespace_backlog_logs_one_summary() {
         let (dir, md) = catalog_fixture();
         intern_ns(&md, "acme");
-        let stores = activate_namespace_stores(7, dir.path(), md)
+        let stores = activate_namespace_stores(7, dir.path(), md, fixture_partition(1))
             .unwrap()
             .with_key_sources(Arc::new(
                 brain_planner::executor::context::FixtureKeySources,
@@ -10222,7 +10356,7 @@ mod tests {
             brain_storage::load_catalog(dir.path()).is_err(),
             "no catalog yet"
         );
-        activate_namespace_stores(7, dir.path(), md).expect("reconcile");
+        activate_namespace_stores(7, dir.path(), md, fixture_partition(1)).expect("reconcile");
         let entries = brain_storage::load_catalog(dir.path()).expect("catalog written");
         assert!(entries.iter().any(|e| e.id == id && e.name == "acme"));
     }
@@ -10235,7 +10369,7 @@ mod tests {
             brain_storage::NamespaceCatalog::reconcile(dir.path(), &[(999, "ghost".into())])
                 .expect("seed a wrong catalog"),
         );
-        activate_namespace_stores(7, dir.path(), md).expect("reconcile");
+        activate_namespace_stores(7, dir.path(), md, fixture_partition(1)).expect("reconcile");
         let entries = brain_storage::load_catalog(dir.path()).expect("catalog");
         assert!(
             entries.iter().any(|e| e.id == id && e.name == "acme"),
@@ -10257,7 +10391,8 @@ mod tests {
     fn a_rename_leaves_the_namespace_directory_where_it_was() {
         let (dir, md) = catalog_fixture();
         let id = intern_ns(&md, "acme");
-        let stores = activate_namespace_stores(7, dir.path(), md.clone()).expect("reconcile");
+        let stores = activate_namespace_stores(7, dir.path(), md.clone(), fixture_partition(1))
+            .expect("reconcile");
         stores
             .get(brain_core::NamespaceId::from(id))
             .expect("open store");
@@ -10274,7 +10409,8 @@ mod tests {
             }
             wtxn.commit().expect("commit");
         }
-        activate_namespace_stores(7, dir.path(), md).expect("reconcile after rename");
+        activate_namespace_stores(7, dir.path(), md, fixture_partition(1))
+            .expect("reconcile after rename");
 
         let after = brain_storage::load_catalog(dir.path()).expect("catalog");
         let row = after.iter().find(|e| e.id == id).unwrap();
@@ -10334,7 +10470,7 @@ mod tests {
             b"{ not json",
         )
         .expect("write a corrupt catalog");
-        activate_namespace_stores(7, dir.path(), md)
+        activate_namespace_stores(7, dir.path(), md, fixture_partition(1))
             .expect("a corrupt catalog over an empty shard can be rebuilt");
         let entries = brain_storage::load_catalog(dir.path()).expect("catalog rebuilt");
         assert!(entries.iter().any(|e| e.id == id));
@@ -10344,7 +10480,8 @@ mod tests {
     fn a_namespace_in_the_store_gets_its_directory() {
         let (dir, md) = catalog_fixture();
         let id = intern_ns(&md, "acme");
-        let stores = activate_namespace_stores(7, dir.path(), md).expect("reconcile");
+        let stores =
+            activate_namespace_stores(7, dir.path(), md, fixture_partition(1)).expect("reconcile");
         stores
             .get(brain_core::NamespaceId::from(id))
             .expect("open store");
@@ -10380,7 +10517,7 @@ mod tests {
         std::fs::create_dir_all(&stray).unwrap();
         let witness = stray.join("tenant.data");
         std::fs::write(&witness, b"a tenant's bytes").unwrap();
-        activate_namespace_stores(7, dir.path(), md).expect("reconcile");
+        activate_namespace_stores(7, dir.path(), md, fixture_partition(1)).expect("reconcile");
         assert!(
             stray.is_dir(),
             "an unrecognised namespace directory must never be deleted"
@@ -10398,7 +10535,7 @@ mod tests {
         intern_ns(&md, "acme");
         let stray = ShardPaths::at(dir.path()).ns_root().join("not-an-address");
         std::fs::create_dir_all(&stray).unwrap();
-        activate_namespace_stores(7, dir.path(), md).expect("reconcile");
+        activate_namespace_stores(7, dir.path(), md, fixture_partition(1)).expect("reconcile");
         assert!(
             stray.is_dir(),
             "a directory whose name is not an address is preserved too"
@@ -10410,7 +10547,7 @@ mod tests {
     #[test]
     fn reconciliation_survives_a_store_with_no_namespaces_yet() {
         let (dir, md) = catalog_fixture();
-        activate_namespace_stores(7, dir.path(), md)
+        activate_namespace_stores(7, dir.path(), md, fixture_partition(1))
             .expect("a store with no interned namespace must not fail boot");
     }
 
