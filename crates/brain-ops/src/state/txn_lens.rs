@@ -72,6 +72,17 @@ fn map_overlay_error(error: QueryExecutionError) -> OpError {
     }
 }
 
+/// Refuses a `txn_id` that [`build_executor_with_lens`] would refuse, with the
+/// same error, without copying the buffer. A request checks this before any
+/// slow preparation, so an unknown or finished transaction costs no embed and
+/// is never reported as a timeout.
+pub fn validate_lens(ctx: &OpsContext, txn_id: Option<[u8; 16]>) -> Result<(), OpError> {
+    match txn_id {
+        Some(txn_id) => ctx.validate_transaction_active(txn_id),
+        None => Ok(()),
+    }
+}
+
 /// Build a clone of `ctx.executor` with a snapshot of the txn's
 /// buffer attached. Returns the original executor if `txn_id` is
 /// `None`. Errors with `TxnNotFound` if the id is unknown, evicted, or owned

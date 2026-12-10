@@ -48,8 +48,9 @@ use tracing::{debug, info, warn, Instrument as _};
 pub use super::dispatch::Topology;
 
 use super::dispatch::{
-    build_server_ping_frame, dispatch_frame, error_frame, run_op_dispatch, Action, CancelSubscribe,
-    ConnState, IdleTimer, SubscribeStart, Tick, TxnRouteOutcome,
+    build_server_ping_frame, dispatch_frame, error_frame, error_frame_from_op_error,
+    run_op_dispatch, Action, CancelSubscribe, ConnState, IdleTimer, SubscribeStart, Tick,
+    TxnRouteOutcome,
 };
 use crate::shard::{is_cancellable_read, ShardHandle};
 use crate::subscribe::{
@@ -1013,7 +1014,7 @@ where
                                 let admission = op_limiter.clone().try_acquire_owned()
                                     .map_err(|_| crate::subscribe::OpError::StreamLimitExceeded)
                                     .and_then(|permit| {
-                                        subscriptions.reserve(stream_id).map(|slot| (permit, slot))
+                                        subscriptions.reserve(stream_id, start.space).map(|slot| (permit, slot))
                                     });
                                 match admission {
                                     Ok((permit, slot)) => {
@@ -1065,12 +1066,12 @@ where
                                         }
                                     }
                                 }
-                                handle_cancel_subscribe(
-                                    c,
-                                    &subscriptions,
-                                    &frame_tx,
-                                )
-                                .await;
+                                if handle_cancel_subscribe(c, &subscriptions, &frame_tx)
+                                    .await
+                                    .is_err()
+                                {
+                                    exit!(Ok(()));
+                                }
                             }
                             Action::CloseWith(frame) => {
                                 let _ = frame_tx.send_async(OutgoingFrame {
@@ -1267,40 +1268,38 @@ impl InFlightRequest {
 
 async fn handle_cancel_subscribe(
     c: CancelSubscribe,
-    subscriptions: &Arc<SubscriptionRegistry>,
+    subscriptions: &SubscriptionRegistry,
     frame_tx: &flume::Sender<OutgoingFrame>,
-) {
-    let (request_stream_id, target_stream_id, reply_frame) = match c {
+) -> Result<(), flume::SendError<OutgoingFrame>> {
+    let reply_frame = match c {
         CancelSubscribe::Unsubscribe {
             request_stream_id,
             req,
-        } => {
-            let target = req.target_stream_id;
-            let final_lsn = subscriptions.cancel(target).unwrap_or(0);
-            let frame = build_unsubscribe_response_frame(request_stream_id, &req, final_lsn);
-            (request_stream_id, target, frame)
-        }
+            bound_space,
+        } => match subscriptions.unsubscribe(req.target_stream_id, bound_space) {
+            Ok(final_lsn) => build_unsubscribe_response_frame(request_stream_id, &req, final_lsn),
+            Err(error) => {
+                error_frame_from_op_error(Opcode::UnsubscribeReq, request_stream_id, &error)
+            }
+        },
         CancelSubscribe::CancelStream {
             request_stream_id,
             req,
         } => {
-            let target = req.target_stream_id;
-            subscriptions.cancel(target);
+            subscriptions.cancel(req.target_stream_id);
             let now_ns = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
                 .unwrap_or(0);
-            let frame = build_cancel_stream_ack_frame(request_stream_id, &req, now_ns);
-            (request_stream_id, target, frame)
+            build_cancel_stream_ack_frame(request_stream_id, &req, now_ns)
         }
     };
-    let _ = (request_stream_id, target_stream_id);
-    let _ = frame_tx
+    frame_tx
         .send_async(OutgoingFrame {
             bytes: reply_frame.encode(),
             close_after: false,
         })
-        .await;
+        .await
 }
 
 // ---------------------------------------------------------------------------

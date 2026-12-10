@@ -58,12 +58,10 @@
 
 #![cfg(target_os = "linux")]
 
-use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use brain_embed::dispatcher::{CueCache, DispatcherScope};
 use brain_embed::Dispatcher;
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::connection::handshake::{
@@ -296,7 +294,7 @@ async fn recall(client: &mut TcpStream, stream_id: u32, cue: &str) -> RecallResp
 // ---------------------------------------------------------------------------
 
 /// The embedder a real deployment runs: one OpenAI-compatible endpoint,
-/// measured before a vector is stored, behind the cue cache.
+/// measured before a vector is stored.
 ///
 /// The vector space is the endpoint's own answer, so the probe runs here
 /// exactly as it does at boot: nothing is assumed on an endpoint's behalf,
@@ -320,14 +318,7 @@ async fn build_real_dispatcher(base_url: &str, api_key: String) -> Arc<dyn Dispa
         other => panic!("the embedding endpoint did not answer the startup probe: {other:?}"),
     };
     let api = brain_llm::ApiDispatcher::with_transport(provider, transport, &identity);
-    Arc::new(brain_embed::CachingDispatcher::scoped(
-        api,
-        Arc::new(CueCache::new(
-            4096 * brain_embed::ENTRY_BYTES as u64,
-            NonZeroUsize::MIN,
-        )),
-        DispatcherScope::Operator,
-    ))
+    Arc::new(api)
 }
 
 /// Sum of `brain_extractor_items_written_total` across kinds, scraped from the

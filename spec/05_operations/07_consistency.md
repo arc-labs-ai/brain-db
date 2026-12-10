@@ -56,10 +56,9 @@ Within a transaction:
 - RECALL sees committed state from before the transaction started and excludes
   other transactions' uncommitted writes.
 
-With a valid transaction scope, PLAN and REASON carrying `txn_id` return
-`InvalidRequest` with the message “this transaction operation has no
-exact-generation WAL representation”. ENCODE_VECTOR_DIRECT is also refused with
-`InvalidRequest` when sent as a transaction member. See
+An exact space refuses PLAN, REASON and ENCODE_VECTOR_DIRECT, with or without
+`txn_id`, with `ExactSpaceUnsupported` before any transaction or space is read,
+so none of them joins a transaction. See
 [transaction operation semantics](04_transactions.md#5-operation-semantics-within-a-transaction).
 
 This is **read committed** with **read-your-writes** within the transaction.

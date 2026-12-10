@@ -23,6 +23,7 @@ use brain_storage::{ShardPaths, SpaceIdentity};
 use tracing::Instrument;
 
 use super::super::custody::CustodyCache;
+use super::super::stats_rebuild::StatsRebuildSlots;
 use super::slot::{SlotPhase, SlotReadError};
 use super::*;
 use crate::shard::keys::KeystoreKeySources;
@@ -130,7 +131,16 @@ impl Fixture {
     }
 
     fn registry(&self, bounds: RegistryBounds) -> Arc<SpaceRegistry<HeldWrite>> {
-        Arc::new(SpaceRegistry::new(self.source(), self.custody(), bounds).unwrap())
+        let hooks = Arc::new(StatsRebuildSlots::new(bounds.max_resident()));
+        self.registry_with_hooks(bounds, hooks)
+    }
+
+    fn registry_with_hooks(
+        &self,
+        bounds: RegistryBounds,
+        hooks: Arc<dyn GenerationHooks<HeldWrite>>,
+    ) -> Arc<SpaceRegistry<HeldWrite>> {
+        Arc::new(SpaceRegistry::new(self.source(), self.custody(), bounds, hooks).unwrap())
     }
 }
 
@@ -464,8 +474,10 @@ fn registry_sample_includes_retired_replay_skips() {
     crate::shard::space_recovery::with_retired_replay_proof(|stores, keys, proof| {
         let source =
             SlotSource::new(stores, RedbCommittedWatermark::new()).with_reconciled_wal(proof);
+        let bounds = bounds(GIB, 16);
+        let hooks = Arc::new(StatsRebuildSlots::new(bounds.max_resident()));
         let registry =
-            SpaceRegistry::<HeldWrite>::new(source, CustodyCache::new(Some(keys)), bounds(GIB, 16))
+            SpaceRegistry::<HeldWrite>::new(source, CustodyCache::new(Some(keys)), bounds, hooks)
                 .unwrap();
         assert_eq!(registry.sample().replay_retired_skipped(), 1);
     });
@@ -835,4 +847,315 @@ fn unlogged_retiring_reverts() {
 
     assert_eq!(published.identity(), target);
     assert_eq!(placements(), (active, sibling_before));
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GenerationEvent {
+    Admitted(SpaceIdentity),
+    Withdrawn(SpaceIdentity),
+}
+
+struct RecordedAdmission {
+    key: SlotKey,
+    identity: ResidentIdentity<HeldWrite>,
+    was_ready: bool,
+}
+
+#[derive(Default)]
+struct RecordedHooks {
+    events: Mutex<Vec<GenerationEvent>>,
+    admission: Mutex<Option<RecordedAdmission>>,
+}
+
+impl GenerationHooks<HeldWrite> for RecordedHooks {
+    fn admitted(&self, key: SlotKey, identity: ResidentIdentity<HeldWrite>) {
+        let was_ready = identity.slot.upgrade().is_some_and(|slot| {
+            slot.with_ready(|ready| ready.records().identity()) == Some(identity.space())
+        });
+        self.events
+            .lock()
+            .push(GenerationEvent::Admitted(identity.space()));
+        *self.admission.lock() = Some(RecordedAdmission {
+            key,
+            identity,
+            was_ready,
+        });
+    }
+
+    fn withdrawn(&self, identity: SpaceIdentity) {
+        self.events
+            .lock()
+            .push(GenerationEvent::Withdrawn(identity));
+    }
+}
+
+#[test]
+fn stats_admission_token_runs_on_current_lane_without_foreground_write() {
+    let fixture = Fixture::new(1);
+    run_on_shard(move || async move {
+        let key = fixture.key(0);
+        let hooks = Arc::new(RecordedHooks::default());
+        let registry = fixture.registry_with_hooks(bounds(GIB, 16), hooks.clone());
+        drop(
+            registry
+                .published(key, within(Duration::from_secs(10)))
+                .await
+                .unwrap(),
+        );
+        let slot = registry.slot(key).unwrap();
+        let admission = hooks.admission.lock().take().unwrap();
+        assert_eq!(admission.key, key);
+        assert!(admission.was_ready, "admission preceded publication");
+        let (sent, received) = flume::bounded(1);
+        registry
+            .continue_resident(
+                admission.key,
+                &admission.identity,
+                HeldWrite,
+                move |running, _| {
+                    assert!(Arc::ptr_eq(&slot, &running));
+                    assert!(!running.lane().is_idle());
+                    sent.try_send(()).unwrap();
+                    async {}
+                },
+            )
+            .unwrap();
+        glommio::timer::timeout(Duration::from_secs(2), async {
+            received.recv_async().await.unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(registry.sample().cold_opens(), 1);
+    });
+}
+
+#[test]
+fn stats_admission_token_stale_after_reopen_is_refused() {
+    let fixture = Fixture::new(1);
+    run_on_shard(move || async move {
+        let key = fixture.key(0);
+        let hooks = Arc::new(RecordedHooks::default());
+        let registry = fixture.registry_with_hooks(bounds(GIB, 16), hooks.clone());
+        let deadline = within(Duration::from_secs(10));
+        let original = registry.published(key, deadline).await.unwrap();
+        let admission = hooks.admission.lock().take().unwrap();
+        let token = admission.identity;
+        assert_eq!(admission.key, key);
+        assert_eq!(token.space(), original.identity());
+        drop(original);
+
+        assert!(registry.evict_one());
+        assert!(token.slot.upgrade().is_none());
+        let reopened = registry.published(key, deadline).await.unwrap();
+        assert_eq!(token.space(), reopened.identity());
+
+        let result = registry.continue_resident(admission.key, &token, HeldWrite, |_, _| async {
+            panic!("stale admission token entered the replacement lane")
+        });
+        assert!(matches!(result, Err(ContinuationRefusal::Stale)));
+        assert!(registry.slot(key).unwrap().lane().is_idle());
+        assert_eq!(registry.sample().cold_opens(), 2);
+    });
+}
+
+#[test]
+fn stats_generation_hooks_continuation_refuses_stale() {
+    let fixture = Fixture::new(2);
+    run_on_shard(move || async move {
+        let key = fixture.key(0);
+        let registry = fixture.registry(bounds(GIB, 16));
+        let deadline = within(Duration::from_secs(10));
+        drop(registry.published(key, deadline).await.unwrap());
+        let slot = registry.slot(key).unwrap();
+        let identity = SpaceRegistry::resident_identity(&slot).unwrap();
+        let assert_stale = |key| {
+            let opens = registry.sample().cold_opens();
+            let result = registry.continue_resident(key, &identity, HeldWrite, |_, _| async {
+                panic!("stale continuation ran")
+            });
+            assert!(matches!(result, Err(ContinuationRefusal::Stale)));
+            assert_eq!(registry.sample().cold_opens(), opens);
+        };
+
+        registry.begin_retire(&slot, delete_request()).unwrap();
+        assert_stale(key);
+        assert!(registry.abort_retire(&slot));
+        drop(slot);
+        assert!(registry.evict_one());
+        assert_stale(key);
+
+        drop(registry.published(key, deadline).await.unwrap());
+        assert_stale(key);
+        let replacement = registry.slot(key).unwrap();
+        let mut wrong_space = SpaceRegistry::resident_identity(&replacement).unwrap();
+        wrong_space.space = fixture.spaces[1];
+        assert!(matches!(
+            registry.continue_resident(key, &wrong_space, HeldWrite, |_, _| async {
+                panic!("wrong physical generation ran")
+            }),
+            Err(ContinuationRefusal::Stale)
+        ));
+        assert_eq!(registry.sample().cold_opens(), 2);
+    });
+}
+
+#[test]
+fn stats_generation_hooks_continuation_lane_full() {
+    let fixture = Fixture::new(1);
+    run_on_shard(move || async move {
+        let key = fixture.key(0);
+        let registry = fixture.registry(bounds(GIB, 16));
+        drop(
+            registry
+                .published(key, within(Duration::from_secs(10)))
+                .await
+                .unwrap(),
+        );
+        let slot = registry.slot(key).unwrap();
+        let identity = SpaceRegistry::resident_identity(&slot).unwrap();
+        assert_eq!(
+            slot.lane()
+                .try_submit(
+                    HeldWrite,
+                    JobClass::Background,
+                    within(Duration::from_secs(10))
+                )
+                .unwrap()
+                .0,
+            LaneAdmission::StartDriver
+        );
+        let refusal = registry
+            .continue_resident(key, &identity, HeldWrite, |_, _| async {
+                panic!("refused continuation ran")
+            })
+            .unwrap_err();
+        assert!(matches!(
+            refusal,
+            ContinuationRefusal::Backpressure(error) if error.cause() == BackpressureCause::QueueFull
+        ));
+        assert_eq!(slot.lane().load().queued, 1);
+        finish_writes(&registry, key).await;
+    });
+}
+
+#[test]
+fn stats_generation_hooks_withdraw_by_identity() {
+    let fixture = Fixture::new(1);
+    let old = fixture.spaces[0];
+    let new = SpaceIdentity::new(
+        old.namespace(),
+        old.space(),
+        uuid::Uuid::from_bytes([0xAB; 16]),
+    )
+    .unwrap();
+    let slots = StatsRebuildSlots::new(NonZeroUsize::new(2).unwrap());
+    for space in [old, new] {
+        slots.admitted(
+            fixture.key(0),
+            ResidentIdentity::<HeldWrite> {
+                space,
+                slot: Weak::new(),
+            },
+        );
+    }
+    let attempt = slots.attempt(new).unwrap();
+    assert!(attempt > slots.attempt(old).unwrap());
+    <StatsRebuildSlots as GenerationHooks<HeldWrite>>::withdrawn(&slots, old);
+    assert_eq!(slots.len(), 1);
+    assert_eq!(slots.attempt(old), None);
+    assert_eq!(slots.attempt(new), Some(attempt));
+}
+
+#[test]
+fn stats_generation_hooks_close_withdraws_each_once() {
+    use GenerationEvent::{Admitted, Withdrawn};
+
+    let fixture = Fixture::new(4);
+    run_on_shard(move || async move {
+        let hooks = Arc::new(RecordedHooks::default());
+        let registry = fixture.registry_with_hooks(bounds(GIB, 16), hooks.clone());
+        let deadline = within(Duration::from_secs(10));
+        let key = fixture.key(0);
+        let a = fixture.spaces[0];
+        let b = fixture.spaces[1];
+        let c = fixture.spaces[2];
+        let d = fixture.spaces[3];
+
+        let missing = SlotKey::new(key.namespace(), SpaceId::from([0xFF; 16])).unwrap();
+        assert!(is_space_not_found(&refusal(
+            registry.published(missing, deadline).await
+        )));
+        assert!(hooks.events.lock().is_empty());
+
+        drop(registry.published(key, deadline).await.unwrap());
+        assert!(registry.evict_one());
+        drop(registry.published(key, deadline).await.unwrap());
+        let slot = registry.slot(key).unwrap();
+        assert!(registry.withdraw_for_reopen(key, &slot));
+        drop(slot);
+        drop(registry.published(key, deadline).await.unwrap());
+        let slot = registry.slot(key).unwrap();
+        registry.begin_retire(&slot, delete_request()).unwrap();
+        let draining = registry.drain_retired(&slot).unwrap();
+
+        drop(registry.published(fixture.key(1), deadline).await.unwrap());
+        let staged = registry.slot(fixture.key(1)).unwrap();
+        registry.begin_retire(&staged, delete_request()).unwrap();
+
+        drop(registry.published(fixture.key(2), deadline).await.unwrap());
+        let faulted = registry.slot(fixture.key(2)).unwrap();
+        registry.fault_slot(
+            fixture.key(2),
+            &faulted,
+            SlotFault::new(c, delete_request(), None),
+        );
+
+        drop(registry.published(fixture.key(3), deadline).await.unwrap());
+        registry.close().await;
+        registry.close().await;
+        let events = hooks.events.lock();
+        assert_eq!(
+            &events[..10],
+            &[
+                Admitted(a),
+                Withdrawn(a),
+                Admitted(a),
+                Withdrawn(a),
+                Admitted(a),
+                Withdrawn(a),
+                Admitted(b),
+                Admitted(c),
+                Withdrawn(c),
+                Admitted(d)
+            ]
+        );
+        assert_eq!(events.len(), 12);
+        assert!(events[10..].contains(&Withdrawn(b)));
+        assert!(events[10..].contains(&Withdrawn(d)));
+        drop(draining);
+    });
+}
+
+#[test]
+fn stats_generation_hooks_slots_bound_by_residency() {
+    for spaces in [3, 6] {
+        let fixture = Fixture::new(spaces);
+        run_on_shard(move || async move {
+            let bounds = bounds(TWO_RESIDENT_SHARE, 16);
+            let hooks = Arc::new(StatsRebuildSlots::new(bounds.max_resident()));
+            let registry = fixture.registry_with_hooks(bounds, hooks.clone());
+            for index in 0..usize::from(spaces) {
+                drop(
+                    registry
+                        .published(fixture.key(index), within(Duration::from_secs(10)))
+                        .await
+                        .unwrap(),
+                );
+                assert_eq!(hooks.len(), (index + 1).min(2));
+            }
+            registry.close().await;
+            assert_eq!(hooks.len(), 0);
+        });
+    }
 }

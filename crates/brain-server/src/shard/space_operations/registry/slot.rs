@@ -505,7 +505,7 @@ impl ReadySlot {
         Self { records, custody }
     }
 
-    #[cfg(test)]
+    /// Returns the shared records for this resident space.
     pub fn records(&self) -> &Arc<ResidentSpaceRecords> {
         &self.records
     }

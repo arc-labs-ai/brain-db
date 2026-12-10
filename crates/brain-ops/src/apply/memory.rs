@@ -5,6 +5,7 @@
 use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId};
 use brain_metadata::extraction::queue::ExtractionQueueError;
 use brain_metadata::registry::RegistryError;
+use brain_metadata::space_stats::{record_transition, StatsBudget, StatsImage};
 use brain_metadata::tables::memory::{
     space_timeline_key, MemoryMetadata, MemoryScopeIndexError, MEMORIES_BY_SPACE_TIMELINE_TABLE,
     MEMORIES_TABLE,
@@ -96,12 +97,16 @@ pub fn apply_upsert_memory(
 
     // Memory row.
     let memory_is_new = {
+        let after = StatsImage::of(&row);
         let mut memories_t = wtxn
             .open_table(MEMORIES_TABLE)
             .map_err(|e| ApplyError::storage("open MEMORIES", &e))?;
         let displaced = memories_t
             .insert(&id.to_be_bytes(), row)
-            .map_err(|e| ApplyError::storage("MEMORIES insert", &e))?;
+            .map_err(|e| ApplyError::storage("MEMORIES insert", &e))?
+            .map(|old| StatsImage::of(&old.value()));
+        drop(memories_t);
+        record_stats(wtxn, displaced, after)?;
         displaced.is_none()
     };
 
@@ -326,12 +331,16 @@ pub fn apply_tombstone_memory(
 
     // Persist the tombstone-stamped row.
     {
+        let after = StatsImage::of(&row);
         let mut memories_t = wtxn
             .open_table(MEMORIES_TABLE)
             .map_err(|e| ApplyError::storage("open MEMORIES", &e))?;
-        memories_t
+        let displaced = memories_t
             .insert(&id.to_be_bytes(), row)
-            .map_err(|e| ApplyError::storage("MEMORIES insert (tombstone)", &e))?;
+            .map_err(|e| ApplyError::storage("MEMORIES insert (tombstone)", &e))?
+            .map(|old| StatsImage::of(&old.value()));
+        drop(memories_t);
+        record_stats(wtxn, displaced, after)?;
     }
     if was_active {
         brain_metadata::registry::tombstone_space_memory(wtxn, namespace_id, space_bytes).map_err(
@@ -495,11 +504,26 @@ fn write_memory(
     id: MemoryId,
     row: MemoryMetadata,
 ) -> Result<(), ApplyError> {
+    let after = StatsImage::of(&row);
     let mut t = wtxn
         .open_table(MEMORIES_TABLE)
         .map_err(|e| ApplyError::storage("open MEMORIES", &e))?;
-    t.insert(&id.to_be_bytes(), row)
-        .map_err(|e| ApplyError::storage("MEMORIES insert", &e))?;
+    let displaced = t
+        .insert(&id.to_be_bytes(), row)
+        .map_err(|e| ApplyError::storage("MEMORIES insert", &e))?
+        .map(|old| StatsImage::of(&old.value()));
+    drop(t);
+    record_stats(wtxn, displaced, after)
+}
+
+/// Move the memory's slot between its space's stats bitmaps in the same
+/// transaction as the row write.
+fn record_stats(
+    wtxn: &WriteTransaction,
+    before: Option<StatsImage>,
+    after: StatsImage,
+) -> Result<(), ApplyError> {
+    let _work = record_transition(wtxn, &StatsBudget::PER_SPACE, before, Some(after))?;
     Ok(())
 }
 
@@ -1511,5 +1535,227 @@ mod tests {
             meta.memory_count, 1,
             "the space counts one memory, however many times its record replays"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // Space stats: every memory-row apply keeps the space's bitmap index
+    // equal to a recount of its rows.
+    // -----------------------------------------------------------------
+
+    const STATS_DAY: u64 = 86_400 * 1_000_000_000;
+
+    fn stats_write() -> Write {
+        write_in(ns_a(), real_space())
+    }
+
+    fn stats_scope() -> brain_metadata::RowScope {
+        brain_metadata::RowScope::new(ns_a(), real_space())
+    }
+
+    fn stats_id(slot: u64) -> MemoryId {
+        MemoryId::pack(ns_a().raw(), slot, 1)
+    }
+
+    fn stats_upsert(slot: u64, kind: MemoryKind, session: u64, day: u64) -> Phase {
+        Phase::UpsertMemory {
+            id: stats_id(slot),
+            text: format!("stats memory {slot}"),
+            vector: Box::new([0.0_f32; VECTOR_DIM]),
+            kind,
+            salience: brain_core::Salience::default(),
+            session_id: SessionId(session),
+            created_at_unix_nanos: day * STATS_DAY + slot,
+            occurred_at_unix_nanos: None,
+            arena_slot: slot,
+            embedding_model_fp: [0xAA; 16],
+            content_hash: None,
+            deduplicate: false,
+            subject: None,
+            tier: brain_core::TrustTier::Observed,
+        }
+    }
+
+    fn stats_tombstone(slot: u64, mode: crate::write::phase::TombstoneMode) -> Phase {
+        Phase::Tombstone {
+            target: TombstoneTarget::Memory {
+                id: stats_id(slot),
+                mode,
+            },
+            reason: 1,
+            at_unix_nanos: 1_700_000_001_000,
+        }
+    }
+
+    /// Apply one phase in its own transaction; a refused phase commits
+    /// nothing.
+    fn stats_apply(
+        db: &MetadataDb,
+        keys: &brain_metadata::registry::keys::InMemorySpaceKeys,
+        phase: &Phase,
+    ) -> Result<PhaseAck, ApplyError> {
+        let write = stats_write();
+        let wtxn = db.write_txn().unwrap();
+        let applied = match phase {
+            Phase::UpsertMemory { .. } => apply_upsert_memory(
+                &wtxn,
+                keys,
+                &brain_metadata::tables::entity_mention::fixture_entity_keys(),
+                phase,
+                &write,
+            ),
+            Phase::Tombstone { .. } => apply_tombstone_memory(&wtxn, phase, &write),
+            Phase::UpdateKind { .. } => apply_update_kind(&wtxn, phase, &write),
+            Phase::UpdateSession { .. } => apply_update_session(&wtxn, phase, &write),
+            _ => panic!("not a memory phase"),
+        };
+        if applied.is_ok() {
+            wtxn.commit().unwrap();
+        } else {
+            wtxn.abort().unwrap();
+        }
+        applied
+    }
+
+    fn stats_cardinality(
+        db: &MetadataDb,
+        dimension: brain_metadata::space_stats::StatsDimension,
+    ) -> u64 {
+        use brain_metadata::space_stats::{RedbSpaceStats, StatsAnswer, StatsProvider};
+        let rtxn = db.read_txn().unwrap();
+        match RedbSpaceStats::new(&rtxn, stats_scope())
+            .cardinality(dimension)
+            .unwrap()
+        {
+            StatsAnswer::Exact(members) => members,
+            StatsAnswer::Unindexed => panic!("{dimension:?} is indexed"),
+        }
+    }
+
+    /// The stored index equals a recount of the space's memory rows.
+    fn assert_stats_match_recount(db: &MetadataDb, context: &str) {
+        use brain_metadata::space_stats::{reconcile_space_stats, StatsReconcile};
+        let wtxn = db.write_txn().unwrap();
+        let outcome = reconcile_space_stats(&wtxn, &StatsBudget::PER_SPACE, stats_scope()).unwrap();
+        wtxn.abort().unwrap();
+        assert_eq!(outcome, StatsReconcile::Exact, "{context}");
+    }
+
+    #[test]
+    fn stats_follow_upsert_kind_session_and_tombstone() {
+        use brain_metadata::space_stats::StatsDimension::{Day, Kind, Session, Tombstoned};
+        let (_dir, db) = open_db();
+        let keys = brain_metadata::registry::keys::InMemorySpaceKeys::new();
+        let slot = 3;
+
+        stats_apply(&db, &keys, &stats_upsert(slot, MemoryKind::Episodic, 7, 4)).unwrap();
+        assert_eq!(stats_cardinality(&db, Kind(0)), 1);
+        assert_eq!(stats_cardinality(&db, Session(7)), 1);
+        assert_eq!(stats_cardinality(&db, Day(4)), 1);
+        assert_stats_match_recount(&db, "upsert");
+
+        let kind = Phase::UpdateKind {
+            id: stats_id(slot),
+            new_kind: MemoryKind::Semantic,
+        };
+        stats_apply(&db, &keys, &kind).unwrap();
+        assert_eq!(stats_cardinality(&db, Kind(0)), 0);
+        assert_eq!(stats_cardinality(&db, Kind(1)), 1);
+        assert_eq!(stats_cardinality(&db, Session(7)), 1);
+        assert_stats_match_recount(&db, "update kind");
+
+        let session = Phase::UpdateSession {
+            id: stats_id(slot),
+            new_session_id: SessionId(8),
+        };
+        stats_apply(&db, &keys, &session).unwrap();
+        assert_eq!(stats_cardinality(&db, Session(7)), 0);
+        assert_eq!(stats_cardinality(&db, Session(8)), 1);
+        assert_eq!(stats_cardinality(&db, Kind(1)), 1);
+        assert_stats_match_recount(&db, "update session");
+
+        let soft = stats_tombstone(slot, crate::write::phase::TombstoneMode::Soft);
+        stats_apply(&db, &keys, &soft).unwrap();
+        for dimension in [Kind(1), Session(8), Day(4)] {
+            assert_eq!(stats_cardinality(&db, dimension), 0, "{dimension:?}");
+        }
+        assert_eq!(stats_cardinality(&db, Tombstoned), 1);
+        assert_stats_match_recount(&db, "soft tombstone");
+
+        stats_apply(&db, &keys, &stats_upsert(4, MemoryKind::Semantic, 8, 4)).unwrap();
+        let hard = stats_tombstone(4, crate::write::phase::TombstoneMode::Hard);
+        stats_apply(&db, &keys, &hard).unwrap();
+        assert_eq!(stats_cardinality(&db, Tombstoned), 2);
+        assert_eq!(stats_cardinality(&db, Kind(1)), 0);
+        assert_stats_match_recount(&db, "hard tombstone");
+    }
+
+    /// A seeded sequence of the real memory applies over a small pool of
+    /// slots. After every committed phase the index equals a recount.
+    #[test]
+    fn stats_equal_a_recount_after_every_memory_apply() {
+        use crate::write::phase::TombstoneMode;
+        let kinds = [
+            MemoryKind::Episodic,
+            MemoryKind::Semantic,
+            MemoryKind::Consolidated,
+        ];
+        for seed in [0x9E37_79B9_7F4A_7C15_u64, 0xD1B5_4A32_D192_ED03] {
+            let (_dir, db) = open_db();
+            let keys = brain_metadata::registry::keys::InMemorySpaceKeys::new();
+            let mut state = seed;
+            let mut next = move || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            let mut written = [false; 6];
+            for step in 0..120 {
+                let roll = next();
+                let slot = roll % 6;
+                let pick = |n: u64| ((roll >> 8) % n) as usize;
+                let phase = match (roll >> 4) % 5 {
+                    _ if !written[slot as usize] => {
+                        stats_upsert(slot, kinds[pick(3)], (roll >> 16) % 3, (roll >> 24) % 2)
+                    }
+                    0 => Phase::UpdateKind {
+                        id: stats_id(slot),
+                        new_kind: kinds[pick(3)],
+                    },
+                    1 => Phase::UpdateSession {
+                        id: stats_id(slot),
+                        new_session_id: SessionId((roll >> 16) % 3),
+                    },
+                    2 => stats_tombstone(slot, TombstoneMode::Soft),
+                    3 => stats_tombstone(slot, TombstoneMode::Hard),
+                    _ => stats_upsert(slot, kinds[pick(3)], (roll >> 16) % 3, (roll >> 24) % 2),
+                };
+                stats_apply(&db, &keys, &phase)
+                    .unwrap_or_else(|e| panic!("seed {seed:#x} step {step}: {e:?}"));
+                written[slot as usize] = true;
+                assert_stats_match_recount(&db, &format!("seed {seed:#x} step {step}"));
+            }
+        }
+    }
+
+    #[test]
+    fn space_stats_errors_keep_their_type() {
+        use brain_metadata::space_stats::{IdentityChanged, SpaceStatsError};
+        let error = ApplyError::from(SpaceStatsError::IdentityChanged(IdentityChanged));
+        assert!(matches!(
+            error,
+            ApplyError::SpaceStats(SpaceStatsError::IdentityChanged(_))
+        ));
+        assert_eq!(error.tag(), "space_stats");
+        let storage = ApplyError::from(SpaceStatsError::Storage(redb::StorageError::Io(
+            std::io::Error::other("disk"),
+        )));
+        assert!(matches!(
+            storage,
+            ApplyError::Storage {
+                fault: super::super::StorageFault::Transient,
+                ..
+            }
+        ));
     }
 }

@@ -50,6 +50,8 @@ use brain_metadata::llm_credential::{
 use brain_metadata::tables::llm_credential::{CredentialPurpose, ProviderKind};
 use brain_metadata::tables::scope::SPACE_BASE;
 use parking_lot::RwLock;
+use tokio::sync::oneshot;
+use tracing::Instrument;
 
 use crate::shard::tenant_embedder::EmbedTransportPool;
 
@@ -176,9 +178,9 @@ impl StoreCredentialResolver {
     /// key. The credential is `Missing` only once every shard has answered
     /// that it has none, and `Unavailable` when any shard could not answer —
     /// the key may be behind the shard that could not.
-    fn lookup(&self, namespace: &str) -> Lookup {
+    fn lookup(credentials: Arc<ShardCredentials>, namespace: &str) -> Lookup {
         let mut faulted = false;
-        for access in self.credentials.published() {
+        for access in credentials.published() {
             match access.open(namespace, SPACE_BASE, CredentialPurpose::Chat) {
                 Ok(Some((status, key))) => {
                     return match String::from_utf8(key.to_vec()) {
@@ -213,6 +215,27 @@ impl StoreCredentialResolver {
         } else {
             Lookup::Missing
         }
+    }
+
+    /// Submit a shard-local storage job and return its sendable reply.
+    fn start_lookup(&self, namespace: &str) -> oneshot::Receiver<Lookup> {
+        let credentials = Arc::clone(&self.credentials);
+        let namespace = namespace.to_owned();
+        let (reply, result) = oneshot::channel();
+        glommio::spawn_local(
+            async move {
+                let lookup = brain_ops::dispatch::blocking_storage(move || {
+                    Self::lookup(credentials, &namespace)
+                })
+                .await;
+                if reply.send(lookup).is_err() {
+                    tracing::debug!("credential lookup caller cancelled");
+                }
+            }
+            .in_current_span(),
+        )
+        .detach();
+        result
     }
 
     /// The client for an opened credential, over the pooled transport for its
@@ -250,7 +273,19 @@ impl LlmCredentialResolver for StoreCredentialResolver {
         // only model the tenant's key is known to pay for. An extractor
         // asking for something else would bill a call the key may not cover.
         Box::pin(async move {
-            match self.lookup(namespace) {
+            let lookup = match self.start_lookup(namespace).await {
+                Ok(lookup) => lookup,
+                Err(error) => {
+                    tracing::error!(
+                        target: "brain_server::credential_resolver",
+                        namespace,
+                        error = %error,
+                        "credential lookup task ended without a reply",
+                    );
+                    return CredentialOutcome::Unavailable;
+                }
+            };
+            match lookup {
                 Lookup::Found {
                     kind,
                     base_url,
@@ -271,14 +306,14 @@ impl LlmCredentialResolver for StoreCredentialResolver {
         })
     }
 
-    /// Answers from the store directly rather than from a cache.
+    /// Reads the store synchronously. Call this off the reactor.
     ///
     /// The store is local, so the answer is definitive and a write for a
     /// namespace with no credential is refused at admission with a reason
     /// rather than admitted and failed later in a derivation stage. Only a
     /// storage fault leaves the question open.
     fn can_serve(&self, namespace: &str, _preferred_model: Option<&str>) -> Option<bool> {
-        match self.lookup(namespace) {
+        match Self::lookup(Arc::clone(&self.credentials), namespace) {
             Lookup::Found { .. } => Some(true),
             Lookup::Missing => Some(false),
             // A storage fault is not evidence of a missing key, so this stays
@@ -353,10 +388,66 @@ impl EmbedTransportPool for PooledEmbedTransports {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
-    use brain_metadata::llm_credential::CredentialWrite;
+    use brain_metadata::llm_credential::{CredentialWrite, NamespaceDirectoryError};
     use brain_metadata::tables::scope::DeclScope;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::time::Duration;
+
+    /// Parks one directory lookup before it can open the credential store.
+    #[derive(Debug)]
+    pub struct ParkedCredentialDirectory {
+        inner: Arc<ShardNamespaceDirectory>,
+        namespace: &'static str,
+        park_on_call: usize,
+        calls: AtomicUsize,
+        entered: Sender<()>,
+        release: parking_lot::Mutex<Receiver<()>>,
+    }
+
+    impl ParkedCredentialDirectory {
+        pub fn new(
+            inner: Arc<ShardNamespaceDirectory>,
+            namespace: &'static str,
+            park_on_call: usize,
+        ) -> (Arc<Self>, Receiver<()>, Sender<()>) {
+            let (entered, wait_for_entry) = mpsc::channel();
+            let (release, wait_for_release) = mpsc::channel();
+            (
+                Arc::new(Self {
+                    inner,
+                    namespace,
+                    park_on_call,
+                    calls: AtomicUsize::new(0),
+                    entered,
+                    release: parking_lot::Mutex::new(wait_for_release),
+                }),
+                wait_for_entry,
+                release,
+            )
+        }
+    }
+
+    impl NamespaceDirectory for ParkedCredentialDirectory {
+        fn paths_for(
+            &self,
+            namespace: &str,
+        ) -> Result<brain_storage::NamespacePaths, NamespaceDirectoryError> {
+            let paths = self.inner.paths_for(namespace)?;
+            if namespace == self.namespace
+                && self.calls.fetch_add(1, Ordering::Relaxed) + 1 == self.park_on_call
+            {
+                self.entered.send(()).expect("signal the parked open");
+                self.release
+                    .lock()
+                    .recv_timeout(Duration::from_secs(6))
+                    .map_err(|error| NamespaceDirectoryError::Unavailable(error.to_string()))?;
+            }
+            Ok(paths)
+        }
+    }
 
     const NS: &str = "acme";
     const NOW: u64 = 1_700_000_000_000_000_000;
@@ -418,11 +509,7 @@ mod tests {
         assert_eq!(directory.paths_for(NS).unwrap().uuid(), expected);
     }
 
-    /// A one-shard deployment holding `NS`, with a resolver over it.
-    fn resolver(dir: &tempfile::TempDir) -> StoreCredentialResolver {
-        let ring = brain_crypto::load_or_create(dir.path()).expect("a sealing key");
-        let credentials = Arc::new(ShardCredentials::new(Arc::new(ring)));
-
+    fn shard_directory(dir: &tempfile::TempDir) -> Arc<ShardNamespaceDirectory> {
         let shard_root = dir.path().join("0");
         brain_storage::ensure_dirs(&shard_root).expect("the shard directories");
         let shard = Arc::new(
@@ -431,12 +518,24 @@ mod tests {
         );
         {
             let wtxn = shard.write_txn().expect("a write transaction");
-            brain_metadata::namespace::namespace_intern_or_get(&wtxn, NS, NOW)
-                .expect("intern the namespace");
+            for namespace in [NS, "globex"] {
+                brain_metadata::namespace::namespace_intern_or_get(&wtxn, namespace, NOW)
+                    .expect("intern the namespace");
+            }
             wtxn.commit().expect("commit");
         }
         let stores = brain_planner::executor::context::NamespaceStores::new(shard, shard_root);
-        credentials.open_for_shard(stores.shared().clone(), stores.catalog().clone());
+        Arc::new(ShardNamespaceDirectory::new(
+            stores.shared().clone(),
+            stores.catalog().clone(),
+        ))
+    }
+
+    /// A one-shard deployment holding `NS`, with a resolver over it.
+    fn resolver(dir: &tempfile::TempDir) -> StoreCredentialResolver {
+        let ring = brain_crypto::load_or_create(dir.path()).expect("a sealing key");
+        let credentials = Arc::new(ShardCredentials::new(Arc::new(ring)));
+        credentials.publish(shard_directory(dir));
 
         StoreCredentialResolver::over_pool(
             credentials,
@@ -451,7 +550,11 @@ mod tests {
     }
 
     fn register(r: &StoreCredentialResolver, base_url: &str, key: &str) {
-        r.credentials.published()[0]
+        register_chat(&r.credentials.published()[0], base_url, key);
+    }
+
+    fn register_chat(access: &LlmCredentialAccess, base_url: &str, key: &str) {
+        access
             .put(
                 DeclScope::base(NS),
                 CredentialWrite {
@@ -467,6 +570,121 @@ mod tests {
             .expect("register");
     }
 
+    #[test]
+    fn credential_resolver_off_reactor_parked_lookup_keeps_sibling_progress() {
+        use futures_lite::FutureExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let directory = shard_directory(&dir);
+        let ring = Arc::new(brain_crypto::load_or_create(dir.path()).unwrap());
+        register_chat(
+            &LlmCredentialAccess::new(Arc::clone(&ring), directory.clone()),
+            "https://api.openai.com/v1",
+            "sk-tenant",
+        );
+
+        let (parked, entered, release) = ParkedCredentialDirectory::new(directory.clone(), NS, 1);
+        let credentials = Arc::new(ShardCredentials::new(Arc::clone(&ring)));
+        credentials.publish(parked);
+        let resolver = StoreCredentialResolver::new(credentials);
+
+        brain_ops::test_support::run_in_glommio(move || async move {
+            let sibling = glommio::spawn_local(
+                async move {
+                    async {
+                        loop {
+                            match entered.try_recv() {
+                                Ok(()) => break,
+                                Err(mpsc::TryRecvError::Empty) => {
+                                    glommio::timer::sleep(Duration::from_millis(5)).await;
+                                }
+                                Err(error) => panic!("credential open did not park: {error}"),
+                            }
+                        }
+                    }
+                    .or(async {
+                        glommio::timer::sleep(Duration::from_secs(2)).await;
+                        panic!("sibling did not see the parked credential open");
+                    })
+                    .await;
+                    release
+                        .send(())
+                        .expect("release the parked credential open");
+                }
+                .in_current_span(),
+            );
+            let outcome = resolver.client_for(NS, None).await;
+            assert!(
+                matches!(outcome, CredentialOutcome::Ready(_)),
+                "credential open timed out before the sibling could release it"
+            );
+            sibling.await;
+            drop(resolver);
+
+            assert_busy_lookup_is_unavailable(ring, directory).await;
+        });
+    }
+
+    async fn assert_busy_lookup_is_unavailable(
+        ring: Arc<KeyRing>,
+        directory: Arc<ShardNamespaceDirectory>,
+    ) {
+        use brain_core::{Ceiling, MemoryBudget};
+        use brain_metadata::llm_credential::LlmCredentialDb;
+        use std::num::{NonZeroU64, NonZeroUsize};
+        use std::sync::atomic::AtomicBool;
+        use std::time::Instant;
+
+        let capacity = NonZeroUsize::MIN;
+        let cache_bytes = NonZeroUsize::new(LlmCredentialDb::CACHE_BYTES).unwrap();
+        let budget = MemoryBudget::new(Ceiling::Sensed(
+            NonZeroU64::new(cache_bytes.get() as u64).unwrap(),
+        ));
+        let access = Arc::new(
+            LlmCredentialAccess::new(Arc::clone(&ring), directory).with_admission(
+                budget,
+                cache_bytes,
+                capacity,
+            ),
+        );
+        let credentials = Arc::new(ShardCredentials::new(ring));
+        credentials.published.write().push(Arc::clone(&access));
+        let resolver = StoreCredentialResolver::new(credentials);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let finished = Arc::new(AtomicBool::new(false));
+        let holder_finished = Arc::clone(&finished);
+        let span = tracing::Span::current();
+        let holder = std::thread::spawn(move || {
+            span.in_scope(|| {
+                while !holder_finished.load(Ordering::Acquire) && Instant::now() < deadline {
+                    match access.list("globex") {
+                        Ok(_) | Err(LlmCredentialError::StoresBusy) => {}
+                        Err(error) => panic!("competing credential store failed: {error}"),
+                    }
+                }
+            });
+        });
+        let outcome = loop {
+            let outcome = resolver.client_for(NS, None).await;
+            if !matches!(outcome, CredentialOutcome::Ready(_)) || Instant::now() >= deadline {
+                break outcome;
+            }
+        };
+        finished.store(true, Ordering::Release);
+        brain_ops::dispatch::blocking_storage(move || {
+            holder
+                .join()
+                .expect("competing credential lookup completed");
+        })
+        .await;
+        assert!(matches!(outcome, CredentialOutcome::Unavailable));
+        assert!(matches!(
+            resolver.client_for(NS, None).await,
+            CredentialOutcome::Ready(_)
+        ));
+    }
+
     /// A credential re-pointed at another host must not be served by the
     /// client built for the old one, even when nothing else about it moved.
     #[test]
@@ -475,7 +693,7 @@ mod tests {
         let r = resolver(&dir);
 
         register(&r, "https://api.openai.com/v1", "sk-tenant");
-        let first = r.lookup(NS);
+        let first = StoreCredentialResolver::lookup(Arc::clone(&r.credentials), NS);
         let Lookup::Found {
             kind,
             base_url,
@@ -501,7 +719,7 @@ mod tests {
             base_url,
             model,
             api_key,
-        } = r.lookup(NS)
+        } = StoreCredentialResolver::lookup(Arc::clone(&r.credentials), NS)
         else {
             panic!("the re-pointed credential is installed");
         };
@@ -703,7 +921,10 @@ mod tests {
         r.credentials.published.write().push(holder);
 
         assert!(
-            matches!(r.lookup(NS), Lookup::Found { .. }),
+            matches!(
+                StoreCredentialResolver::lookup(Arc::clone(&r.credentials), NS),
+                Lookup::Found { .. }
+            ),
             "the key registered on the later shard must be found",
         );
     }
@@ -715,7 +936,10 @@ mod tests {
         let r = resolver(&dir);
         publish_empty_shard(&r.credentials, &dir, "1");
 
-        assert!(matches!(r.lookup(NS), Lookup::Missing));
+        assert!(matches!(
+            StoreCredentialResolver::lookup(Arc::clone(&r.credentials), NS),
+            Lookup::Missing
+        ));
     }
 
     /// A shard that cannot read its registry may be the one holding the key.
@@ -734,6 +958,9 @@ mod tests {
             )),
         );
 
-        assert!(matches!(r.lookup(NS), Lookup::Unavailable));
+        assert!(matches!(
+            StoreCredentialResolver::lookup(Arc::clone(&r.credentials), NS),
+            Lookup::Unavailable
+        ));
     }
 }

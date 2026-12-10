@@ -24,8 +24,8 @@
 //! Note: `weights_file` is hashed *separately* into 32 bytes (the full
 //! BLAKE3 output), then those 32 bytes are appended to the outer hasher.
 //!
-//! This module also owns [`cache_key`], the dispatcher cache's key, which is
-//! keyed on the retrieval role as well as the text.
+//! This module also owns [`EmbedRole`], the side of retrieval a vector was
+//! produced for, which the cue cache keys on beside the text.
 
 use std::io::Read;
 use std::path::Path;
@@ -124,32 +124,15 @@ pub enum EmbedRole {
 }
 
 impl EmbedRole {
-    /// The byte string that separates this role's key space from the
+    /// The byte that separates this role's cue-cache key space from the
     /// other's.
-    const fn domain(self) -> &'static [u8] {
+    #[must_use]
+    pub const fn key_tag(self) -> u8 {
         match self {
-            Self::Passage => b"passage:",
-            Self::Query => b"query:",
+            Self::Passage => 0,
+            Self::Query => 1,
         }
     }
-}
-
-/// Key under which `crate::dispatcher::CachingDispatcher` stores the vector
-/// for `text` embedded on `role`.
-///
-/// The role is part of the key, so the passage and query vectors for one
-/// surface text occupy separate rows even when the provider applies no
-/// query prefix and the two inputs are byte-identical. 16 bytes are enough
-/// that collision probability at 10⁶ entries is ≈ 10⁻¹⁹.
-#[must_use]
-pub fn cache_key(role: EmbedRole, text: &str) -> [u8; 16] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(role.domain());
-    hasher.update(text.as_bytes());
-    let full = hasher.finalize();
-    full.as_bytes()[..16]
-        .try_into()
-        .expect("invariant: BLAKE3 digest is 32 bytes, so the 16-byte prefix exists")
 }
 
 /// Compute the BLAKE3 of a file by streaming 64 KiB chunks. Avoids
@@ -318,43 +301,6 @@ mod tests {
             fp, expected,
             "fingerprint algorithm changed; recompute the expected value and ensure no stored \
              fingerprints rely on the old algorithm"
-        );
-    }
-
-    #[test]
-    fn cache_key_deterministic_and_16_bytes() {
-        let a = cache_key(EmbedRole::Passage, "hello");
-        let b = cache_key(EmbedRole::Passage, "hello");
-        assert_eq!(a, b);
-        assert_eq!(a.len(), 16);
-        let c = cache_key(EmbedRole::Passage, "hellO"); // case sensitive
-        assert_ne!(a, c);
-        let d = cache_key(EmbedRole::Passage, "");
-        assert_ne!(a, d);
-    }
-
-    #[test]
-    fn the_two_roles_never_share_a_key() {
-        // The whole point of the role in the key: one surface text is two
-        // cache rows, so a query vector is never handed to a passage lookup
-        // however a provider marks the two sides apart.
-        for text in ["", "hello", "Represent this sentence: hello"] {
-            assert_ne!(
-                cache_key(EmbedRole::Passage, text),
-                cache_key(EmbedRole::Query, text),
-                "role must separate the key space for {text:?}",
-            );
-        }
-    }
-
-    #[test]
-    fn a_role_prefix_is_not_confusable_with_text() {
-        // Domain separation has to survive a text that begins with the other
-        // role's own tag; length-free concatenation of two attacker-chosen
-        // strings is where that normally breaks.
-        assert_ne!(
-            cache_key(EmbedRole::Passage, "query:hello"),
-            cache_key(EmbedRole::Query, "hello"),
         );
     }
 }

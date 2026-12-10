@@ -104,6 +104,7 @@ pub struct OpsContext {
     /// Inner executor context — embedder, index, metadata, writer.
     /// Handlers borrow this to call brain-planner's `execute_*`.
     pub executor: ExecutorContext,
+    caller_namespace_name: Option<(brain_core::NamespaceId, Arc<str>)>,
     /// Wire-level session that issued **this request**, stamped
     /// per-request by `brain-ops::dispatch` from the authenticated
     /// caller. Transaction handlers compare it against the opener's
@@ -238,6 +239,9 @@ pub struct OpsContext {
     /// Resolves the embedder a tenant's writes and reads run through.
     /// `None` means every tenant embeds on the operator's key.
     pub tenant_embedder_resolver: Option<Arc<dyn TenantEmbedderResolver>>,
+    /// The process's cue cache, which every embedder this shard hands out is
+    /// scoped through, one namespace at a time. Disabled unless installed.
+    pub cue_cache: Arc<brain_embed::CueCache>,
     /// What to do with a write whose tenant has registered no embedding
     /// credential. The operator's call, because it decides who pays.
     pub no_embed_credential_policy: NoEmbedCredentialPolicy,
@@ -308,6 +312,26 @@ pub struct OpsContext {
 }
 
 impl OpsContext {
+    /// Bind the authenticated namespace ID and name together for this request.
+    #[must_use]
+    pub fn with_named_caller_namespace(mut self, id: brain_core::NamespaceId, name: &str) -> Self {
+        self.executor = self.executor.with_caller_namespace(id);
+        self.caller_namespace_name = Some((id, Arc::from(name)));
+        self
+    }
+
+    /// Return the name bound to the requested namespace ID.
+    #[must_use]
+    pub fn caller_namespace_name(&self, id: brain_core::NamespaceId) -> Option<&str> {
+        if id.is_system() {
+            return Some(brain_extractors::SYSTEM_NAMESPACE);
+        }
+        self.caller_namespace_name
+            .as_ref()
+            .filter(|(bound, _)| *bound == id)
+            .map(|(_, name)| name.as_ref())
+    }
+
     /// Add the exact authority resolved and validated by the space owner for
     /// this request. Ordinary request contexts leave it absent.
     #[must_use]
@@ -469,6 +493,7 @@ impl OpsContext {
         Self {
             executor,
             hype_cleanup,
+            caller_namespace_name: None,
             caller_connection_id: [0u8; 16],
             caller_trust_tier: brain_core::TrustTier::Observed,
             caller_writer_channel: brain_core::WriterChannel::first_party(0),
@@ -491,6 +516,7 @@ impl OpsContext {
             embed_provider_registry: None,
             embed_key_probe: None,
             tenant_embedder_resolver: None,
+            cue_cache: Arc::new(brain_embed::CueCache::disabled()),
             no_embed_credential_policy: NoEmbedCredentialPolicy::FallbackToOperator,
             llm_credentials: None,
             lexical: LexicalUpdates::default(),
@@ -653,6 +679,13 @@ impl OpsContext {
         resolver: Option<Arc<dyn TenantEmbedderResolver>>,
     ) -> Self {
         self.tenant_embedder_resolver = resolver;
+        self
+    }
+
+    /// Install the process's cue cache.
+    #[must_use]
+    pub fn with_cue_cache(mut self, cache: Arc<brain_embed::CueCache>) -> Self {
+        self.cue_cache = cache;
         self
     }
 
@@ -969,6 +1002,48 @@ mod tests {
 
     fn context(root: &std::path::Path) -> OpsContext {
         crate::test_support::keyed_ops_context_for_tests(Arc::new(NoEmbedding), root).ctx
+    }
+
+    #[test]
+    fn effective_embed_namespace_uses_authenticated_request_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let caller = crate::dispatch::RequestCaller::from_scope(
+            brain_core::SpaceId(uuid::Uuid::from_u128(7)),
+            [0; 16],
+            [1; 16],
+            "effective-tenant".to_owned(),
+            0,
+        );
+        let scoped = crate::dispatch::build_per_request_ctx(&caller, &ctx)
+            .unwrap()
+            .unwrap();
+        let id = scoped.executor.caller_namespace;
+        assert!(!id.is_system());
+        assert_eq!(scoped.caller_namespace_name(id), Some("effective-tenant"));
+        assert_eq!(ctx.caller_namespace_name(id), None);
+        assert_eq!(
+            scoped.caller_namespace_name(brain_core::NamespaceId::SYSTEM),
+            Some(brain_extractors::SYSTEM_NAMESPACE)
+        );
+    }
+
+    #[test]
+    fn effective_embed_namespace_missing_internal_mapping_refuses() {
+        crate::test_support::run_in_glommio(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let mut ctx = context(dir.path());
+            ctx.executor = ctx
+                .executor
+                .with_caller_namespace(brain_core::NamespaceId::from(4_000_000));
+            assert!(matches!(
+                crate::handlers::embed_credential::caller_embedder_for(
+                    &ctx, crate::handlers::embed_credential::EmbedUse::Write
+                ).await,
+                Err(OpError::NamespaceStorageUnavailable { detail })
+                    if detail == "embedding namespace name unavailable"
+            ));
+        });
     }
 
     fn installed(

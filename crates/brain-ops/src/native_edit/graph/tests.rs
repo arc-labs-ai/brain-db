@@ -22,7 +22,7 @@ use brain_storage::{NamespaceUuid, SpaceIdentity};
 use super::*;
 use crate::dispatch::RequestCaller;
 use crate::native_edit::{edit_refusal, EditTarget, EditView, NativeSpaceEdit};
-use crate::NativeMemoryWrite;
+use crate::{NativeRoute, OwnerRequest};
 
 const T0: u64 = 1_700_000_000_000_000_000;
 const NS: u32 = 7;
@@ -277,9 +277,11 @@ fn native_edit_graph_ops_are_edits_bound_by_their_digest() {
         supersede(r, a, b, 1),
         relation_tombstone(r, 2, 1),
     ] {
-        assert_eq!(
-            NativeMemoryWrite::of(&body),
-            NativeMemoryWrite::Edit,
+        assert!(
+            matches!(
+                NativeRoute::of(body.clone(), brain_core::SpaceId::from([7; 16])),
+                NativeRoute::Owner(OwnerRequest::Edit(_))
+            ),
             "{body:?}"
         );
         let first = NativeSpaceEdit::prepare(&caller(), body.clone()).unwrap();

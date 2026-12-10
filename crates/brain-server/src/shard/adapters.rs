@@ -8,8 +8,8 @@
 //!   are past `durable_lsn` and removes them.
 //! - `SnapshotSource`: backs `SnapshotWorker`'s take / list / delete.
 //! - `CacheEvictionSource`: always `DisabledCacheEvictionSource`. The
-//!   shard's embedder is a `CachingDispatcher`, but no adapter exposes
-//!   its cache to the worker, so `EmbedderCacheEvict` evicts nothing
+//!   process's `CueCache` has no age-based prune for an adapter to call,
+//!   so `EmbedderCacheEvict` evicts nothing
 //!   and `[workers] embedder_cache_eviction_interval_sec` only changes
 //!   how often that no-op ticks.
 //!

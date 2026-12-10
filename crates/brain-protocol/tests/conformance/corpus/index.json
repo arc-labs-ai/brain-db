@@ -684,6 +684,18 @@
     "payload_len": 114
   },
   {
+    "name": "resp_error_space_required",
+    "opcode": "0x00FF",
+    "kind": "response",
+    "payload_len": 77
+  },
+  {
+    "name": "resp_error_exact_space_unsupported",
+    "opcode": "0x00FF",
+    "kind": "response",
+    "payload_len": 92
+  },
+  {
     "name": "resp_error_act_as_denied",
     "opcode": "0x00FF",
     "kind": "response",

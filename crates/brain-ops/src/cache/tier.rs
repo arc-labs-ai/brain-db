@@ -1,6 +1,6 @@
 //! Model-bound answers for cue vectors supplied by the read path.
 //!
-//! Cue vectors live in `brain_embed::CachingDispatcher`'s byte-budgeted cache.
+//! Cue vectors live in `brain_embed::CueCache`'s byte-budgeted cache.
 //! This tier stores ranked ids against authoritative space generations and holds only
 //! the index's model binding. It neither caches vectors nor normalizes text.
 //! A supplied vector can reach the result cache even when dispatcher caching

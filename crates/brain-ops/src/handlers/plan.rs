@@ -18,8 +18,8 @@ use std::collections::{HashMap, HashSet};
 use brain_core::{EdgeKind, MemoryId};
 use brain_metadata::TextReader;
 use brain_planner::{
-    execute_path_stream, plan_path_inner, Path, PathFrame, PlanExecutionMetadata, PlanStatus,
-    PlanTraceDirection as InternalPlanTraceDirection,
+    execute_path_stream, plan_path_inner, Path, PathFrame, PathStream, PathStreamTerminal,
+    PlanExecutionMetadata, PlanStatus, PlanTraceDirection as InternalPlanTraceDirection,
     PlanTraceMeetingPoint as InternalPlanTraceMeetingPoint, PlanTraceNode as InternalPlanTraceNode,
 };
 use brain_protocol::envelope::request::{PlanRequest, PlanState};
@@ -31,7 +31,8 @@ use brain_protocol::envelope::response::{
 
 use crate::context::OpsContext;
 use crate::error::OpError;
-use crate::state::txn_lens::build_executor_with_lens;
+use crate::query_cues::{prepare_query_cues, CuePreparation};
+use crate::state::txn_lens::{build_executor_with_lens, validate_lens};
 
 use super::limits::{check_byte_len, check_entry_count, REASONING_TEXT_MAX_BYTES};
 use super::query::MAX_SESSION_FILTER;
@@ -50,9 +51,30 @@ pub async fn handle_plan(
     }
 
     let trace_requested = req.trace;
-    let plan = plan_path_inner(&req, &ctx.planner_ctx)?;
-    let exec_ctx = build_executor_with_lens(ctx, req.txn_id)?;
-    let stream = execute_path_stream(plan, &exec_ctx, trace_requested).await?;
+    let mut plan = plan_path_inner(&req, &ctx.planner_ctx)?;
+    let texts: Vec<&str> = [&plan.start, &plan.goal]
+        .into_iter()
+        .filter_map(|state| match state {
+            PlanState::ByText(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    validate_lens(ctx, req.txn_id)?;
+    let prepared = prepare_query_cues(ctx, &texts, &mut plan.budget.max_wall_time_ms).await?;
+    let stream = match prepared {
+        CuePreparation::BudgetExhausted => PathStream {
+            paths: Vec::new(),
+            terminal: PathStreamTerminal {
+                status: PlanStatus::BudgetExhausted,
+                paths_emitted: 0,
+                trace: None,
+            },
+        },
+        CuePreparation::Ready(cues) => {
+            let exec_ctx = build_executor_with_lens(ctx, req.txn_id)?.with_query_cues(cues);
+            execute_path_stream(plan, &exec_ctx, trace_requested).await?
+        }
+    };
 
     let mut frames: Vec<PlanResponseFrame> = Vec::with_capacity(stream.paths.len() + 1);
     for path_frame in stream.paths {

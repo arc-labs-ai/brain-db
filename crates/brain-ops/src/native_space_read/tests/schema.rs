@@ -108,7 +108,7 @@ fn generation() -> (tempfile::TempDir, MetadataDb) {
 #[test]
 fn schema_reads_are_space_reads_under_the_recall_permission() {
     for body in [schema_get("acme", 0), schema_list("acme", 0)] {
-        assert!(NativeSpaceRead::serves(&body), "{body:?}");
+        assert!(is_space_read(&body), "{body:?}");
         let error = NativeSpaceRead::prepare(&caller(brain_metadata::api_keys::bits::ENCODE), body)
             .unwrap_err();
         assert!(matches!(error, OpError::Unauthorized(_)), "{error:?}");

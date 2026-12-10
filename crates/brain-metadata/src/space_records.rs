@@ -1493,6 +1493,318 @@ mod space_encode_commit {
         assert_eq!(fs::read_dir(paths.vectors()).unwrap().count(), 0);
     }
 
+    fn stats_members(fixture: &Fixture, dimension: crate::space_stats::StatsDimension) -> u64 {
+        use crate::space_stats::{RedbSpaceStats, StatsAnswer, StatsProvider};
+        let scope = RowScope::new(NAMESPACE, fixture.pin.identity().space());
+        let txn = fixture.db.read_txn().unwrap();
+        let StatsAnswer::Exact(members) = RedbSpaceStats::new(&txn, scope)
+            .cardinality(dimension)
+            .unwrap()
+        else {
+            panic!("{dimension:?} is indexed");
+        };
+        members
+    }
+
+    type StatsRows = Vec<((u32, [u8; 16], u8, u64, u32), Vec<u8>)>;
+
+    fn stats_rows(fixture: &Fixture) -> StatsRows {
+        let txn = fixture.db.read_txn().unwrap();
+        let rows = txn
+            .open_table(crate::space_stats::SPACE_STATS_TABLE)
+            .unwrap()
+            .iter()
+            .unwrap()
+            .map(|entry| {
+                let (key, value) = entry.unwrap();
+                (key.value(), value.value().to_vec())
+            })
+            .collect();
+        rows
+    }
+
+    fn stats_row_image(fixture: &Fixture, id: MemoryId) -> crate::space_stats::StatsImage {
+        let txn = fixture.db.read_txn().unwrap();
+        let row = txn
+            .open_table(MEMORIES_TABLE)
+            .unwrap()
+            .get(id.to_be_bytes())
+            .unwrap()
+            .unwrap()
+            .value();
+        crate::space_stats::StatsImage::of(&row)
+    }
+
+    fn stats_lifecycle_op(
+        fixture: &Fixture,
+        memory: MemoryId,
+        request_byte: u8,
+        mode: Option<ForgetMode>,
+    ) -> SpaceTransactionOperation {
+        let space = fixture.pin.identity().space();
+        match mode {
+            Some(mode) => SpaceTransactionOperation::forget(
+                ForgetPayload {
+                    memory_id: memory,
+                    request_id: RequestId::from([request_byte; 16]),
+                    space_id: space,
+                    namespace_id: NAMESPACE,
+                    mode,
+                    reason: ForgetReason::ClientRequest,
+                },
+                [request_byte; 32],
+                1_000 + u64::from(request_byte),
+            )
+            .unwrap(),
+            None => SpaceTransactionOperation::restore(
+                brain_storage::wal::payload::RestorePayload {
+                    memory_id: memory,
+                    request_id: RequestId::from([request_byte; 16]),
+                    space_id: space,
+                    namespace_id: NAMESPACE,
+                },
+                [request_byte; 32],
+                1_000 + u64::from(request_byte),
+            )
+            .unwrap(),
+        }
+    }
+
+    fn stats_group(
+        fixture: &Fixture,
+        txn_byte: u8,
+        members: Vec<SpaceTransactionOperation>,
+    ) -> SpaceTransactionPayload {
+        SpaceTransactionPayload::new_group(
+            fixture.pin.identity(),
+            TxnId(uuid::Uuid::from_bytes([txn_byte; 16])),
+            2_000 + u64::from(txn_byte),
+            members,
+        )
+        .unwrap()
+    }
+
+    fn stats_enabled_fixture() -> Fixture {
+        let fixture = Fixture::new();
+        use crate::space_stats::StatsRebuildProgress;
+        use brain_core::{CacheConsumer, MemoryBudget};
+
+        let mut rebuild = fixture
+            .pin
+            .begin_stats_rebuild(&fixture.db, NAMESPACE, NonZeroU64::MIN)
+            .unwrap();
+        while !rebuild.clear_batch(&fixture.pin, &fixture.db).unwrap() {}
+        let scan = rebuild.start_scan().unwrap();
+        let file = tempfile::tempfile_in(fixture._root.path()).unwrap();
+        let grant = MemoryBudget::from_sensed(Some(CACHE.get() as u64))
+            .reserve(CacheConsumer::StatsRebuildScans, CACHE.get() as u64)
+            .unwrap();
+        let span = tracing::Span::current();
+        std::thread::scope(|scope| {
+            let mut rebuild = rebuild;
+            let worker =
+                scope.spawn(|| span.in_scope(|| scan.run(&fixture.pin, &fixture.db, file, grant)));
+            loop {
+                match rebuild.advance(&fixture.pin, &fixture.db).unwrap() {
+                    StatsRebuildProgress::WaitingForScan => std::thread::yield_now(),
+                    StatsRebuildProgress::More => {}
+                    StatsRebuildProgress::Published => break,
+                }
+            }
+            worker.join().unwrap().unwrap();
+        });
+        fixture
+    }
+
+    /// Two encoded memories in one committed transaction.
+    fn stats_fixture() -> (Fixture, MemoryId, MemoryId, SpaceTransactionPayload) {
+        let fixture = stats_enabled_fixture();
+        let first = fixture.body_at(0, 81, "first stats row");
+        let second = fixture.body_at(1, 82, "second stats row");
+        let identity = fixture.pin.identity();
+        let encode = SpaceTransactionPayload::new(
+            identity,
+            TxnId(uuid::Uuid::from_bytes([83; 16])),
+            vec![
+                SpaceEncodePayload::new(identity, RequestId::from([84; 16]), first.clone())
+                    .unwrap(),
+                SpaceEncodePayload::new(identity, RequestId::from([85; 16]), second.clone())
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+        fixture.commit_transaction(Lsn(42), &encode).unwrap();
+        (fixture, first.memory_id, second.memory_id, encode)
+    }
+
+    #[test]
+    fn stats_encode_admits_slots_on_exact_space() {
+        use crate::space_stats::StatsDimension;
+        let (fixture, first, second) = {
+            let (fixture, first, second, _) = stats_fixture();
+            (fixture, first, second)
+        };
+        let image = stats_row_image(&fixture, first);
+        assert_eq!(image.entries().iter().count(), 3);
+        for dimension in image.entries().iter() {
+            assert_eq!(stats_members(&fixture, dimension), 2, "{dimension:?}");
+        }
+        assert_eq!(stats_members(&fixture, StatsDimension::Tombstoned), 0);
+        assert_eq!(stats_row_image(&fixture, second).slot(), 1);
+
+        let single = stats_enabled_fixture();
+        single.commit(single.body()).unwrap();
+        let image = stats_row_image(&single, single.body().memory_id);
+        for dimension in image.entries().iter() {
+            assert_eq!(stats_members(&single, dimension), 1, "{dimension:?}");
+        }
+    }
+
+    #[test]
+    fn stats_forget_moves_slot_to_tombstoned() {
+        use crate::space_stats::StatsDimension;
+        let (fixture, first, second, _) = stats_fixture();
+        let live = stats_row_image(&fixture, first);
+        let forget = stats_group(
+            &fixture,
+            86,
+            vec![
+                stats_lifecycle_op(&fixture, first, 87, Some(ForgetMode::Soft)),
+                stats_lifecycle_op(&fixture, second, 88, Some(ForgetMode::Hard)),
+            ],
+        );
+        fixture.commit_transaction(Lsn(43), &forget).unwrap();
+        for dimension in live.entries().iter() {
+            assert_eq!(stats_members(&fixture, dimension), 0, "{dimension:?}");
+        }
+        assert_eq!(stats_members(&fixture, StatsDimension::Tombstoned), 2);
+
+        let restore = stats_group(
+            &fixture,
+            89,
+            vec![
+                stats_lifecycle_op(&fixture, first, 90, None),
+                stats_lifecycle_op(&fixture, second, 91, None),
+            ],
+        );
+        fixture.commit_transaction(Lsn(44), &restore).unwrap();
+        // The soft-forgotten memory comes back; the hard-forgotten one stays.
+        for dimension in live.entries().iter() {
+            assert_eq!(stats_members(&fixture, dimension), 1, "{dimension:?}");
+        }
+        assert_eq!(stats_members(&fixture, StatsDimension::Tombstoned), 1);
+    }
+
+    #[test]
+    fn stats_replay_is_idempotent() {
+        let (fixture, first, _, encode) = stats_fixture();
+        let after_encode = stats_rows(&fixture);
+        assert!(!after_encode.is_empty());
+        fixture.commit_transaction(Lsn(42), &encode).unwrap();
+        assert_eq!(stats_rows(&fixture), after_encode);
+
+        let forget = stats_group(
+            &fixture,
+            92,
+            vec![stats_lifecycle_op(
+                &fixture,
+                first,
+                93,
+                Some(ForgetMode::Soft),
+            )],
+        );
+        fixture.commit_transaction(Lsn(43), &forget).unwrap();
+        let after_forget = stats_rows(&fixture);
+        fixture.commit_transaction(Lsn(43), &forget).unwrap();
+        assert_eq!(stats_rows(&fixture), after_forget);
+        let fixture = fixture.reopen();
+        assert_eq!(stats_rows(&fixture), after_forget);
+    }
+
+    #[test]
+    fn stats_reconcile_reports_lost_rows_need_rebuild() {
+        use crate::space_stats::StatsReconcile;
+        let (fixture, first, _, _) = stats_fixture();
+        let forget = stats_group(
+            &fixture,
+            96,
+            vec![stats_lifecycle_op(
+                &fixture,
+                first,
+                97,
+                Some(ForgetMode::Soft),
+            )],
+        );
+        fixture.commit_transaction(Lsn(43), &forget).unwrap();
+        assert_eq!(
+            fixture
+                .pin
+                .reconcile_space_stats(&fixture.db, NAMESPACE)
+                .unwrap(),
+            StatsReconcile::Exact
+        );
+
+        // The rows committed; their index entries are lost.
+        let scope = RowScope::new(NAMESPACE, fixture.pin.identity().space());
+        let txn = fixture.db.write_txn().unwrap();
+        crate::space_stats::purge_space_stats(&txn, scope).unwrap();
+        txn.commit().unwrap();
+        assert!(stats_rows(&fixture).is_empty());
+
+        let fixture = fixture.reopen();
+        assert_eq!(
+            fixture
+                .pin
+                .reconcile_space_stats(&fixture.db, NAMESPACE)
+                .unwrap(),
+            StatsReconcile::NeedsRebuild
+        );
+        assert_eq!(
+            fixture
+                .pin
+                .reconcile_space_stats(&fixture.db, NAMESPACE)
+                .unwrap(),
+            StatsReconcile::NeedsRebuild
+        );
+        assert!(stats_rows(&fixture).is_empty());
+    }
+
+    #[test]
+    fn stats_reclaim_drops_tombstone() {
+        use crate::space_stats::StatsDimension;
+        let (fixture, first, second, _) = stats_fixture();
+        let forget = stats_group(
+            &fixture,
+            94,
+            vec![stats_lifecycle_op(
+                &fixture,
+                first,
+                95,
+                Some(ForgetMode::Hard),
+            )],
+        );
+        fixture.commit_transaction(Lsn(43), &forget).unwrap();
+        assert_eq!(stats_members(&fixture, StatsDimension::Tombstoned), 1);
+        fixture
+            .db
+            .apply_reclaim(
+                44,
+                &brain_storage::wal::payload::ReclaimPayload {
+                    slot_id: first.slot(),
+                    old_version: first.version(),
+                    new_version: first.version() + 1,
+                    memory_id: first,
+                    at_unix_nanos: 3_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(stats_members(&fixture, StatsDimension::Tombstoned), 0);
+        let live = stats_row_image(&fixture, second);
+        for dimension in live.entries().iter() {
+            assert_eq!(stats_members(&fixture, dimension), 1, "{dimension:?}");
+        }
+    }
+
     #[test]
     fn exact_txn_redb_apply_commits_and_replays_the_whole_group() {
         let fixture = Fixture::new();

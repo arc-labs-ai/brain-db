@@ -329,10 +329,7 @@ fn boot_refuses_an_auto_edge_top_k_above_the_link_cap() {
     cfg.workers.auto_edge.top_k = cap + 1;
     let deps = brain_server::shard::ShardDeps::new(
         support_harness::stub_dispatcher(),
-        Arc::new(brain_embed::dispatcher::CueCache::new(
-            0,
-            std::num::NonZeroUsize::MIN,
-        )),
+        Arc::new(brain_embed::CueCache::disabled()),
         Arc::new(brain_workers::DisabledSummarizer),
         None,
         None,

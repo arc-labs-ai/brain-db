@@ -124,6 +124,10 @@ pub enum ErrorCode {
     /// requested relation type qname is not declared. Same shape as
     /// `PredicateNotInSchema` for the relation registry.
     RelationTypeNotInSchema,
+    /// A memory request does not specify a space.
+    SpaceRequired,
+    /// The command is unsupported on an exact space.
+    ExactSpaceUnsupported,
 
     // Not found
     MemoryNotFound,
@@ -283,7 +287,9 @@ impl ErrorCode {
             Self::InvalidArgument
             | Self::BadSessionId
             | Self::PredicateNotInSchema
-            | Self::RelationTypeNotInSchema => ErrorCategory::Validation,
+            | Self::RelationTypeNotInSchema
+            | Self::SpaceRequired
+            | Self::ExactSpaceUnsupported => ErrorCategory::Validation,
 
             // Not-found codes.
             Self::MemoryNotFound

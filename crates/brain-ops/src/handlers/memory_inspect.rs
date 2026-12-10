@@ -22,21 +22,14 @@
 
 use std::num::NonZeroUsize;
 
-use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NodeRef, SubjectId};
-use brain_metadata::tables::edge::{
-    range_bounds, EdgeData, EdgeKey, EdgeOpError, MemoryEdgePage, EDGES_REVERSE_TABLE, EDGES_TABLE,
-};
-use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_metadata::{ArtifactReader, GenerationKeyError, SubjectDataKeys, TextReader};
+use brain_core::{EdgeKind, MemoryId, SubjectId};
+use brain_metadata::tables::edge::MemoryEdgePage;
+use brain_metadata::{GenerationKeyError, SubjectDataKeys};
 use brain_planner::executor::ResidentSpaceRead;
 use brain_protocol::envelope::response::EncodeStageArtifact;
 use brain_protocol::shared::primitives::EdgeKindWire;
-use brain_protocol::{
-    EdgeDirectionWire, MemoryEdgeWire, MemoryInspectRequest, MemoryInspectResponse,
-};
-use redb::ReadableTable;
+use brain_protocol::{EdgeDirectionWire, MemoryEdgeWire, MemoryInspectResponse};
 
-use crate::context::OpsContext;
 use crate::error::OpError;
 
 /// Worst-case CBOR size of one `MemoryEdgeWire` carrying no annotation: the map
@@ -104,161 +97,6 @@ pub fn inspect_resident<K: SubjectDataKeys>(
     })
 }
 
-pub async fn handle_memory_inspect(
-    req: MemoryInspectRequest,
-    ctx: &OpsContext,
-) -> Result<MemoryInspectResponse, OpError> {
-    let memory_id = req.memory_id;
-    // The redb tables are keyed by the id's big-endian bytes, which is what
-    // gives them id order on a range scan. The wire carries the id itself.
-    let memory_key = memory_id.to_be_bytes();
-    // An absent memory is an error, not a success carrying a flag — the same
-    // answer every sibling read gives. The generic `NotFound` is what the
-    // dispatcher turns into the wire's `MemoryNotFound` (the reason
-    // `EntityNotFound` and `StatementNotFound` exist as separate ops codes at
-    // all), so the client branches on the taxonomy it already handles rather
-    // than on a boolean that existed on this one response and nowhere else in
-    // the protocol.
-    let not_found = || OpError::NotFound {
-        what: "memory",
-        detail: format!("memory {memory_id} does not exist"),
-    };
-
-    let caller_ns = u32::from(ctx.executor.caller_namespace);
-    let caller_space: [u8; 16] = ctx.executor.caller_space.into();
-
-    let store = ctx.executor.tenant_store()?;
-    let rtxn = store
-        .read_txn()
-        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-    // Both the text and the bundle are sealed under the memory's own
-    // subject's data key. A store with no key source inspects nothing.
-    let subject_keys = store.subject_keys();
-    let scope = ctx.executor.caller_scope();
-
-    // Tenancy and liveness. A memory id that belongs to another
-    // `(namespace, space)` is indistinguishable from a missing one to this
-    // caller, and so is a tombstoned one.
-    //
-    // The tombstone check is not incidental. FORGET leaves the metadata row
-    // behind — a hard forget zeroes the text and the vector but keeps the row
-    // for the tombstone itself — so checking only ownership answered a
-    // forgotten memory with a *success* carrying an empty `artifact`. That is
-    // the same answer this verb gives a memory whose bundle has not been
-    // written yet, which is a genuinely different condition, and keeping those
-    // two apart is the whole reason the empty-artifact success exists. Every
-    // sibling read already treats a tombstone as gone: MEMORY_LIST excludes
-    // them unless asked, and RECALL never returns one.
-    {
-        let memories = rtxn
-            .open_table(MEMORIES_TABLE)
-            .map_err(|e| OpError::Internal(format!("open memories: {e}")))?;
-        let readable = memories
-            .get(&memory_key)
-            .map_err(|e| OpError::Internal(format!("memory read: {e}")))?
-            .map(|g| {
-                let m = g.value();
-                m.namespace_id == caller_ns && m.space_id_bytes == caller_space && m.is_active()
-            })
-            .unwrap_or(false);
-        if !readable {
-            return Err(not_found());
-        }
-    }
-
-    // A text that exists and does not open is an error, not an empty string:
-    // this verb's empty-artifact success exists to distinguish a bundle not
-    // yet written from a memory that is gone, and an unreadable payload is
-    // neither.
-    let text = TextReader::open(&rtxn, subject_keys, scope)
-        .map_err(|e| OpError::Internal(format!("open texts: {e}")))?
-        .get_string(brain_core::MemoryId::from(memory_id))
-        .map_err(|e| OpError::Internal(format!("text read: {e}")))?
-        .unwrap_or_default();
-
-    let artifact = {
-        let mut artifact = ArtifactReader::open(&rtxn, subject_keys, scope)
-            .map_err(|e| OpError::Internal(format!("open memory_artifacts: {e}")))?
-            .get(brain_core::MemoryId::from(memory_id))
-            .map_err(|e| OpError::Internal(format!("artifact read: {e}")))?
-            .and_then(|b| serde_json::from_slice::<EncodeStageArtifact>(&b).ok())
-            .unwrap_or_default();
-        // The embedding is hydrated from its pointer-selected frame. A missing
-        // pointer has no vector; a frame that cannot open refuses inspection.
-        artifact.vector = brain_metadata::memory_frames::read_memory_frame(
-            &store,
-            &rtxn,
-            brain_core::MemoryId::from_be_bytes(memory_key),
-        )
-        .map_err(|e| OpError::Internal(format!("vector read: {e}")))?
-        .map(|v| v.to_vec())
-        .unwrap_or_default();
-        artifact
-    };
-
-    // Memory edges, both directions. These are the edges LINK/UNLINK write;
-    // `artifact.graph` above is the extractor's write-time view and never
-    // contains them, which left LINK write-only over the wire.
-    // Edges to tombstoned or absent peers are skipped.
-    //
-    // A storage failure here is reported, not swallowed: returning a memory
-    // with `edges: []` when the edge table could not be read would be
-    // indistinguishable from a memory that genuinely has no edges, and a
-    // caller would conclude its LINK had been lost.
-    let (edges, edge_total_count, edges_truncated) = {
-        let id = MemoryId::from_raw(memory_id);
-        let outgoing = live_edge_page(&rtxn, id, EDGES_TABLE)
-            .map_err(|e| OpError::Internal(format!("edges_from: {e}")))?;
-        let incoming = live_edge_page(&rtxn, id, EDGES_REVERSE_TABLE)
-            .map_err(|e| OpError::Internal(format!("edges_to: {e}")))?;
-        bounded_edges(outgoing, incoming)
-    };
-
-    Ok(MemoryInspectResponse {
-        memory_id,
-        text,
-        artifact,
-        edges,
-        // The engine counted the anchored set, so it can report a number;
-        // the absent case is for a server that has no count to give, not this one.
-        edge_total_count: Some(edge_total_count),
-        edges_truncated,
-    })
-}
-
-/// Count visible edges across the anchor's index range and retain the first page.
-fn live_edge_page(
-    rtxn: &redb::ReadTransaction,
-    id: MemoryId,
-    table: redb::TableDefinition<'_, &[u8], EdgeData>,
-) -> Result<MemoryEdgePage, EdgeOpError> {
-    let memories = rtxn.open_table(MEMORIES_TABLE)?;
-    let edges = rtxn.open_table(table)?;
-    let anchor = NodeRef::Memory(id);
-    let (lo, hi) = range_bounds(anchor, None);
-    let mut rows = Vec::new();
-    let mut total = 0;
-    for entry in edges.range(lo.as_slice()..=hi.as_slice())? {
-        let (key, data) = entry?;
-        let key = EdgeKey::decode(key.value())?;
-        let (EdgeKindRef::Builtin(kind), NodeRef::Memory(peer)) = (key.kind, key.to) else {
-            continue;
-        };
-        if key.from != anchor
-            || !memories
-                .get(peer.to_be_bytes())?
-                .is_some_and(|row| row.value().is_active())
-        {
-            continue;
-        }
-        total += 1;
-        if rows.len() < MAX_EDGES_PER_DIRECTION {
-            rows.push((kind, peer, data.value()));
-        }
-    }
-    Ok(MemoryEdgePage { rows, total })
-}
-
 /// Project capped edge reads onto the wire and report the full count of edges
 /// to live peers alongside whether any visible edges were left out.
 ///
@@ -319,6 +157,8 @@ fn edge_kind_to_wire(kind: EdgeKind) -> EdgeKindWire {
 
 #[cfg(test)]
 mod tests {
+    use brain_metadata::tables::edge::EdgeData;
+
     use super::*;
 
     /// `edge_kind_to_wire` must agree with the two enums' discriminants.

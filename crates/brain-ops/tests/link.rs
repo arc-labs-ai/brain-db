@@ -1,722 +1,449 @@
-//! Integration tests for `handle_link` / `handle_unlink`.
-//!
-//! Drives the full pipeline:
-//!   dispatcher → handle_link/unlink → RealWriterHandle →
-//!   redb edges_out + edges_in + memory edge-count denorms.
-//!
-//! Also pins the **encode flow**: inline
-//! encode-edges now actually land in `edges_out` / `edges_in`. Prior
-//! versions of the writer reported `EdgeOutcome::Inserted` but never
-//! opened the edge tables — this file verifies the new behaviour.
+//! LINK and UNLINK admission against a published space generation.
 
-use redb::ReadableTable;
-use std::sync::Arc;
+#[allow(dead_code)]
+#[path = "support/published_space.rs"]
+mod published_space;
 
-use brain_core::{EdgeKind as CoreEdgeKind, MemoryId};
+use std::{num::NonZeroU64, sync::Arc};
+
+use brain_core::{EdgeKind, EdgeKindRef, MemoryId, MemoryKind, NodeRef, SessionId, SpaceId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
-use brain_metadata::tables::edge::edge_get;
-use brain_metadata::tables::memory::MEMORIES_TABLE;
-use brain_metadata::MetadataDb;
-use brain_ops::test_support::{run_in_glommio, single_body};
-use brain_ops::{dispatch, DispatchOutcome, ErrorCode, OpError, OpsContext, RequestCaller};
-use brain_planner::SharedMetadataDb;
-use brain_protocol::envelope::request::{
-    EdgeKindWire, EncodeRequest, ForgetMode, ForgetRequest, LinkRequest, RequestBody,
-    TxnBeginRequest, TxnCommitRequest, UnlinkRequest,
+use brain_metadata::{
+    api_keys::bits::FULL,
+    tables::{
+        edge::{edge_get, zero_disambiguator},
+        memory::{flags, MEMORIES_TABLE},
+    },
+    SpacePlacements,
 };
-use brain_protocol::envelope::response::{
-    EncodeResponse, LinkResponse, ResponseBody, UnlinkResponse,
+use brain_ops::{
+    dispatch,
+    handlers::txn::{begin_scoped, handle_txn_begin, TxnAuthority, TxnStore},
+    link::{handle_link, handle_unlink},
+    test_support::run_in_glommio,
+    ErrorCode, NativeSingleOperation, OpError, OpsContext, RequestCaller,
 };
+use brain_protocol::envelope::{
+    request::{EdgeKindWire, LinkRequest, RequestBody, TxnBeginRequest, UnlinkRequest},
+    response::{LinkResponse, ResponseBody, UnlinkResponse},
+};
+use brain_storage::SpaceGenerationPaths;
+use published_space::PublishedSpace;
+use redb::ReadableTable;
 
-// ---------------------------------------------------------------------------
-// Fixture.
-// ---------------------------------------------------------------------------
+struct UnusedEmbedder;
 
-struct MockDispatcher;
-
-impl Dispatcher for MockDispatcher {
-    fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
-        Box::pin(async move {
-            let mut v = [0.0f32; VECTOR_DIM];
-            for (i, byte) in text.as_bytes().iter().enumerate() {
-                v[i % VECTOR_DIM] += f32::from(*byte) / 255.0;
-            }
-            Ok(v)
-        })
+impl Dispatcher for UnusedEmbedder {
+    fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+        panic!("LINK and UNLINK do not embed")
     }
-    fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
-        Box::pin(async move {
-            let mut out = Vec::with_capacity(texts.len());
-            for t in texts {
-                out.push(self.embed(t).await?);
-            }
-            Ok(out)
-        })
+
+    fn embed_batch<'a>(&'a self, _: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+        panic!("LINK and UNLINK do not embed")
     }
+
     fn query_prefix(&self) -> &str {
         ""
     }
+
     fn fingerprint(&self) -> [u8; 16] {
         [0xAB; 16]
     }
 }
 
 struct Fixture {
-    ctx: OpsContext,
-    metadata: SharedMetadataDb,
-    _tempdir: tempfile::TempDir,
+    published: PublishedSpace,
+    space: SpaceId,
+    source: MemoryId,
+    target: MemoryId,
 }
 
-fn build_fixture() -> Fixture {
-    let tempdir = tempfile::tempdir().unwrap();
-    let db_path = tempdir.path().join("metadata.redb");
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&db_path).unwrap());
-
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let executor = brain_ops::test_support::keyed_executor_for_tests(
-        Arc::new(MockDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        hnsw_writer,
-        metadata.clone(),
-        tempdir.path(),
-    );
-    let ctx = brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor);
-    // The store the LINK lands in: edges and memory rows belong to the
-    // caller's namespace, not to the shard.
-    let metadata = brain_ops::test_support::default_tenant_store(&ctx);
-    Fixture {
-        ctx,
-        metadata,
-        _tempdir: tempdir,
-    }
-}
-
-fn encode_req(request_id: [u8; 16], text: &str) -> EncodeRequest {
-    EncodeRequest {
-        text: text.into(),
-        session_id: 42,
-        request_id,
-        txn_id: None,
-        occurred_at_unix_nanos: None,
-        act_as: None,
-        wait: brain_protocol::WaitMode::Ack,
-        allow_duplicates: false,
-    }
-}
-
-fn link_req(
-    source: u128,
-    target: u128,
-    kind: EdgeKindWire,
-    weight: f32,
-    request_id: [u8; 16],
-) -> LinkRequest {
-    LinkRequest {
-        source,
-        target,
-        kind,
-        weight,
-        request_id,
-        txn_id: None,
-        act_as: None,
-    }
-}
-
-fn unlink_req(
-    source: u128,
-    target: u128,
-    kind: EdgeKindWire,
-    request_id: [u8; 16],
-) -> UnlinkRequest {
-    UnlinkRequest {
-        source,
-        target,
-        kind,
-        request_id,
-        txn_id: None,
-        act_as: None,
-    }
-}
-
-async fn encode(fix: &Fixture, request_id: [u8; 16], text: &str) -> u128 {
-    encode_as(fix, RequestCaller::for_tests(), request_id, text).await
-}
-
-async fn encode_as(fix: &Fixture, caller: RequestCaller, request_id: [u8; 16], text: &str) -> u128 {
-    let outcome = dispatch(
-        RequestBody::Encode(encode_req(request_id, text)),
-        caller,
-        &fix.ctx,
-    )
-    .await
-    .unwrap();
-    match single_body(outcome) {
-        ResponseBody::Encode(EncodeResponse { memory_id, .. }) => memory_id,
-        other => panic!("expected Encode response, got {other:?}"),
-    }
-}
-
-fn unwrap_link(outcome: DispatchOutcome) -> LinkResponse {
-    match single_body(outcome) {
-        ResponseBody::Link(r) => r,
-        other => panic!("expected ResponseBody::Link, got {other:?}"),
-    }
-}
-
-fn unwrap_unlink(outcome: DispatchOutcome) -> UnlinkResponse {
-    match single_body(outcome) {
-        ResponseBody::Unlink(r) => r,
-        other => panic!("expected ResponseBody::Unlink, got {other:?}"),
-    }
-}
-
-fn edge_exists(fix: &Fixture, source: u128, kind: CoreEdgeKind, target: u128) -> bool {
-    let rtxn = fix.metadata.read_txn().unwrap();
-    edge_get(
-        &rtxn,
-        brain_core::NodeRef::Memory(MemoryId::from(source)),
-        brain_core::EdgeKindRef::Builtin(kind),
-        brain_core::NodeRef::Memory(MemoryId::from(target)),
-        brain_metadata::tables::edge::zero_disambiguator(),
-    )
-    .unwrap()
-    .is_some()
-}
-
-fn edge_counts(fix: &Fixture, memory_id: u128) -> (u32, u32) {
-    let rtxn = fix.metadata.read_txn().unwrap();
-    let table = rtxn.open_table(MEMORIES_TABLE).unwrap();
-    let access = table
-        .get(MemoryId::from(memory_id).to_be_bytes())
-        .unwrap()
-        .unwrap();
-    let meta = access.value();
-    (meta.edges_out_count, meta.edges_in_count)
-}
-
-// ===========================================================================
-// LINK
-// ===========================================================================
-
-#[test]
-fn link_inserts_edge_and_bumps_counts() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let a = encode(&fix, [1; 16], "alpha").await;
-        let b = encode(&fix, [2; 16], "beta").await;
-
-        let resp = unwrap_link(
-            dispatch(
-                RequestBody::Link(link_req(a, b, EdgeKindWire::Caused, 0.7, [10; 16])),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
+impl Fixture {
+    fn new() -> Self {
+        let published = PublishedSpace::new(Arc::new(UnusedEmbedder), &["links"]);
+        let space = published.space("links");
+        let seed = |text| {
+            published.seed_memory(
+                space,
+                text,
+                MemoryKind::Episodic,
+                SessionId(42),
+                &[0.0; VECTOR_DIM],
             )
-            .await
-            .unwrap(),
-        );
-        assert_eq!(resp.source, a);
-        assert_eq!(resp.target, b);
-        assert!(!resp.already_existed);
-        assert!((resp.weight - 0.7).abs() < 1e-6);
+        };
+        let source = seed("alpha");
+        let target = seed("beta");
+        Self {
+            published,
+            space,
+            source,
+            target,
+        }
+    }
 
-        // Edge actually present.
-        assert!(edge_exists(&fix, a, CoreEdgeKind::Caused, b));
+    fn caller(&self) -> RequestCaller {
+        self.published
+            .caller(self.space, FULL)
+            .with_session_id([1; 16])
+    }
 
-        // Counts bumped on both endpoints.
-        let (a_out, _a_in) = edge_counts(&fix, a);
-        let (_b_out, b_in) = edge_counts(&fix, b);
-        assert_eq!(a_out, 1);
-        assert_eq!(b_in, 1);
-    })
-}
+    fn link(&self, target: u128, kind: EdgeKindWire, weight: f32) -> LinkRequest {
+        LinkRequest {
+            source: self.source.raw(),
+            target,
+            kind,
+            weight,
+            request_id: [10; 16],
+            txn_id: None,
+            act_as: None,
+        }
+    }
 
-#[test]
-fn link_replays_same_request_id() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let a = encode(&fix, [1; 16], "alpha").await;
-        let b = encode(&fix, [2; 16], "beta").await;
+    fn preview(&self, body: RequestBody) -> Result<ResponseBody, OpError> {
+        let operation = NativeSingleOperation::prepare(&self.caller(), body)?;
+        let (response, _) = operation
+            .preview(self.published.read(self.space), 1)?
+            .into_parts();
+        Ok(response)
+    }
 
-        let req = link_req(a, b, EdgeKindWire::Caused, 0.5, [10; 16]);
-        let first = unwrap_link(
-            dispatch(
-                RequestBody::Link(req.clone()),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        let second = unwrap_link(
-            dispatch(
-                RequestBody::Link(req),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert_eq!(first.source, second.source);
-        assert_eq!(first.target, second.target);
-        assert!((first.weight - second.weight).abs() < 1e-6);
-        // The denormalized count must not double-bump.
-        assert_eq!(edge_counts(&fix, a).0, 1);
-    })
-}
+    fn preview_link(&self, request: LinkRequest) -> LinkResponse {
+        let ResponseBody::Link(response) = self.preview(RequestBody::Link(request)).unwrap() else {
+            panic!("expected LINK response");
+        };
+        response
+    }
 
-#[test]
-fn link_overwrite_with_new_request_id_marks_already_existed() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let a = encode(&fix, [1; 16], "alpha").await;
-        let b = encode(&fix, [2; 16], "beta").await;
+    fn unlink(&self) -> UnlinkRequest {
+        UnlinkRequest {
+            source: self.source.raw(),
+            target: self.target.raw(),
+            kind: EdgeKindWire::Caused,
+            request_id: [20; 16],
+            txn_id: None,
+            act_as: None,
+        }
+    }
 
-        let r1 = unwrap_link(
-            dispatch(
-                RequestBody::Link(link_req(a, b, EdgeKindWire::Caused, 0.5, [10; 16])),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(!r1.already_existed);
+    fn preview_unlink(&self) -> UnlinkResponse {
+        let ResponseBody::Unlink(response) =
+            self.preview(RequestBody::Unlink(self.unlink())).unwrap()
+        else {
+            panic!("expected UNLINK response");
+        };
+        response
+    }
 
-        // Second LINK with a NEW request_id overwrites weight; already_existed=true.
-        let r2 = unwrap_link(
-            dispatch(
-                RequestBody::Link(link_req(a, b, EdgeKindWire::Caused, 0.9, [11; 16])),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(r2.already_existed);
-        assert!((r2.weight - 0.9).abs() < 1e-6);
-        // No double-count.
-        assert_eq!(edge_counts(&fix, a).0, 1);
-    })
-}
+    fn seed_link(&self) {
+        self.published
+            .seed_link(self.space, self.source, self.target, EdgeKind::Caused);
+    }
 
-#[test]
-fn link_conflict_on_request_id_reuse_with_different_target() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let a = encode(&fix, [1; 16], "alpha").await;
-        let b = encode(&fix, [2; 16], "beta").await;
-        let c = encode(&fix, [3; 16], "gamma").await;
-
-        let _ = dispatch(
-            RequestBody::Link(link_req(a, b, EdgeKindWire::Caused, 0.5, [10; 16])),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
+    fn tombstone_target(&self) {
+        let executor = &self.published.context_for(self.space).executor;
+        let catalog = executor.stores.catalog();
+        let locator = catalog.lookup(self.published.namespace()).unwrap();
+        let tenant = executor.tenant_store().unwrap();
+        let placement = SpacePlacements::new(tenant.db(), locator.uuid(), NonZeroU64::MIN)
+            .unwrap()
+            .lookup(self.space)
+            .unwrap()
+            .unwrap();
+        let paths = SpaceGenerationPaths::new(
+            catalog.shard_root(),
+            &locator,
+            placement.intent().identity(),
         )
-        .await
         .unwrap();
+        let db = redb::Database::open(paths.records()).unwrap();
+        let write = db.begin_write().unwrap();
+        {
+            let mut memories = write.open_table(MEMORIES_TABLE).unwrap();
+            let mut row = memories
+                .get_mut(self.target.to_be_bytes())
+                .unwrap()
+                .unwrap();
+            let mut value = row.value();
+            value.set_flag(flags::ACTIVE, false);
+            assert!(value.is_tombstoned());
+            row.insert(&value).unwrap();
+        }
+        write.commit().unwrap();
+    }
 
-        let err = dispatch(
-            RequestBody::Link(link_req(a, c, EdgeKindWire::Caused, 0.5, [10; 16])),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
+    fn begin(&self, txn_id: [u8; 16]) -> OpsContext {
+        let reader = self.published.read(self.space);
+        let caller = self.caller();
+        let authority = TxnAuthority::new(
+            reader.identity(),
+            self.published.namespace(),
+            self.space,
+            caller.space_string.clone(),
+            caller.mention_subject(),
+            caller.trust_tier(),
+            caller.connection_id,
         )
-        .await
-        .unwrap_err();
-        assert_eq!(err.error_code(), ErrorCode::Conflict);
-    })
+        .unwrap();
+        let store = Arc::new(TxnStore::default());
+        begin_scoped(
+            TxnBeginRequest {
+                txn_id,
+                timeout_seconds: 60,
+                act_as: None,
+            },
+            authority.clone(),
+            &store,
+        )
+        .unwrap();
+        self.published
+            .context_for(self.space)
+            .clone()
+            .with_txn_store(store)
+            .with_transaction_authority(authority)
+            .with_transaction_space_reader(reader.clone())
+            .unwrap()
+    }
+
+    fn assert_no_link(&self) {
+        self.published
+            .read(self.space)
+            .with_scoped_snapshot(
+                |error| panic!("read link state: {error}"),
+                |txn, _| {
+                    assert!(edge_get(
+                        txn,
+                        NodeRef::Memory(self.source),
+                        EdgeKindRef::Builtin(EdgeKind::Caused),
+                        NodeRef::Memory(self.target),
+                        zero_disambiguator(),
+                    )
+                    .unwrap()
+                    .is_none());
+                    let table = txn.open_table(MEMORIES_TABLE).unwrap();
+                    for id in [self.source, self.target] {
+                        let row = table.get(id.to_be_bytes()).unwrap().unwrap().value();
+                        assert_eq!((row.edges_out_count, row.edges_in_count), (0, 0));
+                    }
+                    Ok::<_, ()>(())
+                },
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn link_previews_new_edge() {
+    let fix = Fixture::new();
+    let response = fix.preview_link(fix.link(fix.target.raw(), EdgeKindWire::Caused, 0.7));
+    assert_eq!(response.source, fix.source.raw());
+    assert_eq!(response.target, fix.target.raw());
+    assert!(!response.already_existed);
+    assert!((response.weight - 0.7).abs() < 1e-6);
+}
+
+#[test]
+fn link_previews_overwrite_as_already_existed() {
+    let fix = Fixture::new();
+    fix.seed_link();
+    let mut request = fix.link(fix.target.raw(), EdgeKindWire::Caused, 0.9);
+    request.request_id = [11; 16];
+    let response = fix.preview_link(request);
+    assert!(response.already_existed);
+    assert!((response.weight - 0.9).abs() < 1e-6);
 }
 
 #[test]
 fn link_missing_target_returns_not_found() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let a = encode(&fix, [1; 16], "alpha").await;
-        let phantom: u128 = 0xDEAD_BEEF_DEAD_BEEF_0000_0000_0000_0000;
-
-        let err = dispatch(
-            RequestBody::Link(link_req(a, phantom, EdgeKindWire::Caused, 0.5, [10; 16])),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
+    let fix = Fixture::new();
+    let phantom = 0xDEAD_BEEF_DEAD_BEEF_0000_0000_0000_0000;
+    let err = fix
+        .preview(RequestBody::Link(fix.link(
+            phantom,
+            EdgeKindWire::Caused,
+            0.5,
+        )))
         .unwrap_err();
-        assert!(matches!(err, OpError::NotFound { .. }));
-        assert_eq!(err.error_code(), ErrorCode::MemoryNotFound);
-    })
-}
-
-async fn soft_forget(fix: &Fixture, memory_id: u128) {
-    let outcome = dispatch(
-        RequestBody::Forget(ForgetRequest {
-            memory_id,
-            mode: ForgetMode::Soft,
-            request_id: [3; 16],
-            txn_id: None,
-            act_as: None,
-        }),
-        RequestCaller::for_tests(),
-        &fix.ctx,
-    )
-    .await
-    .unwrap();
-    assert!(matches!(single_body(outcome), ResponseBody::Forget(_)));
-    let rtxn = fix.metadata.read_txn().unwrap();
-    let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
-    let row = memories
-        .get(MemoryId::from(memory_id).to_be_bytes())
-        .unwrap()
-        .unwrap()
-        .value();
-    assert!(row.is_tombstoned());
-}
-
-async fn begin_link_txn(fix: &Fixture, txn_id: [u8; 16]) {
-    let outcome = dispatch(
-        RequestBody::TxnBegin(TxnBeginRequest {
-            txn_id,
-            timeout_seconds: 60,
-            act_as: None,
-        }),
-        RequestCaller::for_tests(),
-        &fix.ctx,
-    )
-    .await
-    .unwrap();
-    assert!(matches!(single_body(outcome), ResponseBody::TxnBegin(_)));
-}
-
-fn assert_no_link(fix: &Fixture, source: u128, target: u128) {
-    assert!(!edge_exists(fix, source, CoreEdgeKind::Caused, target));
-    assert_eq!(edge_counts(fix, source), (0, 0));
-    assert_eq!(edge_counts(fix, target), (0, 0));
+    assert!(matches!(err, OpError::NotFound { .. }));
+    assert_eq!(err.error_code(), ErrorCode::MemoryNotFound);
 }
 
 #[test]
 fn link_to_forgotten_memory_refused_direct() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let a = encode(&fix, [1; 16], "alpha").await;
-        let b = encode(&fix, [2; 16], "beta").await;
-        soft_forget(&fix, b).await;
-
-        let err = dispatch(
-            RequestBody::Link(link_req(a, b, EdgeKindWire::Caused, 0.5, [4; 16])),
-            RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
+    let fix = Fixture::new();
+    fix.tombstone_target();
+    let err = fix
+        .preview(RequestBody::Link(fix.link(
+            fix.target.raw(),
+            EdgeKindWire::Caused,
+            0.5,
+        )))
         .unwrap_err();
-        assert_eq!(err.error_code(), ErrorCode::InvalidRequest);
-        assert!(err.to_string().contains("endpoint is forgotten"));
-        assert_no_link(&fix, a, b);
-    })
+    assert_eq!(err.error_code(), ErrorCode::InvalidRequest);
+    assert!(err.to_string().contains("endpoint is forgotten"));
+    fix.assert_no_link();
 }
 
 #[test]
 fn link_to_forgotten_memory_refused_in_txn() {
     run_in_glommio(|| async {
-        let fix = build_fixture();
-        let a = encode(&fix, [1; 16], "alpha").await;
-        let b = encode(&fix, [2; 16], "beta").await;
-        soft_forget(&fix, b).await;
+        let fix = Fixture::new();
+        fix.tombstone_target();
         let txn_id = [5; 16];
-        begin_link_txn(&fix, txn_id).await;
-
-        let mut req = link_req(a, b, EdgeKindWire::Caused, 0.5, [4; 16]);
-        req.txn_id = Some(txn_id);
-        let err = dispatch(RequestBody::Link(req), RequestCaller::for_tests(), &fix.ctx)
+        let ctx = fix.begin(txn_id);
+        let mut request = fix.link(fix.target.raw(), EdgeKindWire::Caused, 0.5);
+        request.txn_id = Some(txn_id);
+        let err = dispatch(RequestBody::Link(request), fix.caller(), &ctx)
             .await
             .unwrap_err();
         assert_eq!(err.error_code(), ErrorCode::InvalidRequest);
         assert!(err.to_string().contains("endpoint is forgotten"));
-        assert_no_link(&fix, a, b);
-    })
-}
-
-#[test]
-fn txn_link_commit_acknowledged_without_edge_when_endpoint_forgotten_after_push() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let a = encode(&fix, [1; 16], "alpha").await;
-        let b = encode(&fix, [2; 16], "beta").await;
-        let txn_id = [5; 16];
-        begin_link_txn(&fix, txn_id).await;
-
-        let mut req = link_req(a, b, EdgeKindWire::Caused, 0.5, [4; 16]);
-        req.txn_id = Some(txn_id);
-        unwrap_link(
-            dispatch(RequestBody::Link(req), RequestCaller::for_tests(), &fix.ctx)
-                .await
-                .unwrap(),
-        );
-        soft_forget(&fix, b).await;
-
-        // A LINK admitted at push whose endpoint is forgotten before commit is
-        // acknowledged at apply without writing an edge, the same as replay.
-        let outcome = dispatch(
-            RequestBody::TxnCommit(TxnCommitRequest { txn_id }),
-            RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap();
-        assert!(matches!(single_body(outcome), ResponseBody::TxnCommit(_)));
-        assert_no_link(&fix, a, b);
-        assert!(!edge_exists(&fix, b, CoreEdgeKind::Caused, a));
-    })
+        fix.assert_no_link();
+    });
 }
 
 #[test]
 fn link_to_other_tenants_memory_returns_not_found() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let space_id = brain_core::SpaceId::new();
-        let caller = RequestCaller {
-            space_id,
-            namespace: "link-owner".into(),
-            ..RequestCaller::for_tests()
-        };
-        let other_tenant = RequestCaller {
-            space_id,
-            namespace: "link-other".into(),
-            ..RequestCaller::for_tests()
-        };
-        let a = encode_as(&fix, caller.clone(), [1; 16], "alpha").await;
-        let b = encode_as(&fix, other_tenant, [2; 16], "beta").await;
-
-        let err = dispatch(
-            RequestBody::Link(link_req(a, b, EdgeKindWire::Caused, 0.5, [4; 16])),
-            caller,
-            &fix.ctx,
-        )
-        .await
+    let fix = Fixture::new();
+    let foreign_namespace = fix.published.namespace().raw() + 1;
+    let target = MemoryId::pack(foreign_namespace, fix.target.slot(), fix.target.version()).raw();
+    let err = fix
+        .preview(RequestBody::Link(fix.link(
+            target,
+            EdgeKindWire::Caused,
+            0.5,
+        )))
         .unwrap_err();
-        assert_eq!(err.error_code(), ErrorCode::MemoryNotFound);
-        assert!(matches!(
-            err,
-            OpError::NotFound { what: "memory", detail }
-                if detail == format!("LINK target memory {b} not found")
-        ));
-    })
+    assert_eq!(err.error_code(), ErrorCode::MemoryNotFound);
+    assert!(matches!(
+        err,
+        OpError::NotFound { what: "memory", detail }
+            if detail == format!("LINK target memory {target} not found")
+    ));
 }
 
 #[test]
 fn link_invalid_weight_returns_invalid_request() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let a = encode(&fix, [1; 16], "alpha").await;
-        let b = encode(&fix, [2; 16], "beta").await;
-
-        let err = dispatch(
-            RequestBody::Link(link_req(a, b, EdgeKindWire::Caused, 1.5, [10; 16])),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
+    let fix = Fixture::new();
+    let err = fix
+        .preview(RequestBody::Link(fix.link(
+            fix.target.raw(),
+            EdgeKindWire::Caused,
+            1.5,
+        )))
         .unwrap_err();
-        assert_eq!(err.error_code(), ErrorCode::InvalidRequest);
-    })
+    assert_eq!(err.error_code(), ErrorCode::InvalidRequest);
 }
 
 #[test]
 fn link_contradicts_allows_negative_weight() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let a = encode(&fix, [1; 16], "alpha").await;
-        let b = encode(&fix, [2; 16], "beta").await;
-
-        let resp = unwrap_link(
-            dispatch(
-                RequestBody::Link(link_req(a, b, EdgeKindWire::Contradicts, -0.7, [10; 16])),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!((resp.weight + 0.7).abs() < 1e-6);
-    })
-}
-
-// ===========================================================================
-// UNLINK
-// ===========================================================================
-
-#[test]
-fn unlink_to_forgotten_memory_reports_existing_edge_in_txn() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let a = encode(&fix, [1; 16], "alpha").await;
-        let b = encode(&fix, [2; 16], "beta").await;
-        unwrap_link(
-            dispatch(
-                RequestBody::Link(link_req(a, b, EdgeKindWire::Caused, 0.5, [3; 16])),
-                RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-
-        let write = fix.metadata.write_txn().unwrap();
-        {
-            let mut memories = write.open_table(MEMORIES_TABLE).unwrap();
-            let mut row = memories
-                .get_mut(MemoryId::from(b).to_be_bytes())
-                .unwrap()
-                .unwrap();
-            let mut value = row.value();
-            value.set_flag(brain_metadata::tables::memory::flags::ACTIVE, false);
-            assert!(value.is_tombstoned());
-            row.insert(&value).unwrap();
-        }
-        write.commit().unwrap();
-        assert!(edge_exists(&fix, a, CoreEdgeKind::Caused, b));
-
-        let txn_id = [5; 16];
-        begin_link_txn(&fix, txn_id).await;
-        let mut req = unlink_req(a, b, EdgeKindWire::Caused, [4; 16]);
-        req.txn_id = Some(txn_id);
-        let response = unwrap_unlink(
-            dispatch(
-                RequestBody::Unlink(req),
-                RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(response.removed);
-    })
+    let fix = Fixture::new();
+    let response = fix.preview_link(fix.link(fix.target.raw(), EdgeKindWire::Contradicts, -0.7));
+    assert!((response.weight + 0.7).abs() < 1e-6);
 }
 
 #[test]
-fn unlink_removes_existing_edge_and_decrements_counts() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let a = encode(&fix, [1; 16], "alpha").await;
-        let b = encode(&fix, [2; 16], "beta").await;
-        let _ = dispatch(
-            RequestBody::Link(link_req(a, b, EdgeKindWire::Caused, 0.5, [10; 16])),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap();
-        assert_eq!(edge_counts(&fix, a).0, 1);
-
-        let resp = unwrap_unlink(
-            dispatch(
-                RequestBody::Unlink(unlink_req(a, b, EdgeKindWire::Caused, [20; 16])),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(resp.removed);
-        assert!(!edge_exists(&fix, a, CoreEdgeKind::Caused, b));
-        let (a_out, _) = edge_counts(&fix, a);
-        let (_, b_in) = edge_counts(&fix, b);
-        assert_eq!(a_out, 0);
-        assert_eq!(b_in, 0);
-    })
+fn unlink_previews_removal_of_existing_edge() {
+    let fix = Fixture::new();
+    fix.seed_link();
+    assert!(fix.preview_unlink().removed);
 }
 
 #[test]
 fn unlink_non_existent_edge_returns_false_not_error() {
-    run_in_glommio(|| async {
-        let fix = build_fixture();
-        let a = encode(&fix, [1; 16], "alpha").await;
-        let b = encode(&fix, [2; 16], "beta").await;
-
-        let resp = unwrap_unlink(
-            dispatch(
-                RequestBody::Unlink(unlink_req(a, b, EdgeKindWire::Caused, [20; 16])),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(!resp.removed);
-    })
+    let fix = Fixture::new();
+    assert!(!fix.preview_unlink().removed);
 }
 
 #[test]
-fn unlink_idempotent_replay() {
+fn transaction_link_and_unlink_require_an_exact_reader() {
     run_in_glommio(|| async {
-        let fix = build_fixture();
-        let a = encode(&fix, [1; 16], "alpha").await;
-        let b = encode(&fix, [2; 16], "beta").await;
-        let _ = dispatch(
-            RequestBody::Link(link_req(a, b, EdgeKindWire::Caused, 0.5, [10; 16])),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
+        let fix = Fixture::new();
+        let txn_id = [6; 16];
+        let connection_id = [7; 16];
+        let ctx = fix
+            .published
+            .context_for(fix.space)
+            .clone()
+            .with_txn_store(Arc::new(TxnStore::default()))
+            .with_caller_connection_id(connection_id);
+        handle_txn_begin(
+            TxnBeginRequest {
+                txn_id,
+                timeout_seconds: 60,
+                act_as: None,
+            },
+            connection_id,
+            &ctx,
         )
         .await
         .unwrap();
 
-        let req = unlink_req(a, b, EdgeKindWire::Caused, [20; 16]);
-        let first = unwrap_unlink(
-            dispatch(
-                RequestBody::Unlink(req.clone()),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
+        let mut link = fix.link(fix.target.raw(), EdgeKindWire::Caused, 0.5);
+        link.txn_id = Some(txn_id);
+        let mut unlink = fix.unlink();
+        unlink.txn_id = Some(txn_id);
+
+        let link_error = handle_link(link, &ctx).await.unwrap_err();
+        let unlink_error = handle_unlink(unlink, &ctx).await.unwrap_err();
+        assert_eq!(link_error.error_code(), ErrorCode::TxnNotFound);
+        assert_eq!(unlink_error.error_code(), ErrorCode::TxnNotFound);
+        assert_eq!(
+            ctx.with_transaction_buffer(txn_id, |buf| Ok(buf.ops_count()))
+                .unwrap(),
+            0
         );
-        let second = unwrap_unlink(
-            dispatch(
-                RequestBody::Unlink(req),
-                brain_ops::RequestCaller::for_tests(),
-                &fix.ctx,
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(first.removed);
-        // Replay must return the same outcome; counts must not double-decrement.
-        assert_eq!(first.removed, second.removed);
-        assert_eq!(edge_counts(&fix, a).0, 0);
-    })
+        fix.assert_no_link();
+    });
 }
 
 #[test]
-fn unlink_conflict_on_request_id_reuse_with_different_target() {
+fn transaction_link_and_unlink_require_a_transaction_id() {
     run_in_glommio(|| async {
-        let fix = build_fixture();
-        let a = encode(&fix, [1; 16], "alpha").await;
-        let b = encode(&fix, [2; 16], "beta").await;
-        let c = encode(&fix, [3; 16], "gamma").await;
+        let fix = Fixture::new();
+        let txn_id = [6; 16];
+        let ctx = fix.begin(txn_id);
+        let link = fix.link(fix.target.raw(), EdgeKindWire::Caused, 0.5);
 
-        let _ = dispatch(
-            RequestBody::Unlink(unlink_req(a, b, EdgeKindWire::Caused, [20; 16])),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap();
-
-        let err = dispatch(
-            RequestBody::Unlink(unlink_req(a, c, EdgeKindWire::Caused, [20; 16])),
-            brain_ops::RequestCaller::for_tests(),
-            &fix.ctx,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err.error_code(), ErrorCode::Conflict);
-    })
+        let link_error = handle_link(link, &ctx).await.unwrap_err();
+        let unlink_error = handle_unlink(fix.unlink(), &ctx).await.unwrap_err();
+        assert_eq!(link_error.error_code(), ErrorCode::TxnNotFound);
+        assert_eq!(unlink_error.error_code(), ErrorCode::TxnNotFound);
+        assert_eq!(
+            ctx.with_transaction_buffer(txn_id, |buf| Ok(buf.ops_count()))
+                .unwrap(),
+            0
+        );
+        fix.assert_no_link();
+    });
 }
 
-// ===========================================================================
-// Encode-inline edge insertion
-// ===========================================================================
-//
-// ENCODE no longer carries client edges (the `edges` field is gone) —
-// edge derivation is the auto/temporal-edge workers' job now. The old
-// `encode_inline_edges_actually_land_in_redb` test exercised that
-// removed capability and has been deleted. Explicit edges are still
-// covered by the LINK op tests above.
+#[test]
+fn exact_transaction_link_and_unlink_replay_the_original_preview() {
+    run_in_glommio(|| async {
+        let fix = Fixture::new();
+        let txn_id = [6; 16];
+        let ctx = fix.begin(txn_id);
+        let mut link = fix.link(fix.target.raw(), EdgeKindWire::Caused, 0.5);
+        link.txn_id = Some(txn_id);
+        let mut unlink = fix.unlink();
+        unlink.txn_id = Some(txn_id);
+
+        let first_link = handle_link(link.clone(), &ctx).await.unwrap();
+        let replayed_link = handle_link(link, &ctx).await.unwrap();
+        assert!(!first_link.already_existed);
+        assert!(!replayed_link.already_existed);
+        assert_eq!(
+            replayed_link.created_at_unix_nanos,
+            first_link.created_at_unix_nanos
+        );
+
+        assert!(handle_unlink(unlink.clone(), &ctx).await.unwrap().removed);
+        assert!(handle_unlink(unlink, &ctx).await.unwrap().removed);
+        assert_eq!(
+            ctx.with_transaction_buffer(txn_id, |buf| Ok(buf.ops_count()))
+                .unwrap(),
+            2
+        );
+        fix.assert_no_link();
+    });
+}

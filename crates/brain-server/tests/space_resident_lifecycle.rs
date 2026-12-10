@@ -2028,6 +2028,325 @@ impl brain_embed::Dispatcher for RecallObservationEmbedder {
     }
 }
 
+mod byo_recall {
+    use super::*;
+    use base64::Engine;
+    use brain_llm::embedding::transport::EmbedHttpFuture;
+    use brain_llm::embedding::{
+        EmbedHttpRequest, EmbedHttpResponse, EmbedTransport, VectorSpaceReference,
+        IDENTITY_PROBE_INPUTS,
+    };
+    use brain_metadata::llm_credential::{LlmCredentialAccess, ShardNamespaceDirectory};
+    use brain_metadata::tables::llm_credential::ProviderKind;
+    use brain_ops::embed_credential::{
+        EmbedKeyProbe, EmbedProbeResult, EmbedProvider, EmbedProviderRegistry, ProbeFuture,
+    };
+    use brain_ops::handlers::embed_credential::handle_embed_credential_put;
+    use brain_ops::handlers::recall::ResidentRecall;
+    use brain_ops::{OpsContext, RequestCaller};
+    use brain_protocol::ops::embed_credential::EmbedCredentialPutRequest;
+    use brain_protocol::ops::llm_credential::VerifyOutcome;
+    use brain_protocol::RecallRequest;
+    use brain_server::shard::tenant_embedder::{EmbedTransportPool, StoreTenantEmbedderResolver};
+
+    const NAMESPACE: &str = "fixture";
+    const PROVIDER: &str = "fixture-embeddings";
+    const FIRST_KEY: &str = "fixture-first-key";
+    const ROTATED_KEY: &str = "fixture-rotated-key";
+
+    #[derive(Debug)]
+    struct Provider(String);
+
+    impl EmbedProviderRegistry for Provider {
+        fn provider(&self, name: &str) -> Option<EmbedProvider> {
+            (name == PROVIDER).then(|| EmbedProvider {
+                name: name.into(),
+                base_url: "https://embeddings.example/v1".into(),
+                model: "text-embedding-3-small".into(),
+                dimensions: brain_embed::VECTOR_DIM,
+            })
+        }
+
+        fn provider_names(&self) -> Vec<String> {
+            vec![PROVIDER.into()]
+        }
+
+        fn bound_vector_space(&self) -> String {
+            self.0.clone()
+        }
+    }
+
+    impl EmbedKeyProbe for Provider {
+        fn probe<'a>(&'a self, _: &'a EmbedProvider, _: &'a str) -> ProbeFuture<'a> {
+            Box::pin(async {
+                EmbedProbeResult {
+                    outcome: VerifyOutcome::Ok,
+                    vector_space: Some(self.bound_vector_space()),
+                }
+            })
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct CountingProvider(AtomicUsize);
+
+    impl CountingProvider {
+        fn calls(&self) -> usize {
+            self.0.load(Ordering::Relaxed)
+        }
+
+        fn record_call(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    impl brain_embed::Dispatcher for CountingProvider {
+        fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+            self.record_call();
+            Box::pin(async { Ok(recall_unit_vector()) })
+        }
+
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            self.record_call();
+            Box::pin(async { Ok(vec![recall_unit_vector(); texts.len()]) })
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+
+        fn fingerprint(&self) -> [u8; 16] {
+            [20; 16]
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct TenantTransport {
+        first: CountingProvider,
+        rotated: CountingProvider,
+    }
+
+    impl EmbedTransport for TenantTransport {
+        fn post<'a>(&'a self, request: EmbedHttpRequest) -> EmbedHttpFuture<'a> {
+            let provider = match request.api_key.as_str() {
+                FIRST_KEY => &self.first,
+                ROTATED_KEY => &self.rotated,
+                _ => panic!("unexpected fixture credential"),
+            };
+            provider.record_call();
+            Box::pin(async {
+                let bytes: Vec<u8> = recall_unit_vector()
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect();
+                let embedding = base64::engine::general_purpose::STANDARD.encode(bytes);
+                Ok(EmbedHttpResponse {
+                    status: 200,
+                    retry_after_ms: 0,
+                    body: serde_json::to_vec(&serde_json::json!({
+                        "data": [{"index": 0, "embedding": embedding}],
+                    }))
+                    .unwrap(),
+                })
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct TenantPool(Arc<TenantTransport>);
+
+    impl EmbedTransportPool for TenantPool {
+        fn transport_for(
+            &self,
+            _: &str,
+            _: ProviderKind,
+            _: &str,
+        ) -> Option<Arc<dyn EmbedTransport>> {
+            Some(self.0.clone())
+        }
+    }
+
+    struct ByoRecall {
+        ctx: OpsContext,
+        caller: RequestCaller,
+        resident: ResidentSpaceRecords,
+        identity: SpaceIdentity,
+        tenant: Arc<TenantTransport>,
+        operator: Arc<CountingProvider>,
+        _ops_root: TempDir,
+        _space: Fixture,
+    }
+
+    impl ByoRecall {
+        fn new() -> Self {
+            let space = Fixture::new();
+            let published = space.publish(2);
+            let identity = published.paths.identity();
+            put_generation_content(
+                &space,
+                &published,
+                &recall_keys(None).unwrap(),
+                recall_id(1),
+                None,
+                Some("orchard apple"),
+                Some(recall_unit_vector()),
+            );
+            let resident = space.open(&published);
+            let ops_root = TempDir::new().unwrap();
+            let operator = Arc::new(CountingProvider::default());
+            let tenant = Arc::new(TenantTransport::default());
+            let ops = keyed_ops_context_for_tests(operator.clone(), ops_root.path());
+            ops.ctx.executor.stores.admit_namespace(NAMESPACE).unwrap();
+            let credentials = Arc::new(LlmCredentialAccess::new(
+                Arc::new(brain_crypto::load_or_create(ops_root.path()).unwrap()),
+                Arc::new(ShardNamespaceDirectory::new(
+                    ops.shard.clone(),
+                    ops.ctx.executor.stores.catalog().clone(),
+                )),
+            ));
+            let rows: Vec<Vec<f32>> = (0..IDENTITY_PROBE_INPUTS.len())
+                .map(|index| {
+                    let mut row = vec![0.0; brain_embed::VECTOR_DIM];
+                    row[index] = 1.0;
+                    row
+                })
+                .collect();
+            let bound = VectorSpaceReference::measure(&rows).unwrap().identity();
+            let provider = Arc::new(Provider(bound.to_string()));
+            let resolver = StoreTenantEmbedderResolver::new(
+                credentials.clone(),
+                Arc::new(TenantPool(tenant.clone())),
+                bound,
+                [20; 16],
+                NonZeroUsize::MIN,
+            );
+            let cue_cache =
+                brain_embed::CueCache::new(16 * brain_embed::ENTRY_BYTES as u64, NonZeroUsize::MIN)
+                    .unwrap();
+            let ctx = ops
+                .ctx
+                .with_llm_credentials(Some(credentials))
+                .with_embed_provider_registry(Some(provider.clone()))
+                .with_embed_key_probe(Some(provider))
+                .with_tenant_embedder_resolver(Some(Arc::new(resolver)))
+                .with_cue_cache(Arc::new(cue_cache));
+            let caller = RequestCaller::from_scope(
+                identity.space(),
+                [0; 16],
+                [1; 16],
+                NAMESPACE.into(),
+                u32::MAX,
+            )
+            .with_confidential_transport();
+            Self {
+                ctx,
+                caller,
+                resident,
+                identity,
+                tenant,
+                operator,
+                _ops_root: ops_root,
+                _space: space,
+            }
+        }
+
+        async fn register(&self, key: &str, request_id: u8, replaced: bool) {
+            let response = handle_embed_credential_put(
+                EmbedCredentialPutRequest {
+                    provider: PROVIDER.into(),
+                    api_key: key.into(),
+                    request_id: [request_id; 16],
+                    act_as: None,
+                },
+                &self.caller,
+                &self.ctx,
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.replaced, replaced);
+        }
+
+        async fn recall(&self) {
+            let request = RecallRequest {
+                cue_text: "orchard".into(),
+                subject_name: String::new(),
+                max_results: 2,
+                confidence_threshold: 0.0,
+                session_filter: None,
+                age_bound_unix_nanos: None,
+                as_of_record_time_unix_nanos: None,
+                kind_filter: None,
+                salience_floor: 0.0,
+                include_edges: false,
+                include_graph: false,
+                include_text: true,
+                request_id: None,
+                txn_id: None,
+                trace: false,
+                act_as: None,
+                scope: Default::default(),
+                want: None,
+                resolved_cell: None,
+                claims_cursor: Vec::new(),
+            };
+            let prepared = ResidentRecall::prepare(request, &self.caller, &self.ctx)
+                .await
+                .unwrap();
+            let operation = self.resident.try_read(self.identity).unwrap();
+            let response = prepared
+                .execute(
+                    &operation,
+                    QueryDeadline::new(recall_fixture_deadline(), Arc::default()),
+                    None,
+                    recall_keys,
+                )
+                .unwrap();
+            assert_eq!(response.memories.len(), 1);
+            assert_eq!(response.memories[0].memory_id, recall_id(1).raw());
+            assert!(response.memories[0].similarity_score > 0.99);
+        }
+
+        fn assert_calls(&self, first: usize, rotated: usize) {
+            assert_eq!(self.tenant.first.calls(), first, "original tenant provider");
+            assert_eq!(
+                self.tenant.rotated.calls(),
+                rotated,
+                "rotated tenant provider"
+            );
+            assert_eq!(self.operator.calls(), 0, "operator provider");
+        }
+    }
+
+    #[test]
+    fn byo_query_embedding_is_cached() {
+        run_in_glommio(|| async {
+            let fixture = ByoRecall::new();
+            fixture.register(FIRST_KEY, 1, false).await;
+            fixture.assert_calls(0, 0);
+            fixture.recall().await;
+            fixture.assert_calls(1, 0);
+            fixture.recall().await;
+            fixture.assert_calls(1, 0);
+        });
+    }
+
+    #[test]
+    fn byo_rotation_misses_embed_cache() {
+        run_in_glommio(|| async {
+            let fixture = ByoRecall::new();
+            fixture.register(FIRST_KEY, 1, false).await;
+            fixture.recall().await;
+            fixture.assert_calls(1, 0);
+            fixture.register(ROTATED_KEY, 2, true).await;
+            fixture.assert_calls(1, 0);
+            fixture.recall().await;
+            fixture.assert_calls(1, 1);
+            fixture.recall().await;
+            fixture.assert_calls(1, 1);
+        });
+    }
+}
+
 #[test]
 fn exact_recall_analysis_preserves_results() {
     use brain_ops::handlers::recall::ResidentRecall;
@@ -6756,4 +7075,842 @@ fn exact_recall_releases_segment_descriptors_when_the_resident_closes() {
     drop(operation_write);
     drop(resident);
     assert_eq!(descriptors_under(&vectors), 0);
+}
+
+use brain_server::config;
+mod support_derived;
+mod support_harness;
+
+/// A shard that dies on either side of an ENCODE's records commit recovers
+/// per-space stats equal to a recount of the recovered rows, with the memory
+/// applied once. Lost stats read `Unindexed` until the stats owner publishes
+/// them, and are never published inexact.
+#[cfg(feature = "wal-crash-test-hooks")]
+mod stats_crash {
+    use super::*;
+    use crate::support_derived::{active_records, open_copy, Client, Space, POLL_INTERVAL};
+    use crate::support_harness::{
+        start_with_real_keystore_drain_disabled,
+        start_with_real_keystore_with_dispatcher_paused_after_sync, stub_dispatcher, Server,
+    };
+    use brain_metadata::space_stats::{
+        purge_space_stats, RedbSpaceStats, StatsAnswer, StatsDimension, StatsProvider,
+    };
+    use brain_metadata::{read_space_encode_receipt, RowScope};
+    use brain_ops::{DispatchOutcome, RequestCaller};
+    use brain_protocol::envelope::{request::RequestBody, response::ResponseBody};
+    use brain_protocol::{EncodeRequest, EncodeResponse, WaitMode};
+    use brain_server::shard::ShardSpawnConfig;
+    use brain_storage::wal::{WalReader, WalRecordKind};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    const NAMESPACE: &str = "tenant_stats_crash";
+    const SPACE: Space = Space::new(NAMESPACE, "stats");
+    const REQUEST: [u8; 16] = [0x73; 16];
+    const CHILD_DATA: &str = "BRAIN_STATS_CRASH_DATA";
+    const CHILD_WINDOW: &str = "BRAIN_STATS_CRASH_WINDOW";
+    const SYNC_MARKER: &str = "stats-crash-synced";
+    const CRASH_EXIT: i32 = 73;
+    const DEADLINE: Duration = Duration::from_secs(30);
+    const KIND: StatsDimension = StatsDimension::Kind(MemoryKind::Episodic as u8);
+
+    /// Where the shard dies relative to the ENCODE's records commit.
+    #[derive(Clone, Copy, Debug)]
+    enum Window {
+        /// The WAL record is synced; the records store has not committed it.
+        Synced,
+        /// The records store committed the write; no response was delivered.
+        Committed,
+    }
+
+    impl Window {
+        fn name(self) -> &'static str {
+            match self {
+                Self::Synced => "synced",
+                Self::Committed => "committed",
+            }
+        }
+    }
+
+    /// The stats the restarted shard finds in the crash image.
+    #[derive(Clone, Copy, Debug)]
+    enum Image {
+        /// Exactly as the crash left them.
+        AsCrashed,
+        /// Purged, so the stats owner must rebuild them.
+        StatsLost,
+    }
+
+    /// The process that dies in a crash window, killed if the test ends first.
+    struct Child(std::process::Child);
+
+    impl Drop for Child {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    async fn encode(server: &Server) -> EncodeResponse {
+        let caller = RequestCaller::from_scope(
+            SpaceId::from(SPACE.id()),
+            [0; 16],
+            [1; 16],
+            NAMESPACE.into(),
+            brain_metadata::api_keys::bits::ENCODE,
+        );
+        let request = RequestBody::Encode(EncodeRequest {
+            text: "one durable memory across the stats crash".into(),
+            session_id: 0,
+            request_id: REQUEST,
+            txn_id: None,
+            occurred_at_unix_nanos: Some(1),
+            act_as: None,
+            wait: WaitMode::Ack,
+            allow_duplicates: false,
+        });
+        match server.handles[0]
+            .dispatch_op(request, caller, tracing::Span::current())
+            .await
+            .expect("dispatch scoped ENCODE")
+        {
+            DispatchOutcome::Single(ResponseBody::Encode(response)) => response,
+            _ => panic!("expected the scoped ENCODE response"),
+        }
+    }
+
+    /// Run only as the child of [`crash`]: exits with [`CRASH_EXIT`] inside
+    /// the window `CHILD_WINDOW` names, without stopping the server.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn crash_child() {
+        let Some(data) = std::env::var_os(CHILD_DATA) else {
+            return;
+        };
+        let data = PathBuf::from(data);
+        match std::env::var(CHILD_WINDOW).expect("crash window").as_str() {
+            "synced" => {
+                let marker = data.join(SYNC_MARKER);
+                let server = start_with_real_keystore_with_dispatcher_paused_after_sync(
+                    &data,
+                    &marker,
+                    stub_dispatcher(),
+                    ShardSpawnConfig::with_fixture_extractor_drain_disabled,
+                )
+                .await;
+                tokio::select! {
+                    _ = encode(&server) => panic!("ENCODE answered at the WAL sync barrier"),
+                    () = async {
+                        while !marker.is_file() {
+                            tokio::time::sleep(POLL_INTERVAL).await;
+                        }
+                    } => std::process::exit(CRASH_EXIT),
+                }
+            }
+            "committed" => {
+                let server = start_with_real_keystore_drain_disabled(&data).await;
+                let response = encode(&server).await;
+                assert!(response.lsn > 0);
+                std::process::exit(CRASH_EXIT);
+            }
+            window => panic!("unknown crash window {window}"),
+        }
+    }
+
+    async fn crash(data: &Path, window: Window) {
+        let mut child = Child(
+            Command::new(std::env::current_exe().expect("test executable"))
+                .args(["--exact", "stats_crash::crash_child", "--nocapture"])
+                .env(CHILD_DATA, data)
+                .env(CHILD_WINDOW, window.name())
+                .stdin(Stdio::null())
+                .spawn()
+                .expect("spawn crash child"),
+        );
+        let status = tokio::time::timeout(DEADLINE, async {
+            loop {
+                if let Some(status) = child.0.try_wait().expect("poll crash child") {
+                    break status;
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{window:?}: child never reached its crash window"));
+        assert_eq!(status.code(), Some(CRASH_EXIT), "{window:?}: {status}");
+    }
+
+    /// The one ENCODE record the shard's WAL holds for [`REQUEST`].
+    fn encode_record(data: &Path, identity: SpaceIdentity) -> (Lsn, MemoryId) {
+        let shard = data.join("0");
+        let uuid = fs::read(shard.join("shard.uuid"))
+            .expect("read shard identity")
+            .try_into()
+            .expect("shard identity width");
+        let mut writes = WalReader::open(shard.join("wal"), uuid)
+            .expect("open shard WAL")
+            .map(|record| record.expect("decode WAL"))
+            .filter(|record| record.kind == WalRecordKind::SpaceEncode)
+            .map(|record| {
+                let payload = SpaceEncodePayload::decode(&record.payload).expect("decode ENCODE");
+                assert_eq!(payload.native_request_id(), RequestId::from(REQUEST));
+                let body = payload
+                    .body_for(identity, payload.local_namespace())
+                    .expect("WAL belongs to the exact generation");
+                (record.lsn, body.memory_id)
+            });
+        let write = writes.next().expect("the target ENCODE synced");
+        assert!(writes.next().is_none(), "ENCODE appended more than once");
+        write
+    }
+
+    /// Every memory row of the space, each checked live and episodic.
+    fn recount(read: &redb::ReadTransaction, scope: RowScope) -> Vec<MemoryId> {
+        match read.open_table(MEMORIES_TABLE) {
+            Ok(table) => table
+                .iter()
+                .expect("scan memory rows")
+                .map(|entry| {
+                    let (id, row) = entry.expect("read memory row");
+                    let row = row.value();
+                    assert_eq!(row.namespace_id, scope.namespace_id);
+                    assert_eq!(row.space_id_bytes, scope.space_id_bytes);
+                    assert!(row.is_active());
+                    assert_eq!(row.kind, MemoryKind::Episodic as u8);
+                    MemoryId::from_raw(u128::from_be_bytes(id.value()))
+                })
+                .collect(),
+            Err(redb::TableError::TableDoesNotExist(_)) => Vec::new(),
+            Err(error) => panic!("open memory table: {error}"),
+        }
+    }
+
+    /// The rows the stats index, `None` while the stats are `Unindexed`.
+    /// Exact stats must equal a recount: cardinality, members and live count.
+    fn indexed_rows(read: &redb::ReadTransaction, scope: RowScope) -> Option<Vec<MemoryId>> {
+        let stats = RedbSpaceStats::new(read, scope);
+        let cardinality = stats.cardinality(KIND).expect("read stats cardinality");
+        let members = stats.members(KIND).expect("read stats members");
+        match (cardinality, members) {
+            (StatsAnswer::Unindexed, StatsAnswer::Unindexed) => None,
+            (StatsAnswer::Exact(count), StatsAnswer::Exact(members)) => {
+                let rows = recount(read, scope);
+                assert_eq!(count, rows.len() as u64, "cardinality equals the recount");
+                assert!(
+                    members.iter().eq(rows.iter().map(|id| id.slot())),
+                    "members equal the recounted slots"
+                );
+                assert_eq!(
+                    stats.counts().expect("read space counts").live,
+                    rows.len() as u64,
+                    "live count equals the recount"
+                );
+                Some(rows)
+            }
+            answers => panic!("inconsistent stats availability: {answers:?}"),
+        }
+    }
+
+    /// The space's row scope, `None` before its registry row commits.
+    fn space_scope(read: &redb::ReadTransaction) -> Option<RowScope> {
+        let spaces = match read.open_table(SPACES_TABLE) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return None,
+            Err(error) => panic!("open space registry: {error}"),
+        };
+        let mut scopes = spaces
+            .iter()
+            .expect("scan space registry")
+            .map(|entry| entry.expect("read space row").0.value())
+            .filter(|key| key[4..] == SPACE.id())
+            .map(|key| {
+                let namespace = u32::from_be_bytes(key[..4].try_into().expect("namespace width"));
+                RowScope::from_bytes(namespace, SPACE.id())
+            });
+        let scope = scopes.next();
+        assert!(scopes.next().is_none(), "one registry row for the space");
+        scope
+    }
+
+    /// Waits until byte copies of `records` read exact stats, then asserts
+    /// they index exactly `expected`. `Unindexed` stats are refused unless
+    /// `rebuilding`.
+    async fn wait_exact(records: &Path, expected: &[MemoryId], rebuilding: bool, what: &str) {
+        tokio::time::timeout(DEADLINE, async {
+            loop {
+                let scratch = TempDir::new().expect("isolated store snapshot");
+                if let Some(db) = open_copy(records, scratch.path()) {
+                    let read = db.read_txn().expect("read store snapshot");
+                    if let Some(scope) = space_scope(&read) {
+                        match indexed_rows(&read, scope) {
+                            Some(rows) => {
+                                assert_eq!(rows, expected, "{what}");
+                                return;
+                            }
+                            None => assert!(rebuilding, "{what}: stats became unindexed"),
+                        }
+                    }
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}: stats never became exact"));
+    }
+
+    async fn recover(window: Window, image: Image) {
+        let what = format!("{window:?}/{image:?}");
+        let data = TempDir::new().expect("isolated deployment");
+        let server = start_with_real_keystore_drain_disabled(data.path()).await;
+        let mut client = Client::connect(&server, &[NAMESPACE]).await;
+        client.create_space(SPACE, "stats-subject").await;
+        drop(client);
+        let scratch = TempDir::new().expect("isolated control store");
+        let (identity, records) = active_records(data.path(), SPACE, Some(scratch.path()));
+        wait_exact(&records, &[], true, &format!("{what}: empty space")).await;
+        server.stop().await;
+
+        crash(data.path(), window).await;
+        let (lsn, memory) = encode_record(data.path(), identity);
+        {
+            let db = MetadataDb::open(&records).expect("open crash image");
+            let read = db.read_txn().expect("read crash image");
+            let scope = space_scope(&read).expect("the crash image holds the space");
+            assert_eq!(scope.namespace(), memory.namespace());
+            let receipt =
+                read_space_encode_receipt(&read, identity, memory.namespace(), REQUEST.into())
+                    .expect("read crash receipt");
+            let committed = match window {
+                Window::Synced => {
+                    assert!(receipt.is_none(), "no receipt before the records commit");
+                    Vec::new()
+                }
+                Window::Committed => {
+                    assert_eq!(receipt.expect("committed receipt").lsn(), lsn);
+                    vec![memory]
+                }
+            };
+            assert_eq!(
+                indexed_rows(&read, scope),
+                Some(committed),
+                "{what}: the crash image's stats commit with its rows"
+            );
+            drop(read);
+            if let Image::StatsLost = image {
+                let write = db.write_txn().expect("open stats purge");
+                purge_space_stats(&write, scope).expect("purge space stats");
+                write.commit().expect("commit stats purge");
+                let read = db.read_txn().expect("read purged image");
+                assert_eq!(indexed_rows(&read, scope), None);
+            }
+        }
+
+        let server = start_with_real_keystore_drain_disabled(data.path()).await;
+        let retry = tokio::time::timeout(DEADLINE, encode(&server))
+            .await
+            .expect("retry completes after restart");
+        assert_eq!(retry.memory_id, memory.raw(), "{what}");
+        assert_eq!(retry.lsn, lsn.raw(), "{what}");
+        let rebuilding = matches!(image, Image::StatsLost);
+        wait_exact(
+            &records,
+            &[memory],
+            rebuilding,
+            &format!("{what}: applied once"),
+        )
+        .await;
+        server.stop().await;
+        assert_eq!(encode_record(data.path(), identity), (lsn, memory));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stats_recover_identically_after_crash() {
+        for window in [Window::Synced, Window::Committed] {
+            for image in [Image::AsCrashed, Image::StatsLost] {
+                recover(window, image).await;
+            }
+        }
+    }
+}
+
+mod native_encode_owner {
+    use super::*;
+    use crate::support_derived::{active_records, Space};
+    use crate::support_harness::KeywordDispatcher;
+    use base64::Engine;
+    use brain_llm::embedding::{VectorSpaceReference, IDENTITY_PROBE_INPUTS};
+    use brain_metadata::llm_credential::CredentialWrite;
+    use brain_metadata::tables::llm_credential::{CredentialPurpose, ProviderKind};
+    use brain_metadata::tables::scope::DeclScope;
+    use brain_ops::{DispatchOutcome, RequestCaller};
+    use brain_protocol::envelope::{request::RequestBody, response::ResponseBody};
+    use brain_protocol::{
+        EncodeRequest, EncodeResponse, MemoryInspectRequest, SpaceCreateRequest,
+        SpaceDeleteRequest, TxnAbortRequest, TxnBeginRequest, TxnCommitRequest, WaitMode,
+    };
+    use brain_server::shard::{
+        credential_resolver::ShardCredentials, keys, spawn_shard, DispatchError, ShardClassifier,
+        ShardDeps, ShardHandle, ShardJoiner, ShardSpawnConfig,
+    };
+    use brain_storage::wal::{WalReader, WalRecordKind};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tracing::Instrument;
+
+    const NAMESPACE: &str = "encode-owner";
+    const SPACE: Space = Space::new(NAMESPACE, "memories");
+    const MODEL: [u8; 16] = [3; 16];
+    const ROTATED: [u8; 16] = [4; 16];
+    const TXN: [u8; 16] = [7; 16];
+    const KEY: &str = "owner-fixture-key";
+
+    struct Owner {
+        root: TempDir,
+        shard: ShardHandle,
+        joiner: ShardJoiner,
+        caller: RequestCaller,
+        operator: Arc<KeywordDispatcher>,
+        credentials: Arc<ShardCredentials>,
+    }
+
+    impl Owner {
+        async fn start() -> Self {
+            let root = TempDir::new().unwrap();
+            let operator = KeywordDispatcher::new(&[("memory", 0)], MODEL);
+            let custody = Arc::new(
+                keys::open(
+                    &config::KeystoreConfig {
+                        dir: Some(root.path().join("keystore")),
+                        replica_dir: Some(root.path().join("destruction-log")),
+                        signing_seed: None,
+                    },
+                    root.path(),
+                    None,
+                )
+                .unwrap(),
+            );
+            let credentials = Arc::new(ShardCredentials::new(Arc::new(
+                brain_crypto::load_or_create(root.path()).unwrap(),
+            )));
+            let probes: Vec<_> = (0..IDENTITY_PROBE_INPUTS.len())
+                .map(|index| {
+                    let mut vector = vec![0.0; brain_embed::VECTOR_DIM];
+                    vector[index] = 1.0;
+                    vector
+                })
+                .collect();
+            let identity = VectorSpaceReference::measure(&probes).unwrap().identity();
+            let deps = ShardDeps::new(
+                operator.clone(),
+                Arc::new(brain_embed::CueCache::disabled()),
+                Arc::new(brain_workers::DisabledSummarizer),
+                Some(identity),
+                Some(credentials.clone()),
+                Some(custody.clone()),
+                ShardClassifier::default(),
+            );
+            let mut cfg = config::Config::for_tests();
+            cfg.storage.data_dir = root.path().to_owned();
+            cfg.rerank.enabled = false;
+            let cfg = ShardSpawnConfig::from_config(&cfg, deps)
+                .unwrap()
+                .with_generation_custody(Some(custody))
+                .with_fixture_extractor_drain_disabled();
+            let (shard, joiner) = spawn_shard(0, cfg).unwrap();
+            let owner = Self {
+                root,
+                shard,
+                joiner,
+                caller: RequestCaller::from_scope(
+                    SpaceId::from(SPACE.id()),
+                    [1; 16],
+                    [2; 16],
+                    NAMESPACE.into(),
+                    brain_metadata::api_keys::bits::FULL,
+                )
+                .with_space_string(SPACE.name.into()),
+                operator,
+                credentials,
+            };
+            assert!(matches!(
+                owner.call(RequestBody::SpaceCreate(SpaceCreateRequest {
+                    metadata: None,
+                    request_id: [99; 16],
+                    act_as: None,
+                })).await.unwrap(),
+                ResponseBody::SpaceCreate(response) if response.created
+            ));
+            owner.register(
+                CredentialPurpose::Chat,
+                "http://127.0.0.1:1/v1",
+                "fixture-chat",
+            );
+            owner
+        }
+
+        fn register(&self, purpose: CredentialPurpose, endpoint: &str, model: &str) {
+            self.credentials.published()[0]
+                .put(
+                    DeclScope::base(NAMESPACE),
+                    CredentialWrite {
+                        purpose,
+                        kind: ProviderKind::OpenAi,
+                        provider: "openai",
+                        base_url: endpoint,
+                        model,
+                        api_key: KEY,
+                    },
+                    1,
+                )
+                .unwrap();
+        }
+
+        async fn call(&self, body: RequestBody) -> Result<ResponseBody, OpError> {
+            self.call_as(body, self.caller.clone()).await
+        }
+
+        async fn call_as(
+            &self,
+            body: RequestBody,
+            caller: RequestCaller,
+        ) -> Result<ResponseBody, OpError> {
+            match self
+                .shard
+                .dispatch_op(body, caller, tracing::Span::none())
+                .await
+            {
+                Ok(DispatchOutcome::Single(response)) => Ok(response),
+                Err(DispatchError::Op(error)) => Err(error),
+                other => panic!("expected a single native outcome, got {other:?}"),
+            }
+        }
+
+        async fn encode(&self, request: EncodeRequest) -> Result<EncodeResponse, OpError> {
+            match self.call(RequestBody::Encode(request)).await? {
+                ResponseBody::Encode(response) => Ok(response),
+                other => panic!("expected ENCODE, got {other:?}"),
+            }
+        }
+
+        async fn begin(&self) {
+            assert!(matches!(
+                self.call(RequestBody::TxnBegin(TxnBeginRequest {
+                    txn_id: TXN,
+                    timeout_seconds: 30,
+                    act_as: None,
+                })).await.unwrap(),
+                ResponseBody::TxnBegin(response) if response.txn_id == TXN
+            ));
+        }
+
+        async fn finish(self, expected_writes: (usize, usize)) -> Vec<(u128, [u8; 16])> {
+            drop(self.shard);
+            drop(self.credentials);
+            let span = tracing::Span::current();
+            tokio::task::spawn_blocking(move || span.in_scope(|| self.joiner.join()))
+                .await
+                .unwrap()
+                .unwrap();
+            let shard_root = self.root.path().join("0");
+            let uuid = fs::read(shard_root.join("shard.uuid"))
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let mut writes = (0, 0);
+            for record in WalReader::open(shard_root.join("wal"), uuid).unwrap() {
+                match record.unwrap().kind {
+                    WalRecordKind::SpaceEncode => writes.0 += 1,
+                    WalRecordKind::SpaceTransaction => writes.1 += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(writes, expected_writes, "exact-space memory WAL records");
+
+            let (_, records) = active_records(self.root.path(), SPACE, None);
+            let db = MetadataDb::open(records).unwrap();
+            let read = db.read_txn().unwrap();
+            match read.open_table(MEMORIES_TABLE) {
+                Ok(table) => table
+                    .iter()
+                    .unwrap()
+                    .map(|entry| {
+                        let (id, row) = entry.unwrap();
+                        (
+                            u128::from_be_bytes(id.value()),
+                            row.value().embedding_model_fp,
+                        )
+                    })
+                    .collect(),
+                Err(redb::TableError::TableDoesNotExist(_)) => Vec::new(),
+                Err(error) => panic!("open exact-space memories: {error}"),
+            }
+        }
+    }
+
+    fn request(id: u8, text: &str, txn_id: Option<[u8; 16]>) -> EncodeRequest {
+        EncodeRequest {
+            text: text.into(),
+            session_id: 0,
+            request_id: [id; 16],
+            txn_id,
+            occurred_at_unix_nanos: Some(1),
+            act_as: None,
+            wait: WaitMode::Ack,
+            allow_duplicates: false,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn space_owner_lifecycle() {
+        use brain_metadata::api_keys::bits;
+        use brain_ops::ErrorCode;
+
+        let owner = Owner::start().await;
+        let scratch = TempDir::new().unwrap();
+        let active = || active_records(owner.root.path(), SPACE, Some(scratch.path()));
+        let (original, records) = active();
+        let create = |id| {
+            RequestBody::SpaceCreate(SpaceCreateRequest {
+                metadata: None,
+                request_id: [id; 16],
+                act_as: None,
+            })
+        };
+        let delete = |id| {
+            RequestBody::SpaceDelete(SpaceDeleteRequest {
+                request_id: [id; 16],
+                act_as: None,
+            })
+        };
+
+        let replay = owner.call(create(99)).await.unwrap();
+        let ResponseBody::SpaceCreate(replay) = replay else {
+            panic!("expected original create receipt");
+        };
+        assert!(replay.created);
+        let existing = owner.call(create(100)).await.unwrap();
+        let ResponseBody::SpaceCreate(existing) = existing else {
+            panic!("expected existing space");
+        };
+        assert!(!existing.created);
+        assert_eq!(replay.space, SPACE.name);
+        assert_eq!(existing.created_at_unix_nanos, replay.created_at_unix_nanos);
+
+        let memory = owner
+            .encode(request(101, "generation one memory", None))
+            .await
+            .unwrap();
+        let inspect = || {
+            RequestBody::MemoryInspect(MemoryInspectRequest {
+                memory_id: memory.memory_id,
+                act_as: None,
+            })
+        };
+        let mut reader = owner.caller.clone();
+        reader.permissions = bits::RECALL;
+        for refused in [create(102), delete(103)] {
+            let error = owner.call_as(refused, reader.clone()).await.unwrap_err();
+            assert_eq!(error.error_code(), ErrorCode::Unauthorized);
+            assert_eq!(
+                active().0,
+                original,
+                "refusal changed the active generation"
+            );
+        }
+        assert!(matches!(
+            owner.call(inspect()).await.unwrap(),
+            ResponseBody::MemoryInspect(response) if response.text == "generation one memory"
+        ));
+        assert!(matches!(
+            owner.call(delete(104)).await.unwrap(),
+            ResponseBody::SpaceDelete(response) if response.existed && response.memories_forgotten == 1
+        ));
+        let absent = owner.call(inspect()).await.unwrap_err();
+        assert_eq!(absent.error_code(), ErrorCode::InvalidRequest);
+        assert!(matches!(
+            owner.call(delete(105)).await.unwrap(),
+            ResponseBody::SpaceDelete(response) if !response.existed
+        ));
+        assert!(matches!(
+            owner.call(create(106)).await.unwrap(),
+            ResponseBody::SpaceCreate(response) if response.created && response.memory_count == 0
+        ));
+        let fresh = active().0;
+        assert_eq!(fresh.space(), original.space());
+        assert_ne!(fresh.generation(), original.generation());
+        assert!(!records.exists());
+        let old_memory = owner.call(inspect()).await.unwrap_err();
+        assert_eq!(old_memory.error_code(), ErrorCode::MemoryNotFound);
+        assert!(owner.finish((1, 0)).await.is_empty());
+    }
+
+    async fn tenant_endpoint() -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let embedding = base64::engine::general_purpose::STANDARD.encode(
+            recall_unit_vector()
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        );
+        let body = serde_json::json!({
+            "data": [{"index": 0, "embedding": embedding}],
+        });
+        let body = body.to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        );
+        tokio::spawn(
+            async move {
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    assert_eq!(line, "POST /v1/embeddings HTTP/1.1\r\n");
+                    let mut length = None;
+                    let mut authorized = false;
+                    loop {
+                        line.clear();
+                        assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        let (header, value) = line.split_once(':').unwrap();
+                        if header.eq_ignore_ascii_case("content-length") {
+                            length = Some(value.trim().parse().unwrap());
+                        }
+                        if header.eq_ignore_ascii_case("authorization") {
+                            authorized = value.trim() == format!("Bearer {KEY}");
+                        }
+                    }
+                    assert!(authorized, "request used the namespace embedding key");
+                    let mut request = vec![0; length.expect("embedding request body length")];
+                    stream.read_exact(&mut request).await.unwrap();
+                    count.fetch_add(1, Ordering::Relaxed);
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                    stream.shutdown().await.unwrap();
+                }
+            }
+            .in_current_span(),
+        );
+        (base, calls)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_encode_prepare_retains_selected_provider_for_standalone_and_buffered_writes() {
+        let owner = Owner::start().await;
+        let (endpoint, calls) = tenant_endpoint().await;
+        owner.register(
+            CredentialPurpose::Embedding,
+            &endpoint,
+            "text-embedding-3-small",
+        );
+        assert!(matches!(
+            owner.encode(request(3, "", None)).await,
+            Err(OpError::PlanError(_))
+        ));
+        assert!(matches!(
+            owner
+                .encode(request(4, "unopened transaction", Some(TXN)))
+                .await,
+            Err(OpError::TxnNotFound)
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        let standalone = request(1, "standalone memory", None);
+        let first = owner.encode(standalone.clone()).await.unwrap();
+        assert_eq!(first.embedding_model_fp, MODEL);
+        assert_eq!(
+            owner.encode(standalone).await.unwrap().memory_id,
+            first.memory_id
+        );
+        owner.begin().await;
+        let buffered = request(2, "transaction memory", Some(TXN));
+        let staged = owner.encode(buffered.clone()).await.unwrap();
+        assert_eq!(staged.embedding_model_fp, MODEL);
+        assert_eq!(staged.lsn, 0);
+        assert_eq!(
+            owner.encode(buffered).await.unwrap().memory_id,
+            staged.memory_id
+        );
+        assert!(matches!(
+            owner.call(RequestBody::TxnCommit(TxnCommitRequest { txn_id: TXN })).await.unwrap(),
+            ResponseBody::TxnCommit(response) if response.operations_applied == 1
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(owner.operator.embedded().is_empty());
+        let mut expected = vec![(first.memory_id, MODEL), (staged.memory_id, MODEL)];
+        expected.sort_unstable();
+        assert_eq!(owner.finish((1, 1)).await, expected);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_encode_prepare_applies_absence_policy_and_refuses_resolution_faults() {
+        let owner = Owner::start().await;
+        let first = owner
+            .encode(request(1, "operator memory", None))
+            .await
+            .unwrap();
+        assert_eq!(first.embedding_model_fp, MODEL);
+        owner.register(
+            CredentialPurpose::Embedding,
+            "invalid-embedding-endpoint",
+            "text-embedding-3-small",
+        );
+        owner.begin().await;
+        for txn in [None, Some(TXN)] {
+            assert!(matches!(
+                owner.encode(request(2, "refused memory", txn)).await,
+                Err(OpError::NamespaceStorageUnavailable { .. })
+            ));
+        }
+        assert!(matches!(
+            owner.call(RequestBody::TxnAbort(TxnAbortRequest { txn_id: TXN })).await.unwrap(),
+            ResponseBody::TxnAbort(response) if response.operations_discarded == 0
+        ));
+        assert_eq!(owner.operator.embedded(), ["operator memory"]);
+        assert_eq!(owner.finish((1, 0)).await, [(first.memory_id, MODEL)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_encode_prepare_refuses_selected_model_before_wal_or_memory_commit() {
+        let owner = Owner::start().await;
+        owner.operator.set_fingerprint(ROTATED);
+        assert!(matches!(
+            owner.encode(request(1, "mismatched memory", None)).await,
+            Err(OpError::InvalidRequest(detail)) if detail.contains("active model")
+        ));
+        assert!(owner.operator.embedded().is_empty());
+        assert!(owner.finish((0, 0)).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_encode_prepare_dedup_reports_original_model_after_provider_change() {
+        let owner = Owner::start().await;
+        let original = request(1, "deduplicated memory", None);
+        let first = owner.encode(original.clone()).await.unwrap();
+        assert_eq!(first.embedding_model_fp, MODEL);
+        assert!(first.lsn > 0);
+        assert_eq!(owner.encode(original.clone()).await.unwrap(), first);
+        owner.operator.set_fingerprint(ROTATED);
+        assert!(matches!(
+            owner.encode(original.clone()).await,
+            Err(OpError::Conflict(_))
+        ));
+        let duplicate = EncodeRequest {
+            request_id: [2; 16],
+            ..original
+        };
+        let replay = owner.encode(duplicate.clone()).await.unwrap();
+        assert!(replay.was_deduplicated);
+        assert_eq!(replay.memory_id, first.memory_id);
+        assert_eq!(replay.lsn, 0);
+        assert_eq!(replay.embedding_model_fp, first.embedding_model_fp);
+        assert_eq!(owner.encode(duplicate).await.unwrap(), replay);
+        assert_eq!(owner.operator.embedded(), ["deduplicated memory"]);
+        assert_eq!(owner.finish((1, 0)).await, [(first.memory_id, MODEL)]);
+    }
 }

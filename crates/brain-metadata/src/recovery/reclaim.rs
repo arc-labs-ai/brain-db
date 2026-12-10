@@ -12,6 +12,7 @@ use crate::evidence_reclaim::{
     read_statement_evidence_entries_w, remove_evidence_memory, rescore_after_evidence_removal,
 };
 use crate::reclaim_counts::{drop_session_memory, drop_space_memory};
+use crate::space_stats::{record_transition, StatsBudget, StatsImage};
 use crate::tables::edge::{EdgeKey, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::forget_undo::{
     forget_undo_key, forget_undo_memory_bounds, FORGET_UNDO_LOG_TABLE,
@@ -57,12 +58,14 @@ impl MetadataDb {
                         row.space_id_bytes,
                         row.session_id,
                         row.is_active(),
+                        StatsImage::of(&row),
                     )
                 });
                 mems.remove(&key).map_err(transient)?;
                 scope
             };
-            if let Some((namespace_id, space_id_bytes, session_id, was_active)) = scope {
+            if let Some((namespace_id, space_id_bytes, session_id, was_active, image)) = scope {
+                let _work = record_transition(&wtxn, &StatsBudget::PER_SPACE, Some(image), None)?;
                 memory_scope_index_remove(&wtxn, namespace_id, space_id_bytes, key)
                     .map_err(transient)?;
                 drop_space_memory(&wtxn, namespace_id, space_id_bytes, was_active)

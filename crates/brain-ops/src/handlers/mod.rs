@@ -5,12 +5,10 @@
 //! infrastructure (`context`, `dispatch`, `error`, `state`) live
 //! outside this module.
 
-pub mod admin;
 pub mod capabilities;
 pub mod cursor;
 pub mod embed_credential;
 pub mod encode;
-pub mod encode_vector_direct;
 pub mod entity;
 pub mod extractor_admin;
 pub mod forget;
@@ -45,5 +43,4 @@ pub use currency::{contest_in, require_currency_move_as, require_tier_over, Cont
 mod events;
 mod hype_vectors;
 pub use hype_vectors::{HypeCleanup, HypeWorkerError};
-mod registry_cascade;
 mod writer_handle;

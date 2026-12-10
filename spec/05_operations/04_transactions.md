@@ -107,11 +107,10 @@ The native API accepts these transaction members:
   and applied atomically at `TXN_COMMIT`.
 - **RECALL** reads against a snapshot that includes the transaction's pending writes.
 
-Every other operation is refused as a transaction member. With a valid
-transaction scope, **PLAN** and **REASON** carrying `txn` return
-`InvalidRequest` with the message “this transaction operation has no
-exact-generation WAL representation”. `ENCODE_VECTOR_DIRECT` cannot join a
-transaction. `TXN_BEGIN`, `TXN_COMMIT`, and `TXN_ABORT` control its lifecycle.
+Every other operation is refused as a transaction member. An exact space
+refuses **PLAN**, **REASON** and `ENCODE_VECTOR_DIRECT`, with or without
+`txn`, with `ExactSpaceUnsupported` before any transaction or space is read,
+so none of them joins a transaction. `TXN_BEGIN`, `TXN_COMMIT`, and `TXN_ABORT` control its lifecycle.
 
 For example, RECALL can see a pending ENCODE:
 

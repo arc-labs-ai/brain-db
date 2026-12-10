@@ -54,11 +54,17 @@
 //! what a store of record does (§13a); dropping is what a cache does, and the
 //! difference is that nothing here is the only copy of anything.
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
+use std::sync::Arc;
+
+use brain_core::CacheGrant;
 use redb::{
     Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction,
 };
+
+use crate::db::{BudgetedOpen, StoreLifecycle, StoreRead};
 
 pub mod budget;
 pub mod hype;
@@ -94,6 +100,9 @@ const AIDS_FORMAT_KEY: &str = "aids_format";
 /// live handle holds would unlink the inode under it.
 #[derive(thiserror::Error, Debug)]
 pub enum AidsCacheError {
+    #[error("aid cache size {requested} bytes exceeds its grant of {granted} bytes")]
+    CacheGrantTooSmall { requested: usize, granted: u64 },
+
     #[error("aids.cache database: {0}")]
     Database(#[from] redb::DatabaseError),
     #[error("aids.cache transaction: {0}")]
@@ -119,7 +128,8 @@ pub enum AidsCacheError {
 /// cold cache: aid reads return nothing and aid writes are dropped, which
 /// costs ranking and never costs an answer.
 pub struct AidsCache {
-    db: Database,
+    db: Arc<Database>,
+    lifecycle: Option<StoreLifecycle>,
     path: PathBuf,
 }
 
@@ -132,7 +142,15 @@ impl std::fmt::Debug for AidsCache {
 }
 
 impl AidsCache {
-    /// Open or create the aid cache at `path`.
+    /// The page cache one space's aid store grows to before redb evicts.
+    /// One store is open per opened space, so the figure multiplies by the
+    /// spaces a process holds; 2 MiB keeps a few hundred aid vectors resident
+    /// and leaves the rest to the file, where a miss costs ranking and never
+    /// an answer.
+    pub const CACHE_BYTES: usize = 2 * 1024 * 1024;
+
+    /// Open or create the aid cache at `path` with [`Self::CACHE_BYTES`] of
+    /// page cache.
     ///
     /// A file whose format stamp is not [`AIDS_CACHE_FORMAT`] — including one
     /// with no stamp at all — is removed and recreated empty. See the module
@@ -141,9 +159,58 @@ impl AidsCache {
     /// # Errors
     /// Filesystem and redb faults. A stale format is not a fault.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AidsCacheError> {
-        let path = path.as_ref().to_path_buf();
+        Self::open_with_cache(path, Self::CACHE_BYTES)
+    }
+
+    /// Open or create the aid cache at `path` with `cache_bytes` of page
+    /// cache, on the same terms as [`Self::open`].
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_with_cache(
+        path: impl AsRef<Path>,
+        cache_bytes: usize,
+    ) -> Result<Self, AidsCacheError> {
+        Self::open_using(path.as_ref(), |path, create| {
+            let mut builder = Database::builder();
+            builder.set_cache_size(cache_bytes);
+            if create {
+                builder.create(path)
+            } else {
+                builder.open(path)
+            }
+        })
+    }
+
+    /// Opens an aid cache with a charge that follows the published backend's
+    /// close outcome. Cold replacement attempts remain unpublished.
+    pub fn open_budgeted(
+        path: impl AsRef<Path>,
+        cache_bytes: NonZeroUsize,
+        grant: CacheGrant,
+        lifecycle: StoreLifecycle,
+    ) -> Result<Self, AidsCacheError> {
+        if cache_bytes.get() as u64 > grant.bytes() {
+            return Err(AidsCacheError::CacheGrantTooSmall {
+                requested: cache_bytes.get(),
+                granted: grant.bytes(),
+            });
+        }
+        let open = BudgetedOpen::new(grant, lifecycle);
+        let mut cache = Self::open_using(path.as_ref(), |path, create| {
+            open.open(path, cache_bytes.get(), create)
+        })?;
+        cache.lifecycle = Some(open.publish());
+        Ok(cache)
+    }
+
+    fn open_using(
+        path: &Path,
+        open: impl Fn(&Path, bool) -> Result<Database, redb::DatabaseError>,
+    ) -> Result<Self, AidsCacheError> {
+        let path = path.to_path_buf();
         if path.exists() {
-            match Self::open_at_current_format(&path) {
+            match Self::open_at_current_format(&path, &open) {
                 Ok(Some(cache)) => return Ok(cache),
                 Ok(None) => {
                     tracing::info!(
@@ -191,7 +258,7 @@ impl AidsCache {
                 source,
             })?;
         }
-        let db = Database::create(&path)?;
+        let db = open(&path, true)?;
         {
             let wtxn = AidWrite(db.begin_write()?);
             {
@@ -201,7 +268,11 @@ impl AidsCache {
             tables::materialize(&wtxn)?;
             wtxn.commit()?;
         }
-        Ok(Self { db, path })
+        Ok(Self {
+            db: Arc::new(db),
+            lifecycle: None,
+            path,
+        })
     }
 
     /// The aid cache that belongs beside the row store at `row_store`.
@@ -214,8 +285,11 @@ impl AidsCache {
 
     /// `Ok(Some(_))` when the file opens at this build's format, `Ok(None)`
     /// when it opens at another one.
-    fn open_at_current_format(path: &Path) -> Result<Option<Self>, AidsCacheError> {
-        let db = Database::open(path)?;
+    fn open_at_current_format(
+        path: &Path,
+        open: impl Fn(&Path, bool) -> Result<Database, redb::DatabaseError>,
+    ) -> Result<Option<Self>, AidsCacheError> {
+        let db = open(path, false)?;
         let stamped = {
             let rtxn = db.begin_read()?;
             match rtxn.open_table(AIDS_META_TABLE) {
@@ -233,7 +307,8 @@ impl AidsCache {
             wtxn.commit()?;
         }
         Ok(Some(Self {
-            db,
+            db: Arc::new(db),
+            lifecycle: None,
             path: path.to_path_buf(),
         }))
     }
@@ -258,7 +333,10 @@ impl AidsCache {
     /// # Errors
     /// redb failure.
     pub fn read_txn(&self) -> Result<AidRead, AidsCacheError> {
-        Ok(AidRead(self.db.begin_read()?))
+        Ok(AidRead(StoreRead::begin(
+            &self.db,
+            self.lifecycle.as_ref(),
+        )?))
     }
 
     /// A write transaction over the aid cache.
@@ -295,7 +373,7 @@ impl AidsCache {
     /// # Errors
     /// redb failure.
     pub fn len(&self) -> Result<usize, AidsCacheError> {
-        let rtxn = AidRead(self.db.begin_read()?);
+        let rtxn = self.read_txn()?;
         tables::count_all(&rtxn)
     }
 
@@ -312,7 +390,7 @@ impl AidsCache {
 ///
 /// The row store's [`redb::ReadTransaction`] cannot be turned into one, so an
 /// aid read cannot be pointed at `metadata.redb` by accident.
-pub struct AidRead(ReadTransaction);
+pub struct AidRead(StoreRead);
 
 impl AidRead {
     /// The underlying transaction, for a caller that opens an aid table
@@ -357,6 +435,43 @@ impl AidWrite {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+
+    /// Both the create path and the current-format reopen path hand redb the
+    /// configured cache: a cache far below the workload evicts on each, and
+    /// the same workload at redb's default does not.
+    #[test]
+    fn the_configured_cache_is_the_one_redb_enforces_on_create_and_reopen() {
+        use crate::page_cache::eviction_probe;
+        const TINY: usize = 64 * 1024;
+        const WORKLOAD: u64 = 2 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(AIDS_CACHE_FILE);
+        assert_eq!(
+            eviction_probe::control_evictions(&dir.path().join("control.redb"), WORKLOAD),
+            0
+        );
+        let created = AidsCache::open_with_cache(&path, TINY).expect("create");
+        assert!(eviction_probe::evictions_after_writing(&created.db, WORKLOAD) > 0);
+        drop(created);
+        let reopened = AidsCache::open_with_cache(&path, TINY).expect("reopen");
+        assert!(eviction_probe::evictions_after_writing(&reopened.db, WORKLOAD) > 0);
+    }
+
+    /// `open` passes [`AidsCache::CACHE_BYTES`]: a workload four times that
+    /// size evicts through it.
+    #[test]
+    fn open_runs_with_the_documented_cache() {
+        use crate::page_cache::eviction_probe;
+        const { assert!(AidsCache::CACHE_BYTES < 1024 * 1024 * 1024) };
+        let dir = tempfile::tempdir().unwrap();
+        let cache = AidsCache::open(dir.path().join(AIDS_CACHE_FILE)).expect("open");
+        let workload = 4 * AidsCache::CACHE_BYTES as u64;
+        assert_eq!(
+            eviction_probe::control_evictions(&dir.path().join("control.redb"), workload),
+            0
+        );
+        assert!(eviction_probe::evictions_after_writing(&cache.db, workload) > 0);
+    }
 
     #[test]
     fn a_fresh_cache_is_stamped_and_cold() {

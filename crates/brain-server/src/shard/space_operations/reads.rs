@@ -161,8 +161,8 @@ impl SpaceOperations {
             .await
     }
 
-    /// Serve a memory, claim or graph read from the caller's exact generation,
-    /// in that generation's own namespace and space.
+    /// Serve a memory, claim, graph, session or schema read from the caller's
+    /// exact generation, in that generation's own namespace and space.
     pub async fn read_space(
         self: Arc<Self>,
         caller: RequestCaller,

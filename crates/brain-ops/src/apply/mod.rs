@@ -81,6 +81,13 @@ pub enum ApplyError {
     #[error("metadata helper: {0}")]
     Metadata(String),
 
+    /// The space's stats index refused the change: it is corrupt beyond the
+    /// in-transaction rebuild, or the row change would move a memory between
+    /// spaces or slots. A redb failure inside the index is a
+    /// [`Self::Storage`] instead.
+    #[error("space stats: {0}")]
+    SpaceStats(#[source] brain_metadata::space_stats::SpaceStatsError),
+
     /// Phase encoded a target / payload combination the apply function
     /// doesn't accept (e.g. `Supersede(Statement, Relation)`).
     #[error("phase mis-shape: {0}")]
@@ -124,7 +131,23 @@ impl ApplyError {
             Self::Refused(_) => "refused",
             Self::InvalidRequest(_) => "invalid_request",
             Self::Metadata(_) => "metadata",
+            Self::SpaceStats(_) => "space_stats",
             Self::PhaseMisShape(_) => "phase_mis_shape",
+        }
+    }
+}
+
+impl From<brain_metadata::space_stats::SpaceStatsError> for ApplyError {
+    /// A redb failure keeps its retry classification; every other stats
+    /// failure keeps its type.
+    fn from(error: brain_metadata::space_stats::SpaceStatsError) -> Self {
+        use brain_metadata::space_stats::SpaceStatsError as E;
+        match error {
+            E::Storage(e) => Self::storage("space stats", &e),
+            E::Table(e) => Self::storage("space stats", &e),
+            E::Transaction(e) => Self::storage("space stats", &e),
+            E::Commit(e) => Self::storage("space stats", &e),
+            other => Self::SpaceStats(other),
         }
     }
 }

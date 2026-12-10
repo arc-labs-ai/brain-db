@@ -168,10 +168,11 @@ impl SpaceConsolidationAdapter {
         target: SpaceDerivationTarget,
         text: String,
     ) -> Result<ConsolidatedSummary, SpaceDerivationPortError> {
-        let embedder = brain_ops::handlers::embed_credential::embedder_for_reactor_safe(
+        let embedder = brain_ops::handlers::embed_credential::embedder_for(
             &self.ops,
             namespace,
             target.space().into(),
+            brain_ops::handlers::embed_credential::EmbedUse::Write,
         )
         .await
         .map_err(|error| match error {

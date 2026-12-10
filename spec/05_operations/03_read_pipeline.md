@@ -882,9 +882,9 @@ PLAN(start, goal, budget, strategy_hint?, session_filter?, request_id?, txn_id?,
   → stream of PlanResponseFrame
 ```
 
-With a valid transaction scope, setting `txn_id` returns `InvalidRequest`
-with the message “this transaction operation has no exact-generation WAL
-representation”. See [transaction operation semantics](04_transactions.md#5-operation-semantics-within-a-transaction).
+An exact space refuses PLAN, with or without `txn_id`, with
+`ExactSpaceUnsupported` before any transaction or space is read. See
+[transaction operation semantics](04_transactions.md#5-operation-semantics-within-a-transaction).
 
 `start` and `goal` are each a `PlanState` — one of
 `ByMemoryId(MemoryId)`, `ByText(String)` or `ByVector { offset, dim }`. There is
@@ -1264,9 +1264,9 @@ REASON(observation, depth, confidence_threshold, max_inferences,
   → stream of ReasonResponseFrame
 ```
 
-With a valid transaction scope, setting `txn_id` returns `InvalidRequest`
-with the message “this transaction operation has no exact-generation WAL
-representation”. See [transaction operation semantics](04_transactions.md#5-operation-semantics-within-a-transaction).
+An exact space refuses REASON, with or without `txn_id`, with
+`ExactSpaceUnsupported` before any transaction or space is read. See
+[transaction operation semantics](04_transactions.md#5-operation-semantics-within-a-transaction).
 
 `observation` is an `ObservationInput` — `ByMemoryId(MemoryId)` or
 `ByText(String)`. There is no separate query-text field and no `space_id` field.

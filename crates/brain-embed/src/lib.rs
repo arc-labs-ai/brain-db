@@ -14,14 +14,14 @@
 //! ## Module map
 //!
 //! - [`dispatcher`] — caller-facing surface (the async `Dispatcher` trait,
-//!   `CachingDispatcher`).
+//!   the namespace-scoped `CueCache`).
 //! - [`vector`] — `VECTOR_DIM` and the L2 normalisation every stored vector
 //!   passes through.
 //! - [`fingerprint`] — `compute_api_fingerprint` over the measured
 //!   vector-space identity and width of a model served over an API, and
 //!   `compute_fingerprint` over the weights, tokenizer and config bytes of a
 //!   model read from disk; used by storage to detect cross-model bytes. Also
-//!   `cache_key`, which keys the dispatcher cache on text and retrieval role.
+//!   `EmbedRole`, the retrieval side the cue cache keys on.
 //! - [`passes`] — how many batches one shard may have inside its model at
 //!   once, configured from outside by the process that builds the shards.
 //! - [`error`] — `EmbedError` taxonomy.
@@ -40,11 +40,9 @@ pub mod passes;
 pub mod vector;
 
 pub use dispatcher::{
-    entries_for_bytes, CacheStats, CachingDispatcher, Dispatcher, EmbedBatchFuture, EmbedFuture,
-    BGE_QUERY_PREFIX, ENTRY_BYTES,
+    entries_for_bytes, CueBilling, CueCache, CueCacheError, CueCounts, CueStats, Dispatcher,
+    EmbedBatchFuture, EmbedFuture, BGE_QUERY_PREFIX, ENTRY_BYTES,
 };
 pub use error::EmbedError;
-pub use fingerprint::{
-    blake3_hash_file, cache_key, compute_api_fingerprint, compute_fingerprint, EmbedRole,
-};
+pub use fingerprint::{blake3_hash_file, compute_api_fingerprint, compute_fingerprint, EmbedRole};
 pub use vector::{l2_normalize_in_place, VECTOR_DIM};

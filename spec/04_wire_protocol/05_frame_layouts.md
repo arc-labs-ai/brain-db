@@ -35,7 +35,7 @@ The selector field is named `space`, not `space_id`. `space_id` is the derived 1
 
 It is honored only if the connection principal holds `can_act_as` and `act_as.namespace` is within its `may_act` allowlist — otherwise the op is rejected with `ActAsDenied` (see [`07_error_handling.md`](07_error_handling.md) §3.3). Every schema namespace check binds to the effective namespace, and `GET_CAPABILITIES.schema_namespaces` is filtered to the (effective) caller's own namespace for every caller.
 
-`act_as` is **absent** from the frames that are not tenant-scoped: the handshake (`HELLO`, `AUTH`), liveness and stream control (`PING`, `CLIENT_PONG`, `BYE`, `CANCEL_STREAM`, `UNSUBSCRIBE`), the mid-transaction frames (`TXN_COMMIT`, `TXN_ABORT` — the txn is already bound to an identity by `TXN_BEGIN`), and `ADMIN_LIST_PENDING_CONTRADICTIONS`, which is gated by the `ADMIN` permission bit.
+`act_as` is **absent** from these frames: the handshake (`HELLO`, `AUTH`), liveness and stream control (`PING`, `CLIENT_PONG`, `BYE`, `CANCEL_STREAM`, `UNSUBSCRIBE`), the mid-transaction frames (`TXN_COMMIT`, `TXN_ABORT` — the txn is already bound to an identity by `TXN_BEGIN`), and `ADMIN_LIST_PENDING_CONTRADICTIONS`, which is gated by the `ADMIN` permission bit.
 
 **Delegated grant.** `ActAs` carries a third, optional key, `grant: u32` (omitted from the CBOR map when `0`, defaulted to `0` when absent, so a two-key selector is byte-identical to the historical form). A delegated op always runs with the fixed `STANDARD_SPACE` mask; `grant` lets the trusted delegator add the **delegable** bits — `SCHEMA_UPLOAD` (`1 << 4`) and `ADMIN` (`1 << 5`) — for that one op: `effective = STANDARD_SPACE | (grant & delegator_permissions & (SCHEMA_UPLOAD | ADMIN))`. A grant naming any other bit (including `ACT_AS`), or a bit the connection principal does not itself hold, is rejected with `ActAsDenied`. Whether a tenant's role allows schema rights is the delegator's decision; Brain only guarantees the delegator can never hand out more than it holds. (`SUBSCRIBE_REQ`'s `act_as` support has a structural history worth knowing — see the note under §7 below.)
 
@@ -89,7 +89,7 @@ struct EncodeVectorDirectRequest {
     salience_hint: f32,
     edges: Vec<EdgeRequest>,
     request_id: RequestId,
-    txn_id: Option<TxnId>,                   // setting this field returns InvalidRequest
+    txn_id: Option<TxnId>,                   // an exact space refuses ENCODE_VECTOR_DIRECT with ExactSpaceUnsupported
     deduplicate: bool,
     act_as: Option<ActAs>,
 }
@@ -172,7 +172,7 @@ struct PlanRequest {
     strategy_hint: Option<PlanStrategy>,
     session_filter: Option<Vec<SessionId>>,
     request_id: Option<RequestId>,
-    txn_id: Option<TxnId>,                   // setting this field returns InvalidRequest
+    txn_id: Option<TxnId>,                   // an exact space refuses PLAN with ExactSpaceUnsupported
     trace: bool,                             // opt-in structured PlanTrace on the final frame
     act_as: Option<ActAs>,                   // effective identity; None = the connection's own identity
 }
@@ -215,7 +215,7 @@ struct ReasonRequest {
     max_inferences: u32,                     // max inference steps to emit
     budget_wall_time_ms: u32,                // wall-clock cap
     request_id: Option<RequestId>,
-    txn_id: Option<TxnId>,                   // setting this field returns InvalidRequest
+    txn_id: Option<TxnId>,                   // an exact space refuses REASON with ExactSpaceUnsupported
     trace: bool,                             // opt-in structured ReasonTrace on the final frame
     act_as: Option<ActAs>,                   // effective identity; None = the connection's own identity
 }
@@ -289,7 +289,7 @@ Notes:
 - `max_inflight` is per-subscription rate control. The server stops sending events after this many unacked.
 - `spaces` is also an authorization boundary, not just a filter dimension: the server requires it to resolve to exactly the caller's own effective space (the connection principal's space, or — with `act_as` present — the effective identity's space named by `act_as`). Subscribing across spaces is not supported.
 - `memory_ids` scopes the stream to specific memories — e.g. watching one write's async derivation as it happens. This is the mechanism behind the live write-progress pattern: `ENCODE` with `wait: ack`, then `SUBSCRIBE` with `filter.memory_ids: [that memory_id]`, to receive that write's `StageCompleted` events (§43.2) as `auto_edge`/`temporal_edge`/`extractor` each complete. See [05. Operations](../05_operations/02_write_pipeline.md) §17e.
-- `act_as` follows the standard mechanism (§10a of [`04_handshake.md`](04_handshake.md)), with one structural note: `SUBSCRIBE`/`UNSUBSCRIBE`/`CANCEL_STREAM` dispatch through a code path separate from the normal `act_as`-aware dispatch, so the effective identity is resolved explicitly in that branch rather than inherited from the shared mechanism. With `act_as` absent, the subscription observes the connection's own identity.
+- `act_as` follows the standard mechanism (§10a of [`04_handshake.md`](04_handshake.md)). With `act_as` absent, the subscription observes the connection's own identity.
 
 ### 8. UNSUBSCRIBE_REQ (0x31)
 
@@ -299,7 +299,13 @@ struct UnsubscribeRequest {
 }
 ```
 
-The unsubscribe is sent as its own stream (different stream_id from the subscription it cancels). The server emits the final EOS on the original subscription stream once unsubscribe is complete.
+Send the unsubscribe on a different stream from the subscription it cancels.
+The target is looked up on the same connection. If the connection has no bound
+space, the request uses the effective space recorded when the target
+subscription was authorized and reserved, including a space selected by
+delegated `SUBSCRIBE`. If neither provides a space, the server returns
+`SpaceRequired` (0x004D) without changing any subscription. The server emits
+the final EOS on the original subscription stream when cancellation completes.
 
 ### 9. TXN_BEGIN (0x40)
 

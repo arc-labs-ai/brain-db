@@ -678,7 +678,7 @@ pub fn plan_and_stage(
 }
 
 struct ReclaimRead {
-    snapshot: redb::ReadTransaction,
+    snapshot: crate::db::StoreRead,
     tip: Tip,
 }
 

@@ -1,18 +1,5 @@
-//! Top-level dispatch. Routes a wire `RequestBody` to its handler
-//! and returns a wire `ResponseBody`: each operation
-//! is a request-response interaction (or streaming for SUBSCRIBE).
-//!
-//! The `match req { … }` is exhaustive over `RequestBody`'s variants.
-//! When the wire shape gains a new variant, this file fails to
-//! compile until the corresponding arm is added — the bug-prevention
-//! guarantee we want.
-//!
-//! The dispatcher is complete: every data-plane and typed-graph
-//! variant routes to a real handler. `OpError::NotYetImplemented` now
-//! marks only the two arms this crate deliberately does not own — the
-//! connection-lifecycle ops handled by the network layer
-//! (`brain-server`) and, on non-Linux builds, the SUBSCRIBE stub that
-//! stands in for the io_uring-backed streaming path.
+//! Native permissions, caller scope and dispatch for catalog requests and
+//! operations buffered in an exact-space transaction.
 
 use brain_core::SpaceId;
 use brain_metadata::api_keys::bits as perm_bits;
@@ -445,73 +432,35 @@ pub async fn dispatch(
     caller: RequestCaller,
     ctx: &OpsContext,
 ) -> Result<DispatchOutcome, OpError> {
-    // Check the request's required permissions before any work is done.
-    enforce_permission(&caller, &req)?;
-    // Second gate: handlers that act as a specific space_id must see
-    // the AUTH-bound one, not whatever the client claimed. Namespace
-    // checks for schema-touching ops happen inside the namespace-bound
-    // handlers (SCHEMA_UPLOAD, etc.).
-    enforce_namespace(&caller, &req)?;
-    if caller.user_id == [0; 16]
-        && (matches!(
-            &req,
-            RequestBody::EntityCreate(_)
-                | RequestBody::EntityUpdate(_)
-                | RequestBody::EntityRename(_)
-        ) || matches!(&req, RequestBody::EntityResolve(r) if r.allow_create))
-    {
-        return Err(OpError::InvalidRequest(
-            "api key has no user identity; re-mint it".into(),
-        ));
-    }
-    // Reads are structurally isolated to the caller's own space: RECALL no
-    // longer carries any client-supplied space filter, so the handlers scope
-    // to `caller.space_id` unconditionally. There is no cross-space read path
-    // to gate here.
-
-    let per_request_ctx = match &req {
-        RequestBody::QueryExplain(_) => None,
-        _ => build_per_request_ctx(&caller, ctx)?,
-    };
-    let ctx = per_request_ctx.as_ref().unwrap_or(ctx);
-    // Shorthand: one frame, wrap into DispatchOutcome::Single.
-    let single = DispatchOutcome::Single;
-    match req {
-        // -----------------------------------------------------------
-        // Cognitive primitives.
-        // Handlers read `ctx.executor.caller_space` to populate
-        // `space_id` on the writer Ops they build; the per-request
-        // clone above ensures they see the auth-time value, not the
-        // shared per-shard default.
-        // -----------------------------------------------------------
-        RequestBody::Encode(r) => crate::encode::handle_encode(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::Encode(b))),
-
-        RequestBody::EncodeVectorDirect(r) => {
-            crate::encode_vector_direct::handle_encode_vector_direct(r, ctx)
-                .await
-                .map(|b| single(ResponseBody::EncodeVectorDirect(b)))
+    let req = match crate::NativeRoute::for_caller(req, &caller)? {
+        crate::NativeRoute::Catalog(body) => body,
+        crate::NativeRoute::Transaction(body) => {
+            let txn_id = match &body {
+                RequestBody::Forget(request) => request.txn_id,
+                RequestBody::Link(request) => request.txn_id,
+                RequestBody::Unlink(request) => request.txn_id,
+                _ => None,
+            }
+            .ok_or(OpError::TxnNotFound)?;
+            if ctx.transaction_space_reader(txn_id)?.is_none() {
+                return Err(OpError::TxnNotFound);
+            }
+            body
         }
-
-        RequestBody::Recall(r) => crate::recall::handle_recall(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::Recall(b))),
-
-        // PLAN streams one frame per scored path plus a terminal frame
-        // carrying the aggregate status. The connection layer writes
-        // each frame to the wire; only the last carries the EOS flag.
-        RequestBody::Plan(r) => crate::plan::handle_plan(r, ctx).await.map(|frames| {
-            DispatchOutcome::Stream(frames.into_iter().map(ResponseBody::Plan).collect())
-        }),
-
-        // REASON streams one frame per inference step plus a terminal.
-        // v1 always produces a length-1 step stream; the framing is
-        // multi-frame-ready for future passes.
-        RequestBody::Reason(r) => crate::reason::handle_reason(r, ctx).await.map(|frames| {
-            DispatchOutcome::Stream(frames.into_iter().map(ResponseBody::Reason).collect())
-        }),
-
+        crate::NativeRoute::SpaceRequired => return Err(OpError::SpaceRequired),
+        crate::NativeRoute::Refused(refusal) => {
+            return Err(OpError::ExactSpaceUnsupported(refusal))
+        }
+        crate::NativeRoute::Owner(_) | crate::NativeRoute::Ingress => {
+            return Err(OpError::InvalidRequest(
+                "request requires the space owner or connection layer".into(),
+            ));
+        }
+    };
+    let per_request_ctx = build_per_request_ctx(&caller, ctx)?;
+    let ctx = per_request_ctx.as_ref().unwrap_or(ctx);
+    let single = DispatchOutcome::single;
+    match req {
         RequestBody::Forget(r) => crate::forget::handle_forget(r, ctx)
             .await
             .map(|b| single(ResponseBody::Forget(b))),
@@ -527,289 +476,20 @@ pub async fn dispatch(
             .await
             .map(|b| single(ResponseBody::Unlink(b))),
 
-        RequestBody::MemoryList(r) => crate::handlers::memory_list::handle_memory_list(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::MemoryList(b))),
-
-        RequestBody::MemoryInspect(r) => {
-            crate::handlers::memory_inspect::handle_memory_inspect(r, ctx)
-                .await
-                .map(|b| single(ResponseBody::MemoryInspect(b)))
-        }
-
-        // Feedback is counted only in a created space's exact generation,
-        // which the shard's space owner serves.
-        RequestBody::MemoryFeedback(_) => Err(OpError::InvalidRequest(
-            "MEMORY_FEEDBACK requires the exact space owner".into(),
-        )),
-
-        RequestBody::GraphFetch(r) => crate::handlers::graph_fetch::handle_graph_fetch(r, ctx)
-            .map(|b| single(ResponseBody::GraphFetch(b))),
-
-        // -----------------------------------------------------------
-        // Streaming. First-event shape only; subsequent
-        // events ride a broadcast channel.
-        // -----------------------------------------------------------
-        RequestBody::Subscribe(r) => crate::subscribe::handle_subscribe(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::SubscribeEvent(b))),
-
-        RequestBody::Unsubscribe(r) => crate::subscribe::handle_unsubscribe(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::Unsubscribe(b))),
-
-        // -----------------------------------------------------------
-        // Capability introspection. Same permission model as the
-        // connection-lifecycle ops above (no special caller bits) —
-        // capability bits don't reveal sensitive state and clients
-        // call this at session warm-up.
-        // -----------------------------------------------------------
-        RequestBody::GetCapabilities(r) => {
-            crate::handlers::capabilities::handle_get_capabilities(r, ctx, &caller.namespace)
-                .await
-                .map(|b| single(ResponseBody::GetCapabilities(b)))
-        }
-
-        // -----------------------------------------------------------
-        // Transactions.
-        // -----------------------------------------------------------
-        // TXN_BEGIN stamps the wire-level session id on the entry so
-        // the connection-drop sweep (on connection drop
-        // before commit, none of the operations take effect) can
-        // identify which buffered work belongs to a dying connection.
-        RequestBody::TxnBegin(r) => crate::txn::handle_txn_begin(r, caller.connection_id, ctx)
-            .await
-            .map(|b| single(ResponseBody::TxnBegin(b))),
-
-        RequestBody::TxnCommit(r) => crate::txn::handle_txn_commit(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::TxnCommit(b))),
-
-        RequestBody::TxnAbort(r) => crate::txn::handle_txn_abort(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::TxnAbort(b))),
-
-        // -----------------------------------------------------------
-        // Connection lifecycle — brain-server owns these.
-        // -----------------------------------------------------------
-        RequestBody::Hello(_)
-        | RequestBody::Auth(_)
-        | RequestBody::Bye(_)
-        | RequestBody::Ping(_)
-        | RequestBody::ClientPong(_)
-        | RequestBody::CancelStream(_) => Err(OpError::NotYetImplemented(
-            "connection-lifecycle op — owned by the network layer (server)",
-        )),
-
-        // -----------------------------------------------------------
-        // Typed-graph admin ops — per-shard reconciliation, served here.
-        // All four read or decide rows this shard owns, in the connection
-        // principal's own `(namespace, space)`. Each requires ADMIN, which no
-        // delegation can carry, so these answer for whoever holds the key and
-        // never for a caller a gateway is acting on behalf of.
-        // -----------------------------------------------------------
-        RequestBody::AdminListMergeProposals(r) => {
-            handle_list_merge_proposals(r, ctx).await.map(single)
-        }
-        RequestBody::AdminApproveMerge(r) => handle_approve_merge(r, ctx).await.map(single),
-        RequestBody::AdminRejectMerge(r) => handle_reject_merge(r, ctx).await.map(single),
-        RequestBody::AdminListPendingContradictions(r) => {
-            handle_list_pending_contradictions(r, ctx).map(single)
-        }
-
-        // -----------------------------------------------------------
-        // typed-graph phases.
-        // -----------------------------------------------------------
-        RequestBody::EntityCreate(r) => crate::handlers::entity::handle_entity_create(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::EntityCreate(b))),
-
-        RequestBody::EntityGet(r) => crate::handlers::entity::handle_entity_get(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::EntityGet(b))),
-
-        RequestBody::EntityUpdate(r) => crate::handlers::entity::handle_entity_update(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::EntityUpdate(b))),
-
-        RequestBody::EntityRename(r) => crate::handlers::entity::handle_entity_rename(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::EntityRename(b))),
-
-        RequestBody::EntityMerge(r) => crate::handlers::entity::handle_entity_merge(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::EntityMerge(b))),
-
-        RequestBody::EntityUnmerge(r) => crate::handlers::entity::handle_entity_unmerge(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::EntityUnmerge(b))),
-
-        RequestBody::EntityResolve(r) => crate::handlers::entity::handle_entity_resolve(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::EntityResolve(b))),
-
-        RequestBody::EntityList(r) => crate::handlers::entity::handle_entity_list(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::EntityList(b))),
-
-        RequestBody::EntityTypeList(r) => {
-            crate::handlers::entity::handle_entity_type_list(r, &caller, ctx)
-                .await
-                .map(|b| single(ResponseBody::EntityTypeList(b)))
-        }
-
-        RequestBody::EntityTombstone(r) => crate::handlers::entity::handle_entity_tombstone(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::EntityTombstone(b))),
-
-        // Statement ops.
-        RequestBody::StatementCreate(r) => {
-            crate::handlers::statement::handle_statement_create(r, ctx)
-                .await
-                .map(|b| single(ResponseBody::StatementCreate(b)))
-        }
-        RequestBody::StatementGet(r) => crate::handlers::statement::handle_statement_get(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::StatementGet(b))),
-        RequestBody::StatementSupersede(r) => {
-            crate::handlers::statement::handle_statement_supersede(r, ctx)
-                .await
-                .map(|b| single(ResponseBody::StatementSupersede(b)))
-        }
-        RequestBody::StatementTombstone(r) => {
-            crate::handlers::statement::handle_statement_tombstone(r, ctx)
-                .await
-                .map(|b| single(ResponseBody::StatementTombstone(b)))
-        }
-        RequestBody::StatementResolveConflict(r) => {
-            crate::handlers::statement::handle_statement_resolve_conflict(r, &caller, ctx)
-                .await
-                .map(|b| single(ResponseBody::StatementResolveConflict(b)))
-        }
-
-        RequestBody::StatementVoid(r) => {
-            crate::handlers::statement::handle_statement_void(r, &caller, ctx)
-                .await
-                .map(|b| single(ResponseBody::StatementVoid(b)))
-        }
-
-        RequestBody::StatementRetier(r) => {
-            crate::handlers::statement::handle_statement_retier(r, &caller, ctx)
-                .await
-                .map(|b| single(ResponseBody::StatementRetier(b)))
-        }
-
-        RequestBody::StatementRetract(r) => {
-            crate::handlers::statement::handle_statement_retract(r, &caller, ctx)
-                .await
-                .map(|b| single(ResponseBody::StatementRetract(b)))
-        }
-        RequestBody::StatementHistory(r) => {
-            crate::handlers::statement::handle_statement_history(r, ctx)
-                .await
-                .map(|b| single(ResponseBody::StatementHistory(b)))
-        }
-        RequestBody::StatementList(r) => crate::handlers::statement::handle_statement_list(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::StatementList(b))),
-
-        // Relation ops.
-        RequestBody::RelationCreate(r) => crate::handlers::relation::handle_relation_create(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::RelationCreate(b))),
-        RequestBody::RelationGet(r) => crate::handlers::relation::handle_relation_get(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::RelationGet(b))),
-        RequestBody::RelationSupersede(r) => {
-            crate::handlers::relation::handle_relation_supersede(r, ctx)
-                .await
-                .map(|b| single(ResponseBody::RelationSupersede(b)))
-        }
-        RequestBody::RelationTombstone(r) => {
-            crate::handlers::relation::handle_relation_tombstone(r, ctx)
-                .await
-                .map(|b| single(ResponseBody::RelationTombstone(b)))
-        }
-        RequestBody::RelationListFrom(r) => {
-            crate::handlers::relation::handle_relation_list_from(r, ctx)
-                .await
-                .map(|b| single(ResponseBody::RelationListFrom(b)))
-        }
-        RequestBody::RelationListTo(r) => {
-            crate::handlers::relation::handle_relation_list_to(r, ctx)
-                .await
-                .map(|b| single(ResponseBody::RelationListTo(b)))
-        }
-        RequestBody::RelationTraverse(r) => {
-            crate::handlers::relation::handle_relation_traverse(r, ctx)
-                .await
-                .map(|b| single(ResponseBody::RelationTraverse(b)))
-        }
-
-        // Schema ops.
-        RequestBody::SchemaUpload(r) => crate::handlers::schema::handle_schema_upload(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::SchemaUpload(b))),
-        RequestBody::SchemaGet(r) => crate::handlers::schema::handle_schema_get(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::SchemaGet(b))),
-        RequestBody::SchemaList(r) => crate::handlers::schema::handle_schema_list(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::SchemaList(b))),
-        RequestBody::SchemaValidate(r) => crate::handlers::schema::handle_schema_validate(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::SchemaValidate(b))),
-        RequestBody::SchemaReplace(r) => {
-            crate::handlers::schema_replace::handle_schema_replace(r, ctx)
-                .await
-                .map(|b| single(ResponseBody::SchemaReplace(b)))
-        }
-        RequestBody::SchemaDrop(r) => crate::handlers::schema_drop::handle_schema_drop(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::SchemaDrop(b))),
-
         // Extractor introspection (read-only).
         RequestBody::ExtractorList(r) => {
+            let _store = admit_catalog_store(ctx).await?;
             crate::handlers::extractor_admin::handle_extractor_list(r, &caller, ctx)
                 .await
                 .map(|b| single(ResponseBody::ExtractorList(b)))
         }
 
-        // Retrieval query introspection ops.
-        RequestBody::QueryExplain(_) => Err(OpError::InvalidRequest(
-            "QUERY_EXPLAIN requires the exact space owner".into(),
-        )),
-        RequestBody::QueryTrace(r) => crate::query::handle_query_trace(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::QueryTrace(b))),
-
-        // Procedural-memory materialization (W3.1, wire v2).
-        RequestBody::MaterializeProcedural(r) => {
-            crate::handlers::procedural::handle_materialize_procedural(r, ctx)
+        RequestBody::SpaceList(r) => {
+            let _store = admit_catalog_store(ctx).await?;
+            crate::handlers::space::handle_space_list(r, ctx)
                 .await
-                .map(|b| single(ResponseBody::MaterializeProcedural(b)))
+                .map(|b| single(ResponseBody::SpaceList(b)))
         }
-
-        // Space & session registry (non-admin, scoped to caller).
-        RequestBody::SpaceCreate(r) => crate::handlers::space::handle_space_create(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::SpaceCreate(b))),
-        RequestBody::SpaceList(r) => crate::handlers::space::handle_space_list(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::SpaceList(b))),
-        RequestBody::SpaceDelete(r) => crate::handlers::space::handle_space_delete(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::SpaceDelete(b))),
-        RequestBody::SessionCreate(r) => crate::handlers::session::handle_session_create(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::SessionCreate(b))),
-        RequestBody::SessionList(r) => crate::handlers::session::handle_session_list(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::SessionList(b))),
-        RequestBody::SessionDelete(r) => crate::handlers::session::handle_session_delete(r, ctx)
-            .await
-            .map(|b| single(ResponseBody::SessionDelete(b))),
-
         // -----------------------------------------------------------
         // A tenant's own LLM provider key. These take the caller directly:
         // the namespace a credential belongs to is the authenticated one, and
@@ -820,16 +500,19 @@ pub async fn dispatch(
         // -----------------------------------------------------------
         RequestBody::LlmCredentialPut(r) => {
             crate::handlers::llm_credential::handle_llm_credential_put(r, &caller, ctx)
+                .await
                 .map(|b| single(ResponseBody::LlmCredentialPut(b)))
         }
 
         RequestBody::LlmCredentialGet(_) => {
             crate::handlers::llm_credential::handle_llm_credential_get(&caller, ctx)
+                .await
                 .map(|b| single(ResponseBody::LlmCredentialGet(b)))
         }
 
         RequestBody::LlmCredentialDelete(_) => {
             crate::handlers::llm_credential::handle_llm_credential_delete(&caller, ctx)
+                .await
                 .map(|b| single(ResponseBody::LlmCredentialDelete(b)))
         }
 
@@ -854,14 +537,38 @@ pub async fn dispatch(
 
         RequestBody::EmbedCredentialGet(_) => {
             crate::handlers::embed_credential::handle_embed_credential_get(&caller, ctx)
+                .await
                 .map(|b| single(ResponseBody::EmbedCredentialGet(b)))
         }
 
         RequestBody::EmbedCredentialDelete(_) => {
             crate::handlers::embed_credential::handle_embed_credential_delete(&caller, ctx)
+                .await
                 .map(|b| single(ResponseBody::EmbedCredentialDelete(b)))
         }
+        _ => unreachable!("dispatch accepts only catalog and exact transaction requests"),
     }
+}
+
+async fn admit_catalog_store(ctx: &OpsContext) -> Result<brain_planner::SharedMetadataDb, OpError> {
+    let executor = &ctx.executor;
+    let namespace = executor.caller_namespace;
+    #[cfg(target_os = "linux")]
+    let store = executor.stores.admit(namespace, blocking_storage).await?;
+    #[cfg(not(target_os = "linux"))]
+    let store = executor.stores.get(namespace)?;
+    Ok(store)
+}
+
+/// Run a synchronous storage operation in the request's tracing span.
+pub async fn blocking_storage<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> T {
+    let span = tracing::Span::current();
+    #[cfg(target_os = "linux")]
+    return glommio::executor()
+        .spawn_blocking(move || span.in_scope(job))
+        .await;
+    #[cfg(not(target_os = "linux"))]
+    span.in_scope(job)
 }
 
 /// Build the per-request `OpsContext` for a caller: stamp the caller's wire
@@ -872,8 +579,7 @@ pub async fn dispatch(
 /// Fail-closed: an authenticated (non-default-space) caller MUST carry a
 /// namespace that resolves to a real per-shard `NamespaceId` — never the
 /// reserved SYSTEM namespace, which would silently cross tenant boundaries.
-/// Shared by `dispatch` and the namespace-wide fan-out entry points so all
-/// three stamp identity identically.
+/// Shared by catalog dispatch and exact-space adapters.
 pub fn build_per_request_ctx(
     caller: &RequestCaller,
     ctx: &OpsContext,
@@ -940,177 +646,8 @@ pub fn build_per_request_ctx(
             "namespace resolved to the reserved system namespace; user data requires a real namespace".into(),
         ));
     }
-    owned.executor = owned.executor.with_caller_namespace(ns);
-    Ok(Some(owned))
-}
-
-/// Namespace-wide RECALL — stage 1 dispatch (per shard). Applies the same
-/// permission + namespace gates and per-request ctx stamping `dispatch` does,
-/// then runs the raw-candidate + grounding/HyPE gather over this shard's spaces
-/// (widened to the caller's namespace). Returns the unshaped partial for the
-/// connection layer to merge. Called on every shard in the fan-out.
-pub async fn dispatch_recall_gather(
-    req: brain_protocol::ops::memory::RecallRequest,
-    caller: RequestCaller,
-    ctx: &OpsContext,
-) -> Result<crate::handlers::recall::NamespaceRecallPartial, OpError> {
-    // Reuse the exact permission + namespace gates via a Recall body.
-    let body = RequestBody::Recall(req);
-    enforce_permission(&caller, &body)?;
-    enforce_namespace(&caller, &body)?;
-    let RequestBody::Recall(req) = body else {
-        unreachable!("wrapped a Recall body above")
-    };
-    let per_request_ctx = build_per_request_ctx(&caller, ctx)?;
-    let ctx = per_request_ctx.as_ref().unwrap_or(ctx);
-    crate::handlers::recall::recall_gather_namespace(req, ctx).await
-}
-
-/// Namespace-wide RECALL — stage 3 dispatch (coordinator shard). Shapes the
-/// merged cross-shard inputs into the final answer, applying the same gates +
-/// ctx stamping as a normal recall.
-pub async fn dispatch_recall_shape_merged(
-    merged: crate::handlers::recall::MergedNamespaceRecall,
-    req: brain_protocol::ops::memory::RecallRequest,
-    caller: RequestCaller,
-    ctx: &OpsContext,
-) -> Result<brain_protocol::ops::memory::RecallResponseFrame, OpError> {
-    let body = RequestBody::Recall(req);
-    enforce_permission(&caller, &body)?;
-    enforce_namespace(&caller, &body)?;
-    let RequestBody::Recall(req) = body else {
-        unreachable!("wrapped a Recall body above")
-    };
-    let per_request_ctx = build_per_request_ctx(&caller, ctx)?;
-    let ctx = per_request_ctx.as_ref().unwrap_or(ctx);
-    crate::handlers::recall::recall_resolve_namespace(merged, req, ctx).await
-}
-
-/// Default cap on returned open contradictions when the request passes
-/// `limit == 0`.
-const DEFAULT_CONTRADICTION_LIST_LIMIT: usize = 256;
-
-/// `ADMIN_LIST_MERGE_PROPOSALS` — the caller's Pending entity-merge
-/// proposals. Scoped to the caller's `(namespace, space)`: a proposal
-/// belongs to the scope the resolver parked it under.
-async fn handle_list_merge_proposals(
-    req: brain_protocol::envelope::request::AdminListMergeProposalsRequest,
-    ctx: &OpsContext,
-) -> Result<ResponseBody, OpError> {
-    use brain_protocol::envelope::response::{
-        AdminListMergeProposalsResponse, MergeProposalView as WireMergeProposalView,
-    };
-
-    let limit = if req.limit == 0 {
-        None
-    } else {
-        Some(req.limit as usize)
-    };
-    let rows =
-        crate::handlers::admin::merge_review::handle_admin_list_merge_proposals(limit, ctx).await?;
-    let proposals = rows
-        .into_iter()
-        .map(|p| WireMergeProposalView {
-            proposal_id: p.proposal_id,
-            source_entity: p.source_entity,
-            candidate_entity: p.candidate_entity,
-            confidence: p.confidence,
-            tier_that_proposed: p.tier_that_proposed,
-            status: p.status,
-            proposed_at_unix_nanos: p.proposed_at_unix_nanos,
-            last_recheck_confidence: p.last_recheck_confidence,
-            last_recheck_unix_nanos: p.last_recheck_unix_nanos,
-            resolved_at_unix_nanos: p.resolved_at_unix_nanos,
-        })
-        .collect();
-    Ok(ResponseBody::AdminListMergeProposals(
-        AdminListMergeProposalsResponse { proposals },
-    ))
-}
-
-/// `ADMIN_APPROVE_MERGE` — approve a proposal in the caller's scope.
-async fn handle_approve_merge(
-    req: brain_protocol::envelope::request::AdminApproveMergeRequest,
-    ctx: &OpsContext,
-) -> Result<ResponseBody, OpError> {
-    use brain_protocol::envelope::response::AdminApproveMergeResponse;
-
-    let proposal_id = brain_core::MergeId::from(req.proposal_id);
-    let request_id = brain_core::RequestId::from(req.request_id);
-    let ack = crate::handlers::admin::merge_review::handle_admin_approve_merge(
-        proposal_id,
-        request_id,
-        ctx,
-    )
-    .await?;
-    Ok(ResponseBody::AdminApproveMerge(AdminApproveMergeResponse {
-        proposal_id: ack.proposal_id,
-        audit_id: ack.audit_id,
-    }))
-}
-
-/// `ADMIN_REJECT_MERGE` — reject a proposal in the caller's scope.
-async fn handle_reject_merge(
-    req: brain_protocol::envelope::request::AdminRejectMergeRequest,
-    ctx: &OpsContext,
-) -> Result<ResponseBody, OpError> {
-    use brain_protocol::envelope::response::AdminRejectMergeResponse;
-
-    let proposal_id = brain_core::MergeId::from(req.proposal_id);
-    let request_id = brain_core::RequestId::from(req.request_id);
-    crate::handlers::admin::merge_review::handle_admin_reject_merge(proposal_id, request_id, ctx)
-        .await?;
-    Ok(ResponseBody::AdminRejectMerge(AdminRejectMergeResponse {
-        proposal_id: req.proposal_id,
-    }))
-}
-
-/// `ADMIN_LIST_PENDING_CONTRADICTIONS` — return the caller's own open Fact-vs-Fact
-/// contradictions. Opens one metadata write txn: the lister prunes
-/// no-longer-live ids and lazily resolves rows that no longer
-/// contradict, so the audit index self-heals on each call.
-fn handle_list_pending_contradictions(
-    req: brain_protocol::envelope::request::AdminListPendingContradictionsRequest,
-    ctx: &OpsContext,
-) -> Result<ResponseBody, OpError> {
-    use brain_protocol::envelope::response::{
-        AdminListPendingContradictionsResponse, ContradictionAuditView,
-    };
-
-    let limit = if req.limit == 0 {
-        DEFAULT_CONTRADICTION_LIST_LIMIT
-    } else {
-        req.limit as usize
-    };
-    let now = crate::clock::now_unix_nanos();
-
-    // The caller's own namespace store, ranged to the caller's own space:
-    // contests are recorded in the namespace stores, and the shard store holds
-    // none of a tenant's rows.
-    let metadata = ctx.executor.tenant_store()?;
-    let scope =
-        brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
-    let wtxn = metadata
-        .write_txn()
-        .map_err(|e| OpError::Internal(format!("contradiction list wtxn: {e}")))?;
-    let rows = brain_metadata::statement::contest_list_open(&wtxn, scope, limit, now)
-        .map_err(|e| OpError::Internal(format!("contradiction list: {e}")))?;
-    wtxn.commit()
-        .map_err(|e| OpError::Internal(format!("contradiction list commit: {e}")))?;
-
-    let contradictions = rows
-        .into_iter()
-        .map(|r| ContradictionAuditView {
-            audit_id: r.audit_id_bytes,
-            subject_id: r.subject_bytes,
-            predicate_id: r.predicate_id,
-            contradicting_statement_ids: r.contradicting_statement_ids,
-            detected_at_unix_nanos: r.detected_at_unix_nanos,
-            outcome: r.outcome,
-        })
-        .collect();
-    Ok(ResponseBody::AdminListPendingContradictions(
-        AdminListPendingContradictionsResponse { contradictions },
+    Ok(Some(
+        owned.with_named_caller_namespace(ns, &caller.namespace),
     ))
 }
 
@@ -1303,6 +840,212 @@ mod tests {
     use brain_protocol::EncodeRequest;
     use brain_protocol::{EntityResolveRequest, SchemaGetRequest, SchemaListRequest};
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_route_admits_only_catalog_store_off_reactor() {
+        use std::sync::{Arc, Mutex};
+
+        use brain_planner::executor::context::{
+            FixtureKeySources, NamespaceKeyError, NamespaceKeySources, NamespaceKeys,
+            NamespaceStores,
+        };
+
+        struct NoEmbedding;
+        impl brain_embed::Dispatcher for NoEmbedding {
+            fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+                panic!("space listing does not embed")
+            }
+
+            fn embed_batch<'a>(&'a self, _: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+                panic!("space listing does not embed")
+            }
+
+            fn query_prefix(&self) -> &str {
+                ""
+            }
+
+            fn fingerprint(&self) -> [u8; 16] {
+                [0; 16]
+            }
+        }
+
+        #[derive(Debug, Default)]
+        struct RecordingKeys(Mutex<Vec<std::thread::ThreadId>>);
+
+        impl NamespaceKeySources for RecordingKeys {
+            fn key_sources(
+                &self,
+                paths: &brain_storage::NamespacePaths,
+            ) -> Result<NamespaceKeys, NamespaceKeyError> {
+                self.0.lock().unwrap().push(std::thread::current().id());
+                FixtureKeySources.key_sources(paths)
+            }
+        }
+
+        crate::test_support::run_in_glommio(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let keys = Arc::new(RecordingKeys::default());
+            let shared =
+                Arc::new(brain_metadata::MetadataDb::open(root.join("metadata.redb")).unwrap());
+            let stores =
+                NamespaceStores::new(shared, root.to_path_buf()).with_key_sources(keys.clone());
+            let namespace = stores.admit_namespace("cold-tenant").unwrap();
+            let extractor_namespace = stores.admit_namespace("extractor-tenant").unwrap();
+            assert!(stores.sweep_namespaces().is_empty());
+            let (index, writer_index) =
+                brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
+            let writer = Arc::new(crate::RealWriterHandle::new(stores.clone(), writer_index));
+            let executor = crate::test_support::executor_sharing_stores(
+                Arc::new(NoEmbedding),
+                index,
+                stores,
+                writer,
+            );
+            let ctx = crate::test_support::ops_context_for_tests(
+                executor.with_caller_namespace(namespace),
+                root,
+            );
+            let reactor = std::thread::current().id();
+
+            let nil = strict(0, "cold-tenant", SpaceId::NIL);
+            assert!(matches!(
+                dispatch(encode_req(), nil, &ctx).await,
+                Err(OpError::Unauthorized(_))
+            ));
+            let nil = strict(perm_bits::FULL, "cold-tenant", SpaceId::NIL);
+            assert!(matches!(
+                dispatch(encode_req(), nil.clone(), &ctx).await,
+                Err(OpError::SpaceRequired)
+            ));
+            assert!(keys.0.lock().unwrap().is_empty());
+
+            let (_root, _resident, reader) =
+                crate::handlers::recall::tests::recall_test_resident_holding(2);
+            let identity = reader.identity();
+            let caller = strict(perm_bits::FULL, "cold-tenant", identity.space());
+            let authority = crate::txn::TxnAuthority::new(
+                identity,
+                namespace,
+                identity.space(),
+                caller.space_string.clone(),
+                caller.mention_subject(),
+                caller.trust_tier(),
+                caller.connection_id,
+            )
+            .unwrap();
+            let txn_id = [42; 16];
+            let transactions = Arc::new(crate::txn::TxnStore::new());
+            transactions
+                .begin_scoped(txn_id, 30, authority.clone())
+                .unwrap();
+            let transaction_ctx = ctx
+                .clone()
+                .with_txn_store(transactions)
+                .with_transaction_authority(authority)
+                .with_transaction_space_reader(reader)
+                .unwrap();
+            let source = brain_core::MemoryId::pack(7, 1, 1).raw();
+            let target = brain_core::MemoryId::pack(7, 2, 1).raw();
+            use brain_protocol::envelope::request::{
+                EdgeKindWire, ForgetMode, ForgetRequest, LinkRequest, UnlinkRequest,
+            };
+            let result = dispatch(
+                RequestBody::Link(LinkRequest {
+                    source,
+                    target,
+                    kind: EdgeKindWire::Caused,
+                    weight: 0.5,
+                    request_id: [1; 16],
+                    txn_id: Some(txn_id),
+                    act_as: None,
+                }),
+                caller.clone(),
+                &transaction_ctx,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                result,
+                DispatchOutcome::Single(ResponseBody::Link(_))
+            ));
+            let result = dispatch(
+                RequestBody::Unlink(UnlinkRequest {
+                    source,
+                    target,
+                    kind: EdgeKindWire::Caused,
+                    request_id: [2; 16],
+                    txn_id: Some(txn_id),
+                    act_as: None,
+                }),
+                caller.clone(),
+                &transaction_ctx,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                result, DispatchOutcome::Single(ResponseBody::Unlink(response)) if response.removed
+            ));
+            let result = dispatch(
+                RequestBody::Forget(ForgetRequest {
+                    memory_id: source,
+                    mode: ForgetMode::Soft,
+                    request_id: [3; 16],
+                    txn_id: Some(txn_id),
+                    act_as: None,
+                }),
+                caller,
+                &transaction_ctx,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                result,
+                DispatchOutcome::Single(ResponseBody::Forget(_))
+            ));
+            assert!(
+                keys.0.lock().unwrap().is_empty(),
+                "transaction opened namespace metadata"
+            );
+
+            for _ in 0..2 {
+                let request =
+                    RequestBody::SpaceList(brain_protocol::envelope::request::SpaceListRequest {
+                        limit: 1,
+                        act_as: None,
+                    });
+                dispatch(request, nil.clone(), &ctx).await.unwrap();
+            }
+            assert_eq!(keys.0.lock().unwrap().len(), 1);
+
+            assert!(ctx
+                .executor
+                .stores
+                .sweep_namespaces()
+                .iter()
+                .any(|(id, _)| *id == namespace));
+
+            let mut extractor_ctx = ctx.clone();
+            extractor_ctx.executor = extractor_ctx
+                .executor
+                .with_caller_namespace(extractor_namespace);
+            let result = dispatch(
+                RequestBody::ExtractorList(brain_protocol::ExtractorListRequest { act_as: None }),
+                strict(perm_bits::FULL, "extractor-tenant", SpaceId::NIL),
+                &extractor_ctx,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                result,
+                DispatchOutcome::Single(ResponseBody::ExtractorList(_))
+            ));
+            let threads = keys.0.lock().unwrap();
+            assert_eq!(threads.len(), 2);
+            assert!(threads.iter().all(|thread| *thread != reactor));
+        });
+    }
+
     fn space(byte: u8) -> SpaceId {
         let mut a = [0u8; 16];
         a[15] = byte;
@@ -1347,35 +1090,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn entity_create_refuses_a_key_without_a_user_identity() {
-        crate::test_support::run_in_glommio(|| async {
-            let dir = tempfile::tempdir().unwrap();
-            let ctx = crate::handlers::entity::entity_handler_test_context(dir.path());
-            let caller = RequestCaller::from_scope(
-                space(1),
-                [0; 16],
-                [0; 16],
-                "acme".into(),
-                perm_bits::ENCODE,
-            );
-            let req = RequestBody::EntityCreate(brain_protocol::EntityCreateRequest {
-                entity_type_id: 1,
-                canonical_name: "Priya Patel".into(),
-                aliases: Vec::new(),
-                attributes_blob: Vec::new(),
-                session_id: 0,
-                request_id: [1; 16],
-                act_as: None,
-            });
-            assert!(matches!(
-                dispatch(req, caller, &ctx).await,
-                Err(OpError::InvalidRequest(reason)) if reason == "api key has no user identity; re-mint it"
-            ));
-        });
-    }
-
     fn feedback_req(memory_id: u128) -> RequestBody {
         RequestBody::MemoryFeedback(
             brain_protocol::envelope::request::MemoryFeedbackRequest::new(
@@ -1402,32 +1116,6 @@ mod tests {
         ));
         let encode = strict(perm_bits::ENCODE, "acme", space(1));
         enforce_permission(&encode, &feedback_req(memory)).unwrap();
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn memory_feedback_is_routed_to_the_exact_space_owner() {
-        crate::test_support::run_in_glommio(|| async {
-            let dir = tempfile::tempdir().unwrap();
-            let ctx = crate::handlers::entity::entity_handler_test_context(dir.path());
-            let caller = RequestCaller::from_scope(
-                space(1),
-                [0; 16],
-                [7; 16],
-                "acme".into(),
-                perm_bits::ENCODE,
-            );
-            let memory = brain_core::MemoryId::pack(7, 1, 1).raw();
-            let answer = dispatch(feedback_req(memory), caller, &ctx).await;
-            assert!(
-                matches!(
-                    &answer,
-                    Err(OpError::InvalidRequest(reason))
-                        if reason == "MEMORY_FEEDBACK requires the exact space owner"
-                ),
-                "{answer:?}"
-            );
-        });
     }
 
     fn supplied_create_selector() -> brain_protocol::ActAs {

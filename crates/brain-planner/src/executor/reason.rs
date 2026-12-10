@@ -47,7 +47,6 @@ use super::result::{
     ReasonTraceTrim, ReasonTraceWalk,
 };
 use super::stance;
-use futures_lite::future::block_on;
 
 /// Absolute-confidence shift (post-nudge vs. evidence-only) above
 /// which a step is tagged `InferenceKind::AnalogicalInference` instead
@@ -925,6 +924,7 @@ fn walk_outward(
                 }
                 continue;
             }
+            let alignment = topic_alignment_factor(next, base_centroid, ctx)?;
             let new_depth = crumb.depth + 1;
             visited.insert(
                 next,
@@ -958,7 +958,6 @@ fn walk_outward(
                 .map(|w| w.abs())
                 .product::<f32>()
                 .max(0.0);
-            let alignment = topic_alignment_factor(next, base_centroid, &rtxn, ctx)?;
             let score = crumb.base_similarity * decay * weight_product * alignment;
             if trace {
                 scoring_trace.push(ReasonTraceScoreBreakdown {
@@ -1108,16 +1107,18 @@ fn apply_analogical_fit(
 // baseline; orthogonal/opposite candidates get quieted.
 // ---------------------------------------------------------------------------
 
-/// Build the consensus direction across a base set by re-embedding
-/// each member's stored text. Returns `None` when:
+/// Build the consensus direction across a base set from each member's
+/// stored vector. Returns `None` when:
 ///
 /// - the set is a singleton (centroid would equal the only input —
 ///   the damper degenerates to a self-cosine and provides no signal),
 /// - the observation is `ByText` (we already represent the user's
 ///   intent through `base_similarity`; layering it twice would
 ///   double-count rather than add a new axis),
-/// - any required text row is missing,
-/// - or the embedder errors / the sum is zero-norm.
+/// - no semantic retriever is provisioned,
+/// - a member's stored vector cannot be read,
+/// - fewer than two members carry a stored vector,
+/// - or the sum is zero-norm.
 fn build_base_centroid(
     observation: &ObservationInput,
     base: &HashMap<MemoryId, f32>,
@@ -1144,53 +1145,27 @@ fn build_base_centroid(
         skip!("by_text_observation");
     }
 
-    let store = match ctx.tenant_store() {
-        Ok(store) => store,
+    let retriever = match ctx.semantic_retriever() {
+        Ok(r) => r,
         Err(e) => {
-            tracing::debug!(error = %e, "REASON base-centroid: namespace store unavailable; skipping");
-            skip!(format!("namespace_store_unavailable: {e}"));
-        }
-    };
-    let rtxn = match store.read_txn() {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::debug!(error = %e, "REASON base-centroid: read txn failed; skipping");
-            skip!(format!("read_txn_failed: {e}"));
-        }
-    };
-    let texts = match TextReader::open(&rtxn, store.subject_keys(), ctx.caller_scope()) {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::debug!(error = %e, "REASON base-centroid: texts table open failed; skipping");
-            skip!(format!("table_open_failed: {e}"));
+            tracing::debug!(error = %e, "REASON base-centroid: semantic retriever unavailable; skipping");
+            skip!(format!("semantic_retriever_unavailable: {e}"));
         }
     };
 
     let mut vectors: Vec<[f32; VECTOR_DIM]> = Vec::with_capacity(base.len());
     for id in base.keys() {
-        // A text that exists and does not open is a named skip, never a
-        // silent `continue`: a destroyed subject key must not read as a
-        // memory that happened to carry no text.
-        let opened = match texts.get_string(*id) {
-            Ok(r) => r,
+        match retriever.vector_for(*id) {
+            Ok(Some(v)) => vectors.push(v),
+            Ok(None) => {}
             Err(e) => {
-                tracing::debug!(?id, error = %e, "REASON base-centroid: text unreadable; skipping");
-                skip!(format!("text_unreadable: {e}"));
-            }
-        };
-        let text = match opened {
-            Some(ref s) if !s.is_empty() => s.as_str(),
-            _ => continue,
-        };
-        match block_on(ctx.embedder.embed(text)) {
-            Ok(v) => vectors.push(v),
-            Err(e) => {
-                tracing::debug!(?id, error = %e, "REASON base-centroid: embed failed; skipping member");
+                tracing::debug!(?id, error = %e, "REASON base-centroid: vector unreadable; skipping");
+                skip!(format!("vector_unreadable: {e}"));
             }
         }
     }
     if vectors.len() < 2 {
-        skip!("missing_text_rows");
+        skip!("missing_vectors");
     }
     let refs: Vec<&[f32; VECTOR_DIM]> = vectors.iter().collect();
     match semantic_centroid::<VECTOR_DIM>(&refs) {
@@ -1206,41 +1181,28 @@ fn build_base_centroid(
 }
 
 /// Multiplicative factor in `[0, 1]` that quiets evidence whose
-/// memory text drifts away from the base set's consensus direction.
-/// Returns `1.0` (no damp) when no centroid is provided, when the
-/// memory has no text row, or when the embedder declines — keeping the
-/// existing scoring intact whenever VSA can't add signal.
-///
-/// A text that exists and **cannot be opened** is a refusal, not a neutral
-/// factor: scoring an erased subject's memory as topically average is a
-/// silent answer about data no key reaches.
+/// stored vector drifts away from the base set's consensus direction.
+/// Missing centroids, retrievers, and vectors give a neutral factor of
+/// `1.0`. Evidence vectors are read only when a centroid is available.
+/// An unreadable evidence vector fails the walk.
 ///
 /// The cosine is remapped from `[-1, 1]` to `[0, 1]` so an opposing
 /// vector zeros the contribution rather than flipping its sign.
-///
-/// Takes the BFS-scoped read txn rather than acquiring a fresh one —
-/// `walk_outward` already holds the metadata mutex for the lifetime
-/// of the traversal and `parking_lot::Mutex` is non-reentrant.
 fn topic_alignment_factor(
     memory_id: MemoryId,
     base_centroid: Option<&[f32; VECTOR_DIM]>,
-    rtxn: &redb::ReadTransaction,
     ctx: &ExecutorContext,
 ) -> Result<f32, ExecError> {
     let Some(centroid) = base_centroid else {
         return Ok(1.0);
     };
-    let store = ctx.tenant_store()?;
-    let texts = TextReader::open(rtxn, store.subject_keys(), ctx.caller_scope())
-        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-    let opened = texts
-        .get_string(memory_id)
-        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-    let text = match opened {
-        Some(ref s) if !s.is_empty() => s.as_str(),
-        _ => return Ok(1.0),
+    let Ok(retriever) = ctx.semantic_retriever() else {
+        return Ok(1.0);
     };
-    let Ok(vector) = block_on(ctx.embedder.embed(text)) else {
+    let Some(vector) = retriever
+        .vector_for(memory_id)
+        .map_err(|error| ExecError::MetadataReadFailed(error.to_string()))?
+    else {
         return Ok(1.0);
     };
     let cos = cosine_to_centroid(&vector, centroid);
@@ -1250,7 +1212,7 @@ fn topic_alignment_factor(
 #[cfg(test)]
 mod session_scope_tests {
     use super::super::evidence;
-    use super::super::path::{fixture, Fixture};
+    use super::super::path::{fixture, with_test_cue, Fixture};
     use super::*;
     use brain_core::{
         EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, SessionId, Statement,
@@ -1258,6 +1220,7 @@ mod session_scope_tests {
     };
     use brain_metadata::entity::ops::{entity_put, MentionWrite};
     use brain_protocol::envelope::request::ReasonRequest;
+    use futures_lite::future::block_on;
 
     #[test]
     fn stance_rivals_require_both_statement_and_memory_session_membership() {
@@ -1548,7 +1511,7 @@ mod session_scope_tests {
     #[test]
     fn reason_text_base_is_scoped_before_stance_and_trace() {
         block_on(async {
-            let f = fixture(&[7, 8], &[]);
+            let f = with_test_cue(fixture(&[7, 8], &[]), "OAuth login flow is blocked");
             for (filter, expected) in [(None, 2), (Some(vec![7]), 1), (Some(vec![99]), 0)] {
                 let mut p = plan(&f, filter);
                 p.observation = ObservationInput::ByText("OAuth login flow is blocked".into());
@@ -1563,7 +1526,7 @@ mod session_scope_tests {
     #[test]
     fn text_base_searches_past_out_of_scope_top_k() {
         block_on(async {
-            let mut f = fixture(&[8, 8, 7], &[]);
+            let mut f = with_test_cue(fixture(&[8, 8, 7], &[]), "OAuth login flow is blocked");
             let mut query = [0.0; VECTOR_DIM];
             query[0] = 1.0;
             let mut allowed = [0.0; VECTOR_DIM];
@@ -1725,5 +1688,175 @@ mod session_scope_tests {
             Some(&SessionScope(vec![99.into()])),
         )
         .is_none());
+    }
+
+    use brain_index::{
+        RankedItem, SemanticError, SemanticQuery, SemanticRetriever, SemanticRetrieverConfig,
+        SemanticScope, SpaceVectorSource,
+    };
+    use std::sync::Arc;
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct StoredVectors {
+        vectors: HashMap<MemoryId, Option<[f32; VECTOR_DIM]>>,
+        reads: AtomicUsize,
+    }
+
+    impl StoredVectors {
+        fn new(vectors: HashMap<MemoryId, Option<[f32; VECTOR_DIM]>>) -> Self {
+            Self {
+                vectors,
+                reads: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl SemanticRetriever for StoredVectors {
+        fn retrieve(
+            &self,
+            _: &SemanticQuery,
+            _: SemanticScope,
+            _: &SemanticRetrieverConfig,
+            _: Option<&dyn SpaceVectorSource>,
+        ) -> Result<Vec<RankedItem>, SemanticError> {
+            Ok(Vec::new())
+        }
+
+        fn vector_for(&self, id: MemoryId) -> Result<Option<[f32; VECTOR_DIM]>, SemanticError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            match self.vectors.get(&id) {
+                Some(Some(v)) => Ok(Some(*v)),
+                Some(None) => Err(SemanticError::PayloadUnreadable),
+                None => Ok(None),
+            }
+        }
+    }
+
+    fn unit(axis: usize) -> [f32; VECTOR_DIM] {
+        let mut v = [0.0; VECTOR_DIM];
+        v[axis] = 1.0;
+        v
+    }
+
+    fn base_of(ids: &[MemoryId]) -> HashMap<MemoryId, f32> {
+        ids.iter().map(|id| (*id, 1.0)).collect()
+    }
+
+    fn ctx_with(stored: HashMap<MemoryId, Option<[f32; VECTOR_DIM]>>) -> ExecutorContext {
+        let f = fixture(&[1], &[]);
+        f.ctx
+            .with_semantic_retriever(Arc::new(StoredVectors::new(stored)))
+    }
+
+    #[test]
+    fn reason_centroid_built_from_stored_vectors_without_embedding() {
+        let (a, b) = (MemoryId::from(1u128), MemoryId::from(2u128));
+        let ctx = ctx_with(HashMap::from([(a, Some(unit(0))), (b, Some(unit(1)))]));
+        let observation = ObservationInput::ByMemoryId(1u128);
+        let (centroid, trace) = build_base_centroid(&observation, &base_of(&[a, b]), &ctx, true);
+        let centroid = centroid.expect("two stored vectors bundle into a centroid");
+        assert!(trace.computed);
+        assert!(cosine_to_centroid(&unit(0), &centroid) > 0.7);
+        assert!(cosine_to_centroid(&unit(1), &centroid) > 0.7);
+        assert!(cosine_to_centroid(&unit(2), &centroid).abs() < 1e-6);
+
+        let aligned = topic_alignment_factor(a, Some(&centroid), &ctx).unwrap();
+        let missing = topic_alignment_factor(MemoryId::from(9u128), Some(&centroid), &ctx).unwrap();
+        assert!(aligned > 0.8, "aligned={aligned}");
+        assert!(
+            (missing - 1.0).abs() < f32::EPSILON,
+            "no stored vector is neutral"
+        );
+    }
+
+    #[test]
+    fn reason_centroid_skipped_when_vector_missing() {
+        let (a, b) = (MemoryId::from(1u128), MemoryId::from(2u128));
+        let ctx = ctx_with(HashMap::from([(a, Some(unit(0))), (b, None)]));
+        let observation = ObservationInput::ByMemoryId(1u128);
+        let (centroid, trace) = build_base_centroid(&observation, &base_of(&[a, b]), &ctx, true);
+        assert!(centroid.is_none());
+        assert!(!trace.computed);
+        assert!(trace
+            .skipped_reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("vector_unreadable")));
+        assert!(
+            (topic_alignment_factor(a, centroid.as_ref(), &ctx).unwrap() - 1.0).abs()
+                < f32::EPSILON
+        );
+    }
+
+    #[test]
+    fn topic_alignment_without_centroid_reads_no_evidence() {
+        let f = fixture(&[1], &[]);
+        let id = f.ids[0];
+        let retriever = Arc::new(StoredVectors::new(HashMap::from([(id, None)])));
+        let ctx = f.ctx.with_semantic_retriever(retriever.clone());
+
+        assert!((topic_alignment_factor(id, None, &ctx).unwrap() - 1.0).abs() < f32::EPSILON);
+        assert_eq!(retriever.reads.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn topic_alignment_walk_propagates_unreadable_evidence() {
+        let f = fixture(&[1, 1, 1], &[(0, EdgeKind::Supports, 2)]);
+        let [first, second, evidence] = f.ids.as_slice() else {
+            panic!("expected two centroid inputs and one evidence memory");
+        };
+        let base = base_of(&[*first, *second]);
+        let observation = ObservationInput::ByMemoryId(first.raw());
+        for evidence_vector in [Some(unit(0)), None] {
+            let ctx = f
+                .ctx
+                .clone()
+                .with_semantic_retriever(Arc::new(StoredVectors::new(HashMap::from([
+                    (*first, Some(unit(0))),
+                    (*second, Some(unit(0))),
+                    (*evidence, evidence_vector),
+                ]))));
+            let (centroid, _) = build_base_centroid(&observation, &base, &ctx, false);
+            let centroid = centroid.expect("two readable base vectors");
+            let result = walk_outward(
+                &base,
+                &HashSet::from([EdgeKind::Supports]),
+                1,
+                5,
+                &ctx,
+                Instant::now(),
+                5_000,
+                Some(&centroid),
+                &SessionScope::default(),
+                false,
+            );
+            if evidence_vector.is_some() {
+                let (supporting, _, _) = result.unwrap();
+                assert!(supporting.iter().any(|item| item.memory_id == *evidence));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(ExecError::MetadataReadFailed(cause))
+                        if cause == SemanticError::PayloadUnreadable.to_string()
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn topic_alignment_read_error_propagates() {
+        let unreadable = MemoryId::from(1u128);
+        let missing = MemoryId::from(2u128);
+        let ctx = ctx_with(HashMap::from([(unreadable, None)]));
+        let centroid = unit(0);
+
+        let error = topic_alignment_factor(unreadable, Some(&centroid), &ctx).unwrap_err();
+        assert!(matches!(
+            error,
+            ExecError::MetadataReadFailed(cause)
+                if cause == SemanticError::PayloadUnreadable.to_string()
+        ));
+        let factor = topic_alignment_factor(missing, Some(&centroid), &ctx).unwrap();
+        assert!((factor - 1.0).abs() < f32::EPSILON);
     }
 }

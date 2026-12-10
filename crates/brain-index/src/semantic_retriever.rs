@@ -93,6 +93,16 @@ pub trait SemanticRetriever: Send + Sync {
     /// [`SemanticError::PayloadUnreadable`] when a stored vector, or the text
     /// an embedding would be reconstructed from, is present and will not
     /// open.
+    /// The fingerprint of the embedding model the indexed vectors were
+    /// produced by. A query vector from any other model scores as noise
+    /// against them and must be refused.
+    ///
+    /// Default `None`: the retriever is bound to no model, so it cannot tell
+    /// one cue's model from another's.
+    fn index_model_fingerprint(&self) -> Option<[u8; 16]> {
+        None
+    }
+
     fn vector_for(
         &self,
         _id: brain_core::MemoryId,

@@ -183,6 +183,18 @@ pub trait Dispatcher: Send + Sync {
         true
     }
 
+    /// The credential this provider embeds under, as an opaque 16-byte
+    /// identity, or `None` for the operator's own credential.
+    ///
+    /// A vector produced under one tenant's credential is that tenant's
+    /// billed work and is never answered to a caller on another credential,
+    /// so the cue cache keys on this. A provider holding a tenant credential
+    /// answers an identity that changes whenever the credential is replaced.
+    /// The identity is never the secret and is never derived from it.
+    fn credential_identity(&self) -> Option<[u8; 16]> {
+        None
+    }
+
     /// 16-byte BLAKE3-truncated model fingerprint.
     /// Stable for the process lifetime; used by the cache key and
     /// the ENCODE path to stamp stored vectors.
@@ -523,5 +535,14 @@ mod tests {
         }
         let dyn_disp: &dyn Dispatcher = &Hosted;
         assert!(!dyn_disp.occupies_calling_thread());
+    }
+
+    /// A provider that names no credential embeds on the operator's, and the
+    /// cue cache files its vectors under the operator scope.
+    #[test]
+    fn a_provider_that_says_nothing_reports_no_credential_identity() {
+        let r = Recorder::new("");
+        let dyn_disp: &dyn Dispatcher = &r;
+        assert_eq!(dyn_disp.credential_identity(), None);
     }
 }

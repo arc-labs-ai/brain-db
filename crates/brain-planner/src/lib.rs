@@ -36,6 +36,7 @@ mod recall_limits;
 pub mod resolution;
 pub mod retrieval;
 pub mod stats;
+mod stats_provider;
 pub mod vsa;
 
 pub use config::PlannerConfig;
@@ -74,6 +75,7 @@ pub use resolution::{
     EmptyReason, EvidenceGap, Refusal, Resolution, Shape, ShapeOutcome, ShapeReason, Want,
 };
 pub use stats::ShardStats;
+pub use stats_provider::{Precision, RecallEstimates, StatsDimension, StatsProvider};
 
 /// Compile-time guard: every plan type must be `Send + Sync` so the
 /// executor can move plans across async-task boundaries (Glommio

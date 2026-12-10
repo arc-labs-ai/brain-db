@@ -38,13 +38,15 @@
 //! the scope would turn every ordinary namespace-wide registration into a
 //! per-space override.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
+use brain_core::{CacheConsumer, CacheGrant, CacheRefusal, MemoryBudget};
 use brain_crypto::{Binding, CryptoError, KeyRing};
 use brain_storage::{NamespacePaths, NamespaceUuid};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use redb::{
     Database, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
     WriteTransaction,
@@ -155,6 +157,12 @@ pub enum LlmCredentialError {
     /// lives on one shard, and every other shard answers this for it.
     #[error("this shard holds no namespace named `{0}`")]
     UnknownNamespace(String),
+
+    #[error("all credential store slots are busy; retry")]
+    StoresBusy,
+
+    #[error(transparent)]
+    CacheBudget(#[from] CacheRefusal),
 }
 
 /// Standalone wrapper for the credential redb file.
@@ -178,8 +186,9 @@ impl std::fmt::Debug for LlmCredentialDb {
 }
 
 impl LlmCredentialDb {
-    /// Open (or create) the credential file, materializing its table so every
-    /// read path can open it without a missing-table fallback.
+    /// Open (or create) the credential file with [`Self::CACHE_BYTES`] of page
+    /// cache, materializing its table so every read path can open it without
+    /// a missing-table fallback.
     ///
     /// Refuses a store whose credentials are sealed under an earlier
     /// authenticated encoding. This file is its own redb database and is not
@@ -194,11 +203,29 @@ impl LlmCredentialDb {
     /// bound to another sealed-payload format; [`LlmCredentialError`] when
     /// the file cannot be opened or initialized.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LlmCredentialError> {
+        Self::open_with_cache(path, Self::CACHE_BYTES)
+    }
+
+    /// Default page-cache limit for one namespace's credential file.
+    pub const CACHE_BYTES: usize = 256 * 1024;
+
+    /// Open (or create) the credential file with `cache_bytes` of page cache,
+    /// on the same terms as [`Self::open`].
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_with_cache(
+        path: impl AsRef<Path>,
+        cache_bytes: usize,
+    ) -> Result<Self, LlmCredentialError> {
         let path = path.as_ref().to_path_buf();
-        let db = Database::create(&path).map_err(|source| LlmCredentialError::Open {
-            path: path.clone(),
-            source,
-        })?;
+        let db = Database::builder()
+            .set_cache_size(cache_bytes)
+            .create(&path)
+            .map_err(|source| LlmCredentialError::Open {
+                path: path.clone(),
+                source,
+            })?;
         let wtxn = db.begin_write()?;
         {
             let _ = wtxn.open_table(LLM_CREDENTIALS_TABLE)?;
@@ -494,6 +521,33 @@ mod tests {
     const NOW: u64 = 1_700_000_000_000_000_000;
     const CHAT: CredentialPurpose = CredentialPurpose::Chat;
     const EMBEDDING: CredentialPurpose = CredentialPurpose::Embedding;
+
+    /// The credential store's page cache is the one redb enforces: a cache
+    /// far below the workload evicts, the same workload at redb's default
+    /// does not, and `open` runs with [`LlmCredentialDb::CACHE_BYTES`].
+    #[test]
+    fn the_configured_cache_is_the_one_redb_enforces() {
+        use crate::page_cache::eviction_probe;
+        const TINY: usize = 64 * 1024;
+        const WORKLOAD: u64 = 2 * 1024 * 1024;
+        const { assert!(LlmCredentialDb::CACHE_BYTES < 1024 * 1024 * 1024) };
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            eviction_probe::control_evictions(&dir.path().join("control.redb"), WORKLOAD),
+            0
+        );
+        let tiny =
+            LlmCredentialDb::open_with_cache(dir.path().join("tiny.redb"), TINY).expect("open");
+        assert!(eviction_probe::evictions_after_writing(&tiny.db, WORKLOAD) > 0);
+        let documented =
+            LlmCredentialDb::open(dir.path().join("llm_credentials.redb")).expect("open");
+        assert!(
+            eviction_probe::evictions_after_writing(
+                &documented.db,
+                8 * LlmCredentialDb::CACHE_BYTES as u64
+            ) > 0
+        );
+    }
 
     struct Fixture {
         db: LlmCredentialDb,
@@ -1080,13 +1134,12 @@ mod tests {
     }
 
     #[test]
-    fn credential_store_open_serializes_first_access_only_within_one_namespace() {
+    fn credential_store_admission_serializes_first_access_only_within_one_namespace() {
         use std::sync::mpsc;
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         let deployment = Deployment::new();
         let access = deployment.access(KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap());
-        let uuid = deployment.dirs().paths_for(NS).unwrap().uuid();
         let wait = Duration::from_secs(5);
 
         std::thread::scope(|scope| {
@@ -1094,15 +1147,18 @@ mod tests {
             let (opening_tx, opening_rx) = mpsc::channel();
             let (release_tx, release_rx) = mpsc::channel();
             let first = scope.spawn(move || {
-                access.store_for_with(NS, |paths| {
-                    opening_tx.send(()).unwrap();
-                    release_rx.recv_timeout(wait * 3).unwrap();
-                    LlmCredentialAccess::open_store(paths)
-                })
+                access
+                    .store_for_with(NS, |paths, grant| {
+                        opening_tx.send(()).unwrap();
+                        release_rx.recv_timeout(wait * 3).unwrap();
+                        ResidentCredentialStore::open(paths, grant)
+                    })
+                    .unwrap()
             });
             opening_rx.recv_timeout(wait).unwrap();
 
-            let second = scope.spawn(move || access.store_for(NS));
+            let second =
+                scope.spawn(move || access.store_for_with(NS, |_, _| panic!("duplicate open")));
             let (other_tx, other_rx) = mpsc::channel();
             let independent = scope.spawn(move || {
                 other_tx
@@ -1111,31 +1167,14 @@ mod tests {
             });
             let other_result = other_rx.recv_timeout(wait);
 
-            // The map, owner and second requester must all hold this exact
-            // entry before the first opener is allowed to reach the filesystem.
-            let deadline = Instant::now() + wait;
-            let shared_cold_entry = loop {
-                let holders = access
-                    .stores
-                    .try_read()
-                    .and_then(|stores| stores.get(&uuid).map(Arc::strong_count));
-                if holders == Some(3) {
-                    break true;
-                }
-                if Instant::now() >= deadline {
-                    break false;
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            };
             release_tx.send(()).unwrap();
 
             assert!(other_result.unwrap().unwrap().is_none());
             independent.join().unwrap();
-            assert!(shared_cold_entry);
-            let first = first.join().unwrap().unwrap();
+            let first = first.join().unwrap();
             let second = second.join().unwrap().unwrap();
-            assert!(Arc::ptr_eq(&first, &second));
-            let read = second.read();
+            assert!(std::ptr::eq(first.db(), second.db()));
+            let read = second.db().read();
             let txn = read.read_txn().unwrap();
             assert!(
                 llm_credential_resolve(&txn, NS, SPACE_BASE, CredentialPurpose::Embedding)
@@ -1146,11 +1185,12 @@ mod tests {
     }
 
     #[test]
-    fn credential_store_open_retries_after_a_real_open_failure() {
+    fn credential_store_admission_failed_open_releases_slot_and_charge() {
         let deployment = Deployment::new();
-        let access = deployment.access(KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap());
+        let (access, partition) = admission_access(&deployment, 1);
         let paths = deployment.dirs().paths_for(NS).unwrap();
-        let occupied = LlmCredentialAccess::open_store(&paths).unwrap();
+        brain_storage::ensure_namespace_dirs_at(&paths).unwrap();
+        let occupied = LlmCredentialDb::open(paths.llm_credentials_db()).unwrap();
 
         assert!(matches!(
             access.resolve(NS, SPACE_BASE, CredentialPurpose::Embedding),
@@ -1159,16 +1199,86 @@ mod tests {
                 ..
             })
         ));
+        assert_eq!(partition.reserved_bytes(), 0);
+        assert!(access.stores.registry.lock().slots.is_empty());
         drop(occupied);
         assert!(access
             .resolve(NS, SPACE_BASE, CredentialPurpose::Embedding)
             .unwrap()
             .is_none());
+        assert_eq!(
+            partition.reserved_bytes(),
+            LlmCredentialDb::CACHE_BYTES as u64
+        );
         let opened = access.store_for(NS).unwrap();
         let warm = access
-            .store_for_with(NS, |_| panic!("warm lookup called the initializer"))
+            .store_for_with(NS, |_, _| panic!("warm lookup called the initializer"))
             .unwrap();
-        assert!(Arc::ptr_eq(&opened, &warm));
+        assert!(std::ptr::eq(opened.db(), warm.db()));
+    }
+
+    fn admission_access(
+        deployment: &Deployment,
+        capacity: usize,
+    ) -> (LlmCredentialAccess, MemoryBudget) {
+        let cache = NonZeroUsize::new(LlmCredentialDb::CACHE_BYTES).unwrap();
+        let partition = MemoryBudget::from_sensed(Some((cache.get() * capacity) as u64));
+        let access = deployment
+            .access(KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap())
+            .with_admission(
+                partition.clone(),
+                cache,
+                NonZeroUsize::new(capacity).unwrap(),
+            );
+        (access, partition)
+    }
+
+    #[test]
+    fn credential_store_admission_evicts_idle_and_reopens_persisted_rows() {
+        let deployment = Deployment::new();
+        let (access, partition) = admission_access(&deployment, 1);
+        access
+            .put(DeclScope::base(NS), chat_key("fixture-key"), NOW)
+            .unwrap();
+        assert!(access
+            .resolve(OTHER_NS, SPACE_BASE, CHAT)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            partition.reserved_bytes(),
+            LlmCredentialDb::CACHE_BYTES as u64
+        );
+        assert!(access.resolve(NS, SPACE_BASE, CHAT).unwrap().is_some());
+        assert!(access.delete(DeclScope::base(NS), CHAT).unwrap());
+        drop(access);
+        assert_eq!(partition.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn credential_store_admission_refuses_when_every_slot_is_leased() {
+        let deployment = Deployment::new();
+        let (access, partition) = admission_access(&deployment, 1);
+        let lease = access.store_for(NS).unwrap();
+
+        assert!(matches!(
+            access.put(DeclScope::base(OTHER_NS), chat_key("fixture-key"), NOW),
+            Err(LlmCredentialError::StoresBusy)
+        ));
+        assert!(!deployment
+            .dirs()
+            .paths_for(OTHER_NS)
+            .unwrap()
+            .llm_credentials_db()
+            .exists());
+        assert_eq!(
+            partition.reserved_bytes(),
+            LlmCredentialDb::CACHE_BYTES as u64
+        );
+        drop(lease);
+        assert!(access
+            .resolve(OTHER_NS, SPACE_BASE, CHAT)
+            .unwrap()
+            .is_none());
     }
 
     fn chat_key(api_key: &str) -> CredentialWrite<'_> {
@@ -1438,40 +1548,177 @@ impl NamespaceDirectory for ShardNamespaceDirectory {
 pub struct LlmCredentialAccess {
     ring: Arc<KeyRing>,
     dirs: Arc<dyn NamespaceDirectory>,
-    stores: RwLock<HashMap<NamespaceUuid, Arc<CredentialStoreEntry>>>,
+    stores: CredentialStores,
+}
+
+struct ResidentCredentialStore {
+    db: RwLock<LlmCredentialDb>,
+    _grant: CacheGrant,
+}
+
+impl ResidentCredentialStore {
+    fn open(paths: &NamespacePaths, grant: CacheGrant) -> Result<Self, LlmCredentialError> {
+        brain_storage::ensure_namespace_dirs_at(paths)
+            .map_err(|e| LlmCredentialError::Directory(e.to_string()))?;
+        let cache_bytes = usize::try_from(grant.bytes()).expect("grant fits the cache size type");
+        let db = LlmCredentialDb::open_with_cache(paths.llm_credentials_db(), cache_bytes)?;
+        Ok(Self {
+            db: RwLock::new(db),
+            _grant: grant,
+        })
+    }
+}
+
+enum CredentialSlot {
+    Opening,
+    Open {
+        store: Arc<ResidentCredentialStore>,
+        last_used: u64,
+    },
+    Closing,
 }
 
 #[derive(Default)]
-struct CredentialStoreEntry {
-    opened: OnceLock<Arc<RwLock<LlmCredentialDb>>>,
-    open_lock: Mutex<()>,
+struct CredentialRegistry {
+    slots: HashMap<NamespaceUuid, CredentialSlot>,
+    idle: BTreeMap<u64, NamespaceUuid>,
+    clock: u64,
 }
 
-impl CredentialStoreEntry {
-    fn get(&self) -> Option<Arc<RwLock<LlmCredentialDb>>> {
-        self.opened.get().cloned()
+struct CredentialStores {
+    registry: Mutex<CredentialRegistry>,
+    changed: Condvar,
+    partition: MemoryBudget,
+    cache_bytes: NonZeroUsize,
+    capacity: NonZeroUsize,
+}
+
+struct CredentialLease<'a> {
+    owner: &'a CredentialStores,
+    uuid: NamespaceUuid,
+    store: Option<Arc<ResidentCredentialStore>>,
+}
+
+impl CredentialLease<'_> {
+    fn db(&self) -> &RwLock<LlmCredentialDb> {
+        &self.store.as_ref().expect("live credential lease").db
+    }
+}
+
+impl Drop for CredentialLease<'_> {
+    fn drop(&mut self) {
+        let mut registry = self.owner.registry.lock();
+        drop(self.store.take());
+        let Some(CredentialSlot::Open { store, last_used }) = registry.slots.get(&self.uuid) else {
+            unreachable!("a leased slot remains open");
+        };
+        if Arc::strong_count(store) == 1 {
+            let last_used = *last_used;
+            registry.idle.insert(last_used, self.uuid);
+        }
+    }
+}
+
+impl CredentialStores {
+    fn new(partition: MemoryBudget, cache_bytes: NonZeroUsize, capacity: NonZeroUsize) -> Self {
+        Self {
+            registry: Mutex::default(),
+            changed: Condvar::new(),
+            partition,
+            cache_bytes,
+            capacity,
+        }
     }
 
-    fn get_or_open(
+    fn acquire(
         &self,
-        open: impl FnOnce() -> Result<LlmCredentialDb, LlmCredentialError>,
-    ) -> Result<Arc<RwLock<LlmCredentialDb>>, LlmCredentialError> {
-        let _opening = self.open_lock.lock();
-        if let Some(handle) = self.get() {
-            return Ok(handle);
+        paths: &NamespacePaths,
+        open: impl FnOnce(
+            &NamespacePaths,
+            CacheGrant,
+        ) -> Result<ResidentCredentialStore, LlmCredentialError>,
+    ) -> Result<CredentialLease<'_>, LlmCredentialError> {
+        let uuid = paths.uuid();
+        let mut registry = self.registry.lock();
+        loop {
+            registry.clock += 1;
+            let now = registry.clock;
+            match registry.slots.get_mut(&uuid) {
+                Some(CredentialSlot::Open { store, last_used }) => {
+                    let store = Arc::clone(store);
+                    let previous = std::mem::replace(last_used, now);
+                    registry.idle.remove(&previous);
+                    return Ok(CredentialLease {
+                        owner: self,
+                        uuid,
+                        store: Some(store),
+                    });
+                }
+                Some(CredentialSlot::Opening | CredentialSlot::Closing) => {
+                    self.changed.wait(&mut registry);
+                    continue;
+                }
+                None => {}
+            }
+            if registry.slots.len() < self.capacity.get() {
+                break;
+            }
+            let Some((_, victim)) = registry.idle.pop_first() else {
+                return Err(LlmCredentialError::StoresBusy);
+            };
+            let previous = registry.slots.insert(victim, CredentialSlot::Closing);
+            drop(registry);
+            drop(previous);
+            registry = self.registry.lock();
+            registry.slots.remove(&victim);
+            self.changed.notify_all();
         }
-        let db = open()?;
-        Ok(self
-            .opened
-            .get_or_init(|| Arc::new(RwLock::new(db)))
-            .clone())
+
+        registry.slots.insert(uuid, CredentialSlot::Opening);
+        drop(registry);
+        let opened = self
+            .partition
+            .reserve(
+                CacheConsumer::LlmCredentialsPageCaches,
+                self.cache_bytes.get() as u64,
+            )
+            .map_err(LlmCredentialError::from)
+            .and_then(|grant| open(paths, grant))
+            .map(Arc::new);
+
+        let mut registry = self.registry.lock();
+        match &opened {
+            Ok(store) => {
+                registry.clock += 1;
+                let last_used = registry.clock;
+                registry.slots.insert(
+                    uuid,
+                    CredentialSlot::Open {
+                        store: Arc::clone(store),
+                        last_used,
+                    },
+                );
+            }
+            Err(_) => {
+                registry.slots.remove(&uuid);
+            }
+        }
+        self.changed.notify_all();
+        opened.map(|store| CredentialLease {
+            owner: self,
+            uuid,
+            store: Some(store),
+        })
     }
 }
 
 impl std::fmt::Debug for LlmCredentialAccess {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LlmCredentialAccess")
-            .field("cached_namespaces", &self.stores.read().len())
+            .field(
+                "cached_namespaces",
+                &self.stores.registry.lock().slots.len(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -1479,50 +1726,50 @@ impl std::fmt::Debug for LlmCredentialAccess {
 impl LlmCredentialAccess {
     #[must_use]
     pub fn new(ring: Arc<KeyRing>, dirs: Arc<dyn NamespaceDirectory>) -> Self {
+        let capacity = NonZeroUsize::new(brain_core::bounds::MAX_OPEN_NAMESPACE_STORES_PER_SHARD)
+            .expect("credential capacity is positive");
+        let cache_bytes = NonZeroUsize::new(LlmCredentialDb::CACHE_BYTES)
+            .expect("credential cache size is positive");
+        let bytes = NonZeroU64::new((capacity.get() * cache_bytes.get()) as u64)
+            .expect("credential partition is positive");
+        let partition = MemoryBudget::new(brain_core::Ceiling::Sensed(bytes));
         Self {
             ring,
             dirs,
-            stores: RwLock::new(HashMap::new()),
+            stores: CredentialStores::new(partition, cache_bytes, capacity),
         }
     }
 
-    /// The store holding `namespace`'s credentials, opened on first use.
-    ///
-    /// Keyed by the namespace's address, so a rename reaches the same store
-    /// and two namespaces never share one.
-    fn store_for(
-        &self,
-        namespace: &str,
-    ) -> Result<Arc<RwLock<LlmCredentialDb>>, LlmCredentialError> {
-        self.store_for_with(namespace, Self::open_store)
+    /// Configure the shard's credential cache partition before sharing or using this access.
+    #[must_use]
+    pub fn with_admission(
+        mut self,
+        partition: MemoryBudget,
+        cache_bytes: NonZeroUsize,
+        capacity: NonZeroUsize,
+    ) -> Self {
+        self.stores = CredentialStores::new(partition, cache_bytes, capacity);
+        self
+    }
+
+    /// The store holding `namespace`'s credentials, keyed by its stable UUID.
+    fn store_for(&self, namespace: &str) -> Result<CredentialLease<'_>, LlmCredentialError> {
+        self.store_for_with(namespace, ResidentCredentialStore::open)
     }
 
     fn store_for_with(
         &self,
         namespace: &str,
-        open: impl FnOnce(&NamespacePaths) -> Result<LlmCredentialDb, LlmCredentialError>,
-    ) -> Result<Arc<RwLock<LlmCredentialDb>>, LlmCredentialError> {
+        open: impl FnOnce(
+            &NamespacePaths,
+            CacheGrant,
+        ) -> Result<ResidentCredentialStore, LlmCredentialError>,
+    ) -> Result<CredentialLease<'_>, LlmCredentialError> {
         let paths = self.dirs.paths_for(namespace).map_err(|e| match e {
             NamespaceDirectoryError::Unknown(name) => LlmCredentialError::UnknownNamespace(name),
             NamespaceDirectoryError::Unavailable(detail) => LlmCredentialError::Directory(detail),
         })?;
-        let uuid = paths.uuid();
-        let cached = {
-            let stores = self.stores.read();
-            let entry = stores.get(&uuid);
-            if let Some(handle) = entry.and_then(|entry| entry.get()) {
-                return Ok(handle);
-            }
-            entry.cloned()
-        };
-        let entry = cached.unwrap_or_else(|| self.stores.write().entry(uuid).or_default().clone());
-        entry.get_or_open(|| open(&paths))
-    }
-
-    fn open_store(paths: &NamespacePaths) -> Result<LlmCredentialDb, LlmCredentialError> {
-        brain_storage::ensure_namespace_dirs_at(paths)
-            .map_err(|e| LlmCredentialError::Directory(e.to_string()))?;
-        LlmCredentialDb::open(paths.llm_credentials_db())
+        self.stores.acquire(&paths, open)
     }
 
     /// Register or replace the credential at exactly `scope`.
@@ -1540,7 +1787,7 @@ impl LlmCredentialAccess {
         now_unix_nanos: u64,
     ) -> Result<(CredentialStatus, bool), LlmCredentialError> {
         let store = self.store_for(scope.namespace())?;
-        let mut guard = store.write();
+        let mut guard = store.db().write();
         let replaced = {
             let rtxn = guard.read_txn()?;
             llm_credential_get_exact(&rtxn, scope, write.purpose)?.is_some()
@@ -1563,7 +1810,7 @@ impl LlmCredentialAccess {
         purpose: CredentialPurpose,
     ) -> Result<Option<CredentialStatus>, LlmCredentialError> {
         let store = self.store_for(namespace)?;
-        let guard = store.read();
+        let guard = store.db().read();
         let rtxn = guard.read_txn()?;
         llm_credential_resolve(&rtxn, namespace, space, purpose)
     }
@@ -1579,7 +1826,7 @@ impl LlmCredentialAccess {
         purpose: CredentialPurpose,
     ) -> Result<Option<CredentialStatus>, LlmCredentialError> {
         let store = self.store_for(scope.namespace())?;
-        let guard = store.read();
+        let guard = store.db().read();
         let rtxn = guard.read_txn()?;
         llm_credential_get_exact(&rtxn, scope, purpose)
     }
@@ -1597,7 +1844,7 @@ impl LlmCredentialAccess {
         purpose: CredentialPurpose,
     ) -> Result<Option<OpenedCredential>, LlmCredentialError> {
         let store = self.store_for(namespace)?;
-        let guard = store.read();
+        let guard = store.db().read();
         let rtxn = guard.read_txn()?;
         llm_credential_open(&rtxn, &self.ring, namespace, space, purpose)
     }
@@ -1614,7 +1861,7 @@ impl LlmCredentialAccess {
         purpose: CredentialPurpose,
     ) -> Result<bool, LlmCredentialError> {
         let store = self.store_for(scope.namespace())?;
-        let mut guard = store.write();
+        let mut guard = store.db().write();
         let wtxn = guard.write_txn()?;
         let existed = llm_credential_delete(&wtxn, scope, purpose)?;
         wtxn.commit()?;
@@ -1628,7 +1875,7 @@ impl LlmCredentialAccess {
     /// directory cannot be named.
     pub fn list(&self, namespace: &str) -> Result<Vec<CredentialStatus>, LlmCredentialError> {
         let store = self.store_for(namespace)?;
-        let guard = store.read();
+        let guard = store.db().read();
         let rtxn = guard.read_txn()?;
         llm_credential_list(&rtxn, namespace)
     }

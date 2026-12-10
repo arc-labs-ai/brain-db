@@ -33,6 +33,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
@@ -99,11 +100,7 @@ pub async fn embed_reactor_safe(
     }
     let embedder = Arc::clone(embedder);
     let text = text.to_owned();
-    glommio::executor()
-        .spawn_blocking(move || {
-            INTRA_OP_POOL.with(|pool| pool.install(|| block_on(embedder.embed(&text))))
-        })
-        .await
+    run_pass_off_reactor(move || block_on(embedder.embed(&text))).await
 }
 
 /// Embed a retrieval query without blocking the calling shard's reactor.
@@ -123,11 +120,7 @@ pub async fn embed_query_reactor_safe(
     }
     let embedder = Arc::clone(embedder);
     let text = text.to_owned();
-    glommio::executor()
-        .spawn_blocking(move || {
-            INTRA_OP_POOL.with(|pool| pool.install(|| block_on(embedder.embed_query(&text))))
-        })
-        .await
+    run_pass_off_reactor(move || block_on(embedder.embed_query(&text))).await
 }
 
 /// Embed a batch of passages as one pass without blocking the calling shard's
@@ -153,12 +146,11 @@ pub async fn embed_batch_reactor_safe(
         return embedder.embed_batch(&refs).await;
     }
     let embedder = Arc::clone(embedder);
-    glommio::executor()
-        .spawn_blocking(move || {
-            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-            INTRA_OP_POOL.with(|pool| pool.install(|| block_on(embedder.embed_batch(&refs))))
-        })
-        .await
+    run_pass_off_reactor(move || {
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        block_on(embedder.embed_batch(&refs))
+    })
+    .await
 }
 
 /// Embed a batch of queries as one pass without blocking the calling shard's
@@ -167,25 +159,65 @@ pub async fn embed_batch_reactor_safe(
 /// The query counterpart of [`embed_batch_reactor_safe`], on the same terms: a
 /// provider that runs its model on the calling thread is moved to a blocking
 /// lane, and one that reaches its model over the network is awaited on the
-/// reactor. An empty batch is answered without reaching the provider.
-pub async fn embed_query_batch_reactor_safe(
+/// reactor. An empty batch is answered without reaching the provider. The
+/// texts are copied only for a pass that moves to a blocking lane.
+pub async fn embed_query_batch_reactor_safe<S: AsRef<str>>(
     embedder: &Arc<dyn Dispatcher>,
-    texts: Vec<String>,
+    texts: &[S],
 ) -> Result<Vec<[f32; VECTOR_DIM]>, EmbedError> {
     if texts.is_empty() {
         return Ok(Vec::new());
     }
     if !embedder.occupies_calling_thread() {
-        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let refs: Vec<&str> = texts.iter().map(AsRef::as_ref).collect();
         return embedder.embed_query_batch(&refs).await;
     }
     let embedder = Arc::clone(embedder);
+    let texts: Vec<String> = texts.iter().map(|text| text.as_ref().to_owned()).collect();
+    run_pass_off_reactor(move || {
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        block_on(embedder.embed_query_batch(&refs))
+    })
+    .await
+}
+
+/// Runs one embedding pass on Glommio's blocking pool, inside that blocking
+/// thread's intra-op pool, and answers its result.
+///
+/// A pass whose caller stopped waiting before a blocking thread picked it up
+/// never runs: a request that timed out or was cancelled while its pass was
+/// queued costs the pool nothing. A pass that had already started runs to its
+/// end, because a forward pass cannot be interrupted, so the work a shard's
+/// abandoned requests leave behind is at most one pass per blocking thread.
+async fn run_pass_off_reactor<T, F>(pass: F) -> Result<T, EmbedError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, EmbedError> + Send + 'static,
+{
+    let waiting = Waiting::default();
+    let abandoned = Arc::clone(&waiting.abandoned);
     glommio::executor()
         .spawn_blocking(move || {
-            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-            INTRA_OP_POOL.with(|pool| pool.install(|| block_on(embedder.embed_query_batch(&refs))))
+            if abandoned.load(Ordering::Acquire) {
+                return Err(EmbedError::BatchFailed(
+                    "the caller stopped waiting before the pass started".to_owned(),
+                ));
+            }
+            INTRA_OP_POOL.with(|pool| pool.install(pass))
         })
         .await
+}
+
+/// Marks a queued pass abandoned once the future awaiting it is dropped.
+#[derive(Default)]
+struct Waiting {
+    abandoned: Arc<AtomicBool>,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.abandoned.store(true, Ordering::Release);
+    }
 }
 
 /// Upper bound on the texts one request-path batch carries.
@@ -505,6 +537,72 @@ mod tests {
         assert!(
             query[0] > passage[0],
             "the query path prefixes before embedding",
+        );
+    }
+
+    /// A CPU-style embedder whose every pass occupies its thread for
+    /// `COUNTED_PASS` and counts that it started.
+    #[derive(Default)]
+    struct CountedPass {
+        started: std::sync::atomic::AtomicUsize,
+    }
+
+    const COUNTED_PASS: std::time::Duration = std::time::Duration::from_millis(200);
+
+    impl Dispatcher for CountedPass {
+        fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+            Box::pin(async move {
+                self.started.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(COUNTED_PASS);
+                Ok([0.0; VECTOR_DIM])
+            })
+        }
+
+        fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            Box::pin(async move {
+                self.started.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(COUNTED_PASS);
+                Ok(vec![[0.0; VECTOR_DIM]; texts.len()])
+            })
+        }
+
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+        fn fingerprint(&self) -> [u8; 16] {
+            [0; 16]
+        }
+    }
+
+    /// With one blocking thread busy, a query embed whose caller times out
+    /// while it waits in the queue never starts its pass; the pass already
+    /// running finishes and answers its own caller.
+    #[test]
+    fn a_pass_abandoned_while_queued_never_runs() {
+        let counted = Arc::new(CountedPass::default());
+        let embedder: Arc<dyn Dispatcher> = counted.clone();
+        glommio::LocalExecutorBuilder::new(glommio::Placement::Unbound)
+            .blocking_thread_pool_placement(glommio::PoolPlacement::Unbound(1))
+            .make()
+            .expect("executor with one blocking thread")
+            .run(async move {
+                let running = glommio::spawn_local({
+                    let embedder = Arc::clone(&embedder);
+                    async move { embed_query_reactor_safe(&embedder, "running").await }
+                });
+                glommio::timer::sleep(std::time::Duration::from_millis(20)).await;
+                let queued = glommio::timer::timeout(std::time::Duration::from_millis(20), async {
+                    Ok(embed_query_reactor_safe(&embedder, "queued").await)
+                })
+                .await;
+                assert!(queued.is_err(), "the queued embed outlived its caller");
+                running.await.expect("the running pass answers");
+                glommio::timer::sleep(COUNTED_PASS * 2).await;
+            });
+        assert_eq!(
+            counted.started.load(Ordering::SeqCst),
+            1,
+            "the abandoned pass ran on the blocking pool"
         );
     }
 
@@ -924,6 +1022,56 @@ mod tests {
             let mut requests: Vec<_> = texts
                 .iter()
                 .map(|text| Box::pin(embed_batched_reactor_safe(&embedder, text)))
+                .collect();
+            for request in &mut requests {
+                assert!(futures_lite::future::poll_once(request).await.is_none());
+            }
+
+            release.send(()).expect("the first pass is waiting");
+            assert_eq!(ready_vector(&mut first).await[0], 99.0);
+            for (serial, request) in requests.iter_mut().enumerate() {
+                let vector = ready_vector(request).await;
+                assert_eq!((vector[0], vector[1]), (serial as f32, 100.0));
+            }
+            assert_eq!(
+                batcher.batches(),
+                vec![vec!["passage 99".to_owned()], texts.clone()],
+            );
+            EMBED_QUEUE.with(|queue| assert!(queue.borrow().is_empty()));
+            EMBED_BATCHES_IN_FLIGHT.with(|counts| assert!(counts.borrow().is_empty()));
+        });
+    }
+
+    /// Each request resolves its embedder anew, as ENCODE does. Through a
+    /// live cue cache, resolutions for the same namespace, space and provider
+    /// share one scoped provider, one batching window and one pass bound.
+    #[test]
+    fn per_request_scoped_providers_share_one_window() {
+        const REQUESTS: usize = 8;
+        let space = [1; 16];
+        let (batcher, release) = PausedBatcher::new(1, 100.0);
+        let inner: Arc<dyn Dispatcher> = batcher.clone();
+        let cache = brain_embed::CueCache::new(
+            64 * brain_embed::ENTRY_BYTES as u64,
+            std::num::NonZeroUsize::MIN,
+        )
+        .expect("the system random source answers");
+        let texts: Vec<String> = (0..REQUESTS)
+            .map(|serial| format!("passage {serial}"))
+            .collect();
+
+        block_on(async {
+            let first_embedder = cache.scoped("acme", space, &inner);
+            let mut first = Box::pin(embed_batched_reactor_safe(&first_embedder, "passage 99"));
+            assert!(futures_lite::future::poll_once(&mut first).await.is_none());
+            let embedders: Vec<Arc<dyn Dispatcher>> = texts
+                .iter()
+                .map(|_| cache.scoped("acme", space, &inner))
+                .collect();
+            let mut requests: Vec<_> = texts
+                .iter()
+                .zip(&embedders)
+                .map(|(text, embedder)| Box::pin(embed_batched_reactor_safe(embedder, text)))
                 .collect();
             for request in &mut requests {
                 assert!(futures_lite::future::poll_once(request).await.is_none());

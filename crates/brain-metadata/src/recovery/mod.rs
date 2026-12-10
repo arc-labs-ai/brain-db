@@ -863,18 +863,22 @@ mod tests {
     }
 
     fn sample_encode_in_scope(slot: u64, byte: u8, scope: crate::RowScope) -> EncodePayload {
+        encode_of(mid(slot, 1), byte, scope)
+    }
+
+    fn encode_of(memory_id: MemoryId, byte: u8, scope: crate::RowScope) -> EncodePayload {
         let keys = crate::tables::entity_mention::fixture_entity_keys();
         let sealed = crate::recovery::memory::seal_encode_payloads(
             Some(&keys as &dyn crate::tables::entity_mention::SubjectDataKeys),
             scope,
-            mid(slot, 1),
+            memory_id,
             None,
             &format!("text for memory {byte}"),
             &vec![0.0; brain_core::VECTOR_DIM],
         )
         .expect("the fixture key source holds the space-level payload key");
         EncodePayload {
-            memory_id: mid(slot, 1),
+            memory_id,
             request_id: rid(byte),
             space_id: scope.space(),
             namespace_id: brain_core::NamespaceId::from(scope.namespace_id),
@@ -2722,6 +2726,277 @@ mod tests {
             timeline_keys(&db).is_empty(),
             "a forgotten memory holds no timeline entry"
         );
+    }
+
+    // ---------- Space stats ----------
+
+    /// The owner byte of every memory the stats tests replay.
+    const STATS_OWNER: u8 = 9;
+
+    fn stats_db(dir: &tempfile::TempDir) -> MetadataDb {
+        let db = MetadataDb::open(db_path(dir))
+            .unwrap()
+            .with_entity_keys(std::sync::Arc::new(
+                crate::tables::entity_mention::fixture_entity_keys(),
+            ))
+            .with_space_keys(std::sync::Arc::new(
+                crate::registry::keys::InMemorySpaceKeys::new(),
+            ));
+        seed_empty_stats(&db);
+        db
+    }
+
+    fn seed_empty_stats(db: &MetadataDb) {
+        use crate::space_stats::{
+            reconcile_space_stats, record_transition, StatsBudget, StatsImage,
+        };
+        use crate::tables::memory::{
+            memory_scope_index_put, memory_scope_index_remove, MemoryMetadata,
+        };
+
+        let scope = stats_scope();
+        // Build the index with one row, then remove it so the first test write sees a ready, empty index.
+        let row = MemoryMetadata::new_active(
+            MemoryId::pack(scope.namespace_id, 0, 1),
+            brain_core::NamespaceId::from(scope.namespace_id),
+            SpaceId::from(scope.space_id_bytes),
+            SessionId(0),
+            0,
+            1,
+            None,
+            brain_core::TrustTier::Observed,
+            MemoryKind::Episodic,
+            [0; 16],
+            0.5,
+            0,
+            0,
+        );
+        let txn = db.write_txn().unwrap();
+        txn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .insert(&row.memory_id_bytes, &row)
+            .unwrap();
+        memory_scope_index_put(
+            &txn,
+            scope.namespace_id,
+            scope.space_id_bytes,
+            row.memory_id_bytes,
+        )
+        .unwrap();
+        reconcile_space_stats(&txn, &StatsBudget::PER_SPACE, scope).unwrap();
+        let _work = record_transition(
+            &txn,
+            &StatsBudget::PER_SPACE,
+            Some(StatsImage::of(&row)),
+            None,
+        )
+        .unwrap();
+        memory_scope_index_remove(
+            &txn,
+            scope.namespace_id,
+            scope.space_id_bytes,
+            row.memory_id_bytes,
+        )
+        .unwrap();
+        txn.open_table(MEMORIES_TABLE)
+            .unwrap()
+            .remove(&row.memory_id_bytes)
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    fn stats_scope() -> crate::RowScope {
+        let (namespace, space) = scope_of(STATS_OWNER);
+        crate::RowScope::new(namespace, space)
+    }
+
+    fn stats_request(n: u64) -> RequestId {
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&n.to_be_bytes());
+        bytes[8] = 0x5A;
+        RequestId::from(bytes)
+    }
+
+    fn stats_cardinality(db: &MetadataDb, dimension: crate::space_stats::StatsDimension) -> u64 {
+        use crate::space_stats::{RedbSpaceStats, StatsAnswer, StatsProvider};
+        let rtxn = db.read_txn().unwrap();
+        match RedbSpaceStats::new(&rtxn, stats_scope())
+            .cardinality(dimension)
+            .unwrap()
+        {
+            StatsAnswer::Exact(members) => members,
+            StatsAnswer::Unindexed => panic!("{dimension:?} is indexed"),
+        }
+    }
+
+    /// The stored index equals a recount of the space's memory rows.
+    fn assert_stats_match_recount(db: &MetadataDb, context: &str) {
+        use crate::space_stats::{reconcile_space_stats, StatsBudget, StatsReconcile};
+        let wtxn = db.write_txn().unwrap();
+        let outcome = reconcile_space_stats(&wtxn, &StatsBudget::PER_SPACE, stats_scope()).unwrap();
+        wtxn.abort().unwrap();
+        assert_eq!(outcome, StatsReconcile::Exact, "{context}");
+    }
+
+    #[test]
+    fn replayed_kind_and_session_updates_move_only_their_stats_facet() {
+        use crate::space_stats::StatsDimension::{Day, Kind, Session};
+        let dir = tempfile::tempdir().unwrap();
+        let db = stats_db(&dir);
+        let enc = sample_encode(3, STATS_OWNER);
+        let id = enc.memory_id;
+        let day = TS / (86_400 * 1_000_000_000);
+        let day = u32::try_from(day).unwrap();
+        db.apply(1, TS, &WalPayload::Encode(enc)).unwrap();
+        assert_eq!(stats_cardinality(&db, Kind(0)), 1);
+        assert_eq!(stats_cardinality(&db, Session(42)), 1);
+        assert_eq!(stats_cardinality(&db, Day(day)), 1);
+
+        db.apply(
+            2,
+            TS + 1,
+            &WalPayload::UpdateKind(UpdateKindPayload {
+                memory_id: id,
+                new_kind: MemoryKind::Semantic,
+            }),
+        )
+        .unwrap();
+        assert_eq!(stats_cardinality(&db, Kind(0)), 0);
+        assert_eq!(stats_cardinality(&db, Kind(1)), 1);
+        assert_eq!(stats_cardinality(&db, Session(42)), 1);
+        assert_stats_match_recount(&db, "update kind");
+
+        db.apply(
+            3,
+            TS + 2,
+            &WalPayload::UpdateSession(UpdateSessionPayload {
+                memory_id: id,
+                new_session_id: SessionId(999),
+            }),
+        )
+        .unwrap();
+        assert_eq!(stats_cardinality(&db, Session(42)), 0);
+        assert_eq!(stats_cardinality(&db, Session(999)), 1);
+        assert_eq!(stats_cardinality(&db, Kind(1)), 1);
+        assert_eq!(stats_cardinality(&db, Day(day)), 1);
+        assert_stats_match_recount(&db, "update session");
+    }
+
+    /// A seeded sequence of replayed ENCODE, FORGET (soft and hard), RESTORE,
+    /// UpdateKind, UpdateSession and Reclaim records over a small pool of
+    /// slots, each slot reused at its next version after a reclaim. After
+    /// every record the index equals a recount.
+    #[test]
+    fn stats_equal_a_recount_after_every_replayed_memory_record() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Row {
+            Absent(u32),
+            Live(u32),
+            Forgotten(u32),
+        }
+        let kinds = [
+            MemoryKind::Episodic,
+            MemoryKind::Semantic,
+            MemoryKind::Consolidated,
+        ];
+        for seed in [0x9E37_79B9_7F4A_7C15_u64, 0xD1B5_4A32_D192_ED03] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = stats_db(&dir);
+            let mut state = seed;
+            let mut next = move || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            let mut rows = [Row::Absent(1); 8];
+            // Records applied per kind: encode, kind, session, forget,
+            // restore, reclaim.
+            let mut applied = [0u32; 6];
+            for lsn in 1..=300u64 {
+                let roll = next();
+                let slot = roll % 8;
+                let at = slot as usize;
+                let session = SessionId((roll >> 16) % 3);
+                let kind = kinds[((roll >> 20) % 3) as usize];
+                let (record, counted) = match (rows[at], (roll >> 4) % 6) {
+                    (Row::Absent(version), _) => {
+                        let mut enc = encode_of(mid(slot, version), STATS_OWNER, stats_scope());
+                        enc.request_id = stats_request(lsn);
+                        enc.session_id = session;
+                        enc.kind = kind;
+                        enc.created_at_unix_nanos = TS + ((roll >> 24) % 2) * 86_400_000_000_000;
+                        rows[at] = Row::Live(version);
+                        (WalPayload::Encode(enc), 0)
+                    }
+                    (Row::Live(version) | Row::Forgotten(version), 0) => (
+                        WalPayload::UpdateKind(UpdateKindPayload {
+                            memory_id: mid(slot, version),
+                            new_kind: kind,
+                        }),
+                        1,
+                    ),
+                    (Row::Live(version) | Row::Forgotten(version), 1) => (
+                        WalPayload::UpdateSession(UpdateSessionPayload {
+                            memory_id: mid(slot, version),
+                            new_session_id: session,
+                        }),
+                        2,
+                    ),
+                    (Row::Live(version), _) => {
+                        let mode = if (roll >> 8) % 2 == 0 {
+                            ForgetMode::Soft
+                        } else {
+                            ForgetMode::Hard
+                        };
+                        let mut forget = forget_payload(mid(slot, version), 0, mode, STATS_OWNER);
+                        forget.request_id = stats_request(lsn);
+                        rows[at] = Row::Forgotten(version);
+                        (WalPayload::Forget(forget), 3)
+                    }
+                    (Row::Forgotten(version), 2 | 3) => {
+                        let mut restore = restore_payload(mid(slot, version), 0, STATS_OWNER);
+                        restore.request_id = stats_request(lsn);
+                        (WalPayload::RestoreMemory(restore), 4)
+                    }
+                    (Row::Forgotten(version), _) => {
+                        rows[at] = Row::Absent(version + 1);
+                        (
+                            WalPayload::Reclaim(ReclaimPayload {
+                                slot_id: slot,
+                                old_version: version,
+                                new_version: version + 1,
+                                memory_id: mid(slot, version),
+                                at_unix_nanos: TS + lsn,
+                            }),
+                            5,
+                        )
+                    }
+                };
+                db.apply(lsn, TS + lsn, &record)
+                    .unwrap_or_else(|e| panic!("seed {seed:#x} lsn {lsn}: {e:?}"));
+                applied[counted] += 1;
+                if let (WalPayload::RestoreMemory(_), Row::Forgotten(version)) = (&record, rows[at])
+                {
+                    let live = db
+                        .read_txn()
+                        .unwrap()
+                        .open_table(MEMORIES_TABLE)
+                        .unwrap()
+                        .get(&mid(slot, version).to_be_bytes())
+                        .unwrap()
+                        .is_some_and(|row| row.value().is_active());
+                    if live {
+                        rows[at] = Row::Live(version);
+                    }
+                }
+                assert_stats_match_recount(&db, &format!("seed {seed:#x} lsn {lsn}"));
+            }
+            assert!(
+                applied.iter().all(|&n| n >= 5),
+                "seed {seed:#x}: every record kind replays, got {applied:?}"
+            );
+        }
     }
 
     // ---------- Checkpoint pairing ----------

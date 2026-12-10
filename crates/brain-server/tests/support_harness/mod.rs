@@ -356,10 +356,7 @@ pub async fn start_with_real_keystore_from_config(
     start_in_with_keys(data_dir, 1, Some(sources.clone()), move |_| {
         let deps = brain_server::shard::ShardDeps::new(
             dispatcher.clone(),
-            Arc::new(brain_embed::dispatcher::CueCache::new(
-                0,
-                std::num::NonZeroUsize::MIN,
-            )),
+            Arc::new(brain_embed::CueCache::disabled()),
             Arc::new(brain_workers::DisabledSummarizer),
             None,
             None,

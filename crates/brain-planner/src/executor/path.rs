@@ -34,8 +34,6 @@ use crate::plan::common::SessionScope;
 use crate::plan::path::PathPlan;
 use crate::vsa::{cosine_to_centroid, semantic_centroid};
 
-use futures_lite::future::block_on;
-
 use super::context::ExecutorContext;
 use super::error::ExecError;
 use super::result::{
@@ -211,7 +209,7 @@ pub fn search_scoped_memories(
     ef: usize,
 ) -> Result<Vec<(MemoryId, f32)>, ExecError> {
     let semantic = ctx.semantic_retriever()?;
-    let vector = block_on(ctx.embedder.embed_query(text))?;
+    let vector = ctx.query_cue(text)?;
     let tombstoned = ctx.txn.as_ref().map(|snap| &snap.tombstoned);
     let config = SemanticRetrieverConfig {
         top_k: k.saturating_add(tombstoned.map_or(0, |ids| ids.len())),
@@ -554,14 +552,13 @@ fn run_bidirectional_bfs(
             let mut neighbours = scoped;
 
             // Forward-frontier only: spend the budget on neighbours
-            // whose memory text aligns with the goal direction first.
+            // whose stored vector aligns with the goal direction first.
             // The backward frontier is already at the goal; sorting it
             // by goal proximity is a no-op.
             if is_forward {
                 neighbours = order_by_goal_proximity(
                     neighbours,
                     goal_centroid,
-                    &rtxn,
                     ctx,
                     if trace {
                         Some(&mut alignment_scores)
@@ -884,12 +881,14 @@ fn score_path(p: &Path, scoring: &crate::plan::path::ScoringStep) -> f32 {
 // space so we don't need a separate projection.
 // ---------------------------------------------------------------------------
 
-/// Build the consensus direction for an endpoint set by re-embedding
-/// each memory's stored text. `None` whenever:
+/// Build the consensus direction for an endpoint set: the goal cue's
+/// embedding for a text goal, otherwise the bundle of each endpoint
+/// memory's stored vector. `None` whenever:
 ///
 /// - the endpoint set is empty,
-/// - any required text row is missing or non-UTF-8,
-/// - the embedder errors on a candidate,
+/// - no endpoint has a readable stored vector (or no semantic
+///   retriever is configured),
+/// - the prepared cue is missing or belongs to another model,
 /// - or the resulting sum has no well-defined direction (zero-norm).
 ///
 /// Returns the L2-normalized sum across whichever endpoints we can
@@ -904,26 +903,24 @@ fn build_endpoint_centroid(
         return None;
     }
 
-    // ByText: re-embed the cue directly. The dispatcher cache keeps
-    // this sub-µs on repeats. Query side of BGE asymmetric retrieval
-    // — the prefix is applied automatically.
+    // ByText uses the prepared query vector for the exact goal text.
     if let PlanState::ByText(text) = state {
-        return match block_on(ctx.embedder.embed_query(text)) {
-            Ok(v) => Some(v),
+        return match ctx.query_cue(text) {
+            Ok(vector) => Some(vector),
             Err(e) => {
-                tracing::debug!(error = %e, "PLAN goal-centroid: embed of cue failed; skipping");
+                tracing::debug!(error = %e, "PLAN goal-centroid: prepared cue unavailable; skipping");
                 None
             }
         };
     }
 
-    // ByMemoryId / ByVector fallthrough: look up each endpoint's text
-    // row and embed it. Skip silently on any failure — the BFS still
+    // ByMemoryId / ByVector fallthrough: read each endpoint's stored
+    // vector. Skip silently on any failure — the BFS still
     // runs, just without the goal-direction sort.
-    let vectors = match collect_endpoint_text_vectors(endpoints, ctx) {
+    let vectors = match collect_endpoint_vectors(endpoints, ctx) {
         Ok(v) => v,
         Err(e) => {
-            tracing::debug!(error = %e, "PLAN goal-centroid: text/embed lookup failed; skipping");
+            tracing::debug!(error = %e, "PLAN goal-centroid: stored vector lookup failed; skipping");
             return None;
         }
     };
@@ -940,35 +937,25 @@ fn build_endpoint_centroid(
     }
 }
 
-/// Read each endpoint memory's text from TEXTS_TABLE and embed it.
-/// Returns whatever we could resolve; missing/empty/non-UTF-8 texts
-/// are skipped quietly. An error here means the metadata read itself
-/// failed — the caller treats that as "no centroid" rather than
-/// failing the whole PLAN.
-fn collect_endpoint_text_vectors(
+/// Read each endpoint memory's stored vector from the semantic
+/// retriever. Returns whatever we could resolve; endpoints with no
+/// stored vector, or whose vector will not open (a destroyed subject
+/// key reads this way), are skipped quietly.
+/// An error here means no retriever is configured — the caller treats
+/// that as "no centroid" rather than failing the whole PLAN.
+fn collect_endpoint_vectors(
     endpoints: &HashSet<MemoryId>,
     ctx: &ExecutorContext,
 ) -> Result<Vec<[f32; VECTOR_DIM]>, ExecError> {
-    let store = ctx.tenant_store()?;
-    let rtxn = store
-        .read_txn()
-        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-    let texts = TextReader::open(&rtxn, store.subject_keys(), ctx.caller_scope())
-        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
+    let semantic = ctx.semantic_retriever()?;
 
     let mut out = Vec::with_capacity(endpoints.len());
     for &id in endpoints {
-        let opened = texts
-            .get_string(id)
-            .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-        let text = match opened {
-            Some(ref s) if !s.is_empty() => s.as_str(),
-            _ => continue,
-        };
-        match block_on(ctx.embedder.embed(text)) {
-            Ok(v) => out.push(v),
+        match semantic.vector_for(id) {
+            Ok(Some(v)) => out.push(v),
+            Ok(None) => {}
             Err(e) => {
-                tracing::debug!(?id, error = %e, "PLAN goal-centroid: embed of endpoint text failed; skipping endpoint");
+                tracing::debug!(?id, error = %e, "PLAN goal-centroid: stored vector unreadable; skipping endpoint");
             }
         }
     }
@@ -977,14 +964,9 @@ fn collect_endpoint_text_vectors(
 
 /// Order the forward-expansion neighbours by how well their memory
 /// vectors align with the goal centroid. Returns the input unchanged
-/// when no centroid is provided, when any vector read fails, or when
-/// fewer than two neighbours are present (a single candidate is
-/// already optimal).
-///
-/// Reuses the BFS-scoped `rtxn` rather than acquiring a fresh one —
-/// the executor holds the metadata mutex for the lifetime of the BFS
-/// (single read txn shared across all neighbour lookups), and
-/// `parking_lot::Mutex` is non-reentrant.
+/// when no centroid is provided, when no semantic retriever is
+/// configured, or when fewer than two neighbours are present (a single
+/// candidate is already optimal).
 ///
 /// `trace_scores` is the opt-in full-detail sink: when `Some`, every
 /// neighbour's raw alignment score is recorded into it (keyed by
@@ -995,7 +977,6 @@ fn collect_endpoint_text_vectors(
 fn order_by_goal_proximity(
     mut neighbours: Vec<(EdgeKind, MemoryId, f32)>,
     goal_centroid: Option<&[f32; VECTOR_DIM]>,
-    rtxn: &redb::ReadTransaction,
     ctx: &ExecutorContext,
     trace_scores: Option<&mut HashMap<MemoryId, f32>>,
 ) -> Vec<(EdgeKind, MemoryId, f32)> {
@@ -1006,7 +987,7 @@ fn order_by_goal_proximity(
         return neighbours;
     }
 
-    let scores = match neighbour_alignment_scores(&neighbours, centroid, rtxn, ctx) {
+    let scores = match neighbour_alignment_scores(&neighbours, centroid, ctx) {
         Ok(s) => s,
         Err(e) => {
             tracing::debug!(error = %e, "PLAN goal-direction: neighbour alignment lookup failed; proceeding unsorted");
@@ -1035,31 +1016,23 @@ fn order_by_goal_proximity(
 }
 
 /// Per-neighbour cosine to the goal centroid, derived from each
-/// neighbour's stored text. Returns one score per neighbour preserving
-/// the input order. Missing text → 0.0 (neutral, sorts last after any
-/// positively-aligned candidate). A metadata-read failure short-
-/// circuits the whole call so the caller can fall back to unsorted.
+/// neighbour's stored vector. Returns one score per neighbour
+/// preserving the input order. A neighbour with no stored vector, or
+/// whose vector will not open → 0.0 (neutral, sorts last after any
+/// positively-aligned candidate). A missing retriever short-circuits
+/// the whole call so the caller can fall back to unsorted.
 fn neighbour_alignment_scores(
     neighbours: &[(EdgeKind, MemoryId, f32)],
     centroid: &[f32; VECTOR_DIM],
-    rtxn: &redb::ReadTransaction,
     ctx: &ExecutorContext,
 ) -> Result<Vec<f32>, ExecError> {
-    let store = ctx.tenant_store()?;
-    let texts = TextReader::open(rtxn, store.subject_keys(), ctx.caller_scope())
-        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
+    let semantic = ctx.semantic_retriever()?;
 
     let mut scores = Vec::with_capacity(neighbours.len());
     for (_, id, _) in neighbours {
-        let opened = texts
-            .get_string(*id)
-            .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-        let score = match opened {
-            Some(s) if !s.is_empty() => match block_on(ctx.embedder.embed(&s)) {
-                Ok(v) => cosine_to_centroid(&v, centroid),
-                Err(_) => 0.0,
-            },
-            _ => 0.0,
+        let score = match semantic.vector_for(*id) {
+            Ok(Some(v)) => cosine_to_centroid(&v, centroid),
+            Ok(None) | Err(_) => 0.0,
         };
         scores.push(score);
     }
@@ -1083,10 +1056,10 @@ mod tests {
         ids.iter().map(|n| id(*n)).collect()
     }
 
-    /// Regression: two memories, both in each cue's top-K. Before the fix
-    /// both ids were in BOTH seed sets, so the BFS emitted two one-node
+    /// Regression: two memories, both in each cue's top-K. Both ids in
+    /// BOTH seed sets would make the BFS emit two one-node
     /// "start == goal" paths (goal memory first, both `step_index` 0).
-    /// Now each anchor stays on its own side.
+    /// Each anchor stays on its own side.
     #[test]
     fn overlapping_text_neighbourhoods_split_by_anchor() {
         let start = vec![(id(1), 0.93), (id(2), 0.41)];
@@ -1139,13 +1112,13 @@ mod tests {
 }
 
 #[cfg(test)]
-pub use scope_tests::{fixture, Fixture};
+pub use scope_tests::{fixture, with_test_cue, Fixture};
 
 #[cfg(test)]
 mod scope_tests {
     use super::*;
     use crate::executor::context::{
-        FixtureKeySources, NamespaceStores, PendingMemorySnapshot, TxnSnapshot,
+        FixtureKeySources, NamespaceStores, PendingMemorySnapshot, QueryCue, QueryCues, TxnSnapshot,
     };
     use crate::executor::writer::{WriterError, WriterHandle};
     use brain_core::{MemoryKind, SessionId, SpaceId};
@@ -1154,6 +1127,7 @@ mod scope_tests {
     use brain_metadata::tables::edge::{link, EdgeData, EDGES_REVERSE_TABLE, EDGES_TABLE};
     use brain_metadata::{tables::memory::MemoryMetadata, MetadataDb};
     use brain_protocol::envelope::request::{PlanBudget, PlanRequest};
+    use futures_lite::future::block_on;
     use std::sync::Arc;
 
     struct Embedder;
@@ -1180,6 +1154,35 @@ mod scope_tests {
         fn fingerprint(&self) -> [u8; 16] {
             [0; 16]
         }
+    }
+
+    struct PanicDispatcher;
+    impl Dispatcher for PanicDispatcher {
+        fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+            panic!("executor attempted an embedding")
+        }
+        fn embed_batch<'a>(&'a self, _: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            panic!("executor attempted a batch embedding")
+        }
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+        fn fingerprint(&self) -> [u8; 16] {
+            [0; 16]
+        }
+    }
+
+    pub fn with_test_cue(mut fixture: Fixture, text: &str) -> Fixture {
+        let mut vector = [0.0; VECTOR_DIM];
+        vector[0] = 1.0;
+        let mut cues = QueryCues::new();
+        cues.insert(
+            text.to_owned(),
+            QueryCue::new([0; 16], vector.to_vec()).unwrap(),
+        )
+        .unwrap();
+        fixture.ctx = fixture.ctx.with_query_cues(cues);
+        fixture
     }
     struct NoWriter;
     impl WriterHandle for NoWriter {
@@ -1368,8 +1371,167 @@ mod scope_tests {
     }
 
     #[test]
+    fn query_cue_redaction_path_refuses_missing_cue() {
+        let f = fixture(&[], &[]);
+        let ctx = ExecutorContext::new(
+            Arc::new(PanicDispatcher),
+            f.ctx.index.clone(),
+            f.ctx.stores.clone(),
+            f.ctx.writer.clone(),
+        )
+        .with_semantic_retriever(Arc::new(FixtureSemantic {
+            index: f.ctx.index.clone(),
+            store: f.ctx.tenant_store().unwrap(),
+        }));
+        let result = search_scoped_memories(
+            &ctx,
+            "missing cue",
+            &SessionScope::default(),
+            1,
+            ENDPOINT_RECALL_EF,
+        );
+        assert!(
+            matches!(result, Err(ExecError::QueryCueMissing { text_bytes }) if text_bytes == "missing cue".len())
+        );
+    }
+
+    /// A retriever whose index is bound to the model it names, or to none.
+    struct BoundIndex(Option<[u8; 16]>);
+
+    impl brain_index::SemanticRetriever for BoundIndex {
+        fn retrieve(
+            &self,
+            _: &SemanticQuery,
+            _: SemanticScope,
+            _: &SemanticRetrieverConfig,
+            _: Option<&dyn brain_index::SpaceVectorSource>,
+        ) -> Result<Vec<brain_index::RankedItem>, brain_index::SemanticError> {
+            Ok(Vec::new())
+        }
+
+        fn index_model_fingerprint(&self) -> Option<[u8; 16]> {
+            self.0
+        }
+    }
+
+    fn ctx_with_cue(index_model: Option<[u8; 16]>, cue_model: [u8; 16]) -> ExecutorContext {
+        let f = fixture(&[], &[]);
+        let mut cues = QueryCues::new();
+        cues.insert(
+            "cue".into(),
+            QueryCue::new(cue_model, vec![0.25; VECTOR_DIM]).unwrap(),
+        )
+        .unwrap();
+        f.ctx
+            .with_semantic_retriever(Arc::new(BoundIndex(index_model)))
+            .with_query_cues(cues)
+    }
+
+    #[test]
+    fn query_cue_redaction_path_refuses_mismatched_cue() {
+        let ctx = ctx_with_cue(Some([0x11; 16]), [0xAB; 16]);
+        let error = ctx.query_cue("cue").unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ExecError::QueryCueModelMismatch { text_bytes, cue, space }
+                    if text_bytes == "cue".len() && cue == [0xAB; 16] && space == [0x11; 16]
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// The executor's own embedder is not the reference: a cue from that same
+    /// model is refused when the space's index holds another one.
+    #[test]
+    fn executor_checks_the_cue_against_the_space_index_not_its_own_embedder() {
+        let own_model = Embedder.fingerprint();
+        let ctx = ctx_with_cue(Some([0x11; 16]), own_model);
+        assert!(matches!(
+            ctx.query_cue("cue"),
+            Err(ExecError::QueryCueModelMismatch { space, .. }) if space == [0x11; 16]
+        ));
+
+        let ctx = ctx_with_cue(Some([0xAB; 16]), [0xAB; 16]);
+        assert_eq!(ctx.query_cue("cue").unwrap(), [0.25; VECTOR_DIM]);
+    }
+
+    #[test]
+    fn an_index_bound_to_no_model_accepts_a_cue_from_any_model() {
+        let ctx = ctx_with_cue(None, [0xAB; 16]);
+        assert_eq!(ctx.query_cue("cue").unwrap(), [0.25; VECTOR_DIM]);
+    }
+
+    #[test]
+    fn text_endpoint_uses_prepared_cue_without_embedding() {
+        let f = fixture(&[7], &[]);
+        let dispatcher = Arc::new(PanicDispatcher);
+        let mut cues = QueryCues::new();
+        cues.insert(
+            "prepared cue".into(),
+            QueryCue::new(dispatcher.fingerprint(), {
+                let mut vector = vec![0.0; VECTOR_DIM];
+                vector[0] = 1.0;
+                vector
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let ctx = ExecutorContext::new(
+            dispatcher,
+            f.ctx.index.clone(),
+            f.ctx.stores.clone(),
+            f.ctx.writer.clone(),
+        )
+        .with_semantic_retriever(Arc::new(FixtureSemantic {
+            index: f.ctx.index.clone(),
+            store: f.ctx.tenant_store().unwrap(),
+        }))
+        .with_query_cues(cues);
+        assert!(search_scoped_memories(
+            &ctx,
+            "prepared cue",
+            &SessionScope::default(),
+            1,
+            ENDPOINT_RECALL_EF
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn text_plan_uses_prepared_cues_without_embedding() {
+        let f = fixture(&[7, 7], &[(0, EdgeKind::Caused, 1)]);
+        let mut vector = vec![0.0; VECTOR_DIM];
+        vector[0] = 1.0;
+        let mut cues = QueryCues::new();
+        for text in ["start cue", "goal cue"] {
+            cues.insert(
+                text.into(),
+                QueryCue::new(PanicDispatcher.fingerprint(), vector.clone()).unwrap(),
+            )
+            .unwrap();
+        }
+        let ctx = ExecutorContext::new(
+            Arc::new(PanicDispatcher),
+            f.ctx.index.clone(),
+            f.ctx.stores.clone(),
+            f.ctx.writer.clone(),
+        )
+        .with_semantic_retriever(Arc::new(FixtureSemantic {
+            index: f.ctx.index.clone(),
+            store: f.ctx.tenant_store().unwrap(),
+        }))
+        .with_query_cues(cues);
+        let mut p = plan(&f, None, 1);
+        p.start = PlanState::ByText("start cue".into());
+        p.goal = PlanState::ByText("goal cue".into());
+        assert!(block_on(execute_path(p, &ctx, false)).is_ok());
+    }
+
+    #[test]
     fn in_flight_forget_is_excluded_from_scoped_text_endpoint() {
         let f = fixture(&[7, 7], &[]);
+        let f = with_test_cue(f, "OAuth");
         let sessions = SessionScope(vec![SessionId(7)]);
         let first =
             search_scoped_memories(&f.ctx, "OAuth", &sessions, 1, ENDPOINT_RECALL_EF).unwrap()[0].0;
@@ -1391,6 +1553,7 @@ mod scope_tests {
             let mut sessions = vec![8; excluded_count];
             sessions.extend([7, 7]);
             let f = fixture(&sessions, &[(start, EdgeKind::Caused, goal)]);
+            let f = with_test_cue(f, "OAuth login flow");
 
             let mut query = [0.0; VECTOR_DIM];
             query[0] = 1.0;
@@ -1525,7 +1688,7 @@ mod scoped_text_tests {
     use super::*;
     #[test]
     fn text_endpoints_admit_only_session_evidence() {
-        let f = scope_tests::fixture(&[7, 8], &[]);
+        let f = scope_tests::with_test_cue(scope_tests::fixture(&[7, 8], &[]), "OAuth login flow");
         let text = PlanState::ByText("OAuth login flow".into());
         assert_eq!(
             resolve_endpoint(&text, &SessionScope(vec![7.into()]), &f.ctx)

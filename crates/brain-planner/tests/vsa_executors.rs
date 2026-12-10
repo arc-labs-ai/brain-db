@@ -13,6 +13,7 @@
 
 use brain_metadata::DeclScope;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use brain_core::{
@@ -165,6 +166,7 @@ fn attach_statement(
 
 struct TableDispatcher {
     table: HashMap<String, [f32; VECTOR_DIM]>,
+    embed_calls: Arc<AtomicUsize>,
 }
 
 impl TableDispatcher {
@@ -173,12 +175,16 @@ impl TableDispatcher {
         for (k, v) in entries {
             table.insert((*k).to_owned(), *v);
         }
-        Self { table }
+        Self {
+            table,
+            embed_calls: Arc::new(AtomicUsize::new(0)),
+        }
     }
 }
 
 impl Dispatcher for TableDispatcher {
     fn embed<'a>(&'a self, text: &'a str) -> brain_embed::EmbedFuture<'a> {
+        self.embed_calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move { Ok(self.table.get(text).copied().unwrap_or([0.0; VECTOR_DIM])) })
     }
     fn embed_batch<'a>(&'a self, texts: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
@@ -195,6 +201,37 @@ impl Dispatcher for TableDispatcher {
     }
     fn fingerprint(&self) -> [u8; 16] {
         [0xAB; 16]
+    }
+}
+
+/// Stored-vector source for the fixture: the vector the `TableDispatcher`
+/// maps each seeded memory text to, so a stored-vector read yields what an
+/// embed of that text did. A memory with no seeded text has no vector;
+/// `unreadable` ids refuse like a payload that will not open.
+struct StoredVectors {
+    vectors: HashMap<MemoryId, [f32; VECTOR_DIM]>,
+    unreadable: Vec<MemoryId>,
+}
+
+impl brain_index::SemanticRetriever for StoredVectors {
+    fn retrieve(
+        &self,
+        _query: &brain_index::SemanticQuery,
+        _scope: brain_index::SemanticScope,
+        _config: &brain_index::SemanticRetrieverConfig,
+        _arena: Option<&dyn brain_index::SpaceVectorSource>,
+    ) -> Result<Vec<brain_index::RankedItem>, brain_index::SemanticError> {
+        Ok(Vec::new())
+    }
+
+    fn vector_for(
+        &self,
+        id: MemoryId,
+    ) -> Result<Option<[f32; VECTOR_DIM]>, brain_index::SemanticError> {
+        if self.unreadable.contains(&id) {
+            return Err(brain_index::SemanticError::PayloadUnreadable);
+        }
+        Ok(self.vectors.get(&id).copied())
     }
 }
 
@@ -246,6 +283,8 @@ struct Fixture {
     /// (`index_writer.mark_tombstoned(id)`) and have it immediately
     /// visible via `ctx.index.is_tombstoned`.
     index_writer: brain_index::Writer,
+    /// Calls made to the fixture's embedder.
+    embed_calls: Arc<AtomicUsize>,
     _tempdir: tempfile::TempDir,
 }
 
@@ -255,6 +294,37 @@ fn build_fixture(
     edges: &[(usize, EdgeKind, usize)],
     dispatcher: TableDispatcher,
 ) -> Fixture {
+    build_fixture_with_unreadable(n_memories, texts, edges, dispatcher, &[])
+}
+
+/// `build_fixture`, with the memories at `unreadable` indexes refusing
+/// their stored-vector read.
+fn build_fixture_with_unreadable(
+    n_memories: usize,
+    texts: &[(usize, &str)],
+    edges: &[(usize, EdgeKind, usize)],
+    dispatcher: TableDispatcher,
+    unreadable: &[usize],
+) -> Fixture {
+    let embed_calls = Arc::clone(&dispatcher.embed_calls);
+    let stored: HashMap<MemoryId, [f32; VECTOR_DIM]> = texts
+        .iter()
+        .map(|(i, t)| {
+            let v = dispatcher
+                .table
+                .get(*t)
+                .copied()
+                .unwrap_or([0.0; VECTOR_DIM]);
+            (make_id((*i as u64) + 1), v)
+        })
+        .collect();
+    let stored_vectors = StoredVectors {
+        vectors: stored,
+        unreadable: unreadable
+            .iter()
+            .map(|i| make_id((*i as u64) + 1))
+            .collect(),
+    };
     let tempdir = tempfile::tempdir().unwrap();
     let shard_store: SharedMetadataDb =
         Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap());
@@ -272,7 +342,8 @@ fn build_fixture(
         )
         .with_key_sources(Arc::new(FixtureKeySources)),
         Arc::new(NopWriter) as Arc<dyn WriterHandle>,
-    );
+    )
+    .with_semantic_retriever(Arc::new(stored_vectors));
 
     // The executors read the CALLER'S store, which is a different database from
     // the shard store the registry lives in. Seeding the shard store would
@@ -347,6 +418,7 @@ fn build_fixture(
         ctx,
         ids,
         index_writer: hnsw_writer,
+        embed_calls,
         _tempdir: tempdir,
     }
 }
@@ -487,6 +559,11 @@ async fn plan_goal_direction_wiring_finds_path_through_aligned_intermediate() {
         has_on_topic,
         "on-topic path must be discoverable; paths={:?}",
         res.paths.iter().map(|p| &p.nodes).collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        fix.embed_calls.load(Ordering::SeqCst),
+        0,
+        "goal centroid and neighbour alignment read stored vectors, never embed",
     );
 }
 
@@ -847,6 +924,56 @@ async fn plan_trace_captures_forward_alignment_scores_when_centroid_present() {
             .all(|n| n.alignment_score.is_none()),
         "backward nodes must never carry an alignment score",
     );
+    assert_eq!(
+        fix.embed_calls.load(Ordering::SeqCst),
+        0,
+        "alignment scoring reads stored vectors, never embeds",
+    );
+}
+
+#[tokio::test]
+async fn neighbour_alignment_scores_neutral_when_vector_missing() {
+    let on_topic = axis_vector(0);
+    let dispatcher = TableDispatcher::new(&[
+        ("start node", axis_vector(1)),
+        ("goal node text", on_topic),
+        ("on-topic mid", on_topic),
+        ("unreadable mid", on_topic),
+    ]);
+    let texts = vec![
+        (0, "start node"),
+        (1, "goal node text"),
+        (2, "on-topic mid"),
+        (3, "unreadable mid"),
+    ];
+    let edges = vec![
+        (0, EdgeKind::Caused, 2),
+        (0, EdgeKind::Caused, 3),
+        (2, EdgeKind::Caused, 1),
+        (3, EdgeKind::Caused, 1),
+    ];
+    // Memory 3's stored vector will not open.
+    let fix = build_fixture_with_unreadable(4, &texts, &edges, dispatcher, &[3]);
+
+    let plan = path_plan(fix.ids[0], fix.ids[1], 32, 3);
+    let res = execute_path(plan, &fix.ctx, true).await.unwrap();
+
+    assert_eq!(res.status, PlanStatus::GoalReached);
+    let trace = res.trace.expect("trace = true populates PathResult.trace");
+    let score_of = |id: MemoryId| {
+        trace
+            .explored
+            .iter()
+            .find(|n| n.memory_id == id && n.direction == PlanTraceDirection::Forward)
+            .and_then(|n| n.alignment_score)
+            .expect("forward neighbour is scored")
+    };
+    assert!((score_of(fix.ids[2]) - 1.0).abs() < 1e-5);
+    assert!(
+        score_of(fix.ids[3]).abs() < 1e-5,
+        "an unreadable stored vector scores neutral",
+    );
+    assert_eq!(fix.embed_calls.load(Ordering::SeqCst), 0);
 }
 
 // ---------------------------------------------------------------------------

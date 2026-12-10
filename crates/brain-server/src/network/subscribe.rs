@@ -99,7 +99,7 @@ impl SubscriptionMetrics {
     }
 }
 
-use brain_core::ShardId;
+use brain_core::{ShardId, SpaceId};
 use brain_ops::{parse_filter, EventEnvelope, ParsedFilter};
 use brain_protocol::codec::opcode::Opcode;
 use brain_protocol::envelope::request::{
@@ -293,8 +293,17 @@ struct RegistryInner {
 }
 
 struct SubscriptionState {
+    space: SpaceId,
     final_lsn: Arc<AtomicU64>,
     cancel: watch::Sender<bool>,
+}
+
+impl SubscriptionState {
+    fn signal_cancellation(self) -> u64 {
+        let lsn = self.final_lsn.load(Ordering::SeqCst);
+        self.cancel.send_replace(true);
+        lsn
+    }
 }
 
 /// Owns one pending or active stream reservation until the task exits.
@@ -361,7 +370,7 @@ impl SubscriptionRegistry {
     }
 
     /// Reserve capacity and the client stream ID for setup and delivery.
-    pub fn reserve(&self, stream_id: u32) -> Result<SubscriptionSlot, OpError> {
+    pub fn reserve(&self, stream_id: u32, space: SpaceId) -> Result<SubscriptionSlot, OpError> {
         let mut inner = self.inner.lock();
         if inner.streams.contains_key(&stream_id) {
             return Err(OpError::StreamIdInUse);
@@ -374,6 +383,7 @@ impl SubscriptionRegistry {
         inner.streams.insert(
             stream_id,
             SubscriptionState {
+                space,
                 final_lsn: final_lsn.clone(),
                 cancel,
             },
@@ -528,15 +538,32 @@ impl SubscriptionRegistry {
         Ok(SubscriptionSetup::Started)
     }
 
-    /// Cancel a subscription (UNSUBSCRIBE_REQ or CANCEL_STREAM path).
-    /// Returns the last-delivered LSN, or None if the stream id isn't
-    /// registered.
+    /// Cancel a subscription using the connection or target's effective space.
+    pub fn unsubscribe(
+        &self,
+        stream_id: u32,
+        bound_space: SpaceId,
+    ) -> Result<u64, brain_ops::OpError> {
+        use std::collections::hash_map::Entry;
+
+        match self.inner.lock().streams.entry(stream_id) {
+            Entry::Occupied(entry)
+                if bound_space != SpaceId::NIL || entry.get().space != SpaceId::NIL =>
+            {
+                Ok(entry.remove().signal_cancellation())
+            }
+            _ if bound_space == SpaceId::NIL => Err(brain_ops::OpError::SpaceRequired),
+            _ => Ok(0),
+        }
+    }
+
+    /// Cancel a subscription by stream ID, regardless of scope.
     pub fn cancel(&self, stream_id: u32) -> Option<u64> {
-        let mut inner = self.inner.lock();
-        let entry = inner.streams.remove(&stream_id)?;
-        let lsn = entry.final_lsn.load(Ordering::SeqCst);
-        let _ = entry.cancel.send(true);
-        Some(lsn)
+        self.inner
+            .lock()
+            .streams
+            .remove(&stream_id)
+            .map(SubscriptionState::signal_cancellation)
     }
 
     pub fn active_count(&self) -> usize {
@@ -1069,6 +1096,24 @@ mod slot_reclaim_tests {
         );
     }
 
+    #[test]
+    fn subscription_space_refusal_leaves_an_unscoped_reservation_intact() {
+        let (hub, _event_tx) = test_hub();
+        let registry = SubscriptionRegistry::new(hub, 1);
+        let slot = registry.reserve(7, SpaceId::NIL).expect("reserve stream");
+        let cancellation = slot.cancellation();
+
+        assert!(matches!(
+            registry.unsubscribe(7, SpaceId::NIL),
+            Err(brain_ops::OpError::SpaceRequired)
+        ));
+        assert_eq!(registry.active_count(), 1);
+        assert!(!*cancellation.borrow());
+
+        assert_eq!(registry.cancel(7), Some(0));
+        assert!(*cancellation.borrow());
+    }
+
     /// A subscription that exits *naturally* (client gone — the
     /// outgoing frame channel's receiver is dropped, so the task's
     /// frame send fails and it returns) must free its registry slot.
@@ -1087,7 +1132,7 @@ mod slot_reclaim_tests {
         let req = all_pass_request();
         registry
             .start(
-                registry.reserve(1).expect("reserve stream"),
+                registry.reserve(1, SpaceId::NIL).expect("reserve stream"),
                 0,
                 &req,
                 frame_tx,
@@ -1120,7 +1165,7 @@ mod slot_reclaim_tests {
         drop(frame_rx);
         registry
             .start(
-                registry.reserve(7).expect("reserve stream"),
+                registry.reserve(7, SpaceId::NIL).expect("reserve stream"),
                 0,
                 &all_pass_request(),
                 frame_tx,
@@ -1136,7 +1181,7 @@ mod slot_reclaim_tests {
         let (frame_tx2, _frame_rx2) = flume::bounded(16);
         registry
             .start(
-                registry.reserve(7).expect("reserve stream"),
+                registry.reserve(7, SpaceId::NIL).expect("reserve stream"),
                 0,
                 &all_pass_request(),
                 frame_tx2,
@@ -1165,7 +1210,7 @@ mod slot_reclaim_tests {
             drop(frame_rx);
             registry
                 .start(
-                    registry.reserve(id).expect("reserve stream"),
+                    registry.reserve(id, SpaceId::NIL).expect("reserve stream"),
                     0,
                     &all_pass_request(),
                     frame_tx,
@@ -1181,7 +1226,7 @@ mod slot_reclaim_tests {
         let (frame_tx, _frame_rx) = flume::bounded(16);
         registry
             .start(
-                registry.reserve(999).expect("reserve stream"),
+                registry.reserve(999, SpaceId::NIL).expect("reserve stream"),
                 0,
                 &all_pass_request(),
                 frame_tx,

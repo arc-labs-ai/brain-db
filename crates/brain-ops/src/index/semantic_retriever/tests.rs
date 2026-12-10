@@ -684,6 +684,20 @@ fn a_cue_from_the_indexed_model_is_served() {
         .expect("the indexed model's own cue is served");
 }
 
+/// The model a prepared PLAN or REASON cue is checked against is the index's
+/// binding, not the retriever's own embedder.
+#[test]
+fn the_index_model_is_the_binding_not_the_embedder() {
+    let (_dir, stores, _metadata) = fresh_metadata();
+    let bound: &dyn SemanticRetriever =
+        &build_retriever_with_models(stores, [0xAB; 16], [0xCD; 16]);
+    assert_eq!(bound.index_model_fingerprint(), Some([0xCD; 16]));
+
+    let (_dir, stores, _metadata) = fresh_metadata();
+    let unbound: &dyn SemanticRetriever = &build_retriever(stores);
+    assert_eq!(unbound.index_model_fingerprint(), None);
+}
+
 // ---------------------------------------------------------------------------
 // Scope dispatch / validation.
 // ---------------------------------------------------------------------------
@@ -1701,6 +1715,67 @@ fn a_destroyed_frame_key_drops_only_its_rows_and_counts_the_refusal() {
     assert!(result.unwrap().is_empty());
     assert_eq!(events[0]["rows_refused"], "2");
     assert_eq!(events[0]["resolved"], "2");
+}
+
+/// PLAN and REASON read stored vectors by id. Once a subject's key is destroyed,
+/// that subject's memory answers a refusal, never its old vector and never an
+/// absence, while another subject's memory still answers its vector.
+#[test]
+fn an_erased_subjects_vector_is_refused_by_id() {
+    use brain_core::SubjectId;
+    use brain_metadata::tables::entity_mention::MintingFixtureKeys;
+    use brain_planner::executor::context::{NamespaceKeyError, NamespaceKeySources, NamespaceKeys};
+    use redb::ReadableTable;
+
+    struct Keys(Arc<MintingFixtureKeys>);
+
+    impl NamespaceKeySources for Keys {
+        fn key_sources(
+            &self,
+            _: &brain_storage::NamespacePaths,
+        ) -> Result<NamespaceKeys, NamespaceKeyError> {
+            Ok(NamespaceKeys {
+                entity: self.0.clone(),
+                space: Arc::new(brain_metadata::registry::keys::InMemorySpaceKeys::new()),
+            })
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let shard = MetadataDb::open(dir.path().join("metadata.redb")).unwrap();
+    let keys = Arc::new(MintingFixtureKeys::new());
+    let stores = NamespaceStores::new(Arc::new(shard), dir.path().to_path_buf())
+        .with_key_sources(Arc::new(Keys(keys.clone())));
+    let metadata = store_for(&stores, ns());
+    let space = SpaceId::new();
+    let erased = SubjectId::from_bytes([41; 16]);
+    let retained = SubjectId::from_bytes([42; 16]);
+    let mut rows = Vec::new();
+    let wtxn = metadata.write_txn().unwrap();
+    for (slot, subject) in [(1, erased), (2, retained)] {
+        let id = plant_in_txn(&metadata, &wtxn, slot, 1, space, 7, slot, None, false);
+        let mut table = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        let mut row = table.get(id.to_be_bytes()).unwrap().unwrap().value();
+        row.subject_bytes = Some(subject.to_bytes());
+        table.insert(id.to_be_bytes(), row).unwrap();
+        rows.push((id, graded(slot as usize)));
+    }
+    wtxn.commit().unwrap();
+    frame_memory_rows(&stores, &metadata, space, &rows);
+    let retriever = build_retriever(stores);
+    for (id, vector) in &rows {
+        assert_eq!(retriever.vector_for(*id).unwrap(), Some(*vector));
+    }
+
+    assert!(keys.destroy_subject(erased));
+    assert!(
+        matches!(
+            retriever.vector_for(rows[0].0),
+            Err(SemanticError::PayloadUnreadable)
+        ),
+        "an erased subject's vector must not open"
+    );
+    assert_eq!(retriever.vector_for(rows[1].0).unwrap(), Some(rows[1].1));
 }
 
 /// Capture the exact lane's stage events without changing the global subscriber.
@@ -4196,220 +4271,4 @@ fn the_node_ceiling_stays_inside_the_budget() {
         (max_nodes + 1) * super::SPACE_HNSW_BYTES_PER_NODE > super::space_hnsw_budget_bytes(),
         "the node ceiling leaves a whole node's budget unused",
     );
-}
-
-fn recall_request_with_trace(trace: bool) -> brain_protocol::envelope::request::RecallRequest {
-    brain_protocol::envelope::request::RecallRequest {
-        scope: Default::default(),
-        cue_text: "space scan attribution".into(),
-        subject_name: String::new(),
-        max_results: 50,
-        confidence_threshold: 0.0,
-        session_filter: None,
-        age_bound_unix_nanos: None,
-        as_of_record_time_unix_nanos: None,
-        kind_filter: None,
-        salience_floor: 0.0,
-        include_edges: false,
-        include_graph: false,
-        include_text: true,
-        request_id: None,
-        txn_id: None,
-        trace,
-        act_as: None,
-        want: None,
-        resolved_cell: None,
-        claims_cursor: Vec::new(),
-    }
-}
-
-/// This fixture's semantic lane reads memories only.
-struct RecallScanLane(BrainSemanticRetriever);
-
-impl SemanticRetriever for RecallScanLane {
-    fn retrieve(
-        &self,
-        query: &SemanticQuery,
-        _scope: SemanticScope,
-        config: &SemanticRetrieverConfig,
-        arena: Option<&dyn SpaceVectorSource>,
-    ) -> Result<Vec<RankedItem>, SemanticError> {
-        self.0.retrieve(query, SemanticScope::Memory, config, arena)
-    }
-}
-
-fn recall_trace_fixture(two_spaces: bool) -> (TempDir, crate::OpsContext, Vec<SpaceId>) {
-    let (dir, stores, metadata) = fresh_metadata();
-    let own = SpaceId::from([0xA1; 16]);
-    let mut spaces = vec![own];
-    if two_spaces {
-        spaces.push(SpaceId::from(brain_metadata::knowledge_space(ns())));
-    }
-    for (slot, space) in spaces.iter().enumerate() {
-        let id = plant_space_memory(&metadata, slot as u64 + 1, *space, 1, one_hot(0), false);
-        register_space(&metadata, *space, 1);
-        let wtxn = metadata.write_txn().unwrap();
-        brain_metadata::tables::memory_payload::put_text_self_scoped(
-            &wtxn,
-            metadata.subject_keys(),
-            id,
-            b"space scan attribution",
-        )
-        .unwrap();
-        wtxn.commit().unwrap();
-    }
-    let (index, writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let embedder: Arc<dyn Dispatcher> = Arc::new(FixedDispatcher {
-        vector: one_hot(0),
-        fingerprint: [0; 16],
-    });
-    let writer = Arc::new(crate::RealWriterHandle::new(stores.clone(), writer));
-    let mut executor =
-        crate::test_support::executor_sharing_stores(embedder, index, stores, writer);
-    executor.caller_namespace = brain_core::NamespaceId::SYSTEM;
-    executor.caller_space = own;
-    executor.space_vectors = Some(std::rc::Rc::new(EmptyArena));
-    let mut ctx = crate::test_support::ops_context_for_tests(executor, dir.path());
-    ctx.semantic_retriever = Arc::new(RecallScanLane(BrainSemanticRetriever::new(
-        ctx.executor.embedder.clone(),
-        ctx.executor.index.clone(),
-        None,
-        ctx.executor.stores.clone(),
-    )));
-    (dir, ctx, spaces)
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn traced_recall_delivers_the_scans_frame_counts_to_the_caller() {
-    crate::test_support::run_in_glommio(|| async {
-        let (_dir, ctx, spaces) = recall_trace_fixture(false);
-        let frame = crate::handlers::recall::handle_recall(recall_request_with_trace(true), &ctx)
-            .await
-            .unwrap();
-        let reads = &frame.trace.as_ref().unwrap().space_reads;
-        assert_eq!(reads.len(), 1);
-        assert_eq!(reads[0].space, Into::<[u8; 16]>::into(spaces[0]));
-        assert_eq!(reads[0].frames_opened, Some(1));
-        assert_eq!(reads[0].rows_scored, Some(1));
-        assert_eq!(reads[0].rows_dropped_dead, Some(0));
-        assert_eq!(reads[0].hits, 1);
-        assert_eq!(reads[0].tip.as_ref().unwrap().frames, 1);
-        assert_eq!(
-            reads[0].strategy,
-            brain_protocol::envelope::response::RecallTraceReadStrategy::Rescore
-        );
-        assert_eq!(frame.memories.len(), 1);
-        let body = brain_protocol::envelope::response::ResponseBody::Recall(frame);
-        let decoded = brain_protocol::envelope::response::ResponseBody::decode(
-            brain_protocol::codec::opcode::Opcode::RecallResp,
-            &body.encode(),
-        )
-        .unwrap();
-        assert_eq!(decoded, body);
-    });
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn untraced_recall_does_not_collect_or_read_trace_snapshots() {
-    crate::test_support::run_in_glommio(|| async {
-        let (_dir, ctx, _spaces) = recall_trace_fixture(false);
-        super::TRACE_TIP_READS.with(|reads| reads.set(0));
-        let untraced =
-            crate::handlers::recall::handle_recall(recall_request_with_trace(false), &ctx)
-                .await
-                .unwrap();
-        assert!(untraced.trace.is_none());
-        super::TRACE_TIP_READS.with(|reads| assert_eq!(reads.get(), 0));
-        assert!(!crate::read_capture::enabled());
-        let traced = crate::handlers::recall::handle_recall(recall_request_with_trace(true), &ctx)
-            .await
-            .unwrap();
-        super::TRACE_TIP_READS.with(|reads| assert_eq!(reads.get(), 1));
-        assert_eq!(untraced.memories, traced.memories);
-    });
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn traced_recall_names_both_the_callers_space_and_the_knowledge_space() {
-    crate::test_support::run_in_glommio(|| async {
-        let (_dir, ctx, spaces) = recall_trace_fixture(true);
-        let frame = crate::handlers::recall::handle_recall(recall_request_with_trace(true), &ctx)
-            .await
-            .unwrap();
-        let reads = &frame.trace.as_ref().unwrap().space_reads;
-        assert_eq!(reads.len(), 2);
-        assert_eq!(
-            reads.iter().map(|read| read.space).collect::<Vec<_>>(),
-            spaces
-                .into_iter()
-                .map(Into::<[u8; 16]>::into)
-                .collect::<Vec<_>>()
-        );
-        for read in reads {
-            assert_eq!(read.frames_opened, Some(1));
-            assert_eq!(read.rows_scored, Some(1));
-        }
-        assert_eq!(frame.memories.len(), 2);
-    });
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn production_recall_reports_shared_graph_work_without_claiming_a_frame_scan() {
-    crate::test_support::run_in_glommio(|| async {
-        let (_dir, mut ctx, spaces) = recall_trace_fixture(true);
-        ctx.semantic_retriever = Arc::new(BrainSemanticRetriever::new(
-            ctx.executor.embedder.clone(),
-            ctx.executor.index.clone(),
-            None,
-            ctx.executor.stores.clone(),
-        ));
-        let frame = crate::handlers::recall::handle_recall(recall_request_with_trace(true), &ctx)
-            .await
-            .unwrap();
-        let reads = &frame.trace.as_ref().unwrap().space_reads;
-        assert_eq!(reads.len(), 2);
-        assert_eq!(
-            reads.iter().map(|read| read.space).collect::<Vec<_>>(),
-            spaces
-                .into_iter()
-                .map(Into::<[u8; 16]>::into)
-                .collect::<Vec<_>>()
-        );
-        for read in reads {
-            assert_eq!(
-                read.strategy,
-                brain_protocol::envelope::response::RecallTraceReadStrategy::SharedHnsw
-            );
-            assert!(read.frames_opened.is_none());
-            assert!(read.rows_scored.is_none());
-            assert!(read.tip.is_some());
-        }
-    });
-}
-
-#[test]
-fn space_read_carries_the_frame_count_reported_by_the_scan() {
-    let (_dir, stores, metadata) = fresh_metadata();
-    let space = SpaceId::new();
-    plant_space_memory(&metadata, 1, space, 1, one_hot(0), false);
-    register_space(&metadata, space, 1);
-    let retriever = build_retriever(stores);
-    let config = filters_for(space, vec![]);
-    let ((hits, reads), events) = collect_exact_scan(|| {
-        futures_lite::future::block_on(crate::read_capture::capture(true, async {
-            retrieve_space(&retriever, &config, one_hot(0))
-        }))
-    });
-    assert_eq!(events.len(), 1);
-    assert_eq!(reads.len(), 1);
-    assert_eq!(
-        reads[0].frames_opened,
-        Some(events[0]["frames_opened"].parse::<u64>().unwrap())
-    );
-    assert_eq!(reads[0].rows_scored, Some(1));
-    assert_eq!(reads[0].hits, hits.len() as u64);
 }

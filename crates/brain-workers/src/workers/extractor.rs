@@ -3164,13 +3164,12 @@ async fn drain_batch_in_store(
     // relation vocabulary instead of coining a near-duplicate (the embedding
     // recalls the neighborhood; the LLM picks the exact synonym / converse).
     // Best-effort: computed only when an embedder is wired and an LLM tier
-    // will consume it; any embed/scan hiccup degrades a memory to an empty
-    // block rather than failing extraction.
+    // will consume it. Credential admission backpressure defers the batch.
     let candidate_predicates_started = std::time::Instant::now();
     let mut candidate_predicate_map: Option<HashMap<MemoryId, String>> =
         match worker.embed_deps.as_ref() {
             Some(_) if llm_exts_count(&extractors) > 0 => {
-                let Some(predicates) = ctx
+                let Some(Ok(predicates)) = ctx
                     .until_shutdown(build_candidate_predicate_map_in_store(
                         store,
                         ctx,
@@ -3307,8 +3306,11 @@ async fn drain_batch_in_store(
         // `mem_namespaces` is positional against `live`: both were built from
         // the one registry resolution above, so the name the apply attributes
         // a memory to is the same name its LLM tier was billed under.
-        for (((idx, memory_id, _), outcome), namespace) in
-            live.into_iter().zip(outcomes).zip(mem_namespaces.iter())
+        for ((((idx, memory_id, _), outcome), namespace), memory) in live
+            .into_iter()
+            .zip(outcomes)
+            .zip(&mem_namespaces)
+            .zip(&live_mems)
         {
             if outcome.classifier_deferred {
                 decisions[idx] = StageDecision::ClassifierDeferred;
@@ -3318,37 +3320,44 @@ async fn drain_batch_in_store(
                 decisions[idx] = StageDecision::Deferred;
                 continue;
             }
-            let decision =
-                match apply_outcome_in_store(worker, ctx, store, memory_id, namespace, &outcome)
-                    .await
-                {
-                    Ok(applied) => StageDecision::Applied {
-                        counts: applied.counts,
-                        status_byte: applied.status_byte,
-                        retry_pending: applied.retry_pending,
-                        reason: applied.reason,
-                    },
-                    Err(ApplyError::Deferred) => StageDecision::Deferred,
-                    Err(e) => {
-                        // A per-item data-shape problem is handled inside
-                        // `apply_outcome`; a returned Err is an infra failure that
-                        // is either deterministic and terminal immediately or
-                        // transient with bounded retries and widening backoff.
-                        // Retry attempts write no audit row so the idempotency gate
-                        // does not mistake an incomplete apply for grounding.
-                        let deterministic = apply_failure_is_deterministic(&e);
-                        warn!(
-                            memory_id = ?memory_id,
-                            error = %e,
-                            deterministic,
-                            "extractor apply failed; classifying for bounded retry",
-                        );
-                        StageDecision::AppliedFailed {
-                            reason: format!("extractor apply failed: {e}"),
-                            deterministic,
-                        }
+            let decision = match apply_outcome_in_store(
+                worker,
+                ctx,
+                store,
+                memory_id,
+                namespace,
+                memory.space,
+                &outcome,
+            )
+            .await
+            {
+                Ok(applied) => StageDecision::Applied {
+                    counts: applied.counts,
+                    status_byte: applied.status_byte,
+                    retry_pending: applied.retry_pending,
+                    reason: applied.reason,
+                },
+                Err(ApplyError::Deferred) => StageDecision::Deferred,
+                Err(e) => {
+                    // A per-item data-shape problem is handled inside
+                    // `apply_outcome`; a returned Err is an infra failure that
+                    // is either deterministic and terminal immediately or
+                    // transient with bounded retries and widening backoff.
+                    // Retry attempts write no audit row so the idempotency gate
+                    // does not mistake an incomplete apply for grounding.
+                    let deterministic = apply_failure_is_deterministic(&e);
+                    warn!(
+                        memory_id = ?memory_id,
+                        error = %e,
+                        deterministic,
+                        "extractor apply failed; classifying for bounded retry",
+                    );
+                    StageDecision::AppliedFailed {
+                        reason: format!("extractor apply failed: {e}"),
+                        deterministic,
                     }
-                };
+                }
+            };
             decisions[idx] = decision;
         }
         crate::derivation_probe::record(
@@ -3802,7 +3811,9 @@ fn memory_scope_and_session(
 /// record — like decayed salience, the kind is re-derivable by re-running
 /// extraction, so it is not a WAL-durable acknowledged mutation — and IN PLACE,
 /// so the `MemoryId` slot-version is unchanged and no HNSW touch is needed (kind
-/// isn't indexed). No-op guarded: writes only when the kind actually changes.
+/// isn't in the vector index). The space's stats index moves the slot between
+/// its kind bitmaps in the same transaction, and a stats refusal leaves the
+/// row unchanged. No-op guarded: writes only when the kind actually changes.
 ///
 /// Durability note: unlike decay (which re-runs every cycle and self-heals a
 /// missed write), this runs once after extraction. A crash in the window between
@@ -3811,6 +3822,7 @@ fn memory_scope_and_session(
 /// derived classification (kind drives decay half-life and display, not answer
 /// correctness).
 fn writeback_memory_kind(store: &MetadataStore, memory_id: MemoryId) {
+    use brain_metadata::space_stats::{record_transition, StatsBudget, StatsImage};
     use brain_metadata::tables::memory::MEMORIES_TABLE;
     use brain_metadata::tables::statement::{STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE};
 
@@ -3860,7 +3872,7 @@ fn writeback_memory_kind(store: &MetadataStore, memory_id: MemoryId) {
     let Ok(wtxn) = metadata.write_txn() else {
         return;
     };
-    {
+    let (before, after) = {
         let Ok(mut table) = wtxn.open_table(MEMORIES_TABLE) else {
             return;
         };
@@ -3870,10 +3882,25 @@ fn writeback_memory_kind(store: &MetadataStore, memory_id: MemoryId) {
         if meta.kind().ok() == Some(new_kind) {
             return;
         }
+        let before = StatsImage::of(&meta);
         meta.kind = new_kind as u8;
+        let after = StatsImage::of(&meta);
         if table.insert(&mid, meta).is_err() {
             return;
         }
+        (before, after)
+    };
+    // The space's kind bitmaps move with the row, in its transaction; a
+    // refusal leaves both as they were.
+    if let Err(error) = record_transition(&wtxn, &StatsBudget::PER_SPACE, Some(before), Some(after))
+    {
+        tracing::warn!(
+            target: "brain_workers::extractor",
+            namespace = scope.namespace_id,
+            error = %error,
+            "memory kind writeback refused by the space stats index",
+        );
+        return;
     }
     let _ = wtxn.commit();
 }
@@ -5385,18 +5412,36 @@ async fn apply_outcome_in_store(
     store: &MetadataStore,
     memory_id: MemoryId,
     namespace: &str,
+    space: SpaceId,
     outcome: &PipelineOutcome,
 ) -> Result<ApplyOutcome, ApplyError> {
     // One clock for every pass, so a plan pass and its apply pass write
     // byte-identical timestamps.
     let now = now_unix_nanos();
+    let tenant_embed_deps = if let Some(deps) = worker.embed_deps.as_ref() {
+        let embedder = brain_ops::handlers::embed_credential::embedder_for(
+            &ctx.ops,
+            namespace,
+            space.into(),
+            brain_ops::handlers::embed_credential::EmbedUse::Read,
+        )
+        .await
+        .map_err(|_| ApplyError::Deferred)?;
+        Some(EmbeddingDeps {
+            hnsw: deps.hnsw.clone(),
+            embedder,
+            embed_threshold: deps.embed_threshold,
+        })
+    } else {
+        None
+    };
     let apply = MemoryApply {
         worker,
-        ctx,
         store,
         memory_id,
         namespace,
         outcome,
+        tenant_embed_deps: tenant_embed_deps.as_ref(),
         now,
     };
     let db_guard = store;
@@ -5699,7 +5744,6 @@ fn memory_mention_subject(
 #[derive(Clone, Copy)]
 struct MemoryApply<'a> {
     worker: &'a ExtractorWorker,
-    ctx: &'a WorkerContext,
     store: &'a MetadataStore,
     memory_id: MemoryId,
     /// The memory's owning tenant, as the shard registry names it. Scopes the
@@ -5707,6 +5751,7 @@ struct MemoryApply<'a> {
     /// every audit row and cost-ledger entry of this pass is billed to.
     namespace: &'a str,
     outcome: &'a PipelineOutcome,
+    tenant_embed_deps: Option<&'a EmbeddingDeps>,
     now: u64,
 }
 
@@ -5717,11 +5762,11 @@ fn run_apply_body(
 ) -> Result<(redb::WriteTransaction, ApplyBody), ApplyError> {
     let MemoryApply {
         worker,
-        ctx,
         store,
         memory_id,
         namespace,
         outcome,
+        tenant_embed_deps,
         now,
     } = apply;
     let mut counts = ExtractorItemCounts::zero();
@@ -5944,25 +5989,10 @@ fn run_apply_body(
             .map(|anchor_nanos| anchor_nanos / NANOS_PER_DAY)
     };
 
-    // Every embed this apply takes — the resolver's per-entity probes, a
-    // newly interned predicate's phrase, a newly interned relation type's
-    // phrase — runs on the credential the source memory's own namespace
-    // registered, at the narrowest scope holding one. A namespace with none
-    // embeds on the operator's key.
-    let tenant_embed_deps = worker.embed_deps.as_ref().map(|d| EmbeddingDeps {
-        hnsw: d.hnsw.clone(),
-        embedder: brain_ops::handlers::embed_credential::embedder_for(
-            &ctx.ops,
-            mem_ns,
-            source_scope.space_id_bytes,
-        )
-        .into_owned(),
-        embed_threshold: d.embed_threshold,
-    });
     // Pass 1 — entity mentions, in source order. Resolving early gives
     // statements + relations a populated `entity_map` to look up
     // surface forms against.
-    let embed_deps = tenant_embed_deps.as_ref();
+    let embed_deps = tenant_embed_deps;
     // De-duplicate entity mentions by normalized surface BEFORE
     // resolving. Multiple tiers routinely emit the same surface — the
     // pattern tier's untyped capitalized-phrase guess and the
@@ -7693,27 +7723,26 @@ fn select_candidate_predicates(
 /// names the LLM should reuse. (A future extractor that emits namespaced
 /// predicates would union its caller namespace here.)
 ///
-/// Best-effort throughout — a candidate-scan error yields no blocks and a
-/// per-memory embed failure simply omits that memory, so extraction proceeds
-/// with an empty `{CANDIDATE_PREDICATES}` rather than failing.
+/// Credential admission backpressure defers the batch. A candidate-scan
+/// failure yields no blocks, and a provider failure omits that memory's block.
 async fn build_candidate_predicate_map_in_store(
     store: &MetadataStore,
     ctx: &WorkerContext,
     mems: &[CoreMemory],
     mem_namespaces: &[String],
-) -> HashMap<MemoryId, String> {
+) -> Result<HashMap<MemoryId, String>, brain_ops::OpError> {
     let mut out = HashMap::new();
     // The candidate list is owned, so release the read snapshot before the
     // per-memory embedding loop.
     let candidates = {
         let Ok(rtxn) = store.read_txn() else {
-            return out;
+            return Ok(out);
         };
         match brain_metadata::schema::predicate::predicate_consolidation_candidates_rtxn(
             &rtxn, "brain",
         ) {
             Ok(c) if !c.is_empty() => c,
-            _ => return out,
+            _ => return Ok(out),
         }
     };
     // `mem_namespaces` is positional against `mems`; zip rather than index so
@@ -7728,8 +7757,13 @@ async fn build_candidate_predicate_map_in_store(
         }
         // Each memory's candidate recall is billed to the namespace that owns
         // that memory, so one batch spanning tenants bills each its own share.
-        let embedder =
-            brain_ops::handlers::embed_credential::embedder_for(&ctx.ops, ns, m.space.into());
+        let embedder = brain_ops::handlers::embed_credential::embedder_for(
+            &ctx.ops,
+            ns,
+            m.space.into(),
+            brain_ops::handlers::embed_credential::EmbedUse::Read,
+        )
+        .await?;
         let Ok(query) = brain_ops::embedding::embed_reactor_safe(&embedder, text).await else {
             continue;
         };
@@ -7745,7 +7779,7 @@ async fn build_candidate_predicate_map_in_store(
         }
         out.insert(m.id, block);
     }
-    out
+    Ok(out)
 }
 
 /// Render each DISTINCT memory namespace's declared-vocabulary prompt block
@@ -9454,6 +9488,101 @@ mod tests {
     use std::rc::Rc;
     use std::time::Duration;
 
+    /// The kind writeback moves the memory's slot from its old kind bitmap to
+    /// its new one in the row's own transaction, so the space's stats equal a
+    /// recount of its rows afterwards.
+    #[test]
+    fn kind_writeback_moves_the_slot_between_kind_bitmaps() {
+        use brain_metadata::space_stats::{
+            reconcile_space_stats, record_transition, RedbSpaceStats, SpaceStatsHeader,
+            StatsAnswer, StatsBudget, StatsDimension, StatsImage, StatsProvider, StatsReconcile,
+            SPACE_STATS_TABLE,
+        };
+        use brain_metadata::tables::memory::{
+            memory_scope_index_put, MemoryMetadata, MEMORIES_TABLE,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = brain_metadata::MetadataDb::open(dir.path().join("m.redb")).unwrap();
+        let scope = brain_metadata::RowScope::from_bytes(3, [5; 16]);
+        let id = brain_core::MemoryId::pack(3, 11, 1);
+        let row = MemoryMetadata::new_active(
+            id,
+            brain_core::NamespaceId::from(3),
+            brain_core::SpaceId::from([5; 16]),
+            brain_core::SessionId(4),
+            id.slot(),
+            id.version(),
+            None,
+            brain_core::TrustTier::Observed,
+            brain_core::MemoryKind::Episodic,
+            [0u8; 16],
+            0.5,
+            5,
+            1_000,
+        );
+        {
+            let wtxn = db.write_txn().unwrap();
+            wtxn.open_table(MEMORIES_TABLE)
+                .unwrap()
+                .insert(&id.to_be_bytes(), &row)
+                .unwrap();
+            memory_scope_index_put(&wtxn, 3, [5; 16], id.to_be_bytes()).unwrap();
+            let key = (scope.namespace_id, scope.space_id_bytes, 0xff, 0, 0);
+            let ready = SpaceStatsHeader::ready(Default::default());
+            wtxn.open_table(SPACE_STATS_TABLE)
+                .unwrap()
+                .insert(key, ready.encode_for(&key).as_slice())
+                .unwrap();
+            record_transition(
+                &wtxn,
+                &StatsBudget::PER_SPACE,
+                None,
+                Some(StatsImage::of(&row)),
+            )
+            .unwrap();
+            wtxn.commit().unwrap();
+        }
+        let store: super::MetadataStore = std::sync::Arc::new(db);
+
+        let kind_members = |kind: u8| {
+            let rtxn = store.read_txn().unwrap();
+            RedbSpaceStats::new(&rtxn, scope)
+                .cardinality(StatsDimension::Kind(kind))
+                .unwrap()
+        };
+        let kind_slots = |kind: u8| {
+            let rtxn = store.read_txn().unwrap();
+            RedbSpaceStats::new(&rtxn, scope)
+                .members(StatsDimension::Kind(kind))
+                .unwrap()
+        };
+        let slot = [id.slot()].into_iter().collect();
+        assert_eq!(kind_slots(0), StatsAnswer::Exact(slot));
+
+        // With no Event statements naming the memory as evidence, writeback
+        // reclassifies it from Episodic to Semantic.
+        super::writeback_memory_kind(&store, id);
+
+        assert_eq!(kind_slots(0), StatsAnswer::Exact(Default::default()));
+        assert_eq!(
+            kind_slots(1),
+            StatsAnswer::Exact([id.slot()].into_iter().collect())
+        );
+        assert_eq!(kind_members(0), StatsAnswer::Exact(0));
+        assert_eq!(kind_members(1), StatsAnswer::Exact(1));
+        let wtxn = store.write_txn().unwrap();
+        let memories = wtxn.open_table(MEMORIES_TABLE).unwrap();
+        let stored = memories.get(id.to_be_bytes()).unwrap().unwrap().value();
+        assert_eq!(stored.kind().unwrap(), brain_core::MemoryKind::Semantic);
+        drop(memories);
+        assert_eq!(
+            reconcile_space_stats(&wtxn, &StatsBudget::PER_SPACE, scope).unwrap(),
+            StatsReconcile::Exact,
+            "kind writeback keeps the stats bank ready"
+        );
+        wtxn.abort().unwrap();
+    }
+
     /// The fail-open audit, extractor.
     ///
     /// `load_memory_text` read the bytes with `String::from_utf8_lossy` and
@@ -9746,6 +9875,15 @@ mod tests {
 
     #[test]
     fn candidate_predicates_bill_each_memory_to_its_own_namespace() {
+        candidate_predicate_credentials(false);
+    }
+
+    #[test]
+    fn credential_overload_defers_candidate_predicates() {
+        candidate_predicate_credentials(true);
+    }
+
+    fn candidate_predicate_credentials(overload_first: bool) {
         use brain_embed::{Dispatcher, VECTOR_DIM};
         use std::sync::atomic::AtomicBool;
 
@@ -9786,6 +9924,7 @@ mod tests {
         /// Serves one tagged embedder to exactly one namespace, and records
         /// every scope it was asked about.
         struct TenantEmbedderDouble {
+            busy: AtomicBool,
             serves: String,
             embedder: Arc<dyn Dispatcher>,
             asked: std::sync::Mutex<Vec<(String, [u8; 16])>>,
@@ -9807,6 +9946,11 @@ mod tests {
                 Option<Arc<dyn Dispatcher>>,
                 brain_ops::embed_credential::TenantEmbedderResolutionError,
             > {
+                if self.busy.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(brain_ops::embed_credential::TenantEmbedderResolutionError::CredentialLookup(
+                        brain_metadata::llm_credential::LlmCredentialError::StoresBusy,
+                    ));
+                }
                 self.asked
                     .lock()
                     .expect("asked log")
@@ -9815,11 +9959,12 @@ mod tests {
             }
         }
 
-        brain_ops::test_support::run_in_glommio(|| async {
+        brain_ops::test_support::run_in_glommio(move || async move {
             let dir = tempfile::tempdir().unwrap();
             let operator_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let tenant_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let resolver = Arc::new(TenantEmbedderDouble {
+                busy: AtomicBool::new(overload_first),
                 serves: "acme".to_string(),
                 embedder: Arc::new(CountingEmbedder {
                     calls: tenant_calls.clone(),
@@ -9862,6 +10007,20 @@ mod tests {
 
             let mems = vec![make_mem(1, "acme memory"), make_mem(2, "globex memory")];
             let mem_namespaces = vec!["acme".to_string(), "globex".to_string()];
+            if overload_first {
+                let blocked =
+                    build_candidate_predicate_map_in_store(&metadata, &ctx, &mems, &mem_namespaces)
+                        .await;
+                assert!(
+                    matches!(blocked, Err(brain_ops::OpError::Overloaded(_))),
+                    "credential overload must defer candidate predicate extraction"
+                );
+                assert_eq!(operator_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+                assert_eq!(tenant_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+                resolver
+                    .busy
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            }
             let map = build_candidate_predicate_map(&ctx, &mems, &mem_namespaces).await;
             assert_eq!(map.len(), 2);
 
@@ -10052,7 +10211,16 @@ mod tests {
         .pop()
         .flatten()
         .expect("memory's owning namespace must carry a registry row");
-        apply_outcome_in_store(worker, ctx, &store, memory_id, &namespace, outcome).await
+        apply_outcome_in_store(
+            worker,
+            ctx,
+            &store,
+            memory_id,
+            &namespace,
+            row_facts[&memory_id].space,
+            outcome,
+        )
+        .await
     }
 
     async fn build_candidate_predicate_map(
@@ -10060,7 +10228,9 @@ mod tests {
         mems: &[CoreMemory],
         mem_namespaces: &[String],
     ) -> HashMap<MemoryId, String> {
-        build_candidate_predicate_map_in_store(&wrapper_store(ctx), ctx, mems, mem_namespaces).await
+        build_candidate_predicate_map_in_store(&wrapper_store(ctx), ctx, mems, mem_namespaces)
+            .await
+            .expect("candidate predicates admitted")
     }
 
     // ----- Predicate consolidation selection (pure logic). -----
@@ -17590,6 +17760,47 @@ define kind audit_entry {
                 .iter()
                 .all(|(_, abandoned, entities)| abandoned.is_none() && *entities == 2));
             assert_eq!(env.runs.load(Ordering::SeqCst), 3);
+        }
+
+        #[test]
+        fn exact_space_derivation_never_generates_hype() {
+            let mut env = setup(brain_core::ExtractorKind::Pattern, None);
+            let store = env
+                .ctx
+                .ops
+                .executor
+                .stores
+                .get(target().namespace())
+                .unwrap();
+            let aids = store.aids().expect("the owning namespace has an aid cache");
+            let cache_dir = tempfile::tempdir().unwrap();
+            let client = Arc::new(super::InterruptibleHypeClient::default());
+            let (dispatcher, _rx) =
+                brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
+            env.worker = env.worker.with_hype(super::test_hype(
+                &env.ctx,
+                cache_dir.path(),
+                client.clone(),
+                dispatcher,
+            ));
+            let port = FakePort::new(
+                env.running.clone(),
+                vec![(target(), vec![input(1), input(2), input(3)])],
+            );
+            env.worker = env.worker.with_space_derivation(port.clone());
+            let drained = glommio::LocalExecutor::default()
+                .run(async { env.worker.run_cycle(&env.ctx).await.unwrap() });
+            assert_eq!(drained, 3, "all three exact-space memories were derived");
+            assert_eq!(port.commits().len(), 3);
+            assert_eq!(
+                client.calls.load(Ordering::Relaxed),
+                0,
+                "the HyPE provider was asked for an exact-space memory",
+            );
+            let rtxn = aids.read_txn().unwrap();
+            for slot in 1..=3 {
+                assert!(!brain_metadata::hype_has_vectors(&rtxn, input(slot).memory_id()).unwrap());
+            }
         }
 
         /// What a tier saw of the space's vocabulary for one memory: its

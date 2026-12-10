@@ -479,7 +479,10 @@ impl AmbiguityResolverWorker {
             &ctx.ops,
             &source_namespace,
             source_space,
-        );
+            brain_ops::handlers::embed_credential::EmbedUse::Read,
+        )
+        .await
+        .map_err(|e| format!("embedder failed: {e}"))?;
         let vector = brain_ops::embedding::embed_reactor_safe(&embedder, &source_name)
             .await
             .map_err(|e| format!("embedder failed: {e}"))?;

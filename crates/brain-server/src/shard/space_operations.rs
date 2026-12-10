@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::machine::StatsScanExecutor;
 use brain_core::{NamespaceId, RequestId, SessionId, SpaceId, TrustTier};
 use brain_metadata::tables::memory::MemorySubject;
 use brain_ops::handlers::txn::TxnAuthority;
@@ -53,6 +54,7 @@ mod registry;
 mod retire;
 mod schema;
 mod session;
+mod stats_rebuild;
 #[cfg(test)]
 mod tests;
 mod transaction;
@@ -85,7 +87,6 @@ use registry::{
     SpaceRegistry, SpaceWorkHints,
 };
 use retire::RetireJob;
-pub use schema::serves_space_schema;
 #[cfg(test)]
 use transaction::transaction_authority;
 pub use usage::usage_batch_of_record;
@@ -103,6 +104,7 @@ pub enum TransactionReaderPurpose {
 pub struct SpaceOperations {
     stores: NamespaceStores,
     registry: Arc<SpaceRegistry<LaneJob>>,
+    stats: Arc<stats_rebuild::StatsRebuildSlots>,
     wal: Arc<ChannelWalSink>,
     watermark: RedbCommittedWatermark,
     lexical: LexicalUpdates,
@@ -151,12 +153,13 @@ impl SpaceOperations {
         watermark: RedbCommittedWatermark,
     ) -> Result<Self, OpError> {
         let machine = brain_core::bounds::active();
-        Self::with_bounds(
+        Self::build(
             stores,
             custody,
             wal,
             watermark,
             RegistryBounds::for_shard(machine, machine.requests_per_shard),
+            None,
             None,
         )
     }
@@ -171,16 +174,45 @@ impl SpaceOperations {
         watermark: RedbCommittedWatermark,
         bounds: RegistryBounds,
         reconciled: Option<ReconciledSpaceWal>,
+        stats_scans: Arc<StatsScanExecutor>,
+    ) -> Result<Self, OpError> {
+        Self::build(
+            stores,
+            custody,
+            wal,
+            watermark,
+            bounds,
+            reconciled,
+            Some(stats_scans),
+        )
+    }
+
+    fn build(
+        stores: NamespaceStores,
+        custody: Option<Arc<KeystoreKeySources>>,
+        wal: Arc<ChannelWalSink>,
+        watermark: RedbCommittedWatermark,
+        bounds: RegistryBounds,
+        reconciled: Option<ReconciledSpaceWal>,
+        stats_scans: Option<Arc<StatsScanExecutor>>,
     ) -> Result<Self, OpError> {
         let source = SlotSource::new(stores.clone(), watermark.clone());
         let source = match reconciled {
             Some(proof) => source.with_reconciled_wal(proof),
             None => source,
         };
-        let registry = SpaceRegistry::new(source, CustodyCache::new(custody), bounds)?;
+        let hooks = Arc::new(stats_rebuild::StatsRebuildSlots::new(bounds.max_resident()));
+        hooks.set_executor(stats_scans);
+        let registry = SpaceRegistry::new(
+            source,
+            CustodyCache::new(custody),
+            bounds,
+            Arc::new(stats_rebuild::StatsGenerationHooks::new(hooks.clone())),
+        )?;
         Ok(Self {
             stores,
             registry: Arc::new(registry),
+            stats: hooks,
             wal,
             watermark,
             lexical: LexicalUpdates::default(),
@@ -335,7 +367,7 @@ impl SpaceOperations {
     }
 
     /// Validate the transaction's caller and scope without acquiring its space.
-    pub async fn transaction_request_scope(
+    async fn transaction_request_scope(
         self: &Arc<Self>,
         caller: RequestCaller,
         txn_id: [u8; 16],
@@ -394,9 +426,10 @@ impl SpaceOperations {
         retire::delete_space(self, caller, request).await
     }
 
-    /// Close the registry after dispatch admission drains: finish every
-    /// write its lanes hold, log its summary and close every generation.
+    /// After dispatch drains, stop stats scans, finish admitted lane jobs
+    /// and close each resident generation.
     pub async fn close(self: Arc<Self>) {
+        self.stats.stop().await;
         self.registry.close().await;
     }
 
@@ -404,22 +437,6 @@ impl SpaceOperations {
     /// `/metrics` scrape.
     pub fn registry_sample(&self) -> RegistrySample {
         self.registry.sample()
-    }
-
-    /// Refuse a request whose namespace-store effect would leave the exact
-    /// generation untouched while reporting success.
-    #[must_use]
-    pub fn refuse_exact_space_operation(operation: &'static str) -> OpError {
-        OpError::InvalidRequest(format!("{operation} is not supported on an exact space"))
-    }
-
-    /// Refuse a graph edit no exact generation records. A space's graph is
-    /// written by extraction, ENTITY_CREATE and RELATION_CREATE only.
-    #[must_use]
-    pub fn refuse_graph_operation(operation: &'static str) -> OpError {
-        OpError::InvalidRequest(format!(
-            "{operation} is not supported on an exact space: its graph is written by extraction, ENTITY_CREATE and RELATION_CREATE"
-        ))
     }
 
     fn namespace_name(&self, namespace: NamespaceId) -> Result<String, OpError> {
@@ -466,6 +483,7 @@ impl SpaceOperations {
         key: SlotKey,
         deadline: Option<Instant>,
     ) -> Result<Arc<PublishedRead>, OpError> {
+        self.stats.bind(self);
         self.registry
             .published(key, self.wait_until(deadline))
             .await
@@ -518,19 +536,25 @@ impl SpaceOperations {
         class: JobClass,
         deadline: Option<Instant>,
     ) -> Result<LaneWait<LaneJob>, OpError> {
+        self.stats.bind(self);
         let operations = Arc::clone(self);
-        let run = move |slot: Arc<Slot<LaneJob>>, job: LaneJob| {
-            let operations = Arc::clone(&operations);
-            async move {
-                match job {
-                    LaneJob::Write(write) => operations.run_write(key, slot, write).await,
-                    LaneJob::Retire(retire) => operations.run_retire(key, slot, retire).await,
-                }
-            }
-        };
         self.registry
-            .submit(key, job, class, self.wait_until(deadline), run)
+            .submit(
+                key,
+                job,
+                class,
+                self.wait_until(deadline),
+                move |slot, job| Arc::clone(&operations).run_lane_job(key, slot, job),
+            )
             .await
+    }
+
+    async fn run_lane_job(self: Arc<Self>, key: SlotKey, slot: Arc<Slot<LaneJob>>, job: LaneJob) {
+        match job {
+            LaneJob::Write(write) => self.run_write(key, slot, write).await,
+            LaneJob::Retire(retire) => self.run_retire(key, slot, retire).await,
+            LaneJob::Stats(step) => step.run(slot).await,
+        }
     }
 
     /// The space an authenticated caller addresses: its namespace by name and
@@ -581,6 +605,7 @@ impl SpaceOperations {
             Effect::Applied { lsn, lexical } => {
                 self.watermark.commit(lsn.raw(), lsn.raw());
                 slot.advance(|current| current.advanced(lsn));
+                self.stats.changed(identity);
                 self.lexical.publish_all(lexical, None).await;
             }
             Effect::Faulted { fault, applied } => {
@@ -671,13 +696,13 @@ impl SpaceOperations {
     }
 }
 
-/// Every job a space's lane serialises: a staged write, or the SPACE_DELETE
-/// that retires the space's generation. Jobs travel by value: a job is no
-/// larger than the write it carries, and no lane job is allocated.
+/// A foreground write, generation retirement, or stats continuation.
+/// The lane serialises these jobs for one resident generation.
 #[allow(clippy::large_enum_variant)]
 pub enum LaneJob {
     Write(SlotWrite),
     Retire(RetireJob),
+    Stats(stats_rebuild::StatsStep),
 }
 
 impl LaneWork for LaneJob {
@@ -685,6 +710,7 @@ impl LaneWork for LaneJob {
         match self {
             Self::Write(write) => write.refuse(refusal),
             Self::Retire(retire) => retire.refuse(refusal),
+            Self::Stats(step) => step.refuse(refusal),
         }
     }
 }

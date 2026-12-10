@@ -17,12 +17,16 @@ use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
 use brain_protocol::envelope::request::RequestBody;
-use brain_protocol::envelope::response::ResponseBody;
+use brain_protocol::envelope::response::{GetCapabilitiesRequest, ResponseBody};
 use brain_protocol::Frame;
 use brain_protocol::{
-    ActAs, EncodeRequest, ErrorCodeWire, ErrorResponse, QueryExplainRequest, QueryRequest,
-    QueryTraceRequest, RecallRequest, RetrieverSelectionWire, RetrieverWire, SpaceCreateRequest,
-    SpaceListRequest, WaitMode,
+    ActAs, AdminListMergeProposalsRequest, EncodeRequest, EncodeVectorDirectRequest,
+    EntityCreateRequest, EntityGetRequest, ErrorCodeWire, ErrorResponse, EvidenceRefWire,
+    MemoryKindWire, ObservationInput, PlanBudget, PlanRequest, PlanState, QueryExplainRequest,
+    QueryRequest, QueryTraceRequest, ReasonRequest, RecallRequest, RelationCreateRequest,
+    RelationListFromRequest, RelationSupersedeRequest, RetrieverSelectionWire, RetrieverWire,
+    SchemaGetRequest, SessionListRequest, SpaceCreateRequest, SpaceListRequest, SubscribeRequest,
+    SubscriptionFilter, TxnBeginRequest, UnsubscribeRequest, WaitMode,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -32,9 +36,7 @@ use brain_server::config;
 mod support_derived;
 mod support_harness;
 
-use support_harness::{
-    start, start_with_real_keystore, start_with_real_keystore_drain_disabled, Server,
-};
+use support_harness::{start_with_real_keystore, start_with_real_keystore_drain_disabled, Server};
 
 const FLAG_EOS: u8 = 1 << 7;
 
@@ -69,7 +71,7 @@ async fn send_frame(client: &mut TcpStream, frame: Frame) {
     client.flush().await.expect("flush");
 }
 
-async fn complete_handshake(client: &mut TcpStream, token: &[u8]) {
+async fn exchange_hello(client: &mut TcpStream) {
     let hello = HelloPayload {
         client_id: "query-tester".into(),
         supported_versions: vec![brain_protocol::VERSION],
@@ -92,7 +94,14 @@ async fn complete_handshake(client: &mut TcpStream, token: &[u8]) {
     .await;
     let welcome = read_one_frame(client).await;
     assert_eq!(welcome.header.opcode_u16(), Opcode::Welcome.as_u16());
+}
 
+async fn complete_handshake(client: &mut TcpStream, token: &[u8]) {
+    exchange_hello(client).await;
+    authenticate(client, token).await;
+}
+
+async fn authenticate(client: &mut TcpStream, token: &[u8]) {
     let auth = AuthPayload {
         method: AuthMethod::Token,
         credentials: AuthCredentials::Token(token.to_vec()),
@@ -694,38 +703,505 @@ async fn query_explain_enforces_effective_scope() {
     server.stop().await;
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn query_trace_returns_execution_block() {
-    let server = start(1).await;
-    let mut client = TcpStream::connect(server.data_plane_addr)
-        .await
-        .expect("connect");
-    complete_handshake(&mut client, &server.token).await;
+fn refusal_reason() -> RequestBody {
+    RequestBody::Reason(ReasonRequest {
+        observation: ObservationInput::ByText("deployment failed".into()),
+        depth: 1,
+        confidence_threshold: 0.5,
+        session_filter: None,
+        max_inferences: 5,
+        budget_wall_time_ms: 1_000,
+        request_id: Some(sample_request_id()),
+        txn_id: None,
+        trace: false,
+        act_as: None,
+    })
+}
 
+async fn assert_refusal_codes(
+    client: &mut TcpStream,
+    requests: impl IntoIterator<Item = RequestBody>,
+    code: u16,
+) {
+    for (stream_id, request) in (3..).step_by(2).zip(requests) {
+        let request_opcode = request.opcode();
+        let (opcode, body) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            round_trip(client, stream_id, request),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{request_opcode:?}: response deadline exceeded"));
+        assert_eq!(
+            opcode,
+            Opcode::Error.as_u16(),
+            "{request_opcode:?}: {body:?}"
+        );
+        let ResponseBody::Error(error) = body else {
+            panic!("{request_opcode:?}: expected ERROR, got {body:?}");
+        };
+        assert_eq!(error.code, code, "{request_opcode:?}: {error:?}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn space_refusal_missing_space_families() {
+    let data = tempfile::tempdir().expect("test data directory");
+    prepare_namespace(data.path());
+    let server = start_with_real_keystore(data.path()).await;
+    let nil = SpaceId::NIL.0.into_bytes();
+    let token =
+        server.mint_with_may_act("test", nil, bits::FULL | bits::ACT_AS, vec!["test".into()]);
+    let mut client = connect(&server, &token).await;
     let (opcode, body) = round_trip(
         &mut client,
         1,
-        RequestBody::QueryTrace(QueryTraceRequest {
-            query: text_only_query("budget pushback"),
-            act_as: None,
+        RequestBody::SpaceList(SpaceListRequest {
+            limit: 1,
+            act_as: Some(ActAs {
+                namespace: "test".into(),
+                space: "refusal-fixture".into(),
+                subject: String::new(),
+                grant: bits::RECALL,
+            }),
         }),
     )
     .await;
-    assert_eq!(opcode, Opcode::QueryTraceResp.as_u16());
-    match body {
-        ResponseBody::QueryTrace(r) => {
-            assert!(r.trace_text.contains("PLAN:"));
-            assert!(
-                r.trace_text.contains("EXECUTION:"),
-                "trace text should contain EXECUTION block — got: {}",
-                r.trace_text,
-            );
-            assert!(r.trace_text.contains("TOTAL LATENCY"));
-            assert!(r.total_latency_ms >= 0.0);
-        }
-        other => panic!("expected QueryTraceResp, got {other:?}"),
-    }
+    assert_eq!(opcode, Opcode::SpaceListResp.as_u16(), "{body:?}");
 
+    let stores = data.path().join("0").join(brain_storage::NS_DIR);
+    let snapshot = || match stores
+        .try_exists()
+        .expect("check namespace store directory")
+    {
+        true => file_contents(&stores),
+        false => Default::default(),
+    };
+    let before = snapshot();
+
+    let requests = [
+        RequestBody::Encode(EncodeRequest {
+            text: "rejected record".into(),
+            session_id: 0,
+            request_id: sample_request_id(),
+            txn_id: None,
+            occurred_at_unix_nanos: None,
+            act_as: None,
+            wait: WaitMode::Ack,
+            allow_duplicates: false,
+        }),
+        RequestBody::EntityGet(EntityGetRequest {
+            entity_id: sample_request_id(),
+            act_as: None,
+        }),
+        RequestBody::SchemaGet(SchemaGetRequest {
+            namespace: "test".into(),
+            version: 1,
+            act_as: None,
+        }),
+        RequestBody::SessionList(SessionListRequest {
+            limit: 10,
+            act_as: None,
+        }),
+        explain(text_only_query("deployment failed"), None),
+        refusal_reason(),
+        RequestBody::TxnBegin(TxnBeginRequest {
+            txn_id: sample_request_id(),
+            timeout_seconds: 30,
+            act_as: None,
+        }),
+        RequestBody::GetCapabilities(GetCapabilitiesRequest::default()),
+        RequestBody::AdminListMergeProposals(AdminListMergeProposalsRequest { limit: 10 }),
+        RequestBody::Subscribe(SubscribeRequest {
+            filter: SubscriptionFilter {
+                session_filter: None,
+                kinds: None,
+                similar_to: None,
+                spaces: Some(vec![nil]),
+                memory_ids: None,
+            },
+            include_history: false,
+            from_lsn: None,
+            max_inflight: 16,
+            act_as: None,
+        }),
+        RequestBody::Unsubscribe(UnsubscribeRequest {
+            target_stream_id: 21,
+        }),
+    ];
+    assert_refusal_codes(&mut client, requests, 0x004D).await;
+    assert!(
+        snapshot() == before,
+        "refused operations changed namespace store files"
+    );
+
+    drop(client);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn space_refusal_delegated_unsubscribe_uses_only_the_local_target() {
+    use std::time::Duration;
+
+    let data = tempfile::tempdir().expect("test data directory");
+    prepare_namespace(data.path());
+    let server = start_with_real_keystore(data.path()).await;
+    let space_name = "delegated-subscription";
+    let space = SpaceId::derive_from_string("test", space_name)
+        .0
+        .into_bytes();
+    let owner_token = server.mint("test", space, bits::FULL);
+    let mut owner = connect(&server, &owner_token).await;
+    create_space(&mut owner).await;
+
+    let nil = SpaceId::NIL.0.into_bytes();
+    let token =
+        server.mint_with_may_act("test", nil, bits::FULL | bits::ACT_AS, vec!["test".into()]);
+    let mut client = connect(&server, &token).await;
+    let mut other = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect second client");
+    exchange_hello(&mut other).await;
+    let subscribe = RequestBody::Subscribe(SubscribeRequest {
+        filter: SubscriptionFilter {
+            session_filter: None,
+            kinds: None,
+            similar_to: None,
+            spaces: Some(vec![space]),
+            memory_ids: None,
+        },
+        include_history: false,
+        from_lsn: None,
+        max_inflight: 16,
+        act_as: Some(ActAs {
+            namespace: "test".into(),
+            space: space_name.into(),
+            subject: String::new(),
+            grant: bits::RECALL,
+        }),
+    });
+    let unsubscribe =
+        |target_stream_id| RequestBody::Unsubscribe(UnsubscribeRequest { target_stream_id });
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for stream in [1, 3] {
+            send_frame(
+                &mut client,
+                Frame::new(
+                    Opcode::SubscribeReq.as_u16(),
+                    FLAG_EOS,
+                    stream,
+                    subscribe.encode(),
+                ),
+            )
+            .await;
+        }
+
+        expect_error(
+            round_trip(&mut client, 5, unsubscribe(99)).await,
+            ErrorCodeWire::SpaceRequired,
+        );
+        expect_error(
+            round_trip(&mut other, 1, unsubscribe(1)).await,
+            ErrorCodeWire::NotAuthenticated,
+        );
+        authenticate(&mut other, &token).await;
+        expect_error(
+            round_trip(&mut other, 3, unsubscribe(1)).await,
+            ErrorCodeWire::SpaceRequired,
+        );
+
+        for (target, request_stream) in [(1, 7), (3, 9)] {
+            send_frame(
+                &mut client,
+                Frame::new(
+                    Opcode::UnsubscribeReq.as_u16(),
+                    FLAG_EOS,
+                    request_stream,
+                    unsubscribe(target).encode(),
+                ),
+            )
+            .await;
+
+            let mut ack = false;
+            let mut eos = false;
+            for _ in 0..2 {
+                let frame = read_one_frame(&mut client).await;
+                assert_eq!(frame.header.flags_u8() & FLAG_EOS, FLAG_EOS);
+                match frame.header.stream_id_u32() {
+                    stream if stream == request_stream => {
+                        assert!(!ack, "duplicate unsubscribe ACK");
+                        assert_eq!(frame.header.opcode_u16(), Opcode::UnsubscribeResp.as_u16());
+                        let ResponseBody::Unsubscribe(response) =
+                            ResponseBody::decode(Opcode::UnsubscribeResp, &frame.payload)
+                                .expect("decode unsubscribe ACK")
+                        else {
+                            panic!("expected unsubscribe ACK");
+                        };
+                        assert_eq!(response.target_stream_id, target);
+                        assert_eq!(response.final_lsn, 0);
+                        ack = true;
+                    }
+                    stream if stream == target => {
+                        assert!(!eos, "duplicate subscription EOS");
+                        assert_eq!(frame.header.opcode_u16(), Opcode::SubscribeEvent.as_u16());
+                        assert!(frame.payload.is_empty());
+                        eos = true;
+                    }
+                    stream => panic!("unexpected frame on stream {stream}"),
+                }
+            }
+            assert!(ack && eos);
+        }
+
+        expect_error(
+            round_trip(&mut client, 11, unsubscribe(1)).await,
+            ErrorCodeWire::SpaceRequired,
+        );
+    })
+    .await
+    .expect("subscription cancellation deadline");
+
+    drop((client, other, owner));
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn space_refusal_unsupported_exact_space() {
+    let data = tempfile::tempdir().expect("test data directory");
+    let (server, mut client) = start_active_space(data.path()).await;
+    let mut vector = vec![0.0; brain_embed::VECTOR_DIM];
+    vector[0] = 1.0;
+    let requests = [
+        RequestBody::Plan(PlanRequest {
+            start: PlanState::ByText("deployment failed".into()),
+            goal: PlanState::ByText("deployment healthy".into()),
+            budget: PlanBudget {
+                max_steps: 10,
+                max_wall_time_ms: 1_000,
+                max_branches_explored: 100,
+            },
+            strategy_hint: None,
+            session_filter: None,
+            request_id: Some(sample_request_id()),
+            txn_id: None,
+            trace: false,
+            act_as: None,
+        }),
+        refusal_reason(),
+        RequestBody::QueryTrace(QueryTraceRequest {
+            query: text_only_query("deployment failed"),
+            act_as: None,
+        }),
+        RequestBody::EncodeVectorDirect(EncodeVectorDirectRequest {
+            text: "deployment failed".into(),
+            vector,
+            model_fingerprint: [0; 16],
+            session_id: 0,
+            kind: MemoryKindWire::Episodic,
+            salience_hint: 0.5,
+            edges: vec![],
+            request_id: sample_request_id(),
+            txn_id: None,
+            deduplicate: false,
+            act_as: None,
+        }),
+    ];
+    assert_refusal_codes(&mut client, requests, 0x004E).await;
+
+    drop(client);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn space_refusal_relation_properties() {
+    let data = tempfile::tempdir().expect("test data directory");
+    let (server, mut owner) = start_active_space(data.path()).await;
+    let (opcode, body) = round_trip(
+        &mut owner,
+        3,
+        RequestBody::Encode(EncodeRequest {
+            text: "The owner recorded the graph evidence".into(),
+            session_id: 0,
+            request_id: sample_request_id(),
+            txn_id: None,
+            occurred_at_unix_nanos: None,
+            act_as: None,
+            wait: WaitMode::Ack,
+            allow_duplicates: false,
+        }),
+    )
+    .await;
+    let ResponseBody::Encode(encoded) = body else {
+        panic!("expected ENCODE response, got {body:?}");
+    };
+    assert_eq!(opcode, Opcode::EncodeResp.as_u16());
+
+    let mut entities = Vec::new();
+    for (stream, name) in [(5, "property-source"), (7, "property-target")] {
+        let (opcode, body) = round_trip(
+            &mut owner,
+            stream,
+            RequestBody::EntityCreate(EntityCreateRequest {
+                entity_type_id: 1,
+                canonical_name: name.into(),
+                aliases: vec![],
+                attributes_blob: vec![],
+                session_id: 0,
+                request_id: sample_request_id(),
+                act_as: None,
+            }),
+        )
+        .await;
+        let ResponseBody::EntityCreate(entity) = body else {
+            panic!("expected ENTITY_CREATE response, got {body:?}");
+        };
+        assert_eq!(opcode, Opcode::EntityCreateResp.as_u16());
+        entities.push(entity.entity_id);
+    }
+    let create = RelationCreateRequest {
+        relation_type: "brain:reports_to".into(),
+        from_entity: entities[0],
+        to_entity: entities[1],
+        properties_blob: vec![],
+        evidence: EvidenceRefWire::Inline(vec![
+            brain_core::MemoryId::from_raw(encoded.memory_id).to_be_bytes()
+        ]),
+        extractor_id: 0,
+        confidence: 0.9,
+        valid_from_unix_nanos: 0,
+        valid_to_unix_nanos: 0,
+        session_id: 0,
+        request_id: sample_request_id(),
+        act_as: None,
+    };
+    let mut with_properties = create.clone();
+    with_properties.properties_blob = vec![1];
+    let list = RequestBody::RelationListFrom(RelationListFromRequest {
+        from_entity: create.from_entity,
+        relation_type_filter: String::new(),
+        time_range_start_unix_nanos: 0,
+        time_range_end_unix_nanos: 0,
+        include_superseded: true,
+        include_tombstoned: true,
+        limit: 10,
+        cursor: vec![],
+        act_as: None,
+    });
+    let token = server.mint("test", server.default_space, bits::RECALL);
+    let mut reader = connect(&server, &token).await;
+    let rejected_create = RequestBody::RelationCreate(with_properties.clone());
+    assert_refusal_codes(
+        &mut reader,
+        [rejected_create.clone()],
+        ErrorCodeWire::PermissionDenied as u16,
+    )
+    .await;
+    expect_error(
+        round_trip(&mut owner, 9, rejected_create).await,
+        ErrorCodeWire::ExactSpaceUnsupported,
+    );
+    let mut malformed = create.clone();
+    malformed.confidence = 2.0;
+    expect_error(
+        round_trip(&mut owner, 11, RequestBody::RelationCreate(malformed)).await,
+        ErrorCodeWire::InvalidArgument,
+    );
+    let (_, body) = round_trip(&mut owner, 13, list.clone()).await;
+    let ResponseBody::RelationListFrom(empty) = body else {
+        panic!("expected empty relation history, got {body:?}");
+    };
+    assert!(empty.items.is_empty(), "{empty:?}");
+
+    let (opcode, body) =
+        round_trip(&mut owner, 15, RequestBody::RelationCreate(create.clone())).await;
+    let ResponseBody::RelationCreate(created) = body else {
+        panic!("expected RELATION_CREATE response, got {body:?}");
+    };
+    assert_eq!(opcode, Opcode::RelationCreateResp.as_u16());
+
+    let (_, body) = round_trip(&mut owner, 17, list.clone()).await;
+    let ResponseBody::RelationListFrom(before) = body else {
+        panic!("expected relation history, got {body:?}");
+    };
+    assert_eq!(before.items.len(), 1);
+    let request_id = sample_request_id();
+    let supersede = |new_relation| {
+        RequestBody::RelationSupersede(RelationSupersedeRequest {
+            old_relation_id: created.relation_id,
+            new_relation,
+            request_id,
+            act_as: None,
+        })
+    };
+    let rejected_supersede = supersede(with_properties);
+    expect_error(
+        round_trip(&mut reader, 5, rejected_supersede.clone()).await,
+        ErrorCodeWire::PermissionDenied,
+    );
+    expect_error(
+        round_trip(&mut owner, 19, rejected_supersede).await,
+        ErrorCodeWire::ExactSpaceUnsupported,
+    );
+    let mut malformed = create.clone();
+    malformed.valid_from_unix_nanos = 200;
+    malformed.valid_to_unix_nanos = 100;
+    expect_error(
+        round_trip(&mut owner, 21, supersede(malformed)).await,
+        ErrorCodeWire::InvalidArgument,
+    );
+    let (_, body) = round_trip(&mut owner, 23, list).await;
+    let ResponseBody::RelationListFrom(after) = body else {
+        panic!("expected unchanged relation history, got {body:?}");
+    };
+    assert_eq!(after, before);
+
+    let (opcode, body) = round_trip(&mut owner, 25, supersede(create)).await;
+    let ResponseBody::RelationSupersede(replacement) = body else {
+        panic!("expected RELATION_SUPERSEDE response, got {body:?}");
+    };
+    assert_eq!(opcode, Opcode::RelationSupersedeResp.as_u16());
+    assert_eq!(replacement.version, 2);
+    assert_ne!(replacement.new_relation_id, created.relation_id);
+
+    drop(reader);
+    drop(owner);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn space_refusal_auth_precedes_missing_space() {
+    let data = tempfile::tempdir().expect("test data directory");
+    prepare_namespace(data.path());
+    let server = start_with_real_keystore(data.path()).await;
+    let mut client = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect");
+    exchange_hello(&mut client).await;
+
+    assert_refusal_codes(
+        &mut client,
+        [explain(text_only_query("deployment failed"), None)],
+        ErrorCodeWire::NotAuthenticated as u16,
+    )
+    .await;
+
+    let mut token = server.mint("test", SpaceId::NIL.0.into_bytes(), bits::FULL);
+    let last = token.last_mut().expect("minted token is nonempty");
+    *last ^= 1;
+    expect_error(
+        round_trip(
+            &mut client,
+            0,
+            RequestBody::Auth(AuthPayload {
+                method: AuthMethod::Token,
+                credentials: AuthCredentials::Token(token),
+            }),
+        )
+        .await,
+        ErrorCodeWire::Unauthenticated,
+    );
+
+    drop(client);
     server.stop().await;
 }
 
@@ -785,6 +1261,55 @@ async fn query_explicit_retriever_list_overflow_is_rejected() {
         .message
         .contains("requires Auto retriever selection"));
 
+    drop(client);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn credential_store_ingress_failed_open_can_retry_over_tcp() {
+    use brain_protocol::LlmCredentialGetRequest;
+    use support_harness::{start_with_real_keystore_and_provider, stub_dispatcher, ProviderKey};
+
+    let data = tempfile::tempdir().unwrap();
+    let server = start_with_real_keystore_and_provider(
+        data.path(),
+        stub_dispatcher(),
+        ProviderKey {
+            namespace: "test",
+            provider: "openai",
+            base_url: "https://api.openai.com/v1",
+            model: "fixture-model",
+            api_key: "fixture-key-only",
+        },
+    )
+    .await;
+    let mut client = connect(&server, &server.token).await;
+    let shard_root = data.path().join("0");
+    let namespace = brain_storage::load_catalog(&shard_root)
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.name == "test")
+        .unwrap();
+    let path = brain_storage::NamespacePaths::at(&shard_root, namespace.uuid).llm_credentials_db();
+    let backup = path.with_extension("saved");
+    std::fs::rename(&path, &backup).unwrap();
+    std::fs::create_dir(&path).unwrap();
+
+    let get = || RequestBody::LlmCredentialGet(LlmCredentialGetRequest { act_as: None });
+    let error = expect_error(
+        round_trip(&mut client, 1, get()).await,
+        ErrorCodeWire::Internal,
+    );
+    assert_eq!(error.retry_after_ms, None);
+    assert!(!error.message.contains("fixture-key-only"));
+
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&backup, &path).unwrap();
+    for stream in [3, 5] {
+        let (_, response) = round_trip(&mut client, stream, get()).await;
+        assert!(matches!(response, ResponseBody::LlmCredentialGet(response)
+                if response.credential.as_ref().is_some_and(|value| value.model == "fixture-model")),);
+    }
     drop(client);
     server.stop().await;
 }

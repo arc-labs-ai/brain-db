@@ -67,12 +67,35 @@ pub struct ApiKeyDb {
 }
 
 impl ApiKeyDb {
+    /// The page cache the process's one key store grows to before redb
+    /// evicts. Every connection's AUTH resolves a key here, and 8 MiB holds
+    /// two thousand pages — tens of thousands of key rows — resident.
+    pub const CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+    /// Open (or create) the key store with [`Self::CACHE_BYTES`] of page cache.
+    ///
+    /// # Errors
+    /// [`ApiKeyError`] when the file cannot be opened or its tables created.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ApiKeyError> {
+        Self::open_with_cache(path, Self::CACHE_BYTES)
+    }
+
+    /// Open (or create) the key store with `cache_bytes` of page cache.
+    ///
+    /// # Errors
+    /// [`ApiKeyError`] when the file cannot be opened or its tables created.
+    pub fn open_with_cache(
+        path: impl AsRef<Path>,
+        cache_bytes: usize,
+    ) -> Result<Self, ApiKeyError> {
         let path = path.as_ref().to_path_buf();
-        let db = Database::create(&path).map_err(|source| ApiKeyError::Open {
-            path: path.clone(),
-            source,
-        })?;
+        let db = Database::builder()
+            .set_cache_size(cache_bytes)
+            .create(&path)
+            .map_err(|source| ApiKeyError::Open {
+                path: path.clone(),
+                source,
+            })?;
         // Ensure both tables exist (creating empty ones on a fresh file).
         let wtxn = db.begin_write()?;
         {
@@ -282,6 +305,40 @@ mod tests {
 
     fn db(dir: &tempfile::TempDir) -> ApiKeyDb {
         ApiKeyDb::open(dir.path().join("api_keys.redb")).expect("open")
+    }
+
+    /// The key store's page cache is the one redb enforces: a cache far
+    /// below the workload evicts, and the same workload at redb's default
+    /// does not.
+    #[test]
+    fn the_configured_cache_is_the_one_redb_enforces() {
+        use crate::page_cache::eviction_probe;
+        const TINY: usize = 256 * 1024;
+        const WORKLOAD: u64 = 4 * 1024 * 1024;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store =
+            ApiKeyDb::open_with_cache(dir.path().join("api_keys.redb"), TINY).expect("open");
+        assert_eq!(
+            eviction_probe::control_evictions(&dir.path().join("control.redb"), WORKLOAD),
+            0
+        );
+        assert!(eviction_probe::evictions_after_writing(&store.db, WORKLOAD) > 0);
+        const { assert!(ApiKeyDb::CACHE_BYTES < 1024 * 1024 * 1024) };
+    }
+
+    /// `open` passes [`ApiKeyDb::CACHE_BYTES`]: a workload twice that size
+    /// evicts through it.
+    #[test]
+    fn open_runs_with_the_documented_cache() {
+        use crate::page_cache::eviction_probe;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = db(&dir);
+        let workload = 2 * ApiKeyDb::CACHE_BYTES as u64;
+        assert_eq!(
+            eviction_probe::control_evictions(&dir.path().join("control.redb"), workload),
+            0
+        );
+        assert!(eviction_probe::evictions_after_writing(&store.db, workload) > 0);
     }
 
     fn space(byte: u8) -> [u8; 16] {

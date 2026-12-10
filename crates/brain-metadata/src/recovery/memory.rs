@@ -66,6 +66,7 @@ use {
 
 use crate::db::MetadataDb;
 use crate::memory_kind_byte::memory_kind_to_u8;
+use crate::space_stats::{record_transition, StatsBudget, StatsImage};
 use crate::tables::edge::{self, zero_disambiguator, EDGES_REVERSE_TABLE, EDGES_TABLE};
 use crate::tables::entity_mention::{SubjectDataKeys, SubjectId};
 use crate::tables::fingerprint::{
@@ -2205,8 +2206,16 @@ impl MemoryReplay for MetadataDb {
                 let mut t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
                 let existing = t.get(&key).map_err(transient)?.map(|a| a.value());
                 if let Some(mut mem) = existing {
+                    let before = StatsImage::of(&mem);
                     mem.kind = memory_kind_to_u8(p.new_kind);
                     t.insert(&key, &mem).map_err(transient)?;
+                    drop(t);
+                    let _work = record_transition(
+                        &wtxn,
+                        &StatsBudget::PER_SPACE,
+                        Some(before),
+                        Some(StatsImage::of(&mem)),
+                    )?;
                 }
             }
             // No RequestId in UpdateKindPayload — skip idempotency table.
@@ -2244,6 +2253,7 @@ impl MemoryReplay for MetadataDb {
                             mem.session_id,
                             mem.memory_id_bytes,
                         );
+                        let before = StatsImage::of(&mem);
                         mem.session_id = p.new_session_id.raw();
                         let new_key = space_timeline_key(
                             mem.namespace_id,
@@ -2253,6 +2263,13 @@ impl MemoryReplay for MetadataDb {
                             mem.memory_id_bytes,
                         );
                         t.insert(&key, &mem).map_err(transient)?;
+                        drop(t);
+                        let _work = record_transition(
+                            &wtxn,
+                            &StatsBudget::PER_SPACE,
+                            Some(before),
+                            Some(StatsImage::of(&mem)),
+                        )?;
                         Some((old_key, new_key))
                     }
                     None => None,
@@ -2454,13 +2471,20 @@ impl MetadataDb {
                     .map_err(|error| MetadataSinkError::Corruption(error.to_string()))?;
             }
         }
-        let memory_is_new = {
+        let displaced = {
             let mut t = wtxn.open_table(MEMORIES_TABLE).map_err(transient)?;
             let displaced = t
                 .insert(&memory_id.to_be_bytes(), &mem)
                 .map_err(transient)?;
-            displaced.is_none()
+            displaced.map(|row| StatsImage::of(&row.value()))
         };
+        let memory_is_new = displaced.is_none();
+        let _work = record_transition(
+            wtxn,
+            &StatsBudget::PER_SPACE,
+            displaced,
+            Some(StatsImage::of(&mem)),
+        )?;
 
         copy_encode_text(wtxn, memory_id, row_subject.is_some(), sealed_text)?;
         // idempotency — populated from the WAL payload so a retry
@@ -2865,8 +2889,16 @@ impl MetadataDb {
                 } else {
                     SpaceMemoryState::SoftForgotten
                 };
+                let before = StatsImage::of(&mem);
                 transition.apply(&mut mem);
                 t.insert(&key, &mem).map_err(transient)?;
+                drop(t);
+                let _work = record_transition(
+                    wtxn,
+                    &StatsBudget::PER_SPACE,
+                    Some(before),
+                    Some(StatsImage::of(&mem)),
+                )?;
                 if was_active {
                     crate::registry::tombstone_space_memory(
                         wtxn,
@@ -3112,9 +3144,17 @@ impl MetadataDb {
                         };
                         let was_active = mem.flags & flags::ACTIVE != 0;
                         restored = !was_active;
+                        let before = StatsImage::of(&mem);
                         mem.flags |= flags::ACTIVE;
                         mem.tombstoned_at_unix_nanos = None;
                         t.insert(&key, &mem).map_err(transient)?;
+                        drop(t);
+                        let _work = record_transition(
+                            wtxn,
+                            &StatsBudget::PER_SPACE,
+                            Some(before),
+                            Some(StatsImage::of(&mem)),
+                        )?;
                         if !was_active {
                             crate::registry::restore_space_memory(
                                 wtxn,
@@ -3401,12 +3441,17 @@ mod tests {
         let write = db.write_txn().unwrap();
         crate::test_support::write_memory(&write, RowScope::new(SESSION_NS, space), memory_id)
             .unwrap();
-        {
+        let (before, after) = {
             let mut rows = write.open_table(MEMORIES_TABLE).unwrap();
             let mut row = rows.get(memory_id.to_be_bytes()).unwrap().unwrap().value();
+            let before = StatsImage::of(&row);
             row.session_id = session;
+            let after = StatsImage::of(&row);
             rows.insert(memory_id.to_be_bytes(), row).unwrap();
-        }
+            (before, after)
+        };
+        let _work =
+            record_transition(&write, &StatsBudget::PER_SPACE, Some(before), Some(after)).unwrap();
         refile_session_memory(&write, memory_id).unwrap();
         write.commit().unwrap();
         memory_id
@@ -3579,6 +3624,70 @@ mod tests {
         assert!(session_row(&db, memories[0]).is_active());
         assert_eq!(session_index(&db, 5), vec![memories[0]]);
         assert!(!session_row(&db, memories[1]).is_active());
+    }
+
+    /// A session FORGET moves every listed memory's slot from its live
+    /// bitmaps to Tombstoned and leaves the rest of the session indexed; a
+    /// restore moves one back. The index equals a recount throughout.
+    #[test]
+    fn forget_session_moves_the_listed_slots_to_tombstoned() {
+        use crate::space_stats::{
+            reconcile_space_stats, RedbSpaceStats, StatsAnswer, StatsDimension, StatsProvider,
+            StatsReconcile,
+        };
+        let scope = RowScope::new(SESSION_NS, session_space());
+        let cardinality = |db: &MetadataDb, dimension| {
+            let read = db.read_txn().unwrap();
+            RedbSpaceStats::new(&read, scope)
+                .cardinality(dimension)
+                .unwrap()
+        };
+        let matches_recount = |db: &MetadataDb| {
+            let write = db.write_txn().unwrap();
+            let outcome = reconcile_space_stats(&write, &StatsBudget::PER_SPACE, scope).unwrap();
+            write.abort().unwrap();
+            outcome == StatsReconcile::Exact
+        };
+        let (_dir, db) = session_db();
+        let listed = [1, 2].map(|slot| seed_session_memory(&db, session_space(), slot, 5));
+        let kept = seed_session_memory(&db, session_space(), 3, 5);
+        assert_eq!(
+            cardinality(&db, StatsDimension::Session(5)),
+            StatsAnswer::Exact(3)
+        );
+        assert!(matches_recount(&db));
+
+        let member = session_forget_member(5, ForgetMode::Soft, listed.to_vec(), 0x48);
+        assert_eq!(apply_session_forget(&db, 50, &member), listed);
+        assert_eq!(
+            cardinality(&db, StatsDimension::Session(5)),
+            StatsAnswer::Exact(1)
+        );
+        assert_eq!(
+            cardinality(&db, StatsDimension::Tombstoned),
+            StatsAnswer::Exact(2)
+        );
+        let read = db.read_txn().unwrap();
+        let StatsAnswer::Exact(tombstoned) = RedbSpaceStats::new(&read, scope)
+            .members(StatsDimension::Tombstoned)
+            .unwrap()
+        else {
+            panic!("tombstones are indexed");
+        };
+        drop(read);
+        assert_eq!(
+            tombstoned.iter().collect::<Vec<_>>(),
+            listed.map(|id| id.slot())
+        );
+        assert!(session_row(&db, kept).is_active());
+        assert!(matches_recount(&db));
+
+        assert!(restore_session_memory(&db, listed[0], 51));
+        assert_eq!(
+            cardinality(&db, StatsDimension::Session(5)),
+            StatsAnswer::Exact(2)
+        );
+        assert!(matches_recount(&db));
     }
 
     #[test]

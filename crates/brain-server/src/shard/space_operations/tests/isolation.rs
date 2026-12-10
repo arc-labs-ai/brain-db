@@ -53,6 +53,7 @@ fn owner_with(
         RedbCommittedWatermark::new(),
         bounds,
         None,
+        super::super::stats_rebuild::test_executor(),
     )
     .unwrap();
     (Arc::new(owner), drain)

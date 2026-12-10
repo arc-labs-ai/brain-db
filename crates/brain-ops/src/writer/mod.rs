@@ -1330,14 +1330,6 @@ impl RealWriterHandle {
     }
 }
 
-impl crate::question_bridge::RetireQuestionPoints for RealWriterHandle {
-    fn retire_statement_question_points(&self, statement_id: brain_core::StatementId) {
-        if let Some(index) = &self.statement_question_index {
-            index.write().mark_statement_tombstoned(statement_id);
-        }
-    }
-}
-
 impl WriterHandle for RealWriterHandle {
     fn reserve_memory_id<'a>(
         &'a self,

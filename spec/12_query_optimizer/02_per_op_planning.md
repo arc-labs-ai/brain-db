@@ -639,9 +639,8 @@ pub struct PlanBudget {
 pub enum PlanStrategy { Auto, AStar, Mcts, AttractorRollout }
 ```
 
-With a valid transaction scope, PLAN with `txn_id` returns `InvalidRequest`
-with the message “this transaction operation has no exact-generation WAL
-representation”.
+An exact space refuses PLAN, with or without `txn_id`, with
+`ExactSpaceUnsupported` before any transaction or space is read.
 
 Both endpoints are specified the same three ways — by memory id, by text, or by
 a vector carried in the frame's trailing bytes. An endpoint given `ByText` is
@@ -771,9 +770,8 @@ pub struct ReasonRequest {
 }
 ```
 
-With a valid transaction scope, REASON with `txn_id` returns `InvalidRequest`
-with the message “this transaction operation has no exact-generation WAL
-representation”.
+An exact space refuses REASON, with or without `txn_id`, with
+`ExactSpaceUnsupported` before any transaction or space is read.
 
 There is one evidence cap, `max_inferences`, not a separate supporting and
 contradicting cap. The plan's `AggregationStep` does carry

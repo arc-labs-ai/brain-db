@@ -1064,7 +1064,7 @@ async fn embed_questions(
     memory_id: MemoryId,
     questions: &[String],
 ) -> Vec<[f32; VECTOR_DIM]> {
-    match brain_ops::embedding::embed_query_batch_reactor_safe(embedder, questions.to_vec()).await {
+    match brain_ops::embedding::embed_query_batch_reactor_safe(embedder, questions).await {
         Ok(vectors) => return vectors,
         Err(error) => {
             tracing::warn!(

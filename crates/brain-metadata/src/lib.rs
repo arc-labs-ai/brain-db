@@ -58,6 +58,7 @@ mod space_repair_journal;
 mod space_retirement;
 pub mod space_schema;
 mod space_session_index;
+pub mod space_stats;
 #[cfg(target_os = "linux")]
 mod space_subject_erasure;
 mod space_txn_receipt;

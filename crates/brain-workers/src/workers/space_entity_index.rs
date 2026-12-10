@@ -200,8 +200,13 @@ impl EntityEmbedder for WorkerContext {
                 &self.ops,
                 namespace_name,
                 target.space().into(),
+                brain_ops::handlers::embed_credential::EmbedUse::Read,
             )
-            .into_owned();
+            .await
+            .map_err(|error| EmbedError::ProviderTransport {
+                provider: "tenant credential resolver",
+                detail: error.to_string(),
+            })?;
             let model_fp = embedder.fingerprint();
             let vectors =
                 brain_ops::embedding::embed_batch_reactor_safe(&embedder, spellings).await?;

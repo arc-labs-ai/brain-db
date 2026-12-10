@@ -3824,6 +3824,196 @@ mod tests {
         drop(pin);
     }
 
+    #[test]
+    fn pending_repair_rebuilds_lost_space_stats() {
+        use std::time::Duration;
+
+        use brain_core::{bounds::MachineBounds, MemoryBudget};
+        use brain_metadata::space_stats::{
+            purge_space_stats, RedbSpaceStats, StatsAnswer, StatsDimension, StatsProvider,
+        };
+        use brain_ops::{writer::channel_wal_sink, RedbCommittedWatermark, TxnStore};
+
+        use crate::machine::StatsScanExecutor;
+        use crate::shard::space_operations::{
+            RegistryBounds, SpaceOperations, TransactionReaderPurpose,
+        };
+
+        const EPISODIC: u8 = 0;
+        let fixture = Fixture::new();
+        let transaction = encode_only_transaction(&fixture);
+        fixture.write_wal(vec![preceding_abort(), transaction.wal_record()]);
+        let (db, pin, _) = seed_transaction(&fixture, &transaction);
+        let scope = RowScope::new(fixture.namespace, pin.identity().space());
+        let write = db.write_txn().unwrap();
+        purge_space_stats(&write, scope).unwrap();
+        write.commit().unwrap();
+        drop((db, pin));
+        record_intent(&fixture, Lsn(2));
+        kill_with_open_records(&fixture, None);
+
+        let stores = stores_of(&fixture);
+        let mut arena = ArenaFile::open(fixture.layout.arena(), SHARD, 16).unwrap();
+        let (_, _, proof) = ReconciledSpaceWal::reconcile(
+            &mut arena,
+            fixture.layout.clone(),
+            SHARD,
+            &stores,
+            Some(fixture.custody.clone()),
+            REPAIR_CAPACITY,
+        )
+        .unwrap();
+        let control = stores.get(fixture.namespace).unwrap();
+        let (_, mut keystore, ring) = fixture
+            .custody
+            .open_generation_custody_existing(&fixture.paths)
+            .unwrap()
+            .into_parts();
+        let pin = select_active_space(
+            &control,
+            stores.catalog(),
+            fixture.namespace,
+            SpaceId::from([DIRTY_TARGET; 16]),
+            &mut keystore,
+            ring.as_ref(),
+            LIMIT,
+        )
+        .unwrap()
+        .pin()
+        .unwrap();
+        let (db, pin) = pin.open_clean_pinned(CACHE).unwrap();
+        let kind = |read: &redb::ReadTransaction, scope| {
+            RedbSpaceStats::new(read, scope)
+                .cardinality(StatsDimension::Kind(EPISODIC))
+                .unwrap()
+        };
+        assert_eq!(kind(&db.read_txn().unwrap(), scope), StatsAnswer::Unindexed);
+        drop((db, pin));
+
+        let bounds = MachineBounds {
+            stats_rebuild_scans_per_shard: 1,
+            stats_rebuild_scan_cache_bytes_per_store: 1024 * 1024,
+            ..MachineBounds::default()
+        };
+        let scans = Arc::new(
+            StatsScanExecutor::new(
+                MemoryBudget::from_sensed(Some(bounds.stats_rebuild_scan_cache_bytes_per_store)),
+                &bounds,
+            )
+            .unwrap(),
+        );
+        let custody = fixture.custody.clone();
+        glommio::LocalExecutorBuilder::default()
+            .spawn(move || async move {
+                glommio::timer::timeout(Duration::from_secs(10), async move {
+                    let (wal, _drain) = channel_wal_sink();
+                    let owner = Arc::new(
+                        SpaceOperations::with_bounds(
+                            stores,
+                            Some(custody),
+                            wal,
+                            RedbCommittedWatermark::sealed_through(proof.through().raw()),
+                            RegistryBounds::for_shard(&bounds, bounds.requests_per_shard),
+                            Some(proof),
+                            scans,
+                        )
+                        .unwrap(),
+                    );
+                    let caller = RequestCaller::from_scope(
+                        SpaceId::from([DIRTY_TARGET; 16]),
+                        [0; 16],
+                        [0; 16],
+                        "replay".into(),
+                        brain_metadata::api_keys::bits::ENCODE,
+                    );
+                    let txn_id = [0x62; 16];
+                    let store = Arc::new(TxnStore::new());
+                    owner
+                        .clone()
+                        .begin_transaction(
+                            caller.clone(),
+                            brain_protocol::TxnBeginRequest {
+                                txn_id,
+                                timeout_seconds: 30,
+                                act_as: None,
+                            },
+                            &store,
+                        )
+                        .await
+                        .unwrap();
+                    let (_, reader) = owner
+                        .clone()
+                        .authorize_transaction_request_with_reader(
+                            caller,
+                            txn_id,
+                            store,
+                            TransactionReaderPurpose::Query,
+                        )
+                        .await
+                        .unwrap();
+                    let span = tracing::Span::current();
+                    loop {
+                        let reader = reader.clone();
+                        let span = span.clone();
+                        let observed = glommio::executor()
+                            .spawn_blocking(move || {
+                                span.in_scope(|| {
+                                    reader.with_scoped_snapshot(
+                                        |error| error,
+                                        |read, scope| {
+                                            let StatsAnswer::Exact(indexed) = kind(read, scope)
+                                            else {
+                                                return Ok(None);
+                                            };
+                                            let recounted = read
+                                                .open_table(MEMORIES_TABLE)
+                                                .unwrap()
+                                                .iter()
+                                                .unwrap()
+                                                .map(|entry| entry.unwrap().1.value())
+                                                .filter(|row| {
+                                                    row.namespace_id == scope.namespace_id
+                                                        && row.space_id_bytes
+                                                            == scope.space_id_bytes
+                                                        && row.is_active()
+                                                        && row.kind == EPISODIC
+                                                })
+                                                .count()
+                                                as u64;
+                                            Ok(Some((indexed, recounted)))
+                                        },
+                                    )
+                                })
+                            })
+                            .await
+                            .unwrap();
+                        if let Some((indexed, recounted)) = observed {
+                            assert_eq!(recounted, 1);
+                            assert_eq!(indexed, recounted);
+                            break;
+                        }
+                        glommio::timer::sleep(Duration::from_millis(5)).await;
+                    }
+                    drop(reader);
+                    owner.close().await;
+                    Ok(())
+                })
+                .await
+                .expect("stats owner did not publish after replay");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        let shared = MetadataDb::open(fixture.layout.metadata_db()).unwrap();
+        assert!(
+            SpaceRepairJournal::new(&shared, &fixture.layout, SHARD, REPAIR_CAPACITY)
+                .unwrap()
+                .pending_all()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn pending_repair_forget_only_transaction_accepts_exact_effect_without_payload_key() {
         let fixture = Fixture::new();

@@ -86,8 +86,7 @@ impl RegistryBounds {
             .max(1)
     }
 
-    /// Spaces the shard keeps resident at once.
-    #[cfg(test)]
+    /// Returns the maximum number of spaces the shard keeps resident at once.
     pub fn max_resident(&self) -> NonZeroUsize {
         at_least_one(self.limits.max_resident())
     }

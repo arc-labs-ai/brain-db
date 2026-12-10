@@ -33,7 +33,7 @@ use brain_metadata::tables::entity_mention::FIXTURE_SUBJECT;
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::tables::text::TEXTS_TABLE;
 use brain_metadata::{MetadataDb, RowScope};
-use brain_planner::executor::context::FixtureKeySources;
+use brain_planner::executor::context::{FixtureKeySources, QueryCue, QueryCues};
 use brain_planner::{
     execute_path, execute_reason, execute_reason_stream, plan_path_inner, plan_reason_inner,
     ExecutorContext, PlanStatus, PlannerContext, SharedMetadataDb, WriterHandle,
@@ -41,6 +41,7 @@ use brain_planner::{
 use brain_protocol::envelope::request::{
     ObservationInput, PlanBudget, PlanRequest, PlanState, ReasonRequest,
 };
+use futures_lite::future::block_on;
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
@@ -455,6 +456,18 @@ fn blocker_fixture() -> Fixture {
     )
 }
 
+/// Attaches the observation's prepared cue, embedded by the fixture's own model.
+fn with_observation_cue(fix: &mut Fixture) {
+    let vector = block_on(fix.ctx.embedder.embed_query(OBSERVATION)).unwrap();
+    let mut cues = QueryCues::new();
+    cues.insert(
+        OBSERVATION.into(),
+        QueryCue::new(fix.ctx.embedder.fingerprint(), vector.to_vec()).unwrap(),
+    )
+    .unwrap();
+    fix.ctx = fix.ctx.clone().with_query_cues(cues);
+}
+
 fn reason_request(max_inferences: u32) -> ReasonRequest {
     ReasonRequest {
         observation: ObservationInput::ByText(OBSERVATION.into()),
@@ -472,7 +485,8 @@ fn reason_request(max_inferences: u32) -> ReasonRequest {
 
 #[tokio::test]
 async fn reason_routes_newer_refutation_to_contradicting() {
-    let fix = blocker_fixture();
+    let mut fix = blocker_fixture();
+    with_observation_cue(&mut fix);
     let plan = plan_reason_inner(&reason_request(5), &PlannerContext::default()).unwrap();
     let res = execute_reason(plan, &fix.ctx, false).await.unwrap();
 
@@ -513,10 +527,48 @@ async fn reason_routes_newer_refutation_to_contradicting() {
 }
 
 #[tokio::test]
+async fn reason_text_cue_uses_prepared_vector_without_embedding() {
+    struct PanicDispatcher;
+    impl Dispatcher for PanicDispatcher {
+        fn embed<'a>(&'a self, _: &'a str) -> brain_embed::EmbedFuture<'a> {
+            panic!("executor attempted an embedding")
+        }
+        fn embed_batch<'a>(&'a self, _: &'a [&'a str]) -> brain_embed::EmbedBatchFuture<'a> {
+            panic!("executor attempted a batch embedding")
+        }
+        fn query_prefix(&self) -> &str {
+            ""
+        }
+        fn fingerprint(&self) -> [u8; 16] {
+            [0xCD; 16]
+        }
+    }
+
+    let mut fix = blocker_fixture();
+    let mut cues = QueryCues::new();
+    cues.insert(
+        OBSERVATION.into(),
+        QueryCue::new([0xCD; 16], vec![1.0; VECTOR_DIM]).unwrap(),
+    )
+    .unwrap();
+    let index = fix.ctx.index.clone();
+    fix.ctx = ExecutorContext::new(
+        Arc::new(PanicDispatcher),
+        fix.ctx.index.clone(),
+        fix.ctx.stores.clone(),
+        fix.ctx.writer.clone(),
+    )
+    .with_semantic_retriever(Arc::new(FixtureSemantic(index)))
+    .with_query_cues(cues);
+    let plan = plan_reason_inner(&reason_request(5), &PlannerContext::default()).unwrap();
+    execute_reason(plan, &fix.ctx, false).await.unwrap();
+}
+
+#[tokio::test]
 async fn reason_uncontested_text_support_is_not_certain() {
     // Same observation, refutation removed: the support now stands, but a
     // 0.8-cosine neighbour is not proof — confidence is < 1.0.
-    let fix = build_fixture(
+    let mut fix = build_fixture(
         &[
             "Status update: linear-sandbox is still building; it's blocked by the OAuth login \
              flow, which the clone can't reproduce yet.",
@@ -524,6 +576,7 @@ async fn reason_uncontested_text_support_is_not_certain() {
         &[Some(0.8)],
         &[],
     );
+    with_observation_cue(&mut fix);
     let plan = plan_reason_inner(&reason_request(5), &PlannerContext::default()).unwrap();
     let res = execute_reason(plan, &fix.ctx, false).await.unwrap();
     assert_eq!(res.supporting.len(), 1);
@@ -533,7 +586,8 @@ async fn reason_uncontested_text_support_is_not_certain() {
 
 #[tokio::test]
 async fn reason_draws_claims_outward_instead_of_echoing_the_observation() {
-    let fix = blocker_fixture();
+    let mut fix = blocker_fixture();
+    with_observation_cue(&mut fix);
     let mut entities = HashMap::new();
     // The extracted graph behind the two stance-bearing memories.
     attach_statement(
@@ -597,7 +651,8 @@ async fn reason_draws_claims_outward_instead_of_echoing_the_observation() {
 
 #[tokio::test]
 async fn reason_max_inferences_one_emits_only_the_verdict() {
-    let fix = blocker_fixture();
+    let mut fix = blocker_fixture();
+    with_observation_cue(&mut fix);
     let mut entities = HashMap::new();
     attach_statement(
         &fix.ctx.tenant_store().expect("tenant store"),

@@ -17,6 +17,8 @@ brain-storage = { path = "../brain-storage" }
 brain-protocol = { path = "../brain-protocol" }
 serde_json = { workspace = true }
 redb.workspace = true
+# Per-space stats bitmaps (`space_stats`).
+roaring.workspace = true
 rkyv.workspace = true
 thiserror.workspace = true
 bytemuck.workspace = true
@@ -70,4 +72,8 @@ harness = false
 
 [[bench]]
 name = "audit_ops"
+harness = false
+
+[[bench]]
+name = "space_stats"
 harness = false

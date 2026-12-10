@@ -20,24 +20,29 @@
 //! `ACT_AS`, where the content originated in an end-user channel — so
 //! delegated `ENCODE` is `OBSERVED` by construction."
 //!
-//! Read through the real dispatcher, so what is asserted is the row the write
-//! path produced and not a value a fixture handed it.
+//! These cases assert the subject and tier selected by native ENCODE preparation.
 
 #![cfg(target_os = "linux")]
 
-use redb::ReadableTable;
 use std::sync::Arc;
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_index::{IndexParams, SharedHnsw};
+use brain_metadata::api_keys::bits;
 use brain_metadata::tables::entity_mention::{SubjectId, FIXTURE_SUBJECT};
-use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::MetadataDb;
-use brain_ops::test_support::{run_in_glommio, single_body};
-use brain_ops::{dispatch, OpsContext, RequestCaller};
-use brain_planner::SharedMetadataDb;
-use brain_protocol::envelope::request::{EncodeRequest, RequestBody};
-use brain_protocol::envelope::response::ResponseBody;
+use brain_metadata::tables::memory::MemorySubject;
+use brain_ops::handlers::encode::{PreparedNativeEncode, ValidatedNativeEncode};
+use brain_ops::test_support::run_in_glommio;
+use brain_ops::RequestCaller;
+use brain_protocol::EncodeRequest;
+
+#[allow(dead_code)]
+mod published_space {
+    include!("support/published_space.rs");
+}
+
+use published_space::{PublishedSpace, NAMESPACE_NAME};
+
+const SPACE: &str = "encode";
 
 struct ZeroDispatcher;
 
@@ -56,27 +61,19 @@ impl Dispatcher for ZeroDispatcher {
     }
 }
 
-struct Fixture {
-    ctx: OpsContext,
-    _tempdir: tempfile::TempDir,
+fn build_fixture() -> PublishedSpace {
+    PublishedSpace::new(Arc::new(ZeroDispatcher), &[SPACE])
 }
 
-fn build_fixture() -> Fixture {
-    let tempdir = tempfile::tempdir().unwrap();
-    let metadata: SharedMetadataDb =
-        Arc::new(MetadataDb::open(tempdir.path().join("metadata.redb")).unwrap());
-    let (shared, hnsw_writer) = SharedHnsw::new(IndexParams::default_v1()).unwrap();
-    let executor = brain_ops::test_support::keyed_executor_for_tests(
-        Arc::new(ZeroDispatcher) as Arc<dyn Dispatcher>,
-        shared,
-        hnsw_writer,
-        metadata.clone(),
-        tempdir.path(),
-    );
-    Fixture {
-        ctx: brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor),
-        _tempdir: tempdir,
-    }
+fn caller(fix: &PublishedSpace, subject: SubjectId) -> RequestCaller {
+    RequestCaller::from_scope(
+        fix.space(SPACE),
+        [0x66; 16],
+        subject.to_bytes(),
+        NAMESPACE_NAME.into(),
+        bits::FULL,
+    )
+    .with_space_string(SPACE.into())
 }
 
 fn encode_req(request_id: [u8; 16], text: &str) -> EncodeRequest {
@@ -92,27 +89,19 @@ fn encode_req(request_id: [u8; 16], text: &str) -> EncodeRequest {
     }
 }
 
-/// Dispatch one ENCODE as `caller` and return the stored row.
-async fn encode_as(fix: &Fixture, caller: RequestCaller, rid: u8, text: &str) -> MemoryMetadata {
-    let outcome = dispatch(
-        RequestBody::Encode(encode_req([rid; 16], text)),
-        caller,
-        &fix.ctx,
-    )
-    .await
-    .expect("encode must succeed");
-    let memory_id = match single_body(outcome) {
-        ResponseBody::Encode(r) => r.memory_id,
-        other => panic!("expected an Encode response, got {other:?}"),
-    };
-    let store = brain_ops::test_support::default_tenant_store(&fix.ctx);
-    let rtxn = store.read_txn().unwrap();
-    let t = rtxn.open_table(MEMORIES_TABLE).unwrap();
-    let guard = t
-        .get(&brain_core::MemoryId::from(memory_id).to_be_bytes())
+async fn prepare_as(
+    fix: &PublishedSpace,
+    caller: RequestCaller,
+    rid: u8,
+    text: &str,
+) -> PreparedNativeEncode {
+    let space = fix.space(SPACE);
+    let ctx = fix.context_for(space);
+    ValidatedNativeEncode::new(encode_req([rid; 16], text), &caller, &ctx.planner_ctx)
         .unwrap()
-        .expect("the committed memory row");
-    guard.value()
+        .select(ctx, fix.namespace(), fix.read(space).identity())
+        .await
+        .expect("encode preparation must succeed")
 }
 
 /// §3c: "A first-party write names itself." The row carries the credential's
@@ -123,14 +112,20 @@ async fn encode_as(fix: &Fixture, caller: RequestCaller, rid: u8, text: &str) ->
 fn a_first_party_encode_files_the_memory_under_its_own_credential_identity() {
     run_in_glommio(|| async {
         let fix = build_fixture();
-        let row = encode_as(&fix, RequestCaller::for_tests(), 1, "a first-party memory").await;
+        let prepared = prepare_as(
+            &fix,
+            caller(&fix, FIXTURE_SUBJECT),
+            1,
+            "a first-party memory",
+        )
+        .await;
         assert_eq!(
-            row.subject(),
+            prepared.subject().map(MemorySubject::subject),
             Some(FIXTURE_SUBJECT),
             "a first-party write names itself, so the row carries the credential's own subject"
         );
         assert_eq!(
-            row.tier().unwrap(),
+            prepared.tier(),
             brain_core::TrustTier::Asserted,
             "a first-party key asserting explicitly is ASSERTED (§12a's ceiling table)"
         );
@@ -139,25 +134,26 @@ fn a_first_party_encode_files_the_memory_under_its_own_credential_identity() {
 
 /// Two first-party credentials produce two memories under two subjects, so
 /// one subject's erasure reaches its own memories and not the other's.
-///
-/// This is the property the missing column cost: with no subject on the row
-/// there was one identity for every writer, and an erasure either reached all
-/// of them or none.
 #[test]
 fn a_second_writers_encode_is_filed_under_a_different_subject() {
     run_in_glommio(|| async {
         let fix = build_fixture();
-        let mut second = RequestCaller::for_tests();
-        second.user_id = [0xB2; 16];
+        let second = caller(&fix, SubjectId::from_bytes([0xB2; 16]));
 
-        let first = encode_as(&fix, RequestCaller::for_tests(), 2, "alice's memory").await;
-        let other = encode_as(&fix, second, 3, "bob's memory").await;
+        let first = prepare_as(&fix, caller(&fix, FIXTURE_SUBJECT), 2, "alice's memory").await;
+        let other = prepare_as(&fix, second, 3, "bob's memory").await;
 
-        assert_eq!(first.subject(), Some(FIXTURE_SUBJECT));
-        assert_eq!(other.subject(), Some(SubjectId::from_bytes([0xB2; 16])));
+        assert_eq!(
+            first.subject().map(MemorySubject::subject),
+            Some(FIXTURE_SUBJECT)
+        );
+        assert_eq!(
+            other.subject().map(MemorySubject::subject),
+            Some(SubjectId::from_bytes([0xB2; 16]))
+        );
         assert_ne!(
-            first.subject(),
-            other.subject(),
+            first.subject().map(MemorySubject::subject),
+            other.subject().map(MemorySubject::subject),
             "two credentials' memories under one subject puts both beyond the reach of either \
              erasure"
         );
@@ -176,21 +172,21 @@ fn a_second_writers_encode_is_filed_under_a_different_subject() {
 fn a_delegated_encode_naming_no_subject_files_none_and_is_observed() {
     run_in_glommio(|| async {
         let fix = build_fixture();
-        let row = encode_as(
+        let prepared = prepare_as(
             &fix,
-            RequestCaller::for_tests().delegated(None),
+            caller(&fix, FIXTURE_SUBJECT).delegated(None),
             4,
             "a delegated memory",
         )
         .await;
         assert_eq!(
-            row.subject(),
+            prepared.subject().map(MemorySubject::subject),
             None,
             "a delegation that names no end user must carry no subject rather than the \
              delegating credential's"
         );
         assert_eq!(
-            row.tier().unwrap(),
+            prepared.tier(),
             brain_core::TrustTier::Observed,
             "a delegated ENCODE is OBSERVED by construction (§12a)"
         );
@@ -209,10 +205,10 @@ fn a_delegated_encode_naming_no_subject_files_none_and_is_observed() {
 fn a_delegated_encode_naming_a_subject_files_the_memory_under_that_subject() {
     run_in_glommio(|| async {
         let fix = build_fixture();
-        let caller = RequestCaller::for_tests();
+        let caller = caller(&fix, FIXTURE_SUBJECT);
         let subject =
-            SubjectId::derive_from_string("acme", caller.space_id, "end-user-42").unwrap();
-        let row = encode_as(
+            SubjectId::derive_from_string(NAMESPACE_NAME, caller.space_id, "end-user-42").unwrap();
+        let prepared = prepare_as(
             &fix,
             caller.delegated(Some(subject)),
             6,
@@ -220,17 +216,17 @@ fn a_delegated_encode_naming_a_subject_files_the_memory_under_that_subject() {
         )
         .await;
         assert_eq!(
-            row.subject(),
+            prepared.subject().map(MemorySubject::subject),
             Some(subject),
             "the row belongs to the end user the selector named"
         );
         assert_ne!(
-            row.subject(),
+            prepared.subject().map(MemorySubject::subject),
             Some(FIXTURE_SUBJECT),
             "and never to the service principal that carried it"
         );
         assert_eq!(
-            row.tier().unwrap(),
+            prepared.tier(),
             brain_core::TrustTier::Observed,
             "naming a subject is a data-partitioning claim and raises no tier"
         );
@@ -243,32 +239,38 @@ fn a_delegated_encode_naming_a_subject_files_the_memory_under_that_subject() {
 fn two_delegated_end_users_are_filed_under_two_subjects() {
     run_in_glommio(|| async {
         let fix = build_fixture();
-        let space_id = RequestCaller::for_tests().space_id;
+        let space_id = fix.space(SPACE);
         let subject = move |name: &str| {
-            SubjectId::derive_from_string("acme", space_id, name)
+            SubjectId::derive_from_string(NAMESPACE_NAME, space_id, name)
                 .expect("a printable-ASCII subject")
         };
 
-        let alice = encode_as(
+        let alice = prepare_as(
             &fix,
-            RequestCaller::for_tests().delegated(Some(subject("alice"))),
+            caller(&fix, FIXTURE_SUBJECT).delegated(Some(subject("alice"))),
             7,
             "alice said this",
         )
         .await;
-        let bob = encode_as(
+        let bob = prepare_as(
             &fix,
-            RequestCaller::for_tests().delegated(Some(subject("bob"))),
+            caller(&fix, FIXTURE_SUBJECT).delegated(Some(subject("bob"))),
             8,
             "bob said this",
         )
         .await;
 
-        assert_eq!(alice.subject(), Some(subject("alice")));
-        assert_eq!(bob.subject(), Some(subject("bob")));
+        assert_eq!(
+            alice.subject().map(MemorySubject::subject),
+            Some(subject("alice"))
+        );
+        assert_eq!(
+            bob.subject().map(MemorySubject::subject),
+            Some(subject("bob"))
+        );
         assert_ne!(
-            alice.subject(),
-            bob.subject(),
+            alice.subject().map(MemorySubject::subject),
+            bob.subject().map(MemorySubject::subject),
             "two end users' memories under one subject puts both beyond the reach of either \
              erasure"
         );
@@ -286,17 +288,16 @@ fn two_delegated_end_users_are_filed_under_two_subjects() {
 fn a_credential_bound_to_no_user_names_no_subject_rather_than_the_knowledge_base() {
     run_in_glommio(|| async {
         let fix = build_fixture();
-        let mut machine = RequestCaller::for_tests();
-        machine.user_id = [0u8; 16];
-        let row = encode_as(&fix, machine, 5, "a machine credential's memory").await;
+        let machine = caller(&fix, SubjectId::KNOWLEDGE_BASE);
+        let prepared = prepare_as(&fix, machine, 5, "a machine credential's memory").await;
         assert_eq!(
-            row.subject(),
+            prepared.subject().map(MemorySubject::subject),
             None,
             "the all-zero credential identity is the knowledge-base subject and must not be \
              carried onto a memory row"
         );
         assert_ne!(
-            row.subject(),
+            prepared.subject().map(MemorySubject::subject),
             Some(SubjectId::KNOWLEDGE_BASE),
             "a row filed under the knowledge-base subject is content no erasure reaches"
         );

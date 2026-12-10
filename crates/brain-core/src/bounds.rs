@@ -192,6 +192,17 @@ pub const MIN_METADATA_PAGE_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 /// than paid in a read a caller is waiting on.
 pub const MIN_LLM_PAGE_CACHE_BYTES: u64 = 1024 * 1024;
 
+const STATS_REBUILD_SCAN_CACHE_SHARE_DIVISOR: u64 = 64;
+const MIN_STATS_REBUILD_SCAN_CACHE_BYTES: u64 = 1024 * 1024;
+const MAX_STATS_REBUILD_SCANS_PER_SHARD: usize = 2;
+
+const AIDS_CACHE_BYTES: u64 = 2 * 1024 * 1024;
+const CREDENTIALS_CACHE_BYTES: u64 = 256 * 1024;
+const API_KEYS_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+const ERASURE_RECEIPTS_CACHE_BYTES: u64 = 256 * 1024;
+/// Maximum resident namespace slots per shard.
+pub const MAX_OPEN_NAMESPACE_STORES_PER_SHARD: usize = 64;
+
 /// The fewest distinct provider endpoints this process keeps a connection
 /// pool for. A deployment serving a handful of tenant endpoints keeps every
 /// one of them warm, so the smallest box still holds eight rather than
@@ -370,6 +381,12 @@ pub struct Probe {
     /// every shard, before any floor. The share rule belongs to the server's
     /// machine sensor; this is its result.
     pub space_records_cache_share_bytes: Option<u64>,
+    /// Bytes available for space graph caches across the process.
+    pub space_graph_cache_share_bytes: u64,
+    /// Minimum bytes for one shard’s space graph cache.
+    pub space_graph_cache_floor_bytes: u64,
+    /// The process-wide embedding cache allocation.
+    pub embedding_cache_bytes: u64,
     /// The process's soft limit on open file descriptors. Every descriptor
     /// budget is a share of it.
     pub fd_soft_limit: Option<usize>,
@@ -404,6 +421,9 @@ impl Probe {
             llm_cache_share_bytes: None,
             text_writer_heap_share_bytes: None,
             space_records_cache_share_bytes: None,
+            space_graph_cache_share_bytes: 0,
+            space_graph_cache_floor_bytes: 1,
+            embedding_cache_bytes: 0,
             fd_soft_limit: None,
             shards: 1,
             blocking_pool_width: 1,
@@ -499,6 +519,32 @@ pub struct MachineBounds {
     /// Bytes one shard's metadata page cache grows to before redb evicts.
     /// Per database, and every shard opens one.
     pub metadata_page_cache_bytes: u64,
+    /// Cache limit in bytes for one resident namespace metadata database.
+    pub namespace_metadata_cache_bytes_per_store: u64,
+    /// Cache limit in bytes for one shard metadata database.
+    pub shard_metadata_cache_bytes_per_store: u64,
+    /// Cache limit in bytes for one resident space record database.
+    pub space_records_cache_bytes_per_store: u64,
+    /// Cache limit in bytes for one shard’s space graph cache.
+    pub space_graph_cache_bytes_per_store: u64,
+    /// Cache limit in bytes for one temporary space publication database.
+    pub space_publication_cache_bytes_per_store: u64,
+    /// Dedicated stats rebuild scan slots per shard, at least one.
+    pub stats_rebuild_scans_per_shard: usize,
+    /// Scratch database page cache bytes per active stats rebuild scan.
+    pub stats_rebuild_scan_cache_bytes_per_store: u64,
+    /// Cache limit in bytes for one resident namespace aid database.
+    pub aids_cache_bytes_per_store: u64,
+    /// Cache limit in bytes for one resident namespace LLM credential database.
+    pub credentials_cache_bytes_per_store: u64,
+    /// Cache limit in bytes for one shard LLM response database.
+    pub llm_response_cache_bytes_per_store: u64,
+    /// Cache limit in bytes for the process API key database.
+    pub api_keys_cache_bytes_per_store: u64,
+    /// Cache limit in bytes for the erasure receipt database during an append.
+    pub erasure_receipts_cache_bytes_per_store: u64,
+    /// Resident namespace slots per shard, each covering metadata, aids and credentials.
+    pub open_namespace_stores_per_shard: usize,
     /// Bytes one shard's LLM response page cache grows to before redb evicts.
     pub llm_page_cache_bytes: u64,
     /// Bytes one lexical index writer buffers terms in before it closes a
@@ -546,6 +592,23 @@ pub struct MachineBounds {
     /// [`MachineBounds::embed_passes_per_shard`], which is held to the pool's
     /// own width.
     pub blocking_threads_total: usize,
+}
+
+impl MachineBounds {
+    /// Size the shard's stats scan envelope.
+    ///
+    /// # Errors
+    /// Refuses a zero or overflowing layout as a stats scan cache refusal.
+    pub fn stats_rebuild_scan_cache_capacity(
+        &self,
+        budget: &crate::MemoryBudget,
+    ) -> Result<std::num::NonZeroU64, crate::CacheRefusal> {
+        budget.instance_capacity(
+            crate::CacheConsumer::StatsRebuildScans,
+            self.stats_rebuild_scan_cache_bytes_per_store,
+            self.stats_rebuild_scans_per_shard as u64,
+        )
+    }
 }
 
 impl Default for MachineBounds {
@@ -799,6 +862,105 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
     let max_connections = ((fds_after_reserve - segment_handle_fd_share) / CONNECTION_FD_DIVISOR)
         .clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
 
+    let slot = SlotSizing::solve(
+        space_records_cache_share_bytes,
+        shards,
+        segment_handle_fd_share,
+    );
+    let shard_count = shards as u64;
+    let scan_share = probe.metadata_cache_share_bytes.unwrap_or(0)
+        / shard_count
+        / STATS_REBUILD_SCAN_CACHE_SHARE_DIVISOR;
+    let stats_rebuild_scans_per_shard = (scan_share / MIN_STATS_REBUILD_SCAN_CACHE_BYTES)
+        .clamp(1, MAX_STATS_REBUILD_SCANS_PER_SHARD as u64)
+        as usize;
+    let stats_rebuild_scan_cache_bytes_per_store =
+        (scan_share / stats_rebuild_scans_per_shard as u64).clamp(
+            MIN_STATS_REBUILD_SCAN_CACHE_BYTES,
+            MIN_METADATA_PAGE_CACHE_BYTES,
+        );
+    let scan_cache_bytes =
+        stats_rebuild_scan_cache_bytes_per_store.checked_mul(stats_rebuild_scans_per_shard as u64);
+    let slot_records = slot.slot_cache_bytes.checked_mul(slot.max_resident as u64);
+    let fixed_metadata = slot_records.and_then(|bytes| {
+        bytes
+            .checked_add(MIN_METADATA_PAGE_CACHE_BYTES)?
+            .checked_add(slot.slot_cache_bytes)?
+            .checked_add(scan_cache_bytes?)
+    });
+    let process_store_bytes = API_KEYS_CACHE_BYTES.checked_add(ERASURE_RECEIPTS_CACHE_BYTES);
+    let metadata_for_namespaces = probe
+        .metadata_cache_share_bytes
+        .and_then(|share| share.checked_sub(process_store_bytes?))
+        .and_then(|bytes| (bytes / shard_count).checked_sub(fixed_metadata?))
+        .unwrap_or(0);
+    let namespace_bytes = MIN_METADATA_PAGE_CACHE_BYTES
+        .checked_add(AIDS_CACHE_BYTES)
+        .and_then(|bytes| bytes.checked_add(CREDENTIALS_CACHE_BYTES));
+    let space_graph_cache_bytes_per_store = (probe.space_graph_cache_share_bytes / shard_count)
+        .max(probe.space_graph_cache_floor_bytes)
+        .max(1);
+    let llm_page_cache_bytes = per_unit_share(
+        probe.llm_cache_share_bytes,
+        shards,
+        MIN_LLM_PAGE_CACHE_BYTES,
+    );
+    let text_writer_heap_bytes = per_unit_share(
+        probe.text_writer_heap_share_bytes,
+        shards.saturating_mul(text_writers_per_shard),
+        MIN_TEXT_WRITER_HEAP_BYTES,
+    )
+    .min(MAX_TEXT_WRITER_HEAP_BYTES);
+
+    let resident_space_bytes =
+        slot_charge(slot.slot_cache_bytes, slot.segment_index_bytes_per_slot)
+            .checked_add(warm_vector_bytes(warm_vector_rows(slot.slot_cache_bytes)));
+    let global_for_namespaces = probe
+        .available_memory_bytes
+        .filter(|available| *available > 0)
+        .map_or(u64::MAX, |available| {
+            let fixed_shard_bytes = resident_space_bytes.and_then(|resident_space_bytes| {
+                [
+                    (MIN_METADATA_PAGE_CACHE_BYTES, 1),
+                    (slot.slot_cache_bytes, 1),
+                    (scan_cache_bytes?, 1),
+                    (resident_space_bytes, slot.max_resident as u64),
+                    (space_graph_cache_bytes_per_store, 1),
+                    (llm_page_cache_bytes, 1),
+                    (text_writer_heap_bytes, text_writers_per_shard as u64),
+                ]
+                .into_iter()
+                .try_fold(0_u64, |sum, (bytes, instances)| {
+                    sum.checked_add(bytes.checked_mul(instances)?)
+                })
+            });
+            let process_bytes = [
+                derivation_budget_bytes,
+                probe.embedding_cache_bytes,
+                API_KEYS_CACHE_BYTES,
+                ERASURE_RECEIPTS_CACHE_BYTES,
+            ]
+            .into_iter()
+            .try_fold(0_u64, u64::checked_add);
+            process_bytes
+                .and_then(|bytes| available.checked_sub(bytes))
+                .and_then(|remaining| (remaining / shard_count).checked_sub(fixed_shard_bytes?))
+                .unwrap_or(0)
+        });
+    // The boot reservation checks the one-slot minimum and names any class
+    // that cannot fit.
+    let namespace_headroom = metadata_for_namespaces.min(global_for_namespaces);
+    let open_namespace_stores_per_shard = namespace_bytes
+        .map_or(1, |bytes| namespace_headroom / bytes)
+        .clamp(1, MAX_OPEN_NAMESPACE_STORES_PER_SHARD as u64)
+        as usize;
+    // The shard metadata store receives the headroom left after reserving namespace slots.
+    let shard_metadata_cache_bytes_per_store = namespace_bytes
+        .and_then(|bytes| bytes.checked_mul(open_namespace_stores_per_shard as u64))
+        .and_then(|bytes| namespace_headroom.checked_sub(bytes))
+        .and_then(|bytes| MIN_METADATA_PAGE_CACHE_BYTES.checked_add(bytes))
+        .unwrap_or(MIN_METADATA_PAGE_CACHE_BYTES);
+
     MachineBounds {
         cores: probe.cores,
         available_memory_bytes: probe.available_memory_bytes,
@@ -822,26 +984,22 @@ pub fn resolve(probe: &Probe, overrides: &Overrides) -> MachineBounds {
         provider_transports_max,
         tenant_llm_calls,
         tenant_llm_budget_bytes,
-        // Per database and per writer. Each divides the process-wide share,
-        // so whatever the shard count the stores together ask for the share
-        // and no more — except where a floor wins, which a box too small for
-        // the fraction overshoots deliberately.
-        metadata_page_cache_bytes: per_unit_share(
-            probe.metadata_cache_share_bytes,
-            shards,
-            MIN_METADATA_PAGE_CACHE_BYTES,
-        ),
-        llm_page_cache_bytes: per_unit_share(
-            probe.llm_cache_share_bytes,
-            shards,
-            MIN_LLM_PAGE_CACHE_BYTES,
-        ),
-        text_writer_heap_bytes: per_unit_share(
-            probe.text_writer_heap_share_bytes,
-            shards.saturating_mul(text_writers_per_shard),
-            MIN_TEXT_WRITER_HEAP_BYTES,
-        )
-        .min(MAX_TEXT_WRITER_HEAP_BYTES),
+        metadata_page_cache_bytes: shard_metadata_cache_bytes_per_store,
+        llm_page_cache_bytes,
+        namespace_metadata_cache_bytes_per_store: MIN_METADATA_PAGE_CACHE_BYTES,
+        shard_metadata_cache_bytes_per_store,
+        space_records_cache_bytes_per_store: slot.slot_cache_bytes,
+        space_graph_cache_bytes_per_store,
+        space_publication_cache_bytes_per_store: slot.slot_cache_bytes,
+        stats_rebuild_scans_per_shard,
+        stats_rebuild_scan_cache_bytes_per_store,
+        aids_cache_bytes_per_store: AIDS_CACHE_BYTES,
+        credentials_cache_bytes_per_store: CREDENTIALS_CACHE_BYTES,
+        llm_response_cache_bytes_per_store: llm_page_cache_bytes,
+        api_keys_cache_bytes_per_store: API_KEYS_CACHE_BYTES,
+        erasure_receipts_cache_bytes_per_store: ERASURE_RECEIPTS_CACHE_BYTES,
+        open_namespace_stores_per_shard,
+        text_writer_heap_bytes,
         space_records_cache_share_bytes,
         fd_soft_limit: probe.fd_soft_limit,
         fd_reserve,
@@ -1280,10 +1438,14 @@ impl SlotStoreBounds {
     /// Heap bytes the space's warm vector indexes occupy at most.
     #[must_use]
     pub fn warm_vector_bytes(&self) -> u64 {
-        WARM_VECTOR_INDEXES_PER_SLOT
-            .saturating_mul(self.warm_vector_rows.get() as u64)
-            .saturating_mul(WARM_VECTOR_ROW_BYTES)
+        warm_vector_bytes(self.warm_vector_rows)
     }
+}
+
+fn warm_vector_bytes(rows: NonZeroUsize) -> u64 {
+    WARM_VECTOR_INDEXES_PER_SLOT
+        .saturating_mul(rows.get() as u64)
+        .saturating_mul(WARM_VECTOR_ROW_BYTES)
 }
 
 /// Rows per warm vector index for a slot whose page cache is
@@ -1455,6 +1617,9 @@ mod tests {
             llm_cache_share_bytes: Some(memory_bytes / 100 * 5),
             text_writer_heap_share_bytes: Some(memory_bytes / 10),
             space_records_cache_share_bytes: Some(memory_bytes / 100 * 10),
+            space_graph_cache_share_bytes: 0,
+            space_graph_cache_floor_bytes: 1,
+            embedding_cache_bytes: 0,
             fd_soft_limit: Some(DEFAULT_FD_SOFT_LIMIT),
             shards,
             blocking_pool_width: 2,
@@ -1523,6 +1688,9 @@ mod tests {
                 llm_cache_share_bytes: None,
                 text_writer_heap_share_bytes: None,
                 space_records_cache_share_bytes: None,
+                space_graph_cache_share_bytes: 0,
+                space_graph_cache_floor_bytes: 1,
+                embedding_cache_bytes: 0,
                 fd_soft_limit: None,
                 shards: 1,
                 blocking_pool_width: 1,
@@ -1776,6 +1944,9 @@ mod tests {
                 llm_cache_share_bytes: None,
                 text_writer_heap_share_bytes: None,
                 space_records_cache_share_bytes: None,
+                space_graph_cache_share_bytes: 0,
+                space_graph_cache_floor_bytes: 1,
+                embedding_cache_bytes: 0,
                 fd_soft_limit: None,
                 shards: 9,
                 blocking_pool_width: 1,
@@ -1799,10 +1970,7 @@ mod tests {
         let memory = 24 * GIB;
         let shards = 9;
         let bounds = resolve(&probe(memory, 10, shards), &Overrides::default());
-        assert_eq!(
-            bounds.metadata_page_cache_bytes,
-            (memory / 100 * 15) / shards as u64
-        );
+        assert!(bounds.metadata_page_cache_bytes < (memory / 100 * 15) / shards as u64);
         assert_eq!(
             bounds.llm_page_cache_bytes,
             (memory / 100 * 5) / shards as u64
@@ -1813,12 +1981,56 @@ mod tests {
         );
     }
 
-    /// One shard opening the only database keeps the whole cache share.
+    /// The fixed shard database receives the metadata share left by the other stores.
     #[test]
-    fn one_shard_takes_the_whole_store_share() {
+    fn stats_rebuild_scan_bounds_leave_the_remaining_metadata_share() {
         let memory = 24 * GIB;
         let bounds = resolve(&probe(memory, 10, 1), &Overrides::default());
-        assert_eq!(bounds.metadata_page_cache_bytes, memory / 100 * 15);
+        let slot = space_registry_bounds(&bounds, bounds.requests_per_shard);
+        let namespace_bytes = bounds.namespace_metadata_cache_bytes_per_store
+            + bounds.aids_cache_bytes_per_store
+            + bounds.credentials_cache_bytes_per_store;
+        assert_eq!(
+            bounds.metadata_page_cache_bytes
+                + bounds.api_keys_cache_bytes_per_store
+                + bounds.erasure_receipts_cache_bytes_per_store
+                + bounds.space_publication_cache_bytes_per_store
+                + bounds.stats_rebuild_scan_cache_bytes_per_store
+                    * bounds.stats_rebuild_scans_per_shard as u64
+                + bounds.space_records_cache_bytes_per_store * slot.max_resident() as u64
+                + namespace_bytes * bounds.open_namespace_stores_per_shard as u64,
+            memory / 100 * 15
+        );
+    }
+
+    #[test]
+    fn stats_rebuild_scan_bounds_scale_with_metadata_share() {
+        let small = resolve(&probe(512 * MIB, 10, 16), &Overrides::default());
+        assert_eq!(small.stats_rebuild_scans_per_shard, 1);
+        assert_eq!(small.stats_rebuild_scan_cache_bytes_per_store, MIB);
+
+        let large = resolve(&probe(24 * GIB, 10, 1), &Overrides::default());
+        assert_eq!(large.stats_rebuild_scans_per_shard, 2);
+        assert_eq!(large.stats_rebuild_scan_cache_bytes_per_store, 4 * MIB);
+    }
+
+    #[test]
+    fn stats_rebuild_scan_bounds_refuse_overflow() {
+        let mut bounds = resolve(&probe(24 * GIB, 10, 1), &Overrides::default());
+        let budget = crate::MemoryBudget::from_sensed(None);
+        bounds.stats_rebuild_scan_cache_bytes_per_store = u64::MAX;
+        let refusal = bounds
+            .stats_rebuild_scan_cache_capacity(&budget)
+            .unwrap_err();
+        assert_eq!(refusal.consumer(), crate::CacheConsumer::StatsRebuildScans);
+        assert_eq!(refusal.requested(), u64::MAX);
+
+        bounds.stats_rebuild_scans_per_shard = 0;
+        let refusal = bounds
+            .stats_rebuild_scan_cache_capacity(&budget)
+            .unwrap_err();
+        assert_eq!(refusal.consumer(), crate::CacheConsumer::StatsRebuildScans);
+        assert_eq!(refusal.requested(), 0);
     }
 
     /// The writer clamp stays within the range tantivy accepts on every
@@ -1877,6 +2089,9 @@ mod tests {
                 llm_cache_share_bytes: None,
                 text_writer_heap_share_bytes: None,
                 space_records_cache_share_bytes: None,
+                space_graph_cache_share_bytes: 0,
+                space_graph_cache_floor_bytes: 1,
+                embedding_cache_bytes: 0,
                 fd_soft_limit: None,
                 shards: 1,
                 blocking_pool_width: 2,
@@ -1906,6 +2121,9 @@ mod tests {
                 llm_cache_share_bytes: None,
                 text_writer_heap_share_bytes: None,
                 space_records_cache_share_bytes: None,
+                space_graph_cache_share_bytes: 0,
+                space_graph_cache_floor_bytes: 1,
+                embedding_cache_bytes: 0,
                 fd_soft_limit: None,
                 shards: 1,
                 blocking_pool_width: 2,
@@ -2020,6 +2238,9 @@ mod tests {
                 llm_cache_share_bytes: None,
                 text_writer_heap_share_bytes: None,
                 space_records_cache_share_bytes: None,
+                space_graph_cache_share_bytes: 0,
+                space_graph_cache_floor_bytes: 1,
+                embedding_cache_bytes: 0,
                 fd_soft_limit: None,
                 shards: 1,
                 blocking_pool_width: 1,
@@ -2171,12 +2392,20 @@ mod tests {
     // -----------------------------------------------------------------
 
     #[test]
-    fn every_resolved_field_is_reported() {
+    fn stats_rebuild_scan_bounds_report_every_resolved_field() {
         // A sizing value that is not reported is one nobody can tell is
         // wrong, which is how all four of this module's predecessors
         // survived. The admin surface serves this serialization.
         let b = resolve(&probe(8 * GIB, 4, 1), &Overrides::default());
         let json = serde_json::to_value(b).expect("bounds serialize");
+        assert_eq!(
+            json["stats_rebuild_scans_per_shard"].as_u64(),
+            Some(b.stats_rebuild_scans_per_shard as u64)
+        );
+        assert_eq!(
+            json["stats_rebuild_scan_cache_bytes_per_store"].as_u64(),
+            Some(b.stats_rebuild_scan_cache_bytes_per_store)
+        );
         for field in [
             "cores",
             "available_memory_bytes",
@@ -2198,6 +2427,19 @@ mod tests {
             "tenant_llm_budget_bytes",
             "metadata_page_cache_bytes",
             "llm_page_cache_bytes",
+            "namespace_metadata_cache_bytes_per_store",
+            "shard_metadata_cache_bytes_per_store",
+            "space_records_cache_bytes_per_store",
+            "space_graph_cache_bytes_per_store",
+            "space_publication_cache_bytes_per_store",
+            "stats_rebuild_scans_per_shard",
+            "stats_rebuild_scan_cache_bytes_per_store",
+            "aids_cache_bytes_per_store",
+            "credentials_cache_bytes_per_store",
+            "llm_response_cache_bytes_per_store",
+            "api_keys_cache_bytes_per_store",
+            "erasure_receipts_cache_bytes_per_store",
+            "open_namespace_stores_per_shard",
             "text_writer_heap_bytes",
             "space_records_cache_share_bytes",
             "fd_soft_limit",
@@ -2214,7 +2456,7 @@ mod tests {
         }
         assert_eq!(
             json.as_object().expect("an object").len(),
-            31,
+            44,
             "a field added to the table must be added to the report"
         );
     }
@@ -2308,6 +2550,9 @@ mod tests {
                 llm_cache_share_bytes: None,
                 text_writer_heap_share_bytes: None,
                 space_records_cache_share_bytes: None,
+                space_graph_cache_share_bytes: 0,
+                space_graph_cache_floor_bytes: 1,
+                embedding_cache_bytes: 0,
                 fd_soft_limit: None,
                 shards: 1,
                 blocking_pool_width: 1,
@@ -2392,6 +2637,9 @@ mod tests {
         let machine = resolve(
             &Probe {
                 space_records_cache_share_bytes: None,
+                space_graph_cache_share_bytes: 0,
+                space_graph_cache_floor_bytes: 1,
+                embedding_cache_bytes: 0,
                 ..probe(8 * GIB, 4, 1)
             },
             &Overrides::default(),
