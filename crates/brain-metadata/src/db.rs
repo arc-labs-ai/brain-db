@@ -36,7 +36,7 @@ use std::num::NonZeroUsize;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use brain_core::{CacheGrant, CacheRefusal, MemoryId, SessionId};
 use redb::backends::FileBackend;
@@ -166,16 +166,19 @@ impl std::fmt::Debug for MetadataDb {
     }
 }
 
-/// Receives lease transitions and the final file and cache release.
+/// Receives lease transitions and the final backend close outcome.
 pub trait StoreObserver: Send + Sync {
     fn on_active(&self);
     fn on_quiet(&self);
     fn on_released(&self);
+    /// Retains the failed backend's grant for the owning registry lifetime.
+    fn on_close_failed(&self, grant: CacheGrant, cause: &'static str);
 }
 
 struct LeaseState {
     observer: Box<dyn StoreObserver>,
     live: AtomicUsize,
+    fail_close: AtomicBool,
 }
 
 /// Lease accounting for one budgeted backend. Concurrent callbacks can
@@ -189,7 +192,13 @@ impl StoreLifecycle {
         Self(Arc::new(LeaseState {
             observer: Box::new(observer),
             live: AtomicUsize::new(0),
+            fail_close: AtomicBool::new(false),
         }))
+    }
+
+    #[doc(hidden)]
+    pub fn inject_close_failure(&self) {
+        self.0.fail_close.store(true, Ordering::Release);
     }
 
     #[must_use]
@@ -288,19 +297,23 @@ impl SessionIndexRead for StoreRead {
 pub struct BudgetedOpen(Arc<StoreCharge>);
 
 struct StoreCharge {
-    _grant: CacheGrant,
-    release: ReleaseNotice,
-}
-
-struct ReleaseNotice {
+    grant: Option<CacheGrant>,
     lifecycle: StoreLifecycle,
     published: AtomicBool,
+    close_failure: OnceLock<&'static str>,
 }
 
-impl Drop for ReleaseNotice {
+impl Drop for StoreCharge {
     fn drop(&mut self) {
         if *self.published.get_mut() {
-            self.lifecycle.0.observer.on_released();
+            let grant = self.grant.take().expect("live store owns its grant");
+            let observer = &self.lifecycle.0.observer;
+            if let Some(&cause) = self.close_failure.get() {
+                observer.on_close_failed(grant, cause);
+            } else {
+                drop(grant);
+                observer.on_released();
+            }
         }
     }
 }
@@ -308,11 +321,10 @@ impl Drop for ReleaseNotice {
 impl BudgetedOpen {
     pub fn new(grant: CacheGrant, lifecycle: StoreLifecycle) -> Self {
         Self(Arc::new(StoreCharge {
-            _grant: grant,
-            release: ReleaseNotice {
-                lifecycle,
-                published: AtomicBool::new(false),
-            },
+            grant: Some(grant),
+            lifecycle,
+            published: AtomicBool::new(false),
+            close_failure: OnceLock::new(),
         }))
     }
 
@@ -332,21 +344,21 @@ impl BudgetedOpen {
             .set_cache_size(cache_bytes)
             .create_with_backend(BudgetedFile {
                 file: FileBackend::new(file),
-                _charge: Arc::clone(&self.0),
+                charge: Arc::clone(&self.0),
             })
     }
 
     #[must_use]
     pub fn publish(self) -> StoreLifecycle {
-        self.0.release.published.store(true, Ordering::Release);
-        self.0.release.lifecycle.clone()
+        self.0.published.store(true, Ordering::Release);
+        self.0.lifecycle.clone()
     }
 }
 
-/// The backend closes its file before returning its grant and signaling release.
+/// A published backend returns its grant only after a successful close.
 struct BudgetedFile {
     file: FileBackend,
-    _charge: Arc<StoreCharge>,
+    charge: Arc<StoreCharge>,
 }
 
 impl std::fmt::Debug for BudgetedFile {
@@ -377,7 +389,29 @@ impl StorageBackend for BudgetedFile {
     }
 
     fn close(&self) -> Result<(), BackendError> {
-        self.file.close()
+        let outcome = if self
+            .charge
+            .lifecycle
+            .0
+            .fail_close
+            .swap(false, Ordering::AcqRel)
+        {
+            Err(BackendError::Io(
+                std::io::ErrorKind::PermissionDenied.into(),
+            ))
+        } else {
+            self.file.close()
+        };
+        if let Err(error) = &outcome {
+            if self.charge.published.load(Ordering::Acquire) {
+                self.charge.close_failure.get_or_init(|| match error {
+                    BackendError::Io(_) => "io",
+                    BackendError::Unsupported => "unsupported",
+                    _ => "backend",
+                });
+            }
+        }
+        outcome
     }
 
     fn try_lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<bool, BackendError> {
@@ -740,26 +774,35 @@ mod tests {
     use std::sync::Mutex;
 
     #[derive(Clone, Default)]
-    struct Events(Arc<Mutex<Vec<&'static str>>>);
+    struct Events {
+        observed: Arc<Mutex<Vec<&'static str>>>,
+        retained: Arc<Mutex<Option<CacheGrant>>>,
+    }
 
     impl Events {
         fn assert(&self, expected: &[&str]) {
-            let observed = self.0.lock().unwrap().clone();
+            let observed = self.observed.lock().unwrap().clone();
             assert_eq!(observed, expected);
         }
     }
 
     impl StoreObserver for Events {
         fn on_active(&self) {
-            self.0.lock().unwrap().push("active");
+            self.observed.lock().unwrap().push("active");
         }
 
         fn on_quiet(&self) {
-            self.0.lock().unwrap().push("quiet");
+            self.observed.lock().unwrap().push("quiet");
         }
 
         fn on_released(&self) {
-            self.0.lock().unwrap().push("released");
+            self.observed.lock().unwrap().push("released");
+        }
+
+        fn on_close_failed(&self, grant: CacheGrant, cause: &'static str) {
+            assert_eq!(cause, "io");
+            self.observed.lock().unwrap().push("failed");
+            *self.retained.lock().unwrap() = Some(grant);
         }
     }
 
@@ -855,6 +898,54 @@ mod tests {
             events.assert(&["released"]);
             assert_eq!(budget.reserved_bytes(), 0);
         }
+    }
+
+    #[test]
+    fn store_lifecycle_failed_close_never_notifies_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = CACHE_BYTES.get() as u64;
+        let budget = MemoryBudget::from_sensed(Some(bytes));
+        let grant = budget
+            .reserve(CacheConsumer::NamespaceMetadataPageCaches, bytes)
+            .unwrap();
+        let (lifecycle, events) = lifecycle_fixture();
+        let store = MetadataDb::open_budgeted(db_path(&dir), CACHE_BYTES, grant, lifecycle.clone())
+            .unwrap();
+
+        lifecycle.inject_close_failure();
+        drop(store);
+        events.assert(&["failed"]);
+        assert_eq!(budget.reserved_bytes(), bytes);
+        drop((events, lifecycle));
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn store_lifecycle_unpublished_close_failure_does_not_poison_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = CACHE_BYTES.get() as u64;
+        let budget = MemoryBudget::from_sensed(Some(bytes));
+        let grant = budget
+            .reserve(CacheConsumer::AidsPageCaches, bytes)
+            .unwrap();
+        let (lifecycle, events) = lifecycle_fixture();
+        let open = BudgetedOpen::new(grant, lifecycle.clone());
+
+        let discarded = open
+            .open(&dir.path().join("discarded"), CACHE_BYTES.get(), true)
+            .unwrap();
+        lifecycle.inject_close_failure();
+        assert!(discarded.close().is_err());
+        events.assert(&[]);
+        assert_eq!(budget.reserved_bytes(), bytes);
+
+        let replacement = open
+            .open(&dir.path().join("replacement"), CACHE_BYTES.get(), true)
+            .unwrap();
+        let _lifecycle = open.publish();
+        replacement.close().unwrap();
+        events.assert(&["released"]);
+        assert_eq!(budget.reserved_bytes(), 0);
     }
 
     #[test]

@@ -387,12 +387,15 @@ struct RegistryState {
     idle: IdleOrder,
     #[cfg(test)]
     victim_probes: usize,
+    #[cfg(test)]
+    closing_waiters: usize,
 }
 
 enum StoreSlot {
     Opening(Arc<OpeningStore>),
     Open(OpenNamespaceStore),
     Closing { remaining: u8 },
+    CloseFailed { grants: Vec<CacheGrant> },
 }
 
 #[derive(Default)]
@@ -567,6 +570,29 @@ impl StoreObserver for NamespaceStoreObserver {
                     state.slots.remove(&self.id);
                     registry.released.notify_all();
                 }
+            }
+        }
+    }
+
+    fn on_close_failed(&self, grant: CacheGrant, cause: &'static str) {
+        if let Some(registry) = self.registry.upgrade() {
+            let mut state = registry.state.lock();
+            if let Some(StoreSlot::CloseFailed { grants }) = state.slots.get_mut(&self.id) {
+                grants.push(grant);
+            } else {
+                state.slots.insert(
+                    self.id,
+                    StoreSlot::CloseFailed {
+                        grants: vec![grant],
+                    },
+                );
+                registry.released.notify_all();
+                drop(state);
+                tracing::warn!(
+                    namespace = self.id.raw(),
+                    cause,
+                    "namespace store close failed"
+                );
             }
         }
     }
@@ -783,7 +809,8 @@ impl NamespaceStores {
     }
 
     /// The store holding `namespace`'s rows. A miss opens it synchronously.
-    /// An outstanding handle keeps it resident.
+    /// An outstanding handle keeps it resident. A failed close keeps the
+    /// slot unavailable for the lifetime of the registry.
     ///
     /// Returns an owned handle, which is what lets a call site write
     /// `get(ns)?.read_txn()` in one expression: a redb transaction outlives the
@@ -804,8 +831,22 @@ impl NamespaceStores {
                     return opening.wait();
                 }
                 Some(StoreSlot::Closing { .. }) => {
+                    #[cfg(test)]
+                    {
+                        state.closing_waiters += 1;
+                    }
                     self.registry.released.wait(&mut state);
+                    #[cfg(test)]
+                    {
+                        state.closing_waiters -= 1;
+                    }
                     continue;
+                }
+                Some(StoreSlot::CloseFailed { .. }) => {
+                    return Err(StoreAdmission::Saturated {
+                        capacity: self.partition.capacity,
+                    }
+                    .into());
                 }
                 None => {}
             }
@@ -1367,33 +1408,176 @@ mod namespace_stores_tests {
     use super::*;
     use brain_core::NamespaceId;
 
+    fn setup(
+        capacity: usize,
+        ceiling: Option<u64>,
+    ) -> (
+        tempfile::TempDir,
+        NamespaceStores,
+        MemoryBudget,
+        Vec<NamespaceId>,
+    ) {
+        let names: Vec<_> = (0..=capacity).map(|n| format!("tenant-{n}")).collect();
+        let refs: Vec<_> = names.iter().map(String::as_str).collect();
+        let (dir, stores, _shared, ids) = shard(&refs);
+        let budget = MemoryBudget::from_sensed(ceiling);
+        let bounds = brain_core::bounds::MachineBounds {
+            open_namespace_stores_per_shard: capacity,
+            namespace_metadata_cache_bytes_per_store: 1 << 20,
+            aids_cache_bytes_per_store: 1 << 20,
+            ..Default::default()
+        };
+        let partition = NamespaceStorePartition::new(budget.clone(), &bounds);
+        (dir, stores.with_admission(partition), budget, ids)
+    }
+
+    #[derive(Default)]
+    struct CloseWarning {
+        namespace: Option<u64>,
+        cause: Option<String>,
+    }
+
+    impl tracing::field::Visit for CloseWarning {
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            if field.name() == "namespace" {
+                self.namespace = Some(value);
+            }
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "cause" {
+                self.cause = Some(value.to_owned());
+            }
+        }
+
+        fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+    }
+
+    struct CloseWarnings(Arc<Mutex<Vec<CloseWarning>>>);
+
+    impl tracing::Subscriber for CloseWarnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::WARN && metadata.fields().field("cause").is_some()
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            unreachable!("only close warnings are enabled")
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut warning = CloseWarning::default();
+            event.record(&mut warning);
+            self.0.lock().push(warning);
+        }
+    }
+
+    #[test]
+    fn namespace_failed_close_retains_charge_and_refuses_reopen() {
+        const CACHE_BYTES: u64 = 1 << 20;
+        for capacity in [1, 2] {
+            for (fail_metadata, fail_aids) in [(true, false), (false, true), (true, true)] {
+                let full_charge = 2 * capacity as u64 * CACHE_BYTES;
+                let (_dir, stores, budget, ids) = setup(capacity, Some(full_charge));
+                drop(stores.get(ids[0]).unwrap());
+                {
+                    let state = stores.registry.state.lock();
+                    let opened = state.open(ids[0]).unwrap();
+                    if fail_metadata {
+                        opened.metadata.inject_close_failure();
+                    }
+                    if fail_aids {
+                        opened.aids.as_ref().unwrap().inject_close_failure();
+                    }
+                }
+                for &id in &ids[1..capacity] {
+                    drop(stores.get(id).unwrap());
+                }
+                assert_eq!(budget.reserved_bytes(), full_charge);
+                let warnings = Arc::new(Mutex::new(Vec::new()));
+                let subscriber = CloseWarnings(Arc::clone(&warnings));
+                let reserved =
+                    (2 * (capacity - 1) as u64 + u64::from(fail_metadata) + u64::from(fail_aids))
+                        * CACHE_BYTES;
+
+                tracing::subscriber::with_default(subscriber, || {
+                    let assert_refused = |id| {
+                        assert!(matches!(
+                            stores.get(id),
+                            Err(MetadataDbError::Admission(StoreAdmission::Saturated { .. }))
+                        ));
+                    };
+                    assert_refused(ids[capacity]);
+                    assert_eq!(budget.reserved_bytes(), reserved);
+                    let probes = stores.registry.state.lock().victim_probes;
+                    assert_eq!(probes, 1);
+                    for _ in 0..3 {
+                        assert_refused(ids[0]);
+                    }
+                    assert_eq!(stores.registry.state.lock().victim_probes, probes);
+                    assert_eq!(budget.reserved_bytes(), reserved);
+                    assert!(stores.open_store(ids[0]).is_none());
+                });
+
+                let warnings = warnings.lock();
+                assert_eq!(warnings.len(), 1);
+                assert_eq!(warnings[0].namespace, Some(u64::from(ids[0].raw())));
+                assert_eq!(warnings[0].cause.as_deref(), Some("io"));
+                drop(stores);
+                assert_eq!(budget.reserved_bytes(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn namespace_failed_close_wakes_a_waiting_opener() {
+        use std::time::{Duration, Instant};
+
+        const CACHE_BYTES: u64 = 1 << 20;
+        let (_dir, stores, budget, ids) = setup(1, Some(2 * CACHE_BYTES));
+        let id = ids[0];
+        let writer = stores.get(id).unwrap().write_txn().unwrap();
+        stores
+            .registry
+            .state
+            .lock()
+            .open(id)
+            .unwrap()
+            .metadata
+            .inject_close_failure();
+        assert!(matches!(
+            stores.get(ids[1]),
+            Err(MetadataDbError::Admission(StoreAdmission::Saturated { .. }))
+        ));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let resolver = stores.clone();
+        let waiter = std::thread::spawn(move || tx.send(resolver.get(id)).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while stores.registry.state.lock().closing_waiters == 0 {
+            assert!(Instant::now() < deadline, "opener never waited for close");
+            std::thread::yield_now();
+        }
+        writer.commit().unwrap();
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("failed close must wake opener");
+        waiter.join().unwrap();
+        assert!(matches!(
+            result,
+            Err(MetadataDbError::Admission(StoreAdmission::Saturated { .. }))
+        ));
+        assert_eq!(budget.reserved_bytes(), CACHE_BYTES);
+    }
+
     #[test]
     fn namespace_stores_lru_evicts_idle_only() {
         const TABLE: redb::TableDefinition<u64, u64> =
             redb::TableDefinition::new("admission-fixture");
-
-        fn setup(
-            capacity: usize,
-            ceiling: Option<u64>,
-        ) -> (
-            tempfile::TempDir,
-            NamespaceStores,
-            MemoryBudget,
-            Vec<NamespaceId>,
-        ) {
-            let names: Vec<_> = (0..=capacity).map(|n| format!("tenant-{n}")).collect();
-            let refs: Vec<_> = names.iter().map(String::as_str).collect();
-            let (dir, stores, _shared, ids) = shard(&refs);
-            let budget = MemoryBudget::from_sensed(ceiling);
-            let bounds = brain_core::bounds::MachineBounds {
-                open_namespace_stores_per_shard: capacity,
-                namespace_metadata_cache_bytes_per_store: 1 << 20,
-                aids_cache_bytes_per_store: 1 << 20,
-                ..Default::default()
-            };
-            let partition = NamespaceStorePartition::new(budget.clone(), &bounds);
-            (dir, stores.with_admission(partition), budget, ids)
-        }
 
         const CACHE_BYTES: u64 = 1 << 20;
         const PAIR_BYTES: u64 = 2 * CACHE_BYTES;

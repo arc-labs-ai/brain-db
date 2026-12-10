@@ -182,7 +182,8 @@ impl AidsCache {
         })
     }
 
-    /// Opens an aid cache whose backend retains its admitted cache charge.
+    /// Opens an aid cache with a charge that follows the published backend's
+    /// close outcome. Cold replacement attempts remain unpublished.
     pub fn open_budgeted(
         path: impl AsRef<Path>,
         cache_bytes: NonZeroUsize,
