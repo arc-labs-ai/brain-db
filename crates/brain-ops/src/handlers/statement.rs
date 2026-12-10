@@ -1257,7 +1257,6 @@ mod supersession_walk_tests {
 
 #[cfg(test)]
 mod auto_supersede_question_bridge_tests {
-    use crate::question_bridge::RetireQuestionPoints;
     use crate::write::{EvidenceRefPhase, Phase, PhaseAck, Write, WriteId};
     use crate::writer::RealWriterHandle;
     use brain_core::{
@@ -1447,124 +1446,6 @@ mod auto_supersede_question_bridge_tests {
         v
     }
 
-    /// Two Attribute writes for the same (subject, predicate), the second
-    /// auto-superseding the first, with question points for both in the pool.
-    /// Returns the two ids and each statement's independently probeable points.
-    async fn auto_superseded_pair(
-        fx: &Fixture,
-    ) -> (
-        StatementId,
-        StatementId,
-        [f32; VECTOR_DIM],
-        [f32; VECTOR_DIM],
-        [f32; VECTOR_DIM],
-        [f32; VECTOR_DIM],
-    ) {
-        let subject = make_entity(fx, "priya");
-        let predicate = intern_attribute_pred(fx, "city");
-        // Berlin becomes true after Paris, which is what makes rung 3 decide
-        // rather than contest: one channel, a later world time. Both world
-        // times are at or before the record instant, because a `valid_from`
-        // AFTER it is a plan and a plan never retires a present fact.
-        let first = write_attribute(fx, subject, predicate, "Paris", NOW - 1).await;
-        let second = write_attribute(fx, subject, predicate, "Berlin", NOW).await;
-        assert_ne!(first, second, "the second write must mint its own row");
-        let first_object = one_hot(0);
-        let first_subject = one_hot(1);
-        let second_object = one_hot(2);
-        let second_subject = one_hot(3);
-        {
-            let mut index = fx.bridge.write();
-            index.insert(first, Slot::Object, &first_object);
-            index.insert(first, Slot::Subject, &first_subject);
-            index.insert(second, Slot::Object, &second_object);
-            index.insert(second, Slot::Subject, &second_subject);
-        }
-        let old = supersedes_of(fx, second)
-            .expect("an Attribute write must auto-supersede the prior current row");
-        assert_eq!(old, first, "the superseded row must be the first write");
-        (
-            first,
-            second,
-            first_object,
-            first_subject,
-            second_object,
-            second_subject,
-        )
-    }
-
-    #[tokio::test]
-    async fn auto_supersede_retires_the_superseded_question_points() {
-        let fx = fixture();
-        let (first, _second, first_object, first_subject, _, _) = auto_superseded_pair(&fx).await;
-        assert!(
-            fx.bridge
-                .read()
-                .search(&first_object, 8)
-                .unwrap()
-                .iter()
-                .any(|(id, _, _)| *id == first),
-            "the superseded statement must be probeable before it is retired"
-        );
-        assert!(
-            fx.bridge
-                .read()
-                .search(&first_subject, 8)
-                .unwrap()
-                .iter()
-                .any(|(id, _, _)| *id == first),
-            "the superseded statement's subject point must be probeable before it is retired"
-        );
-
-        fx.writer.retire_statement_question_points(first);
-
-        assert!(
-            !fx.bridge
-                .read()
-                .search(&first_object, 8)
-                .unwrap()
-                .iter()
-                .any(|(id, _, _)| *id == first),
-            "a retired statement must not come back from a real search"
-        );
-        assert!(
-            !fx.bridge
-                .read()
-                .search(&first_subject, 8)
-                .unwrap()
-                .iter()
-                .any(|(id, _, _)| *id == first),
-            "a retired statement's subject point must not come back from a real search"
-        );
-    }
-
-    #[tokio::test]
-    async fn auto_supersede_keeps_the_replacement_probeable() {
-        let fx = fixture();
-        let (first, second, _, _, second_object, second_subject) = auto_superseded_pair(&fx).await;
-
-        fx.writer.retire_statement_question_points(first);
-
-        assert!(
-            fx.bridge
-                .read()
-                .search(&second_object, 8)
-                .unwrap()
-                .iter()
-                .any(|(id, _, _)| *id == second),
-            "the replacement keeps its object question point and stays probeable"
-        );
-        assert!(
-            fx.bridge
-                .read()
-                .search(&second_subject, 8)
-                .unwrap()
-                .iter()
-                .any(|(id, _, _)| *id == second),
-            "the replacement keeps its subject question point and stays probeable"
-        );
-    }
-
     #[tokio::test]
     async fn a_fresh_attribute_write_supersedes_nothing() {
         let fx = fixture();
@@ -1601,44 +1482,6 @@ mod auto_supersede_question_bridge_tests {
                 .iter()
                 .any(|(id, _, _)| *id == only),
             "the sole statement's subject point must stay probeable"
-        );
-    }
-
-    #[tokio::test]
-    async fn retiring_a_statement_with_no_question_points_is_a_no_op() {
-        let fx = fixture();
-        let subject = make_entity(&fx, "mira");
-        let predicate = intern_attribute_pred(&fx, "role");
-        let first = write_attribute(&fx, subject, predicate, "ic", NOW - 1).await;
-        let second = write_attribute(&fx, subject, predicate, "lead", NOW).await;
-        // Only the replacement owns points; the superseded row owns none.
-        let object = one_hot(0);
-        let subject_vector = one_hot(1);
-        {
-            let mut index = fx.bridge.write();
-            index.insert(second, Slot::Object, &object);
-            index.insert(second, Slot::Subject, &subject_vector);
-        }
-
-        fx.writer.retire_statement_question_points(first);
-
-        assert!(
-            fx.bridge
-                .read()
-                .search(&object, 8)
-                .unwrap()
-                .iter()
-                .any(|(id, _, _)| *id == second),
-            "retiring a statement that owns no points must not touch other statements"
-        );
-        assert!(
-            fx.bridge
-                .read()
-                .search(&subject_vector, 8)
-                .unwrap()
-                .iter()
-                .any(|(id, _, _)| *id == second),
-            "retiring a statement that owns no points must not touch the replacement's subject point"
         );
     }
 }

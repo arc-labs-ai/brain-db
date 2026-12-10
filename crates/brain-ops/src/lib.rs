@@ -53,7 +53,6 @@ pub mod writer;
 mod event_payload;
 mod graph_enrichment;
 mod graph_literal;
-mod question_bridge;
 mod upsert_phase;
 
 // Module-level re-exports so external callers (brain-server, brain-planner)
