@@ -1,26 +1,7 @@
-//! Relation wire-op handlers — `RELATION_CREATE / _GET / _SUPERSEDE /
-//! _TOMBSTONE / _LIST_FROM / _LIST_TO / _TRAVERSE`.
-//!
-//! A write handler validates the request at the wire layer (cap checks,
-//! qname grammar), resolves the `relation_type` canonical string to a
-//! `RelationTypeId` against the registry — carrying an intern hint when
-//! the write is schemaless — builds its phase, submits it through the
-//! unified writer, and emits the matching subscription event once the
-//! commit lands. The relation id in the response comes from the ack, not
-//! from the freshly-minted one, so an idempotency replay returns the
-//! original row's id.
-//!
-//! A read handler (GET / LIST_FROM / LIST_TO / TRAVERSE) opens an rtxn,
-//! reads, and projects brain-core `Relation` values onto wire
-//! `RelationView`s. Only GET opens the relation properties.
-//!
-//! Every read is walled to the caller's own `(namespace, space)`, and
-//! stays on this shard: there is no cross-shard relation read.
+//! Exact-space relation reads and relation-create request validation.
 
-use crate::clock::now_unix_nanos;
 use brain_core::nodes::relation::ValidityInterval;
-use brain_core::Relation;
-use brain_core::{Cardinality, EntityId, RelationId, RelationTypeId, RequestId};
+use brain_core::{Cardinality, EntityId, Relation, RelationId, RelationTypeId};
 use brain_metadata::relation::ops::{
     relation_get, relation_get_with_properties, relation_list_from_page, relation_list_to_page,
     RelationListFilter, RelationOpError,
@@ -29,55 +10,24 @@ use brain_metadata::relation::qnames::RelationTypeQnames;
 use brain_metadata::relation::traversal::{
     traverse, TraversalConfig, TraversalDirection, MAX_DEPTH,
 };
-use brain_metadata::relation::types::{
-    relation_type_intern_or_get, relation_type_lookup_by_qname, relation_type_lookup_by_qname_wtxn,
-    relation_types_active_for_schema, relation_types_active_for_schema_wtxn,
-};
-use brain_metadata::schema::store::{schema_active, schema_active_wtxn};
+use brain_metadata::relation::types::relation_type_lookup_by_qname;
+use brain_metadata::schema::store::schema_active;
 use brain_metadata::tables::entity_mention::EntityKeys;
 use brain_metadata::DeclScope;
-use brain_planner::WriterError;
-use brain_protocol::envelope::response::EventType;
 use brain_protocol::{
-    GraphEventPayload, RelationCreateRequest, RelationCreateResponse, RelationCreatedEvent,
-    RelationGetRequest, RelationGetResponse, RelationListFromRequest,
+    RelationCreateRequest, RelationGetRequest, RelationGetResponse, RelationListFromRequest,
     RelationListFromResponseFrame, RelationListToRequest, RelationListToResponseFrame,
-    RelationSupersedeRequest, RelationSupersedeResponse, RelationSupersededEvent,
-    RelationTombstoneRequest, RelationTombstoneResponse, RelationTombstonedEvent,
     RelationTraverseRequest, RelationTraverseResponseFrame, RelationView, TraversalPathWire,
     TraversalStepWire,
 };
 use redb::ReadableTable;
 
-use crate::context::OpsContext;
-use crate::error::{caller_tombstone_reason, OpError};
-use crate::handlers::events::emit_graph_event;
-use crate::handlers::limits::{
-    check_byte_len, QNAME_MAX_BYTES, REASON_MESSAGE_MAX_BYTES, RELATION_PROPERTIES_MAX_BYTES,
-};
-use crate::handlers::writer_handle::real_writer_handle;
+use crate::error::OpError;
+use crate::handlers::limits::{check_byte_len, QNAME_MAX_BYTES, RELATION_PROPERTIES_MAX_BYTES};
 use crate::metrics::read_degrade::{global as read_degrade_metrics, ReadDegradeReason};
-use crate::write::{
-    Phase, PhaseAck, SupersedeReplacement, SupersedeReplacementId, SupersedeTarget,
-    TombstoneTarget, Write, WriteId,
-};
 
 const LIST_LIMIT_MAX: u32 = 1000;
 const TRAVERSE_MAX_NODES: u32 = 1000;
-
-/// Whether relation `id`'s sidecar row belongs to the caller's
-/// `(namespace, space)` scope, read in its own transaction of the namespace
-/// store.
-fn relation_id_in_caller_scope(ctx: &OpsContext, id: RelationId) -> bool {
-    let Ok(rtxn) = ctx
-        .executor
-        .tenant_store()
-        .and_then(|store| store.read_txn().map_err(Into::into))
-    else {
-        return false;
-    };
-    relation_id_in_scope(&rtxn, caller_scope(ctx), id)
-}
 
 /// Whether relation `id`'s sidecar row belongs to `scope`. `relation_get`
 /// returns a brain-core `Relation` with the scope dropped, so the tenant wall
@@ -98,190 +48,13 @@ fn relation_id_in_scope(
     })
 }
 
-/// The caller's `(namespace, space)`.
-fn caller_scope(ctx: &OpsContext) -> brain_metadata::RowScope {
-    brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space)
-}
-
 // Upper bound on the `relation_types` filter of a traverse request. Each
 // entry costs a per-qname schema-registry lookup, so cap the count to
 // bound per-request I/O against a crafted payload. Mirrors RECALL's
 // `MAX_PREDICATE_FILTER` rationale.
 const MAX_RELATION_TYPE_FILTER: usize = 256;
 
-// ---------------------------------------------------------------------------
-// RELATION_CREATE
-// ---------------------------------------------------------------------------
-
-pub async fn handle_relation_create(
-    req: RelationCreateRequest,
-    ctx: &OpsContext,
-) -> Result<RelationCreateResponse, OpError> {
-    let interval = relation_create_interval(&req)?;
-    let now = now_unix_nanos();
-    let (namespace, name) = split_qname(&req.relation_type)?;
-
-    // Resolve the relation-type qname (strict vs schemaless dispatch).
-    //
-    // Strict mode (active schema in namespace): look up the declared
-    // relation_type via rtxn and raise `RelationTypeNotInSchema`, a
-    // structured wire error clients can act on.
-    //
-    // Schemaless mode (no active schema): if the qname is already
-    // interned (a prior write registered it), reuse its row; otherwise
-    // pass an intern hint on the Phase so interning happens inside the
-    // main submit wtxn, keeping a schemaless RELATION_CREATE to a single
-    // fsync instead of a second one for a separate intern txn.
-    //
-    // The unified apply path calls `relation_create` which preserves
-    // the single-conflict cardinality auto-supersede short-circuit:
-    // when exactly one existing current relation conflicts on the
-    // cardinality axis, the helper internally supersedes it with the
-    // pre-minted id rather than erroring.
-    // Vocabulary resolves in the scope the caller writes into: the space's
-    // own declarations when it has them, otherwise the namespace's. Asking
-    // the namespace base instead would reject a type the caller's own space
-    // declares.
-    let caller_space: [u8; 16] = ctx.executor.caller_space.into();
-    let (resolved_ty, resolved_is_symmetric, intern_hint) = {
-        let rtxn = ctx
-            .executor
-            .tenant_store()?
-            .read_txn()
-            .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-        let active_version = schema_active(&rtxn, DeclScope::space(namespace, caller_space))
-            .map_err(|e| OpError::Internal(format!("schema_active: {e}")))?;
-        if let Some(version) = active_version {
-            let rt = relation_type_lookup_by_qname(
-                &rtxn,
-                DeclScope::space(namespace, caller_space),
-                name,
-            )
-            .map_err(OpError::from)?
-            .ok_or_else(|| OpError::RelationTypeNotInSchema {
-                type_name: req.relation_type.clone(),
-                namespace: namespace.to_string(),
-                version,
-            })?;
-            if !relation_types_active_for_schema(
-                &rtxn,
-                DeclScope::space(namespace, caller_space),
-                version,
-            )
-            .map_err(OpError::from)?
-            .contains(&rt.id)
-            {
-                return Err(OpError::RelationTypeNotInSchema {
-                    type_name: req.relation_type.clone(),
-                    namespace: namespace.to_string(),
-                    version,
-                });
-            }
-            (rt.id, rt.is_symmetric, None)
-        } else {
-            match relation_type_lookup_by_qname(
-                &rtxn,
-                DeclScope::space(namespace, caller_space),
-                name,
-            )
-            .map_err(OpError::from)?
-            {
-                Some(rt) => (rt.id, rt.is_symmetric, None),
-                None => (
-                    // Sentinel id; apply replaces it via
-                    // `relation_type_intern_or_get`.
-                    RelationTypeId::from(0u32),
-                    // Open-vocab default for is_symmetric. Apply re-reads
-                    // the row after intern to pick up any concurrent
-                    // SCHEMA_UPLOAD's declared symmetry.
-                    false,
-                    Some((namespace.to_string(), name.to_string())),
-                ),
-            }
-        }
-    };
-
-    // Mint id pre-submit (mirrors encode.rs MemoryId pre-allocation).
-    let new_id = RelationId::new();
-    let evidence_memories = evidence_memories_from_create(&req)?;
-    let extracted_at = interval.from().unwrap_or(now);
-
-    let real_writer = real_writer_handle(ctx)?;
-    let write_id =
-        WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
-    let request_hash = hash_relation_create_request(&req);
-    let phase = Phase::UpsertRelation {
-        id: new_id,
-        ty: resolved_ty,
-        // The edge belongs to the subject whose memory asserted it. A
-        // delegated request names none, and its properties are then refused
-        // rather than sealed under the delegating credential.
-        subject: ctx.caller_subject,
-        session: brain_core::SessionId::from(req.session_id),
-        from: EntityId::from(req.from_entity),
-        to: EntityId::from(req.to_entity),
-        confidence: req.confidence,
-        evidence_memories,
-        is_symmetric: resolved_is_symmetric,
-        extractor: brain_core::ExtractorId::from(req.extractor_id),
-        extracted_at_unix_nanos: extracted_at,
-        properties_blob: req.properties_blob.clone(),
-        valid_from_unix_nanos: interval.from(),
-        valid_to_unix_nanos: interval.to(),
-        relation_type_intern_hint: intern_hint,
-    };
-    let write = Write::single(write_id, ctx.executor.caller_space, phase)
-        .with_namespace(ctx.executor.caller_namespace)
-        .with_request_hash(request_hash);
-    let ack = real_writer.submit(write).await.map_err(map_writer_err)?;
-    // Pull the id from the ack — on an idempotency replay the writer
-    // returns the cached ack whose id is the *original* (potentially
-    // different from today's freshly-minted `new_id`).
-    let stored_id = match ack.single_phase() {
-        PhaseAck::UpsertedRelation(id, _version) => *id,
-        other => {
-            return Err(OpError::PermanentFault(format!(
-                "unexpected phase ack for RELATION_CREATE: {other:?}"
-            )));
-        }
-    };
-
-    emit_graph_event(
-        ctx,
-        EventType::RelationCreated,
-        GraphEventPayload::RelationCreated(RelationCreatedEvent {
-            relation_id: stored_id.to_bytes(),
-            // The wire request's `relation_type` is already the
-            // canonical "namespace:name" form (validated above).
-            relation_type: req.relation_type.clone(),
-            from: req.from_entity,
-            to: req.to_entity,
-        }),
-        now,
-    )
-    .await;
-
-    Ok(RelationCreateResponse {
-        relation_id: stored_id.to_bytes(),
-    })
-}
-
-// ---------------------------------------------------------------------------
-// RELATION_GET
-// ---------------------------------------------------------------------------
-
-pub async fn handle_relation_get(
-    req: RelationGetRequest,
-    ctx: &OpsContext,
-) -> Result<RelationGetResponse, OpError> {
-    let store = ctx.executor.tenant_store()?;
-    let keys = store.entity_keys()?;
-    let rtxn = store
-        .read_txn()
-        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-    relation_get_in(&rtxn, caller_scope(ctx), keys, req)
-}
-
+/// relation's properties opened under `keys`. `follow_supersession` answers
 /// RELATION_GET of one store's read transaction, walled to `scope`, with the
 /// relation's properties opened under `keys`. `follow_supersession` answers
 /// with the head of the relation's supersession chain.
@@ -324,264 +97,6 @@ pub fn relation_get_in(
         relation: view,
         returned_via_supersession,
     })
-}
-
-// ---------------------------------------------------------------------------
-// RELATION_SUPERSEDE
-// ---------------------------------------------------------------------------
-
-pub async fn handle_relation_supersede(
-    req: RelationSupersedeRequest,
-    ctx: &OpsContext,
-) -> Result<RelationSupersedeResponse, OpError> {
-    let interval = relation_create_interval(&req.new_relation)?;
-
-    let old_id = RelationId::from(req.old_relation_id);
-    let now = now_unix_nanos();
-    let (namespace, name) = split_qname(&req.new_relation.relation_type)?;
-    // Vocabulary resolves in the scope the caller writes into — see
-    // `handle_relation_create`.
-    let caller_space: [u8; 16] = ctx.executor.caller_space.into();
-
-    // Resolve the relation-type qname (strict vs schemaless dispatch)
-    // and intern-on-demand for the schemaless case BEFORE submit, so
-    // the `RelationTypeNotInSchema` and intern errors keep their
-    // structured wire shape. The lookup runs in a short-lived wtxn that
-    // commits the intern; the supersede itself then submits via the
-    // unified writer.
-    let rt = {
-        let wtxn = ctx
-            .executor
-            .tenant_store()?
-            .write_txn()
-            .map_err(|e| OpError::Internal(format!("write_txn: {e}")))?;
-        let active_version = schema_active_wtxn(&wtxn, DeclScope::space(namespace, caller_space))
-            .map_err(|e| OpError::Internal(format!("schema_active: {e}")))?;
-        let rt = if let Some(version) = active_version {
-            let rt = relation_type_lookup_by_qname_wtxn(
-                &wtxn,
-                DeclScope::space(namespace, caller_space),
-                name,
-            )
-            .map_err(OpError::from)?
-            .ok_or_else(|| OpError::RelationTypeNotInSchema {
-                type_name: req.new_relation.relation_type.clone(),
-                namespace: namespace.to_string(),
-                version,
-            })?;
-            if !relation_types_active_for_schema_wtxn(
-                &wtxn,
-                DeclScope::space(namespace, caller_space),
-                version,
-            )
-            .map_err(OpError::from)?
-            .contains(&rt.id)
-            {
-                return Err(OpError::RelationTypeNotInSchema {
-                    type_name: req.new_relation.relation_type.clone(),
-                    namespace: namespace.to_string(),
-                    version,
-                });
-            }
-            rt
-        } else {
-            match relation_type_lookup_by_qname_wtxn(
-                &wtxn,
-                DeclScope::space(namespace, caller_space),
-                name,
-            )
-            .map_err(OpError::from)?
-            {
-                Some(rt) => rt,
-                None => {
-                    let _ = relation_type_intern_or_get(
-                        &wtxn,
-                        DeclScope::base(namespace),
-                        name,
-                        0,
-                        now,
-                    )
-                    .map_err(OpError::from)?;
-                    relation_type_lookup_by_qname_wtxn(
-                        &wtxn,
-                        DeclScope::space(namespace, caller_space),
-                        name,
-                    )
-                    .map_err(OpError::from)?
-                    .expect("just-interned relation type vanished")
-                }
-            }
-        };
-        wtxn.commit()
-            .map_err(|e| OpError::Internal(format!("commit: {e}")))?;
-        rt
-    };
-
-    // Pre-submit existence + ownership check so a missing OR foreign
-    // `old_relation_id` keeps its `NotFound { what: "relation", .. }`
-    // wire shape (submit-path failures collapse to
-    // `WriterError::Internal`). Scope-aware: another tenant's relation is
-    // indistinguishable from a missing one. The apply-layer wall
-    // re-checks atomically.
-    if !relation_id_in_caller_scope(ctx, old_id) {
-        return Err(OpError::NotFound {
-            what: "relation",
-            detail: format!("{old_id:?}"),
-        });
-    }
-
-    let new_relation = build_relation_from_create(&req.new_relation, &rt, now, interval)?;
-
-    let real_writer = real_writer_handle(ctx)?;
-    let write_id =
-        WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
-    let request_hash = hash_relation_supersede_request(&req);
-    let phase = Phase::Supersede {
-        target: SupersedeTarget::Relation(old_id),
-        replacement: SupersedeReplacement::Relation(Box::new(new_relation)),
-        subject: ctx.caller_subject,
-        at_unix_nanos: now,
-    };
-    let write = Write::single(write_id, ctx.executor.caller_space, phase)
-        .with_namespace(ctx.executor.caller_namespace)
-        .with_request_hash(request_hash);
-    let ack = real_writer.submit(write).await.map_err(map_writer_err)?;
-    // Pull the replacement id from the ack — on idempotency replay the
-    // cached ack carries the originally-stored id, which won't match
-    // today's freshly-minted `new_relation.id`.
-    let new_id = match ack.single_phase() {
-        PhaseAck::Superseded(_, SupersedeReplacementId::Relation(id)) => *id,
-        other => {
-            return Err(OpError::PermanentFault(format!(
-                "unexpected phase ack for RELATION_SUPERSEDE: {other:?}"
-            )));
-        }
-    };
-
-    // Read back the new relation to surface the bumped version. The
-    // PhaseAck::Superseded marker carries the replacement id but not
-    // the version stamped inside the wtxn; reading post-commit avoids
-    // duplicating the supersession bookkeeping in the handler.
-    let version = {
-        let rtxn = ctx
-            .executor
-            .tenant_store()?
-            .read_txn()
-            .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-        let new = relation_get(&rtxn, new_id)
-            .map_err(map_relation_op_error)?
-            .ok_or_else(|| OpError::PermanentFault("new relation missing post-supersede".into()))?;
-        new.version
-    };
-
-    emit_graph_event(
-        ctx,
-        EventType::RelationSuperseded,
-        GraphEventPayload::RelationSuperseded(RelationSupersededEvent {
-            old_relation_id: old_id.to_bytes(),
-            new_relation_id: new_id.to_bytes(),
-        }),
-        now,
-    )
-    .await;
-
-    Ok(RelationSupersedeResponse {
-        new_relation_id: new_id.to_bytes(),
-        version,
-    })
-}
-
-// ---------------------------------------------------------------------------
-// RELATION_TOMBSTONE
-// ---------------------------------------------------------------------------
-
-pub async fn handle_relation_tombstone(
-    req: RelationTombstoneRequest,
-    ctx: &OpsContext,
-) -> Result<RelationTombstoneResponse, OpError> {
-    check_byte_len(
-        "reason_message",
-        req.reason_message.len(),
-        REASON_MESSAGE_MAX_BYTES,
-    )?;
-    let reason = caller_tombstone_reason(req.reason)?;
-    let id = RelationId::from(req.relation_id);
-    let now = now_unix_nanos();
-
-    // Pre-submit existence + ownership check — submit-path failures
-    // collapse into WriterError::Internal, so check first to keep the
-    // missing-id case structured as OpError::NotFound. Scope-aware:
-    // another tenant's relation is indistinguishable from a missing one.
-    // The apply-layer wall re-checks atomically.
-    if !relation_id_in_caller_scope(ctx, id) {
-        return Err(OpError::NotFound {
-            what: "relation",
-            detail: format!("{id:?}"),
-        });
-    }
-
-    let real_writer = real_writer_handle(ctx)?;
-    let write_id =
-        WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
-    let request_hash = hash_relation_tombstone_request(&req);
-    let phase = Phase::Tombstone {
-        target: TombstoneTarget::Relation(id),
-        // brain-metadata's relation tombstone is binary: it flips bits and
-        // does not read this byte today. It is carried anyway so the phase
-        // records why the row was retired, the same way the statement path
-        // does, and so the reclamation pass has the classification available
-        // when it learns to read it.
-        reason: reason.as_u8(),
-        at_unix_nanos: now,
-    };
-    let write = Write::single(write_id, ctx.executor.caller_space, phase)
-        .with_namespace(ctx.executor.caller_namespace)
-        .with_request_hash(request_hash);
-    let ack = real_writer.submit(write).await.map_err(map_writer_err)?;
-    // Pull the tombstone timestamp from the ack so idempotency replays
-    // return the originally-stored value rather than today's clock.
-    let tombstoned_at_unix_nanos = match ack.single_phase() {
-        PhaseAck::Tombstoned {
-            tombstoned_at_unix_nanos,
-            ..
-        } => *tombstoned_at_unix_nanos,
-        other => {
-            return Err(OpError::PermanentFault(format!(
-                "unexpected phase ack for RELATION_TOMBSTONE: {other:?}"
-            )));
-        }
-    };
-
-    emit_graph_event(
-        ctx,
-        EventType::RelationTombstoned,
-        GraphEventPayload::RelationTombstoned(RelationTombstonedEvent {
-            relation_id: id.to_bytes(),
-            reason: req.reason_message,
-        }),
-        now,
-    )
-    .await;
-
-    Ok(RelationTombstoneResponse {
-        tombstoned_at_unix_nanos,
-    })
-}
-
-// ---------------------------------------------------------------------------
-// RELATION_LIST_FROM / _TO
-// ---------------------------------------------------------------------------
-
-pub async fn handle_relation_list_from(
-    req: RelationListFromRequest,
-    ctx: &OpsContext,
-) -> Result<RelationListFromResponseFrame, OpError> {
-    let rtxn = ctx
-        .executor
-        .tenant_store()?
-        .read_txn()
-        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-    relation_list_from(&rtxn, caller_scope(ctx), req)
 }
 
 /// RELATION_LIST_FROM of one store's read transaction: one keyset page of
@@ -627,18 +142,6 @@ fn relation_list_from(
         cumulative_count: count,
         is_final: true,
     })
-}
-
-pub async fn handle_relation_list_to(
-    req: RelationListToRequest,
-    ctx: &OpsContext,
-) -> Result<RelationListToResponseFrame, OpError> {
-    let rtxn = ctx
-        .executor
-        .tenant_store()?
-        .read_txn()
-        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-    relation_list_to(&rtxn, caller_scope(ctx), req)
 }
 
 /// RELATION_LIST_TO of one store's read transaction: one keyset page of
@@ -857,22 +360,6 @@ fn decode_relation_cursor(
         ));
     }
     Ok(Some(cursor[RELATION_CURSOR_HEADER..].to_vec()))
-}
-
-// ---------------------------------------------------------------------------
-// RELATION_TRAVERSE
-// ---------------------------------------------------------------------------
-
-pub async fn handle_relation_traverse(
-    req: RelationTraverseRequest,
-    ctx: &OpsContext,
-) -> Result<RelationTraverseResponseFrame, OpError> {
-    let rtxn = ctx
-        .executor
-        .tenant_store()?
-        .read_txn()
-        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-    relation_traverse(&rtxn, caller_scope(ctx), req)
 }
 
 /// RELATION_TRAVERSE of one store's read transaction: the paths from
@@ -1129,43 +616,6 @@ fn split_qname(q: &str) -> Result<(&str, &str), OpError> {
         .ok_or_else(|| OpError::InvalidRequest("relation_type missing ':' separator".into()))
 }
 
-/// Decode the wire evidence list into the `Vec<MemoryId>` shape the unified
-/// `Phase::UpsertRelation` carries.
-fn evidence_memories_from_create(
-    req: &RelationCreateRequest,
-) -> Result<Vec<brain_core::MemoryId>, OpError> {
-    use brain_protocol::evidence_memory_ids_from_wire;
-
-    // A relation cites memories and nothing else — no per-entry writer,
-    // confidence or extractor — so the ids are taken directly rather than
-    // through entries that would need a writer only to be discarded.
-    evidence_memory_ids_from_wire(&req.evidence)
-        .map_err(|e| OpError::InvalidRequest(format!("evidence decode: {e}")))
-}
-
-fn build_relation_from_create(
-    req: &RelationCreateRequest,
-    rt: &brain_core::RelationType,
-    now: u64,
-    interval: ValidityInterval,
-) -> Result<Relation, OpError> {
-    let memories = evidence_memories_from_create(req)?;
-
-    let id = RelationId::new();
-    Ok(Relation::new_root(
-        id,
-        rt.id,
-        EntityId::from(req.from_entity),
-        EntityId::from(req.to_entity),
-        req.confidence,
-        memories,
-        brain_core::ExtractorId::from(req.extractor_id),
-        interval.from().unwrap_or(now),
-        rt.is_symmetric,
-    )
-    .with_validity_and_properties(interval, req.properties_blob.clone()))
-}
-
 /// Project a brain-core `Relation` to a wire `RelationView` by
 /// resolving the `RelationTypeId` to its canonical qname string.
 ///
@@ -1202,71 +652,6 @@ fn project_view(
 /// `request_id` (cache key). Lets the writer detect a hash mismatch on
 /// retried request_ids and surface `Conflict` instead of silently
 /// returning a stale cached ack with different params.
-fn hash_relation_create_request(req: &RelationCreateRequest) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(b"relation_create:");
-    h.update(req.relation_type.as_bytes());
-    h.update(b"\0");
-    h.update(&req.from_entity);
-    h.update(&req.to_entity);
-    h.update(&req.properties_blob);
-    h.update(b"\0");
-    hash_evidence_ref(&mut h, &req.evidence);
-    h.update(&req.extractor_id.to_le_bytes());
-    h.update(&req.confidence.to_le_bytes());
-    h.update(&req.valid_from_unix_nanos.to_le_bytes());
-    h.update(&req.valid_to_unix_nanos.to_le_bytes());
-    h.update(&req.session_id.to_le_bytes());
-    *h.finalize().as_bytes()
-}
-
-fn hash_relation_supersede_request(req: &RelationSupersedeRequest) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(b"relation_supersede:");
-    h.update(&req.old_relation_id);
-    h.update(b"\0");
-    let inner = hash_relation_create_request(&req.new_relation);
-    h.update(&inner);
-    *h.finalize().as_bytes()
-}
-
-fn hash_relation_tombstone_request(req: &RelationTombstoneRequest) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(b"relation_tombstone:");
-    h.update(&req.relation_id);
-    h.update(b"\0");
-    h.update(&[req.reason]);
-    h.update(b"\0");
-    h.update(req.reason_message.as_bytes());
-    *h.finalize().as_bytes()
-}
-
-/// Fold the wire evidence list into the running BLAKE3 state.
-///
-/// The `inline:` tag is kept although the wire carries only a list: it is part
-/// of the idempotency key every stored replay was hashed under.
-fn hash_evidence_ref(h: &mut blake3::Hasher, ev: &brain_protocol::EvidenceRefWire) {
-    let brain_protocol::EvidenceRefWire::Inline(entries) = ev;
-    h.update(b"inline:");
-    for e in entries {
-        h.update(e);
-    }
-}
-
-/// Translate a `WriterError` into the wire error taxonomy. The unified
-/// writer collapses all apply failures into `Internal`, so a structured
-/// match isn't useful here — preserve the conflict variant cleanly and
-/// forward everything else through `ExecError::WriterFailed`.
-fn map_writer_err(err: WriterError) -> OpError {
-    OpError::ExecError(brain_planner::ExecError::WriterFailed(err))
-}
-
-// relation_type error classification lives in `OpError`'s `From` impl
-// (crate::error). `map_relation_op_error` stays local — its
-// CardinalityViolation arm needs the handler's cardinality helpers.
-
-/// Human-readable cardinality label for the wire `CardinalityViolation`
-/// error variant. Stable strings — clients key off them.
 fn cardinality_kind_str(c: Cardinality) -> &'static str {
     match c {
         Cardinality::OneToOne => "OneToOne",
