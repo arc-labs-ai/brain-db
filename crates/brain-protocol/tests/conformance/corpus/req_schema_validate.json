@@ -1,4 +1,7 @@
 {
-  "schema_document": "namespace org\ndefine relation_type mentors { from Person to Person }\n",
-  "scope": 0
+  "envelope": {},
+  "body": {
+    "schema_document": "namespace org\ndefine relation_type mentors { from Person to Person }\n",
+    "scope": 0
+  }
 }

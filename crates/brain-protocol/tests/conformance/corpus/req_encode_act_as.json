@@ -1,28 +1,36 @@
 {
-  "text": "on behalf of a tenant",
-  "session_id": 1,
-  "request_id": [
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17
-  ],
-  "txn_id": null,
-  "occurred_at_unix_nanos": null,
-  "act_as": {
-    "namespace": "tenant-acme",
-    "space": "support-bot:user123"
+  "envelope": {
+    "trace_context": {
+      "traceparent": "00-11111111111111111111111111111111-2222222222222222-01",
+      "tracestate": "fixture=conformance"
+    },
+    "idempotency_key": [
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51
+    ]
+  },
+  "body": {
+    "text": "on behalf of a tenant",
+    "session_id": 1,
+    "txn_id": null,
+    "occurred_at_unix_nanos": null,
+    "act_as": {
+      "namespace": "tenant-acme",
+      "space": "support-bot:user123"
+    }
   }
 }

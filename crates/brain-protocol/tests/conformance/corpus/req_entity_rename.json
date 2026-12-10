@@ -1,40 +1,25 @@
 {
-  "entity_id": [
-    68,
-    68,
-    68,
-    68,
-    68,
-    68,
-    68,
-    68,
-    68,
-    68,
-    68,
-    68,
-    68,
-    68,
-    68,
-    68
-  ],
-  "new_canonical_name": "Augusta Ada King",
-  "move_to_alias": true,
-  "request_id": [
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17,
-    17
-  ]
+  "envelope": {},
+  "body": {
+    "entity_id": [
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68,
+      68
+    ],
+    "new_canonical_name": "Augusta Ada King",
+    "move_to_alias": true
+  }
 }
