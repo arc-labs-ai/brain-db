@@ -351,7 +351,9 @@ fn verify_range_transaction(
             | SpaceTransactionOperationPayload::Forget(_)
             | SpaceTransactionOperationPayload::Restore(_)
             | SpaceTransactionOperationPayload::Requeue(_)
-            | SpaceTransactionOperationPayload::ForgetSession { .. } => {}
+            | SpaceTransactionOperationPayload::ForgetSession { .. }
+            | SpaceTransactionOperationPayload::CreateSession { .. }
+            | SpaceTransactionOperationPayload::DeleteSession { .. } => {}
         }
     }
 
@@ -525,7 +527,9 @@ impl SpaceTransactionEffects {
                         }
                     }
                 }
-                SpaceTransactionOperationPayload::Requeue(_) => {}
+                SpaceTransactionOperationPayload::Requeue(_)
+                | SpaceTransactionOperationPayload::CreateSession { .. }
+                | SpaceTransactionOperationPayload::DeleteSession { .. } => {}
             }
         }
         Ok(())
@@ -1168,7 +1172,9 @@ impl FingerprintLedger {
                 }
                 SpaceTransactionOperationPayload::Link(_)
                 | SpaceTransactionOperationPayload::Unlink(_)
-                | SpaceTransactionOperationPayload::Requeue(_) => {}
+                | SpaceTransactionOperationPayload::Requeue(_)
+                | SpaceTransactionOperationPayload::CreateSession { .. }
+                | SpaceTransactionOperationPayload::DeleteSession { .. } => {}
             }
         }
         Ok(())
@@ -1981,6 +1987,45 @@ impl PublishedSpaceRecords {
                             payload,
                         )?;
                         cascade_space_forget(&txn, payload, prior, member.created_at_unix_nanos())?;
+                    }
+                    SpaceTransactionOperationPayload::CreateSession {
+                        namespace_id,
+                        space_id,
+                        session_id,
+                        title,
+                    } => {
+                        let at = member.created_at_unix_nanos();
+                        let row = crate::registry::create_generation_session(
+                            &txn,
+                            RowScope::new(*namespace_id, *space_id),
+                            session_id.raw(),
+                            at,
+                            title.clone(),
+                        )
+                        .map_err(transient)?;
+                        crate::registry::record_session_create(
+                            &txn,
+                            member.request_id(),
+                            member.request_hash(),
+                            at,
+                            &row,
+                        )
+                        .map_err(transient)?;
+                    }
+                    SpaceTransactionOperationPayload::DeleteSession {
+                        namespace_id,
+                        space_id,
+                        session_id,
+                        state,
+                    } => {
+                        crate::registry::record_session_delete(
+                            &txn,
+                            RowScope::new(*namespace_id, *space_id),
+                            *session_id,
+                            member,
+                            *state,
+                        )
+                        .map_err(transient)?;
                     }
                     SpaceTransactionOperationPayload::ForgetSession {
                         namespace_id,
@@ -3632,8 +3677,8 @@ mod tests {
     #[test]
     fn forget_session_moves_the_listed_slots_to_tombstoned() {
         use crate::space_stats::{
-            reconcile_space_stats, RedbSpaceStats, StatsAnswer, StatsDimension, StatsProvider,
-            StatsReconcile,
+            reconcile_space_stats, RedbSpaceStats, SpaceStatsHeader, StatsAnswer, StatsDimension,
+            StatsProvider, StatsReconcile, SPACE_STATS_TABLE,
         };
         let scope = RowScope::new(SESSION_NS, session_space());
         let cardinality = |db: &MetadataDb, dimension| {
@@ -3649,6 +3694,15 @@ mod tests {
             outcome == StatsReconcile::Exact
         };
         let (_dir, db) = session_db();
+        let write = db.write_txn().unwrap();
+        let key = (scope.namespace_id, scope.space_id_bytes, 0xff, 0, 0);
+        let ready = SpaceStatsHeader::ready(Default::default());
+        write
+            .open_table(SPACE_STATS_TABLE)
+            .unwrap()
+            .insert(key, ready.encode_for(&key).as_slice())
+            .unwrap();
+        write.commit().unwrap();
         let listed = [1, 2].map(|slot| seed_session_memory(&db, session_space(), slot, 5));
         let kept = seed_session_memory(&db, session_space(), 3, 5);
         assert_eq!(

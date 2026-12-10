@@ -432,22 +432,6 @@ pub enum Phase {
     /// underlying memory/graph data cascade is driven by the handler.
     SpaceDelete { at_unix_nanos: u64 },
 
-    /// Explicitly provision a session registry row under the write's
-    /// `(namespace, space)` scope. Idempotent.
-    SessionCreate {
-        session_id: SessionId,
-        title: Option<String>,
-        created_at_unix_nanos: u64,
-    },
-
-    /// Delete a session registry row under the write's `(namespace, space)`
-    /// scope. `hard` records the memory-cascade mode the handler chose.
-    SessionDelete {
-        session_id: SessionId,
-        hard: bool,
-        at_unix_nanos: u64,
-    },
-
     /// Close the contest over one `(subject, predicate)` cell in favour of
     /// `survivor`. Every other contesting claim is superseded by the
     /// survivor, the survivor returns to `Current`, and the conflict row
@@ -688,14 +672,6 @@ pub enum PhaseAck {
         /// Memories the erase removed.
         memories_purged: u64,
     },
-    /// A session registry row was provisioned.
-    SessionCreated {
-        created: bool,
-    },
-    /// A session registry row was removed.
-    SessionDeleted {
-        existed: bool,
-    },
 }
 
 /// Metric phase labels for the unified writer.
@@ -723,12 +699,10 @@ pub enum WritePhase {
     RejectMerge,
     SpaceCreate,
     SpaceDelete,
-    SessionCreate,
-    SessionDelete,
 }
 
 impl WritePhase {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 22] = [
         Self::UpsertMemory,
         Self::UpsertEntity,
         Self::UpsertStatement,
@@ -751,8 +725,6 @@ impl WritePhase {
         Self::RejectMerge,
         Self::SpaceCreate,
         Self::SpaceDelete,
-        Self::SessionCreate,
-        Self::SessionDelete,
     ];
 
     #[must_use]
@@ -780,8 +752,6 @@ impl WritePhase {
             Self::RejectMerge => "reject_merge",
             Self::SpaceCreate => "space_create",
             Self::SpaceDelete => "space_delete",
-            Self::SessionCreate => "session_create",
-            Self::SessionDelete => "session_delete",
         }
     }
 }
@@ -858,8 +828,6 @@ impl Phase {
             Self::RejectMerge { .. } => WritePhase::RejectMerge,
             Self::SpaceCreate { .. } => WritePhase::SpaceCreate,
             Self::SpaceDelete { .. } => WritePhase::SpaceDelete,
-            Self::SessionCreate { .. } => WritePhase::SessionCreate,
-            Self::SessionDelete { .. } => WritePhase::SessionDelete,
         }
     }
 

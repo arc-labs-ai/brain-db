@@ -80,15 +80,6 @@ fn exact_space_refusals() -> Vec<(RequestBody, &'static str, ExactSpaceRefusalRe
         (reason(), "REASON", Reason::NoGenerationReader),
         (query_trace(), "QUERY_TRACE", Reason::NoGenerationReader),
         (
-            RequestBody::SessionCreate(SessionCreateRequest {
-                session_id: 9,
-                title: None,
-                act_as: None,
-            }),
-            "SESSION_CREATE",
-            Reason::ImplicitSession,
-        ),
-        (
             RequestBody::AdminListMergeProposals(AdminListMergeProposalsRequest { limit: 1 }),
             "ADMIN_LIST_MERGE_PROPOSALS",
             Reason::NoGenerationRecord,
@@ -404,7 +395,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
         "refused:ENCODE_VECTOR_DIRECT",
         "space-required",
     ),
-    ("SessionCreate", "refused:SESSION_CREATE", "space-required"),
+    ("SessionCreate", "owner:SessionCreate", "space-required"),
     ("Plan", "refused:PLAN", "space-required"),
     ("Reason", "refused:REASON", "space-required"),
     ("QueryTrace", "refused:QUERY_TRACE", "space-required"),
@@ -516,4 +507,21 @@ fn native_route_authorization_precedes_space_refusals() {
             RequestCaller::from_scope(space, [1; 16], [2; 16], "acme".into(), bits::RECALL);
         assert_eq!(NativeRoute::for_caller(plan(), &allowed).unwrap(), expected);
     }
+}
+
+#[test]
+fn session_create_routes_to_space_owner() {
+    let request = SessionCreateRequest {
+        session_id: 9,
+        title: Some("explicit".into()),
+        act_as: None,
+    };
+    assert!(matches!(
+        NativeRoute::of(RequestBody::SessionCreate(request.clone()), EXACT),
+        NativeRoute::Owner(OwnerRequest::SessionCreate(routed)) if routed == request
+    ));
+    assert!(matches!(
+        NativeRoute::of(RequestBody::SessionCreate(request), SpaceId::NIL),
+        NativeRoute::SpaceRequired
+    ));
 }

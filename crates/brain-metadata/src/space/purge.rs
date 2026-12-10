@@ -1382,7 +1382,7 @@ mod tests {
     use crate::entity::types::entity_type_intern;
     use crate::extractor::ops::extractor_intern;
     use crate::namespace::namespace_intern_or_get;
-    use crate::registry::{session_create, space_create};
+    use crate::registry::{create_generation_session, space_create};
     use crate::relation::ops::relation_create;
     use crate::relation::types::relation_type_intern;
     use crate::schema::predicate::{predicate_intern, predicate_review_record};
@@ -1684,8 +1684,8 @@ mod tests {
             None,
         )
         .expect("space create");
-        session_create(&wtxn, space_keys, namespace_id, space, 1, T0, None).expect("session 1");
-        session_create(&wtxn, space_keys, namespace_id, space, 2, T0 + 1, None).expect("session 2");
+        create_generation_session(&wtxn, scope, 1, T0, None).expect("session 1");
+        create_generation_session(&wtxn, scope, 2, T0 + 1, None).expect("session 2");
 
         // Memories, with every derived row a memory owns.
         let mut memories = Vec::new();

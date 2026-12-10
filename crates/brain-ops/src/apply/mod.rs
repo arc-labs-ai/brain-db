@@ -465,10 +465,6 @@ pub fn dispatch(
         Phase::SpaceDelete { .. } => {
             registry::apply_space_delete(wtxn, store.aids(), store.space_keys(), phase, write)
         }
-        Phase::SessionCreate { .. } => {
-            registry::apply_session_create(wtxn, store.space_keys(), phase, write)
-        }
-        Phase::SessionDelete { .. } => registry::apply_session_delete(wtxn, phase, write),
     }
 }
 

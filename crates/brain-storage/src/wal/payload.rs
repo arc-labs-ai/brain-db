@@ -70,9 +70,9 @@ pub use space_subject_erase::{
     SPACE_SUBJECT_ERASE_PAYLOAD_LEN,
 };
 pub use space_transaction::{
-    DerivationRequeuePayload, DerivationRequeueSelector, SpaceTransactionOperation,
-    SpaceTransactionOperationPayload, SpaceTransactionPayload, SpaceTransactionPayloadError,
-    MAX_SPACE_TRANSACTION_OPS,
+    DerivationRequeuePayload, DerivationRequeueSelector, SessionDeleteState,
+    SpaceTransactionOperation, SpaceTransactionOperationPayload, SpaceTransactionPayload,
+    SpaceTransactionPayloadError, MAX_SPACE_TRANSACTION_OPS, SESSION_TITLE_MAX_BYTES,
 };
 
 /// Opaque 16-byte fingerprint of an embedding model.
@@ -817,7 +817,7 @@ impl PhaseBodyRecord {
     pub fn new(kind: WalRecordKind, space_id: SpaceId, body: Vec<u8>) -> Self {
         debug_assert!(
             kind.has_opaque_body(),
-            "PhaseBodyRecord requires a opaque-body kind (0x10..=0x51, 0x60..=0x63); got {kind:?}"
+            "PhaseBodyRecord requires a opaque-body kind (0x10..=0x51, 0x60..=0x61); got {kind:?}"
         );
         Self {
             kind,
@@ -992,9 +992,7 @@ impl WalPayload {
             | WalRecordKind::Audit
             | WalRecordKind::StageCompleted
             | WalRecordKind::SpaceCreate
-            | WalRecordKind::SpaceDelete
-            | WalRecordKind::SessionCreate
-            | WalRecordKind::SessionDelete => {
+            | WalRecordKind::SpaceDelete => {
                 // Layout: space_id (16 B) || opaque body. The body
                 // remains opaque to the framing layer; phases 16+
                 // supply typed parsers via their own sinks.

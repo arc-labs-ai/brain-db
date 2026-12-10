@@ -1,31 +1,27 @@
-//! SESSION_DELETE on an exact space: forget every active memory of one
-//! session of the caller's generation.
-//!
-//! The delete runs as a sequence of lane jobs on the space. Each job selects
-//! up to [`SESSION_FORGET_BATCH`] of the session's active memories, lowest
-//! memory id first, and commits them as one session FORGET member of a space
-//! transaction, synced to the WAL before it applies; replay forgets exactly
-//! the memories the record lists. The delete ends with the first job that
-//! selects fewer than a full batch. A delete interrupted between records
-//! leaves the remaining memories active, and a retry of the request forgets
-//! them.
-//!
-//! A soft delete keeps each memory restorable for the FORGET grace; a hard
-//! delete is final, and is refused while any legal hold names the space,
-//! space-wide or for one subject. The default session is never deleted. The
-//! namespace store's session registry row is not touched.
+//! Exact-space session lifecycle. The owner commits the session registry and
+//! request receipts in the generation transaction after WAL sync. DELETE
+//! drains the active-memory index in batches. ENCODE and RESTORE may add
+//! memories between batches; the terminal batch removes the drained row.
 
 use std::sync::Arc;
 
 use brain_core::{NamespaceId, RequestId, SessionId, SpaceId, TxnId};
 use brain_metadata::legal_hold::legal_holds_in_space_in_write;
-use brain_metadata::{select_session_forget, RowScope};
+use brain_metadata::registry::{
+    read_session_create_receipt, read_session_delete_receipt, session_delete_incarnation,
+};
+use brain_metadata::session_get;
+use brain_metadata::session_memories_first_n;
+use brain_metadata::RowScope;
 use brain_ops::index::text_indexer::LexicalChange;
 use brain_ops::writer::WalSinkError;
 use brain_ops::{OpError, RequestCaller};
-use brain_protocol::{SessionDeleteRequest, SessionDeleteResponse};
+use brain_protocol::{
+    SessionCreateRequest, SessionCreateResponse, SessionDeleteRequest, SessionDeleteResponse,
+};
 use brain_storage::wal::payload::{
-    ForgetMode, SpaceTransactionOperation, SpaceTransactionPayload, MAX_SPACE_TRANSACTION_OPS,
+    ForgetMode, SessionDeleteState, SpaceTransactionOperation, SpaceTransactionPayload,
+    MAX_SPACE_TRANSACTION_OPS, SESSION_TITLE_MAX_BYTES,
 };
 use brain_storage::wal::Lsn;
 use uuid::Uuid;
@@ -35,13 +31,157 @@ use super::transaction::{PendingTransaction, SettledTransaction};
 use super::writes::{Effect, LaneCtx, Stage, StageError};
 use super::{now_unix_nanos, unavailable, SpaceOperations};
 
-/// The most memories one session FORGET record lists.
-const SESSION_FORGET_BATCH: u16 = {
-    assert!(MAX_SPACE_TRANSACTION_OPS <= u16::MAX as usize);
-    MAX_SPACE_TRANSACTION_OPS as u16
-};
-
 const SESSION_FORGET_DOMAIN: &[u8] = b"brain:space-session-forget:v1";
+
+/// Explicit provisioning for a session in the owner generation.
+pub struct SessionCreateWrite {
+    session: SessionId,
+    title: Option<String>,
+    request: RequestId,
+}
+
+pub struct PendingSessionCreate {
+    transaction: PendingTransaction,
+    response: SessionCreateResponse,
+}
+
+impl SpaceOperations {
+    pub async fn create_session(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        request: SessionCreateRequest,
+    ) -> Result<SessionCreateResponse, OpError> {
+        caller.require(brain_metadata::api_keys::bits::ENCODE, "SESSION_CREATE")?;
+        if let Some(title) = &request.title {
+            if title.len() > SESSION_TITLE_MAX_BYTES {
+                return Err(OpError::InvalidField {
+                    field: "title".into(),
+                    expected: Some(format!("at most {SESSION_TITLE_MAX_BYTES} UTF-8 bytes")),
+                    actual: Some(title.len().to_string()),
+                    reason: "session title exceeds the byte limit".into(),
+                });
+            }
+        }
+        let key = self.slot_key(&caller).await?;
+        let job = SessionCreateWrite {
+            session: SessionId(request.session_id),
+            title: request.title,
+            request: RequestId::from(caller.operation_key()?),
+        };
+        self.submit(key, job, JobClass::Foreground, None).await
+    }
+}
+
+impl SessionCreateWrite {
+    pub fn stage(
+        self,
+        ctx: &mut LaneCtx<'_>,
+    ) -> Stage<SessionCreateResponse, PendingSessionCreate> {
+        self.try_stage(ctx).into()
+    }
+
+    fn try_stage(
+        self,
+        ctx: &LaneCtx<'_>,
+    ) -> Result<Stage<SessionCreateResponse, PendingSessionCreate>, StageError> {
+        let namespace = ctx.namespace();
+        let space = ctx.identity().space();
+        let session_id = self.session.raw();
+        let now = now_unix_nanos()?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"brain:space-session-create:v1");
+        hasher.update(&session_id.to_le_bytes());
+        hasher.update(&[u8::from(self.title.is_some())]);
+        if let Some(title) = &self.title {
+            hasher.update(title.as_bytes());
+        }
+        let digest = *hasher.finalize().as_bytes();
+        let (receipt, row) = ctx.records().with_scoped_snapshot(unavailable, |txn, _| {
+            let receipt =
+                read_session_create_receipt(txn, self.request, now).map_err(unavailable)?;
+            let row = if receipt.is_none() {
+                session_get(txn, namespace.raw(), space.into(), session_id).map_err(unavailable)?
+            } else {
+                None
+            };
+            Ok((receipt, row))
+        })?;
+        let response = |created, (created_at_unix_nanos, last_active_unix_nanos, memory_count)| {
+            SessionCreateResponse {
+                space_id: space.into(),
+                session_id,
+                created,
+                created_at_unix_nanos,
+                last_active_unix_nanos,
+                memory_count,
+            }
+        };
+        if let Some(receipt) = receipt {
+            if !receipt.matches(digest) {
+                return Err(OpError::Conflict(
+                    "request id already used with different session inputs".into(),
+                )
+                .into());
+            }
+            return Ok(Stage::Answer(Ok(response(
+                false,
+                receipt.original_fields(),
+            ))));
+        }
+        let answer = match row {
+            Some(row) => response(
+                false,
+                (
+                    row.created_at_unix_nanos,
+                    row.last_active_unix_nanos,
+                    row.memory_count,
+                ),
+            ),
+            None => response(true, (now, now, 0)),
+        };
+        let member = SpaceTransactionOperation::create_session(
+            namespace,
+            space,
+            self.session,
+            self.title,
+            self.request,
+            digest,
+            now,
+        )
+        .map_err(unavailable)?;
+        let transaction = SpaceTransactionPayload::new_group(
+            ctx.identity(),
+            TxnId(Uuid::now_v7()),
+            now,
+            vec![member],
+        )
+        .map_err(unavailable)?;
+        Ok(Stage::Append {
+            record: transaction.wal_record(),
+            pending: PendingSessionCreate {
+                transaction: PendingTransaction::admin(transaction),
+                response: answer,
+            },
+        })
+    }
+}
+
+impl PendingSessionCreate {
+    pub fn finish(
+        self,
+        ctx: &LaneCtx<'_>,
+        outcome: Result<Lsn, WalSinkError>,
+    ) -> (Effect, Result<SessionCreateResponse, OpError>) {
+        let (effect, settled) = self.transaction.finish(ctx, outcome);
+        let answer = settled.and_then(|settled| match settled {
+            SettledTransaction::Admin => Ok(self.response),
+            SettledTransaction::Scoped(_) | SettledTransaction::Single(_) => Err(
+                OpError::Internal("session CREATE settled as a client operation".into()),
+            ),
+        });
+        (effect, answer)
+    }
+}
 
 /// One lane job of a SESSION_DELETE: forget the session's next batch of
 /// active memories.
@@ -51,32 +191,21 @@ pub struct SessionForgetWrite {
     request_id: [u8; 16],
 }
 
-/// What one job of a SESSION_DELETE forgot.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SessionForgetBatch {
-    forgotten: u16,
+/// A committed terminal result or a request to submit the next batch.
+pub enum SessionForgetBatch {
+    Continue,
+    Complete { existed: bool, forgotten: u64 },
 }
 
-impl SessionForgetBatch {
-    /// A full batch may leave more of the session's memories active.
-    fn full(self) -> bool {
-        self.forgotten == SESSION_FORGET_BATCH
-    }
-}
-
-/// A staged session FORGET: its one-member transaction and batch answer.
+/// A staged session DELETE batch and its answer.
 pub struct PendingSessionForget {
     transaction: PendingTransaction,
     answer: SessionForgetBatch,
 }
 
 impl SpaceOperations {
-    /// Forget every active memory of the caller's session `request.session_id`
-    /// in the caller's exact generation, as a soft FORGET or, with
-    /// `request.hard`, a hard one. Answers how many memories were forgotten;
-    /// `existed` is false when the session had no active memory. A hard
-    /// delete in a space under legal hold is refused with a conflict before
-    /// any memory is forgotten. Requires the FORGET permission.
+    /// Drain and remove a session of the caller's exact generation.
+    /// Requires FORGET. The default session cannot be removed.
     pub async fn delete_session(
         self: Arc<Self>,
         caller: RequestCaller,
@@ -95,31 +224,29 @@ impl SpaceOperations {
         } else {
             ForgetMode::Soft
         };
-        let mut memories_forgotten = 0u64;
+        let request_id = caller.operation_key()?;
         loop {
             let job = SessionForgetWrite {
                 session,
                 mode,
-                request_id: caller.operation_key()?,
+                request_id,
             };
-            let batch = self.submit(key, job, JobClass::Foreground, None).await?;
-            memories_forgotten += u64::from(batch.forgotten);
-            if !batch.full() {
-                break;
+            let result = self.submit(key, job, JobClass::Foreground, None).await?;
+            if let SessionForgetBatch::Complete { existed, forgotten } = result {
+                return Ok(SessionDeleteResponse {
+                    space_id: caller.space_id.into(),
+                    session_id: request.session_id,
+                    existed,
+                    memories_forgotten: forgotten,
+                });
             }
         }
-        Ok(SessionDeleteResponse {
-            space_id: caller.space_id.into(),
-            session_id: request.session_id,
-            existed: memories_forgotten > 0,
-            memories_forgotten,
-        })
     }
 }
 
 impl SessionForgetWrite {
-    /// Answer a session with no active memory, refuse a hard delete under
-    /// legal hold, or yield the batch's one-member transaction.
+    /// Return a bound result or stage the next batch of a session deletion.
+    /// A new hard batch requires the space to be free of legal holds.
     pub fn stage(self, ctx: &mut LaneCtx<'_>) -> Stage<SessionForgetBatch, PendingSessionForget> {
         self.try_stage(ctx).into()
     }
@@ -131,41 +258,126 @@ impl SessionForgetWrite {
         let namespace = ctx.namespace();
         let space = ctx.identity().space();
         let hard = self.mode == ForgetMode::Hard;
+        let now = now_unix_nanos()?;
+        let request_id = RequestId::from(self.request_id);
+        let digest = request_hash(namespace, space, &self);
+        let (receipt, incarnation, row_exists, mut memories) =
+            ctx.records().with_scoped_snapshot(unavailable, |txn, _| {
+                let receipt =
+                    read_session_delete_receipt(txn, request_id, now).map_err(unavailable)?;
+                let incarnation =
+                    session_delete_incarnation(txn, self.session).map_err(unavailable)?;
+                let row = session_get(txn, namespace.raw(), space.into(), self.session.raw())
+                    .map_err(unavailable)?;
+                let memories =
+                    session_memories_first_n(txn, self.session, MAX_SPACE_TRANSACTION_OPS + 1)
+                        .map_err(unavailable)?;
+                Ok((receipt, incarnation, row.is_some(), memories))
+            })?;
+        let prior_forgotten = if let Some(receipt) = receipt {
+            if !receipt.matches(digest) {
+                return Err(OpError::Conflict(
+                    "request id already used with different session inputs".into(),
+                )
+                .into());
+            }
+            match receipt.state() {
+                SessionDeleteState::Absent => {
+                    return Ok(Stage::Answer(Ok(SessionForgetBatch::Complete {
+                        existed: false,
+                        forgotten: 0,
+                    })));
+                }
+                SessionDeleteState::Removed { forgotten } => {
+                    return Ok(Stage::Answer(Ok(SessionForgetBatch::Complete {
+                        existed: true,
+                        forgotten,
+                    })));
+                }
+                SessionDeleteState::Draining {
+                    incarnation: original,
+                    forgotten,
+                } => {
+                    if incarnation != Some(original) {
+                        return Ok(Stage::Answer(Ok(SessionForgetBatch::Complete {
+                            existed: true,
+                            forgotten,
+                        })));
+                    }
+                    forgotten
+                }
+            }
+        } else {
+            0
+        };
         if hard {
             refuse_held_space(ctx, namespace, space)?;
         }
-        let memories = ctx.records().with_scoped_snapshot(unavailable, |txn, _| {
-            select_session_forget(txn, self.session, SESSION_FORGET_BATCH).map_err(unavailable)
-        })?;
-        if memories.is_empty() {
-            return Ok(Stage::Answer(Ok(SessionForgetBatch::default())));
-        }
-        let answer = SessionForgetBatch {
-            forgotten: u16::try_from(memories.len()).map_err(unavailable)?,
+        let more = memories.len() > MAX_SPACE_TRANSACTION_OPS;
+        memories.truncate(MAX_SPACE_TRANSACTION_OPS);
+        let forgotten = prior_forgotten
+            .checked_add(memories.len() as u64)
+            .ok_or_else(|| OpError::Internal("session DELETE count overflow".into()))?;
+        let tx_id = TxnId(Uuid::now_v7());
+        let (state, answer) = if more {
+            (
+                SessionDeleteState::Draining {
+                    incarnation: incarnation.unwrap_or(tx_id),
+                    forgotten,
+                },
+                SessionForgetBatch::Continue,
+            )
+        } else if row_exists {
+            (
+                SessionDeleteState::Removed { forgotten },
+                SessionForgetBatch::Complete {
+                    existed: true,
+                    forgotten,
+                },
+            )
+        } else {
+            (
+                SessionDeleteState::Absent,
+                SessionForgetBatch::Complete {
+                    existed: false,
+                    forgotten: 0,
+                },
+            )
         };
         let lexical = memories
             .iter()
             .map(|&id| LexicalChange::MemoryForgotten { id, space, hard })
             .collect();
-        let now = now_unix_nanos()?;
-        let member = SpaceTransactionOperation::forget_session(
-            namespace,
-            space,
-            self.session,
-            self.mode,
-            memories,
-            RequestId(Uuid::now_v7()),
-            request_hash(namespace, space, &self),
-            now,
-        )
-        .map_err(unavailable)?;
-        let transaction = SpaceTransactionPayload::new_group(
-            ctx.identity(),
-            TxnId(Uuid::now_v7()),
-            now,
-            vec![member],
-        )
-        .map_err(unavailable)?;
+        let mut members = Vec::with_capacity(2);
+        if !memories.is_empty() {
+            members.push(
+                SpaceTransactionOperation::forget_session(
+                    namespace,
+                    space,
+                    self.session,
+                    self.mode,
+                    memories,
+                    RequestId(Uuid::now_v7()),
+                    digest,
+                    now,
+                )
+                .map_err(unavailable)?,
+            );
+        }
+        members.push(
+            SpaceTransactionOperation::delete_session(
+                namespace,
+                space,
+                self.session,
+                state,
+                request_id,
+                digest,
+                now,
+            )
+            .map_err(unavailable)?,
+        );
+        let transaction = SpaceTransactionPayload::new_group(ctx.identity(), tx_id, now, members)
+            .map_err(unavailable)?;
         Ok(Stage::Append {
             record: transaction.wal_record(),
             pending: PendingSessionForget {

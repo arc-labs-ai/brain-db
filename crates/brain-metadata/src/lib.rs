@@ -178,9 +178,8 @@ pub use registry::keys::{
     keystore_names, InMemorySpaceKeys, KeystoreSpaceKeys, RefuseSpaceKeys, SpaceKeyError, SpaceKeys,
 };
 pub use registry::{
-    session_create, session_delete_registry, session_get, session_list, space_create,
-    space_delete_registry, space_get, space_list, touch_on_write, RegistryError, SessionListEntry,
-    SpaceListEntry,
+    session_get, session_list, space_create, space_delete_registry, space_get, space_list,
+    touch_on_write, RegistryError, SessionListEntry, SpaceListEntry,
 };
 pub use relation::ops::{
     relation_create, relation_get, relation_history, relation_list_from, relation_list_from_page,

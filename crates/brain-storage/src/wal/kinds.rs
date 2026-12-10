@@ -10,7 +10,7 @@
 //!   opaque bodies, with reserved gaps inside the block for grouping.
 //!   `0x23..=0x25` are the three currency-moving statement operations
 //!   (§6c): resolve-conflict, retroactive invalidation and re-tier.
-//! - **0x60..=0x63** — registry kinds (space / session), also opaque-bodied.
+//! - **0x60..=0x61** — space registry kinds, also opaque-bodied.
 //! - **0x64..=0x70** — typed memory lifecycle and space generation records.
 //!   `0x6B..=0x6D` are the space edit, schema and usage requests; `0x6E`
 //!   retires one space generation; `0x6F` erases one subject from one space
@@ -92,15 +92,11 @@ pub enum WalRecordKind {
     /// records.
     StageCompleted = 0x51,
 
-    // ---- Registry phases (space / session) ----
+    // ---- Space registry phases ----
     /// 0x60 — space registry row created / provisioned.
     SpaceCreate = 0x60,
     /// 0x61 — space scope-prefix delete (registry + cascade).
     SpaceDelete = 0x61,
-    /// 0x62 — session registry row created / provisioned.
-    SessionCreate = 0x62,
-    /// 0x63 — session registry row deleted.
-    SessionDelete = 0x63,
 
     // ---- Memory-lifecycle extension (v1-minor, additive) ----
     /// 0x64 — un-tombstone a soft-forgotten memory (FORGET soft-cascade
@@ -182,8 +178,6 @@ impl WalRecordKind {
             0x51 => Self::StageCompleted,
             0x60 => Self::SpaceCreate,
             0x61 => Self::SpaceDelete,
-            0x62 => Self::SessionCreate,
-            0x63 => Self::SessionDelete,
             0x64 => Self::RestoreMemory,
             0x65 => Self::SpaceEncode,
             0x66 => Self::SpaceTransaction,
@@ -206,14 +200,14 @@ impl WalRecordKind {
     }
 
     /// `true` for opaque-body kinds: the typed-graph block
-    /// (`0x10..=0x51`) and the registry block (`0x60..=0x63`). `false` for
+    /// (`0x10..=0x51`) and the registry block (`0x60..=0x61`). `false` for
     /// `RestoreMemory`, which carries a first-class typed payload. The
     /// substrate WAL apply-paths ignore opaque bodies; their hydration
     /// goes through the typed-graph sinks.
     #[must_use]
     pub const fn has_opaque_body(self) -> bool {
         let d = self as u8;
-        (d >= 0x10 && d <= 0x51) || (d >= 0x60 && d <= 0x63)
+        (d >= 0x10 && d <= 0x51) || (d >= 0x60 && d <= 0x61)
     }
 }
 
@@ -256,8 +250,6 @@ pub const ALL_KINDS: &[WalRecordKind] = &[
     // Registry phases.
     WalRecordKind::SpaceCreate,
     WalRecordKind::SpaceDelete,
-    WalRecordKind::SessionCreate,
-    WalRecordKind::SessionDelete,
     // Memory-lifecycle extension.
     WalRecordKind::RestoreMemory,
     WalRecordKind::SpaceEncode,
@@ -319,8 +311,6 @@ mod tests {
         // Registry and memory-lifecycle kinds.
         assert_eq!(WalRecordKind::SpaceCreate.as_u8(), 0x60);
         assert_eq!(WalRecordKind::SpaceDelete.as_u8(), 0x61);
-        assert_eq!(WalRecordKind::SessionCreate.as_u8(), 0x62);
-        assert_eq!(WalRecordKind::SessionDelete.as_u8(), 0x63);
         assert_eq!(WalRecordKind::RestoreMemory.as_u8(), 0x64);
         assert_eq!(WalRecordKind::SpaceEncode.as_u8(), 0x65);
         assert_eq!(WalRecordKind::SpaceTransaction.as_u8(), 0x66);
@@ -351,6 +341,8 @@ mod tests {
         assert_eq!(WalRecordKind::from_u8(0x16), None);
         assert_eq!(WalRecordKind::from_u8(0x26), None);
         assert_eq!(WalRecordKind::from_u8(0x41), None); // extractor toggle removed
+        assert_eq!(WalRecordKind::from_u8(0x62), None);
+        assert_eq!(WalRecordKind::from_u8(0x63), None);
         assert_eq!(WalRecordKind::from_u8(0x52), None); // beyond 0x51 stage-completed
         assert_eq!(WalRecordKind::from_u8(0x71), None); // first past the space kinds
         assert_eq!(WalRecordKind::from_u8(0x7F), None);
@@ -365,8 +357,8 @@ mod tests {
         let seen: std::collections::HashSet<u8> = ALL_KINDS.iter().map(|k| k.as_u8()).collect();
         assert_eq!(
             seen.len(),
-            49,
-            "14 substrate + 18 graph + 4 registry + 13 typed memory and space kinds"
+            47,
+            "14 substrate + 18 graph + 2 registry + 13 typed memory and space kinds"
         );
         for v in [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
             assert!(
@@ -376,8 +368,8 @@ mod tests {
         }
         for v in [
             0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x30, 0x31,
-            0x32, 0x40, 0x50, 0x51, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
-            0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F, 0x70,
+            0x32, 0x40, 0x50, 0x51, 0x60, 0x61, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B,
+            0x6C, 0x6D, 0x6E, 0x6F, 0x70,
         ] {
             assert!(
                 seen.contains(&v),

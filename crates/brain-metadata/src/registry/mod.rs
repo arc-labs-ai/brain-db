@@ -10,7 +10,7 @@
 //!
 //! - A space/session row is created two ways: **implicitly** on first write
 //!   ([`touch_on_write`], zero-ceremony) and **explicitly** via the CRUD
-//!   helpers ([`space_create`] / [`session_create`], idempotent provision).
+//!   helpers ([`space_create`] and [`create_generation_session`]).
 //! - Isolation is the table key's leading `(namespace_id, space_id)` prefix —
 //!   a range scan for one scope can never traverse another's rows.
 //!
@@ -532,54 +532,36 @@ pub fn space_delete_registry(
 // Session CRUD.
 // ---------------------------------------------------------------------------
 
-/// Explicit session provision. Idempotent: a create for an existing
-/// `(namespace, space, session_id)` returns the existing row. Ensures the
-/// owning space registry row exists (creating it on first sight). Returns
-/// `(row, created)`.
-///
-/// The owning space row is written before the session row, so a create whose
-/// space cannot be provisioned writes no session: a session is never
-/// addressable without the space that owns it.
-#[allow(clippy::too_many_arguments)]
-pub fn session_create(
-    wtxn: &WriteTransaction,
-    space_keys: &dyn SpaceKeys,
-    namespace_id: u32,
-    space_id: [u8; 16],
+/// Insert an explicit session into the already opened generation.
+pub fn create_generation_session(
+    txn: &WriteTransaction,
+    scope: RowScope,
     session_id: u64,
-    at_unix_nanos: u64,
+    at: u64,
     title: Option<String>,
-) -> Result<(SessionMetadata, bool), RegistryError> {
-    let key = session_key(namespace_id, space_id, session_id);
-    {
-        let sessions = wtxn.open_table(SESSIONS_TABLE)?;
-        let existing = {
-            let g = sessions.get(&key)?;
-            g.map(|v| v.value())
-        };
-        if let Some(m) = existing {
-            return Ok((m, false));
-        }
+) -> Result<SessionMetadata, RegistryError> {
+    let namespace = scope.namespace().raw();
+    let space = <[u8; 16]>::from(scope.space());
+    let key = session_key(namespace, space, session_id);
+    let mut sessions = txn.open_table(SESSIONS_TABLE)?;
+    if let Some(existing) = sessions.get(&key)? {
+        return Ok(existing.value());
     }
-    // Create the owning space row on first sight, before the session row, so
-    // a session never becomes addressable without its parent. A session
-    // create carries no space string of its own; the owning space's string is
-    // set by its own create / first string-bearing write.
-    ensure_space_row(wtxn, space_keys, namespace_id, space_id, "", at_unix_nanos)?;
-    let m = SessionMetadata::new(at_unix_nanos, title);
-    {
-        let mut sessions = wtxn.open_table(SESSIONS_TABLE)?;
-        sessions.insert(&key, &m)?;
-        let mut scope = wtxn.open_table(SESSION_BY_SCOPE_TABLE)?;
-        scope.insert(
-            &session_scope_key(namespace_id, space_id, at_unix_nanos, session_id),
-            &(),
-        )?;
-    }
-    // Keep the owning space's session_count coherent.
-    bump_space_counts(wtxn, namespace_id, space_id, true, false)?;
-    Ok((m, true))
+    let row = SessionMetadata::new(at, title);
+    sessions.insert(&key, &row)?;
+    txn.open_table(SESSION_BY_SCOPE_TABLE)?
+        .insert(&session_scope_key(namespace, space, at, session_id), &())?;
+    bump_space_counts(txn, namespace, space, true, false)?;
+    Ok(row)
 }
+
+mod session_receipt;
+pub use session_receipt::{
+    read_session_create_receipt, read_session_delete_receipt, session_delete_incarnation,
+    SessionCreateReceipt, SessionDeleteError, SessionDeleteReceipt,
+};
+#[cfg(target_os = "linux")]
+pub use session_receipt::{record_session_create, record_session_delete};
 
 /// Read one session registry row.
 pub fn session_get(
@@ -588,7 +570,11 @@ pub fn session_get(
     space_id: [u8; 16],
     session_id: u64,
 ) -> Result<Option<SessionMetadata>, RegistryError> {
-    let t = rtxn.open_table(SESSIONS_TABLE)?;
+    let t = match rtxn.open_table(SESSIONS_TABLE) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     let row = t
         .get(&session_key(namespace_id, space_id, session_id))?
         .map(|g| g.value());
@@ -627,27 +613,41 @@ pub fn session_list(
     Ok(out)
 }
 
-/// Removes the session row and its scope-index entry and decrements the space's
-/// `session_count`. A session that still holds live memories keeps its row.
-/// `true` means a row was found.
-pub fn session_delete_registry(
+/// Remove a drained generation session and its LIST index entry.
+pub fn remove_drained_session(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    session: brain_core::SessionId,
+) -> Result<bool, SessionDeleteError> {
+    if !crate::space_session_index::session_memories_first_n(txn, session, 1)?.is_empty() {
+        return Err(SessionDeleteError::ActiveMemories);
+    }
+    let session_id = session.raw();
+    let namespace = scope.namespace().raw();
+    let space = <[u8; 16]>::from(scope.space());
+    let last_active = {
+        let sessions = txn.open_table(SESSIONS_TABLE)?;
+        let value = sessions
+            .get(session_key(namespace, space, session_id))?
+            .map(|row| row.value().last_active_unix_nanos);
+        value
+    };
+    if let Some(last_active) = last_active {
+        remove_session_row(txn, namespace, space, session_id, last_active)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+fn remove_session_row(
     wtxn: &WriteTransaction,
     namespace_id: u32,
     space_id: [u8; 16],
     session_id: u64,
-) -> Result<bool, RegistryError> {
+    last_active: u64,
+) -> Result<(), RegistryError> {
     let key = session_key(namespace_id, space_id, session_id);
-    let existing: Option<SessionMetadata> = {
-        let sessions = wtxn.open_table(SESSIONS_TABLE)?;
-        let g = sessions.get(&key)?;
-        g.map(|x| x.value())
-    };
-    let Some(m) = existing else {
-        return Ok(false);
-    };
-    if m.memory_count > 0 {
-        return Ok(true);
-    }
     {
         let mut sessions = wtxn.open_table(SESSIONS_TABLE)?;
         sessions.remove(&key)?;
@@ -655,7 +655,7 @@ pub fn session_delete_registry(
         scope.remove(&session_scope_key(
             namespace_id,
             space_id,
-            m.last_active_unix_nanos,
+            last_active,
             session_id,
         ))?;
     }
@@ -666,7 +666,7 @@ pub fn session_delete_registry(
         sm.session_count = sm.session_count.saturating_sub(1);
         row.insert(&sm)?;
     }
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(all(test, not(miri)))]
@@ -916,7 +916,12 @@ mod tests {
             tombstone_space_memory(&w, 3, space).unwrap();
             tombstone_session_memory(&w, 3, space, 7).unwrap();
         }
-        assert!(session_delete_registry(&w, 3, space, 7).unwrap());
+        assert!(remove_drained_session(
+            &w,
+            RowScope::from_bytes(3, space),
+            brain_core::SessionId(7)
+        )
+        .unwrap());
         w.commit().unwrap();
 
         let r = db.read_txn().unwrap();
@@ -950,7 +955,21 @@ mod tests {
         let space = [0x11; 16];
         let w = db.write_txn().unwrap();
         touch_on_write(&w, &keys, 3, space, "u:1", 7, 100, true).unwrap();
-        assert!(session_delete_registry(&w, 3, space, 7).unwrap());
+        let scope = RowScope::from_bytes(3, space);
+        let memory = brain_core::MemoryId::pack(3, 1, 1);
+        crate::test_support::write_memory(&w, scope, memory).unwrap();
+        {
+            let mut rows = w.open_table(crate::tables::memory::MEMORIES_TABLE).unwrap();
+            let mut slot = rows.get_mut(memory.to_be_bytes()).unwrap().unwrap();
+            let mut row = slot.value();
+            row.session_id = 7;
+            slot.insert(&row).unwrap();
+        }
+        crate::space_session_index::refile_session_memory(&w, memory).unwrap();
+        assert!(matches!(
+            remove_drained_session(&w, scope, brain_core::SessionId(7)),
+            Err(SessionDeleteError::ActiveMemories)
+        ));
         w.commit().unwrap();
 
         let r = db.read_txn().unwrap();
@@ -1013,7 +1032,7 @@ mod tests {
                             *state = RowState::Tombstoned;
                         }
                     }
-                    session_delete_registry(&w, 3, space, session).unwrap();
+                    remove_drained_session(&w, RowScope::from_bytes(3, space), brain_core::SessionId(session)).unwrap();
                 }
                 w.commit().unwrap();
 
@@ -1099,7 +1118,8 @@ mod tests {
         assert!(created);
         let (_m, created2) = space_create(&w, &keys, 1, space, "u:22".into(), 20, None).unwrap();
         assert!(!created2, "second create returns existing");
-        session_create(&w, &keys, 1, space, 7, 30, Some("t".into())).unwrap();
+        create_generation_session(&w, RowScope::from_bytes(1, space), 7, 30, Some("t".into()))
+            .unwrap();
         w.commit().unwrap();
 
         let w = db.write_txn().unwrap();
@@ -1165,21 +1185,6 @@ mod tests {
     }
 
     #[test]
-    fn a_session_create_that_brings_a_space_into_being_mints_its_key() {
-        // A session create creates the owning space row on first sight,
-        // so it is a third door into the same room.
-        let (_d, db) = db();
-        let keys = InMemorySpaceKeys::new();
-        let space = [0x5E; 16];
-        let w = db.write_txn().unwrap();
-        session_create(&w, &keys, 5, space, 9, 30, None).unwrap();
-        w.commit().unwrap();
-
-        let (ns, space_name) = names(5, space);
-        assert!(keys.holds_space_key(&ns, &space_name));
-    }
-
-    #[test]
     fn a_second_create_of_one_space_does_not_mint_a_second_key() {
         // A second key for a live space would orphan every payload
         // written under the first.
@@ -1221,11 +1226,6 @@ mod tests {
             ),
             "a first write with no key material is refused: {implicit:?}"
         );
-        let session = session_create(&w, &refuse, 7, space, 1, 30, None);
-        assert!(matches!(
-            session,
-            Err(RegistryError::SpaceKey(SpaceKeyError::NoKeyMaterial))
-        ));
         drop(w);
 
         let r = db.read_txn().unwrap();
@@ -1249,10 +1249,6 @@ mod tests {
 
         let w = db.write_txn().unwrap();
         assert!(matches!(
-            session_create(&w, &refuse, 11, space, 5, 10, None),
-            Err(RegistryError::SpaceKey(SpaceKeyError::NoKeyMaterial))
-        ));
-        assert!(matches!(
             touch_on_write(&w, &refuse, 11, space, "u:a1", 6, 20, true),
             Err(RegistryError::SpaceKey(SpaceKeyError::NoKeyMaterial))
         ));
@@ -1262,10 +1258,6 @@ mod tests {
         assert!(
             space_get(&r, 11, space).unwrap().is_none(),
             "a refused provision leaves no space row behind"
-        );
-        assert!(
-            session_get(&r, 11, space, 5).unwrap().is_none(),
-            "a refused session create committed its session row"
         );
         assert!(
             session_get(&r, 11, space, 6).unwrap().is_none(),

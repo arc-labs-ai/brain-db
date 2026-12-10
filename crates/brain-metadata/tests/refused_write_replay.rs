@@ -30,8 +30,7 @@ use std::sync::Arc;
 
 use brain_core::{MemoryKind, SessionId, SpaceId};
 use brain_metadata::recovery::phase_bodies::{
-    encode_schema_update, encode_session_create, encode_space_create, SchemaUpdateBody,
-    SessionCreateBody, SpaceCreateBody,
+    encode_schema_update, encode_space_create, SchemaUpdateBody, SpaceCreateBody,
 };
 use brain_metadata::schema::store::{schema_get, schema_upload};
 use brain_metadata::tables::memory::MEMORIES_TABLE;
@@ -294,25 +293,6 @@ fn space_create_record(byte: u8, at: u64) -> WalRecord {
     )
 }
 
-fn session_create_record(byte: u8, session_id: u64, at: u64) -> WalRecord {
-    let s = scope(byte);
-    let body = encode_session_create(&SessionCreateBody {
-        namespace_id: s.namespace_id,
-        space_id: s.space_id_bytes,
-        session_id,
-        created_at_unix_nanos: at,
-        title: None,
-    });
-    record(
-        WalPayload::PhaseBody(PhaseBodyRecord::new(
-            WalRecordKind::SessionCreate,
-            aid(byte),
-            body,
-        )),
-        at,
-    )
-}
-
 // ---------------------------------------------------------------------------
 // Store-side helpers.
 // ---------------------------------------------------------------------------
@@ -523,12 +503,10 @@ fn registry_creates_naming_a_purged_space_skip_while_a_live_spaces_create_still_
 
     assert!(purge_space(&meta, PURGED).existed);
 
-    // Both registry verbs name the purged space; a third create names a space
-    // that has never been touched, and it must still be provisioned.
+    // One create names the purged space. The other provisions a new space.
     env.append_wal_records(
         vec![
             space_create_record(PURGED, T0 + 10),
-            session_create_record(PURGED, 77, T0 + 11),
             space_create_record(NEWCOMER, T0 + 12),
         ],
         boot1.next_lsn,
@@ -540,8 +518,8 @@ fn registry_creates_naming_a_purged_space_skip_while_a_live_spaces_create_still_
         .expect("a registry create for a purged space must not brick the boot");
 
     assert_eq!(
-        boot2.records_replayed, 5,
-        "the five records above durable_lsn replay, the two refused creates among them",
+        boot2.records_replayed, 4,
+        "the four records above durable_lsn replay, including the refused create",
     );
     assert_eq!(
         boot2.records_skipped, 2,
@@ -551,11 +529,11 @@ fn registry_creates_naming_a_purged_space_skip_while_a_live_spaces_create_still_
         boot2.records_discarded, 0,
         "discarding is data loss; a refused create is filed, never thrown away",
     );
-    assert_eq!(boot2.next_lsn, 8, "the log resumes past every record");
+    assert_eq!(boot2.next_lsn, 7, "the log resumes past every record");
     assert_eq!(
         store_next_lsn(&meta),
-        8,
-        "the store's next LSN must sit past the refused creates at LSN 5 and 6",
+        7,
+        "the store checkpoint advances past both space creates",
     );
 
     assert!(
@@ -563,13 +541,8 @@ fn registry_creates_naming_a_purged_space_skip_while_a_live_spaces_create_still_
         "a create for a space whose key is destroyed must provision nothing",
     );
     assert!(
-        !session_row_exists(&meta, PURGED, 77),
-        "a session create for a space whose key is destroyed must provision \
-         nothing: a session is never addressable without its space row",
-    );
-    assert!(
         sessions_listed(&meta, PURGED).is_empty(),
-        "the refused session create must not reappear in its space's session \
+        "a purged space has no session \
          listing",
     );
     assert!(

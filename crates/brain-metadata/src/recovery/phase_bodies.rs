@@ -31,8 +31,6 @@
 //! | `SchemaUpdate`       | [`SchemaUpdateBody`]       |
 //! | `SpaceCreate`        | [`SpaceCreateBody`]        |
 //! | `SpaceDelete`        | [`SpaceDeleteBody`]        |
-//! | `SessionCreate`      | [`SessionCreateBody`]      |
-//! | `SessionDelete`      | [`SessionDeleteBody`]      |
 //!
 //! `EntityCreate` carries the identity row plus the mention that created
 //! it, because the row holds no name: a replay that carried only the row
@@ -658,29 +656,6 @@ pub struct SpaceDeleteBody {
     pub space_id: [u8; 16],
 }
 
-/// `SessionCreate` (0x62) body. Recovery replays via
-/// `registry::session_create` (idempotent).
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
-pub struct SessionCreateBody {
-    pub namespace_id: u32,
-    pub space_id: [u8; 16],
-    pub session_id: u64,
-    pub created_at_unix_nanos: u64,
-    pub title: Option<String>,
-}
-
-/// `SessionDelete` (0x63) body. Recovery replays via
-/// `registry::session_delete_registry`. `hard` records the soft/hard mode the
-/// handler chose for the memory cascade; the registry row removal is identical
-/// either way.
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq)]
-pub struct SessionDeleteBody {
-    pub namespace_id: u32,
-    pub space_id: [u8; 16],
-    pub session_id: u64,
-    pub hard: bool,
-}
-
 // ---------------------------------------------------------------------------
 // Encode / decode.
 // ---------------------------------------------------------------------------
@@ -769,17 +744,6 @@ body_codec!(
 body_codec!(encode_schema_update, decode_schema_update, SchemaUpdateBody);
 body_codec!(encode_space_create, decode_space_create, SpaceCreateBody);
 body_codec!(encode_space_delete, decode_space_delete, SpaceDeleteBody);
-body_codec!(
-    encode_session_create,
-    decode_session_create,
-    SessionCreateBody
-);
-body_codec!(
-    encode_session_delete,
-    decode_session_delete,
-    SessionDeleteBody
-);
-
 // ---------------------------------------------------------------------------
 // Tests.
 // ---------------------------------------------------------------------------

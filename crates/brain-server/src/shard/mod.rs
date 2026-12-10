@@ -4135,16 +4135,6 @@ impl RecoverySinks for ShardRecoverySinks {
                     .map_err(decoded)?
                     .namespace_id
             }
-            Kind::SessionCreate => {
-                bodies::decode_session_create(body)
-                    .map_err(decoded)?
-                    .namespace_id
-            }
-            Kind::SessionDelete => {
-                bodies::decode_session_delete(body)
-                    .map_err(decoded)?
-                    .namespace_id
-            }
             // The one body that names its namespace by name. The registry is
             // the same one the live upload interned it in, and it is on the
             // shard store, so it is readable before any namespace store is.
@@ -6936,14 +6926,23 @@ async fn shard_main_loop(
                                 match receipts.admit(scope, key, id).await? {
                                     Admission::New(reservation) => flight = Some(reservation),
                                     Admission::Existing(receipt) if !read_only => {
+                                        let session_write = matches!(
+                                            route,
+                                            NativeRoute::Owner(brain_ops::OwnerRequest::SessionCreate(_)
+                                                | brain_ops::OwnerRequest::SessionDelete(_))
+                                        );
                                         let supports_replay = matches!(route,
                                             NativeRoute::Owner(brain_ops::OwnerRequest::Encode(_)
                                                 | brain_ops::OwnerRequest::Edit(_)
                                                 | brain_ops::OwnerRequest::MemoryFeedback(_)
                                                 | brain_ops::OwnerRequest::Schema(_)));
-                                        let can_replay = supports_replay && receipt.op == opcode.as_u16()
-                                            && receipt.outcome == brain_protocol::receipt::ReceiptOutcome::Ok;
-                                        original = Some(receipt);
+                                        let same_op = receipt.op == opcode.as_u16();
+                                        let successful = receipt.outcome == brain_protocol::receipt::ReceiptOutcome::Ok;
+                                        let can_replay = same_op && (session_write || (supports_replay && successful));
+                                        // A failed session call can have committed generation state.
+                                        if !session_write || !same_op || successful {
+                                            original = Some(receipt);
+                                        }
                                         if !can_replay {
                                             return Err(OpError::Conflict("idempotency key already completed".into()));
                                         }
@@ -7066,6 +7065,12 @@ async fn shard_main_loop(
                                     .await
                                     .map(|response| brain_ops::DispatchOutcome::single(
                                         brain_protocol::envelope::response::ResponseBody::SpaceDelete(response),
+                                    )),
+                                brain_ops::OwnerRequest::SessionCreate(request) => space_operations
+                                    .create_session(caller, request)
+                                    .await
+                                    .map(|response| brain_ops::DispatchOutcome::single(
+                                        brain_protocol::envelope::response::ResponseBody::SessionCreate(response),
                                     )),
                                 brain_ops::OwnerRequest::SessionDelete(request) => space_operations
                                     .delete_session(caller, request)
@@ -7746,8 +7751,6 @@ mod tests {
             WalRecordKind::Encode,
             WalRecordKind::SpaceCreate,
             WalRecordKind::SpaceDelete,
-            WalRecordKind::SessionCreate,
-            WalRecordKind::SessionDelete,
             WalRecordKind::RestoreMemory,
         ] {
             let watermark = RedbCommittedWatermark::sealed_through(10);

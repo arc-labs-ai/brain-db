@@ -50,10 +50,14 @@ use super::registry::{
     HintObservation, LaneWork, PublishedRead, SlotKey, SlotRead, SpaceWorkHints,
 };
 use super::schema::{PendingSchema, SchemaWrite};
-use super::session::{PendingSessionForget, SessionForgetBatch, SessionForgetWrite};
+use super::session::{
+    PendingSessionCreate, PendingSessionForget, SessionCreateWrite, SessionForgetBatch,
+    SessionForgetWrite,
+};
 use super::transaction::{PendingTransaction, SettledTransaction, SingleWrite, TransactionWrite};
 use super::usage::{PendingUsage, UsageWrite};
 use super::SpaceRequeueOutcome;
+use brain_protocol::SessionCreateResponse;
 
 /// The one answer to a write job. A caller that stopped waiting is not an
 /// error: the write still runs to its terminal disposition.
@@ -112,6 +116,7 @@ pub enum SlotWrite {
     /// An operator requeue of memories for derivation.
     Requeue(RequeueWrite, LaneReply<SpaceRequeueOutcome>),
     /// One batch of a SESSION_DELETE: a session FORGET of up to 1000 memories.
+    SessionCreate(SessionCreateWrite, LaneReply<SessionCreateResponse>),
     SessionForget(SessionForgetWrite, LaneReply<SessionForgetBatch>),
     /// A planned link batch: one record of similarity and temporal edges.
     Links(LinkWrite, LaneReply<LinkCommit<SpaceLinkApplied>>),
@@ -226,6 +231,14 @@ impl SlotJob for RequeueWrite {
     }
 }
 
+impl SlotJob for SessionCreateWrite {
+    type Output = SessionCreateResponse;
+
+    fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
+        SlotWrite::SessionCreate(self, reply)
+    }
+}
+
 impl SlotJob for SessionForgetWrite {
     type Output = SessionForgetBatch;
 
@@ -268,6 +281,7 @@ impl LaneWork for SlotWrite {
             Self::Restore(_, reply) => reply.send(Err(refusal)),
             Self::SubjectErase(_, reply) => reply.send(Err(refusal)),
             Self::Requeue(_, reply) => reply.send(Err(refusal)),
+            Self::SessionCreate(_, reply) => reply.send(Err(refusal)),
             Self::SessionForget(_, reply) => reply.send(Err(refusal)),
             Self::Links(_, reply) => reply.send(Err(refusal)),
             Self::EntityVectors(_, reply) => reply.send(Err(refusal)),
@@ -596,6 +610,10 @@ enum Reply {
         LaneReply<SpaceRequeueOutcome>,
         Result<SpaceRequeueOutcome, OpError>,
     ),
+    SessionCreate(
+        LaneReply<SessionCreateResponse>,
+        Result<SessionCreateResponse, OpError>,
+    ),
     SessionForget(
         LaneReply<SessionForgetBatch>,
         Result<SessionForgetBatch, OpError>,
@@ -631,6 +649,7 @@ impl Answer {
             Reply::Restore(reply, result) => reply.send(result),
             Reply::SubjectErase(reply, result) => reply.send(result),
             Reply::Requeue(reply, result) => reply.send(result),
+            Reply::SessionCreate(reply, result) => reply.send(result),
             Reply::SessionForget(reply, result) => reply.send(result),
             Reply::Links(reply, result) => reply.send(result),
             Reply::EntityVectors(reply, result) => reply.send(result),
@@ -667,6 +686,7 @@ pub enum PendingWrite {
     Restore(Box<PendingRestore>, LaneReply<AdminRestoreOutcome>),
     SubjectErase(Box<PendingSubjectErase>, LaneReply<SpaceSubjectErasure>),
     Requeue(Box<PendingRequeue>, LaneReply<SpaceRequeueOutcome>),
+    SessionCreate(Box<PendingSessionCreate>, LaneReply<SessionCreateResponse>),
     SessionForget(Box<PendingSessionForget>, LaneReply<SessionForgetBatch>),
     Links(Box<PendingLinks>, LaneReply<LinkCommit<SpaceLinkApplied>>),
     EntityVectors(
@@ -792,6 +812,12 @@ pub fn stage(ctx: &mut LaneCtx<'_>, write: SlotWrite) -> Staged {
                 PendingWrite::Requeue(Box::new(pending), reply)
             })
         }
+        SlotWrite::SessionCreate(job, reply) => attach(
+            job.stage(ctx),
+            reply,
+            Reply::SessionCreate,
+            |pending, reply| PendingWrite::SessionCreate(Box::new(pending), reply),
+        ),
         SlotWrite::SessionForget(job, reply) => attach(
             job.stage(ctx),
             reply,
@@ -923,6 +949,13 @@ pub fn finish(
             Finished {
                 effect,
                 answer: Answer(Reply::Requeue(reply, result)),
+            }
+        }
+        PendingWrite::SessionCreate(pending, reply) => {
+            let (effect, result) = pending.finish(ctx, outcome);
+            Finished {
+                effect,
+                answer: Answer(Reply::SessionCreate(reply, result)),
             }
         }
         PendingWrite::SessionForget(pending, reply) => {

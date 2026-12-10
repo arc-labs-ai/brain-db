@@ -2186,14 +2186,6 @@ async fn native_memory_routes_require_space() {
             }),
         ),
         (
-            "SESSION_CREATE",
-            RequestBody::SessionCreate(brain_protocol::SessionCreateRequest {
-                session_id: 11,
-                title: Some("refused".into()),
-                act_as: None,
-            }),
-        ),
-        (
             "ADMIN_LIST_MERGE_PROPOSALS",
             RequestBody::AdminListMergeProposals(brain_protocol::AdminListMergeProposalsRequest {
                 limit: 10,
@@ -2258,6 +2250,14 @@ async fn native_memory_routes_require_space() {
 
     let additional = [
         ("SESSION_LIST", session_list),
+        (
+            "SESSION_CREATE",
+            RequestBody::SessionCreate(brain_protocol::SessionCreateRequest {
+                session_id: 9,
+                title: None,
+                act_as: None,
+            }),
+        ),
         (
             "SESSION_DELETE",
             RequestBody::SessionDelete(brain_protocol::SessionDeleteRequest {
@@ -2350,7 +2350,7 @@ async fn native_memory_routes_require_space() {
     assert_eq!(
         metadata_session_rows(root.path()),
         0,
-        "the refused SESSION_CREATE leaves no namespace session row"
+        "owner routes leave no namespace session row"
     );
     let namespace = redb::Database::open(paths.metadata_db()).unwrap();
     let txn = namespace.begin_read().unwrap();
@@ -2585,7 +2585,7 @@ async fn native_owner_materialize() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_owner_session() {
-    use super::super::{spawn_shard, DispatchError, ShardSpawnConfig};
+    use super::super::{spawn_shard, ShardSpawnConfig};
     use brain_metadata::api_keys::bits::{ENCODE, FORGET, RECALL};
     use brain_ops::DispatchOutcome;
     use brain_protocol::{RequestBody, ResponseBody};
@@ -2613,23 +2613,50 @@ async fn native_owner_session() {
     config.rerank.enabled = false;
     let (handle, joiner) = spawn_shard(0, config).unwrap();
     let dispatch = |request| handle.dispatch_op(request, caller.clone(), tracing::Span::none());
+    let dispatch_keyed = |request, key| {
+        handle.dispatch_operation(
+            request,
+            caller.clone(),
+            tracing::Span::none(),
+            brain_protocol::envelope::RequestEnvelope {
+                idempotency_key: Some(key),
+                ..Default::default()
+            },
+            brain_telemetry::StageClock::start(),
+        )
+    };
 
-    let refused = dispatch(RequestBody::SessionCreate(
-        brain_protocol::SessionCreateRequest {
+    let create = |title: &str| {
+        RequestBody::SessionCreate(brain_protocol::SessionCreateRequest {
             session_id: 11,
-            title: None,
+            title: Some(title.into()),
             act_as: None,
-        },
-    ))
-    .await;
-    assert!(
-        matches!(
-            &refused,
-            Err(DispatchError::Op(OpError::ExactSpaceUnsupported(reason)))
-                if reason.operation() == "SESSION_CREATE"
-        ),
-        "{refused:?}"
-    );
+        })
+    };
+    for (id, title, expected) in [
+        ([71; 16], "created", true),
+        ([71; 16], "created", false),
+        ([72; 16], "ignored", false),
+    ] {
+        let DispatchOutcome::Single(ResponseBody::SessionCreate(created)) =
+            dispatch_keyed(create(title), id)
+                .await
+                .unwrap()
+                .result
+                .unwrap()
+        else {
+            panic!("expected the exact-space session create acknowledgment");
+        };
+        assert_eq!(created.space_id, <[u8; 16]>::from(first.space()));
+        assert_eq!(created.session_id, 11);
+        assert_eq!(created.created, expected);
+        assert_eq!(created.memory_count, 0);
+        assert!(created.created_at_unix_nanos > 0);
+        assert_eq!(
+            created.created_at_unix_nanos,
+            created.last_active_unix_nanos
+        );
+    }
 
     let encoded = dispatch(RequestBody::Encode(EncodeRequest {
         text: TEXT.into(),
@@ -2658,24 +2685,48 @@ async fn native_owner_session() {
         panic!("expected the exact-space session list");
     };
     assert_eq!(listed.space_id, first.space().0.into_bytes());
-    assert_eq!(listed.sessions.len(), 1);
-    assert_eq!(listed.sessions[0].session_id, 9);
-    assert_eq!(listed.sessions[0].memory_count, 1);
+    assert_eq!(listed.sessions.len(), 2);
+    let implicit = listed
+        .sessions
+        .iter()
+        .find(|row| row.session_id == 9)
+        .unwrap();
+    assert_eq!(implicit.memory_count, 1);
+    let explicit = listed
+        .sessions
+        .iter()
+        .find(|row| row.session_id == 11)
+        .unwrap();
+    assert_eq!(explicit.title.as_deref(), Some("created"));
 
-    for (request_id, forgotten) in [([74; 16], 1), ([75; 16], 0)] {
-        let DispatchOutcome::Single(ResponseBody::SessionDelete(deleted)) = handle
-            .dispatch_op(
-                RequestBody::SessionDelete(brain_protocol::SessionDeleteRequest {
-                    session_id: 9,
-                    hard: false,
-                    act_as: None,
-                }),
-                caller.clone().with_operation_key(request_id),
-                tracing::Span::none(),
-            )
-            .await
-            .unwrap()
-        else {
+    let refused_delete = dispatch_keyed(
+        RequestBody::SessionDelete(brain_protocol::SessionDeleteRequest {
+            session_id: 0,
+            hard: false,
+            act_as: None,
+        }),
+        [74; 16],
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        refused_delete.result,
+        Err(super::super::DispatchError::Op(OpError::InvalidRequest(_)))
+    ));
+
+    for (request_id, forgotten) in [([74; 16], 1), ([74; 16], 1), ([75; 16], 0)] {
+        let DispatchOutcome::Single(ResponseBody::SessionDelete(deleted)) = dispatch_keyed(
+            RequestBody::SessionDelete(brain_protocol::SessionDeleteRequest {
+                session_id: 9,
+                hard: false,
+                act_as: None,
+            }),
+            request_id,
+        )
+        .await
+        .unwrap()
+        .result
+        .unwrap() else {
             panic!("expected the exact-space session delete acknowledgment");
         };
         assert_eq!(deleted.space_id, first.space().0.into_bytes());
@@ -2684,12 +2735,133 @@ async fn native_owner_session() {
         assert_eq!(deleted.memories_forgotten, forgotten);
     }
 
+    for (session_id, expected) in [(11, true), (11, false)] {
+        let DispatchOutcome::Single(ResponseBody::SessionDelete(deleted)) = handle
+            .dispatch_op(
+                RequestBody::SessionDelete(brain_protocol::SessionDeleteRequest {
+                    session_id,
+                    hard: false,
+                    act_as: None,
+                }),
+                caller
+                    .clone()
+                    .with_operation_key(*uuid::Uuid::now_v7().as_bytes()),
+                tracing::Span::none(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected a session delete acknowledgment");
+        };
+        assert_eq!(deleted.existed, expected);
+        assert_eq!(deleted.memories_forgotten, 0);
+    }
+    let DispatchOutcome::Single(ResponseBody::SessionList(after)) = dispatch(
+        RequestBody::SessionList(brain_protocol::SessionListRequest {
+            limit: 0,
+            act_as: None,
+        }),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected a session list");
+    };
+    assert!(after.sessions.is_empty());
+    let DispatchOutcome::Single(ResponseBody::SessionCreate(retry)) =
+        dispatch_keyed(create("created"), [71; 16])
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+    else {
+        panic!("expected a session create acknowledgment");
+    };
+    assert!(!retry.created);
+
     drop(handle);
     tokio::task::spawn_blocking(move || joiner.join())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(metadata_session_rows(root.path()), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn space_delete_removes_sessions() {
+    use super::super::{spawn_shard, DispatchError, ShardSpawnConfig};
+    use brain_ops::DispatchOutcome;
+    use brain_protocol::{RequestBody, ResponseBody};
+
+    let Fixture {
+        _root: root,
+        paths,
+        stores,
+        keys,
+        first,
+        ..
+    } = Fixture::new();
+    drop(stores);
+    let records = SpaceGenerationPaths::new(&root.path().join("0"), &paths, first)
+        .unwrap()
+        .records();
+    let caller = RequestCaller::from_scope(
+        first.space(),
+        [7; 16],
+        [8; 16],
+        NAMESPACE.into(),
+        brain_metadata::api_keys::bits::FULL,
+    );
+    let mut config = ShardSpawnConfig::new(root.path(), Arc::new(NativeFixtureEmbedder::default()))
+        .with_fixture_key_sources()
+        .with_generation_custody(Some(keys))
+        .with_fixture_extractor_drain_disabled();
+    config.rerank.enabled = false;
+    let (handle, joiner) = spawn_shard(0, config).unwrap();
+    let dispatch = |request| handle.dispatch_op(request, caller.clone(), tracing::Span::none());
+    let created = dispatch(RequestBody::SessionCreate(
+        brain_protocol::SessionCreateRequest {
+            session_id: 14,
+            title: Some("retiring".into()),
+            act_as: None,
+        },
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        created,
+        DispatchOutcome::Single(ResponseBody::SessionCreate(response)) if response.created
+    ));
+    let list = || {
+        RequestBody::SessionList(brain_protocol::SessionListRequest {
+            limit: 0,
+            act_as: None,
+        })
+    };
+    let before = dispatch(list()).await.unwrap();
+    assert!(matches!(
+        before,
+        DispatchOutcome::Single(ResponseBody::SessionList(rows)) if rows.sessions.len() == 1
+    ));
+
+    let deleted = dispatch(RequestBody::SpaceDelete(
+        brain_protocol::SpaceDeleteRequest { act_as: None },
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        deleted,
+        DispatchOutcome::Single(ResponseBody::SpaceDelete(response)) if response.existed
+    ));
+    assert!(matches!(
+        dispatch(list()).await,
+        Err(DispatchError::Op(OpError::NotFound { what: "space", .. }))
+    ));
+    drop(handle);
+    tokio::task::spawn_blocking(move || joiner.join())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!records.exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

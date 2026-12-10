@@ -614,9 +614,8 @@ Entity / statement / relation / schema / audit mutations go through the same WAL
 | 0x51 | STAGE_COMPLETED | background-stage completion — **change feed only**, see below |
 | 0x60 | SPACE_CREATE | space registry row provisioned |
 | 0x61 | SPACE_DELETE | space scope-prefix delete (registry + cascade) |
-| 0x62 | SESSION_CREATE | session registry row provisioned |
-| 0x63 | SESSION_DELETE | session registry row deleted |
 | 0x64 | RESTORE_MEMORY | un-tombstone a soft-forgotten memory |
+| 0x66 | SPACE_TRANSACTION | exact-generation transaction, including session create and delete members |
 
 Most of these travel as an **opaque body**: the framing layer transports the bytes unchanged and the typed schema is layered above. Three do not, and are first-class typed payloads instead — relation create / supersede / tombstone, so recovery can rebuild the unified edge row and its sidecar atomically, and `RESTORE_MEMORY`, which is the exact mirror of `FORGET` and re-activates the row, clears `tombstoned_at`, re-inserts the timeline entry and restores the dedup fingerprint, idempotently.
 

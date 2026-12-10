@@ -11,8 +11,8 @@ use crate::dispatch::{authorize_native_request, RequestCaller};
 use crate::error::OpError;
 use brain_protocol::envelope::request::{
     EncodeRequest, GetCapabilitiesRequest, MemoryFeedbackRequest, MemoryInspectRequest,
-    QueryExplainRequest, RecallRequest, RequestBody, SessionDeleteRequest, SpaceCreateRequest,
-    SpaceDeleteRequest, TxnAbortRequest, TxnBeginRequest, TxnCommitRequest,
+    QueryExplainRequest, RecallRequest, RequestBody, SessionCreateRequest, SessionDeleteRequest,
+    SpaceCreateRequest, SpaceDeleteRequest, TxnAbortRequest, TxnBeginRequest, TxnCommitRequest,
 };
 
 /// The one routing decision for a native request, carrying the request to
@@ -56,6 +56,7 @@ pub enum OwnerRequest {
     ReceiptLookup(brain_protocol::ops::receipt_lookup::ReceiptLookupRequest),
     /// SESSION_DELETE of an exact space: forgets the session's memories in
     /// its generation.
+    SessionCreate(SessionCreateRequest),
     SessionDelete(SessionDeleteRequest),
     /// GET_CAPABILITIES of an exact space: its schema namespaces are its own
     /// schema's.
@@ -162,6 +163,7 @@ impl NativeRoute {
             | RequestBody::SchemaList(_)
             | RequestBody::SessionList(_)
             | RequestBody::MaterializeProcedural(_) => owner(OwnerRequest::Read(body)),
+            RequestBody::SessionCreate(request) => owner(OwnerRequest::SessionCreate(request)),
             RequestBody::SessionDelete(request) => owner(OwnerRequest::SessionDelete(request)),
             RequestBody::GetCapabilities(request) => owner(OwnerRequest::Capabilities(request)),
             RequestBody::SchemaUpload(_)
@@ -171,7 +173,6 @@ impl NativeRoute {
             RequestBody::EncodeVectorDirect(_) => {
                 refused("ENCODE_VECTOR_DIRECT", Reason::NamespaceStore)
             }
-            RequestBody::SessionCreate(_) => refused("SESSION_CREATE", Reason::ImplicitSession),
             RequestBody::Plan(_) => refused("PLAN", Reason::NoGenerationReader),
             RequestBody::Reason(_) => refused("REASON", Reason::NoGenerationReader),
             RequestBody::QueryTrace(_) => refused("QUERY_TRACE", Reason::NoGenerationReader),
@@ -264,8 +265,6 @@ pub enum ExactSpaceRefusalReason {
     /// It reads memories through an engine that only reads the namespace
     /// store; RECALL and QUERY_EXPLAIN read the generation.
     NoGenerationReader,
-    /// A space's sessions are created by the first ENCODE that names them.
-    ImplicitSession,
     /// The generation records no merge proposal or contradiction audit.
     NoGenerationRecord,
 }
@@ -286,9 +285,6 @@ impl fmt::Display for ExactSpaceRefusal {
             ExactSpaceRefusalReason::NamespaceStore => "",
             ExactSpaceRefusalReason::NoGenerationReader => {
                 ": its memories are read through RECALL and QUERY_EXPLAIN"
-            }
-            ExactSpaceRefusalReason::ImplicitSession => {
-                ": its sessions are created by the first ENCODE that names them"
             }
             ExactSpaceRefusalReason::NoGenerationRecord => {
                 ": its generation records no merge proposals or contradiction audits"

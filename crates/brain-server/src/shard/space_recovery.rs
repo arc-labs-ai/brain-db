@@ -4013,6 +4013,77 @@ mod tests {
         );
     }
 
+    #[test]
+    fn session_create_replays_once() {
+        use brain_metadata::registry::read_session_create_receipt;
+        use brain_storage::wal::payload::SpaceTransactionOperation;
+
+        let fixture = Fixture::new();
+        let encode = fixture.payload(DIRTY_TARGET, DIRTY_TEXT);
+        let id = SessionId(100);
+        let request = RequestId::from([44; 16]);
+        let at = 100;
+        let create = SpaceTransactionOperation::create_session(
+            fixture.namespace,
+            encode.identity().space(),
+            id,
+            Some("durable".into()),
+            request,
+            [42; 32],
+            at,
+        )
+        .unwrap();
+        let transaction = SpaceTransactionPayload::new_group(
+            encode.identity(),
+            TxnId(uuid::Uuid::now_v7()),
+            at,
+            vec![create],
+        )
+        .unwrap();
+        fixture.write_wal(vec![encode.wal_record(), transaction.wal_record()]);
+        let (handle, joiner) =
+            spawn_shard(0, fixture.spawn_config(Arc::new(ReadEmbedder))).unwrap();
+        drop(handle);
+        joiner.join().unwrap();
+
+        let snapshot = || {
+            let (selected, _, _) =
+                select_fixture_generation(fixture.root.path(), fixture.namespace, DIRTY_TARGET);
+            let (db, _pin) = selected.open_clean_pinned(CACHE).unwrap();
+            let read = db.read_txn().unwrap();
+            let sessions = brain_metadata::session_list(
+                &read,
+                fixture.namespace.raw(),
+                encode.identity().space().into(),
+                0,
+            )
+            .unwrap();
+            let receipt = read_session_create_receipt(&read, request, at)
+                .unwrap()
+                .unwrap();
+            assert!(receipt.matches([42; 32]));
+            assert_eq!(receipt.original_fields(), (at, at, 0));
+            let rows = sessions
+                .into_iter()
+                .filter(|row| row.session_id == id.raw())
+                .collect::<Vec<_>>();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].meta.title.as_deref(), Some("durable"));
+            rows[0].meta.clone()
+        };
+        let original = snapshot();
+        {
+            let shared = Arc::new(MetadataDb::open(fixture.layout.metadata_db()).unwrap());
+            let stores = NamespaceStores::try_new(shared, &fixture.root.path().join("0")).unwrap();
+            let recovery =
+                SpaceRecovery::new(fixture.custody.clone(), Vec::new(), REPAIR_CAPACITY).unwrap();
+            recovery
+                .apply_transaction(&stores, Lsn(2), &transaction)
+                .unwrap();
+        }
+        assert_eq!(snapshot(), original);
+    }
+
     #[tokio::test]
     async fn pending_repair_forget_only_transaction_accepts_exact_effect_without_payload_key() {
         let fixture = Fixture::new();

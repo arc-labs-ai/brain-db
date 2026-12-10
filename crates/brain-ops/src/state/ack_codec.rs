@@ -137,8 +137,6 @@ mod tag {
     pub const MERGE_PROPOSAL_REJECTED: u8 = 21;
     pub const SPACE_CREATED: u8 = 22;
     pub const SPACE_DELETED: u8 = 23;
-    pub const SESSION_CREATED: u8 = 24;
-    pub const SESSION_DELETED: u8 = 25;
     pub const CONFLICT_RESOLVED: u8 = 26;
     pub const STATEMENT_VOIDED: u8 = 27;
     pub const STATEMENT_RETIERED: u8 = 28;
@@ -265,14 +263,6 @@ fn write_phase_ack(out: &mut Vec<u8>, pa: &PhaseAck) {
             out.push(tag::SPACE_DELETED);
             out.push(u8::from(*existed));
             out.extend_from_slice(&memories_purged.to_be_bytes());
-        }
-        PhaseAck::SessionCreated { created } => {
-            out.push(tag::SESSION_CREATED);
-            out.push(u8::from(*created));
-        }
-        PhaseAck::SessionDeleted { existed } => {
-            out.push(tag::SESSION_DELETED);
-            out.push(u8::from(*existed));
         }
         PhaseAck::ConflictResolved {
             survivor,
@@ -406,12 +396,6 @@ fn read_phase_ack(c: &mut Cursor<'_>) -> Result<PhaseAck, CodecError> {
         tag::SPACE_DELETED => PhaseAck::SpaceDeleted {
             existed: c.u8()? != 0,
             memories_purged: c.u64()?,
-        },
-        tag::SESSION_CREATED => PhaseAck::SessionCreated {
-            created: c.u8()? != 0,
-        },
-        tag::SESSION_DELETED => PhaseAck::SessionDeleted {
-            existed: c.u8()? != 0,
         },
         tag::CONFLICT_RESOLVED => PhaseAck::ConflictResolved {
             survivor: StatementId::from_bytes(c.bytes16()?),

@@ -13,7 +13,8 @@ use super::{
 };
 
 const MARKER: &[u8] = b"space-native-transaction\0";
-const SCHEMA: u8 = 2;
+const SCHEMA: u8 = 3;
+pub const SESSION_TITLE_MAX_BYTES: usize = 256;
 pub const MAX_SPACE_TRANSACTION_OPS: usize = 1_000;
 
 /// Ordered payload carried by one exact-space transaction member.
@@ -42,6 +43,102 @@ pub enum SpaceTransactionOperationPayload {
         mode: ForgetMode,
         memories: Vec<MemoryId>,
     },
+    CreateSession {
+        namespace_id: NamespaceId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        title: Option<String>,
+    },
+    DeleteSession {
+        namespace_id: NamespaceId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        state: SessionDeleteState,
+    },
+}
+
+/// Durable outcome or continuation of one request to delete a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionDeleteState {
+    Absent,
+    Draining { incarnation: TxnId, forgotten: u64 },
+    Removed { forgotten: u64 },
+}
+
+fn decode_delete_session(
+    bytes: &[u8],
+) -> Result<SpaceTransactionOperationPayload, SpaceTransactionPayloadError> {
+    let truncated = |_| SpaceTransactionPayloadError::Truncated;
+    let mut reader = Reader::new(bytes);
+    let namespace_id = NamespaceId::from(reader.u32_le().map_err(truncated)?);
+    let space_id = SpaceId::from(reader.array16().map_err(truncated)?);
+    let session_id = SessionId(reader.u64_le().map_err(truncated)?);
+    let state = match reader.u8().map_err(truncated)? {
+        0 => SessionDeleteState::Absent,
+        1 => SessionDeleteState::Draining {
+            incarnation: TxnId(Uuid::from_bytes(reader.array16().map_err(truncated)?)),
+            forgotten: reader.u64_le().map_err(truncated)?,
+        },
+        2 => SessionDeleteState::Removed {
+            forgotten: reader.u64_le().map_err(truncated)?,
+        },
+        _ => {
+            return Err(SpaceTransactionPayloadError::Invalid(
+                "invalid session DELETE state",
+            ))
+        }
+    };
+    if !reader.is_at_end() {
+        return Err(SpaceTransactionPayloadError::Invalid(
+            "trailing session DELETE bytes",
+        ));
+    }
+    Ok(SpaceTransactionOperationPayload::DeleteSession {
+        namespace_id,
+        space_id,
+        session_id,
+        state,
+    })
+}
+
+fn decode_create_session(
+    bytes: &[u8],
+) -> Result<SpaceTransactionOperationPayload, SpaceTransactionPayloadError> {
+    let truncated = |_| SpaceTransactionPayloadError::Truncated;
+    let mut reader = Reader::new(bytes);
+    let namespace_id = NamespaceId::from(reader.u32_le().map_err(truncated)?);
+    let space_id = SpaceId::from(reader.array16().map_err(truncated)?);
+    let session_id = SessionId(reader.u64_le().map_err(truncated)?);
+    let title = match reader.u8().map_err(truncated)? {
+        0 => None,
+        1 => {
+            let len = usize::from(reader.u16_le().map_err(truncated)?);
+            if len > SESSION_TITLE_MAX_BYTES {
+                return Err(SpaceTransactionPayloadError::Invalid(
+                    "session title exceeds byte limit",
+                ));
+            }
+            let title = std::str::from_utf8(reader.take(len).map_err(truncated)?)
+                .map_err(|_| SpaceTransactionPayloadError::Invalid("session title is not UTF-8"))?;
+            Some(title.to_owned())
+        }
+        _ => {
+            return Err(SpaceTransactionPayloadError::Invalid(
+                "invalid session title marker",
+            ))
+        }
+    };
+    if !reader.is_at_end() {
+        return Err(SpaceTransactionPayloadError::Invalid(
+            "trailing session CREATE bytes",
+        ));
+    }
+    Ok(SpaceTransactionOperationPayload::CreateSession {
+        namespace_id,
+        space_id,
+        session_id,
+        title,
+    })
 }
 
 /// Encoded length of a session FORGET member's nested bytes before its
@@ -340,6 +437,52 @@ impl SpaceTransactionOperation {
         )
     }
 
+    /// A member that explicitly provisions or binds a request to a session.
+    pub fn create_session(
+        namespace_id: NamespaceId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        title: Option<String>,
+        request_id: RequestId,
+        request_hash: [u8; 32],
+        created_at_unix_nanos: u64,
+    ) -> Result<Self, SpaceTransactionPayloadError> {
+        Self::new(
+            request_id,
+            request_hash,
+            created_at_unix_nanos,
+            SpaceTransactionOperationPayload::CreateSession {
+                namespace_id,
+                space_id,
+                session_id,
+                title,
+            },
+        )
+    }
+
+    /// Bind one request to its committed deletion progress or result.
+    pub fn delete_session(
+        namespace_id: NamespaceId,
+        space_id: SpaceId,
+        session_id: SessionId,
+        state: SessionDeleteState,
+        request_id: RequestId,
+        request_hash: [u8; 32],
+        at: u64,
+    ) -> Result<Self, SpaceTransactionPayloadError> {
+        Self::new(
+            request_id,
+            request_hash,
+            at,
+            SpaceTransactionOperationPayload::DeleteSession {
+                namespace_id,
+                space_id,
+                session_id,
+                state,
+            },
+        )
+    }
+
     fn new(
         request_id: RequestId,
         request_hash: [u8; 32],
@@ -354,6 +497,32 @@ impl SpaceTransactionOperation {
         } = &payload
         {
             validate_forget_session(*namespace_id, *session_id, memories)?;
+        }
+        if let SpaceTransactionOperationPayload::CreateSession {
+            title: Some(title), ..
+        } = &payload
+        {
+            if title.len() > SESSION_TITLE_MAX_BYTES {
+                return Err(SpaceTransactionPayloadError::Invalid(
+                    "session title exceeds byte limit",
+                ));
+            }
+        }
+        if let SpaceTransactionOperationPayload::DeleteSession {
+            session_id, state, ..
+        } = payload
+        {
+            if session_id == SessionId::DEFAULT {
+                return Err(SpaceTransactionPayloadError::Invalid(
+                    "DELETE names the default session",
+                ));
+            }
+            if matches!(state, SessionDeleteState::Draining { incarnation, .. } if incarnation.0.is_nil())
+            {
+                return Err(SpaceTransactionPayloadError::Invalid(
+                    "nil session incarnation",
+                ));
+            }
         }
         if request_hash == [0; 32] {
             return Err(SpaceTransactionPayloadError::Invalid(
@@ -401,7 +570,9 @@ impl SpaceTransactionOperation {
             SpaceTransactionOperationPayload::Unlink(payload) => payload.namespace_id,
             SpaceTransactionOperationPayload::Restore(payload) => payload.namespace_id,
             SpaceTransactionOperationPayload::Requeue(payload) => payload.namespace_id,
-            SpaceTransactionOperationPayload::ForgetSession { namespace_id, .. } => *namespace_id,
+            SpaceTransactionOperationPayload::ForgetSession { namespace_id, .. }
+            | SpaceTransactionOperationPayload::CreateSession { namespace_id, .. }
+            | SpaceTransactionOperationPayload::DeleteSession { namespace_id, .. } => *namespace_id,
         }
     }
 
@@ -413,7 +584,9 @@ impl SpaceTransactionOperation {
             SpaceTransactionOperationPayload::Unlink(payload) => payload.space_id,
             SpaceTransactionOperationPayload::Restore(payload) => payload.space_id,
             SpaceTransactionOperationPayload::Requeue(payload) => payload.space_id,
-            SpaceTransactionOperationPayload::ForgetSession { space_id, .. } => *space_id,
+            SpaceTransactionOperationPayload::ForgetSession { space_id, .. }
+            | SpaceTransactionOperationPayload::CreateSession { space_id, .. }
+            | SpaceTransactionOperationPayload::DeleteSession { space_id, .. } => *space_id,
         }
     }
 
@@ -433,6 +606,50 @@ impl SpaceTransactionOperation {
                 (4, WalPayload::RestoreMemory(*payload).encode_to_bytes())
             }
             SpaceTransactionOperationPayload::Requeue(payload) => (5, payload.encode_to_bytes()),
+            SpaceTransactionOperationPayload::DeleteSession {
+                namespace_id,
+                space_id,
+                session_id,
+                state,
+            } => {
+                let mut bytes = Vec::with_capacity(53);
+                bytes.extend_from_slice(&namespace_id.raw().to_le_bytes());
+                bytes.extend_from_slice(&<[u8; 16]>::from(*space_id));
+                bytes.extend_from_slice(&session_id.raw().to_le_bytes());
+                match state {
+                    SessionDeleteState::Absent => bytes.push(0),
+                    SessionDeleteState::Draining {
+                        incarnation,
+                        forgotten,
+                    } => {
+                        bytes.push(1);
+                        bytes.extend_from_slice(incarnation.0.as_bytes());
+                        bytes.extend_from_slice(&forgotten.to_le_bytes());
+                    }
+                    SessionDeleteState::Removed { forgotten } => {
+                        bytes.push(2);
+                        bytes.extend_from_slice(&forgotten.to_le_bytes());
+                    }
+                }
+                (8, bytes)
+            }
+            SpaceTransactionOperationPayload::CreateSession {
+                namespace_id,
+                space_id,
+                session_id,
+                title,
+            } => {
+                let mut bytes = Vec::with_capacity(31 + title.as_ref().map_or(0, String::len));
+                bytes.extend_from_slice(&namespace_id.raw().to_le_bytes());
+                bytes.extend_from_slice(&<[u8; 16]>::from(*space_id));
+                bytes.extend_from_slice(&session_id.raw().to_le_bytes());
+                bytes.push(u8::from(title.is_some()));
+                if let Some(title) = title {
+                    bytes.extend_from_slice(&(title.len() as u16).to_le_bytes());
+                    bytes.extend_from_slice(title.as_bytes());
+                }
+                (7, bytes)
+            }
             SpaceTransactionOperationPayload::ForgetSession {
                 namespace_id,
                 space_id,
@@ -544,6 +761,8 @@ impl SpaceTransactionOperation {
                 SpaceTransactionOperationPayload::Requeue(DerivationRequeuePayload::decode(nested)?)
             }
             6 => decode_forget_session(nested)?,
+            7 => decode_create_session(nested)?,
+            8 => decode_delete_session(nested)?,
             _ => {
                 return Err(SpaceTransactionPayloadError::Invalid(
                     "unknown operation tag",
@@ -718,6 +937,16 @@ impl SpaceTransactionPayload {
                     }
                 }
                 SpaceTransactionOperationPayload::ForgetSession {
+                    namespace_id,
+                    space_id,
+                    ..
+                }
+                | SpaceTransactionOperationPayload::CreateSession {
+                    namespace_id,
+                    space_id,
+                    ..
+                }
+                | SpaceTransactionOperationPayload::DeleteSession {
                     namespace_id,
                     space_id,
                     ..

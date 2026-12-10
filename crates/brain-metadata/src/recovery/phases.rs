@@ -30,10 +30,10 @@ use crate::extractor::ops::extractor_drop_declared;
 use crate::recovery::currency::{retier_statement, void_statement, RetierOutcome, VoidOutcome};
 use crate::recovery::phase_bodies::{
     decode_entity_create, decode_entity_merge, decode_entity_rename, decode_entity_tombstone,
-    decode_entity_unmerge, decode_entity_update, decode_schema_update, decode_session_create,
-    decode_session_delete, decode_space_create, decode_space_delete, decode_statement_create,
-    decode_statement_resolve_conflict, decode_statement_retier, decode_statement_supersede,
-    decode_statement_tombstone, decode_statement_void, SchemaUpdateBody,
+    decode_entity_unmerge, decode_entity_update, decode_schema_update, decode_space_create,
+    decode_space_delete, decode_statement_create, decode_statement_resolve_conflict,
+    decode_statement_retier, decode_statement_supersede, decode_statement_tombstone,
+    decode_statement_void, SchemaUpdateBody,
 };
 use crate::relation::types::{relation_type_drop_one, relation_type_drop_schema_declared};
 use crate::schema::apply::resolve_redeclarations;
@@ -1295,74 +1295,6 @@ impl MetadataDb {
         wtxn.commit().map_err(transient)?;
         Ok(())
     }
-
-    /// Replay a `SessionCreate` body via `registry::session_create`
-    /// (idempotent).
-    ///
-    /// A session create brings its owning space row into being, so it mints
-    /// that space's key. A session in a space whose key a purge destroyed
-    /// provisions nothing and completes the boot.
-    fn apply_session_create(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
-        let b = decode_session_create(body)
-            .map_err(|e| MetadataSinkError::Corruption(format!("session_create decode: {e}")))?;
-        let wtxn = self.db().begin_write().map_err(transient)?;
-        {
-            match crate::registry::session_create(
-                &wtxn,
-                self.space_keys(),
-                b.namespace_id,
-                b.space_id,
-                b.session_id,
-                b.created_at_unix_nanos,
-                b.title.clone(),
-            ) {
-                Ok(_) => {}
-                Err(e) if registry_rejection_is_replayable(&e) => {
-                    // The session title is the tenant's own content and is not
-                    // logged; the ids are what an operator traces the write by,
-                    // spelled as the key tree spells them.
-                    let scope = RowScope::from_bytes(b.namespace_id, b.space_id);
-                    let (_, space) = crate::registry::keys::keystore_names(scope);
-                    tracing::warn!(
-                        target: "brain_metadata::recovery",
-                        lsn,
-                        namespace_id = b.namespace_id,
-                        space_id = %space,
-                        session_id = b.session_id,
-                        refusal = %e,
-                        "replayed session create names a space whose key was destroyed; skipping",
-                    );
-                }
-                Err(e) => {
-                    return Err(MetadataSinkError::Corruption(format!(
-                        "session_create: {e}"
-                    )));
-                }
-            }
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        }
-        wtxn.commit().map_err(transient)?;
-        Ok(())
-    }
-
-    /// Replay a `SessionDelete` body via `registry::session_delete_registry`.
-    fn apply_session_delete(&self, lsn: u64, body: &[u8]) -> Result<(), MetadataSinkError> {
-        let b = decode_session_delete(body)
-            .map_err(|e| MetadataSinkError::Corruption(format!("session_delete decode: {e}")))?;
-        let wtxn = self.db().begin_write().map_err(transient)?;
-        {
-            crate::registry::session_delete_registry(
-                &wtxn,
-                b.namespace_id,
-                b.space_id,
-                b.session_id,
-            )
-            .map_err(|e| MetadataSinkError::Corruption(format!("session_delete: {e}")))?;
-            self.bump_next_lsn_in_txn(&wtxn, lsn)?;
-        }
-        wtxn.commit().map_err(transient)?;
-        Ok(())
-    }
 }
 
 impl super::PhaseReplay for MetadataDb {
@@ -1386,8 +1318,6 @@ impl super::PhaseReplay for MetadataDb {
             WalRecordKind::SchemaUpdate => self.apply_schema_update(lsn, &record.body),
             WalRecordKind::SpaceCreate => self.apply_space_create(lsn, &record.body),
             WalRecordKind::SpaceDelete => self.apply_space_delete(lsn, timestamp_ns, &record.body),
-            WalRecordKind::SessionCreate => self.apply_session_create(lsn, &record.body),
-            WalRecordKind::SessionDelete => self.apply_session_delete(lsn, &record.body),
             // The three currency-moving operations (§6c).
             WalRecordKind::StatementResolveConflict => {
                 self.apply_statement_resolve_conflict(lsn, &record.body)

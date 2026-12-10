@@ -7,7 +7,7 @@ use brain_metadata::legal_hold::{legal_hold_release, legal_hold_set, HoldScope};
 use brain_metadata::RowScope;
 use brain_protocol::{
     MemoryListDirWire, MemoryListRequest, MemoryListSortWire, MemoryListTimeAxisWire, RequestBody,
-    SessionDeleteRequest, SessionDeleteResponse,
+    SessionCreateRequest, SessionCreateResponse, SessionDeleteRequest, SessionDeleteResponse,
 };
 use brain_storage::wal::payload::{
     ForgetMode, SpaceTransactionOperationPayload, SpaceTransactionPayload,
@@ -208,11 +208,22 @@ impl Seeder<'_> {
         identity: SpaceIdentity,
         request: SessionDeleteRequest,
     ) -> (Result<SessionDeleteResponse, OpError>, Vec<Vec<MemoryId>>) {
+        self.delete_with_key(identity, request, *uuid::Uuid::now_v7().as_bytes())
+            .await
+    }
+
+    async fn delete_with_key(
+        &mut self,
+        identity: SpaceIdentity,
+        request: SessionDeleteRequest,
+        key: [u8; 16],
+    ) -> (Result<SessionDeleteResponse, OpError>, Vec<Vec<MemoryId>>) {
         let hard = request.hard;
-        let mut delete = glommio::spawn_local(self.owner.clone().delete_session(
-            full_caller(identity).with_operation_key(*uuid::Uuid::now_v7().as_bytes()),
-            request,
-        ));
+        let mut delete = glommio::spawn_local(
+            self.owner
+                .clone()
+                .delete_session(full_caller(identity).with_operation_key(key), request),
+        );
         let mut records = Vec::new();
         loop {
             let next =
@@ -228,6 +239,53 @@ impl Seeder<'_> {
                 }
             }
         }
+    }
+
+    async fn create(
+        &mut self,
+        space: SpaceIdentity,
+        session: SessionId,
+        key: [u8; 16],
+        title: Option<String>,
+    ) -> (Result<SessionCreateResponse, OpError>, usize) {
+        let mut create = glommio::spawn_local(self.owner.clone().create_session(
+            full_caller(space).with_operation_key(key),
+            SessionCreateRequest {
+                session_id: session.raw(),
+                title,
+                act_as: None,
+            },
+        ));
+        let mut records = 0;
+        loop {
+            let next = futures_lite::future::or(
+                async { CreateNext::Answered((&mut create).await) },
+                async { CreateNext::Appended(self.drain.recv_async().await.unwrap()) },
+            )
+            .await;
+            match next {
+                CreateNext::Answered(answer) => return (answer, records),
+                CreateNext::Appended(message) => {
+                    records += message.records.len();
+                    self.deliver(message);
+                }
+            }
+        }
+    }
+
+    async fn sessions(&self, space: SpaceIdentity) -> Vec<brain_protocol::SessionView> {
+        let caller = full_caller(space);
+        let request = RequestBody::SessionList(brain_protocol::SessionListRequest {
+            limit: 0,
+            act_as: None,
+        });
+        let read = brain_ops::NativeSpaceRead::prepare(&caller, request).unwrap();
+        let ResponseBody::SessionList(response) =
+            self.owner.clone().read_space(caller, read).await.unwrap()
+        else {
+            panic!("expected a session list");
+        };
+        response.sessions
     }
 
     /// The memories of `identity` active now, lowest id first.
@@ -271,6 +329,11 @@ impl Seeder<'_> {
     }
 }
 
+enum CreateNext {
+    Answered(Result<SessionCreateResponse, OpError>),
+    Appended(WalAppendMessage),
+}
+
 enum Next {
     Answered(Result<SessionDeleteResponse, OpError>),
     Appended(WalAppendMessage),
@@ -289,8 +352,16 @@ fn session_forget_members(
     assert_eq!(record.kind, WalRecordKind::SpaceTransaction);
     let payload = SpaceTransactionPayload::decode(&record.payload).unwrap();
     assert_eq!(payload.identity(), identity);
-    let [member] = payload.members() else {
-        panic!("a session FORGET record has one member");
+    let [members @ .., lifecycle] = payload.members() else {
+        panic!("a session DELETE record has a lifecycle member");
+    };
+    assert!(matches!(
+        lifecycle.payload(),
+        SpaceTransactionOperationPayload::DeleteSession { .. }
+    ));
+    let [member] = members else {
+        assert!(members.is_empty());
+        return Vec::new();
     };
     let SpaceTransactionOperationPayload::ForgetSession {
         session_id,
@@ -343,8 +414,8 @@ fn hold(fixture: &Fixture, space: SpaceId, covers: HoldScope, place: bool) {
 
 /// 2,500 memories of one session are forgotten in three records of 1000,
 /// 1000 and 500, lowest id first; the space's other sessions and a sibling
-/// space's memories of the same session stay active, and a repeat finds
-/// nothing and appends nothing.
+/// space's memories of the same session stay active. An unknown-session
+/// request binds its result without listing any memories to forget.
 #[test]
 fn session_delete_forgets_a_large_session_in_three_records_and_nothing_else() {
     let fixture = Fixture::new();
@@ -395,7 +466,7 @@ fn session_delete_forgets_a_large_session_in_three_records_and_nothing_else() {
         let again = again.unwrap();
         assert!(!again.existed);
         assert_eq!(again.memories_forgotten, 0);
-        assert!(records.is_empty());
+        assert_eq!(records, [Vec::new()]);
         seed.assert_no_record();
         seed.owner.close().await;
     });
@@ -511,5 +582,330 @@ fn session_delete_refuses_the_default_session_and_a_caller_without_forget() {
         seed.assert_no_record();
         assert_eq!(seed.active(space).await.len(), 1);
         seed.owner.close().await;
+    });
+}
+
+#[test]
+fn session_create_is_idempotent() {
+    let fixture = Fixture::new();
+    run(move || async move {
+        let (owner, drain) = fixture.owner();
+        let mut seed = Seeder {
+            fixture: &fixture,
+            owner,
+            drain,
+            lsn: 0,
+        };
+        let space = fixture.first;
+        let (created, records) = seed
+            .create(space, DELETED, [1; 16], Some("original".into()))
+            .await;
+        let created = created.unwrap();
+        assert!(created.created);
+        assert_eq!(records, 1);
+
+        let (retry, records) = seed
+            .create(space, DELETED, [1; 16], Some("original".into()))
+            .await;
+        assert_eq!(
+            retry.unwrap(),
+            SessionCreateResponse {
+                created: false,
+                ..created.clone()
+            }
+        );
+        assert_eq!(records, 0);
+        let (conflict, records) = seed
+            .create(space, DELETED, [1; 16], Some("different".into()))
+            .await;
+        assert!(matches!(conflict, Err(OpError::Conflict(_))));
+        assert_eq!(records, 0);
+
+        let (existing, _) = seed
+            .create(space, DELETED, [2; 16], Some("different".into()))
+            .await;
+        assert!(!existing.unwrap().created);
+        assert_eq!(
+            seed.sessions(space).await[0].title.as_deref(),
+            Some("original")
+        );
+
+        seed.encode(space, 1, KEPT).await;
+        let (implicit, _) = seed
+            .create(space, KEPT, [3; 16], Some("explicit".into()))
+            .await;
+        let implicit = implicit.unwrap();
+        assert!(!implicit.created);
+        assert_eq!(implicit.memory_count, 1);
+        assert!(seed
+            .sessions(space)
+            .await
+            .iter()
+            .find(|row| row.session_id == KEPT.raw())
+            .unwrap()
+            .title
+            .is_none());
+
+        assert!(
+            seed.delete(space, request(DELETED, false))
+                .await
+                .0
+                .unwrap()
+                .existed
+        );
+        let (late, records) = seed
+            .create(space, DELETED, [1; 16], Some("original".into()))
+            .await;
+        assert_eq!(
+            late.unwrap(),
+            SessionCreateResponse {
+                created: false,
+                ..created
+            }
+        );
+        assert_eq!(records, 0);
+        assert!(seed
+            .sessions(space)
+            .await
+            .iter()
+            .all(|row| row.session_id != DELETED.raw()));
+        seed.owner.close().await;
+    });
+}
+
+#[test]
+fn session_title_cap_refuses_without_write() {
+    let fixture = Fixture::new();
+    run(move || async move {
+        let (owner, drain) = fixture.owner();
+        let mut seed = Seeder {
+            fixture: &fixture,
+            owner,
+            drain,
+            lsn: 0,
+        };
+        let space = fixture.first;
+        let (over, records) = seed
+            .create(space, DELETED, [1; 16], Some("é".repeat(129)))
+            .await;
+        assert!(matches!(over, Err(OpError::InvalidField { field, .. }) if field == "title"));
+        assert_eq!(records, 0);
+        assert!(seed.sessions(space).await.is_empty());
+
+        let title = "é".repeat(128);
+        let (max, records) = seed
+            .create(space, DELETED, [1; 16], Some(title.clone()))
+            .await;
+        assert!(max.unwrap().created);
+        assert_eq!(records, 1);
+        assert_eq!(
+            seed.sessions(space).await[0].title.as_deref(),
+            Some(title.as_str())
+        );
+        seed.owner.close().await;
+    });
+}
+
+#[test]
+fn session_delete_removes_row_and_reports_existed() {
+    let fixture = Fixture::new();
+    run(move || async move {
+        let (owner, drain) = fixture.owner();
+        let mut seed = Seeder {
+            fixture: &fixture,
+            owner,
+            drain,
+            lsn: 0,
+        };
+        let space = fixture.first;
+        assert!(
+            seed.create(space, DELETED, [1; 16], None)
+                .await
+                .0
+                .unwrap()
+                .created
+        );
+        let (first, _) = seed
+            .delete_with_key(space, request(DELETED, false), [2; 16])
+            .await;
+        let first = first.unwrap();
+        assert!(first.existed);
+        assert_eq!(first.memories_forgotten, 0);
+        assert!(seed.sessions(space).await.is_empty());
+        assert!(
+            !seed
+                .delete(space, request(DELETED, false))
+                .await
+                .0
+                .unwrap()
+                .existed
+        );
+
+        assert!(
+            seed.create(space, DELETED, [3; 16], None)
+                .await
+                .0
+                .unwrap()
+                .created
+        );
+        let (retry, records) = seed
+            .delete_with_key(space, request(DELETED, false), [2; 16])
+            .await;
+        assert_eq!(first, retry.unwrap());
+        assert!(records.is_empty());
+        assert_eq!(seed.sessions(space).await[0].session_id, DELETED.raw());
+        seed.owner.close().await;
+    });
+}
+
+#[test]
+fn session_isolated_per_space() {
+    let fixture = Fixture::new();
+    run(move || async move {
+        let (owner, drain) = fixture.owner();
+        let mut seed = Seeder {
+            fixture: &fixture,
+            owner,
+            drain,
+            lsn: 0,
+        };
+        let (space, sibling) = (fixture.first, fixture.sibling);
+        assert!(
+            seed.create(space, DELETED, [1; 16], Some("first".into()))
+                .await
+                .0
+                .unwrap()
+                .created
+        );
+        assert!(seed.sessions(sibling).await.is_empty());
+        assert!(
+            !seed
+                .delete(sibling, request(DELETED, false))
+                .await
+                .0
+                .unwrap()
+                .existed
+        );
+        assert_eq!(
+            seed.sessions(space).await[0].title.as_deref(),
+            Some("first")
+        );
+        assert!(
+            seed.create(sibling, DELETED, [1; 16], Some("sibling".into()))
+                .await
+                .0
+                .unwrap()
+                .created
+        );
+        assert_eq!(
+            seed.sessions(sibling).await[0].title.as_deref(),
+            Some("sibling")
+        );
+        seed.owner.close().await;
+    });
+}
+
+#[test]
+fn session_delete_resumes_after_interrupted_batch() {
+    let fixture = Fixture::new();
+    run(move || async move {
+        let (owner, drain) = fixture.owner();
+        let mut seed = Seeder {
+            fixture: &fixture,
+            owner,
+            drain,
+            lsn: 0,
+        };
+        let space = fixture.first;
+        seed.encode_many(space, 1..=1_001, DELETED).await;
+        let key = [91; 16];
+        let pending = glommio::spawn_local(seed.owner.clone().delete_session(
+            full_caller(space).with_operation_key(key),
+            request(DELETED, false),
+        ));
+        let message = seed.drain.recv_async().await.unwrap();
+        let batch = session_forget_members(&message, space, false);
+        assert_eq!(batch.len(), 1_000);
+        assert!(pending.cancel().await.is_none());
+        seed.deliver(message);
+
+        seed.encode(space, 1_002, DELETED).await;
+        let restore = glommio::spawn_local(seed.owner.clone().restore_memory(
+            NAMESPACE.into(),
+            space.space(),
+            batch[0],
+        ));
+        let message = seed.drain.recv_async().await.unwrap();
+        seed.deliver(message);
+        assert_eq!(
+            restore.await.unwrap(),
+            brain_ops::AdminRestoreOutcome::Restored
+        );
+        assert_eq!(seed.sessions(space).await[0].memory_count, 3);
+
+        let (resumed, records) = seed
+            .delete_with_key(space, request(DELETED, false), key)
+            .await;
+        let resumed = resumed.unwrap();
+        assert!(resumed.existed);
+        assert_eq!(records[0].len(), 3);
+        assert!(records[0].contains(&batch[0]));
+        assert_eq!(resumed.memories_forgotten, 1_003);
+        assert!(seed.sessions(space).await.is_empty());
+
+        assert!(
+            seed.create(space, DELETED, [92; 16], None)
+                .await
+                .0
+                .unwrap()
+                .created
+        );
+        let (repeat, records) = seed
+            .delete_with_key(space, request(DELETED, false), key)
+            .await;
+        assert_eq!(repeat.unwrap(), resumed);
+        assert!(records.is_empty());
+        assert_eq!(seed.sessions(space).await[0].session_id, DELETED.raw());
+        seed.owner.close().await;
+    });
+}
+
+#[test]
+fn session_write_requires_permission_without_write() {
+    let fixture = Fixture::new();
+    run(move || async move {
+        let (owner, drain) = fixture.owner();
+        let space = fixture.first;
+        let caller = RequestCaller::from_scope(
+            space.space(),
+            [7; 16],
+            [8; 16],
+            NAMESPACE.into(),
+            brain_metadata::api_keys::bits::RECALL,
+        )
+        .with_operation_key([1; 16]);
+        let create = owner
+            .clone()
+            .create_session(
+                caller.clone(),
+                SessionCreateRequest {
+                    session_id: DELETED.raw(),
+                    title: None,
+                    act_as: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(create, Err(OpError::Unauthorized(message)) if message.ends_with("SESSION_CREATE"))
+        );
+        let delete = owner
+            .clone()
+            .delete_session(caller, request(DELETED, false))
+            .await;
+        assert!(
+            matches!(delete, Err(OpError::Unauthorized(message)) if message.ends_with("SESSION_DELETE"))
+        );
+        assert!(matches!(drain.try_recv(), Err(flume::TryRecvError::Empty)));
+        owner.close().await;
     });
 }

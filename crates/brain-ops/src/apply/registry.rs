@@ -129,57 +129,12 @@ pub fn apply_space_delete(
     })
 }
 
-/// Apply [`Phase::SessionCreate`].
-pub fn apply_session_create(
-    wtxn: &WriteTransaction,
-    space_keys: &dyn brain_metadata::registry::keys::SpaceKeys,
-    phase: &Phase,
-    write: &Write,
-) -> Result<PhaseAck, ApplyError> {
-    let Phase::SessionCreate {
-        session_id,
-        title,
-        created_at_unix_nanos,
-    } = phase
-    else {
-        return Err(ApplyError::PhaseMisShape("expected SessionCreate"));
-    };
-    let (ns, space) = scope_bytes(write);
-    let (_, created) = brain_metadata::session_create(
-        wtxn,
-        space_keys,
-        ns,
-        space,
-        session_id.raw(),
-        *created_at_unix_nanos,
-        title.clone(),
-    )
-    .map_err(|e| registry_err("session_create", e))?;
-    Ok(PhaseAck::SessionCreated { created })
-}
-
-/// Apply [`Phase::SessionDelete`] — removes the registry row. The memory
-/// cascade is the handler's job.
-pub fn apply_session_delete(
-    wtxn: &WriteTransaction,
-    phase: &Phase,
-    write: &Write,
-) -> Result<PhaseAck, ApplyError> {
-    let Phase::SessionDelete { session_id, .. } = phase else {
-        return Err(ApplyError::PhaseMisShape("expected SessionDelete"));
-    };
-    let (ns, space) = scope_bytes(write);
-    let existed = brain_metadata::session_delete_registry(wtxn, ns, space, session_id.raw())
-        .map_err(|e| registry_err("session_delete", e))?;
-    Ok(PhaseAck::SessionDeleted { existed })
-}
-
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
     use crate::apply::dispatch;
     use crate::write::{PhaseAck, Write, WriteId};
-    use brain_core::{NamespaceId, SessionId, SpaceId};
+    use brain_core::{NamespaceId, SpaceId};
     use brain_crypto::{KeyId, KeystoreError};
     use brain_metadata::{MetadataDb, SpaceKeyError};
 
@@ -206,9 +161,9 @@ mod tests {
     #[test]
     fn missing_key_material_remains_a_metadata_error() {
         let cause = SpaceKeyError::NoKeyMaterial;
-        let expected = format!("session_create: space key: {cause}");
+        let expected = format!("space_create: space key: {cause}");
         assert!(matches!(
-            registry_err("session_create", cause.into()),
+            registry_err("space_create", cause.into()),
             ApplyError::Metadata(detail) if detail == expected
         ));
     }
@@ -216,9 +171,9 @@ mod tests {
     #[test]
     fn registry_storage_fault_remains_a_metadata_error() {
         let cause = RegistryError::from(redb::StorageError::Corrupted("bad registry page".into()));
-        let expected = format!("session_delete: {cause}");
+        let expected = format!("space_delete: {cause}");
         assert!(matches!(
-            registry_err("session_delete", cause),
+            registry_err("space_delete", cause),
             ApplyError::Metadata(detail) if detail == expected
         ));
     }
@@ -235,10 +190,9 @@ mod tests {
         ack
     }
 
-    /// Full create → list → delete round-trip through the Phase/apply layer
-    /// for both the space and session registries.
+    /// Space registry create → list → delete through the apply layer.
     #[test]
-    fn space_and_session_create_list_delete_round_trip() {
+    fn space_create_list_delete_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         // A keyless store mints no space key, so `space_create` refuses and
         // the round trip never reaches the rows under test.
@@ -286,45 +240,6 @@ mod tests {
             let spaces = brain_metadata::space_list(&r, ns.raw(), 0).unwrap();
             assert_eq!(spaces.len(), 1);
             assert_eq!(spaces[0].space_id, <[u8; 16]>::from(space));
-        }
-
-        // SESSION_CREATE + SESSION_LIST.
-        apply(
-            &db,
-            Phase::SessionCreate {
-                session_id: SessionId(7),
-                title: Some("alpha".into()),
-                created_at_unix_nanos: 300,
-            },
-            space,
-            ns,
-        );
-        {
-            let r = db.read_txn().unwrap();
-            let sessions = brain_metadata::session_list(&r, ns.raw(), space.into(), 0).unwrap();
-            assert_eq!(sessions.len(), 1);
-            assert_eq!(sessions[0].session_id, 7);
-        }
-
-        // SESSION_DELETE removes the registry row.
-        assert!(matches!(
-            apply(
-                &db,
-                Phase::SessionDelete {
-                    session_id: SessionId(7),
-                    hard: false,
-                    at_unix_nanos: 400
-                },
-                space,
-                ns
-            ),
-            PhaseAck::SessionDeleted { existed: true }
-        ));
-        {
-            let r = db.read_txn().unwrap();
-            assert!(brain_metadata::session_list(&r, ns.raw(), space.into(), 0)
-                .unwrap()
-                .is_empty());
         }
 
         // SPACE_DELETE removes the space registry row.

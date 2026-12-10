@@ -37,8 +37,7 @@
 //! The entity, statement, schema and registry phases (UpsertEntity /
 //! UpdateEntity / RenameEntity / MergeEntities / UnmergeEntities /
 //! Tombstone(Entity) / UpsertStatement / Supersede(Statement) /
-//! Tombstone(Statement) / UpsertSchema / SpaceCreate / SpaceDelete /
-//! SessionCreate / SessionDelete) are WAL-durable via
+//! Tombstone(Statement) / UpsertSchema / SpaceCreate / SpaceDelete) are WAL-durable via
 //! `WalPayload::PhaseBody`, which carries the rkyv-encoded phase body;
 //! recovery decodes and re-applies it.
 //!
@@ -49,12 +48,12 @@
 use brain_core::{EdgeOrigin, NodeRef};
 use brain_metadata::recovery::phase_bodies::{
     encode_entity_create, encode_entity_merge, encode_entity_rename, encode_entity_tombstone,
-    encode_entity_unmerge, encode_entity_update, encode_schema_update, encode_session_create,
-    encode_session_delete, encode_space_create, encode_space_delete, encode_statement_create,
-    encode_statement_supersede, encode_statement_tombstone, EntityCreateBody, EntityMergeBody,
-    EntityRenameBody, EntityTombstoneBody, EntityUnmergeBody, EntityUpdateBody, MentionBody,
-    SchemaDropTargetBody, SchemaUpdateBody, SessionCreateBody, SessionDeleteBody, SpaceCreateBody,
-    SpaceDeleteBody, StatementCreateBody, StatementSupersedeBody, StatementTombstoneBody,
+    encode_entity_unmerge, encode_entity_update, encode_schema_update, encode_space_create,
+    encode_space_delete, encode_statement_create, encode_statement_supersede,
+    encode_statement_tombstone, EntityCreateBody, EntityMergeBody, EntityRenameBody,
+    EntityTombstoneBody, EntityUnmergeBody, EntityUpdateBody, MentionBody, SchemaDropTargetBody,
+    SchemaUpdateBody, SpaceCreateBody, SpaceDeleteBody, StatementCreateBody,
+    StatementSupersedeBody, StatementTombstoneBody,
 };
 use brain_metadata::tables::entity::EntityMetadata;
 use brain_metadata::tables::entity_mention::AttributeIntent;
@@ -902,41 +901,6 @@ fn non_relation_phase_to_wal_payload(
             });
             Some(WalPayload::PhaseBody(PhaseBodyRecord::new(
                 WalRecordKind::SpaceDelete,
-                write.space_id,
-                body,
-            )))
-        }
-
-        Phase::SessionCreate {
-            session_id,
-            title,
-            created_at_unix_nanos,
-        } => {
-            let body = encode_session_create(&SessionCreateBody {
-                namespace_id: write.namespace.raw(),
-                space_id: write.space_id.into(),
-                session_id: session_id.raw(),
-                created_at_unix_nanos: *created_at_unix_nanos,
-                title: title.clone(),
-            });
-            Some(WalPayload::PhaseBody(PhaseBodyRecord::new(
-                WalRecordKind::SessionCreate,
-                write.space_id,
-                body,
-            )))
-        }
-
-        Phase::SessionDelete {
-            session_id, hard, ..
-        } => {
-            let body = encode_session_delete(&SessionDeleteBody {
-                namespace_id: write.namespace.raw(),
-                space_id: write.space_id.into(),
-                session_id: session_id.raw(),
-                hard: *hard,
-            });
-            Some(WalPayload::PhaseBody(PhaseBodyRecord::new(
-                WalRecordKind::SessionDelete,
                 write.space_id,
                 body,
             )))

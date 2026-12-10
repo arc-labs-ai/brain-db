@@ -1057,11 +1057,10 @@ mod tests {
             assert_eq!(read_session(&fx.metadata, live_key), session);
 
             let wtxn = fx.metadata.write_txn().unwrap();
-            assert!(brain_metadata::registry::session_delete_registry(
+            assert!(brain_metadata::registry::remove_drained_session(
                 &wtxn,
-                namespace.raw(),
-                empty_space.into(),
-                1
+                brain_metadata::RowScope::new(namespace, empty_space),
+                SessionId(1),
             )
             .unwrap());
             wtxn.commit().unwrap();

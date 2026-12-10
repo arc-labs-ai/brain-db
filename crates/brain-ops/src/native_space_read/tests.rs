@@ -500,28 +500,23 @@ fn session_list_reads_its_own_scope_and_is_bounded() {
         brain_metadata::namespace::namespace_intern_or_get(&wtxn, "session_fixture", 1).unwrap();
     let scope = RowScope::new(namespace, SpaceId::from([7u8; 16]));
     let sibling = RowScope::new(namespace, SpaceId::from([8u8; 16]));
-    for session in 1..=(SESSION_LIST_MAX_LIMIT as u64 + 1) {
-        brain_metadata::session_create(
+    for scope in [scope, sibling] {
+        brain_metadata::space_create(
             &wtxn,
             &keys,
             scope.namespace_id,
             scope.space_id_bytes,
-            session,
-            session,
+            String::new(),
+            1,
             None,
         )
         .unwrap();
     }
-    brain_metadata::session_create(
-        &wtxn,
-        &keys,
-        sibling.namespace_id,
-        sibling.space_id_bytes,
-        77,
-        5,
-        None,
-    )
-    .unwrap();
+    for session in 1..=(SESSION_LIST_MAX_LIMIT as u64 + 1) {
+        brain_metadata::registry::create_generation_session(&wtxn, scope, session, session, None)
+            .unwrap();
+    }
+    brain_metadata::registry::create_generation_session(&wtxn, sibling, 77, 5, None).unwrap();
     wtxn.commit().unwrap();
 
     let txn = db.read_txn().unwrap();

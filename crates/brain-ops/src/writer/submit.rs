@@ -1608,8 +1608,6 @@ fn phase_to_envelope(
         // response comes straight from the handler's WriteAck.
         | Phase::SpaceCreate { .. }
         | Phase::SpaceDelete { .. }
-        | Phase::SessionCreate { .. }
-        | Phase::SessionDelete { .. }
         // The currency-moving phases publish no memory-subscribe event; the
         // graph-event fan-out for a void runs on the handler path and the
         // other two surface through their WriteAck.
