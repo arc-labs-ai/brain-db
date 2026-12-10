@@ -202,7 +202,21 @@ impl SpaceOperations {
                 span.in_scope(|| {
                     read.records()
                         .with_scoped_snapshot(unavailable, |txn, scope| {
-                            request.read(txn, scope, read.keys())
+                            request.read_with_namespace_schema(
+                                txn,
+                                scope,
+                                read.keys(),
+                                |namespace, version| {
+                                    let store =
+                                        self.stores.get(key.namespace()).map_err(unavailable)?;
+                                    let namespace_txn = store.read_txn().map_err(unavailable)?;
+                                    brain_ops::handlers::schema::namespace_schema_get(
+                                        &namespace_txn,
+                                        namespace,
+                                        version,
+                                    )
+                                },
+                            )
                         })
                 })
             })

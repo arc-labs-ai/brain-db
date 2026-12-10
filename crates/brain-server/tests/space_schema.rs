@@ -28,8 +28,8 @@ use brain_protocol::{
     ActAs, EncodeRequest, EntityCreateRequest, ErrorCodeWire, EvidenceRefWire, Frame,
     SchemaDropRequest, SchemaDropResponse, SchemaGetRequest, SchemaGetResponse,
     SchemaReplaceRequest, SchemaScope, SchemaUploadRequest, SchemaValidateRequest,
-    StatementCreateRequest, StatementKindWire, StatementListRequest, StatementObjectWire,
-    StatementValueWire,
+    SpaceDeleteRequest, StatementCreateRequest, StatementKindWire, StatementListRequest,
+    StatementObjectWire, StatementValueWire,
 };
 use brain_storage::wal::WalRecordKind;
 use tokio::io::AsyncWriteExt;
@@ -511,6 +511,33 @@ define predicate hobby {
     );
     assert!(svc.current(subject, "pet").await.is_empty());
 
+    let records_before = schema_records(data_dir.path());
+    let changed = declares.replace("volatile: true", "volatile: false");
+    let (key, upload) = upload_request(TARGET, *uuid::Uuid::now_v7().as_bytes(), &changed, false);
+    let ResponseBody::Error(conflict) = svc.call_keyed((key, upload)).await else {
+        panic!("a conflicting additive redeclaration was accepted");
+    };
+    assert_eq!(conflict.code, ErrorCodeWire::InvalidArgument as u16);
+    assert!(conflict.message.contains("schema conflict"), "{conflict:?}");
+
+    let replace = RequestBody::SchemaReplace(SchemaReplaceRequest {
+        schema_document: LIKES.into(),
+        force_drop_existing: true,
+        act_as: act_as(TARGET),
+        scope: SchemaScope::Space,
+    });
+    let ResponseBody::Error(conflict) = svc.call(replace).await else {
+        panic!("a replacement removed vocabulary with referencing rows");
+    };
+    assert_eq!(conflict.code, ErrorCodeWire::IdempotencyConflict as u16);
+    assert!(
+        conflict.message.contains("referencing rows"),
+        "{conflict:?}"
+    );
+    assert_eq!(schema_records(data_dir.path()), records_before);
+    assert_eq!(svc.get(TARGET).await.unwrap().schema_version, 1);
+    assert_eq!(svc.current(subject, "role").await, ["manager"]);
+
     server.stop().await;
 }
 
@@ -570,6 +597,145 @@ async fn a_space_caller_declares_and_validates_at_space_scope_only() {
         "validate writes nothing"
     );
 
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_override_survives_restart_and_dies_with_its_space() {
+    let data_dir = tempfile::tempdir().expect("isolated data directory");
+    let server = start_with_real_keystore(data_dir.path()).await;
+    let mut svc = Client::connect(&server).await;
+    svc.create_space(TARGET).await;
+    svc.create_space(SIBLING).await;
+    server.stop().await;
+
+    // Populate the namespace's schema version table before starting the server.
+    let base = format!("namespace {NAMESPACE}\ndefine entity_type Department {{}}");
+    let document = brain_protocol::schema::parse_schema(&base).unwrap();
+    let validated = brain_protocol::schema::validate(&document).unwrap();
+    let control = support_derived::control_store(data_dir.path(), NAMESPACE, None);
+    {
+        let store = brain_metadata::MetadataDb::open(control).unwrap();
+        let txn = store.write_txn().unwrap();
+        brain_metadata::schema::store::schema_upload(
+            &txn,
+            &validated,
+            brain_metadata::tables::scope::SPACE_BASE,
+            1,
+        )
+        .unwrap();
+        txn.commit().unwrap();
+    }
+
+    let dependent_document = format!(
+        "namespace {NAMESPACE}\ndefine relation_type reports_to {{\nfrom: Department\nto: Department\ncardinality: many-to-one\n}}"
+    );
+    let against_department = |space| {
+        RequestBody::SchemaValidate(SchemaValidateRequest {
+            schema_document: dependent_document.clone(),
+            act_as: act_as(space),
+            scope: None,
+        })
+    };
+    let server = start_with_real_keystore(data_dir.path()).await;
+    let mut svc = Client::connect(&server).await;
+    for space in [TARGET, SIBLING] {
+        let read = svc.get(space).await.unwrap();
+        assert!(read.schema_document.contains("Department"), "{read:?}");
+        let ResponseBody::SchemaValidate(validation) = svc.call(against_department(space)).await
+        else {
+            panic!("validate did not answer");
+        };
+        assert!(validation.validation_errors.is_empty(), "{validation:?}");
+        assert_eq!(validation.would_be_version, 1);
+    }
+    svc.upload(TARGET, *uuid::Uuid::now_v7().as_bytes(), ROLES, false)
+        .await;
+    server.stop().await;
+
+    let server = start_with_real_keystore(data_dir.path()).await;
+    let mut svc = Client::connect(&server).await;
+    let read = svc.get(TARGET).await.unwrap();
+    assert!(read.schema_document.contains("role"), "{read:?}");
+    assert!(!read.schema_document.contains("Department"), "{read:?}");
+    let ResponseBody::SchemaValidate(validation) = svc.call(against_department(TARGET)).await
+    else {
+        panic!("validate did not answer");
+    };
+    assert!(!validation.validation_errors.is_empty(), "{validation:?}");
+    let sibling = svc.get(SIBLING).await.unwrap();
+    assert!(
+        sibling.schema_document.contains("Department"),
+        "{sibling:?}"
+    );
+
+    let replaced = svc
+        .call(RequestBody::SchemaReplace(SchemaReplaceRequest {
+            schema_document: LIKES.into(),
+            force_drop_existing: true,
+            act_as: act_as(TARGET),
+            scope: SchemaScope::Space,
+        }))
+        .await;
+    assert!(
+        matches!(&replaced, ResponseBody::SchemaReplace(result)
+        if result.schema_version == 2 && result.validation_errors.is_empty()),
+        "{replaced:?}"
+    );
+    assert!(svc
+        .get(TARGET)
+        .await
+        .unwrap()
+        .schema_document
+        .contains("likes"));
+
+    let deleted = svc
+        .call(RequestBody::SpaceDelete(SpaceDeleteRequest {
+            act_as: act_as(TARGET),
+        }))
+        .await;
+    assert!(
+        matches!(deleted, ResponseBody::SpaceDelete(_)),
+        "{deleted:?}"
+    );
+    assert_eq!(
+        svc.get(TARGET).await.unwrap_err(),
+        ErrorCodeWire::InvalidArgument as u16
+    );
+    svc.create_space(TARGET).await;
+    let read = svc.get(TARGET).await.unwrap();
+    assert!(read.schema_document.contains("Department"), "{read:?}");
+    assert!(!read.schema_document.contains("likes"), "{read:?}");
+    let request_id = *uuid::Uuid::now_v7().as_bytes();
+    assert_eq!(
+        svc.upload(TARGET, request_id, &dependent_document, false)
+            .await,
+        1
+    );
+    let read = svc.get(TARGET).await.unwrap();
+    assert!(read.schema_document.contains("reports_to"), "{read:?}");
+    assert!(read.schema_document.contains("Department"), "{read:?}");
+    let replaced = svc
+        .call(RequestBody::SchemaReplace(SchemaReplaceRequest {
+            schema_document: LIKES.into(),
+            force_drop_existing: true,
+            act_as: act_as(TARGET),
+            scope: SchemaScope::Space,
+        }))
+        .await;
+    assert!(
+        matches!(&replaced, ResponseBody::SchemaReplace(result)
+        if result.schema_version == 2 && result.validation_errors.is_empty()),
+        "{replaced:?}"
+    );
+    let records = schema_records(data_dir.path());
+    assert_eq!(
+        svc.upload(TARGET, request_id, &dependent_document, false)
+            .await,
+        1
+    );
+    assert_eq!(schema_records(data_dir.path()), records);
+    assert_eq!(svc.get(TARGET).await.unwrap().schema_version, 2);
     server.stop().await;
 }
 

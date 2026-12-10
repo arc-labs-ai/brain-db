@@ -27,7 +27,8 @@ use crate::handlers::schema_scope;
 /// The caller's own namespace answers with the space's active schema: version
 /// 0 or the active version renders its declarations qualified under that
 /// namespace, and any other version is NotFound, because a space keeps only
-/// its active schema. A space that declared no schema is NotFound. The `brain`
+/// its active schema. A space that declared no schema uses its namespace
+/// schema. The `brain`
 /// system namespace answers from the system schema seeded into the
 /// generation. Any other namespace is NotFound.
 ///
@@ -39,6 +40,7 @@ pub fn schema_get_in(
     scope: RowScope,
     caller_namespace: &str,
     req: SchemaGetRequest,
+    namespace_schema: impl FnOnce(&str, u32) -> Result<SchemaGetResponse, OpError>,
 ) -> Result<SchemaGetResponse, OpError> {
     let namespace = readable_namespace(caller_namespace, req.namespace)?;
     if namespace == SYSTEM_SCHEMA_NAMESPACE {
@@ -48,9 +50,11 @@ pub fn schema_get_in(
             req.version,
         );
     }
-    let active = read_space_schema(txn, scope)
+    let Some(active) = read_space_schema(txn, scope)
         .map_err(|e| OpError::Internal(format!("space schema read: {e}")))?
-        .ok_or_else(|| no_active_schema(&namespace))?;
+    else {
+        return namespace_schema(&namespace, req.version);
+    };
     if req.version != 0 && req.version != active.version() {
         return Err(OpError::NotFound {
             what: "schema",
@@ -90,6 +94,15 @@ fn no_active_schema(namespace: &str) -> OpError {
         what: "schema",
         detail: format!("no active schema for namespace {namespace:?}"),
     }
+}
+
+/// Reads a namespace's schema in the namespace metadata store.
+pub fn namespace_schema_get(
+    txn: &redb::ReadTransaction,
+    namespace: &str,
+    version: u32,
+) -> Result<SchemaGetResponse, OpError> {
+    stored_schema_get(txn, DeclScope::base(namespace), version)
 }
 
 /// SCHEMA_GET over the schema version tables at `scope`.
