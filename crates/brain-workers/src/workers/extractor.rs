@@ -13691,13 +13691,29 @@ mod tests {
 
         let tempdir = tempfile::tempdir().unwrap();
 
-        let fx = crate::test_support::shard_fixture(
-            tempdir.path(),
-            Arc::new(JoinDispatcher) as Arc<dyn Dispatcher>,
+        let crate::test_support::ShardParts {
+            stores,
+            index,
+            hnsw_writer,
+            ..
+        } = crate::test_support::shard_parts(tempdir.path());
+        let bounds = brain_core::bounds::MachineBounds {
+            open_namespace_stores_per_shard: 3,
+            ..Default::default()
+        };
+        let stores = stores.with_admission(
+            brain_planner::executor::context::NamespaceStorePartition::new(
+                brain_core::MemoryBudget::from_sensed(None),
+                &bounds,
+            ),
         );
-        // The store the sweep reaches, not the shard store.
-        let metadata = fx.tenant.clone();
-        let executor = fx.executor;
+        let writer = Arc::new(brain_ops::writer::RealWriterHandle::new(
+            stores.clone(),
+            hnsw_writer,
+        ));
+        let executor =
+            crate::test_support::executor_over(&stores, index, Arc::new(JoinDispatcher), writer);
+        let metadata = crate::test_support::tenant_store(&executor);
 
         let ops = Rc::new(brain_ops::test_support::ops_context_for_tests_owning_tempdir(executor));
         let ctx = WorkerContext {
@@ -15582,7 +15598,10 @@ mod tests {
                 None,
             ),
         ]);
-        futures_lite::future::block_on(apply_outcome(&worker, &ctx, memory_id, &outcome))
+        glommio::LocalExecutorBuilder::default()
+            .make()
+            .expect("create glommio test executor")
+            .run(apply_outcome(&worker, &ctx, memory_id, &outcome))
             .expect("apply_outcome");
 
         assert!(
