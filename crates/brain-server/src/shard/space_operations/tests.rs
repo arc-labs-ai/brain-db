@@ -1124,8 +1124,9 @@ fn txn_reader_foreign_generation_counts_no_read() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn txn_plan_and_reason_refusals_count_no_read() {
+async fn native_reasoning_reads_only_an_authorized_transaction() {
     use super::super::{spawn_shard, DispatchError, ShardSpawnConfig};
+    use brain_ops::DispatchOutcome;
     use brain_protocol::{
         ObservationInput, PlanBudget, PlanRequest, PlanState, ReasonRequest, RequestBody,
     };
@@ -1164,11 +1165,11 @@ async fn txn_plan_and_reason_refusals_count_no_read() {
         (
             "PLAN",
             RequestBody::Plan(PlanRequest {
-                start: PlanState::ByText("start".into()),
-                goal: PlanState::ByText("goal".into()),
+                start: PlanState::ByMemoryId(0),
+                goal: PlanState::ByMemoryId(0),
                 budget: PlanBudget {
                     max_steps: 1,
-                    max_wall_time_ms: 100,
+                    max_wall_time_ms: 1000,
                     max_branches_explored: 1,
                 },
                 strategy_hint: None,
@@ -1181,12 +1182,12 @@ async fn txn_plan_and_reason_refusals_count_no_read() {
         (
             "REASON",
             RequestBody::Reason(ReasonRequest {
-                observation: ObservationInput::ByText("observation".into()),
+                observation: ObservationInput::ByMemoryId(0),
                 depth: 1,
                 confidence_threshold: 0.0,
                 session_filter: None,
                 max_inferences: 1,
-                budget_wall_time_ms: 100,
+                budget_wall_time_ms: 1000,
                 txn_id: Some(txn_id),
                 trace: false,
                 act_as: None,
@@ -1194,20 +1195,22 @@ async fn txn_plan_and_reason_refusals_count_no_read() {
         ),
     ];
     for (name, request) in requests {
-        let before = handle.space_registry_sample().await.unwrap();
+        let unauthorized = handle
+            .dispatch_op(
+                request.clone(),
+                caller.clone().with_session_id([0xcc; 16]),
+                tracing::Span::none(),
+            )
+            .await;
+        assert!(
+            matches!(unauthorized, Err(DispatchError::Op(OpError::TxnNotFound))),
+            "{name}: {unauthorized:?}"
+        );
         let result = handle
             .dispatch_op(request, caller.clone(), tracing::Span::none())
             .await;
-        assert_eq!(
-            format!("{:?}", handle.space_registry_sample().await.unwrap()),
-            format!("{before:?}"),
-        );
         assert!(
-            matches!(
-                &result,
-                Err(DispatchError::Op(OpError::ExactSpaceUnsupported(refusal)))
-                    if refusal.operation() == name
-            ),
+            matches!(&result, Ok(DispatchOutcome::Stream(frames)) if !frames.is_empty()),
             "{name}: {result:?}"
         );
     }
@@ -2136,19 +2139,19 @@ async fn native_memory_routes_require_space() {
 
     let plan = RequestBody::Plan(PlanRequest {
         start: PlanState::ByMemoryId(inserted.memory_id),
-        goal: PlanState::ByText("goal".into()),
+        goal: PlanState::ByMemoryId(inserted.memory_id),
         budget: PlanBudget {
             max_steps: 4,
-            max_wall_time_ms: 100,
+            max_wall_time_ms: 1_000,
             max_branches_explored: 8,
         },
         strategy_hint: None,
         session_filter: None,
         txn_id: None,
-        trace: false,
+        trace: true,
         act_as: None,
     });
-    let refused = [
+    let reasoning = [
         ("PLAN", plan),
         (
             "REASON",
@@ -2158,12 +2161,48 @@ async fn native_memory_routes_require_space() {
                 confidence_threshold: 0.5,
                 session_filter: None,
                 max_inferences: 4,
-                budget_wall_time_ms: 100,
+                budget_wall_time_ms: 1_000,
                 txn_id: None,
-                trace: false,
+                trace: true,
                 act_as: None,
             }),
         ),
+    ];
+    for (name, request) in reasoning.iter().cloned() {
+        let DispatchOutcome::Stream(frames) = handle
+            .dispatch_op(request, exact_routing_caller.clone(), tracing::Span::none())
+            .await
+            .unwrap()
+        else {
+            panic!("{name} must stream");
+        };
+        match frames.as_slice() {
+            [ResponseBody::Plan(path), ResponseBody::Plan(terminal)] => {
+                assert_eq!(path.steps[0].memory_id, inserted.memory_id);
+                assert_eq!(path.steps[0].text, TEXT);
+                assert!(!path.is_final);
+                assert!(terminal.is_final);
+                assert_eq!(
+                    terminal.plan_status,
+                    Some(brain_protocol::envelope::response::PlanStatus::GoalReached)
+                );
+            }
+            [ResponseBody::Reason(step), ResponseBody::Reason(terminal)] => {
+                assert_eq!(step.inferences[0].supporting_memories, [inserted.memory_id]);
+                assert!(!step.is_final);
+                assert!(terminal.is_final);
+                assert_eq!(
+                    terminal.reason_status,
+                    Some(brain_protocol::envelope::response::ReasonStatus::Complete)
+                );
+                let trace = terminal.trace.as_ref().unwrap();
+                assert_eq!(trace.base.candidates[0].text, TEXT);
+            }
+            _ => panic!("{name}: {frames:?}"),
+        }
+    }
+
+    let refused = [
         (
             "QUERY_TRACE",
             RequestBody::QueryTrace(brain_protocol::QueryTraceRequest {
@@ -2328,7 +2367,7 @@ async fn native_memory_routes_require_space() {
             }),
         ),
     ];
-    for (name, request) in refused.into_iter().chain(additional) {
+    for (name, request) in refused.into_iter().chain(reasoning).chain(additional) {
         let outcome = handle
             .dispatch_op(request, nil_caller.clone(), tracing::Span::none())
             .await;
@@ -5201,4 +5240,194 @@ fn metadata_session_rows(dir: &std::path::Path) -> u64 {
         }
     }
     rows
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_reasoning_walk_is_scoped_and_excludes_erased_evidence() {
+    use super::super::{spawn_shard, ShardSpawnConfig};
+    use brain_metadata::api_keys::bits::{ENCODE, LINK, RECALL};
+    use brain_ops::DispatchOutcome;
+    use brain_protocol::envelope::request::{
+        EdgeKindWire, ObservationInput, PlanBudget, PlanRequest, PlanState, ReasonRequest,
+    };
+    use brain_protocol::ops::memory::LinkRequest;
+    use brain_protocol::{RequestBody, ResponseBody};
+
+    let fixture = Fixture::new();
+    let caller = |identity: SpaceIdentity| {
+        RequestCaller::from_scope(
+            identity.space(),
+            [7; 16],
+            [8; 16],
+            NAMESPACE.into(),
+            ENCODE | LINK | RECALL,
+        )
+    };
+    let first_caller = caller(fixture.first);
+    let other_caller = caller(fixture.sibling);
+    let subject = SubjectId::from_bytes([0x73; 16]);
+    let evidence_caller = first_caller.clone().delegated(Some(subject));
+    let Fixture {
+        _root: root,
+        stores,
+        keys,
+        namespace,
+        first,
+        ..
+    } = fixture;
+    drop(stores);
+    let config = ShardSpawnConfig::new(root.path(), Arc::new(NativeFixtureEmbedder::default()))
+        .with_fixture_key_sources()
+        .with_generation_custody(Some(keys))
+        .with_fixture_extractor_drain_disabled();
+    let (handle, joiner) = spawn_shard(0, config).unwrap();
+    let send = |request, caller: &RequestCaller| {
+        handle.dispatch_op(request, caller.clone(), tracing::Span::none())
+    };
+    let encode = |text: &str| {
+        RequestBody::Encode(EncodeRequest {
+            text: text.to_owned(),
+            session_id: 9,
+            txn_id: None,
+            occurred_at_unix_nanos: Some(81),
+            act_as: None,
+            wait: WaitMode::Ack,
+            allow_duplicates: false,
+        })
+    };
+    let mut ids = Vec::new();
+    for (text, caller) in [
+        ("start", &first_caller),
+        ("middle", &first_caller),
+        ("evidence", &evidence_caller),
+        ("foreign", &other_caller),
+    ] {
+        let DispatchOutcome::Single(ResponseBody::Encode(answer)) =
+            send(encode(text), caller).await.unwrap()
+        else {
+            panic!("expected ENCODE acknowledgement");
+        };
+        ids.push(answer.memory_id);
+    }
+    let [start, middle, evidence, foreign] = ids.try_into().expect("four fixture ids");
+    for kind in [EdgeKindWire::Caused, EdgeKindWire::Supports] {
+        for (source, target) in [(start, middle), (middle, evidence)] {
+            let result = send(
+                RequestBody::Link(LinkRequest {
+                    source,
+                    target,
+                    kind,
+                    weight: 1.0,
+                    txn_id: None,
+                    act_as: None,
+                }),
+                &first_caller,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                result,
+                DispatchOutcome::Single(ResponseBody::Link(_))
+            ));
+        }
+    }
+
+    let plan = |goal, max_steps| {
+        RequestBody::Plan(PlanRequest {
+            start: PlanState::ByMemoryId(start),
+            goal: PlanState::ByMemoryId(goal),
+            budget: PlanBudget {
+                max_steps,
+                max_wall_time_ms: 1_000,
+                max_branches_explored: 8,
+            },
+            strategy_hint: None,
+            session_filter: None,
+            txn_id: None,
+            trace: true,
+            act_as: None,
+        })
+    };
+    let reason = |base, depth| {
+        RequestBody::Reason(ReasonRequest {
+            observation: ObservationInput::ByMemoryId(base),
+            depth,
+            confidence_threshold: 0.0,
+            session_filter: None,
+            max_inferences: 8,
+            budget_wall_time_ms: 1_000,
+            txn_id: None,
+            trace: true,
+            act_as: None,
+        })
+    };
+    let DispatchOutcome::Stream(frames) = send(plan(evidence, 2), &first_caller).await.unwrap()
+    else {
+        panic!("expected PLAN stream");
+    };
+    let [ResponseBody::Plan(path), ResponseBody::Plan(terminal)] = frames.as_slice() else {
+        panic!("expected path and terminal: {frames:?}");
+    };
+    assert_eq!(
+        path.steps
+            .iter()
+            .map(|step| step.memory_id)
+            .collect::<Vec<_>>(),
+        [start, middle, evidence]
+    );
+    assert!(terminal.is_final);
+    for request in [plan(evidence, 1), plan(foreign, 2)] {
+        let DispatchOutcome::Stream(frames) = send(request, &first_caller).await.unwrap() else {
+            panic!("expected PLAN stream");
+        };
+        assert!(
+            matches!(frames.as_slice(), [ResponseBody::Plan(frame)] if frame.is_final && frame.steps.is_empty())
+        );
+    }
+
+    for (request, expected) in [
+        (reason(start, 2), vec![start, middle, evidence]),
+        (reason(start, 1), vec![start, middle]),
+        (reason(foreign, 2), vec![]),
+    ] {
+        let DispatchOutcome::Stream(frames) = send(request, &first_caller).await.unwrap() else {
+            panic!("expected REASON stream");
+        };
+        let [ResponseBody::Reason(step), ResponseBody::Reason(terminal)] = frames.as_slice() else {
+            panic!("expected inference and terminal: {frames:?}");
+        };
+        assert_eq!(step.inferences[0].supporting_memories, expected);
+        assert!(terminal.is_final);
+    }
+
+    handle
+        .erase_space_subject(
+            namespace,
+            first.space(),
+            subject,
+            RequestId::from([0x74; 16]),
+        )
+        .await
+        .unwrap();
+    let DispatchOutcome::Stream(frames) = send(reason(start, 2), &first_caller).await.unwrap()
+    else {
+        panic!("expected REASON stream");
+    };
+    let [ResponseBody::Reason(step), ResponseBody::Reason(terminal)] = frames.as_slice() else {
+        panic!("expected inference and terminal: {frames:?}");
+    };
+    assert_eq!(step.inferences[0].supporting_memories, [start, middle]);
+    let trace = terminal.trace.as_ref().unwrap();
+    assert!(trace
+        .walk
+        .considered
+        .iter()
+        .all(|item| item.memory_id != evidence));
+    assert!(trace.scoring.iter().all(|item| item.memory_id != evidence));
+
+    drop(handle);
+    tokio::task::spawn_blocking(move || joiner.join())
+        .await
+        .unwrap()
+        .unwrap();
 }

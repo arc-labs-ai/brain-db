@@ -17,11 +17,13 @@ use std::collections::{HashMap, HashSet};
 
 use brain_core::{EdgeKind, MemoryId};
 use brain_metadata::TextReader;
+use brain_planner::executor::{path_stream, QueryInterrupted, ResidentReasoning};
 use brain_planner::{
     execute_path_stream, plan_path_inner, Path, PathFrame, PathStream, PathStreamTerminal,
     PlanExecutionMetadata, PlanStatus, PlanTraceDirection as InternalPlanTraceDirection,
     PlanTraceMeetingPoint as InternalPlanTraceMeetingPoint, PlanTraceNode as InternalPlanTraceNode,
 };
+use brain_planner::{ExecError, PathPlan};
 use brain_protocol::envelope::request::{PlanRequest, PlanState};
 use brain_protocol::envelope::response::{
     PlanResponseFrame, PlanStatus as WirePlanStatus, PlanStep, PlanTrace,
@@ -31,8 +33,9 @@ use brain_protocol::envelope::response::{
 
 use crate::context::OpsContext;
 use crate::error::OpError;
-use crate::query_cues::{prepare_query_cues, CuePreparation};
+use crate::query_cues::{prepare_query_cues, prepare_space_query_cues, CuePreparation};
 use crate::state::txn_lens::{build_executor_with_lens, validate_lens};
+use crate::RequestCaller;
 
 use super::limits::{check_byte_len, check_entry_count, REASONING_TEXT_MAX_BYTES};
 use super::query::MAX_SESSION_FILTER;
@@ -41,17 +44,7 @@ pub async fn handle_plan(
     req: PlanRequest,
     ctx: &OpsContext,
 ) -> Result<Vec<PlanResponseFrame>, OpError> {
-    for (field, state) in [("start", &req.start), ("goal", &req.goal)] {
-        if let PlanState::ByText(text) = state {
-            check_byte_len(field, text.len(), REASONING_TEXT_MAX_BYTES)?;
-        }
-    }
-    if let Some(session_filter) = &req.session_filter {
-        check_entry_count("session_filter", session_filter.len(), MAX_SESSION_FILTER)?;
-    }
-
-    let trace_requested = req.trace;
-    let mut plan = plan_path_inner(&req, &ctx.planner_ctx)?;
+    let (mut plan, trace_requested) = prepare_plan(&req, ctx)?;
     let texts: Vec<&str> = [&plan.start, &plan.goal]
         .into_iter()
         .filter_map(|state| match state {
@@ -62,20 +55,115 @@ pub async fn handle_plan(
     validate_lens(ctx, req.txn_id)?;
     let prepared = prepare_query_cues(ctx, &texts, &mut plan.budget.max_wall_time_ms).await?;
     let stream = match prepared {
-        CuePreparation::BudgetExhausted => PathStream {
-            paths: Vec::new(),
-            terminal: PathStreamTerminal {
-                status: PlanStatus::BudgetExhausted,
-                paths_emitted: 0,
-                trace: None,
-            },
-        },
+        CuePreparation::BudgetExhausted => budget_exhausted(),
         CuePreparation::Ready(cues) => {
             let exec_ctx = build_executor_with_lens(ctx, req.txn_id)?.with_query_cues(cues);
             execute_path_stream(plan, &exec_ctx, trace_requested).await?
         }
     };
 
+    render(stream, |ids| fetch_trace_texts(ids, ctx))
+}
+
+fn prepare_plan(req: &PlanRequest, ctx: &OpsContext) -> Result<(PathPlan, bool), OpError> {
+    for (field, state) in [("start", &req.start), ("goal", &req.goal)] {
+        if let PlanState::ByText(text) = state {
+            check_byte_len(field, text.len(), REASONING_TEXT_MAX_BYTES)?;
+        }
+    }
+    if let Some(session_filter) = &req.session_filter {
+        check_entry_count("session_filter", session_filter.len(), MAX_SESSION_FILTER)?;
+    }
+
+    let trace_requested = req.trace;
+    let plan = plan_path_inner(req, &ctx.planner_ctx)?;
+
+    Ok((plan, trace_requested))
+}
+
+pub struct PreparedPlan {
+    plan: PathPlan,
+    trace: bool,
+    cues: CuePreparation,
+}
+
+impl PreparedPlan {
+    pub async fn prepare(
+        req: &PlanRequest,
+        caller: &RequestCaller,
+        ctx: &OpsContext,
+        deadline_at: std::time::Instant,
+    ) -> Result<Self, OpError> {
+        let (mut plan, trace) = prepare_plan(req, ctx)?;
+        let texts: Vec<&str> = [&plan.start, &plan.goal]
+            .into_iter()
+            .filter_map(|state| match state {
+                PlanState::ByText(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+
+        let wall = &mut plan.budget.max_wall_time_ms;
+        *wall = (*wall).min(
+            u32::try_from(
+                deadline_at
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_millis(),
+            )
+            .unwrap_or(u32::MAX),
+        );
+        let cues = prepare_space_query_cues(ctx, caller, &texts, wall).await?;
+        Ok(Self { plan, trace, cues })
+    }
+
+    pub fn execute(
+        self,
+        records: &brain_planner::executor::ResidentSpaceRead,
+        keys: &brain_metadata::GenerationReadKeys,
+        overlay: Option<&brain_planner::TxnSnapshot>,
+        deadline: &brain_planner::executor::QueryDeadline,
+    ) -> Result<Vec<PlanResponseFrame>, OpError> {
+        let CuePreparation::Ready(cues) = self.cues else {
+            return Self::timeout();
+        };
+        let result =
+            ResidentReasoning::with_snapshot(records, keys, &cues, overlay, deadline, |reader| {
+                let stream = path_stream(self.plan, reader, self.trace)?;
+                render(stream, |ids| read_trace_texts(ids, &reader.text_reader()?))
+            });
+        match result {
+            Err(OpError::ExecError(
+                ExecError::ReasoningBudget
+                | ExecError::ReasoningInterrupted(QueryInterrupted::Deadline),
+            )) => Self::timeout(),
+            Err(OpError::ExecError(ExecError::ReasoningInterrupted(cause))) => {
+                Err(OpError::RecallInterrupted(cause))
+            }
+            result => result,
+        }
+    }
+
+    fn timeout() -> Result<Vec<PlanResponseFrame>, OpError> {
+        render(budget_exhausted(), |_| Ok(HashMap::new()))
+    }
+}
+
+fn budget_exhausted() -> PathStream {
+    PathStream {
+        paths: Vec::new(),
+        terminal: PathStreamTerminal {
+            status: PlanStatus::BudgetExhausted,
+            paths_emitted: 0,
+            trace: None,
+        },
+    }
+}
+
+fn render(
+    stream: PathStream,
+
+    read_texts: impl FnOnce(&HashSet<MemoryId>) -> Result<HashMap<MemoryId, String>, OpError>,
+) -> Result<Vec<PlanResponseFrame>, OpError> {
     let mut frames: Vec<PlanResponseFrame> = Vec::with_capacity(stream.paths.len() + 1);
     for path_frame in stream.paths {
         frames.push(path_frame_to_wire(path_frame));
@@ -85,7 +173,7 @@ pub async fn handle_plan(
     // end-of-stream, plus the full per-stage trace when the caller
     // requested `trace = true`.
     let trace = match stream.terminal.trace {
-        Some(t) => Some(build_plan_trace(t, ctx)?),
+        Some(t) => Some(build_plan_trace(t, read_texts)?),
         None => None,
     };
     frames.push(PlanResponseFrame {
@@ -162,7 +250,10 @@ fn edge_to_transition(kind: EdgeKind) -> TransitionKind {
 /// (id/score-only captures) — every explored node and meeting point needs a
 /// batched text fetch here, mirroring `handlers/recall.rs`'s
 /// `fetch_candidate_texts` pattern.
-fn build_plan_trace(meta: PlanExecutionMetadata, ctx: &OpsContext) -> Result<PlanTrace, OpError> {
+fn build_plan_trace(
+    meta: PlanExecutionMetadata,
+    read_texts: impl FnOnce(&HashSet<MemoryId>) -> Result<HashMap<MemoryId, String>, OpError>,
+) -> Result<PlanTrace, OpError> {
     let PlanExecutionMetadata {
         explored,
         meeting_points,
@@ -175,7 +266,7 @@ fn build_plan_trace(meta: PlanExecutionMetadata, ctx: &OpsContext) -> Result<Pla
     for m in &meeting_points {
         ids.insert(m.memory_id);
     }
-    let texts = fetch_trace_texts(&ids, ctx)?;
+    let texts = read_texts(&ids)?;
     let text_of = |id: MemoryId| texts.get(&id).cloned().unwrap_or_default();
 
     let explored_wire = explored
@@ -244,6 +335,13 @@ fn fetch_trace_texts(
     let texts = TextReader::open(&rtxn, store.subject_keys(), ctx.executor.caller_scope())
         .map_err(|e| OpError::Internal(format!("plan trace open texts: {e}")))?;
 
+    read_trace_texts(ids, &texts)
+}
+
+fn read_trace_texts(
+    ids: &HashSet<MemoryId>,
+    texts: &TextReader<'_>,
+) -> Result<HashMap<MemoryId, String>, OpError> {
     let mut out = HashMap::with_capacity(ids.len());
     for &id in ids {
         // A memory with no text row renders with an empty body, as before. A

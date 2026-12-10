@@ -4310,6 +4310,8 @@ fn native_transaction_reader(
             _ => unreachable!("only exact transaction members route here"),
         },
         NativeRoute::Owner(OwnerRequest::Recall(request)) => request.txn_id.map(|id| (id, Query)),
+        NativeRoute::Owner(OwnerRequest::Plan(request)) => request.txn_id.map(|id| (id, Query)),
+        NativeRoute::Owner(OwnerRequest::Reason(request)) => request.txn_id.map(|id| (id, Query)),
         NativeRoute::Owner(_)
         | NativeRoute::Catalog(_)
         | NativeRoute::Ingress
@@ -7105,6 +7107,10 @@ async fn shard_main_loop(
                                     .map(|response| brain_ops::DispatchOutcome::single(
                                         brain_protocol::envelope::response::ResponseBody::QueryExplain(response),
                                     )),
+                                brain_ops::OwnerRequest::Plan(request) => space_operations
+                                    .plan(caller, request, &authorized_ops).await,
+                                brain_ops::OwnerRequest::Reason(request) => space_operations
+                                    .reason(caller, request, &authorized_ops).await,
                                 brain_ops::OwnerRequest::Recall(request) => space_operations
                                     .recall(
                                         caller,

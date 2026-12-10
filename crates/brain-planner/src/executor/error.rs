@@ -15,6 +15,12 @@ use super::writer::WriterError;
 
 #[derive(Debug, Error)]
 pub enum ExecError {
+    #[error("reasoning work budget exhausted")]
+    ReasoningBudget,
+
+    #[error(transparent)]
+    ReasoningInterrupted(super::QueryInterrupted),
+
     /// The embedder failed (model load, forward pass, tokenisation,
     /// numeric failure). Wraps `brain-embed`'s typed error.
     #[error("embedding failed: {0}")]

@@ -50,6 +50,7 @@ mod erasure;
 mod errors;
 mod payload_keys;
 mod reads;
+mod reasoning;
 mod registry;
 mod retire;
 mod schema;
@@ -587,8 +588,11 @@ impl SpaceOperations {
         require_scope(caller)?;
         let operations = Arc::clone(self);
         let resolving = caller.clone();
+        let span = tracing::Span::current();
         let namespace = glommio::executor()
-            .spawn_blocking(move || operations.resolve_authenticated_namespace(&resolving))
+            .spawn_blocking(move || {
+                span.in_scope(|| operations.resolve_authenticated_namespace(&resolving))
+            })
             .await?;
         SlotKey::new(namespace, caller.space_id)
     }

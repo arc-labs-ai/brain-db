@@ -27,12 +27,10 @@ use std::time::Instant;
 
 use brain_core::{EdgeKind, MemoryId};
 use brain_embed::VECTOR_DIM;
-use brain_metadata::tables::edge::list_memory_edges_from;
 use brain_metadata::RowScope;
 use brain_metadata::TextReader;
 use brain_protocol::envelope::request::ObservationInput;
 
-use super::path::{memory_allowed, search_scoped_memories};
 use crate::plan::common::SessionScope;
 use crate::plan::reason::ReasonPlan;
 use crate::vsa::{cosine_to_centroid, semantic_centroid, Codebook};
@@ -40,6 +38,7 @@ use crate::vsa::{cosine_to_centroid, semantic_centroid, Codebook};
 use super::analogical::{self, EvidenceTriple};
 use super::context::ExecutorContext;
 use super::error::ExecError;
+use super::reasoning_read::ReasoningContext;
 use super::result::{
     DerivedInference, EvidenceItem, InferenceKind, InferenceStep, InferenceStream,
     InferenceStreamTerminal, ReasonResult, ReasonStatus, ReasonTrace, ReasonTraceBase,
@@ -78,7 +77,15 @@ pub async fn execute_reason_stream(
     ctx: &ExecutorContext,
     trace: bool,
 ) -> Result<InferenceStream, ExecError> {
-    let result = execute_reason(plan, ctx, trace).await?;
+    reason_stream(plan, ctx, trace)
+}
+
+pub fn reason_stream(
+    plan: ReasonPlan,
+    ctx: &dyn ReasoningContext,
+    trace: bool,
+) -> Result<InferenceStream, ExecError> {
+    let result = execute_reason_inner(plan, ctx, trace)?;
     let confidence = result.confidence;
     let status = result.status;
     let trace_out = result.trace;
@@ -125,6 +132,15 @@ pub async fn execute_reason(
     ctx: &ExecutorContext,
     trace: bool,
 ) -> Result<ReasonResult, ExecError> {
+    execute_reason_inner(plan, ctx, trace)
+}
+
+fn execute_reason_inner(
+    plan: ReasonPlan,
+    ctx: &dyn ReasoningContext,
+    trace: bool,
+) -> Result<ReasonResult, ExecError> {
+    ctx.check()?;
     // 1. Base resolution.
     let (base_scores, base_memories, mut base_trace) = resolve_base(&plan, ctx, trace)?;
     if base_scores.is_empty() {
@@ -187,7 +203,7 @@ pub async fn execute_reason(
     // aggregate means "the stance could not be read" or "nothing on this
     // topic exists", and only the trace tells a caller which.
     let now = now_unix_nanos();
-    let scope = RowScope::new(ctx.caller_namespace, ctx.caller_space);
+    let scope = ctx.scope();
     let observation_profile = observation_profile(&plan.observation, ctx)?;
     let mut stance_contradicting: Vec<EvidenceItem> = Vec::new();
     let mut direct_supporting: Vec<EvidenceItem> = Vec::new();
@@ -210,19 +226,17 @@ pub async fn execute_reason(
                 .iter()
                 .filter_map(|id| base_scores.get(id).map(|s| (*id, *s)))
                 .collect();
-            let store = ctx.tenant_store()?;
-            let rtxn = store
-                .read_txn()
-                .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-            let rows = stance::StanceRows::scoped(&rtxn, scope, ctx, &plan.session_scope);
+            let rtxn = ctx.read()?;
+            let rows = stance::StanceRows::reasoning(&rtxn, scope, ctx, &plan.session_scope);
             let pass = stance::stance_pass_with(
                 &rows,
-                store.subject_keys(),
+                rtxn.subject_keys(),
                 &observation_profile,
                 &ranked,
                 now,
             )
             .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
+            rows.finish()?;
             if trace {
                 base_trace.undetermined = pass.undetermined;
                 base_trace.unrelated = pass.unrelated;
@@ -333,33 +347,26 @@ pub async fn execute_reason(
     // `executor::analogical`). One fresh, deterministically seeded
     // `Codebook` per call, dropped at the end of this function; never
     // a shared/global mutable singleton.
-    let analogical_store = ctx.tenant_store()?;
-    let analogical_keys = analogical_store.entity_keys().ok();
-    let analogical_rtxn = analogical_store.read_txn().ok();
-    let observation_triple: Option<EvidenceTriple> = analogical_rtxn
-        .as_ref()
-        .zip(analogical_keys)
-        .and_then(|(rtxn, keys)| match &plan.observation {
-            ObservationInput::ByMemoryId(raw) => {
-                analogical::resolve_statement_triple_with_sessions(
-                    rtxn,
-                    keys,
-                    scope,
-                    MemoryId::from(*raw),
-                    Some(&plan.session_scope),
-                )
-            }
-            // No natural memory id to bridge to a statement for a
-            // ByText observation; analogical fit stays neutral for
-            // every item in this call (handled by `analogical_fit`'s
-            // None-either-side fallback).
-            ObservationInput::ByText(_) => None,
-        });
-    if let (Some(rtxn), Some(keys)) = (&analogical_rtxn, analogical_keys) {
+    let analogical_rtxn = ctx.read()?;
+    let analogical_keys = analogical_rtxn.entity_keys();
+    let observation_triple = match (&plan.observation, analogical_keys) {
+        (ObservationInput::ByMemoryId(raw), Some(keys)) => {
+            analogical::resolve_statement_triple_checked(
+                &analogical_rtxn,
+                keys,
+                scope,
+                MemoryId::from(*raw),
+                Some(&plan.session_scope),
+                Some(ctx),
+            )?
+        }
+        _ => None,
+    };
+    if let Some(keys) = analogical_keys {
         let mut codebook = Codebook::new(analogical::ANALOGICAL_CODEBOOK_SEED);
         apply_analogical_fit(
             &mut supporting,
-            rtxn,
+            &analogical_rtxn,
             keys,
             scope,
             &plan.session_scope,
@@ -367,10 +374,11 @@ pub async fn execute_reason(
             &mut codebook,
             &mut scoring_trace,
             trace,
-        );
+            ctx,
+        )?;
         apply_analogical_fit(
             &mut contradicting,
-            rtxn,
+            &analogical_rtxn,
             keys,
             scope,
             &plan.session_scope,
@@ -378,7 +386,8 @@ pub async fn execute_reason(
             &mut codebook,
             &mut scoring_trace,
             trace,
-        );
+            ctx,
+        )?;
     }
 
     // Sort by (possibly nudged) score descending for a deterministic
@@ -508,18 +517,14 @@ fn observation_claim(observation: &ObservationInput) -> Option<String> {
 /// subject's memory would silently become an observation with no content.
 fn observation_profile(
     observation: &ObservationInput,
-    ctx: &ExecutorContext,
+    ctx: &dyn ReasoningContext,
 ) -> Result<stance::Profile, ExecError> {
     match observation {
         ObservationInput::ByText(t) => Ok(stance::Profile::of(t)),
         ObservationInput::ByMemoryId(raw) => {
-            let store = ctx.tenant_store()?;
-            let rtxn = store
-                .read_txn()
+            let rtxn = ctx.read()?;
+            let texts = brain_metadata::TextReader::open(&rtxn, rtxn.subject_keys(), ctx.scope())
                 .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-            let texts =
-                brain_metadata::TextReader::open(&rtxn, store.subject_keys(), ctx.caller_scope())
-                    .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
             let text = stance::memory_text(&texts, MemoryId::from(*raw))
                 .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?
                 .unwrap_or_default();
@@ -570,7 +575,7 @@ fn push_direct(
 /// the memories a destroyed key covers.
 #[allow(clippy::too_many_arguments)]
 fn derive_inferences(
-    ctx: &ExecutorContext,
+    ctx: &dyn ReasoningContext,
     scope: RowScope,
     sessions: &SessionScope,
     observation: &stance::Profile,
@@ -582,22 +587,16 @@ fn derive_inferences(
     if max_claims == 0 {
         return Ok(Vec::new());
     }
-    let Ok(store) = ctx.tenant_store() else {
+    let rtxn = ctx.read()?;
+    let Some(entity_keys) = rtxn.entity_keys() else {
         return Ok(Vec::new());
     };
-    let Ok(rtxn) = store.read_txn() else {
-        return Ok(Vec::new());
-    };
-    let Ok(entity_keys) = store.entity_keys() else {
-        return Ok(Vec::new());
-    };
-    let texts = brain_metadata::TextReader::open(&rtxn, store.subject_keys(), scope)
+    let texts = brain_metadata::TextReader::open(&rtxn, rtxn.subject_keys(), scope)
         .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
     let mut seeds: Vec<MemoryId> = Vec::new();
     let mut stanced: Vec<stance::StancedItem> = Vec::new();
     for item in supporting.iter().chain(contradicting.iter()) {
-        if seeds.contains(&item.memory_id) || !memory_allowed(&rtxn, ctx, item.memory_id, sessions)?
-        {
+        if seeds.contains(&item.memory_id) || !ctx.allows(&rtxn, item.memory_id, sessions)? {
             continue;
         }
         seeds.push(item.memory_id);
@@ -635,7 +634,7 @@ fn derive_inferences(
             })
             .collect()
     };
-    let rows = stance::StanceRows::scoped(&rtxn, scope, ctx, sessions);
+    let rows = stance::StanceRows::reasoning(&rtxn, scope, ctx, sessions);
     let out: Vec<DerivedInference> = stance::derive_claims_with(&rows, entity_keys, &sources)
         .into_iter()
         .map(|c| DerivedInference {
@@ -646,6 +645,7 @@ fn derive_inferences(
             inference_kind: InferenceKind::EvidenceAccumulation,
         })
         .collect();
+    rows.finish()?;
     Ok(out)
 }
 
@@ -666,22 +666,19 @@ fn now_unix_nanos() -> u64 {
 type ResolveBaseResult =
     Result<(HashMap<MemoryId, f32>, Vec<MemoryId>, ReasonTraceBase), ExecError>;
 
-fn resolve_base(plan: &ReasonPlan, ctx: &ExecutorContext, trace: bool) -> ResolveBaseResult {
+fn resolve_base(plan: &ReasonPlan, ctx: &dyn ReasoningContext, trace: bool) -> ResolveBaseResult {
     match &plan.observation {
         ObservationInput::ByMemoryId(raw) => {
-            let store = ctx.tenant_store()?;
-            let rtxn = store
-                .read_txn()
-                .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
+            let rtxn = ctx.read()?;
             let id = MemoryId::from(*raw);
             // A tombstoned seed yields an empty base.
-            if ctx.index.is_tombstoned(id) {
+            if ctx.is_tombstoned(id) {
                 return Ok((HashMap::new(), Vec::new(), ReasonTraceBase::default()));
             }
             // Tenant wall: a foreign-tenant seed id would let REASON aggregate
             // over another tenant's subgraph. Out-of-scope (or missing) → empty
             // base, indistinguishable from tombstoned (leaks nothing).
-            if !memory_allowed(&rtxn, ctx, id, &plan.session_scope)? {
+            if !ctx.allows(&rtxn, id, &plan.session_scope)? {
                 return Ok((HashMap::new(), Vec::new(), ReasonTraceBase::default()));
             }
             let mut map = HashMap::with_capacity(1);
@@ -708,7 +705,7 @@ fn resolve_base(plan: &ReasonPlan, ctx: &ExecutorContext, trace: bool) -> Resolv
                 .max_supporting
                 .saturating_add(plan.aggregation.max_contradicting)
                 .max(1);
-            let hits = search_scoped_memories(ctx, text, &plan.session_scope, k, BASE_RECALL_EF)?;
+            let hits = ctx.search(text, &plan.session_scope, k, BASE_RECALL_EF)?;
             let base_trace = if trace {
                 let ids: Vec<MemoryId> = hits.iter().map(|(id, _)| *id).collect();
                 let texts = fetch_trace_texts(&ids, ctx)?;
@@ -744,14 +741,11 @@ fn resolve_base(plan: &ReasonPlan, ctx: &ExecutorContext, trace: bool) -> Resolv
 /// one, which is how a seal comes to cover less than it claims.
 fn fetch_trace_texts(
     ids: &[MemoryId],
-    ctx: &ExecutorContext,
+    ctx: &dyn ReasoningContext,
 ) -> Result<HashMap<MemoryId, String>, ExecError> {
     let mut out = HashMap::with_capacity(ids.len());
-    let store = ctx.tenant_store()?;
-    let rtxn = store
-        .read_txn()
-        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-    let texts = TextReader::open(&rtxn, store.subject_keys(), ctx.caller_scope())
+    let rtxn = ctx.read()?;
+    let texts = TextReader::open(&rtxn, rtxn.subject_keys(), ctx.scope())
         .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
     for id in ids {
         if let Some(s) = texts
@@ -785,7 +779,7 @@ fn walk_outward(
     edge_kinds: &HashSet<EdgeKind>,
     max_depth: usize,
     max_inferences: usize,
-    ctx: &ExecutorContext,
+    ctx: &dyn ReasoningContext,
     started: Instant,
     wall_ms: u64,
     base_centroid: Option<&[f32; VECTOR_DIM]>,
@@ -806,10 +800,7 @@ fn walk_outward(
         return Ok((Vec::new(), walk_trace, scoring_trace));
     }
 
-    let rtxn = ctx
-        .tenant_store()?
-        .read_txn()
-        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
+    let rtxn = ctx.read()?;
     let mut visited: HashMap<MemoryId, Crumb> = HashMap::new();
     let mut queue: VecDeque<MemoryId> = VecDeque::new();
 
@@ -842,23 +833,24 @@ fn walk_outward(
         }
         let candidate_depth = crumb.depth + 1;
 
-        let raw_edges = list_memory_edges_from(&rtxn, node, None, 0)
-            .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-
-        let mut neighbours: Vec<(EdgeKind, MemoryId, f32)> =
-            Vec::with_capacity(raw_edges.rows.len());
-        for (k, t, data) in raw_edges.rows {
+        ctx.check()?;
+        let raw_edges = ctx.neighbours(&rtxn, node, true)?;
+        let mut neighbours = Vec::with_capacity(raw_edges.len());
+        for (k, t, weight) in raw_edges {
+            if trace && ctx.exact() && !ctx.allows(&rtxn, t, sessions)? {
+                continue;
+            }
             if trace {
                 walk_trace.considered.push(ReasonTraceEdgeCandidate {
                     memory_id: t,
                     edge_kind: k,
                     depth: candidate_depth,
                     from_memory_id: node,
-                    raw_score: data.weight,
+                    raw_score: weight,
                 });
             }
             if edge_kinds.contains(&k) {
-                neighbours.push((k, t, data.weight));
+                neighbours.push((k, t, weight));
             } else if trace {
                 walk_trace
                     .dropped_by_edge_kind
@@ -867,7 +859,7 @@ fn walk_outward(
                         edge_kind: k,
                         depth: candidate_depth,
                         from_memory_id: node,
-                        raw_score: data.weight,
+                        raw_score: weight,
                     });
             }
         }
@@ -877,7 +869,7 @@ fn walk_outward(
         if trace {
             let mut kept = Vec::with_capacity(neighbours.len());
             for (k, t, w) in neighbours {
-                if ctx.index.is_tombstoned(t) {
+                if ctx.is_tombstoned(t) {
                     walk_trace
                         .dropped_by_tombstone
                         .push(ReasonTraceEdgeCandidate {
@@ -893,10 +885,10 @@ fn walk_outward(
             }
             neighbours = kept;
         } else {
-            neighbours.retain(|(_, t, _)| !ctx.index.is_tombstoned(*t));
+            neighbours.retain(|(_, t, _)| !ctx.is_tombstoned(*t));
         }
 
-        if let Some(snap) = &ctx.txn {
+        if let Some(snap) = ctx.overlay() {
             for (src, kind, tgt, w) in &snap.pending_links {
                 if *src == node && edge_kinds.contains(kind) {
                     neighbours.push((*kind, *tgt, *w));
@@ -907,7 +899,7 @@ fn walk_outward(
         }
 
         for (kind, next, weight) in neighbours {
-            if !memory_allowed(&rtxn, ctx, next, sessions)? {
+            if !ctx.allows(&rtxn, next, sessions)? {
                 continue;
             }
             if visited.contains_key(&next) {
@@ -1070,15 +1062,17 @@ fn apply_analogical_fit(
     codebook: &mut Codebook,
     scoring_trace: &mut [ReasonTraceScoreBreakdown],
     trace: bool,
-) {
+    ctx: &dyn ReasoningContext,
+) -> Result<(), ExecError> {
     for item in items.iter_mut() {
-        let candidate_triple = analogical::resolve_statement_triple_with_sessions(
+        let candidate_triple = analogical::resolve_statement_triple_checked(
             rtxn,
             keys,
             scope,
             item.memory_id,
             Some(sessions),
-        );
+            Some(ctx),
+        )?;
         let fit =
             analogical::analogical_fit(observation_triple, candidate_triple.as_ref(), codebook);
         item.score *= fit;
@@ -1096,6 +1090,7 @@ fn apply_analogical_fit(
             }
         }
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1122,7 +1117,7 @@ fn apply_analogical_fit(
 fn build_base_centroid(
     observation: &ObservationInput,
     base: &HashMap<MemoryId, f32>,
-    ctx: &ExecutorContext,
+    ctx: &dyn ReasoningContext,
     trace: bool,
 ) -> (Option<[f32; VECTOR_DIM]>, ReasonTraceCentroid) {
     let mut out = ReasonTraceCentroid::default();
@@ -1145,17 +1140,9 @@ fn build_base_centroid(
         skip!("by_text_observation");
     }
 
-    let retriever = match ctx.semantic_retriever() {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::debug!(error = %e, "REASON base-centroid: semantic retriever unavailable; skipping");
-            skip!(format!("semantic_retriever_unavailable: {e}"));
-        }
-    };
-
     let mut vectors: Vec<[f32; VECTOR_DIM]> = Vec::with_capacity(base.len());
     for id in base.keys() {
-        match retriever.vector_for(*id) {
+        match ctx.vector_for(*id) {
             Ok(Some(v)) => vectors.push(v),
             Ok(None) => {}
             Err(e) => {
@@ -1191,18 +1178,15 @@ fn build_base_centroid(
 fn topic_alignment_factor(
     memory_id: MemoryId,
     base_centroid: Option<&[f32; VECTOR_DIM]>,
-    ctx: &ExecutorContext,
+    ctx: &dyn ReasoningContext,
 ) -> Result<f32, ExecError> {
     let Some(centroid) = base_centroid else {
         return Ok(1.0);
     };
-    let Ok(retriever) = ctx.semantic_retriever() else {
-        return Ok(1.0);
-    };
-    let Some(vector) = retriever
-        .vector_for(memory_id)
-        .map_err(|error| ExecError::MetadataReadFailed(error.to_string()))?
-    else {
+    let Some(vector) = (match ctx.vector_for(memory_id) {
+        Err(ExecError::Unsupported(_)) if !ctx.exact() => None,
+        result => result?,
+    }) else {
         return Ok(1.0);
     };
     let cos = cosine_to_centroid(&vector, centroid);

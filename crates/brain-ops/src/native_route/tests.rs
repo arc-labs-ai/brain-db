@@ -76,8 +76,6 @@ fn exact_space_refusals() -> Vec<(RequestBody, &'static str, ExactSpaceRefusalRe
     use ExactSpaceRefusalReason as Reason;
     vec![
         (resolve(true), "ENTITY_RESOLVE", Reason::GraphEdit),
-        (plan(), "PLAN", Reason::NoGenerationReader),
-        (reason(), "REASON", Reason::NoGenerationReader),
         (query_trace(), "QUERY_TRACE", Reason::NoGenerationReader),
         (
             RequestBody::SessionCreate(SessionCreateRequest {
@@ -152,15 +150,15 @@ fn native_route_exact_caller_refuses_every_unsupported_verb() {
 
 #[test]
 fn native_route_exact_refusal_has_its_own_code_and_no_server_detail() {
-    let NativeRoute::Refused(refusal) = NativeRoute::of(plan(), EXACT) else {
-        panic!("PLAN is refused for an exact space");
+    let NativeRoute::Refused(refusal) = NativeRoute::of(query_trace(), EXACT) else {
+        panic!("QUERY_TRACE is refused for an exact space");
     };
     let error = OpError::ExactSpaceUnsupported(refusal);
     assert_eq!(error.error_code(), ErrorCode::ExactSpaceUnsupported);
     assert_eq!(error.server_detail(), None);
     assert_eq!(
         error.to_string(),
-        "invalid request: PLAN is not supported on an exact space: its memories are read \
+        "invalid request: QUERY_TRACE is not supported on an exact space: its memories are read \
          through RECALL and QUERY_EXPLAIN"
     );
 }
@@ -300,6 +298,7 @@ fn forms(body: RequestBody) -> Vec<(String, RequestBody)> {
 /// Every request of the wire conformance corpus, decoded, and one of each
 /// request kind the corpus holds none of.
 fn corpus_requests() -> Vec<RequestBody> {
+    use brain_protocol::ops::receipt_lookup::{ReceiptLookupBy, ReceiptLookupRequest};
     #[derive(serde::Deserialize)]
     struct Case {
         name: String,
@@ -332,6 +331,13 @@ fn corpus_requests() -> Vec<RequestBody> {
             )
             .unwrap(),
         )])
+        .chain([
+            RequestBody::SpaceState(Default::default()),
+            RequestBody::ReceiptLookup(ReceiptLookupRequest {
+                by: ReceiptLookupBy::IdempotencyKey([1; 16]),
+                act_as: None,
+            }),
+        ])
         .collect()
 }
 
@@ -341,6 +347,8 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("Encode", "owner:Encode", "space-required"),
     ("Encode+txn", "owner:Encode", "space-required"),
     ("Recall", "owner:Recall", "space-required"),
+    ("SpaceState", "owner:SpaceState", "space-required"),
+    ("ReceiptLookup", "owner:ReceiptLookup", "space-required"),
     ("MemoryInspect", "owner:MemoryInspect", "space-required"),
     ("MemoryFeedback", "owner:MemoryFeedback", "space-required"),
     ("QueryExplain", "owner:QueryExplain", "space-required"),
@@ -405,8 +413,8 @@ const ROUTES: &[(&str, &str, &str)] = &[
         "space-required",
     ),
     ("SessionCreate", "refused:SESSION_CREATE", "space-required"),
-    ("Plan", "refused:PLAN", "space-required"),
-    ("Reason", "refused:REASON", "space-required"),
+    ("Plan", "owner:Plan", "space-required"),
+    ("Reason", "owner:Reason", "space-required"),
     ("QueryTrace", "refused:QUERY_TRACE", "space-required"),
     (
         "AdminListMergeProposals",
@@ -496,24 +504,32 @@ fn native_route_every_request_kind_takes_its_route_for_both_callers() {
 #[test]
 fn native_route_authorization_precedes_space_refusals() {
     use brain_metadata::api_keys::bits;
-    for (space, expected) in [
-        (SpaceId::NIL, NativeRoute::SpaceRequired),
-        (
-            EXACT,
-            NativeRoute::Refused(ExactSpaceRefusal {
-                operation: "PLAN",
-                reason: ExactSpaceRefusalReason::NoGenerationReader,
-            }),
-        ),
+    let RequestBody::Plan(plan_request) = plan() else {
+        unreachable!();
+    };
+    let RequestBody::Reason(reason_request) = reason() else {
+        unreachable!();
+    };
+    for (request, owner) in [
+        (plan(), OwnerRequest::Plan(plan_request)),
+        (reason(), OwnerRequest::Reason(reason_request)),
     ] {
-        let denied = RequestCaller::from_scope(space, [1; 16], [2; 16], "acme".into(), 0);
-        assert!(matches!(
-            NativeRoute::for_caller(plan(), &denied),
-            Err(OpError::Unauthorized(_))
-        ));
+        for (space, expected) in [
+            (SpaceId::NIL, NativeRoute::SpaceRequired),
+            (EXACT, NativeRoute::Owner(owner)),
+        ] {
+            let denied = RequestCaller::from_scope(space, [1; 16], [2; 16], "acme".into(), 0);
+            assert!(matches!(
+                NativeRoute::for_caller(request.clone(), &denied),
+                Err(OpError::Unauthorized(_))
+            ));
 
-        let allowed =
-            RequestCaller::from_scope(space, [1; 16], [2; 16], "acme".into(), bits::RECALL);
-        assert_eq!(NativeRoute::for_caller(plan(), &allowed).unwrap(), expected);
+            let allowed =
+                RequestCaller::from_scope(space, [1; 16], [2; 16], "acme".into(), bits::RECALL);
+            assert_eq!(
+                NativeRoute::for_caller(request.clone(), &allowed).unwrap(),
+                expected
+            );
+        }
     }
 }

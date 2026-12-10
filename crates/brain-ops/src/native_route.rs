@@ -11,8 +11,9 @@ use crate::dispatch::{authorize_native_request, RequestCaller};
 use crate::error::OpError;
 use brain_protocol::envelope::request::{
     EncodeRequest, GetCapabilitiesRequest, MemoryFeedbackRequest, MemoryInspectRequest,
-    QueryExplainRequest, RecallRequest, RequestBody, SessionDeleteRequest, SpaceCreateRequest,
-    SpaceDeleteRequest, TxnAbortRequest, TxnBeginRequest, TxnCommitRequest,
+    PlanRequest, QueryExplainRequest, ReasonRequest, RecallRequest, RequestBody,
+    SessionDeleteRequest, SpaceCreateRequest, SpaceDeleteRequest, TxnAbortRequest, TxnBeginRequest,
+    TxnCommitRequest,
 };
 
 /// The one routing decision for a native request, carrying the request to
@@ -42,6 +43,8 @@ pub enum OwnerRequest {
     Encode(EncodeRequest),
     /// RECALL: read from the caller's generation, or from its transaction's.
     Recall(RecallRequest),
+    Plan(PlanRequest),
+    Reason(ReasonRequest),
     /// MEMORY_INSPECT: one memory of the caller's generation.
     MemoryInspect(MemoryInspectRequest),
     /// MEMORY_FEEDBACK: counted in the caller's generation.
@@ -172,8 +175,8 @@ impl NativeRoute {
                 refused("ENCODE_VECTOR_DIRECT", Reason::NamespaceStore)
             }
             RequestBody::SessionCreate(_) => refused("SESSION_CREATE", Reason::ImplicitSession),
-            RequestBody::Plan(_) => refused("PLAN", Reason::NoGenerationReader),
-            RequestBody::Reason(_) => refused("REASON", Reason::NoGenerationReader),
+            RequestBody::Plan(request) => owner(OwnerRequest::Plan(request)),
+            RequestBody::Reason(request) => owner(OwnerRequest::Reason(request)),
             RequestBody::QueryTrace(_) => refused("QUERY_TRACE", Reason::NoGenerationReader),
             RequestBody::AdminListMergeProposals(_) => {
                 refused("ADMIN_LIST_MERGE_PROPOSALS", Reason::NoGenerationRecord)
