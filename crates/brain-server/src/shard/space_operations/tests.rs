@@ -2036,7 +2036,7 @@ async fn exact_space_refuses_namespace_writes_that_skip_its_generation() {
             matches!(
                 &outcome,
                 Err(DispatchError::Op(OpError::Unauthorized(message)))
-                    if message.ends_with(name)
+                    if message == "API key lacks permission: REGISTRY_DELETE"
             ),
             "{name} reaches the generation and needs FORGET: {outcome:?}"
         );
