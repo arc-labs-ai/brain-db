@@ -7,9 +7,10 @@ use redb::ReadableTable;
 use brain_core::{MemoryId, MemoryKind, SessionId, SpaceId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_metadata::api_keys::bits::FULL;
+use brain_ops::forget::handle_forget;
 use brain_ops::handlers::txn::{begin_scoped, ScopedCommitClaim, TxnAuthority, TxnBufferOperation};
 use brain_ops::test_support::{run_in_glommio, single_body};
-use brain_ops::{dispatch, NativeSingleOperation, OpsContext, RequestCaller, TxnStore};
+use brain_ops::{dispatch, NativeSingleOperation, OpError, OpsContext, RequestCaller, TxnStore};
 use brain_protocol::envelope::request::{ForgetMode, ForgetRequest, RequestBody, TxnBeginRequest};
 use brain_protocol::envelope::response::{ForgetResponse, ResponseBody};
 
@@ -253,6 +254,60 @@ fn hard_forget_of_hard_tombstone_previews_no_member() {
     assert!(second.was_already_forgotten);
     assert!(!has_member);
     assert_eq!(fix.tombstoned_at(id), first_tombstone);
+}
+
+#[test]
+fn forget_handler_refuses_without_transaction_id() {
+    run_in_glommio(|| async {
+        let fix = Fixture::new();
+        let id = fix.seed("standalone belongs to the owner");
+        let context = fix.published.context();
+        assert!(matches!(
+            handle_forget(request(id, 96, ForgetMode::Hard, None), context).await,
+            Err(OpError::TxnNotFound)
+        ));
+        assert_eq!(fix.tombstoned_at(id), None);
+        assert!(fix.has_stored_text(id));
+    });
+}
+
+#[test]
+fn forget_handler_refuses_without_exact_reader() {
+    run_in_glommio(|| async {
+        let fix = Fixture::new();
+        let id = fix.seed("must survive missing reader");
+        let txn_id = [97; 16];
+        let request = request(id, 97, ForgetMode::Hard, Some(txn_id));
+        assert!(matches!(
+            handle_forget(request.clone(), fix.published.context()).await,
+            Err(OpError::TxnNotFound)
+        ));
+
+        let (store, authority, _) = fix.transaction(txn_id);
+        let context = fix
+            .published
+            .context()
+            .clone()
+            .with_txn_store(store.clone())
+            .with_caller_connection_id(authority.connection_id())
+            .with_transaction_authority(authority.clone());
+        assert!(matches!(
+            handle_forget(request, &context).await,
+            Err(OpError::TxnNotFound)
+        ));
+        store
+            .with_scoped_buffer(txn_id, &authority, |buffer| {
+                assert_eq!(buffer.ops_count(), 0);
+                assert!(buffer.forgets.is_empty());
+                assert!(buffer.tombstoned.is_empty());
+                assert!(buffer.request_id_cache.is_empty());
+                assert!(buffer.request_hashes.is_empty());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(fix.tombstoned_at(id), None);
+        assert!(fix.has_stored_text(id));
+    });
 }
 
 #[test]

@@ -1,148 +1,21 @@
-//! FORGET handler — non-TXN path submits a Tombstone phase through
-//! the unified writer; in-TXN ops buffer for later commit.
+//! FORGET previews use the exact generation. Transactional writes buffer for commit.
 
 use crate::clock::now_unix_nanos;
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use brain_core::{EdgeKind, MemoryId};
-use brain_metadata::tables::edge::{list_memory_edges_from, list_memory_edges_to};
-use brain_metadata::tables::memory::{flags, MEMORIES_TABLE};
 use brain_planner::executor::{
     ResidentMemoryLifecycle, ResidentMemorySnapshot, ResidentSpaceRead, ResidentSpaceRecordsError,
 };
 use brain_planner::{plan_forget_inner, ForgetOp, ForgetOutcome};
 use brain_protocol::envelope::request::{ForgetMode, ForgetRequest};
 use brain_protocol::envelope::response::ForgetResponse;
-use redb::ReadableTable;
 
 use crate::context::OpsContext;
 use crate::error::OpError;
-use crate::handlers::hype_vectors::delete_hype_vectors;
-use crate::handlers::writer_handle::real_writer_handle;
-use crate::index::text_indexer::LexicalChange;
 use crate::state::idempotency::hash_forget_request;
 use crate::txn::{BufferedForget, ForgetOverlayRevision, TxnBuffer};
-use crate::write::phase::TombstoneMode as PhaseTombstoneMode;
-use crate::write::{Phase, PhaseAck, TombstoneTarget, Write, WriteId};
-
-pub async fn handle_forget(
-    req: ForgetRequest,
-    ctx: &OpsContext,
-) -> Result<ForgetResponse, OpError> {
-    if let Some(txn_id) = req.txn_id {
-        return handle_forget_in_txn(req, txn_id, ctx).await;
-    }
-
-    let memory_id_wire = req.memory_id;
-    // Validate input (mode range etc.) via the existing planner check.
-    let _ = plan_forget_inner(&req, &ctx.planner_ctx)?;
-
-    let memory_id = MemoryId::from(memory_id_wire);
-    let real_writer = real_writer_handle(ctx)?;
-    let write_id = WriteId::from_request(
-        brain_core::RequestId::from(req.request_id),
-        ctx.executor.caller_space,
-    );
-    let request_hash = hash_forget_request(&ForgetOp {
-        request_id: brain_core::RequestId::from(req.request_id),
-        memory_id,
-        mode: req.mode,
-        space_id: ctx.executor.caller_space,
-    });
-
-    // Idempotency: a true replay (same hash) returns the cached
-    // outcome; a mismatched hash on the same WriteId is a conflict.
-    match real_writer.idempotency_lookup(write_id, Some(request_hash)) {
-        crate::writer::submit::CacheLookup::Hit(_cached) => {
-            // A replay can finish cleanup while the memory is still tombstoned.
-            if matches!(
-                read_lifecycle(ctx, memory_id),
-                Ok(ForgetLifecycle::SoftForgotten | ForgetLifecycle::HardForgotten)
-            ) {
-                ctx.lexical
-                    .publish(
-                        LexicalChange::MemoryForgotten {
-                            id: memory_id,
-                            space: ctx.executor.caller_space,
-                            hard: matches!(req.mode, ForgetMode::Hard),
-                        },
-                        None,
-                    )
-                    .await;
-                cleanup_search_aids(ctx, memory_id).await;
-            }
-            return Ok(ForgetResponse {
-                memory_id: memory_id_wire,
-                was_already_forgotten: false,
-                edges_removed: 0,
-            });
-        }
-        crate::writer::submit::CacheLookup::Conflict => {
-            return Err(OpError::ExecError(brain_planner::ExecError::WriterFailed(
-                brain_planner::WriterError::Conflict(format!(
-                    "forget request_id replay with different params: request_id={}",
-                    hex_short(&req.request_id),
-                )),
-            )));
-        }
-        crate::writer::submit::CacheLookup::Miss => {}
-    }
-
-    let (outcome, edges_removed) = {
-        let store = ctx.executor.tenant_store()?;
-        let rtxn = store.read_txn().map_err(metadata_read_failed)?;
-        let lifecycle = lifecycle(&rtxn, ctx, memory_id)?;
-        let outcome = lifecycle.outcome(req.mode);
-        let edges_removed = if matches!(lifecycle, ForgetLifecycle::Active) {
-            count_live_edges(&rtxn, memory_id, EdgeView::Committed)?
-        } else {
-            0
-        };
-        (outcome, edges_removed)
-    };
-    let was_already_forgotten = !matches!(outcome, ForgetOutcome::Tombstoned);
-
-    if !was_already_forgotten {
-        let phase = Phase::Tombstone {
-            target: TombstoneTarget::Memory {
-                id: memory_id,
-                mode: map_mode(req.mode),
-            },
-            reason: 1, // ClientRequest
-            at_unix_nanos: now_unix_nanos(),
-        };
-        let write = Write::single(write_id, ctx.executor.caller_space, phase)
-            .with_namespace(ctx.executor.caller_namespace)
-            .with_request_hash(request_hash);
-        let ack = real_writer
-            .submit(write)
-            .await
-            .map_err(|e| OpError::ExecError(brain_planner::ExecError::WriterFailed(e)))?;
-        debug_assert!(matches!(ack.single_phase(), PhaseAck::Tombstoned { .. }));
-        cleanup_search_aids(ctx, memory_id).await;
-    }
-
-    Ok(ForgetResponse {
-        memory_id: memory_id_wire,
-        was_already_forgotten,
-        edges_removed,
-    })
-}
-
-/// Retire the forgotten memory's HyPE question vectors. Its lexical document
-/// is removed by the writer that committed the tombstone.
-async fn cleanup_search_aids(ctx: &OpsContext, memory_id: MemoryId) {
-    let _ = delete_hype_vectors(ctx, ctx.executor.caller_namespace, memory_id).await;
-}
-
-fn hex_short(bytes: &[u8; 16]) -> String {
-    let mut s = String::with_capacity(8);
-    for b in &bytes[..4] {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
-}
 
 #[derive(Clone, Copy)]
 enum ForgetLifecycle {
@@ -166,12 +39,6 @@ impl ForgetLifecycle {
     }
 }
 
-fn read_lifecycle(ctx: &OpsContext, id: MemoryId) -> Result<ForgetLifecycle, OpError> {
-    let store = ctx.executor.tenant_store()?;
-    let rtxn = store.read_txn().map_err(metadata_read_failed)?;
-    lifecycle(&rtxn, ctx, id)
-}
-
 fn metadata_read_failed(error: impl std::fmt::Display) -> OpError {
     OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(
         error.to_string(),
@@ -187,81 +54,6 @@ impl From<ResidentMemoryLifecycle> for ForgetLifecycle {
             ResidentMemoryLifecycle::HardForgotten => Self::HardForgotten,
         }
     }
-}
-
-enum EdgeView<'a> {
-    Committed,
-    CommittedAndBuffer(&'a TxnBuffer),
-    Buffer(&'a TxnBuffer),
-}
-
-/// Count memory-to-memory edges in the snapshot at the Forget request,
-/// including earlier writes in the same transaction.
-fn count_live_edges(
-    rtxn: &redb::ReadTransaction,
-    id: MemoryId,
-    view: EdgeView<'_>,
-) -> Result<u32, OpError> {
-    let memories = rtxn
-        .open_table(MEMORIES_TABLE)
-        .map_err(metadata_read_failed)?;
-    let buffer = match view {
-        EdgeView::Committed => None,
-        EdgeView::CommittedAndBuffer(buf) | EdgeView::Buffer(buf) => Some(buf),
-    };
-    let mut pending = buffer.map(|buf| buf.linked_edges_at(id));
-    let mut count = 0u32;
-    if matches!(view, EdgeView::Committed | EdgeView::CommittedAndBuffer(_)) {
-        for incoming in [false, true] {
-            let page = if incoming {
-                list_memory_edges_to(rtxn, id, None, 0)
-            } else {
-                list_memory_edges_from(rtxn, id, None, 0)
-            }
-            .map_err(metadata_read_failed)?;
-            for (kind, peer, _) in page.rows {
-                if (incoming && peer == id)
-                    || buffer.is_some_and(|buf| buf.tombstoned.contains(&peer))
-                {
-                    continue;
-                }
-                let (source, target) = if incoming { (peer, id) } else { (id, peer) };
-                if buffer.is_some_and(|buf| buf.edge_is_unlinked(source, kind, target)) {
-                    continue;
-                }
-                if memories
-                    .get(peer.to_be_bytes())
-                    .map_err(metadata_read_failed)?
-                    .is_some_and(|row| row.value().is_active())
-                {
-                    if let Some(pending) = &mut pending {
-                        pending.remove(&(source, kind, target));
-                    }
-                    count = count.saturating_add(1);
-                }
-            }
-        }
-    }
-    if let (Some(buf), Some(pending)) = (buffer, pending.filter(|edges| !edges.is_empty())) {
-        let encoded: std::collections::HashSet<_> =
-            buf.encodes.iter().map(|encode| encode.memory_id).collect();
-        for (source, _, target) in pending {
-            let peer = if source == id { target } else { source };
-            if buf.tombstoned.contains(&peer) {
-                continue;
-            }
-            if peer == id
-                || encoded.contains(&peer)
-                || memories
-                    .get(peer.to_be_bytes())
-                    .map_err(metadata_read_failed)?
-                    .is_some_and(|row| row.value().is_active())
-            {
-                count = count.saturating_add(1);
-            }
-        }
-    }
-    Ok(count)
 }
 
 type DirectedEdge = (MemoryId, EdgeKind, MemoryId);
@@ -430,45 +222,14 @@ fn overlay_lifecycle(
     }
 }
 
-fn lifecycle(
-    rtxn: &redb::ReadTransaction,
-    ctx: &OpsContext,
-    id: MemoryId,
-) -> Result<ForgetLifecycle, OpError> {
-    let table = rtxn
-        .open_table(MEMORIES_TABLE)
-        .map_err(metadata_read_failed)?;
-    let Some(guard) = table.get(id.to_be_bytes()).map_err(metadata_read_failed)? else {
-        return Ok(ForgetLifecycle::Missing);
-    };
-    let row = guard.value();
-    // Foreign memories are indistinguishable from missing memories.
-    if !brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space)
-        .owns(row.namespace_id, row.space_id_bytes)
-    {
-        return Ok(ForgetLifecycle::Missing);
-    }
-    Ok(if row.flags & flags::HARD_FORGOTTEN != 0 {
-        ForgetLifecycle::HardForgotten
-    } else if row.is_active() {
-        ForgetLifecycle::Active
-    } else {
-        ForgetLifecycle::SoftForgotten
-    })
-}
-
-fn map_mode(mode: ForgetMode) -> PhaseTombstoneMode {
-    match mode {
-        ForgetMode::Soft => PhaseTombstoneMode::Soft,
-        ForgetMode::Hard => PhaseTombstoneMode::Hard,
-    }
-}
-
-async fn handle_forget_in_txn(
+pub async fn handle_forget(
     req: ForgetRequest,
-    txn_id: [u8; 16],
     ctx: &OpsContext,
 ) -> Result<ForgetResponse, OpError> {
+    let txn_id = req.txn_id.ok_or(OpError::TxnNotFound)?;
+    let reader = ctx
+        .transaction_space_reader(txn_id)?
+        .ok_or(OpError::TxnNotFound)?;
     plan_forget_inner(&req, &ctx.planner_ctx)?;
     let memory_id = MemoryId::from(req.memory_id);
     let space_id = ctx.executor.caller_space;
@@ -486,22 +247,7 @@ async fn handle_forget_in_txn(
         created_at_unix_nanos: now_unix_nanos(),
         space_id,
     };
-
-    let cached = ctx.with_transaction_buffer(txn_id, |buf| {
-        let cached = buf.replay_forget(req.request_id, request_hash)?;
-        if cached.is_none() {
-            buf.check_capacity_for_push()?;
-        }
-        Ok(cached)
-    })?;
-    if let Some(response) = cached {
-        return Ok(response);
-    }
-
-    match ctx.transaction_space_reader(txn_id)? {
-        Some(reader) => preview_scoped_forget(ctx, txn_id, reader, forget).await,
-        None => preview_legacy_forget(ctx, txn_id, forget),
-    }
+    preview_scoped_forget(ctx, txn_id, reader, forget).await
 }
 
 enum ScopedForgetPreview {
@@ -557,43 +303,6 @@ async fn preview_scoped_forget(
             return Ok(response);
         }
     }
-}
-
-fn preview_legacy_forget(
-    ctx: &OpsContext,
-    txn_id: [u8; 16],
-    mut forget: BufferedForget,
-) -> Result<ForgetResponse, OpError> {
-    let store = ctx.executor.tenant_store()?;
-    let rtxn = store.read_txn().map_err(metadata_read_failed)?;
-    let committed = lifecycle(&rtxn, ctx, forget.memory_id)?;
-    ctx.with_transaction_buffer(txn_id, |buf| {
-        if let Some(response) = buf.replay_forget(forget.request_id, forget.request_hash)? {
-            return Ok(response);
-        }
-        buf.check_capacity_for_push()?;
-        let memory_id = forget.memory_id;
-        let lifecycle = overlay_lifecycle(
-            committed,
-            buffered_forget_mode(buf, memory_id),
-            buf.encodes
-                .iter()
-                .any(|encode| encode.memory_id == memory_id),
-        );
-        let outcome = lifecycle.outcome(forget.mode);
-        let edges_removed = if matches!(lifecycle, ForgetLifecycle::Active) {
-            let view = if matches!(committed, ForgetLifecycle::Active) {
-                EdgeView::CommittedAndBuffer(buf)
-            } else {
-                EdgeView::Buffer(buf)
-            };
-            count_live_edges(&rtxn, memory_id, view)?
-        } else {
-            0
-        };
-        forget.created_at_unix_nanos = now_unix_nanos();
-        Ok(buf.record_forget(forget, outcome, edges_removed))
-    })
 }
 
 #[cfg(test)]
