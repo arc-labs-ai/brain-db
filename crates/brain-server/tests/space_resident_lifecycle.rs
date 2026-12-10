@@ -7077,11 +7077,8 @@ fn exact_recall_releases_segment_descriptors_when_the_resident_closes() {
     assert_eq!(descriptors_under(&vectors), 0);
 }
 
-#[cfg(feature = "wal-crash-test-hooks")]
 use brain_server::config;
-#[cfg(feature = "wal-crash-test-hooks")]
 mod support_derived;
-#[cfg(feature = "wal-crash-test-hooks")]
 mod support_harness;
 
 /// A shard that dies on either side of an ENCODE's records commit recovers
@@ -7433,5 +7430,395 @@ mod stats_crash {
                 recover(window, image).await;
             }
         }
+    }
+}
+
+mod native_encode_owner {
+    use super::*;
+    use crate::support_derived::{active_records, Space};
+    use crate::support_harness::KeywordDispatcher;
+    use base64::Engine;
+    use brain_llm::embedding::{VectorSpaceReference, IDENTITY_PROBE_INPUTS};
+    use brain_metadata::llm_credential::CredentialWrite;
+    use brain_metadata::tables::llm_credential::{CredentialPurpose, ProviderKind};
+    use brain_metadata::tables::scope::DeclScope;
+    use brain_ops::{DispatchOutcome, RequestCaller};
+    use brain_protocol::envelope::{request::RequestBody, response::ResponseBody};
+    use brain_protocol::{
+        EncodeRequest, EncodeResponse, SpaceCreateRequest, TxnAbortRequest, TxnBeginRequest,
+        TxnCommitRequest, WaitMode,
+    };
+    use brain_server::shard::{
+        credential_resolver::ShardCredentials, keys, spawn_shard, DispatchError, ShardClassifier,
+        ShardDeps, ShardHandle, ShardJoiner, ShardSpawnConfig,
+    };
+    use brain_storage::wal::{WalReader, WalRecordKind};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tracing::Instrument;
+
+    const NAMESPACE: &str = "encode-owner";
+    const SPACE: Space = Space::new(NAMESPACE, "memories");
+    const MODEL: [u8; 16] = [3; 16];
+    const ROTATED: [u8; 16] = [4; 16];
+    const TXN: [u8; 16] = [7; 16];
+    const KEY: &str = "owner-fixture-key";
+
+    struct Owner {
+        root: TempDir,
+        shard: ShardHandle,
+        joiner: ShardJoiner,
+        caller: RequestCaller,
+        operator: Arc<KeywordDispatcher>,
+        credentials: Arc<ShardCredentials>,
+    }
+
+    impl Owner {
+        async fn start() -> Self {
+            let root = TempDir::new().unwrap();
+            let operator = KeywordDispatcher::new(&[("memory", 0)], MODEL);
+            let custody = Arc::new(
+                keys::open(
+                    &config::KeystoreConfig {
+                        dir: Some(root.path().join("keystore")),
+                        replica_dir: Some(root.path().join("destruction-log")),
+                        signing_seed: None,
+                    },
+                    root.path(),
+                    None,
+                )
+                .unwrap(),
+            );
+            let credentials = Arc::new(ShardCredentials::new(Arc::new(
+                brain_crypto::load_or_create(root.path()).unwrap(),
+            )));
+            let probes: Vec<_> = (0..IDENTITY_PROBE_INPUTS.len())
+                .map(|index| {
+                    let mut vector = vec![0.0; brain_embed::VECTOR_DIM];
+                    vector[index] = 1.0;
+                    vector
+                })
+                .collect();
+            let identity = VectorSpaceReference::measure(&probes).unwrap().identity();
+            let deps = ShardDeps::new(
+                operator.clone(),
+                Arc::new(brain_embed::CueCache::disabled()),
+                Arc::new(brain_workers::DisabledSummarizer),
+                Some(identity),
+                Some(credentials.clone()),
+                Some(custody.clone()),
+                ShardClassifier::default(),
+            );
+            let mut cfg = config::Config::for_tests();
+            cfg.storage.data_dir = root.path().to_owned();
+            cfg.rerank.enabled = false;
+            let cfg = ShardSpawnConfig::from_config(&cfg, deps)
+                .unwrap()
+                .with_generation_custody(Some(custody))
+                .with_fixture_extractor_drain_disabled();
+            let (shard, joiner) = spawn_shard(0, cfg).unwrap();
+            let owner = Self {
+                root,
+                shard,
+                joiner,
+                caller: RequestCaller::from_scope(
+                    SpaceId::from(SPACE.id()),
+                    [1; 16],
+                    [2; 16],
+                    NAMESPACE.into(),
+                    brain_metadata::api_keys::bits::FULL,
+                )
+                .with_space_string(SPACE.name.into()),
+                operator,
+                credentials,
+            };
+            assert!(matches!(
+                owner.call(RequestBody::SpaceCreate(SpaceCreateRequest {
+                    metadata: None,
+                    request_id: [99; 16],
+                    act_as: None,
+                })).await.unwrap(),
+                ResponseBody::SpaceCreate(response) if response.created
+            ));
+            owner.register(
+                CredentialPurpose::Chat,
+                "http://127.0.0.1:1/v1",
+                "fixture-chat",
+            );
+            owner
+        }
+
+        fn register(&self, purpose: CredentialPurpose, endpoint: &str, model: &str) {
+            self.credentials.published()[0]
+                .put(
+                    DeclScope::base(NAMESPACE),
+                    CredentialWrite {
+                        purpose,
+                        kind: ProviderKind::OpenAi,
+                        provider: "openai",
+                        base_url: endpoint,
+                        model,
+                        api_key: KEY,
+                    },
+                    1,
+                )
+                .unwrap();
+        }
+
+        async fn call(&self, body: RequestBody) -> Result<ResponseBody, OpError> {
+            match self
+                .shard
+                .dispatch_op(body, self.caller.clone(), tracing::Span::none())
+                .await
+            {
+                Ok(DispatchOutcome::Single(response)) => Ok(response),
+                Err(DispatchError::Op(error)) => Err(error),
+                other => panic!("expected a single native outcome, got {other:?}"),
+            }
+        }
+
+        async fn encode(&self, request: EncodeRequest) -> Result<EncodeResponse, OpError> {
+            match self.call(RequestBody::Encode(request)).await? {
+                ResponseBody::Encode(response) => Ok(response),
+                other => panic!("expected ENCODE, got {other:?}"),
+            }
+        }
+
+        async fn begin(&self) {
+            assert!(matches!(
+                self.call(RequestBody::TxnBegin(TxnBeginRequest {
+                    txn_id: TXN,
+                    timeout_seconds: 30,
+                    act_as: None,
+                })).await.unwrap(),
+                ResponseBody::TxnBegin(response) if response.txn_id == TXN
+            ));
+        }
+
+        async fn finish(self, expected_writes: (usize, usize)) -> Vec<(u128, [u8; 16])> {
+            drop(self.shard);
+            drop(self.credentials);
+            let span = tracing::Span::current();
+            tokio::task::spawn_blocking(move || span.in_scope(|| self.joiner.join()))
+                .await
+                .unwrap()
+                .unwrap();
+            let shard_root = self.root.path().join("0");
+            let uuid = fs::read(shard_root.join("shard.uuid"))
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let mut writes = (0, 0);
+            for record in WalReader::open(shard_root.join("wal"), uuid).unwrap() {
+                match record.unwrap().kind {
+                    WalRecordKind::SpaceEncode => writes.0 += 1,
+                    WalRecordKind::SpaceTransaction => writes.1 += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(writes, expected_writes, "exact-space memory WAL records");
+
+            let (_, records) = active_records(self.root.path(), SPACE, None);
+            let db = MetadataDb::open(records).unwrap();
+            let read = db.read_txn().unwrap();
+            match read.open_table(MEMORIES_TABLE) {
+                Ok(table) => table
+                    .iter()
+                    .unwrap()
+                    .map(|entry| {
+                        let (id, row) = entry.unwrap();
+                        (
+                            u128::from_be_bytes(id.value()),
+                            row.value().embedding_model_fp,
+                        )
+                    })
+                    .collect(),
+                Err(redb::TableError::TableDoesNotExist(_)) => Vec::new(),
+                Err(error) => panic!("open exact-space memories: {error}"),
+            }
+        }
+    }
+
+    fn request(id: u8, text: &str, txn_id: Option<[u8; 16]>) -> EncodeRequest {
+        EncodeRequest {
+            text: text.into(),
+            session_id: 0,
+            request_id: [id; 16],
+            txn_id,
+            occurred_at_unix_nanos: Some(1),
+            act_as: None,
+            wait: WaitMode::Ack,
+            allow_duplicates: false,
+        }
+    }
+
+    async fn tenant_endpoint() -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let embedding = base64::engine::general_purpose::STANDARD.encode(
+            recall_unit_vector()
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        );
+        let body = serde_json::json!({
+            "data": [{"index": 0, "embedding": embedding}],
+        });
+        let body = body.to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        );
+        tokio::spawn(
+            async move {
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    assert_eq!(line, "POST /v1/embeddings HTTP/1.1\r\n");
+                    let mut length = None;
+                    let mut authorized = false;
+                    loop {
+                        line.clear();
+                        assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        let (header, value) = line.split_once(':').unwrap();
+                        if header.eq_ignore_ascii_case("content-length") {
+                            length = Some(value.trim().parse().unwrap());
+                        }
+                        if header.eq_ignore_ascii_case("authorization") {
+                            authorized = value.trim() == format!("Bearer {KEY}");
+                        }
+                    }
+                    assert!(authorized, "request used the namespace embedding key");
+                    let mut request = vec![0; length.expect("embedding request body length")];
+                    stream.read_exact(&mut request).await.unwrap();
+                    count.fetch_add(1, Ordering::Relaxed);
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                    stream.shutdown().await.unwrap();
+                }
+            }
+            .in_current_span(),
+        );
+        (base, calls)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_encode_prepare_retains_selected_provider_for_standalone_and_buffered_writes() {
+        let owner = Owner::start().await;
+        let (endpoint, calls) = tenant_endpoint().await;
+        owner.register(
+            CredentialPurpose::Embedding,
+            &endpoint,
+            "text-embedding-3-small",
+        );
+        assert!(matches!(
+            owner.encode(request(3, "", None)).await,
+            Err(OpError::PlanError(_))
+        ));
+        assert!(matches!(
+            owner
+                .encode(request(4, "unopened transaction", Some(TXN)))
+                .await,
+            Err(OpError::TxnNotFound)
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        let standalone = request(1, "standalone memory", None);
+        let first = owner.encode(standalone.clone()).await.unwrap();
+        assert_eq!(first.embedding_model_fp, MODEL);
+        assert_eq!(
+            owner.encode(standalone).await.unwrap().memory_id,
+            first.memory_id
+        );
+        owner.begin().await;
+        let buffered = request(2, "transaction memory", Some(TXN));
+        let staged = owner.encode(buffered.clone()).await.unwrap();
+        assert_eq!(staged.embedding_model_fp, MODEL);
+        assert_eq!(staged.lsn, 0);
+        assert_eq!(
+            owner.encode(buffered).await.unwrap().memory_id,
+            staged.memory_id
+        );
+        assert!(matches!(
+            owner.call(RequestBody::TxnCommit(TxnCommitRequest { txn_id: TXN })).await.unwrap(),
+            ResponseBody::TxnCommit(response) if response.operations_applied == 1
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(owner.operator.embedded().is_empty());
+        let mut expected = vec![(first.memory_id, MODEL), (staged.memory_id, MODEL)];
+        expected.sort_unstable();
+        assert_eq!(owner.finish((1, 1)).await, expected);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_encode_prepare_applies_absence_policy_and_refuses_resolution_faults() {
+        let owner = Owner::start().await;
+        let first = owner
+            .encode(request(1, "operator memory", None))
+            .await
+            .unwrap();
+        assert_eq!(first.embedding_model_fp, MODEL);
+        owner.register(
+            CredentialPurpose::Embedding,
+            "invalid-embedding-endpoint",
+            "text-embedding-3-small",
+        );
+        owner.begin().await;
+        for txn in [None, Some(TXN)] {
+            assert!(matches!(
+                owner.encode(request(2, "refused memory", txn)).await,
+                Err(OpError::NamespaceStorageUnavailable { .. })
+            ));
+        }
+        assert!(matches!(
+            owner.call(RequestBody::TxnAbort(TxnAbortRequest { txn_id: TXN })).await.unwrap(),
+            ResponseBody::TxnAbort(response) if response.operations_discarded == 0
+        ));
+        assert_eq!(owner.operator.embedded(), ["operator memory"]);
+        assert_eq!(owner.finish((1, 0)).await, [(first.memory_id, MODEL)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_encode_prepare_refuses_selected_model_before_wal_or_memory_commit() {
+        let owner = Owner::start().await;
+        owner.operator.set_fingerprint(ROTATED);
+        assert!(matches!(
+            owner.encode(request(1, "mismatched memory", None)).await,
+            Err(OpError::InvalidRequest(detail)) if detail.contains("active model")
+        ));
+        assert!(owner.operator.embedded().is_empty());
+        assert!(owner.finish((0, 0)).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_encode_prepare_dedup_reports_original_model_after_provider_change() {
+        let owner = Owner::start().await;
+        let original = request(1, "deduplicated memory", None);
+        let first = owner.encode(original.clone()).await.unwrap();
+        assert_eq!(first.embedding_model_fp, MODEL);
+        assert!(first.lsn > 0);
+        assert_eq!(owner.encode(original.clone()).await.unwrap(), first);
+        owner.operator.set_fingerprint(ROTATED);
+        assert!(matches!(
+            owner.encode(original.clone()).await,
+            Err(OpError::Conflict(_))
+        ));
+        let duplicate = EncodeRequest {
+            request_id: [2; 16],
+            ..original
+        };
+        let replay = owner.encode(duplicate.clone()).await.unwrap();
+        assert!(replay.was_deduplicated);
+        assert_eq!(replay.memory_id, first.memory_id);
+        assert_eq!(replay.lsn, 0);
+        assert_eq!(replay.embedding_model_fp, first.embedding_model_fp);
+        assert_eq!(owner.encode(duplicate).await.unwrap(), replay);
+        assert_eq!(owner.operator.embedded(), ["deduplicated memory"]);
+        assert_eq!(owner.finish((1, 0)).await, [(first.memory_id, MODEL)]);
     }
 }
