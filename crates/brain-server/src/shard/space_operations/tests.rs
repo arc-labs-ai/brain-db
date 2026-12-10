@@ -2088,7 +2088,7 @@ async fn exact_space_refuses_namespace_writes_that_skip_its_generation() {
 async fn native_memory_routes_require_space() {
     use super::super::{spawn_shard, DispatchError, ShardSpawnConfig};
     use brain_embed::Dispatcher;
-    use brain_ops::DispatchOutcome;
+    use brain_ops::{DispatchOutcome, ErrorCode};
     use brain_protocol::envelope::request::{
         ObservationInput, PlanBudget, PlanRequest, PlanState, ReasonRequest,
     };
@@ -2097,7 +2097,6 @@ async fn native_memory_routes_require_space() {
 
     let fixture = Fixture::new();
     let caller = fixture.caller(fixture.first, None);
-    let creator = fixture.caller(fixture.first, Some(SubjectId::from_bytes([9; 16])));
     let routing_caller = |space_id| {
         use brain_metadata::api_keys::bits::{ADMIN, ENCODE, FORGET, RECALL};
         RequestCaller::from_scope(
@@ -2245,8 +2244,9 @@ async fn native_memory_routes_require_space() {
         assert!(
             matches!(
                 &outcome,
-                Err(DispatchError::Op(OpError::ExactSpaceUnsupported(refusal)))
+                Err(DispatchError::Op(error @ OpError::ExactSpaceUnsupported(refusal)))
                     if refusal.operation() == name
+                        && error.error_code() == ErrorCode::ExactSpaceUnsupported
             ),
             "{name}: {outcome:?}"
         );
@@ -2274,96 +2274,6 @@ async fn native_memory_routes_require_space() {
         [(9, 1)],
         "the generation's session, not a refused one"
     );
-
-    // A behavior claim about one entity of the generation, materialized by
-    // naming that entity as the subject.
-    let DispatchOutcome::Single(ResponseBody::EntityTypeList(types)) = handle
-        .dispatch_op(
-            RequestBody::EntityTypeList(brain_protocol::EntityTypeListRequest { act_as: None }),
-            creator.clone(),
-            tracing::Span::none(),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("ENTITY_TYPE_LIST answers a type list");
-    };
-    let concept = types
-        .items
-        .iter()
-        .find(|item| item.type_qname.ends_with(":Concept"))
-        .unwrap()
-        .entity_type_id;
-    let DispatchOutcome::Single(ResponseBody::EntityCreate(behaving)) = handle
-        .dispatch_op(
-            RequestBody::EntityCreate(brain_protocol::EntityCreateRequest {
-                entity_type_id: concept,
-                canonical_name: "Assistant".into(),
-                aliases: Vec::new(),
-                attributes_blob: Vec::new(),
-                session_id: 9,
-                request_id: [68; 16],
-                act_as: None,
-            }),
-            creator,
-            tracing::Span::none(),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("ENTITY_CREATE answers an entity id");
-    };
-    let DispatchOutcome::Single(ResponseBody::StatementCreate(claim)) = handle
-        .dispatch_op(
-            RequestBody::StatementCreate(brain_protocol::StatementCreateRequest {
-                kind: brain_protocol::StatementKindWire::Preference,
-                subject: behaving.entity_id,
-                predicate: "brain:behavior_prefers".into(),
-                object: brain_protocol::StatementObjectWire::Value(
-                    brain_protocol::StatementValueWire::Text("use bullets".into()),
-                ),
-                confidence: 0.8,
-                evidence: brain_protocol::EvidenceRefWire::Inline(vec![inserted
-                    .memory_id
-                    .to_be_bytes()]),
-                extractor_id: 0,
-                valid_from_unix_nanos: 0,
-                valid_to_unix_nanos: 0,
-                event_at_unix_nanos: 0,
-                schema_version: 0,
-                session_id: 9,
-                request_id: [66; 16],
-                act_as: None,
-            }),
-            caller.clone(),
-            tracing::Span::none(),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("STATEMENT_CREATE commits a claim of the generation");
-    };
-    let DispatchOutcome::Single(ResponseBody::MaterializeProcedural(block)) = handle
-        .dispatch_op(
-            RequestBody::MaterializeProcedural(brain_protocol::MaterializeProceduralRequest {
-                space_id: behaving.entity_id,
-                session_filter: None,
-                top_k: 0,
-                min_confidence: 0.0,
-                categories: Vec::new(),
-                request_id: [67; 16],
-                act_as: None,
-            }),
-            caller.clone(),
-            tracing::Span::none(),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("an exact space's MATERIALIZE_PROCEDURAL answers its behaviors");
-    };
-    assert_eq!(block.statement_ids, [claim.statement_id]);
-    assert!(block.system_block.contains("use bullets"), "{block:?}");
 
     let additional = [
         ("SESSION_LIST", session_list),
@@ -2395,7 +2305,7 @@ async fn native_memory_routes_require_space() {
         (
             "MATERIALIZE_PROCEDURAL",
             RequestBody::MaterializeProcedural(brain_protocol::MaterializeProceduralRequest {
-                space_id: behaving.entity_id,
+                space_id: [0; 16],
                 session_filter: None,
                 top_k: 0,
                 min_confidence: 0.0,
@@ -2445,7 +2355,11 @@ async fn native_memory_routes_require_space() {
             .dispatch_op(request, nil_caller.clone(), tracing::Span::none())
             .await;
         assert!(
-            matches!(&outcome, Err(DispatchError::Op(OpError::SpaceRequired))),
+            matches!(
+                &outcome,
+                Err(DispatchError::Op(error @ OpError::SpaceRequired))
+                    if error.error_code() == ErrorCode::SpaceRequired
+            ),
             "{name} with NIL space: {outcome:?}"
         );
     }
@@ -2468,6 +2382,231 @@ async fn native_memory_routes_require_space() {
         Err(error) => panic!("{error}"),
     };
     assert_eq!(memory_rows, 0, "the namespace store has no memory rows");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_owner_materialize() {
+    use super::super::{spawn_shard, DispatchError, ShardSpawnConfig};
+    use brain_ops::DispatchOutcome;
+    use brain_protocol::{MaterializeProceduralRequest, RequestBody, ResponseBody};
+
+    let fixture = Fixture::new();
+    let caller = fixture.caller(fixture.first, None);
+    let creator = fixture.caller(fixture.first, Some(SubjectId::from_bytes([9; 16])));
+    let sibling = fixture.caller(fixture.sibling, None);
+    let Fixture {
+        _root: root,
+        stores,
+        keys,
+        ..
+    } = fixture;
+    drop(stores);
+    let embedder = Arc::new(NativeFixtureEmbedder::default());
+    let mut config = ShardSpawnConfig::new(root.path(), embedder)
+        .with_fixture_key_sources()
+        .with_generation_custody(Some(keys))
+        .with_fixture_extractor_drain_disabled();
+    config.rerank.enabled = false;
+    let (handle, joiner) = spawn_shard(0, config).unwrap();
+    let DispatchOutcome::Single(ResponseBody::Encode(inserted)) = handle
+        .dispatch_op(
+            RequestBody::Encode(EncodeRequest {
+                text: TEXT.into(),
+                session_id: 9,
+                request_id: [60; 16],
+                txn_id: None,
+                occurred_at_unix_nanos: Some(81),
+                act_as: None,
+                wait: WaitMode::Ack,
+                allow_duplicates: false,
+            }),
+            caller.clone(),
+            tracing::Span::none(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected exact ENCODE acknowledgment");
+    };
+
+    // A behavior claim about one entity of the generation, materialized by
+    // naming that entity as the subject.
+    let DispatchOutcome::Single(ResponseBody::EntityTypeList(types)) = handle
+        .dispatch_op(
+            RequestBody::EntityTypeList(brain_protocol::EntityTypeListRequest { act_as: None }),
+            creator.clone(),
+            tracing::Span::none(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("ENTITY_TYPE_LIST answers a type list");
+    };
+    let concept = types
+        .items
+        .iter()
+        .find(|item| item.type_qname.ends_with(":Concept"))
+        .unwrap()
+        .entity_type_id;
+    let DispatchOutcome::Single(ResponseBody::EntityCreate(behaving)) = handle
+        .dispatch_op(
+            RequestBody::EntityCreate(brain_protocol::EntityCreateRequest {
+                entity_type_id: concept,
+                canonical_name: "Assistant".into(),
+                aliases: Vec::new(),
+                attributes_blob: Vec::new(),
+                session_id: 9,
+                request_id: [68; 16],
+                act_as: None,
+            }),
+            creator,
+            tracing::Span::none(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("ENTITY_CREATE answers an entity id");
+    };
+    let request = MaterializeProceduralRequest {
+        space_id: behaving.entity_id,
+        session_filter: None,
+        top_k: 0,
+        min_confidence: 0.0,
+        categories: Vec::new(),
+        request_id: [67; 16],
+        act_as: None,
+    };
+    let materialize = |request, caller| {
+        handle.dispatch_op(
+            RequestBody::MaterializeProcedural(request),
+            caller,
+            tracing::Span::none(),
+        )
+    };
+    let response = |outcome| {
+        let Ok(DispatchOutcome::Single(ResponseBody::MaterializeProcedural(block))) = outcome
+        else {
+            panic!("expected a procedural block: {outcome:?}");
+        };
+        block
+    };
+
+    let mut default_subject = request.clone();
+    default_subject.space_id = [0; 16];
+    let empty = response(materialize(default_subject, caller.clone()).await);
+    assert_eq!(
+        empty.system_block,
+        "# Learned behaviors (procedural memory)\n\n(no procedural statements stored for this space yet)\n"
+    );
+    assert!(empty.statement_ids.is_empty());
+    assert_eq!(empty.total_candidates, 0);
+    assert!(!empty.trimmed_by_budget);
+
+    let check_session_refusals = || async {
+        for sessions in [vec![], vec![7], vec![7, 9], vec![7; 1025]] {
+            let mut filtered = request.clone();
+            filtered.session_filter = Some(sessions);
+            let outcome = materialize(filtered, caller.clone()).await;
+            assert!(
+                matches!(&outcome, Err(DispatchError::Op(OpError::InvalidRequest(message)))
+                    if message.contains("session_filter is unsupported")
+                        && message.contains("evidence sessions belong to memories")
+                        && message.contains("omit session_filter")),
+                "{outcome:?}"
+            );
+        }
+    };
+    check_session_refusals().await;
+
+    let mut ids = Vec::new();
+    for (index, (predicate, text, confidence)) in [
+        ("brain:behavior_tone", "be concise", 0.9),
+        ("brain:behavior_prefers", "use bullets", 0.8),
+        ("brain:behavior_avoids", "avoid jargon", 0.4),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let DispatchOutcome::Single(ResponseBody::StatementCreate(claim)) = handle
+            .dispatch_op(
+                RequestBody::StatementCreate(brain_protocol::StatementCreateRequest {
+                    kind: brain_protocol::StatementKindWire::Preference,
+                    subject: behaving.entity_id,
+                    predicate: predicate.into(),
+                    object: brain_protocol::StatementObjectWire::Value(
+                        brain_protocol::StatementValueWire::Text(text.into()),
+                    ),
+                    confidence,
+                    evidence: brain_protocol::EvidenceRefWire::Inline(vec![inserted
+                        .memory_id
+                        .to_be_bytes()]),
+                    extractor_id: 0,
+                    valid_from_unix_nanos: 0,
+                    valid_to_unix_nanos: 0,
+                    event_at_unix_nanos: 0,
+                    schema_version: 0,
+                    session_id: 9,
+                    request_id: [72 + index as u8; 16],
+                    act_as: None,
+                }),
+                caller.clone(),
+                tracing::Span::none(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("STATEMENT_CREATE commits a claim of the generation");
+        };
+        ids.push(claim.statement_id);
+    }
+    check_session_refusals().await;
+
+    let all = response(materialize(request.clone(), caller.clone()).await);
+    assert_eq!(all.statement_ids, ids);
+    assert_eq!(all.total_candidates, 3);
+    assert!(!all.trimmed_by_budget);
+    for rendered in [
+        "be concise (0.90)",
+        "use bullets (0.80)",
+        "avoid jargon (0.40)",
+    ] {
+        assert!(all.system_block.contains(rendered), "{all:?}");
+    }
+
+    let mut capped = request.clone();
+    capped.min_confidence = 0.5;
+    capped.top_k = 1;
+    let capped = response(materialize(capped, caller.clone()).await);
+    assert_eq!(capped.statement_ids, [ids[0]]);
+    assert_eq!(capped.total_candidates, 2);
+    assert!(capped.trimmed_by_budget);
+    assert!(capped.system_block.contains("trimmed from 2"));
+
+    let mut category = request.clone();
+    category.categories = vec!["prefers".into()];
+    let category = response(materialize(category, caller.clone()).await);
+    assert_eq!(category.statement_ids, [ids[1]]);
+    assert_eq!(category.total_candidates, 1);
+    assert!(!category.trimmed_by_budget);
+
+    let foreign = response(materialize(request.clone(), sibling).await);
+    assert!(foreign.statement_ids.is_empty());
+    assert_eq!(foreign.total_candidates, 0);
+
+    let mut oversized = request;
+    oversized.top_k = 101;
+    let outcome = materialize(oversized, caller).await;
+    assert!(
+        matches!(&outcome, Err(DispatchError::Op(OpError::InvalidRequest(message)))
+            if message.contains("top_k")),
+        "{outcome:?}"
+    );
+
+    drop(handle);
+    tokio::task::spawn_blocking(move || joiner.join())
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

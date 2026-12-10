@@ -5,7 +5,6 @@
 //! infrastructure (`context`, `dispatch`, `error`, `state`) live
 //! outside this module.
 
-pub mod admin;
 pub mod capabilities;
 pub mod cursor;
 pub mod embed_credential;
