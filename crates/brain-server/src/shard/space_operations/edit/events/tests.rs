@@ -67,7 +67,6 @@ fn a_merge_publishes_its_confidence_and_audit_id() {
         merged: [2; 16],
         confidence: 0.93,
         reason: "same company".into(),
-        request_id: [9; 16],
         act_as: None,
     });
     let (events, mut receiver) = events(&body);
@@ -103,7 +102,6 @@ fn an_entity_tombstone_publishes_its_reason() {
     let body = RequestBody::EntityTombstone(EntityTombstoneRequest {
         entity_id: [1; 16],
         reason: "duplicate".into(),
-        request_id: [9; 16],
         act_as: None,
     });
     let (events, mut receiver) = events(&body);
@@ -133,13 +131,11 @@ fn a_retract_and_a_void_publish_a_prefixed_tombstone_reason() {
         statement_id: id.to_bytes(),
         reason: TombstoneReason::Retract.as_u8(),
         reason_message: "wrong".into(),
-        request_id: [9; 16],
         act_as: None,
     });
     let void = RequestBody::StatementVoid(StatementVoidRequest {
         statement_id: id.to_bytes(),
         reason_message: "never true".into(),
-        request_id: [9; 16],
         act_as: None,
     });
     for (body, answer, reason) in [
@@ -174,7 +170,6 @@ fn a_rename_publishes_the_rendered_names_before_and_after() {
         entity_id: [1; 16],
         new_canonical_name: "Acme Inc".into(),
         move_to_alias: true,
-        request_id: [9; 16],
         act_as: None,
     });
     let (mut events, mut receiver) = events(&body);

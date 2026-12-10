@@ -85,6 +85,7 @@ impl GraphRequest {
     pub fn prepare(
         hasher: &mut blake3::Hasher,
         body: RequestBody,
+        request_id: [u8; 16],
     ) -> Result<(Self, [u8; 16]), OpError> {
         let kind = |kind: SpaceEditKind| [kind.as_u8()];
         Ok(match body {
@@ -112,7 +113,7 @@ impl GraphRequest {
                 }
                 hash_bytes(hasher, &request.attributes_blob);
                 let id = entity(request.entity_id)?;
-                (Self::EntityUpdate { id, spellings }, request.request_id)
+                (Self::EntityUpdate { id, spellings }, request_id)
             }
             RequestBody::EntityRename(request) => {
                 if !request.move_to_alias {
@@ -127,7 +128,7 @@ impl GraphRequest {
                 hasher.update(&request.entity_id);
                 hash_bytes(hasher, request.new_canonical_name.as_bytes());
                 let id = entity(request.entity_id)?;
-                (Self::EntityRename { id, spelling }, request.request_id)
+                (Self::EntityRename { id, spelling }, request_id)
             }
             RequestBody::EntityMerge(request) => {
                 let terms = EntityMergeTerms::new(
@@ -154,14 +155,14 @@ impl GraphRequest {
                         merged,
                         terms,
                     },
-                    request.request_id,
+                    request_id,
                 )
             }
             RequestBody::EntityUnmerge(request) => {
                 hasher.update(&kind(SpaceEditKind::EntityUnmerge));
                 hasher.update(&request.merged_entity);
                 let merged = entity(request.merged_entity)?;
-                (Self::EntityUnmerge { merged }, request.request_id)
+                (Self::EntityUnmerge { merged }, request_id)
             }
             RequestBody::EntityTombstone(request) => {
                 check_byte_len("reason", request.reason.len(), REASON_MESSAGE_MAX_BYTES)?;
@@ -169,7 +170,7 @@ impl GraphRequest {
                 hasher.update(&request.entity_id);
                 hash_bytes(hasher, request.reason.as_bytes());
                 let id = entity(request.entity_id)?;
-                (Self::EntityTombstone { id }, request.request_id)
+                (Self::EntityTombstone { id }, request_id)
             }
             RequestBody::RelationSupersede(request) => {
                 let new = replacement(&request.new_relation)?;
@@ -184,7 +185,7 @@ impl GraphRequest {
                     to: EntityId::from_bytes(request.new_relation.to_entity),
                     new,
                 };
-                (supersede, request.request_id)
+                (supersede, request_id)
             }
             RequestBody::RelationTombstone(request) => {
                 check_byte_len(
@@ -198,7 +199,7 @@ impl GraphRequest {
                 hasher.update(&request.relation_id);
                 hash_bytes(hasher, request.reason_message.as_bytes());
                 let id = relation(request.relation_id)?;
-                (Self::RelationTombstone { id }, request.request_id)
+                (Self::RelationTombstone { id }, request_id)
             }
             _ => {
                 return Err(OpError::InvalidRequest(

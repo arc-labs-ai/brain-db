@@ -89,7 +89,6 @@ async fn encode_one(ctx: &OpsContext, rid: u32, text: &str) {
     let req = EncodeRequest {
         text: text.into(),
         session_id: 1,
-        request_id,
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -98,7 +97,7 @@ async fn encode_one(ctx: &OpsContext, rid: u32, text: &str) {
     };
     let _ = dispatch(
         RequestBody::Encode(req),
-        brain_ops::RequestCaller::for_tests(),
+        brain_ops::RequestCaller::for_tests().with_operation_key(request_id),
         ctx,
     )
     .await
@@ -121,7 +120,6 @@ async fn recall_one(ctx: &OpsContext, cue: &str) -> usize {
         include_edges: false,
         include_graph: false,
         include_text: false,
-        request_id: None,
         txn_id: None,
         act_as: None,
         want: None,

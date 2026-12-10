@@ -179,7 +179,6 @@ fn reason_req_traced(
         session_filter: None,
         max_inferences,
         budget_wall_time_ms: 1000,
-        request_id: None,
         txn_id: None,
         trace,
         act_as: None,

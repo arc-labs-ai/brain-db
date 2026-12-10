@@ -118,13 +118,13 @@ async fn round_trip(
     req: RequestBody,
 ) -> (u16, ResponseBody) {
     let opcode = req.opcode().as_u16();
-    let payload = req.encode();
+    let payload = support_harness::operation_payload(&req, None);
     send_frame(client, Frame::new(opcode, FLAG_EOS, stream_id, payload)).await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode resp");
     (resp_opcode, body)
@@ -140,7 +140,6 @@ async fn make_entity(client: &mut TcpStream, stream_id: u32, name: &str) -> [u8;
             aliases: vec![],
             attributes_blob: Vec::new(),
             session_id: 0,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: None,
         }),
     )
@@ -173,7 +172,6 @@ async fn create_space(client: &mut TcpStream) {
         99,
         RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
-            request_id: rid(),
             act_as: None,
         }),
     )
@@ -205,7 +203,6 @@ async fn encode_evidence(client: &mut TcpStream, stream_id: u32, text: &str) -> 
         RequestBody::Encode(EncodeRequest {
             text: text.into(),
             session_id: 0,
-            request_id: rid(),
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: None,
@@ -248,7 +245,6 @@ fn fact_request(subject: [u8; 16], object: [u8; 16], evidence: [u8; 16]) -> Stat
         event_at_unix_nanos: 0,
         schema_version: 0,
         session_id: 0,
-        request_id: rid(),
         act_as: None,
     }
 }
@@ -299,7 +295,6 @@ fn attr_request(
         event_at_unix_nanos: 0,
         schema_version: 0,
         session_id: 0,
-        request_id: rid(),
         act_as: None,
     }
 }
@@ -318,7 +313,6 @@ fn event_request(subject: [u8; 16], when: u64, evidence: [u8; 16]) -> StatementC
         event_at_unix_nanos: when,
         schema_version: 0,
         session_id: 0,
-        request_id: rid(),
         act_as: None,
     }
 }
@@ -560,7 +554,6 @@ async fn supersede_replaces_the_claim_in_the_space() {
         RequestBody::StatementSupersede(StatementSupersedeRequest {
             old_statement_id: f1,
             new_statement: fact_request(priya, mgr_b, evidence),
-            request_id: rid(),
             act_as: None,
         }),
     )
@@ -614,7 +607,6 @@ async fn tombstone_hides_the_claim_in_the_space() {
             statement_id: sid,
             reason: 2, // UserRequest
             reason_message: "test tombstone".into(),
-            request_id: rid(),
             act_as: None,
         }),
     )
@@ -664,7 +656,6 @@ async fn retract_withdraws_the_claim_in_the_space() {
             statement_id: sid,
             reason: 4, // ExtractorRetraction
             reason_message: "wrong extraction".into(),
-            request_id: rid(),
             act_as: None,
         }),
     )

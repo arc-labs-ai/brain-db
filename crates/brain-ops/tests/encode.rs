@@ -43,11 +43,11 @@ impl Dispatcher for FixtureDispatcher {
 
 async fn prepare(
     fixture: &PublishedSpace,
-    request: EncodeRequest,
+    (key, request): ([u8; 16], EncodeRequest),
     resolver: Option<Arc<dyn brain_llm::LlmCredentialResolver>>,
 ) -> Result<PreparedNativeEncode, OpError> {
     let space = fixture.space(SPACE);
-    let caller = fixture.caller(space, bits::FULL);
+    let caller = fixture.caller(space, bits::FULL).with_operation_key(key);
     let ctx = fixture
         .context_for(space)
         .clone()
@@ -57,17 +57,19 @@ async fn prepare(
         .await
 }
 
-fn encode_req(request_id: [u8; 16], text: &str) -> EncodeRequest {
-    EncodeRequest {
-        text: text.into(),
-        session_id: 42,
+fn encode_req(request_id: [u8; 16], text: &str) -> ([u8; 16], EncodeRequest) {
+    (
         request_id,
-        txn_id: None,
-        occurred_at_unix_nanos: None,
-        act_as: None,
-        wait: brain_protocol::WaitMode::Ack,
-        allow_duplicates: false,
-    }
+        EncodeRequest {
+            text: text.into(),
+            session_id: 42,
+            txn_id: None,
+            occurred_at_unix_nanos: None,
+            act_as: None,
+            wait: brain_protocol::WaitMode::Ack,
+            allow_duplicates: false,
+        },
+    )
 }
 
 /// The shard executor must be able to run a second operation while the model

@@ -22,13 +22,12 @@ use brain_ops::{OpError, RequestCaller};
 use brain_protocol::{SpaceDeleteRequest, SpaceDeleteResponse};
 use brain_storage::wal::payload::SpaceRetirePayload;
 use brain_storage::wal::Lsn;
-use uuid::Uuid;
 
 #[cfg(feature = "wal-crash-test-hooks")]
 use super::super::space_retire::crash;
 use super::super::space_retire::{GenerationRetirement, RetireError};
 use super::custody::NamespaceCustody;
-use super::errors::{invalid_field, owner_faulted, unavailable, use_refusal};
+use super::errors::{owner_faulted, unavailable, use_refusal};
 use super::registry::{RetiredGeneration, RetiringClose, RetiringGeneration, SlotFault};
 use super::writes::{self, LaneReply};
 use super::{
@@ -77,15 +76,17 @@ struct StagedRetire {
 pub async fn delete_space(
     operations: Arc<SpaceOperations>,
     caller: RequestCaller,
-    request: SpaceDeleteRequest,
+    _request: SpaceDeleteRequest,
 ) -> Result<SpaceDeleteResponse, OpError> {
     caller.require(brain_metadata::api_keys::bits::FORGET, "SPACE_DELETE")?;
-    let request_id = RequestId(Uuid::from_bytes(request.request_id));
+    let request_id = RequestId::from(caller.operation_key()?);
     if request_id.0.is_nil() {
-        return Err(invalid_field(
-            "request_id",
-            &"a SPACE_DELETE must name its request",
-        ));
+        return Err(OpError::InvalidField {
+            field: "idempotency_key".into(),
+            expected: Some("a nonzero 16-byte key".into()),
+            actual: None,
+            reason: "must be nonzero".into(),
+        });
     }
     let (reply, answer) = LaneReply::channel();
     let job = RetireJob {

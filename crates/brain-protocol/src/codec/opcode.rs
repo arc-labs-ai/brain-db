@@ -134,6 +134,10 @@ pub enum Opcode {
     EmbedCredentialGetResp = 0x00FB,
     EmbedCredentialDeleteReq = 0x007C,
     EmbedCredentialDeleteResp = 0x00FC,
+    SpaceStateReq = 0x007D,
+    SpaceStateResp = 0x00FD,
+    ReceiptLookupReq = 0x007E,
+    ReceiptLookupResp = 0x00FE,
 
     // Errors
     Error = 0x00FF,
@@ -347,6 +351,10 @@ impl Opcode {
             0x00FB => Self::EmbedCredentialGetResp,
             0x007C => Self::EmbedCredentialDeleteReq,
             0x00FC => Self::EmbedCredentialDeleteResp,
+            0x007D => Self::SpaceStateReq,
+            0x00FD => Self::SpaceStateResp,
+            0x007E => Self::ReceiptLookupReq,
+            0x00FE => Self::ReceiptLookupResp,
 
             0x00FF => Self::Error,
 
@@ -621,6 +629,10 @@ mod tests {
         (0x00FB, Opcode::EmbedCredentialGetResp),
         (0x007C, Opcode::EmbedCredentialDeleteReq),
         (0x00FC, Opcode::EmbedCredentialDeleteResp),
+        (0x007D, Opcode::SpaceStateReq),
+        (0x00FD, Opcode::SpaceStateResp),
+        (0x007E, Opcode::ReceiptLookupReq),
+        (0x00FE, Opcode::ReceiptLookupResp),
         // Errors
         (0x00FF, Opcode::Error),
         // Typed-graph — schema
@@ -739,12 +751,10 @@ mod tests {
             Opcode::from_u16(0x0000),
             Err(ProtocolError::UnknownOpcode(0x0000))
         ));
-        // 0x007D is still-unassigned in the server-bound range of the 0x00xx
-        // namespace (the registry ops occupy 0x70–0x75, the LLM-credential
-        // ops 0x76–0x79, the embedding-credential ops 0x7A–0x7C).
+        // 0x007F is unassigned in the server-bound 0x00xx range.
         assert!(matches!(
-            Opcode::from_u16(0x007D),
-            Err(ProtocolError::UnknownOpcode(0x007D))
+            Opcode::from_u16(0x007F),
+            Err(ProtocolError::UnknownOpcode(0x007F))
         ));
         // 0x013A is a not-yet-assigned typed-graph entity opcode.
         assert!(matches!(

@@ -431,7 +431,6 @@ mod tests {
             shard,
             RequestBody::SpaceCreate(SpaceCreateRequest {
                 metadata: None,
-                request_id: *uuid::Uuid::now_v7().as_bytes(),
                 act_as: None,
             }),
             caller,
@@ -447,7 +446,6 @@ mod tests {
             RequestBody::Encode(EncodeRequest {
                 text: format!("Memory in {name}"),
                 session_id: 1,
-                request_id: *uuid::Uuid::now_v7().as_bytes(),
                 txn_id: None,
                 occurred_at_unix_nanos: None,
                 act_as: None,

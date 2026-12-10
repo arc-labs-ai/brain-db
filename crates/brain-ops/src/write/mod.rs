@@ -22,7 +22,7 @@ pub mod transaction;
 pub use id::{AllocatedId, IdKind, WriteId};
 pub use phase::{
     EvidenceRefPhase, Phase, PhaseAck, SupersedeReplacement, SupersedeReplacementId,
-    SupersedeTarget, TombstoneTarget,
+    SupersedeTarget, TombstoneTarget, WritePhase,
 };
 pub use space_encode::{SpaceEncodeIntent, SpaceEncodeIntentError, SpaceEncodeRequestKey};
 pub use transaction::{PendingStage, Write, WriteAck};

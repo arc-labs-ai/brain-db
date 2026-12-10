@@ -137,7 +137,6 @@ async fn encode_round_trip(
     let req = EncodeRequest {
         text: text.into(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -150,14 +149,19 @@ async fn encode_round_trip(
             Opcode::EncodeReq.as_u16(),
             FLAG_EOS,
             stream_id,
-            RequestBody::Encode(req).encode(),
+            support_harness::operation_payload(&RequestBody::Encode(req), None),
         ),
     )
     .await;
     let resp = read_one_frame(client).await.expect("ENCODE response");
     let opcode = resp.header.opcode_u16();
     let memory_id = if opcode == Opcode::EncodeResp.as_u16() {
-        match ResponseBody::decode(Opcode::EncodeResp, &resp.payload).ok() {
+        match ResponseBody::decode(
+            Opcode::EncodeResp,
+            support_harness::operation_response(&resp.payload),
+        )
+        .ok()
+        {
             Some(ResponseBody::Encode(r)) => Some(r.memory_id),
             _ => None,
         }
@@ -183,7 +187,6 @@ async fn recall_round_trip(client: &mut TcpStream, stream_id: u32, cue: &str) ->
         include_edges: false,
         include_graph: false,
         include_text: false,
-        request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
         txn_id: None,
         act_as: None,
         // No shape declared and no cell addressed: the answer is PASSAGES,
@@ -199,7 +202,7 @@ async fn recall_round_trip(client: &mut TcpStream, stream_id: u32, cue: &str) ->
             Opcode::RecallReq.as_u16(),
             FLAG_EOS,
             stream_id,
-            RequestBody::Recall(req).encode(),
+            support_harness::operation_payload(&RequestBody::Recall(req), None),
         ),
     )
     .await;
@@ -216,7 +219,6 @@ async fn forget_round_trip(client: &mut TcpStream, stream_id: u32, memory_id: u1
     let req = ForgetRequest {
         memory_id,
         mode: ForgetMode::Soft,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         act_as: None,
     };
@@ -226,7 +228,7 @@ async fn forget_round_trip(client: &mut TcpStream, stream_id: u32, memory_id: u1
             Opcode::ForgetReq.as_u16(),
             FLAG_EOS,
             stream_id,
-            RequestBody::Forget(req).encode(),
+            support_harness::operation_payload(&RequestBody::Forget(req), None),
         ),
     )
     .await;

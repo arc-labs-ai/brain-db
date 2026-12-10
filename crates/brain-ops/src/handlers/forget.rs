@@ -224,17 +224,18 @@ fn overlay_lifecycle(
 
 pub async fn handle_forget(
     req: ForgetRequest,
+    request_id: [u8; 16],
     ctx: &OpsContext,
 ) -> Result<ForgetResponse, OpError> {
     let txn_id = req.txn_id.ok_or(OpError::TxnNotFound)?;
     let reader = ctx
         .transaction_space_reader(txn_id)?
         .ok_or(OpError::TxnNotFound)?;
-    plan_forget_inner(&req, &ctx.planner_ctx)?;
+    plan_forget_inner(&req, request_id.into(), &ctx.planner_ctx)?;
     let memory_id = MemoryId::from(req.memory_id);
     let space_id = ctx.executor.caller_space;
     let request_hash = hash_forget_request(&ForgetOp {
-        request_id: brain_core::RequestId::from(req.request_id),
+        request_id: brain_core::RequestId::from(request_id),
         memory_id,
         mode: req.mode,
         space_id,
@@ -242,7 +243,7 @@ pub async fn handle_forget(
     let forget = BufferedForget {
         memory_id,
         mode: req.mode,
-        request_id: req.request_id,
+        request_id,
         request_hash,
         created_at_unix_nanos: now_unix_nanos(),
         space_id,

@@ -97,14 +97,19 @@ async fn round_trip_once(
     let opcode = req.opcode().as_u16();
     send_frame(
         client,
-        Frame::new(opcode, FLAG_EOS, stream_id, req.encode()),
+        Frame::new(
+            opcode,
+            FLAG_EOS,
+            stream_id,
+            support_harness::operation_payload(&req, None),
+        ),
     )
     .await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode resp");
     (resp_opcode, body)
@@ -196,7 +201,6 @@ async fn create_space(client: &mut TcpStream, stream_id: u32) {
         stream_id,
         RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: None,
         }),
     )
@@ -215,7 +219,6 @@ async fn encode(client: &mut TcpStream, stream_id: u32, text: &str) -> u128 {
     let req = EncodeRequest {
         text: text.into(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -240,7 +243,6 @@ async fn create_entity(client: &mut TcpStream, stream_id: u32, name: &str) -> [u
             aliases: vec![],
             attributes_blob: Vec::new(),
             session_id: 0,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: None,
         }),
     )
@@ -270,7 +272,6 @@ async fn resolve_entity(
             resolution_context: String::new(),
             entity_type_hint: 0,
             allow_create: false,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: None,
         }),
     )

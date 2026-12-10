@@ -19,6 +19,7 @@ members = [
     "crates/brain-plugins",
     "crates/brain-llm",
     "crates/brain-ops",
+    "crates/brain-telemetry",
     "crates/brain-workers",
     "crates/brain-server",
     "crates/brain-http",

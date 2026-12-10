@@ -1355,7 +1355,6 @@ mod session_scope_tests {
                 session_filter: filter,
                 max_inferences: 5,
                 budget_wall_time_ms: 10_000,
-                request_id: None,
                 txn_id: None,
                 act_as: None,
                 trace: false,

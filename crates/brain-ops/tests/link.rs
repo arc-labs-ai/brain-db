@@ -93,14 +93,18 @@ impl Fixture {
             target,
             kind,
             weight,
-            request_id: [10; 16],
             txn_id: None,
             act_as: None,
         }
     }
 
     fn preview(&self, body: RequestBody) -> Result<ResponseBody, OpError> {
-        let operation = NativeSingleOperation::prepare(&self.caller(), body)?;
+        let key = match body {
+            RequestBody::Unlink(_) => [20; 16],
+            _ => [10; 16],
+        };
+        let operation =
+            NativeSingleOperation::prepare(&self.caller().with_operation_key(key), body)?;
         let (response, _) = operation
             .preview(self.published.read(self.space), 1)?
             .into_parts();
@@ -119,7 +123,6 @@ impl Fixture {
             source: self.source.raw(),
             target: self.target.raw(),
             kind: EdgeKindWire::Caused,
-            request_id: [20; 16],
             txn_id: None,
             act_as: None,
         }
@@ -245,8 +248,7 @@ fn link_previews_new_edge() {
 fn link_previews_overwrite_as_already_existed() {
     let fix = Fixture::new();
     fix.seed_link();
-    let mut request = fix.link(fix.target.raw(), EdgeKindWire::Caused, 0.9);
-    request.request_id = [11; 16];
+    let request = fix.link(fix.target.raw(), EdgeKindWire::Caused, 0.9);
     let response = fix.preview_link(request);
     assert!(response.already_existed);
     assert!((response.weight - 0.9).abs() < 1e-6);
@@ -383,8 +385,8 @@ fn transaction_link_and_unlink_require_an_exact_reader() {
         let mut unlink = fix.unlink();
         unlink.txn_id = Some(txn_id);
 
-        let link_error = handle_link(link, &ctx).await.unwrap_err();
-        let unlink_error = handle_unlink(unlink, &ctx).await.unwrap_err();
+        let link_error = handle_link(link, [10; 16], &ctx).await.unwrap_err();
+        let unlink_error = handle_unlink(unlink, [20; 16], &ctx).await.unwrap_err();
         assert_eq!(link_error.error_code(), ErrorCode::TxnNotFound);
         assert_eq!(unlink_error.error_code(), ErrorCode::TxnNotFound);
         assert_eq!(
@@ -404,8 +406,10 @@ fn transaction_link_and_unlink_require_a_transaction_id() {
         let ctx = fix.begin(txn_id);
         let link = fix.link(fix.target.raw(), EdgeKindWire::Caused, 0.5);
 
-        let link_error = handle_link(link, &ctx).await.unwrap_err();
-        let unlink_error = handle_unlink(fix.unlink(), &ctx).await.unwrap_err();
+        let link_error = handle_link(link, [10; 16], &ctx).await.unwrap_err();
+        let unlink_error = handle_unlink(fix.unlink(), [20; 16], &ctx)
+            .await
+            .unwrap_err();
         assert_eq!(link_error.error_code(), ErrorCode::TxnNotFound);
         assert_eq!(unlink_error.error_code(), ErrorCode::TxnNotFound);
         assert_eq!(
@@ -428,8 +432,8 @@ fn exact_transaction_link_and_unlink_replay_the_original_preview() {
         let mut unlink = fix.unlink();
         unlink.txn_id = Some(txn_id);
 
-        let first_link = handle_link(link.clone(), &ctx).await.unwrap();
-        let replayed_link = handle_link(link, &ctx).await.unwrap();
+        let first_link = handle_link(link.clone(), [10; 16], &ctx).await.unwrap();
+        let replayed_link = handle_link(link, [10; 16], &ctx).await.unwrap();
         assert!(!first_link.already_existed);
         assert!(!replayed_link.already_existed);
         assert_eq!(
@@ -437,8 +441,13 @@ fn exact_transaction_link_and_unlink_replay_the_original_preview() {
             first_link.created_at_unix_nanos
         );
 
-        assert!(handle_unlink(unlink.clone(), &ctx).await.unwrap().removed);
-        assert!(handle_unlink(unlink, &ctx).await.unwrap().removed);
+        assert!(
+            handle_unlink(unlink.clone(), [20; 16], &ctx)
+                .await
+                .unwrap()
+                .removed
+        );
+        assert!(handle_unlink(unlink, [20; 16], &ctx).await.unwrap().removed);
         assert_eq!(
             ctx.with_transaction_buffer(txn_id, |buf| Ok(buf.ops_count()))
                 .unwrap(),

@@ -89,8 +89,6 @@ pub struct QueryRequest {
     pub limit: u32,
     pub retrievers: RetrieverSelectionWire,
     pub fusion_config: Option<FusionConfigWire>,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
 }
 
 // ---------------------------------------------------------------------------

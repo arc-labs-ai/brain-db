@@ -1,21 +1,14 @@
 //! Writer-level metric family for the unified `submit(Write)` path.
 //!
-//! Counts every phase submitted, every idempotency-cache outcome, every
-//! WAL-skip, and every apply error — keyed by [`crate::write::Phase::tag`]
-//! so the existing tag strings become metric labels without a second
-//! enum. Latency is recorded once per phase using the same bucket set
-//! the worker cycle-duration histograms use.
-//!
-//! Hot path is lock-free `fetch_add` against per-tag `AtomicU64`
-//! counters. Tag-keyed maps are guarded by a single `Mutex` that's only
-//! locked when the tag is seen for the first time; subsequent observations
-//! resolve through a snapshot read and then index the existing atomic.
+//! Submit outcomes and WAL skips use the writer's closed phase set.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
+
+use crate::write::WritePhase;
 
 use super::histograms::{WorkerHistogram, WorkerHistogramSnapshot, DEFAULT_CYCLE_BUCKETS_SECONDS};
 use super::write_stage::{WriteStageMetrics, WriteStageMetricsSnapshot};
@@ -87,9 +80,7 @@ impl PerPhase {
 /// the writer's submit path and `/metrics` exposition via `Arc`.
 #[derive(Debug)]
 pub struct WriterMetrics {
-    /// Per-phase counters and histogram. Mutex guards the map shape;
-    /// the atomics inside each `PerPhase` are read/written lock-free.
-    by_phase: Mutex<HashMap<&'static str, PerPhase>>,
+    by_phase: [PerPhase; WritePhase::ALL.len()],
     /// `(phase_tag, error_tag) → count`.
     apply_errors: Mutex<HashMap<(&'static str, &'static str), AtomicU64>>,
     /// Idempotency outcomes — bounded label set (3 values), so a flat
@@ -109,7 +100,7 @@ impl WriterMetrics {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            by_phase: Mutex::new(HashMap::new()),
+            by_phase: std::array::from_fn(|_| PerPhase::new()),
             apply_errors: Mutex::new(HashMap::new()),
             idempotency_hit: AtomicU64::new(0),
             idempotency_miss: AtomicU64::new(0),
@@ -127,15 +118,9 @@ impl WriterMetrics {
 
     /// Record one phase's submit outcome + observed duration. Called
     /// once per phase in the parent [`crate::write::Write`].
-    pub fn record_submit(
-        &self,
-        phase_tag: &'static str,
-        outcome: SubmitOutcome,
-        duration: Duration,
-    ) {
+    pub fn record_submit(&self, phase: WritePhase, outcome: SubmitOutcome, duration: Duration) {
         let secs = duration.as_secs_f64();
-        let mut map = self.by_phase.lock();
-        let entry = map.entry(phase_tag).or_insert_with(PerPhase::new);
+        let entry = &self.by_phase[phase as usize];
         match outcome {
             SubmitOutcome::Ok => entry.submit_ok.fetch_add(1, Ordering::Relaxed),
             SubmitOutcome::Err => entry.submit_err.fetch_add(1, Ordering::Relaxed),
@@ -157,9 +142,8 @@ impl WriterMetrics {
     /// Record one phase that was elided from the WAL append (typically
     /// because [`crate::writer::wal_map::phase_to_wal_payload`] returned
     /// `None` inside a multi-phase write).
-    pub fn record_wal_skip(&self, phase_tag: &'static str) {
-        let mut map = self.by_phase.lock();
-        let entry = map.entry(phase_tag).or_insert_with(PerPhase::new);
+    pub fn record_wal_skip(&self, phase: WritePhase) {
+        let entry = &self.by_phase[phase as usize];
         entry.wal_skip.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -176,16 +160,20 @@ impl WriterMetrics {
     #[must_use]
     pub fn snapshot(&self) -> WriterMetricsSnapshot {
         let by_phase = {
-            let map = self.by_phase.lock();
-            let mut out = Vec::with_capacity(map.len());
-            for (tag, entry) in map.iter() {
+            let mut out = Vec::new();
+            for (phase, entry) in WritePhase::ALL.into_iter().zip(&self.by_phase) {
+                let duration = entry.submit_duration_seconds.snapshot();
+                let wal_skip = entry.wal_skip.load(Ordering::Relaxed);
+                if duration.count == 0 && wal_skip == 0 {
+                    continue;
+                }
                 out.push(PerPhaseSnapshot {
-                    phase: tag,
+                    phase: phase.label(),
                     submit_ok: entry.submit_ok.load(Ordering::Relaxed),
                     submit_err: entry.submit_err.load(Ordering::Relaxed),
                     submit_conflict: entry.submit_conflict.load(Ordering::Relaxed),
-                    wal_skip: entry.wal_skip.load(Ordering::Relaxed),
-                    submit_duration_seconds: entry.submit_duration_seconds.snapshot(),
+                    wal_skip,
+                    submit_duration_seconds: duration,
                 });
             }
             out.sort_by_key(|p| p.phase);
@@ -295,16 +283,20 @@ mod tests {
     fn counters_increment_independently_per_phase_tag() {
         let m = WriterMetrics::new();
         m.record_submit(
-            "upsert_memory",
+            WritePhase::UpsertMemory,
             SubmitOutcome::Ok,
             Duration::from_micros(100),
         );
         m.record_submit(
-            "upsert_memory",
+            WritePhase::UpsertMemory,
             SubmitOutcome::Ok,
             Duration::from_micros(150),
         );
-        m.record_submit("link", SubmitOutcome::Err, Duration::from_micros(80));
+        m.record_submit(
+            WritePhase::Link,
+            SubmitOutcome::Err,
+            Duration::from_micros(80),
+        );
 
         let snap = m.snapshot();
         // Two distinct tags observed.
@@ -348,9 +340,9 @@ mod tests {
     #[test]
     fn wal_skip_counts_per_tag() {
         let m = WriterMetrics::new();
-        m.record_wal_skip("void_statement");
-        m.record_wal_skip("void_statement");
-        m.record_wal_skip("update_embedding");
+        m.record_wal_skip(WritePhase::VoidStatement);
+        m.record_wal_skip(WritePhase::VoidStatement);
+        m.record_wal_skip(WritePhase::UpsertMemory);
         let s = m.snapshot();
         let void = s
             .by_phase
@@ -360,7 +352,7 @@ mod tests {
         let upd = s
             .by_phase
             .iter()
-            .find(|p| p.phase == "update_embedding")
+            .find(|p| p.phase == "upsert_memory")
             .unwrap();
         assert_eq!(void.wal_skip, 2);
         assert_eq!(upd.wal_skip, 1);
@@ -391,10 +383,26 @@ mod tests {
     #[test]
     fn submit_ok_total_sums_across_tags() {
         let m = WriterMetrics::new();
-        m.record_submit("upsert_memory", SubmitOutcome::Ok, Duration::from_micros(1));
-        m.record_submit("link", SubmitOutcome::Ok, Duration::from_micros(1));
-        m.record_submit("link", SubmitOutcome::Ok, Duration::from_micros(1));
-        m.record_submit("link", SubmitOutcome::Err, Duration::from_micros(1));
+        m.record_submit(
+            WritePhase::UpsertMemory,
+            SubmitOutcome::Ok,
+            Duration::from_micros(1),
+        );
+        m.record_submit(
+            WritePhase::Link,
+            SubmitOutcome::Ok,
+            Duration::from_micros(1),
+        );
+        m.record_submit(
+            WritePhase::Link,
+            SubmitOutcome::Ok,
+            Duration::from_micros(1),
+        );
+        m.record_submit(
+            WritePhase::Link,
+            SubmitOutcome::Err,
+            Duration::from_micros(1),
+        );
         let s = m.snapshot();
         assert_eq!(s.submit_ok_total(), 3);
     }

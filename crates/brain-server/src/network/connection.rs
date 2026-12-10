@@ -52,7 +52,7 @@ use super::dispatch::{
     run_op_dispatch, Action, CancelSubscribe, ConnState, IdleTimer, SubscribeStart, Tick,
     TxnRouteOutcome,
 };
-use crate::shard::{is_cancellable_read, ShardHandle};
+use crate::shard::ShardHandle;
 use crate::subscribe::{
     build_cancel_stream_ack_frame, build_unsubscribe_response_frame,
     empty_subscription_event_frame, ShardEventHub, SubscriptionRegistry, SubscriptionSetup,
@@ -919,7 +919,7 @@ where
                                         if let brain_protocol::envelope::request::RequestBody::TxnBegin(begin) = &op.req {
                                             state.txn_shards.reject_begin(&begin.txn_id);
                                         }
-                                        let frame = error_frame(op.stream_id, code, message);
+                                        let frame = op.refuse(error_frame(op.stream_id, code, message));
                                         if frame_tx
                                             .send_async(OutgoingFrame {
                                                 bytes: frame.encode(),
@@ -934,7 +934,6 @@ where
                                     }
                                 };
                                 let shards = topology.shards.clone();
-                                let request_metrics = topology.request_metrics.clone();
                                 let tx = frame_tx.clone();
                                 // Only txn lifecycle ops report a route outcome;
                                 // hand the sender to the task only for those so
@@ -949,36 +948,17 @@ where
                                 } else {
                                     None
                                 };
-                                let op_idx = crate::metrics::request::op_index(&op.req);
-                                let op_label = op_idx
-                                    .and_then(|i| crate::metrics::request::OP_LABELS.get(i))
-                                    .copied()
-                                    .unwrap_or("unknown");
                                 let stream_id = op.stream_id;
-                                let target_shard = op.target_shard;
-                                // Request-level span instruments each
-                                // request; child spans inside the shard (brain.encode →
-                                // brain.embed → brain.hnsw.insert) attach to this parent.
-                                let span = tracing::info_span!(
-                                    "brain.request",
-                                    op = op_label,
-                                    stream_id,
-                                    target_shard,
-                                );
-                                let terminal_claimed = is_cancellable_read(&op.req)
-                                    .then(|| Arc::new(AtomicBool::new(false)));
-                                let task_terminal = terminal_claimed.clone();
+                                let cancellation = op.is_cancellable().then(|| RequestCancellation {
+                                    terminal_claimed: Arc::new(AtomicBool::new(false)),
+                                    refusal: op.ingress_refusal(),
+                                });
+                                let task_terminal = cancellation.as_ref().map(|cancel| Arc::clone(&cancel.terminal_claimed));
                                 let task = tokio::spawn(
                                     async move {
                                         // Held until the task completes, then
                                         // dropped — releasing the stream slot.
                                         let _permit = permit;
-                                        let timer = op_idx.map(|idx| {
-                                            crate::metrics::request::RequestTimer::start(
-                                                request_metrics.clone(),
-                                                idx,
-                                            )
-                                        });
                                         let frames =
                                             run_op_dispatch(op, shards, txn_outcome_tx).await;
                                         // Exactly one of the operation and CANCEL_STREAM publishes
@@ -987,10 +967,6 @@ where
                                             .is_some_and(|claimed| claimed.swap(true, Ordering::Relaxed))
                                         {
                                             return;
-                                        }
-                                        if let (Some(timer), Some(last)) = (timer, frames.last()) {
-                                            let status = response_status(last);
-                                            timer.record(status);
                                         }
                                         for frame in frames {
                                             if tx
@@ -1005,12 +981,14 @@ where
                                             }
                                         }
                                     }
-                                    .instrument(span),
+                                    .in_current_span(),
                                 );
-                                in_flight.insert(stream_id, InFlightRequest { task, terminal_claimed });
+                                in_flight.insert(stream_id, InFlightRequest { task, cancellation });
                             }
                             Action::Subscribe(start) => {
                                 let stream_id = start.stream_id;
+                                let receipt_id = start.receipt_id;
+                                let counts = topology.request_metrics.clone();
                                 let admission = op_limiter.clone().try_acquire_owned()
                                     .map_err(|_| crate::subscribe::OpError::StreamLimitExceeded)
                                     .and_then(|permit| {
@@ -1038,7 +1016,9 @@ where
                                                     Err(frame) => Some(frame),
                                                 },
                                             };
-                                            if let Some(frame) = reply {
+                                            if let Some(mut frame) = reply {
+                                                counts.record_ingress_refusal(Opcode::SubscribeReq.as_u16());
+                                                super::dispatch::attach_ingress_receipt(&mut frame, Opcode::SubscribeReq.as_u16(), receipt_id);
                                                 let _ = tx.send_async(OutgoingFrame {
                                                     bytes: frame.encode(),
                                                     close_after: false,
@@ -1048,8 +1028,11 @@ where
                                         }.in_current_span());
                                     }
                                     Err(error) => {
+                                        counts.record_ingress_refusal(Opcode::SubscribeReq.as_u16());
+                                        let mut frame = error.to_error_frame(stream_id);
+                                        super::dispatch::attach_ingress_receipt(&mut frame, Opcode::SubscribeReq.as_u16(), receipt_id);
                                         if frame_tx.send_async(OutgoingFrame {
-                                            bytes: error.to_error_frame(stream_id).encode(),
+                                            bytes: frame.encode(),
                                             close_after: false,
                                         }).await.is_err() {
                                             exit!(Ok(()));
@@ -1061,7 +1044,7 @@ where
                                 if let CancelSubscribe::CancelStream { req, .. } = &c {
                                     let target = req.target_stream_id;
                                     if let Some(request) = in_flight.get_mut(&target) {
-                                        if request.cancel(target, &frame_tx).await.is_err() {
+                                        if request.cancel(target, &frame_tx, &topology.request_metrics).await.is_err() {
                                             exit!(Ok(()));
                                         }
                                     }
@@ -1125,18 +1108,6 @@ fn build_close_error_frame(code: ErrorCode, message: &str) -> Frame {
     build_close_error_frame_with_category(code, code.category(), message)
 }
 
-/// Map a finished response frame to a [`crate::metrics::request::Status`] for
-/// metrics. Looks at the wire opcode only — `0xFF` (Error) becomes
-/// `Status::Error`; anything else is `Status::Success`. The
-/// in-flight gauge / drop-without-record path handles `Timeout`.
-fn response_status(frame: &Frame) -> crate::metrics::request::Status {
-    if frame.header.opcode_u16() == Opcode::Error.as_u16() {
-        crate::metrics::request::Status::Error
-    } else {
-        crate::metrics::request::Status::Success
-    }
-}
-
 fn build_close_error_frame_with_category(
     code: ErrorCode,
     category: ErrorCategory,
@@ -1187,6 +1158,7 @@ async fn handle_subscribe_start(
         target_shard,
         space,
         namespace,
+        receipt_id,
     } = start;
 
     let similarity_reference = if let Some(sim) = req.filter.similar_to {
@@ -1215,6 +1187,22 @@ async fn handle_subscribe_start(
         None
     };
 
+    let receipt = brain_protocol::receipt::Receipt::new(
+        Opcode::SubscribeReq.as_u16(),
+        receipt_id,
+        brain_protocol::receipt::ReceiptOutcome::Ok,
+    );
+    let mut receipt = receipt;
+    receipt.space = Some(*space.0.as_bytes());
+    let mut payload = Vec::new();
+    brain_protocol::envelope::ResponseEnvelope {
+        server_request_id: receipt_id,
+        receipt,
+        trace_id: None,
+    }
+    .encode_into(&mut payload);
+    let opening = Frame::new(Opcode::SubscribeEvent.as_u16(), 0, stream_id, payload);
+
     subscriptions
         .start(
             slot,
@@ -1222,6 +1210,7 @@ async fn handle_subscribe_start(
             &req,
             frame_tx.clone(),
             similarity_reference,
+            Some(opening),
         )
         .await
         .map_err(|error| error.to_error_frame(stream_id))
@@ -1229,12 +1218,17 @@ async fn handle_subscribe_start(
 
 struct InFlightRequest {
     task: JoinHandle<()>,
-    terminal_claimed: Option<Arc<AtomicBool>>,
+    cancellation: Option<RequestCancellation>,
+}
+
+struct RequestCancellation {
+    terminal_claimed: Arc<AtomicBool>,
+    refusal: super::dispatch::IngressRefusal,
 }
 
 impl Drop for InFlightRequest {
     fn drop(&mut self) {
-        if self.terminal_claimed.is_some() {
+        if self.cancellation.is_some() {
             self.task.abort();
         }
     }
@@ -1245,18 +1239,22 @@ impl InFlightRequest {
         &mut self,
         stream_id: u32,
         frame_tx: &flume::Sender<OutgoingFrame>,
+        counts: &crate::metrics::request::RequestMetrics,
     ) -> Result<(), flume::SendError<OutgoingFrame>> {
-        let Some(terminal_claimed) = &self.terminal_claimed else {
+        let Some(cancel) = &self.cancellation else {
             return Ok(());
         };
-        if self.task.is_finished() || terminal_claimed.swap(true, Ordering::Relaxed) {
+        if self.task.is_finished() || cancel.terminal_claimed.swap(true, Ordering::Relaxed) {
             return Ok(());
         }
 
         self.task.abort();
         // Release the stream permit and shard reply receiver before acknowledging.
         let _ = (&mut self.task).await;
-        let frame = error_frame(stream_id, ErrorCode::Cancelled, "request cancelled");
+        let frame = cancel.refusal.attach(
+            error_frame(stream_id, ErrorCode::Cancelled, "request cancelled"),
+            counts,
+        );
         frame_tx
             .send_async(OutgoingFrame {
                 bytes: frame.encode(),
@@ -1273,15 +1271,26 @@ async fn handle_cancel_subscribe(
 ) -> Result<(), flume::SendError<OutgoingFrame>> {
     let reply_frame = match c {
         CancelSubscribe::Unsubscribe {
+            receipt_id,
             request_stream_id,
             req,
             bound_space,
-        } => match subscriptions.unsubscribe(req.target_stream_id, bound_space) {
-            Ok(final_lsn) => build_unsubscribe_response_frame(request_stream_id, &req, final_lsn),
-            Err(error) => {
-                error_frame_from_op_error(Opcode::UnsubscribeReq, request_stream_id, &error)
-            }
-        },
+        } => {
+            let mut frame = match subscriptions.unsubscribe(req.target_stream_id, bound_space) {
+                Ok(final_lsn) => {
+                    build_unsubscribe_response_frame(request_stream_id, &req, final_lsn)
+                }
+                Err(error) => {
+                    error_frame_from_op_error(Opcode::UnsubscribeReq, request_stream_id, &error)
+                }
+            };
+            super::dispatch::attach_ingress_receipt(
+                &mut frame,
+                Opcode::UnsubscribeReq.as_u16(),
+                receipt_id,
+            );
+            frame
+        }
         CancelSubscribe::CancelStream {
             request_stream_id,
             req,

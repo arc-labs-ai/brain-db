@@ -129,7 +129,6 @@ fn entity_resolve(name: &str, entity_type_hint: u32, allow_create: bool) -> Requ
         resolution_context: String::new(),
         entity_type_hint,
         allow_create,
-        request_id: [9; 16],
         act_as: None,
     })
 }
@@ -270,7 +269,6 @@ fn memory_and_statement_reads_are_served_by_the_exact_generation() {
             max_nodes: 10,
             time_at_unix_nanos: 0,
             include_superseded: false,
-            request_id: [2; 16],
             act_as: None,
         }),
         entity_resolve("Alice", 0, false),
@@ -283,7 +281,6 @@ fn memory_and_statement_reads_are_served_by_the_exact_generation() {
             statement_id: [4; 16],
             reason: 0,
             reason_message: String::new(),
-            request_id: [3; 16],
             act_as: None,
         }
     )));
@@ -486,7 +483,6 @@ fn materialize(top_k: u32) -> RequestBody {
         top_k,
         min_confidence: 0.0,
         categories: Vec::new(),
-        request_id: [9; 16],
         act_as: None,
     })
 }
@@ -678,7 +674,6 @@ fn only_a_type_hinted_resolve_continues_to_the_vector_tier() {
         resolution_context: "é".repeat(150),
         entity_type_hint: person,
         allow_create: false,
-        request_id: [9; 16],
         act_as: None,
     };
     let text = prepare(RequestBody::EntityResolve(request.clone()))

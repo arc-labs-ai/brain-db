@@ -18,9 +18,10 @@ const NIL_REQUEST_ID: [u8; 16] = [0u8; 16];
 
 pub fn plan_forget_inner(
     req: &ForgetRequest,
+    request_id: RequestId,
     ctx: &PlannerContext,
 ) -> Result<ForgetPlan, PlanError> {
-    validate(req)?;
+    validate(request_id)?;
 
     let hard = matches!(req.mode, ForgetMode::Hard);
     let estimated = cost::cost_forget(hard);
@@ -30,9 +31,7 @@ pub fn plan_forget_inner(
         shard: 0,
         memory_id: MemoryId::from(req.memory_id),
         mode: req.mode,
-        idempotency_check: IdempotencyCheckStep {
-            request_id: RequestId::from(req.request_id),
-        },
+        idempotency_check: IdempotencyCheckStep { request_id },
         wal_append: ForgetWalStep {
             fsync: true,
             mode: req.mode,
@@ -51,8 +50,8 @@ pub fn plan_forget_inner(
     })
 }
 
-fn validate(req: &ForgetRequest) -> Result<(), PlanError> {
-    if req.request_id == NIL_REQUEST_ID {
+fn validate(request_id: RequestId) -> Result<(), PlanError> {
+    if request_id == RequestId::from(NIL_REQUEST_ID) {
         return Err(PlanError::InvalidParameters {
             field: "request_id",
             reason: "must be set".to_string(),
@@ -70,7 +69,6 @@ mod tests {
         ForgetRequest {
             memory_id: 7u128,
             mode: ForgetMode::Soft,
-            request_id: [1u8; 16],
             txn_id: None,
             act_as: None,
         }
@@ -78,7 +76,12 @@ mod tests {
 
     #[test]
     fn soft_plan_shape() {
-        let plan = plan_forget_inner(&base_request(), &PlannerContext::default()).unwrap();
+        let plan = plan_forget_inner(
+            &base_request(),
+            RequestId::from([1u8; 16]),
+            &PlannerContext::default(),
+        )
+        .unwrap();
         assert_eq!(plan.shard, 0);
         assert_eq!(plan.memory_id, MemoryId::from(7u128));
         assert_eq!(plan.mode, ForgetMode::Soft);
@@ -101,7 +104,8 @@ mod tests {
     fn hard_plan_zeroes() {
         let mut r = base_request();
         r.mode = ForgetMode::Hard;
-        let plan = plan_forget_inner(&r, &PlannerContext::default()).unwrap();
+        let plan =
+            plan_forget_inner(&r, RequestId::from([1u8; 16]), &PlannerContext::default()).unwrap();
         assert_eq!(plan.mode, ForgetMode::Hard);
         assert!(plan.apply.arena_zero_vector, "hard zeroes vector");
         assert!(plan.apply.text_zero, "hard zeroes text");
@@ -109,9 +113,8 @@ mod tests {
 
     #[test]
     fn nil_request_id_rejected() {
-        let mut r = base_request();
-        r.request_id = [0u8; 16];
-        match plan_forget_inner(&r, &PlannerContext::default()) {
+        let r = base_request();
+        match plan_forget_inner(&r, RequestId::from([0u8; 16]), &PlannerContext::default()) {
             Err(PlanError::InvalidParameters { field, .. }) => {
                 assert_eq!(field, "request_id");
             }
@@ -121,10 +124,16 @@ mod tests {
 
     #[test]
     fn hard_costs_more_than_soft() {
-        let soft = plan_forget_inner(&base_request(), &PlannerContext::default()).unwrap();
+        let soft = plan_forget_inner(
+            &base_request(),
+            RequestId::from([1u8; 16]),
+            &PlannerContext::default(),
+        )
+        .unwrap();
         let mut r = base_request();
         r.mode = ForgetMode::Hard;
-        let hard = plan_forget_inner(&r, &PlannerContext::default()).unwrap();
+        let hard =
+            plan_forget_inner(&r, RequestId::from([1u8; 16]), &PlannerContext::default()).unwrap();
         assert!(hard.estimated_cost_ms > soft.estimated_cost_ms);
     }
 }

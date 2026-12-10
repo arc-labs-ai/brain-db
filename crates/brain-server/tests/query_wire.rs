@@ -67,6 +67,7 @@ where
 }
 
 async fn send_frame(client: &mut TcpStream, frame: Frame) {
+    let frame = support_harness::with_request_envelope(frame);
     client.write_all(&frame.encode()).await.expect("send");
     client.flush().await.expect("flush");
 }
@@ -163,7 +164,7 @@ async fn round_trip_frame(client: &mut TcpStream, request: Frame) -> (u16, Respo
     let resp_opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_frame_body(&resp),
     )
     .expect("decode resp");
     (resp_opcode, body)
@@ -192,7 +193,6 @@ fn text_only_query(text: &str) -> QueryRequest {
         limit: 10,
         retrievers: RetrieverSelectionWire::Auto,
         fusion_config: None,
-        request_id: sample_request_id(),
     }
 }
 
@@ -214,7 +214,6 @@ async fn create_space(client: &mut TcpStream) {
         1,
         RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
-            request_id: sample_request_id(),
             act_as: None,
         }),
     )
@@ -285,7 +284,6 @@ async fn query_explain_returns_plan_text_without_execution() {
     let encode = RequestBody::Encode(EncodeRequest {
         text: "Orchard apples ripen in autumn".into(),
         session_id: 73,
-        request_id: sample_request_id(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -453,7 +451,6 @@ async fn query_explain_plans_graph_lane_and_refuses_statement_filters() {
             include_edges: false,
             include_graph: true,
             include_text: true,
-            request_id: Some(sample_request_id()),
             txn_id: None,
             trace: false,
             act_as: None,
@@ -508,7 +505,6 @@ async fn query_explain_and_recall_agree_on_session_filters() {
         let encode = RequestBody::Encode(EncodeRequest {
             text: text.into(),
             session_id,
-            request_id: sample_request_id(),
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: None,
@@ -553,7 +549,6 @@ async fn query_explain_and_recall_agree_on_session_filters() {
             include_edges: false,
             include_graph: false,
             include_text: true,
-            request_id: Some(sample_request_id()),
             txn_id: None,
             trace: false,
             act_as: None,
@@ -635,7 +630,6 @@ async fn query_explain_enforces_effective_scope() {
         RequestBody::Encode(EncodeRequest {
             text: payload.into(),
             session_id: 0,
-            request_id: sample_request_id(),
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: None,
@@ -711,7 +705,6 @@ fn refusal_reason() -> RequestBody {
         session_filter: None,
         max_inferences: 5,
         budget_wall_time_ms: 1_000,
-        request_id: Some(sample_request_id()),
         txn_id: None,
         trace: false,
         act_as: None,
@@ -782,7 +775,6 @@ async fn space_refusal_missing_space_families() {
         RequestBody::Encode(EncodeRequest {
             text: "rejected record".into(),
             session_id: 0,
-            request_id: sample_request_id(),
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: None,
@@ -894,6 +886,12 @@ async fn space_refusal_delegated_unsubscribe_uses_only_the_local_target() {
                 ),
             )
             .await;
+            let opening = read_one_frame(&mut client).await;
+            assert_eq!(opening.header.stream_id_u32(), stream);
+            assert!(
+                support_harness::is_subscription_opener(&opening),
+                "{opening:?}"
+            );
         }
 
         expect_error(
@@ -931,10 +929,11 @@ async fn space_refusal_delegated_unsubscribe_uses_only_the_local_target() {
                     stream if stream == request_stream => {
                         assert!(!ack, "duplicate unsubscribe ACK");
                         assert_eq!(frame.header.opcode_u16(), Opcode::UnsubscribeResp.as_u16());
-                        let ResponseBody::Unsubscribe(response) =
-                            ResponseBody::decode(Opcode::UnsubscribeResp, &frame.payload)
-                                .expect("decode unsubscribe ACK")
-                        else {
+                        let ResponseBody::Unsubscribe(response) = ResponseBody::decode(
+                            Opcode::UnsubscribeResp,
+                            support_harness::operation_frame_body(&frame),
+                        )
+                        .expect("decode unsubscribe ACK") else {
                             panic!("expected unsubscribe ACK");
                         };
                         assert_eq!(response.target_stream_id, target);
@@ -982,7 +981,6 @@ async fn space_refusal_unsupported_exact_space() {
             },
             strategy_hint: None,
             session_filter: None,
-            request_id: Some(sample_request_id()),
             txn_id: None,
             trace: false,
             act_as: None,
@@ -1000,7 +998,6 @@ async fn space_refusal_unsupported_exact_space() {
             kind: MemoryKindWire::Episodic,
             salience_hint: 0.5,
             edges: vec![],
-            request_id: sample_request_id(),
             txn_id: None,
             deduplicate: false,
             act_as: None,
@@ -1022,7 +1019,6 @@ async fn space_refusal_relation_properties() {
         RequestBody::Encode(EncodeRequest {
             text: "The owner recorded the graph evidence".into(),
             session_id: 0,
-            request_id: sample_request_id(),
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: None,
@@ -1047,7 +1043,6 @@ async fn space_refusal_relation_properties() {
                 aliases: vec![],
                 attributes_blob: vec![],
                 session_id: 0,
-                request_id: sample_request_id(),
                 act_as: None,
             }),
         )
@@ -1071,7 +1066,6 @@ async fn space_refusal_relation_properties() {
         valid_from_unix_nanos: 0,
         valid_to_unix_nanos: 0,
         session_id: 0,
-        request_id: sample_request_id(),
         act_as: None,
     };
     let mut with_properties = create.clone();
@@ -1124,12 +1118,10 @@ async fn space_refusal_relation_properties() {
         panic!("expected relation history, got {body:?}");
     };
     assert_eq!(before.items.len(), 1);
-    let request_id = sample_request_id();
     let supersede = |new_relation| {
         RequestBody::RelationSupersede(RelationSupersedeRequest {
             old_relation_id: created.relation_id,
             new_relation,
-            request_id,
             act_as: None,
         })
     };

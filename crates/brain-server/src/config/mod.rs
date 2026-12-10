@@ -1852,6 +1852,24 @@ pub struct MonitoringConfig {
     pub logging: LoggingConfig,
     #[serde(default)]
     pub tracing: TracingConfig,
+    #[serde(default)]
+    pub receipts: ReceiptConfig,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReceiptConfig {
+    pub capacity: std::num::NonZeroU64,
+    pub ttl_secs: std::num::NonZeroU64,
+}
+
+impl Default for ReceiptConfig {
+    fn default() -> Self {
+        Self {
+            capacity: std::num::NonZeroU64::new(1_000_000).expect("capacity is nonzero"),
+            ttl_secs: std::num::NonZeroU64::new(86_400).expect("TTL is nonzero"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

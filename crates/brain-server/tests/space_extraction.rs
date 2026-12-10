@@ -171,19 +171,28 @@ impl Client {
     /// request back and this suite stays inside the write lane's bounds, so
     /// no answer is Overloaded.
     async fn call(&mut self, req: RequestBody) -> (u16, ResponseBody) {
+        self.call_keyed(req, None).await
+    }
+
+    async fn call_keyed(&mut self, req: RequestBody, key: Option<[u8; 16]>) -> (u16, ResponseBody) {
         let opcode = req.opcode().as_u16();
         let stream_id = self.next_stream;
         self.next_stream += 2;
         send_frame(
             &mut self.stream,
-            Frame::new(opcode, FLAG_EOS, stream_id, req.encode()),
+            Frame::new(
+                opcode,
+                FLAG_EOS,
+                stream_id,
+                support_harness::operation_payload(&req, key),
+            ),
         )
         .await;
         let resp = read_one_frame(&mut self.stream).await;
         let resp_opcode = resp.header.opcode_u16();
         let body = ResponseBody::decode(
             Opcode::from_u16(resp_opcode).expect("known opcode"),
-            &resp.payload,
+            support_harness::operation_response(&resp.payload),
         )
         .expect("decode resp");
         if let ResponseBody::Error(error) = &body {
@@ -199,7 +208,6 @@ impl Client {
     async fn create_space(&mut self, space: &str) {
         let request = RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: act_as(space),
         });
         match self.call(request).await {
@@ -214,7 +222,6 @@ impl Client {
         let request = RequestBody::Encode(EncodeRequest {
             text: text.into(),
             session_id: 0,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: act_as(space),
@@ -331,27 +338,6 @@ impl Client {
         match self.call(request).await {
             (_, ResponseBody::MemoryList(page)) => page.items,
             (opcode, body) => panic!("MEMORY_LIST failed: opcode={opcode} {body:?}"),
-        }
-    }
-
-    async fn create_entity(&mut self, space: &str, name: &str, request_id: [u8; 16]) -> [u8; 16] {
-        let request = RequestBody::EntityCreate(EntityCreateRequest {
-            entity_type_id: PERSON,
-            canonical_name: name.into(),
-            aliases: Vec::new(),
-            attributes_blob: Vec::new(),
-            session_id: 0,
-            request_id,
-            act_as: act_as(space),
-        });
-        match self.call(request).await {
-            (opcode, ResponseBody::EntityCreate(created))
-                if opcode == Opcode::EntityCreateResp.as_u16() =>
-            {
-                assert_ne!(created.entity_id, [0; 16], "a stored id is never nil");
-                created.entity_id
-            }
-            (opcode, body) => panic!("ENTITY_CREATE failed: opcode={opcode:#06x} {body:?}"),
         }
     }
 
@@ -591,22 +577,36 @@ async fn entity_create_agrees_with_entity_list() {
     svc.create_space(TARGET).await;
     svc.create_space(SIBLING).await;
 
-    let request_id = *uuid::Uuid::now_v7().as_bytes();
-    let created = svc
-        .create_entity(TARGET, "Dana Whitfield", request_id)
-        .await;
+    let key = Some(*uuid::Uuid::now_v7().as_bytes());
+    let request = RequestBody::EntityCreate(EntityCreateRequest {
+        entity_type_id: PERSON,
+        canonical_name: "Dana Whitfield".into(),
+        aliases: Vec::new(),
+        attributes_blob: Vec::new(),
+        session_id: 0,
+        act_as: act_as(TARGET),
+    });
+    let (opcode, body) = svc.call_keyed(request.clone(), key).await;
+    assert_eq!(opcode, Opcode::EntityCreateResp.as_u16(), "{body:?}");
+    let ResponseBody::EntityCreate(created) = body else {
+        panic!("expected the entity: {body:?}");
+    };
+    assert_ne!(created.entity_id, [0; 16]);
     let listed = svc.entities(TARGET).await;
     let dana = listed
         .iter()
         .find(|entity| entity.name == "Dana Whitfield")
         .expect("ENTITY_LIST includes the created entity");
-    assert_eq!(dana.id, created, "ENTITY_LIST reports the created id");
+    assert_eq!(
+        dana.id, created.entity_id,
+        "ENTITY_LIST reports the created id"
+    );
     assert_eq!(dana.type_id, PERSON);
 
-    let repeated = svc
-        .create_entity(TARGET, "Dana Whitfield", request_id)
-        .await;
-    assert_eq!(repeated, created, "a repeated request answers the same id");
+    let (opcode, repeated) = svc.call_keyed(request, key).await;
+    assert_eq!(opcode, Opcode::Error.as_u16());
+    assert!(matches!(repeated, ResponseBody::Error(error)
+        if error.code == ErrorCodeWire::IdempotencyConflict as u16));
     assert_eq!(
         svc.entities(TARGET)
             .await

@@ -56,7 +56,6 @@ fn create_request(entity_type_id: u32) -> EntityCreateRequest {
         aliases: Vec::new(),
         attributes_blob: Vec::new(),
         session_id: 0,
-        request_id: [0x5A; 16],
         act_as: None,
     }
 }

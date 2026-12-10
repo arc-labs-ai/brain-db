@@ -199,8 +199,8 @@ impl Fixture {
         authority: &TxnAuthority,
     ) -> Result<brain_ops::handlers::encode::PreparedNativeEncode, OpError> {
         ValidatedNativeEncode::new(
-            encode_req(request_id, text, Some(txn)),
-            caller,
+            encode_req(text, Some(txn)),
+            &caller.clone().with_operation_key(request_id),
             &self.published.context().planner_ctx,
         )?
         .prepare(
@@ -237,7 +237,7 @@ impl Fixture {
             .map(Into::into)
     }
 
-    async fn send(&self, body: RequestBody) -> Result<DispatchOutcome, OpError> {
+    async fn send(&self, (key, body): ([u8; 16], RequestBody)) -> Result<DispatchOutcome, OpError> {
         let caller = self.caller(CONN_A);
         let context = self
             .published
@@ -247,15 +247,14 @@ impl Fixture {
             .with_caller_connection_id(CONN_A)
             .with_transaction_authority(self.authority(&caller))
             .with_transaction_space_reader(self.published.read(self.space).clone())?;
-        dispatch(body, caller, &context).await
+        dispatch(body, caller.with_operation_key(key), &context).await
     }
 }
 
-fn encode_req(request_id: [u8; 16], text: &str, txn: Option<[u8; 16]>) -> EncodeRequest {
+fn encode_req(text: &str, txn: Option<[u8; 16]>) -> EncodeRequest {
     EncodeRequest {
         text: text.into(),
         session_id: 42,
-        request_id,
         txn_id: txn,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -271,16 +270,18 @@ fn link_req(
     weight: f32,
     request_id: [u8; 16],
     txn: Option<[u8; 16]>,
-) -> LinkRequest {
-    LinkRequest {
-        source: src,
-        target: tgt,
-        kind,
-        weight,
+) -> ([u8; 16], RequestBody) {
+    (
         request_id,
-        txn_id: txn,
-        act_as: None,
-    }
+        RequestBody::Link(LinkRequest {
+            source: src,
+            target: tgt,
+            kind,
+            weight,
+            txn_id: txn,
+            act_as: None,
+        }),
+    )
 }
 
 fn unlink_req(
@@ -289,25 +290,33 @@ fn unlink_req(
     kind: EdgeKindWire,
     request_id: [u8; 16],
     txn: Option<[u8; 16]>,
-) -> UnlinkRequest {
-    UnlinkRequest {
-        source: src,
-        target: tgt,
-        kind,
+) -> ([u8; 16], RequestBody) {
+    (
         request_id,
-        txn_id: txn,
-        act_as: None,
-    }
+        RequestBody::Unlink(UnlinkRequest {
+            source: src,
+            target: tgt,
+            kind,
+            txn_id: txn,
+            act_as: None,
+        }),
+    )
 }
 
-fn forget_req(memory_id: u128, request_id: [u8; 16], txn: Option<[u8; 16]>) -> ForgetRequest {
-    ForgetRequest {
-        memory_id,
-        mode: ForgetMode::Soft,
+fn forget_req(
+    memory_id: u128,
+    request_id: [u8; 16],
+    txn: Option<[u8; 16]>,
+) -> ([u8; 16], RequestBody) {
+    (
         request_id,
-        txn_id: txn,
-        act_as: None,
-    }
+        RequestBody::Forget(ForgetRequest {
+            memory_id,
+            mode: ForgetMode::Soft,
+            txn_id: txn,
+            act_as: None,
+        }),
+    )
 }
 
 fn rid(prefix: u8, i: u32) -> [u8; 16] {
@@ -329,8 +338,11 @@ fn unwrap_unlink(outcome: DispatchOutcome) -> brain_protocol::envelope::response
     response
 }
 
-async fn dispatch_forget(fix: &Fixture, req: ForgetRequest) -> Result<ForgetResponse, OpError> {
-    match fix.send(RequestBody::Forget(req)).await? {
+async fn dispatch_forget(
+    fix: &Fixture,
+    req: ([u8; 16], RequestBody),
+) -> Result<ForgetResponse, OpError> {
+    match fix.send(req).await? {
         DispatchOutcome::Single(ResponseBody::Forget(response)) => Ok(response),
         _ => panic!("expected FORGET response"),
     }
@@ -649,14 +661,14 @@ fn txn_forget_replays_reply_with_buffered_link_count() {
         let target = fix.seed("edge target");
         let txn = [223; 16];
         fix.begin(txn, 60, CONN_A);
-        fix.send(RequestBody::Link(link_req(
+        fix.send(link_req(
             source,
             target,
             EdgeKindWire::Caused,
             1.0,
             [224; 16],
             Some(txn),
-        )))
+        ))
         .await
         .unwrap();
 
@@ -677,7 +689,10 @@ fn txn_forget_replays_reply_with_buffered_link_count() {
         );
 
         let mut changed = forget_req(target, request_id, Some(txn));
-        changed.mode = ForgetMode::Hard;
+        let RequestBody::Forget(body) = &mut changed.1 else {
+            unreachable!("forget_req builds FORGET");
+        };
+        body.mode = ForgetMode::Hard;
         let err = dispatch_forget(&fix, changed).await.unwrap_err();
         assert_eq!(err.error_code(), ErrorCode::Conflict);
         assert_eq!(fix.abort(txn, CONN_A).unwrap().operations_discarded, 2);
@@ -735,13 +750,7 @@ fn txn_forget_counts_buffered_links_and_excludes_unlinks() {
         let txn = [209; 16];
         fix.begin(txn, 60, CONN_A);
         let outcome = fix
-            .send(RequestBody::Unlink(unlink_req(
-                a,
-                b,
-                EdgeKindWire::Caused,
-                [210; 16],
-                Some(txn),
-            )))
+            .send(unlink_req(a, b, EdgeKindWire::Caused, [210; 16], Some(txn)))
             .await
             .unwrap();
         assert!(unwrap_unlink(outcome).removed);
@@ -759,16 +768,9 @@ fn txn_forget_counts_buffered_links_and_excludes_unlinks() {
             ([214; 16], EdgeKindWire::Supports),
             ([215; 16], EdgeKindWire::Supports),
         ] {
-            fix.send(RequestBody::Link(link_req(
-                a,
-                b,
-                kind,
-                1.0,
-                request_id,
-                Some(txn),
-            )))
-            .await
-            .unwrap();
+            fix.send(link_req(a, b, kind, 1.0, request_id, Some(txn)))
+                .await
+                .unwrap();
         }
         let response = dispatch_forget(&fix, forget_req(b, [216; 16], Some(txn)))
             .await
@@ -850,14 +852,14 @@ fn phantom_link_refusal_preserves_buffered_encode() {
         let mid = fix.encode(txn, [41; 16], "alpha", 1, CONN_A).await.unwrap();
         let phantom = MemoryId::pack(fix.published.namespace().raw(), 999, 1);
         let err = fix
-            .send(RequestBody::Link(link_req(
+            .send(link_req(
                 mid,
                 phantom.into(),
                 EdgeKindWire::Caused,
                 1.0,
                 [42; 16],
                 Some(txn),
-            )))
+            ))
             .await
             .unwrap_err();
         assert!(matches!(err, OpError::NotFound { .. }));
@@ -999,10 +1001,8 @@ fn txn_forget_edge_count_follows_buffer_order() {
             let b = fix.seed("edge target");
             let txn = [3; 16];
             let send = |body| fix.send(body);
-            let link =
-                |from, to, id, txn| RequestBody::Link(link_req(from, to, kind, 1.0, [id; 16], txn));
-            let unlink =
-                |from, to, id| RequestBody::Unlink(unlink_req(from, to, kind, [id; 16], Some(txn)));
+            let link = |from, to, id, txn| link_req(from, to, kind, 1.0, [id; 16], txn);
+            let unlink = |from, to, id| unlink_req(from, to, kind, [id; 16], Some(txn));
 
             if seed {
                 fix.published
@@ -1169,7 +1169,10 @@ fn txn_noop_forget_replays_and_conflicts() {
                 ResponseBody::Forget(replay).encode()
             );
             let mut changed = forget_req(memory_id, request_id, Some(txn));
-            changed.mode = ForgetMode::Hard;
+            let RequestBody::Forget(body) = &mut changed.1 else {
+                unreachable!("forget_req builds FORGET");
+            };
+            body.mode = ForgetMode::Hard;
             let err = dispatch_forget(&fix, changed).await.unwrap_err();
             // Network dispatch maps this conflict to IdempotencyConflict.
             assert_eq!(err.error_code(), ErrorCode::Conflict);

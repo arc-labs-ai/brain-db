@@ -91,18 +91,24 @@ async fn round_trip(
     client: &mut TcpStream,
     stream_id: u32,
     req: RequestBody,
+    key: Option<[u8; 16]>,
 ) -> (u16, ResponseBody) {
     let opcode = req.opcode().as_u16();
     send_frame(
         client,
-        Frame::new(opcode, FLAG_EOS, stream_id, req.encode()),
+        Frame::new(
+            opcode,
+            FLAG_EOS,
+            stream_id,
+            support_harness::operation_payload(&req, key),
+        ),
     )
     .await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode resp");
     (resp_opcode, body)
@@ -172,10 +178,22 @@ impl Client {
     /// extraction), the same request is resent on a fresh stream after the
     /// answer's `retry_after_ms`, at most `OWNER_BUSY_MAX_ATTEMPTS` times.
     async fn call(&mut self, req: RequestBody) -> (u16, ResponseBody) {
+        self.call_with_key(req, None).await
+    }
+
+    async fn call_keyed(&mut self, (key, req): ([u8; 16], RequestBody)) -> (u16, ResponseBody) {
+        self.call_with_key(req, Some(key)).await
+    }
+
+    async fn call_with_key(
+        &mut self,
+        req: RequestBody,
+        key: Option<[u8; 16]>,
+    ) -> (u16, ResponseBody) {
         for _ in 0..OWNER_BUSY_MAX_ATTEMPTS {
             let stream_id = self.next_stream_id;
             self.next_stream_id += 2;
-            match round_trip(&mut self.stream, stream_id, req.clone()).await {
+            match round_trip(&mut self.stream, stream_id, req.clone(), key).await {
                 (opcode, ResponseBody::Error(error))
                     if opcode == Opcode::Error.as_u16()
                         && error.code == ErrorCodeWire::Overloaded as u16 =>
@@ -235,7 +253,6 @@ async fn space_key_connection(server: &support_harness::Server, space: &str) -> 
 async fn create_space(client: &mut Client, space: &str) {
     let request = RequestBody::SpaceCreate(SpaceCreateRequest {
         metadata: None,
-        request_id: rid(),
         act_as: act_as(space),
     });
     match client.call(request).await {
@@ -252,7 +269,6 @@ async fn encode(client: &mut Client, space: &str, text: &str) -> u128 {
     let request = RequestBody::Encode(EncodeRequest {
         text: text.into(),
         session_id: 0,
-        request_id: rid(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: act_as(space),
@@ -280,7 +296,6 @@ async fn forget(client: &mut Client, space: &str, memory_id: u128) {
     let request = RequestBody::Forget(ForgetRequest {
         memory_id,
         mode: ForgetMode::Soft,
-        request_id: rid(),
         txn_id: None,
         act_as: act_as(space),
     });
@@ -297,19 +312,21 @@ fn entity_create_as(
     name: &str,
     entity_type_id: u32,
     request_id: [u8; 16],
-) -> RequestBody {
-    RequestBody::EntityCreate(EntityCreateRequest {
-        entity_type_id,
-        canonical_name: name.into(),
-        aliases: Vec::new(),
-        attributes_blob: Vec::new(),
-        session_id: 0,
+) -> ([u8; 16], RequestBody) {
+    (
         request_id,
-        act_as,
-    })
+        RequestBody::EntityCreate(EntityCreateRequest {
+            entity_type_id,
+            canonical_name: name.into(),
+            aliases: Vec::new(),
+            attributes_blob: Vec::new(),
+            session_id: 0,
+            act_as,
+        }),
+    )
 }
 
-fn entity_create(space: &str, name: &str, request_id: [u8; 16]) -> RequestBody {
+fn entity_create(space: &str, name: &str, request_id: [u8; 16]) -> ([u8; 16], RequestBody) {
     entity_create_as(act_as(space), name, PERSON, request_id)
 }
 
@@ -327,7 +344,6 @@ fn relation_body(
     from: [u8; 16],
     to: [u8; 16],
     memories: &[u128],
-    request_id: [u8; 16],
 ) -> RelationCreateRequest {
     RelationCreateRequest {
         relation_type: RELATED_TO.into(),
@@ -340,7 +356,6 @@ fn relation_body(
         valid_from_unix_nanos: 0,
         valid_to_unix_nanos: 0,
         session_id: 0,
-        request_id,
         act_as: act_as(space),
     }
 }
@@ -353,10 +368,10 @@ fn reports_to_create(
     to: [u8; 16],
     memories: &[u128],
     request_id: [u8; 16],
-) -> RequestBody {
-    let mut body = relation_body(space, from, to, memories, request_id);
+) -> ([u8; 16], RequestBody) {
+    let mut body = relation_body(space, from, to, memories);
     body.relation_type = REPORTS_TO.into();
-    RequestBody::RelationCreate(body)
+    (request_id, RequestBody::RelationCreate(body))
 }
 
 fn relation_create(
@@ -365,8 +380,11 @@ fn relation_create(
     to: [u8; 16],
     memories: &[u128],
     request_id: [u8; 16],
-) -> RequestBody {
-    RequestBody::RelationCreate(relation_body(space, from, to, memories, request_id))
+) -> ([u8; 16], RequestBody) {
+    (
+        request_id,
+        RequestBody::RelationCreate(relation_body(space, from, to, memories)),
+    )
 }
 
 fn entity_get_request(act_as: Option<ActAs>, entity_id: [u8; 16]) -> RequestBody {
@@ -392,7 +410,6 @@ fn entity_resolve_request(act_as: Option<ActAs>, name: &str, type_hint: u32) -> 
         resolution_context: String::new(),
         entity_type_hint: type_hint,
         allow_create: false,
-        request_id: rid(),
         act_as,
     })
 }
@@ -446,7 +463,6 @@ fn relation_traverse_request(act_as: Option<ActAs>, start_entity: [u8; 16]) -> R
         max_nodes: 100,
         time_at_unix_nanos: 0,
         include_superseded: false,
-        request_id: rid(),
         act_as,
     })
 }
@@ -477,7 +493,6 @@ fn claim_request(subject: [u8; 16], evidence_memory: u128, text: &str) -> Statem
         event_at_unix_nanos: 0,
         schema_version: 0,
         session_id: 0,
-        request_id: rid(),
         act_as: None,
     }
 }
@@ -798,26 +813,26 @@ async fn entity_create_answers_the_stored_id_and_replays_by_request_id() {
 
     let first_request = rid();
     let alice = created_entity(
-        svc.call(entity_create(TARGET, "Alice", first_request))
+        svc.call_keyed(entity_create(TARGET, "Alice", first_request))
             .await,
         "first create",
     );
-    let replayed = created_entity(
-        svc.call(entity_create(TARGET, "Alice", first_request))
+    refused(
+        svc.call_keyed(entity_create(TARGET, "Alice", first_request))
             .await,
+        ErrorCodeWire::IdempotencyConflict,
         "replayed create",
     );
-    assert_eq!(replayed, alice, "a replay answers the recorded entity");
 
     let conflict = refused(
-        svc.call(entity_create(TARGET, "Alicia", first_request))
+        svc.call_keyed(entity_create(TARGET, "Alicia", first_request))
             .await,
         ErrorCodeWire::IdempotencyConflict,
         "same request id, different name",
     );
-    assert!(conflict.message.contains("request_id"), "{conflict:?}");
+    assert!(conflict.message.contains("idempotency key"), "{conflict:?}");
     refused(
-        svc.call(entity_create_as(
+        svc.call_keyed(entity_create_as(
             act_as(TARGET),
             "Alice",
             PERSON + 1,
@@ -828,7 +843,7 @@ async fn entity_create_answers_the_stored_id_and_replays_by_request_id() {
         "same request id, different entity type",
     );
     refused(
-        svc.call(entity_create_as(
+        svc.call_keyed(entity_create_as(
             act_as_for(NAMESPACE, TARGET, OTHER_SUBJECT),
             "Alice",
             PERSON,
@@ -840,13 +855,13 @@ async fn entity_create_answers_the_stored_id_and_replays_by_request_id() {
     );
 
     let converged = created_entity(
-        svc.call(entity_create(TARGET, "Alice", rid())).await,
+        svc.call_keyed(entity_create(TARGET, "Alice", rid())).await,
         "second request with the same name",
     );
     assert_eq!(converged, alice, "the same type and name is one entity");
 
     let bob = created_entity(
-        svc.call(entity_create(TARGET, "Bob", rid())).await,
+        svc.call_keyed(entity_create(TARGET, "Bob", rid())).await,
         "another name",
     );
     assert_ne!(bob, alice);
@@ -885,7 +900,7 @@ async fn entity_create_refuses_unknown_types_and_bad_names() {
     create_space(&mut svc, TARGET).await;
 
     let unknown_type = refused(
-        svc.call(entity_create_as(
+        svc.call_keyed(entity_create_as(
             act_as(TARGET),
             "Alice",
             UNKNOWN_TYPE,
@@ -905,7 +920,7 @@ async fn entity_create_refuses_unknown_types_and_bad_names() {
         ("a".repeat(257), "name over 256 bytes"),
     ] {
         refused(
-            svc.call(entity_create(TARGET, &name, rid())).await,
+            svc.call_keyed(entity_create(TARGET, &name, rid())).await,
             ErrorCodeWire::InvalidArgument,
             what,
         );
@@ -918,7 +933,7 @@ async fn entity_create_refuses_unknown_types_and_bad_names() {
     // A refused request id was never recorded, so a valid body may use it.
     let reused = rid();
     refused(
-        svc.call(entity_create_as(
+        svc.call_keyed(entity_create_as(
             act_as(TARGET),
             "Carol",
             UNKNOWN_TYPE,
@@ -928,14 +943,19 @@ async fn entity_create_refuses_unknown_types_and_bad_names() {
         ErrorCodeWire::InvalidArgument,
         "unknown type before reuse",
     );
+    refused(
+        svc.call_keyed(entity_create(TARGET, "Carol", reused)).await,
+        ErrorCodeWire::IdempotencyConflict,
+        "reuse of a refused key",
+    );
     let carol = created_entity(
-        svc.call(entity_create(TARGET, "Carol", reused)).await,
-        "reuse of a refused request id",
+        svc.call_keyed(entity_create(TARGET, "Carol", rid())).await,
+        "corrected request with a fresh key",
     );
 
     let longest = "b".repeat(256);
     let boundary = created_entity(
-        svc.call(entity_create(TARGET, &longest, rid())).await,
+        svc.call_keyed(entity_create(TARGET, &longest, rid())).await,
         "a 256-byte name",
     );
     assert_eq!(
@@ -962,7 +982,7 @@ async fn an_entity_is_invisible_from_a_sibling_space() {
     create_space(&mut svc, SIBLING).await;
 
     let alice = created_entity(
-        svc.call(entity_create(TARGET, "Alice", rid())).await,
+        svc.call_keyed(entity_create(TARGET, "Alice", rid())).await,
         "create in the target",
     );
 
@@ -978,7 +998,7 @@ async fn an_entity_is_invisible_from_a_sibling_space() {
 
     // The same name in another space is that space's own entity.
     let sibling_alice = created_entity(
-        svc.call(entity_create(SIBLING, "Alice", rid())).await,
+        svc.call_keyed(entity_create(SIBLING, "Alice", rid())).await,
         "create in the sibling",
     );
     assert_ne!(sibling_alice, alice);
@@ -1031,7 +1051,7 @@ async fn entity_resolve_finds_a_created_entity_by_exact_name_in_its_space_only()
     create_space(&mut svc, SIBLING).await;
 
     let alice = created_entity(
-        svc.call(entity_create(TARGET, "Alice Liddell", rid()))
+        svc.call_keyed(entity_create(TARGET, "Alice Liddell", rid()))
             .await,
         "create",
     );
@@ -1074,15 +1094,18 @@ async fn relation_create_cites_evidence_and_every_graph_read_shows_it() {
     create_space(&mut svc, SIBLING).await;
 
     let alice = created_entity(
-        svc.call(entity_create(TARGET, "Alice", rid())).await,
+        svc.call_keyed(entity_create(TARGET, "Alice", rid())).await,
         "Alice",
     );
-    let bob = created_entity(svc.call(entity_create(TARGET, "Bob", rid())).await, "Bob");
+    let bob = created_entity(
+        svc.call_keyed(entity_create(TARGET, "Bob", rid())).await,
+        "Bob",
+    );
     let memories = encode_many(&mut svc, TARGET, 8).await;
 
     let one_request = rid();
     let one = created_relation(
-        svc.call(reports_to_create(
+        svc.call_keyed(reports_to_create(
             TARGET,
             alice,
             bob,
@@ -1092,8 +1115,8 @@ async fn relation_create_cites_evidence_and_every_graph_read_shows_it() {
         .await,
         "one evidence memory",
     );
-    let replayed = created_relation(
-        svc.call(reports_to_create(
+    refused(
+        svc.call_keyed(reports_to_create(
             TARGET,
             alice,
             bob,
@@ -1101,11 +1124,11 @@ async fn relation_create_cites_evidence_and_every_graph_read_shows_it() {
             one_request,
         ))
         .await,
+        ErrorCodeWire::IdempotencyConflict,
         "replay",
     );
-    assert_eq!(replayed, one, "a replay answers the recorded relation");
     refused(
-        svc.call(reports_to_create(
+        svc.call_keyed(reports_to_create(
             TARGET,
             alice,
             bob,
@@ -1117,7 +1140,7 @@ async fn relation_create_cites_evidence_and_every_graph_read_shows_it() {
         "same request id, different evidence",
     );
     let eight = created_relation(
-        svc.call(reports_to_create(TARGET, bob, alice, &memories, rid()))
+        svc.call_keyed(reports_to_create(TARGET, bob, alice, &memories, rid()))
             .await,
         "eight evidence memories",
     );
@@ -1217,12 +1240,15 @@ async fn relation_create_refuses_bad_evidence_properties_and_endpoints() {
     create_space(&mut svc, SIBLING).await;
 
     let alice = created_entity(
-        svc.call(entity_create(TARGET, "Alice", rid())).await,
+        svc.call_keyed(entity_create(TARGET, "Alice", rid())).await,
         "Alice",
     );
-    let bob = created_entity(svc.call(entity_create(TARGET, "Bob", rid())).await, "Bob");
+    let bob = created_entity(
+        svc.call_keyed(entity_create(TARGET, "Bob", rid())).await,
+        "Bob",
+    );
     let sibling_carol = created_entity(
-        svc.call(entity_create(SIBLING, "Carol", rid())).await,
+        svc.call_keyed(entity_create(SIBLING, "Carol", rid())).await,
         "Carol in the sibling",
     );
     let memories = encode_many(&mut svc, TARGET, 9).await;
@@ -1231,19 +1257,19 @@ async fn relation_create_refuses_bad_evidence_properties_and_endpoints() {
     forget(&mut svc, TARGET, forgotten).await;
 
     refused(
-        svc.call(relation_create(TARGET, alice, bob, &[], rid()))
+        svc.call_keyed(relation_create(TARGET, alice, bob, &[], rid()))
             .await,
         ErrorCodeWire::InvalidArgument,
         "no evidence",
     );
     refused(
-        svc.call(relation_create(TARGET, alice, bob, &memories, rid()))
+        svc.call_keyed(relation_create(TARGET, alice, bob, &memories, rid()))
             .await,
         ErrorCodeWire::InvalidArgument,
         "nine evidence memories",
     );
     refused(
-        svc.call(relation_create(
+        svc.call_keyed(relation_create(
             TARGET,
             alice,
             bob,
@@ -1256,7 +1282,7 @@ async fn relation_create_refuses_bad_evidence_properties_and_endpoints() {
     );
     let never_written: u128 = 0xdead_beef;
     evidence_not_found(
-        svc.call(relation_create(
+        svc.call_keyed(relation_create(
             TARGET,
             alice,
             bob,
@@ -1268,7 +1294,7 @@ async fn relation_create_refuses_bad_evidence_properties_and_endpoints() {
         "evidence from a sibling space",
     );
     evidence_not_found(
-        svc.call(relation_create(
+        svc.call_keyed(relation_create(
             TARGET,
             alice,
             bob,
@@ -1280,13 +1306,13 @@ async fn relation_create_refuses_bad_evidence_properties_and_endpoints() {
         "one of two evidence memories from a sibling space",
     );
     evidence_not_found(
-        svc.call(relation_create(TARGET, alice, bob, &[forgotten], rid()))
+        svc.call_keyed(relation_create(TARGET, alice, bob, &[forgotten], rid()))
             .await,
         forgotten,
         "forgotten evidence",
     );
     evidence_not_found(
-        svc.call(relation_create(TARGET, alice, bob, &[never_written], rid()))
+        svc.call_keyed(relation_create(TARGET, alice, bob, &[never_written], rid()))
             .await,
         never_written,
         "evidence that was never written",
@@ -1312,10 +1338,11 @@ async fn relation_create_refuses_bad_evidence_properties_and_endpoints() {
     drop(owner);
 
     let with_properties = rid();
-    let mut properties = relation_body(TARGET, alice, bob, &memories[..1], with_properties);
+    let mut properties = relation_body(TARGET, alice, bob, &memories[..1]);
     properties.properties_blob = b"{\"since\":2020}".to_vec();
     let refusal = refused(
-        svc.call(RequestBody::RelationCreate(properties)).await,
+        svc.call_keyed((with_properties, RequestBody::RelationCreate(properties)))
+            .await,
         ErrorCodeWire::ExactSpaceUnsupported,
         "a properties blob",
     );
@@ -1325,19 +1352,19 @@ async fn relation_create_refuses_bad_evidence_properties_and_endpoints() {
     );
 
     refused(
-        svc.call(relation_create(TARGET, alice, rid(), &memories[..1], rid()))
+        svc.call_keyed(relation_create(TARGET, alice, rid(), &memories[..1], rid()))
             .await,
         ErrorCodeWire::EntityNotFound,
         "an unknown target entity",
     );
     refused(
-        svc.call(relation_create(TARGET, rid(), bob, &memories[..1], rid()))
+        svc.call_keyed(relation_create(TARGET, rid(), bob, &memories[..1], rid()))
             .await,
         ErrorCodeWire::EntityNotFound,
         "an unknown source entity",
     );
     refused(
-        svc.call(relation_create(
+        svc.call_keyed(relation_create(
             TARGET,
             alice,
             sibling_carol,
@@ -1356,9 +1383,8 @@ async fn relation_create_refuses_bad_evidence_properties_and_endpoints() {
         "a refused relation writes nothing"
     );
 
-    // A refused request id was never recorded, so a valid body may use it.
-    let created = created_relation(
-        svc.call(relation_create(
+    refused(
+        svc.call_keyed(relation_create(
             TARGET,
             alice,
             bob,
@@ -1366,7 +1392,13 @@ async fn relation_create_refuses_bad_evidence_properties_and_endpoints() {
             with_properties,
         ))
         .await,
-        "reuse of a refused request id",
+        ErrorCodeWire::IdempotencyConflict,
+        "reuse of a refused key",
+    );
+    let created = created_relation(
+        svc.call_keyed(relation_create(TARGET, alice, bob, &memories[..1], rid()))
+            .await,
+        "corrected request with a fresh key",
     );
     assert_eq!(
         relation_ids(&relations_from(&mut svc, TARGET, alice).await),
@@ -1438,13 +1470,16 @@ async fn graph_edits_acting_for_a_space_commit_in_that_space() {
     let mut owner = space_key_connection(&server, TARGET).await;
 
     let alice = created_entity(
-        svc.call(entity_create(TARGET, "Alice", rid())).await,
+        svc.call_keyed(entity_create(TARGET, "Alice", rid())).await,
         "Alice",
     );
-    let bob = created_entity(svc.call(entity_create(TARGET, "Bob", rid())).await, "Bob");
+    let bob = created_entity(
+        svc.call_keyed(entity_create(TARGET, "Bob", rid())).await,
+        "Bob",
+    );
     let memory = encode(&mut svc, TARGET, "alice likes green tea").await;
     let relation = created_relation(
-        svc.call(relation_create(TARGET, alice, bob, &[memory], rid()))
+        svc.call_keyed(relation_create(TARGET, alice, bob, &[memory], rid()))
             .await,
         "relation",
     );
@@ -1465,13 +1500,13 @@ async fn graph_edits_acting_for_a_space_commit_in_that_space() {
     };
 
     let carol = created_entity(
-        svc.call(entity_create(TARGET, "Carol", rid())).await,
+        svc.call_keyed(entity_create(TARGET, "Carol", rid())).await,
         "Carol",
     );
     let before = graph_state(&mut svc, &mut owner, alice, bob, relation, statement).await;
     assert_eq!(before.alice.canonical_name.as_deref(), Some("Alice"));
 
-    let mut replacement = relation_body(TARGET, alice, bob, &[memory], rid());
+    let mut replacement = relation_body(TARGET, alice, bob, &[memory]);
     replacement.confidence = 0.5;
     let edits: Vec<(&str, RequestBody)> = vec![
         (
@@ -1481,7 +1516,6 @@ async fn graph_edits_acting_for_a_space_commit_in_that_space() {
                 canonical_name: "Alice Updated".into(),
                 aliases: Vec::new(),
                 attributes_blob: Vec::new(),
-                request_id: rid(),
                 act_as: act_as(TARGET),
             }),
         ),
@@ -1491,7 +1525,6 @@ async fn graph_edits_acting_for_a_space_commit_in_that_space() {
                 entity_id: alice,
                 new_canonical_name: "Alicia".into(),
                 move_to_alias: true,
-                request_id: rid(),
                 act_as: act_as(TARGET),
             }),
         ),
@@ -1500,7 +1533,6 @@ async fn graph_edits_acting_for_a_space_commit_in_that_space() {
             RequestBody::RelationSupersede(RelationSupersedeRequest {
                 old_relation_id: relation,
                 new_relation: replacement,
-                request_id: rid(),
                 act_as: act_as(TARGET),
             }),
         ),
@@ -1511,7 +1543,6 @@ async fn graph_edits_acting_for_a_space_commit_in_that_space() {
                 merged: carol,
                 confidence: 1.0,
                 reason: "the same person".into(),
-                request_id: rid(),
                 act_as: act_as(TARGET),
             }),
         ),
@@ -1519,7 +1550,6 @@ async fn graph_edits_acting_for_a_space_commit_in_that_space() {
             "ENTITY_UNMERGE",
             RequestBody::EntityUnmerge(EntityUnmergeRequest {
                 merged_entity: carol,
-                request_id: rid(),
                 act_as: act_as(TARGET),
             }),
         ),
@@ -1528,7 +1558,6 @@ async fn graph_edits_acting_for_a_space_commit_in_that_space() {
             RequestBody::EntityTombstone(EntityTombstoneRequest {
                 entity_id: carol,
                 reason: "no longer relevant".into(),
-                request_id: rid(),
                 act_as: act_as(TARGET),
             }),
         ),
@@ -1538,7 +1567,6 @@ async fn graph_edits_acting_for_a_space_commit_in_that_space() {
                 relation_id: relation,
                 reason: 2,
                 reason_message: "no longer true".into(),
-                request_id: rid(),
                 act_as: act_as(TARGET),
             }),
         ),
@@ -1596,7 +1624,6 @@ async fn graph_operations_on_a_never_created_space_answer_space_not_found() {
             .call(RequestBody::Encode(EncodeRequest {
                 text: "no generation holds this".into(),
                 session_id: 0,
-                request_id: rid(),
                 txn_id: None,
                 occurred_at_unix_nanos: None,
                 act_as: who(),
@@ -1612,7 +1639,7 @@ async fn graph_operations_on_a_never_created_space_answer_space_not_found() {
             encode_refusal.message.starts_with("space not found"),
             "ENCODE in {scope}: {encode_refusal:?}"
         );
-        let mut relation_write = relation_body(space, alice, bob, &[memory], rid());
+        let mut relation_write = relation_body(space, alice, bob, &[memory]);
         relation_write.act_as = who();
         let operations: Vec<(&str, RequestBody)> = vec![
             ("ENTITY_GET", entity_get_request(who(), alice)),
@@ -1629,7 +1656,7 @@ async fn graph_operations_on_a_never_created_space_answer_space_not_found() {
             ("RELATION_TRAVERSE", relation_traverse_request(who(), alice)),
             (
                 "ENTITY_CREATE",
-                entity_create_as(who(), "Alice", PERSON, rid()),
+                entity_create_as(who(), "Alice", PERSON, rid()).1,
             ),
             (
                 "RELATION_CREATE",
@@ -1706,15 +1733,18 @@ async fn entities_and_relations_survive_a_restart() {
     create_space(&mut svc, TARGET).await;
     let alice_request = rid();
     let alice = created_entity(
-        svc.call(entity_create(TARGET, "Alice", alice_request))
+        svc.call_keyed(entity_create(TARGET, "Alice", alice_request))
             .await,
         "Alice",
     );
-    let bob = created_entity(svc.call(entity_create(TARGET, "Bob", rid())).await, "Bob");
+    let bob = created_entity(
+        svc.call_keyed(entity_create(TARGET, "Bob", rid())).await,
+        "Bob",
+    );
     let memories = encode_many(&mut svc, TARGET, 2).await;
     let relation_request = rid();
     let relation = created_relation(
-        svc.call(relation_create(
+        svc.call_keyed(relation_create(
             TARGET,
             alice,
             bob,
@@ -1745,34 +1775,29 @@ async fn entities_and_relations_survive_a_restart() {
 
     let server = start_with_real_keystore(data_dir.path()).await;
     let mut svc = service_connection(&server).await;
-    assert_eq!(
-        created_entity(
-            svc.call(entity_create(TARGET, "Alice", alice_request))
-                .await,
-            "replay after restart",
-        ),
-        alice,
-        "a request id is remembered across a restart"
+    refused(
+        svc.call_keyed(entity_create(TARGET, "Alice", alice_request))
+            .await,
+        ErrorCodeWire::IdempotencyConflict,
+        "entity replay after restart",
     );
     refused(
-        svc.call(entity_create(TARGET, "Alicia", alice_request))
+        svc.call_keyed(entity_create(TARGET, "Alicia", alice_request))
             .await,
         ErrorCodeWire::IdempotencyConflict,
         "a recorded request id with another name after restart",
     );
-    assert_eq!(
-        created_relation(
-            svc.call(relation_create(
-                TARGET,
-                alice,
-                bob,
-                &memories,
-                relation_request,
-            ))
-            .await,
-            "relation replay after restart",
-        ),
-        relation
+    refused(
+        svc.call_keyed(relation_create(
+            TARGET,
+            alice,
+            bob,
+            &memories,
+            relation_request,
+        ))
+        .await,
+        ErrorCodeWire::IdempotencyConflict,
+        "relation replay after restart",
     );
     assert_eq!(
         read_written(&mut svc, alice, bob, relation).await,
@@ -1781,7 +1806,7 @@ async fn entities_and_relations_survive_a_restart() {
     );
     assert_eq!(
         created_entity(
-            svc.call(entity_create(TARGET, "Alice", rid())).await,
+            svc.call_keyed(entity_create(TARGET, "Alice", rid())).await,
             "same name after restart",
         ),
         alice,

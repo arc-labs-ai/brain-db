@@ -74,7 +74,6 @@ fn upload(grant: u32) -> RequestBody {
         schema_document: SCHEMA.into(),
         dry_run: false,
         allow_breaking: false,
-        request_id: [1; 16],
         act_as: act_as(grant),
         scope: SchemaScope::Space,
     })
@@ -84,7 +83,6 @@ fn replace(grant: u32) -> RequestBody {
     RequestBody::SchemaReplace(SchemaReplaceRequest {
         schema_document: SCHEMA.into(),
         force_drop_existing: true,
-        request_id: [2; 16],
         act_as: act_as(grant),
         scope: SchemaScope::Space,
     })
@@ -193,7 +191,6 @@ fn delegated_schema_ops_with_grant_are_scoped_to_the_tenant() {
                 target_kind: brain_protocol::schema_drop_target::PREDICATE,
                 target_name: "prefers".into(),
                 force: true,
-                request_id: [3; 16],
                 act_as: act_as(grant),
                 scope: SchemaScope::Space,
             })

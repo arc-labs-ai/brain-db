@@ -127,7 +127,13 @@ impl SpaceOperations {
     fn publish_blocking(
         &self,
         caller: RequestCaller,
-        (namespace_name, space, label, request): (String, SpaceId, String, SpaceCreateRequest),
+        (namespace_name, space, label, request_id, request): (
+            String,
+            SpaceId,
+            String,
+            [u8; 16],
+            SpaceCreateRequest,
+        ),
         now_unix_nanos: u64,
         cache: PublicationCache,
     ) -> Result<(SlotKey, ActiveSpaceProvision), OpError> {
@@ -178,7 +184,7 @@ impl SpaceOperations {
         let registration = StagedSpaceRegistration::new(
             paths.uuid(),
             space,
-            request.request_id,
+            request_id,
             now_unix_nanos,
             label,
             request.metadata,

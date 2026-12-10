@@ -129,7 +129,6 @@ fn put_with(kind: &str, provider: &str, base_url: &str, api_key: &str) -> Reques
         base_url: base_url.into(),
         model: "gpt-4.1-mini".into(),
         api_key: api_key.into(),
-        request_id: [1u8; 16],
         act_as: None,
     })
 }
@@ -139,17 +138,11 @@ fn get_body() -> RequestBody {
 }
 
 fn delete_body() -> RequestBody {
-    RequestBody::LlmCredentialDelete(LlmCredentialDeleteRequest {
-        request_id: [2u8; 16],
-        act_as: None,
-    })
+    RequestBody::LlmCredentialDelete(LlmCredentialDeleteRequest { act_as: None })
 }
 
 fn verify_body() -> RequestBody {
-    RequestBody::LlmCredentialVerify(LlmCredentialVerifyRequest {
-        request_id: [3u8; 16],
-        act_as: None,
-    })
+    RequestBody::LlmCredentialVerify(LlmCredentialVerifyRequest { act_as: None })
 }
 
 async fn send(

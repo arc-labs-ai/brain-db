@@ -513,6 +513,8 @@ fn shipped_environment_keys_are_accepted() {
             "4"
         } else if key.ends_with("ENABLED") {
             "false"
+        } else if key.ends_with("SAMPLE_RATIO") {
+            "0.25"
         } else if key.ends_with("_ADDR") {
             "127.0.0.1:0"
         } else {

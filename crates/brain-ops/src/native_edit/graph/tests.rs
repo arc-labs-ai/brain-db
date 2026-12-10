@@ -130,8 +130,8 @@ impl Generation {
         id
     }
 
-    fn prepare(&self, body: RequestBody) -> NativeSpaceEdit {
-        NativeSpaceEdit::prepare(&caller(), body).unwrap()
+    fn prepare(&self, body: ([u8; 16], RequestBody)) -> NativeSpaceEdit {
+        prepare(body).unwrap()
     }
 
     fn stage(&self, edit: &NativeSpaceEdit) -> Result<SpaceEdit, OpError> {
@@ -149,7 +149,7 @@ impl Generation {
     }
 
     /// Stages, checks and commits `body`, and answers as the lane does.
-    fn run(&self, body: RequestBody, lsn: u64) -> Result<ResponseBody, OpError> {
+    fn run(&self, body: ([u8; 16], RequestBody), lsn: u64) -> Result<ResponseBody, OpError> {
         let request = self.prepare(body);
         let staged = self.stage(&request)?;
         request.check_answer(&self.check(&staged)?)?;
@@ -173,89 +173,116 @@ impl Generation {
     }
 }
 
-fn update(id: EntityId, name: &str, aliases: &[&str], request: u8) -> RequestBody {
-    RequestBody::EntityUpdate(EntityUpdateRequest {
-        entity_id: id.to_bytes(),
-        canonical_name: name.into(),
-        aliases: aliases.iter().map(|alias| (*alias).into()).collect(),
-        attributes_blob: Vec::new(),
-        request_id: [request; 16],
-        act_as: None,
-    })
-}
-
-fn rename(id: EntityId, name: &str, request: u8) -> RequestBody {
-    RequestBody::EntityRename(EntityRenameRequest {
-        entity_id: id.to_bytes(),
-        new_canonical_name: name.into(),
-        move_to_alias: true,
-        request_id: [request; 16],
-        act_as: None,
-    })
-}
-
-fn merge(survivor: EntityId, merged: EntityId, confidence: f32, request: u8) -> RequestBody {
-    RequestBody::EntityMerge(EntityMergeRequest {
-        survivor: survivor.to_bytes(),
-        merged: merged.to_bytes(),
-        confidence,
-        reason: "same person".into(),
-        request_id: [request; 16],
-        act_as: None,
-    })
-}
-
-fn unmerge(merged: EntityId, request: u8) -> RequestBody {
-    RequestBody::EntityUnmerge(EntityUnmergeRequest {
-        merged_entity: merged.to_bytes(),
-        request_id: [request; 16],
-        act_as: None,
-    })
-}
-
-fn entity_tombstone(id: EntityId, reason: &str, request: u8) -> RequestBody {
-    RequestBody::EntityTombstone(EntityTombstoneRequest {
-        entity_id: id.to_bytes(),
-        reason: reason.into(),
-        request_id: [request; 16],
-        act_as: None,
-    })
-}
-
-fn supersede(old: RelationId, from: EntityId, to: EntityId, request: u8) -> RequestBody {
-    RequestBody::RelationSupersede(RelationSupersedeRequest {
-        old_relation_id: old.to_bytes(),
-        new_relation: RelationCreateRequest {
-            relation_type: "facts:knows".into(),
-            from_entity: from.to_bytes(),
-            to_entity: to.to_bytes(),
-            properties_blob: Vec::new(),
-            evidence: EvidenceRefWire::Inline(Vec::new()),
-            extractor_id: 0,
-            confidence: 0.6,
-            valid_from_unix_nanos: 0,
-            valid_to_unix_nanos: 0,
-            session_id: 0,
-            request_id: [0; 16],
+fn update(id: EntityId, name: &str, aliases: &[&str], request: u8) -> ([u8; 16], RequestBody) {
+    (
+        [request; 16],
+        RequestBody::EntityUpdate(EntityUpdateRequest {
+            entity_id: id.to_bytes(),
+            canonical_name: name.into(),
+            aliases: aliases.iter().map(|alias| (*alias).into()).collect(),
+            attributes_blob: Vec::new(),
             act_as: None,
-        },
-        request_id: [request; 16],
-        act_as: None,
-    })
+        }),
+    )
 }
 
-fn relation_tombstone(id: RelationId, reason: u8, request: u8) -> RequestBody {
-    RequestBody::RelationTombstone(RelationTombstoneRequest {
-        relation_id: id.to_bytes(),
-        reason,
-        reason_message: "no longer true".into(),
-        request_id: [request; 16],
-        act_as: None,
-    })
+fn rename(id: EntityId, name: &str, request: u8) -> ([u8; 16], RequestBody) {
+    (
+        [request; 16],
+        RequestBody::EntityRename(EntityRenameRequest {
+            entity_id: id.to_bytes(),
+            new_canonical_name: name.into(),
+            move_to_alias: true,
+            act_as: None,
+        }),
+    )
 }
 
-fn invalid(body: RequestBody, needle: &str) {
-    match NativeSpaceEdit::prepare(&caller(), body) {
+fn merge(
+    survivor: EntityId,
+    merged: EntityId,
+    confidence: f32,
+    request: u8,
+) -> ([u8; 16], RequestBody) {
+    (
+        [request; 16],
+        RequestBody::EntityMerge(EntityMergeRequest {
+            survivor: survivor.to_bytes(),
+            merged: merged.to_bytes(),
+            confidence,
+            reason: "same person".into(),
+            act_as: None,
+        }),
+    )
+}
+
+fn unmerge(merged: EntityId, request: u8) -> ([u8; 16], RequestBody) {
+    (
+        [request; 16],
+        RequestBody::EntityUnmerge(EntityUnmergeRequest {
+            merged_entity: merged.to_bytes(),
+            act_as: None,
+        }),
+    )
+}
+
+fn entity_tombstone(id: EntityId, reason: &str, request: u8) -> ([u8; 16], RequestBody) {
+    (
+        [request; 16],
+        RequestBody::EntityTombstone(EntityTombstoneRequest {
+            entity_id: id.to_bytes(),
+            reason: reason.into(),
+            act_as: None,
+        }),
+    )
+}
+
+fn supersede(
+    old: RelationId,
+    from: EntityId,
+    to: EntityId,
+    request: u8,
+) -> ([u8; 16], RequestBody) {
+    (
+        [request; 16],
+        RequestBody::RelationSupersede(RelationSupersedeRequest {
+            old_relation_id: old.to_bytes(),
+            new_relation: RelationCreateRequest {
+                relation_type: "facts:knows".into(),
+                from_entity: from.to_bytes(),
+                to_entity: to.to_bytes(),
+                properties_blob: Vec::new(),
+                evidence: EvidenceRefWire::Inline(Vec::new()),
+                extractor_id: 0,
+                confidence: 0.6,
+                valid_from_unix_nanos: 0,
+                valid_to_unix_nanos: 0,
+                session_id: 0,
+                act_as: None,
+            },
+            act_as: None,
+        }),
+    )
+}
+
+fn relation_tombstone(id: RelationId, reason: u8, request: u8) -> ([u8; 16], RequestBody) {
+    (
+        [request; 16],
+        RequestBody::RelationTombstone(RelationTombstoneRequest {
+            relation_id: id.to_bytes(),
+            reason,
+            reason_message: "no longer true".into(),
+            act_as: None,
+        }),
+    )
+}
+
+fn prepare((key, body): ([u8; 16], RequestBody)) -> Result<NativeSpaceEdit, OpError> {
+    NativeSpaceEdit::prepare(&caller().with_operation_key(key), body)
+}
+
+fn invalid(body: ([u8; 16], RequestBody), needle: &str) {
+    match prepare(body) {
         Err(OpError::InvalidRequest(reason) | OpError::InvalidField { reason, .. }) => {
             assert!(reason.contains(needle), "{reason:?} lacks {needle:?}");
         }
@@ -279,21 +306,21 @@ fn native_edit_graph_ops_are_edits_bound_by_their_digest() {
     ] {
         assert!(
             matches!(
-                NativeRoute::of(body.clone(), brain_core::SpaceId::from([7; 16])),
+                NativeRoute::of(body.1.clone(), brain_core::SpaceId::from([7; 16])),
                 NativeRoute::Owner(OwnerRequest::Edit(_))
             ),
             "{body:?}"
         );
-        let first = NativeSpaceEdit::prepare(&caller(), body.clone()).unwrap();
-        let again = NativeSpaceEdit::prepare(&caller(), body).unwrap();
+        let first = prepare(body.clone()).unwrap();
+        let again = prepare(body).unwrap();
         assert_eq!(first.digest(), again.digest());
         assert_eq!(first.request_id(), brain_core::RequestId::from([1; 16]));
     }
-    let one = NativeSpaceEdit::prepare(&caller(), entity_tombstone(a, "gone", 1)).unwrap();
-    let other = NativeSpaceEdit::prepare(&caller(), entity_tombstone(a, "moved", 1)).unwrap();
+    let one = prepare(entity_tombstone(a, "gone", 1)).unwrap();
+    let other = prepare(entity_tombstone(a, "moved", 1)).unwrap();
     assert_ne!(one.digest(), other.digest(), "the reason is content");
-    let tea = NativeSpaceEdit::prepare(&caller(), update(a, "ada", &["tea"], 1)).unwrap();
-    let coffee = NativeSpaceEdit::prepare(&caller(), update(a, "ada", &["coffee"], 1)).unwrap();
+    let tea = prepare(update(a, "ada", &["tea"], 1)).unwrap();
+    let coffee = prepare(update(a, "ada", &["coffee"], 1)).unwrap();
     assert_ne!(tea.digest(), coffee.digest(), "aliases are content");
 }
 
@@ -310,11 +337,14 @@ fn native_edit_graph_refuses_malformed_requests_as_invalid() {
         .collect();
     let nine: Vec<&str> = nine.iter().map(String::as_str).collect();
     invalid(update(a, "ada", &nine, 1), "aliases");
-    let RequestBody::EntityRename(mut trailless) = rename(a, "ada", 1) else {
+    let (trailless_key, RequestBody::EntityRename(mut trailless)) = rename(a, "ada", 1) else {
         unreachable!()
     };
     trailless.move_to_alias = false;
-    invalid(RequestBody::EntityRename(trailless), "move_to_alias");
+    invalid(
+        (trailless_key, RequestBody::EntityRename(trailless)),
+        "move_to_alias",
+    );
     invalid(merge(a, a, 0.9, 1), "itself");
     invalid(merge(a, b, 0.5, 1), "confidence");
     invalid(
@@ -325,13 +355,17 @@ fn native_edit_graph_refuses_malformed_requests_as_invalid() {
         relation_tombstone(RelationId::new(), 0, 1),
         "tombstone_reason",
     );
-    let RequestBody::RelationSupersede(mut with_properties) = supersede(RelationId::new(), a, b, 1)
+    let (with_properties_key, RequestBody::RelationSupersede(mut with_properties)) =
+        supersede(RelationId::new(), a, b, 1)
     else {
         unreachable!()
     };
     with_properties.new_relation.properties_blob = vec![1];
     invalid(
-        RequestBody::RelationSupersede(with_properties),
+        (
+            with_properties_key,
+            RequestBody::RelationSupersede(with_properties),
+        ),
         "properties",
     );
 }
@@ -429,11 +463,14 @@ fn native_edit_relation_supersede_and_tombstone() {
         generation.stage(&reversed),
         Err(OpError::InvalidRequest(reason)) if reason.contains("endpoints")
     ));
-    let RequestBody::RelationSupersede(mut other_type) = supersede(knows, ada, bob, 2) else {
+    let (other_type_key, RequestBody::RelationSupersede(mut other_type)) =
+        supersede(knows, ada, bob, 2)
+    else {
         unreachable!()
     };
     other_type.new_relation.relation_type = "facts:likes".into();
-    let other_type = generation.prepare(RequestBody::RelationSupersede(other_type));
+    let other_type =
+        generation.prepare((other_type_key, RequestBody::RelationSupersede(other_type)));
     assert!(matches!(
         generation.stage(&other_type),
         Err(OpError::InvalidRequest(reason)) if reason.contains("relation_type")

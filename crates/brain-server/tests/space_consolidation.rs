@@ -151,7 +151,6 @@ async fn recall(client: &mut Client, space: Space, cue: &str) -> Vec<MemoryResul
         include_edges: false,
         include_graph: false,
         include_text: true,
-        request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
         txn_id: None,
         act_as: space.act_as(SUBJECT),
         want: None,

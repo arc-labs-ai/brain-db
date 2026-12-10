@@ -21,7 +21,8 @@ use brain_protocol::connection::handshake::{
 };
 use brain_protocol::error::ProtocolError;
 use brain_protocol::{
-    EncodeRequest, Frame, Opcode, RecallRequest, RequestBody, ResponseBody, VERSION,
+    carries_envelope, EncodeRequest, Frame, Opcode, RecallRequest, RequestBody, RequestEnvelope,
+    ResponseBody, ResponseEnvelope, VERSION,
 };
 
 // EOS marks a complete single-frame message (high bit of the flags byte).
@@ -44,12 +45,7 @@ fn main() {
         },
         client_connection_token: None,
     };
-    send(
-        &mut stream,
-        Opcode::Hello,
-        0,
-        RequestBody::Hello(hello).encode(),
-    );
+    send(&mut stream, 0, RequestBody::Hello(hello));
     let welcome = read_response(&mut stream, &mut buf, Opcode::Welcome);
     let ResponseBody::Welcome(w) = welcome else {
         panic!("expected WELCOME, got {welcome:?}");
@@ -69,12 +65,7 @@ fn main() {
         method: AuthMethod::Token,
         credentials: AuthCredentials::Token(token.into_bytes()),
     };
-    send(
-        &mut stream,
-        Opcode::Auth,
-        0,
-        RequestBody::Auth(auth).encode(),
-    );
+    send(&mut stream, 0, RequestBody::Auth(auth));
     let auth_ok = read_response(&mut stream, &mut buf, Opcode::AuthOk);
     let ResponseBody::AuthOk(_) = auth_ok else {
         panic!("expected AUTH_OK, got {auth_ok:?}");
@@ -86,19 +77,13 @@ fn main() {
     let encode = EncodeRequest {
         text: text.into(),
         session_id: 1,
-        request_id: [0x11u8; 16],
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
     };
-    send(
-        &mut stream,
-        Opcode::EncodeReq,
-        1,
-        RequestBody::Encode(encode).encode(),
-    );
+    send(&mut stream, 1, RequestBody::Encode(encode));
     let encode_resp = read_response(&mut stream, &mut buf, Opcode::EncodeResp);
     let ResponseBody::Encode(er) = encode_resp else {
         panic!("expected ENCODE_RESP, got {encode_resp:?}");
@@ -124,19 +109,13 @@ fn main() {
         include_edges: false,
         include_graph: false,
         include_text: true,
-        request_id: Some([0x22u8; 16]),
         txn_id: None,
         act_as: None,
         want: None,
         resolved_cell: None,
         claims_cursor: Vec::new(),
     };
-    send(
-        &mut stream,
-        Opcode::RecallReq,
-        3,
-        RequestBody::Recall(recall).encode(),
-    );
+    send(&mut stream, 3, RequestBody::Recall(recall));
     let recall_resp = read_response(&mut stream, &mut buf, Opcode::RecallResp);
     let ResponseBody::Recall(rr) = recall_resp else {
         panic!("expected RECALL_RESP, got {recall_resp:?}");
@@ -155,7 +134,15 @@ fn main() {
 }
 
 /// Write one EOS-terminated frame.
-fn send(stream: &mut TcpStream, opcode: Opcode, stream_id: u32, payload: Vec<u8>) {
+fn send(stream: &mut TcpStream, stream_id: u32, body: RequestBody) {
+    let opcode = body.opcode();
+    let mut payload = Vec::new();
+    if carries_envelope(opcode) {
+        RequestEnvelope::default()
+            .encode_into(&mut payload)
+            .expect("encode request metadata");
+    }
+    body.encode_into(&mut payload);
     let frame = Frame::new(opcode.as_u16(), FLAG_EOS, stream_id, payload);
     stream.write_all(&frame.encode()).expect("write frame");
     stream.flush().expect("flush");
@@ -165,20 +152,21 @@ fn send(stream: &mut TcpStream, opcode: Opcode, stream_id: u32, payload: Vec<u8>
 /// server ERROR frame as a panic.
 fn read_response(stream: &mut TcpStream, buf: &mut Vec<u8>, expected: Opcode) -> ResponseBody {
     let frame = read_frame(stream, buf);
-    // The header stores the opcode as raw big-endian bytes.
-    let opcode = u16::from_be_bytes(frame.header.opcode);
-    if opcode == Opcode::Error.as_u16() {
-        let err = ResponseBody::decode(Opcode::Error, &frame.payload);
-        panic!("server returned ERROR frame: {err:?}");
-    }
-    if opcode != expected.as_u16() {
-        panic!(
-            "expected opcode {:#06x}, got {:#06x}",
-            expected.as_u16(),
-            opcode
+    let opcode = Opcode::from_u16(frame.header.opcode_u16()).expect("response opcode");
+    let body = if frame.header.stream_id_u32() != 0 && carries_envelope(opcode) {
+        let (envelope, body) =
+            ResponseEnvelope::decode_prefix(&frame.payload).expect("decode response metadata");
+        eprintln!(
+            "wire_smoke: server_request_id={}",
+            envelope.server_request_id
         );
-    }
-    ResponseBody::decode(expected, &frame.payload).expect("decode response body")
+        body
+    } else {
+        &frame.payload
+    };
+    let response = ResponseBody::decode(opcode, body).expect("decode response body");
+    assert_eq!(opcode, expected, "unexpected response: {response:?}");
+    response
 }
 
 /// Block until a complete frame is buffered, returning it and consuming its

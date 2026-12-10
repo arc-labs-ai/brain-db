@@ -15,3 +15,6 @@ mod dispatch;
 pub mod routing;
 #[cfg(target_os = "linux")]
 pub mod subscribe;
+
+#[cfg(target_os = "linux")]
+pub use dispatch::receipt_outcome;

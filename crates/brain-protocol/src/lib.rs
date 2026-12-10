@@ -36,6 +36,7 @@ pub mod connection;
 pub mod envelope;
 pub mod error;
 pub mod ops;
+pub mod receipt;
 pub mod schema;
 pub mod shared;
 
@@ -48,6 +49,9 @@ pub use codec::opcode::Opcode;
 pub use envelope::error::{ErrorDetails, ErrorResponse};
 pub use envelope::request::{act_as_of, RequestBody, WireMemoryId, WireSessionId, WireUuid};
 pub use envelope::response::ResponseBody;
+pub use envelope::{
+    carries_envelope, RequestEnvelope, ResponseEnvelope, ServerRequestId, TraceContext,
+};
 
 // -- Error taxonomy --
 pub use error::{ErrorCategory, ErrorCode, ProtocolError};
@@ -77,9 +81,11 @@ pub use ops::llm_credential::*;
 pub use ops::memory::*;
 pub use ops::procedural::*;
 pub use ops::query::*;
+pub use ops::receipt_lookup::*;
 pub use ops::relation::*;
 pub use ops::session::*;
 pub use ops::space::*;
+pub use ops::space_state::*;
 pub use ops::statement::*;
 pub use ops::subscribe::*;
 pub use ops::txn::*;

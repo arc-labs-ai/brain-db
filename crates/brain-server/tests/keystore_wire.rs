@@ -118,20 +118,16 @@ async fn round_trip(
     req: RequestBody,
 ) -> (u16, ResponseBody) {
     let opcode = req.opcode().as_u16();
-    let payload = req.encode();
+    let payload = support_harness::operation_payload(&req, None);
     send_frame(client, Frame::new(opcode, FLAG_EOS, stream_id, payload)).await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode resp");
     (resp_opcode, body)
-}
-
-fn rid() -> [u8; 16] {
-    *uuid::Uuid::now_v7().as_bytes()
 }
 
 /// Register the default caller's namespace on the shard before it boots.
@@ -181,7 +177,6 @@ async fn a_deployment_on_real_key_material_seals_and_reads_an_entity_name() {
         1,
         RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
-            request_id: rid(),
             act_as: None,
         }),
     )
@@ -202,7 +197,6 @@ async fn a_deployment_on_real_key_material_seals_and_reads_an_entity_name() {
             aliases: vec![],
             attributes_blob: Vec::new(),
             session_id: 0,
-            request_id: rid(),
             act_as: None,
         }),
     )
@@ -237,7 +231,6 @@ async fn a_deployment_on_real_key_material_seals_and_reads_an_entity_name() {
         RequestBody::Encode(EncodeRequest {
             text: "Priya works with the platform team".into(),
             session_id: 0,
-            request_id: rid(),
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: None,

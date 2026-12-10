@@ -507,7 +507,6 @@ fn forget_stamps_tombstoned_at_unix_nanos() {
         let encode = EncodeRequest {
             text: "doomed".into(),
             session_id: 1,
-            request_id: [1; 16],
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: None,
@@ -517,7 +516,7 @@ fn forget_stamps_tombstoned_at_unix_nanos() {
         let memory_id = match single_body(
             dispatch(
                 RequestBody::Encode(encode),
-                brain_ops::RequestCaller::for_tests(),
+                brain_ops::RequestCaller::for_tests().with_operation_key([1; 16]),
                 &fix.ctx,
             )
             .await
@@ -529,13 +528,12 @@ fn forget_stamps_tombstoned_at_unix_nanos() {
         let forget = ForgetRequest {
             memory_id,
             mode: ForgetMode::Soft,
-            request_id: [2; 16],
             txn_id: None,
             act_as: None,
         };
         let _ = dispatch(
             RequestBody::Forget(forget),
-            brain_ops::RequestCaller::for_tests(),
+            brain_ops::RequestCaller::for_tests().with_operation_key([2; 16]),
             &fix.ctx,
         )
         .await
@@ -556,7 +554,6 @@ fn forget_replay_does_not_overwrite_stamp() {
         let encode = EncodeRequest {
             text: "doomed-twice".into(),
             session_id: 1,
-            request_id: [10; 16],
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: None,
@@ -566,7 +563,7 @@ fn forget_replay_does_not_overwrite_stamp() {
         let memory_id = match single_body(
             dispatch(
                 RequestBody::Encode(encode),
-                brain_ops::RequestCaller::for_tests(),
+                brain_ops::RequestCaller::for_tests().with_operation_key([10; 16]),
                 &fix.ctx,
             )
             .await
@@ -582,11 +579,10 @@ fn forget_replay_does_not_overwrite_stamp() {
                 RequestBody::Forget(ForgetRequest {
                     memory_id,
                     mode: ForgetMode::Soft,
-                    request_id: rid,
                     txn_id: None,
                     act_as: None,
                 }),
-                brain_ops::RequestCaller::for_tests(),
+                brain_ops::RequestCaller::for_tests().with_operation_key(rid),
                 &fix.ctx,
             )
             .await

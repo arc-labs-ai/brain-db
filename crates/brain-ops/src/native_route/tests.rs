@@ -19,7 +19,6 @@ fn plan() -> RequestBody {
         },
         strategy_hint: None,
         session_filter: None,
-        request_id: None,
         txn_id: None,
         trace: false,
         act_as: None,
@@ -34,7 +33,6 @@ fn reason() -> RequestBody {
         session_filter: None,
         max_inferences: 4,
         budget_wall_time_ms: 100,
-        request_id: None,
         txn_id: None,
         trace: false,
         act_as: None,
@@ -57,7 +55,6 @@ fn query_trace() -> RequestBody {
             limit: 10,
             retrievers: RetrieverSelectionWire::Auto,
             fusion_config: None,
-            request_id: [1; 16],
         },
         act_as: None,
     })
@@ -69,7 +66,6 @@ fn resolve(allow_create: bool) -> RequestBody {
         resolution_context: String::new(),
         entity_type_hint: 0,
         allow_create,
-        request_id: [4; 16],
         act_as: None,
     })
 }
@@ -87,7 +83,6 @@ fn exact_space_refusals() -> Vec<(RequestBody, &'static str, ExactSpaceRefusalRe
             RequestBody::SessionCreate(SessionCreateRequest {
                 session_id: 9,
                 title: None,
-                request_id: [5; 16],
                 act_as: None,
             }),
             "SESSION_CREATE",
@@ -101,7 +96,6 @@ fn exact_space_refusals() -> Vec<(RequestBody, &'static str, ExactSpaceRefusalRe
         (
             RequestBody::AdminApproveMerge(AdminApproveMergeRequest {
                 proposal_id: [6; 16],
-                request_id: [7; 16],
             }),
             "ADMIN_APPROVE_MERGE",
             Reason::NoGenerationRecord,
@@ -109,7 +103,6 @@ fn exact_space_refusals() -> Vec<(RequestBody, &'static str, ExactSpaceRefusalRe
         (
             RequestBody::AdminRejectMerge(AdminRejectMergeRequest {
                 proposal_id: [6; 16],
-                request_id: [8; 16],
             }),
             "ADMIN_REJECT_MERGE",
             Reason::NoGenerationRecord,
@@ -130,7 +123,6 @@ fn exact_space_refusals() -> Vec<(RequestBody, &'static str, ExactSpaceRefusalRe
                 kind: MemoryKindWire::Episodic,
                 salience_hint: 0.0,
                 edges: Vec::new(),
-                request_id: [9; 16],
                 txn_id: None,
                 deduplicate: false,
                 act_as: None,
@@ -330,7 +322,6 @@ fn corpus_requests() -> Vec<RequestBody> {
         })
         .chain([RequestBody::MemoryFeedback(
             MemoryFeedbackRequest::new(
-                [1; 16],
                 None,
                 vec![MemoryFeedbackItem {
                     memory_id: 1,

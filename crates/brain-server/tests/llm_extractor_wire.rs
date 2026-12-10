@@ -105,13 +105,13 @@ async fn round_trip(
     req: RequestBody,
 ) -> (u16, ResponseBody) {
     let opcode = req.opcode().as_u16();
-    let payload = req.encode();
+    let payload = support_harness::operation_payload(&req, None);
     send_frame(client, Frame::new(opcode, FLAG_EOS, stream_id, payload)).await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode resp");
     (resp_opcode, body)
@@ -122,7 +122,6 @@ fn upload_request(source: &str, scope: brain_protocol::SchemaScope) -> RequestBo
         schema_document: source.into(),
         dry_run: false,
         allow_breaking: false,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: None,
         scope,
     })
@@ -153,7 +152,6 @@ async fn a_space_schema_refuses_an_llm_extractor() {
     complete_handshake(&mut client, &server.token).await;
     let create = RequestBody::SpaceCreate(SpaceCreateRequest {
         metadata: None,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: None,
     });
     let (opcode, body) = round_trip(&mut client, 1, create).await;

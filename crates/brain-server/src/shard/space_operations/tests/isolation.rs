@@ -189,7 +189,6 @@ pub fn recall_request(txn_id: Option<[u8; 16]>) -> RecallRequest {
         include_edges: false,
         include_graph: false,
         include_text: false,
-        request_id: Some([0x51; 16]),
         txn_id,
         trace: false,
         act_as: None,
@@ -401,13 +400,12 @@ fn writes_of_one_space_apply_in_admission_order() {
         let answered = Rc::new(RefCell::new(Vec::new()));
         let mut links = Vec::new();
         for (index, kind) in KINDS.into_iter().enumerate() {
-            let caller = full_caller(a);
+            let caller = full_caller(a).with_operation_key([0x30 + index as u8; 16]);
             let body = RequestBody::Link(LinkRequest {
                 source: fixture.memory(1).raw(),
                 target: fixture.memory(2).raw(),
                 kind,
                 weight: 0.5,
-                request_id: [0x30 + index as u8; 16],
                 txn_id: None,
                 act_as: None,
             });
@@ -720,7 +718,6 @@ fn plain_reads_count_one_acquisition_each_explain() {
                         limit: 10,
                         retrievers: RetrieverSelectionWire::Auto,
                         fusion_config: None,
-                        request_id: [0x52; 16],
                     },
                     act_as: None,
                 },

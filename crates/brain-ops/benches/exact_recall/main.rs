@@ -125,7 +125,6 @@ mod linux {
             include_edges: false,
             include_graph: false,
             include_text: true,
-            request_id: None,
             txn_id: None,
             trace,
             act_as: None,

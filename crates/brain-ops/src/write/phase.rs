@@ -698,6 +698,94 @@ pub enum PhaseAck {
     },
 }
 
+/// Metric phase labels for the unified writer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WritePhase {
+    UpsertMemory,
+    UpsertEntity,
+    UpsertStatement,
+    UpsertRelation,
+    UpsertSchema,
+    Link,
+    Unlink,
+    Tombstone,
+    Supersede,
+    ResolveConflict,
+    VoidStatement,
+    RetierStatement,
+    UpdateKind,
+    UpdateSession,
+    UpdateEntity,
+    RenameEntity,
+    UnmergeEntities,
+    MergeEntities,
+    ApproveMerge,
+    RejectMerge,
+    SpaceCreate,
+    SpaceDelete,
+    SessionCreate,
+    SessionDelete,
+}
+
+impl WritePhase {
+    pub const ALL: [Self; 24] = [
+        Self::UpsertMemory,
+        Self::UpsertEntity,
+        Self::UpsertStatement,
+        Self::UpsertRelation,
+        Self::UpsertSchema,
+        Self::Link,
+        Self::Unlink,
+        Self::Tombstone,
+        Self::Supersede,
+        Self::ResolveConflict,
+        Self::VoidStatement,
+        Self::RetierStatement,
+        Self::UpdateKind,
+        Self::UpdateSession,
+        Self::UpdateEntity,
+        Self::RenameEntity,
+        Self::UnmergeEntities,
+        Self::MergeEntities,
+        Self::ApproveMerge,
+        Self::RejectMerge,
+        Self::SpaceCreate,
+        Self::SpaceDelete,
+        Self::SessionCreate,
+        Self::SessionDelete,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::UpsertMemory => "upsert_memory",
+            Self::UpsertEntity => "upsert_entity",
+            Self::UpsertStatement => "upsert_statement",
+            Self::UpsertRelation => "upsert_relation",
+            Self::UpsertSchema => "upsert_schema",
+            Self::Link => "link",
+            Self::Unlink => "unlink",
+            Self::Tombstone => "tombstone",
+            Self::Supersede => "supersede",
+            Self::ResolveConflict => "resolve_conflict",
+            Self::VoidStatement => "void_statement",
+            Self::RetierStatement => "retier_statement",
+            Self::UpdateKind => "update_kind",
+            Self::UpdateSession => "update_session",
+            Self::UpdateEntity => "update_entity",
+            Self::RenameEntity => "rename_entity",
+            Self::UnmergeEntities => "unmerge_entities",
+            Self::MergeEntities => "merge_entities",
+            Self::ApproveMerge => "approve_merge",
+            Self::RejectMerge => "reject_merge",
+            Self::SpaceCreate => "space_create",
+            Self::SpaceDelete => "space_delete",
+            Self::SessionCreate => "session_create",
+            Self::SessionDelete => "session_delete",
+        }
+    }
+}
+
 impl Phase {
     /// Lightweight tag, used for metric labels and tracing.
     /// Whether applying this phase needs the space's entity key source.
@@ -742,31 +830,36 @@ impl Phase {
 
     #[must_use]
     pub fn tag(&self) -> &'static str {
+        self.write_phase().label()
+    }
+
+    #[must_use]
+    pub fn write_phase(&self) -> WritePhase {
         match self {
-            Self::UpsertMemory { .. } => "upsert_memory",
-            Self::UpsertEntity { .. } => "upsert_entity",
-            Self::UpsertStatement { .. } => "upsert_statement",
-            Self::UpsertRelation { .. } => "upsert_relation",
-            Self::UpsertSchema { .. } => "upsert_schema",
-            Self::Link { .. } => "link",
-            Self::Unlink { .. } => "unlink",
-            Self::Tombstone { .. } => "tombstone",
-            Self::Supersede { .. } => "supersede",
-            Self::ResolveConflict { .. } => "resolve_conflict",
-            Self::VoidStatement { .. } => "void_statement",
-            Self::RetierStatement { .. } => "retier_statement",
-            Self::UpdateKind { .. } => "update_kind",
-            Self::UpdateSession { .. } => "update_session",
-            Self::UpdateEntity { .. } => "update_entity",
-            Self::RenameEntity { .. } => "rename_entity",
-            Self::UnmergeEntities { .. } => "unmerge_entities",
-            Self::MergeEntities { .. } => "merge_entities",
-            Self::ApproveMerge { .. } => "approve_merge",
-            Self::RejectMerge { .. } => "reject_merge",
-            Self::SpaceCreate { .. } => "space_create",
-            Self::SpaceDelete { .. } => "space_delete",
-            Self::SessionCreate { .. } => "session_create",
-            Self::SessionDelete { .. } => "session_delete",
+            Self::UpsertMemory { .. } => WritePhase::UpsertMemory,
+            Self::UpsertEntity { .. } => WritePhase::UpsertEntity,
+            Self::UpsertStatement { .. } => WritePhase::UpsertStatement,
+            Self::UpsertRelation { .. } => WritePhase::UpsertRelation,
+            Self::UpsertSchema { .. } => WritePhase::UpsertSchema,
+            Self::Link { .. } => WritePhase::Link,
+            Self::Unlink { .. } => WritePhase::Unlink,
+            Self::Tombstone { .. } => WritePhase::Tombstone,
+            Self::Supersede { .. } => WritePhase::Supersede,
+            Self::ResolveConflict { .. } => WritePhase::ResolveConflict,
+            Self::VoidStatement { .. } => WritePhase::VoidStatement,
+            Self::RetierStatement { .. } => WritePhase::RetierStatement,
+            Self::UpdateKind { .. } => WritePhase::UpdateKind,
+            Self::UpdateSession { .. } => WritePhase::UpdateSession,
+            Self::UpdateEntity { .. } => WritePhase::UpdateEntity,
+            Self::RenameEntity { .. } => WritePhase::RenameEntity,
+            Self::UnmergeEntities { .. } => WritePhase::UnmergeEntities,
+            Self::MergeEntities { .. } => WritePhase::MergeEntities,
+            Self::ApproveMerge { .. } => WritePhase::ApproveMerge,
+            Self::RejectMerge { .. } => WritePhase::RejectMerge,
+            Self::SpaceCreate { .. } => WritePhase::SpaceCreate,
+            Self::SpaceDelete { .. } => WritePhase::SpaceDelete,
+            Self::SessionCreate { .. } => WritePhase::SessionCreate,
+            Self::SessionDelete { .. } => WritePhase::SessionDelete,
         }
     }
 

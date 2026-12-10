@@ -22,10 +22,10 @@ use std::path::Path;
 /// here.
 const MANDATORY_KEYS: &[(&str, &[&str])] = &[
     ("ActAs", &["namespace", "space"]),
-    ("AdminApproveMergeRequest", &["proposal_id", "request_id"]),
+    ("AdminApproveMergeRequest", &["proposal_id"]),
     ("AdminListMergeProposalsRequest", &["limit"]),
     ("AdminListPendingContradictionsRequest", &["limit"]),
-    ("AdminRejectMergeRequest", &["proposal_id", "request_id"]),
+    ("AdminRejectMergeRequest", &["proposal_id"]),
     ("AuthPayload", &["method", "credentials"]),
     ("ByeRequest", &["reason"]),
     ("CancelStreamRequest", &["target_stream_id", "reason"]),
@@ -36,13 +36,7 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
     ("EdgeRequest", &["target", "kind", "weight"]),
     (
         "EncodeRequest",
-        &[
-            "text",
-            "session_id",
-            "request_id",
-            "txn_id",
-            "occurred_at_unix_nanos",
-        ],
+        &["text", "session_id", "txn_id", "occurred_at_unix_nanos"],
     ),
     (
         "EncodeVectorDirectRequest",
@@ -53,7 +47,6 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
             "kind",
             "salience_hint",
             "edges",
-            "request_id",
             "txn_id",
             "deduplicate",
         ],
@@ -65,7 +58,6 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
             "canonical_name",
             "aliases",
             "attributes_blob",
-            "request_id",
         ],
     ),
     ("EntityGetRequest", &["entity_id"]),
@@ -83,16 +75,11 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
     ),
     (
         "EntityMergeRequest",
-        &["survivor", "merged", "confidence", "reason", "request_id"],
+        &["survivor", "merged", "confidence", "reason"],
     ),
     (
         "EntityRenameRequest",
-        &[
-            "entity_id",
-            "new_canonical_name",
-            "move_to_alias",
-            "request_id",
-        ],
+        &["entity_id", "new_canonical_name", "move_to_alias"],
     ),
     (
         "EntityResolveRequest",
@@ -101,31 +88,18 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
             "resolution_context",
             "entity_type_hint",
             "allow_create",
-            "request_id",
         ],
     ),
-    (
-        "EntityTombstoneRequest",
-        &["entity_id", "reason", "request_id"],
-    ),
+    ("EntityTombstoneRequest", &["entity_id", "reason"]),
     ("EntityTypeListRequest", &[]),
-    ("EntityUnmergeRequest", &["merged_entity", "request_id"]),
+    ("EntityUnmergeRequest", &["merged_entity"]),
     (
         "EntityUpdateRequest",
-        &[
-            "entity_id",
-            "canonical_name",
-            "aliases",
-            "attributes_blob",
-            "request_id",
-        ],
+        &["entity_id", "canonical_name", "aliases", "attributes_blob"],
     ),
     ("ExtractBackfillRequest", &["selector"]),
     ("ExtractorListRequest", &[]),
-    (
-        "ForgetRequest",
-        &["memory_id", "mode", "request_id", "txn_id"],
-    ),
+    ("ForgetRequest", &["memory_id", "mode", "txn_id"]),
     (
         "FusionConfigWire",
         &["k", "semantic_weight", "lexical_weight", "graph_weight"],
@@ -157,28 +131,18 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
     ),
     (
         "LinkRequest",
-        &["source", "target", "kind", "weight", "request_id", "txn_id"],
+        &["source", "target", "kind", "weight", "txn_id"],
     ),
-    ("EmbedCredentialDeleteRequest", &["request_id"]),
+    ("EmbedCredentialDeleteRequest", &[]),
     ("EmbedCredentialGetRequest", &[]),
-    (
-        "EmbedCredentialPutRequest",
-        &["provider", "api_key", "request_id"],
-    ),
-    ("LlmCredentialDeleteRequest", &["request_id"]),
+    ("EmbedCredentialPutRequest", &["provider", "api_key"]),
+    ("LlmCredentialDeleteRequest", &[]),
     ("LlmCredentialGetRequest", &[]),
     (
         "LlmCredentialPutRequest",
-        &[
-            "kind",
-            "provider",
-            "base_url",
-            "model",
-            "api_key",
-            "request_id",
-        ],
+        &["kind", "provider", "base_url", "model", "api_key"],
     ),
-    ("LlmCredentialVerifyRequest", &["request_id"]),
+    ("LlmCredentialVerifyRequest", &[]),
     (
         "MaterializeProceduralRequest",
         &[
@@ -187,7 +151,6 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
             "top_k",
             "min_confidence",
             "categories",
-            "request_id",
         ],
     ),
     ("MemoryInspectRequest", &["memory_id"]),
@@ -222,7 +185,6 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
             "budget",
             "strategy_hint",
             "session_filter",
-            "request_id",
             "txn_id",
         ],
     ),
@@ -243,7 +205,6 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
             "limit",
             "retrievers",
             "fusion_config",
-            "request_id",
         ],
     ),
     ("QueryTraceRequest", &["query"]),
@@ -256,7 +217,6 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
             "session_filter",
             "max_inferences",
             "budget_wall_time_ms",
-            "request_id",
             "txn_id",
         ],
     ),
@@ -275,7 +235,6 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
             "include_edges",
             "include_graph",
             "include_text",
-            "request_id",
             "txn_id",
         ],
     ),
@@ -291,7 +250,6 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
             "confidence",
             "valid_from_unix_nanos",
             "valid_to_unix_nanos",
-            "request_id",
         ],
     ),
     (
@@ -326,11 +284,11 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
     ),
     (
         "RelationSupersedeRequest",
-        &["old_relation_id", "new_relation", "request_id"],
+        &["old_relation_id", "new_relation"],
     ),
     (
         "RelationTombstoneRequest",
-        &["relation_id", "reason", "reason_message", "request_id"],
+        &["relation_id", "reason", "reason_message"],
     ),
     (
         "RelationTraverseRequest",
@@ -342,7 +300,6 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
             "max_nodes",
             "time_at_unix_nanos",
             "include_superseded",
-            "request_id",
         ],
     ),
     // Both halves are mandatory *inside* the struct, which is the argument
@@ -353,43 +310,25 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
     ("ResolvedCell", &["subject", "predicate"]),
     (
         "SchemaDropRequest",
-        &[
-            "namespace",
-            "target_kind",
-            "target_name",
-            "force",
-            "request_id",
-            "scope",
-        ],
+        &["namespace", "target_kind", "target_name", "force", "scope"],
     ),
     ("SchemaGetRequest", &["namespace", "version"]),
     ("SchemaListRequest", &["namespace", "limit", "cursor"]),
     (
         "SchemaReplaceRequest",
-        &[
-            "schema_document",
-            "force_drop_existing",
-            "request_id",
-            "scope",
-        ],
+        &["schema_document", "force_drop_existing", "scope"],
     ),
     (
         "SchemaUploadRequest",
-        &[
-            "schema_document",
-            "dry_run",
-            "allow_breaking",
-            "request_id",
-            "scope",
-        ],
+        &["schema_document", "dry_run", "allow_breaking", "scope"],
     ),
     ("SchemaValidateRequest", &["schema_document", "scope"]),
-    ("SessionCreateRequest", &["session_id", "request_id"]),
-    ("SessionDeleteRequest", &["session_id", "request_id"]),
+    ("SessionCreateRequest", &["session_id"]),
+    ("SessionDeleteRequest", &["session_id"]),
     ("SessionListRequest", &["limit"]),
     ("SimilarityFilter", &["reference_memory_id", "threshold"]),
-    ("SpaceCreateRequest", &["request_id"]),
-    ("SpaceDeleteRequest", &["request_id"]),
+    ("SpaceCreateRequest", &[]),
+    ("SpaceDeleteRequest", &[]),
     ("SpaceListRequest", &["limit"]),
     (
         "StatementCreateRequest",
@@ -405,7 +344,6 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
             "valid_to_unix_nanos",
             "event_at_unix_nanos",
             "schema_version",
-            "request_id",
         ],
     ),
     (
@@ -433,28 +371,25 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
     ),
     (
         "StatementResolveConflictRequest",
-        &["survivor_statement_id", "reason_message", "request_id"],
+        &["survivor_statement_id", "reason_message"],
     ),
     (
         "StatementRetierRequest",
-        &["statement_id", "new_tier", "reason_message", "request_id"],
+        &["statement_id", "new_tier", "reason_message"],
     ),
     (
         "StatementRetractRequest",
-        &["statement_id", "reason", "reason_message", "request_id"],
+        &["statement_id", "reason", "reason_message"],
     ),
     (
         "StatementSupersedeRequest",
-        &["old_statement_id", "new_statement", "request_id"],
+        &["old_statement_id", "new_statement"],
     ),
     (
         "StatementTombstoneRequest",
-        &["statement_id", "reason", "reason_message", "request_id"],
+        &["statement_id", "reason", "reason_message"],
     ),
-    (
-        "StatementVoidRequest",
-        &["statement_id", "reason_message", "request_id"],
-    ),
+    ("StatementVoidRequest", &["statement_id", "reason_message"]),
     (
         "SubscribeRequest",
         &["filter", "include_history", "from_lsn", "max_inflight"],
@@ -473,10 +408,7 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
     ("TxnAbortRequest", &["txn_id"]),
     ("TxnBeginRequest", &["txn_id", "timeout_seconds"]),
     ("TxnCommitRequest", &["txn_id"]),
-    (
-        "UnlinkRequest",
-        &["source", "target", "kind", "request_id", "txn_id"],
-    ),
+    ("UnlinkRequest", &["source", "target", "kind", "txn_id"]),
     ("UnsubscribeRequest", &["target_stream_id"]),
 ];
 

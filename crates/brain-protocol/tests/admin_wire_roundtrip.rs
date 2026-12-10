@@ -15,7 +15,6 @@ fn surviving_admin_wire_ops_round_trip() {
         (
             RequestBody::AdminApproveMerge(AdminApproveMergeRequest {
                 proposal_id: [1; 16],
-                request_id: [2; 16],
             }),
             ResponseBody::AdminApproveMerge(AdminApproveMergeResponse {
                 proposal_id: [1; 16],
@@ -27,7 +26,6 @@ fn surviving_admin_wire_ops_round_trip() {
         (
             RequestBody::AdminRejectMerge(AdminRejectMergeRequest {
                 proposal_id: [4; 16],
-                request_id: [5; 16],
             }),
             ResponseBody::AdminRejectMerge(AdminRejectMergeResponse {
                 proposal_id: [4; 16],

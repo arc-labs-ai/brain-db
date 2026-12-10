@@ -98,11 +98,11 @@ impl NativeSingleOperation {
     pub fn prepare(caller: &RequestCaller, body: RequestBody) -> Result<Self, OpError> {
         authorize_native_request(caller, &body)?;
         let space = caller.space_id;
+        let request_id = caller.operation_key()?;
         let (request, request_id, request_hash) = match body {
             RequestBody::Forget(ForgetRequest {
                 memory_id,
                 mode,
-                request_id,
                 txn_id: None,
                 ..
             }) => {
@@ -121,7 +121,6 @@ impl NativeSingleOperation {
                     source,
                     target,
                     kind,
-                    request_id,
                     ..
                 } = request;
                 let (source, target, kind) = (
@@ -151,7 +150,6 @@ impl NativeSingleOperation {
                     source,
                     target,
                     kind,
-                    request_id,
                     ..
                 } = request;
                 let (source, target, kind) = (

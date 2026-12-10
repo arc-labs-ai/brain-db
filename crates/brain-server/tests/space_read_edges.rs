@@ -174,14 +174,19 @@ impl Conn {
         let opcode = req.opcode().as_u16();
         send_frame(
             &mut self.stream,
-            Frame::new(opcode, FLAG_EOS, stream_id, req.encode()),
+            Frame::new(
+                opcode,
+                FLAG_EOS,
+                stream_id,
+                support_harness::operation_payload(&req, None),
+            ),
         )
         .await;
         let resp = read_one_frame(&mut self.stream).await;
         let resp_opcode = resp.header.opcode_u16();
         let body = ResponseBody::decode(
             Opcode::from_u16(resp_opcode).expect("known opcode"),
-            &resp.payload,
+            support_harness::operation_response(&resp.payload),
         )
         .expect("decode resp");
         if let ResponseBody::Error(error) = &body {
@@ -204,7 +209,6 @@ impl Conn {
     async fn create_space(&mut self, space: &str) {
         let request = RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: act_as(space),
         });
         match self.call(request).await {
@@ -251,7 +255,6 @@ impl Conn {
             .call(RequestBody::Forget(ForgetRequest {
                 memory_id,
                 mode: ForgetMode::Soft,
-                request_id: *uuid::Uuid::now_v7().as_bytes(),
                 txn_id: None,
                 act_as: act_as(space),
             }))
@@ -268,7 +271,6 @@ impl Conn {
             aliases: Vec::new(),
             attributes_blob: Vec::new(),
             session_id: 0,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: None,
         });
         let mut owner = Self::space_bound(server, space).await;
@@ -307,7 +309,6 @@ impl Conn {
             event_at_unix_nanos: 0,
             schema_version: 0,
             session_id: 0,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: None,
         };
         let mut owner = Self::space_bound(server, space).await;
@@ -340,7 +341,6 @@ fn encode_request(act_as: Option<ActAs>, text: &str) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
         text: text.into(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as,

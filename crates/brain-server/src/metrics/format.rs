@@ -15,11 +15,9 @@ use std::time::Instant;
 
 use tracing::warn;
 
-use super::exposition::{
-    emit_counter_labeled, emit_gauge_labeled, emit_header, emit_histogram, emit_info, emit_scalar,
-};
+use super::exposition::{emit_header, emit_histogram, emit_info, emit_scalar};
 use super::process::ProcessSnapshot;
-use super::request::{RequestMetrics, OP_LABELS, STATUS_LABELS};
+use super::request::RequestMetrics;
 use crate::config::Config;
 use crate::connection::ConnectionMetrics;
 use crate::shard::{RegistrySample, ShardHandle};
@@ -42,6 +40,7 @@ pub struct Snapshot<'a> {
     pub shards: &'a [ShardHandle],
     pub connections: &'a ConnectionMetrics,
     pub request_metrics: &'a RequestMetrics,
+    pub telemetry_switches: &'a brain_telemetry::TelemetrySwitches,
     /// Read-only borrow of the loaded config, surfaces as
     /// `brain_config_info` labels.
     pub config: &'a Config,
@@ -66,7 +65,26 @@ pub async fn format(snap: &Snapshot<'_>) -> String {
     emit_storage_gauges(&mut s, snap.shards).await;
     emit_extraction_queue_gauges(&mut s, snap.shards).await;
     emit_space_registry_metrics(&mut s, snap.shards).await;
-    emit_request_metrics(&mut s, snap.request_metrics);
+    #[cfg(feature = "telemetry")]
+    {
+        emit_header(
+            &mut s,
+            "brain_telemetry_enabled",
+            "Runtime telemetry switches.",
+            "gauge",
+        );
+        for (name, enabled) in [
+            ("counters", snap.telemetry_switches.counters_enabled()),
+            ("tracing", snap.telemetry_switches.tracing_enabled()),
+        ] {
+            let _result = writeln!(
+                s,
+                "brain_telemetry_enabled{{switch=\"{name}\"}} {}",
+                u8::from(enabled)
+            );
+        }
+        emit_shard_telemetry(&mut s, snap.shards, snap.request_metrics).await;
+    }
     emit_auto_edge_metrics(&mut s, snap.shards);
     emit_extractor_metrics(&mut s, snap.shards);
     emit_temporal_edge_metrics(&mut s, snap.shards);
@@ -79,7 +97,6 @@ pub async fn format(snap: &Snapshot<'_>) -> String {
     emit_query_metrics(&mut s, snap.shards);
     emit_read_degrade_metrics(&mut s);
     emit_writer_metrics(&mut s, snap.shards);
-    emit_write_stage_metrics(&mut s, snap.shards);
     emit_tracing_metrics(&mut s);
 
     s
@@ -1664,34 +1681,6 @@ fn emit_writer_metrics(out: &mut String, shards: &[ShardHandle]) {
     }
 }
 
-/// Per-shard ack-path stage latency, labeled by
-/// `stage = wal_append | redb_commit | hnsw_insert | tantivy_index`.
-/// This is the family that attributes synchronous write latency to a
-/// stage; the end-to-end `brain_request_duration_ms` only says a write
-/// was slow, not where. Every stage is emitted on every scrape even at
-/// zero observations, so a stage that stops running is visible as a
-/// flat count rather than as a vanished series.
-fn emit_write_stage_metrics(out: &mut String, shards: &[ShardHandle]) {
-    emit_header(
-        out,
-        "brain_writer_stage_duration_ms",
-        "Per-stage wall-clock latency of the synchronous write (ack) path, in milliseconds.",
-        "histogram",
-    );
-    for shard in shards {
-        let snap = shard.writer_metrics().snapshot();
-        for (idx, stage) in brain_ops::WRITE_STAGE_LABELS.iter().enumerate() {
-            let inner = format!("shard=\"{}\",stage=\"{stage}\"", shard.shard_id());
-            emit_worker_histogram(
-                out,
-                "brain_writer_stage_duration_ms",
-                &inner,
-                &snap.stages.latency_ms[idx],
-            );
-        }
-    }
-}
-
 /// Per-shard end-to-end RECALL (query) metric family. `outcome_total`
 /// is labeled by `outcome = single | many | none` (a bounded enum).
 /// Same dispatch shape as [`emit_statement_embed_metrics`].
@@ -2116,47 +2105,245 @@ fn escape_label(value: &str) -> String {
     s
 }
 
-/// Per-op request counters / in-flight gauge / duration
-/// histogram. Cross-references `crate::metrics::request`.
-fn emit_request_metrics(out: &mut String, m: &RequestMetrics) {
+#[cfg(feature = "telemetry")]
+async fn emit_shard_telemetry(
+    out: &mut String,
+    shards: &[ShardHandle],
+    request_metrics: &RequestMetrics,
+) {
+    use brain_protocol::receipt::Stage;
+    use brain_telemetry::RecorderSnapshot;
+
     emit_header(
         out,
-        "brain_request_total",
-        "Total requests by operation and terminal status.",
+        "brain_requests_total",
+        "Completed shard operations.",
         "counter",
     );
-    for (op_idx, op) in OP_LABELS.iter().enumerate() {
-        for (status_idx, status) in STATUS_LABELS.iter().enumerate() {
-            let labels = format!("{{op=\"{op}\",status=\"{status}\"}}");
-            emit_counter_labeled(
-                out,
-                "brain_request_total",
-                &labels,
-                m.total(op_idx, status_idx),
-            );
-        }
-    }
-
     emit_header(
         out,
-        "brain_request_active",
-        "Requests currently in flight by operation.",
-        "gauge",
-    );
-    for (op_idx, op) in OP_LABELS.iter().enumerate() {
-        let labels = format!("{{op=\"{op}\"}}");
-        emit_gauge_labeled(out, "brain_request_active", &labels, m.active_gauge(op_idx));
-    }
-
-    emit_header(
-        out,
-        "brain_request_duration_ms",
-        "Request duration histogram (milliseconds) by operation.",
+        "brain_operation_duration_seconds",
+        "End-to-end shard operation duration.",
         "histogram",
     );
-    for (op_idx, op) in OP_LABELS.iter().enumerate() {
-        let inner = format!("op=\"{op}\"");
-        emit_histogram(out, "brain_request_duration_ms", &inner, m.duration(op_idx));
+    emit_header(
+        out,
+        "brain_stage_duration_seconds",
+        "Operation stage duration.",
+        "histogram",
+    );
+    emit_header(
+        out,
+        "brain_trace_context_malformed_total",
+        "Malformed incoming trace context.",
+        "counter",
+    );
+    let _result = writeln!(
+        out,
+        "brain_trace_context_malformed_total {}",
+        request_metrics.malformed_trace_contexts()
+    );
+    for (opcode, count) in request_metrics
+        .ingress_refusals()
+        .filter(|(_, count)| *count != 0)
+    {
+        let op = operation_label(opcode);
+        let _result = writeln!(
+            out,
+            "brain_requests_total{{shard=\"none\",op=\"{op}\",outcome=\"refused\"}} {count}"
+        );
+    }
+    emit_header(
+        out,
+        "brain_trace_spans_sampled_total",
+        "Request spans selected for export.",
+        "counter",
+    );
+    emit_header(
+        out,
+        "brain_trace_spans_dropped_total",
+        "Request spans dropped by the shard ring.",
+        "counter",
+    );
+    emit_header(
+        out,
+        "brain_receipt_store_entries",
+        "Committed receipt store entries.",
+        "gauge",
+    );
+    emit_header(
+        out,
+        "brain_receipt_store_evicted_total",
+        "Receipt store entries evicted.",
+        "counter",
+    );
+    emit_header(
+        out,
+        "brain_storage_io_bytes_total",
+        "Successful storage backend I/O bytes.",
+        "counter",
+    );
+    let mut buffer = RecorderSnapshot::new();
+    for shard in shards {
+        let shard_id = shard.shard_id();
+        buffer = match tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            shard.telemetry_snapshot(buffer),
+        )
+        .await
+        {
+            Ok(Ok(snapshot)) => {
+                let _result = writeln!(
+                    out,
+                    "brain_trace_spans_sampled_total{{shard=\"{shard_id}\"}} {}",
+                    snapshot.spans_sampled
+                );
+                let _result = writeln!(
+                    out,
+                    "brain_trace_spans_dropped_total{{shard=\"{shard_id}\"}} {}",
+                    snapshot.spans_dropped
+                );
+                let _result = writeln!(
+                    out,
+                    "brain_receipt_store_entries{{shard=\"{shard_id}\"}} {}",
+                    snapshot.receipt_entries
+                );
+                let _result = writeln!(
+                    out,
+                    "brain_receipt_store_evicted_total{{shard=\"{shard_id}\"}} {}",
+                    snapshot.receipt_evictions
+                );
+                for (direction, bytes) in [
+                    ("read", snapshot.metadata_io.read_bytes),
+                    ("write", snapshot.metadata_io.written_bytes),
+                ] {
+                    let _result = writeln!(out, "brain_storage_io_bytes_total{{shard=\"{shard_id}\",store=\"metadata\",direction=\"{direction}\"}} {bytes}");
+                }
+                snapshot.recording
+            }
+            Ok(Err(error)) => {
+                tracing::debug!(shard_id, %error, "telemetry snapshot unavailable");
+                buffer = RecorderSnapshot::new();
+                continue;
+            }
+            Err(error) => {
+                request_metrics.record_scrape_timeout();
+                tracing::debug!(shard_id, %error, "telemetry snapshot timed out");
+                buffer = RecorderSnapshot::new();
+                continue;
+            }
+        };
+        for (opcode, counts) in buffer.operations() {
+            let op = operation_label(usize::from(opcode.as_u16()));
+            for (outcome, count) in ["ok", "refused", "failed"]
+                .into_iter()
+                .zip(counts.outcomes())
+            {
+                if *count != 0 {
+                    let _result = writeln!(out, "brain_requests_total{{shard=\"{shard_id}\",op=\"{op}\",outcome=\"{outcome}\"}} {count}");
+                }
+            }
+            let duration = counts.duration();
+            let total: u64 = duration.buckets().iter().sum();
+            if total != 0 {
+                let labels = format!("shard=\"{shard_id}\",op=\"{op}\"");
+                let mut cumulative = 0;
+                for (index, count) in duration.buckets().iter().enumerate().take(31) {
+                    cumulative += count;
+                    let bound_seconds = ((1u64 << (index + 1)) - 1) as f64 / 1_000_000.0;
+                    let _result = writeln!(out, "brain_operation_duration_seconds_bucket{{{labels},le=\"{bound_seconds}\"}} {cumulative}");
+                }
+                let _result = writeln!(
+                    out,
+                    "brain_operation_duration_seconds_bucket{{{labels},le=\"+Inf\"}} {total}"
+                );
+                let _result = writeln!(
+                    out,
+                    "brain_operation_duration_seconds_count{{{labels}}} {total}"
+                );
+                let seconds = duration.sum_us() as f64 / 1_000_000.0;
+                let _result = writeln!(
+                    out,
+                    "brain_operation_duration_seconds_sum{{{labels}}} {seconds}"
+                );
+            }
+            for (stage, histogram) in Stage::LABELS.into_iter().zip(counts.stages()) {
+                let total: u64 = histogram.buckets().iter().sum();
+                if total == 0 {
+                    continue;
+                }
+                let labels = format!("shard=\"{shard_id}\",op=\"{op}\",stage=\"{stage}\"");
+                let mut cumulative = 0;
+                for (index, count) in histogram.buckets().iter().enumerate().take(31) {
+                    cumulative += count;
+                    let bound_seconds = ((1u64 << (index + 1)) - 1) as f64 / 1_000_000.0;
+                    let _result = writeln!(out, "brain_stage_duration_seconds_bucket{{{labels},le=\"{bound_seconds}\"}} {cumulative}");
+                }
+                let _result = writeln!(
+                    out,
+                    "brain_stage_duration_seconds_bucket{{{labels},le=\"+Inf\"}} {total}"
+                );
+                let _result = writeln!(
+                    out,
+                    "brain_stage_duration_seconds_count{{{labels}}} {total}"
+                );
+                let seconds = histogram.sum_us() as f64 / 1_000_000.0;
+                let _result = writeln!(
+                    out,
+                    "brain_stage_duration_seconds_sum{{{labels}}} {seconds}"
+                );
+            }
+        }
+    }
+    emit_header(
+        out,
+        "brain_scrape_shard_timeouts_total",
+        "Shard scrape timeouts.",
+        "counter",
+    );
+    let _result = writeln!(
+        out,
+        "brain_scrape_shard_timeouts_total {}",
+        request_metrics.scrape_timeouts()
+    );
+}
+
+#[cfg(feature = "telemetry")]
+fn operation_label(opcode: usize) -> String {
+    match opcode {
+        0x0020 => "encode".to_owned(),
+        0x0021 => "recall".to_owned(),
+        512 => "unknown".to_owned(),
+        _ => format!("{opcode:04x}"),
+    }
+}
+
+/// Per-shard ack-path stage latency, labeled by
+/// `stage = wal_append | redb_commit | hnsw_insert | tantivy_index`.
+/// This is the family that attributes synchronous write latency to a
+/// stage; the end-to-end `brain_request_duration_ms` only says a write
+/// was slow, not where. Every stage is emitted on every scrape even at
+/// zero observations, so a stage that stops running is visible as a
+/// flat count rather than as a vanished series.
+#[cfg(test)]
+fn emit_write_stage_metrics(out: &mut String, shards: &[ShardHandle]) {
+    emit_header(
+        out,
+        "brain_writer_stage_duration_ms",
+        "Per-stage wall-clock latency of the synchronous write (ack) path, in milliseconds.",
+        "histogram",
+    );
+    for shard in shards {
+        let snap = shard.writer_metrics().snapshot();
+        for (idx, stage) in brain_ops::WRITE_STAGE_LABELS.iter().enumerate() {
+            let inner = format!("shard=\"{}\",stage=\"{stage}\"", shard.shard_id());
+            emit_worker_histogram(
+                out,
+                "brain_writer_stage_duration_ms",
+                &inner,
+                &snap.stages.latency_ms[idx],
+            );
+        }
     }
 }
 
@@ -2174,8 +2361,12 @@ mod tests {
         let (handle, inbox) = detached_handle(0);
         let m = handle.writer_metrics();
         m.record_idempotency(brain_ops::IdempotencyOutcome::Miss);
-        m.record_submit("upsert_memory", SubmitOutcome::Ok, Duration::from_millis(3));
-        m.record_wal_skip("update_embedding");
+        m.record_submit(
+            brain_ops::write::WritePhase::UpsertMemory,
+            SubmitOutcome::Ok,
+            Duration::from_millis(3),
+        );
+        m.record_wal_skip(brain_ops::write::WritePhase::UpdateEntity);
         m.record_apply_error("link", "not_found");
         m.stages()
             .record(WriteStage::WalAppend, Duration::from_micros(400));
@@ -2270,9 +2461,7 @@ mod tests {
         assert!(out.contains(
             "brain_writer_submit_total{shard=\"0\",phase=\"upsert_memory\",outcome=\"err\"} 0"
         ));
-        assert!(
-            out.contains("brain_writer_wal_skip_total{shard=\"0\",phase=\"update_embedding\"} 1")
-        );
+        assert!(out.contains("brain_writer_wal_skip_total{shard=\"0\",phase=\"update_entity\"} 1"));
         assert!(out.contains(
             "brain_writer_apply_errors_total{shard=\"0\",phase=\"link\",error=\"not_found\"} 1"
         ));

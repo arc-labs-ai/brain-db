@@ -185,7 +185,6 @@ fn forget(memory: MemoryId) -> RequestBody {
     RequestBody::Forget(ForgetRequest {
         memory_id: memory.raw(),
         mode: ForgetMode::Soft,
-        request_id: [0xF1; 16],
         txn_id: None,
         act_as: None,
     })
@@ -196,7 +195,6 @@ fn unlink(source: MemoryId, target: MemoryId) -> RequestBody {
         source: source.raw(),
         target: target.raw(),
         kind: EdgeKindWire::Supports,
-        request_id: [0xA1; 16],
         txn_id: None,
         act_as: None,
     })
@@ -208,7 +206,13 @@ fn single(
     body: RequestBody,
 ) -> glommio::Task<Result<ResponseBody, OpError>> {
     let caller = full_caller(space);
-    let operation = brain_ops::NativeSingleOperation::prepare(&caller, body).unwrap();
+    let operation = brain_ops::NativeSingleOperation::prepare(
+        &caller
+            .clone()
+            .with_operation_key(*uuid::Uuid::now_v7().as_bytes()),
+        body,
+    )
+    .unwrap();
     glommio::spawn_local(
         owner
             .clone()
@@ -359,13 +363,15 @@ fn warm_memory_index_session_forget_advances_the_revision() {
         let request = SessionDeleteRequest {
             session_id: session.raw(),
             hard: false,
-            request_id: [0xD1; 16],
             act_as: None,
         };
         let mut deleted = glommio::spawn_local(
             owner
                 .clone()
-                .delete_session(caller, request)
+                .delete_session(
+                    caller.with_operation_key(*uuid::Uuid::now_v7().as_bytes()),
+                    request,
+                )
                 .in_current_span(),
         );
         let message = futures_lite::future::or(
@@ -457,7 +463,6 @@ fn resolve(entity_type_hint: u32) -> EntityVectorResolve {
         resolution_context: String::new(),
         entity_type_hint,
         allow_create: false,
-        request_id: [1; 16],
         act_as: None,
     })
     .expect("a type-hinted resolve has an embedding tier")

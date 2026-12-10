@@ -70,7 +70,6 @@ fn recall_req(cue: &str) -> RecallRequest {
         include_edges: false,
         include_graph: false,
         include_text: false,
-        request_id: None,
         txn_id: None,
         act_as: None,
         want: None,
@@ -114,7 +113,6 @@ fn an_ordinary_write_is_bound_to_its_application_space() {
         let request = EncodeRequest {
             text: text.into(),
             session_id: 42,
-            request_id: [1; 16],
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: None,

@@ -75,18 +75,24 @@ async fn round_trip(
     client: &mut TcpStream,
     stream_id: u32,
     req: RequestBody,
+    key: Option<[u8; 16]>,
 ) -> (u16, ResponseBody) {
     let opcode = req.opcode().as_u16();
     send_frame(
         client,
-        Frame::new(opcode, FLAG_EOS, stream_id, req.encode()),
+        Frame::new(
+            opcode,
+            FLAG_EOS,
+            stream_id,
+            support_harness::operation_payload(&req, key),
+        ),
     )
     .await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode resp");
     (resp_opcode, body)
@@ -154,10 +160,22 @@ impl Client {
     /// Sends `req` and returns its answer, resending it after the answer's
     /// `retry_after_ms` while the space owner answers Overloaded.
     async fn call(&mut self, req: RequestBody) -> (u16, ResponseBody) {
+        self.call_with_key(req, None).await
+    }
+
+    async fn call_keyed(&mut self, (key, req): ([u8; 16], RequestBody)) -> (u16, ResponseBody) {
+        self.call_with_key(req, Some(key)).await
+    }
+
+    async fn call_with_key(
+        &mut self,
+        req: RequestBody,
+        key: Option<[u8; 16]>,
+    ) -> (u16, ResponseBody) {
         for _ in 0..OWNER_BUSY_MAX_ATTEMPTS {
             let stream_id = self.next_stream_id;
             self.next_stream_id += 2;
-            match round_trip(&mut self.stream, stream_id, req.clone()).await {
+            match round_trip(&mut self.stream, stream_id, req.clone(), key).await {
                 (opcode, ResponseBody::Error(error))
                     if opcode == Opcode::Error.as_u16()
                         && error.code == ErrorCodeWire::Overloaded as u16 =>
@@ -223,7 +241,6 @@ async fn space_key_connection(server: &support_harness::Server, space: &str) -> 
 async fn create_space(client: &mut Client, space: &str) {
     let request = RequestBody::SpaceCreate(SpaceCreateRequest {
         metadata: None,
-        request_id: rid(),
         act_as: act_as(space),
     });
     match client.call(request).await {
@@ -240,7 +257,6 @@ fn encode_request(act_as: Option<ActAs>, text: &str) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
         text: text.into(),
         session_id: 0,
-        request_id: rid(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as,
@@ -263,16 +279,18 @@ fn entity_create(
     name: &str,
     aliases: &[&str],
     request_id: [u8; 16],
-) -> RequestBody {
-    RequestBody::EntityCreate(EntityCreateRequest {
-        entity_type_id: PERSON,
-        canonical_name: name.into(),
-        aliases: aliases.iter().map(|alias| (*alias).to_owned()).collect(),
-        attributes_blob: Vec::new(),
-        session_id: 0,
+) -> ([u8; 16], RequestBody) {
+    (
         request_id,
-        act_as,
-    })
+        RequestBody::EntityCreate(EntityCreateRequest {
+            entity_type_id: PERSON,
+            canonical_name: name.into(),
+            aliases: aliases.iter().map(|alias| (*alias).to_owned()).collect(),
+            attributes_blob: Vec::new(),
+            session_id: 0,
+            act_as,
+        }),
+    )
 }
 
 fn claim_create(
@@ -296,7 +314,6 @@ fn claim_create(
         event_at_unix_nanos: 0,
         schema_version: 0,
         session_id: 0,
-        request_id: rid(),
         act_as,
     })
 }
@@ -391,7 +408,6 @@ async fn resolve(
         resolution_context: String::new(),
         entity_type_hint: PERSON,
         allow_create: false,
-        request_id: rid(),
         act_as: act_as(space),
     });
     match client.call(request).await {
@@ -423,7 +439,7 @@ async fn statement_create_acting_as_the_requests_own_space_is_stored_there() {
 
     let memory = encode(&mut svc, TARGET, "alice drinks tea every morning").await;
     let alice = created_entity(
-        svc.call(entity_create(act_as(TARGET), "Alice", &[], rid()))
+        svc.call_keyed(entity_create(act_as(TARGET), "Alice", &[], rid()))
             .await,
         "the claim's subject",
     );
@@ -489,7 +505,7 @@ async fn statement_create_acting_as_another_space_is_refused_like_encode() {
     create_space(&mut svc, SIBLING).await;
     let memory = encode(&mut svc, TARGET, "alice drinks tea every morning").await;
     let alice = created_entity(
-        svc.call(entity_create(act_as(TARGET), "Alice", &[], rid()))
+        svc.call_keyed(entity_create(act_as(TARGET), "Alice", &[], rid()))
             .await,
         "the claim's subject",
     );
@@ -550,7 +566,7 @@ async fn entity_create_without_a_subject_is_the_tenants_name_with_no_mention() {
 
     let request = rid();
     let acme = created_entity(
-        svc.call(entity_create(
+        svc.call_keyed(entity_create(
             act_as_no_subject(TARGET),
             "Acme Corp",
             &[],
@@ -559,19 +575,19 @@ async fn entity_create_without_a_subject_is_the_tenants_name_with_no_mention() {
         .await,
         "a create naming no end user",
     );
-    let replayed = created_entity(
-        svc.call(entity_create(
+    refused(
+        svc.call_keyed(entity_create(
             act_as_no_subject(TARGET),
             "Acme Corp",
             &[],
             request,
         ))
         .await,
+        ErrorCodeWire::IdempotencyConflict,
         "its replay",
     );
-    assert_eq!(replayed, acme, "a replay answers the recorded entity");
     refused(
-        svc.call(entity_create(act_as(TARGET), "Acme Corp", &[], request))
+        svc.call_keyed(entity_create(act_as(TARGET), "Acme Corp", &[], request))
             .await,
         ErrorCodeWire::IdempotencyConflict,
         "the same request id naming an end user",
@@ -585,7 +601,7 @@ async fn entity_create_without_a_subject_is_the_tenants_name_with_no_mention() {
     // With a subject the end user's spelling is recorded as before, and the
     // same name converges on the one entity.
     let alice = created_entity(
-        svc.call(entity_create(act_as(TARGET), "Alice", &[], rid()))
+        svc.call_keyed(entity_create(act_as(TARGET), "Alice", &[], rid()))
             .await,
         "a create naming an end user",
     );
@@ -597,7 +613,7 @@ async fn entity_create_without_a_subject_is_the_tenants_name_with_no_mention() {
     );
     assert_eq!(
         created_entity(
-            svc.call(entity_create(act_as(TARGET), "acme corp", &[], rid()))
+            svc.call_keyed(entity_create(act_as(TARGET), "acme corp", &[], rid()))
                 .await,
             "an end user naming the tenant's entity",
         ),
@@ -626,7 +642,7 @@ async fn entity_create_stores_its_aliases_once_each() {
 
     let request = rid();
     let ada = created_entity(
-        svc.call(entity_create(
+        svc.call_keyed(entity_create(
             act_as(TARGET),
             "Ada Lovelace",
             &["Ada", " ada ", "ADA LOVELACE", "Countess of Lovelace"],
@@ -652,7 +668,7 @@ async fn entity_create_stores_its_aliases_once_each() {
         assert_eq!(resolved, ada, "{name} resolves to the entity: {outcome:?}");
     }
     refused(
-        svc.call(entity_create(
+        svc.call_keyed(entity_create(
             act_as(TARGET),
             "Ada Lovelace",
             &["Ada"],
@@ -664,7 +680,7 @@ async fn entity_create_stores_its_aliases_once_each() {
     );
 
     let grace = created_entity(
-        svc.call(entity_create(
+        svc.call_keyed(entity_create(
             act_as_no_subject(TARGET),
             "Grace Hopper",
             &["Amazing Grace"],
@@ -706,7 +722,7 @@ async fn entity_create_refuses_aliases_beyond_their_bounds() {
         (vec![too_long.as_str()], "an alias over 256 bytes"),
     ] {
         let refusal = refused(
-            svc.call(entity_create(act_as(TARGET), "Alice", &aliases, rid()))
+            svc.call_keyed(entity_create(act_as(TARGET), "Alice", &aliases, rid()))
                 .await,
             ErrorCodeWire::InvalidArgument,
             what,
@@ -727,7 +743,7 @@ async fn entity_create_refuses_aliases_beyond_their_bounds() {
     let mut at_bound: Vec<&str> = eight.iter().map(String::as_str).collect();
     at_bound[7] = longest.as_str();
     let alice = created_entity(
-        svc.call(entity_create(act_as(TARGET), "Alice", &at_bound, rid()))
+        svc.call_keyed(entity_create(act_as(TARGET), "Alice", &at_bound, rid()))
             .await,
         "eight aliases, one of 256 bytes",
     );

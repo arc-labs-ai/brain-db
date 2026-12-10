@@ -28,8 +28,8 @@ groups:
 
       - alert: BrainHighErrorRate
         expr: |
-          sum(rate(brain_request_total{status="error"}[5m]))
-            / clamp_min(sum(rate(brain_request_total[5m])), 1) > 0.05
+          sum(rate(brain_requests_total{outcome="failed"}[5m]))
+            / clamp_min(sum(rate(brain_requests_total[5m])), 1) > 0.05
         for: 5m
         labels:
           severity: critical
@@ -84,7 +84,7 @@ groups:
   - name: brain-high
     rules:
       - alert: BrainHighLatency
-        expr: histogram_quantile(0.99, sum by (le) (rate(brain_request_duration_ms_bucket[5m]))) > 50
+        expr: histogram_quantile(0.99, sum by (le) (rate(brain_operation_duration_seconds_bucket[5m]))) > 0.05
         for: 10m
         labels:
           severity: high
@@ -285,3 +285,43 @@ groups:
             Less than a tenth of the derivation byte budget is admittable.
             Batches are starting to queue on admission; if this persists it
             becomes BrainDerivationAdmissionStarved and then backlog growth.
+
+  - name: brain-phase5-alerts
+    rules:
+      - alert: BrainUnattributedMemoryGrowing
+        expr: >-
+            brain:memory_unattributed_bytes > 1.2 * (brain:memory_unattributed_bytes offset 6h)
+            and brain:memory_unattributed_bytes > 128 * 1024 * 1024
+        for: 30m
+        labels:
+          severity: medium
+        annotations:
+          summary: "Unattributed memory is growing (brain-memory-growth)"
+          description: "Unattributed resident memory exceeds 128 MiB and has grown more than 20% over six hours. Open brain-memory-growth."
+
+      - alert: BrainRecallStageSlow
+        expr: brain:recall_stage_duration_ms:p99_5m > 500
+        for: 10m
+        labels:
+          severity: medium
+        annotations:
+          summary: "RECALL stage latency is high (brain-drilldown)"
+          description: "A RECALL stage has a five-minute p99 above 500 ms. Open brain-drilldown."
+
+      - alert: BrainEncodeStageSlow
+        expr: brain:encode_stage_duration_ms:p99_5m > 5000
+        for: 10m
+        labels:
+          severity: medium
+        annotations:
+          summary: "ENCODE stage latency is high (brain-drilldown)"
+          description: "An ENCODE stage has a five-minute p99 above 5000 ms. Open brain-drilldown."
+
+      - alert: BrainRefusalRateHigh
+        expr: brain:refusal_ratio:rate5m > 0.05
+        for: 10m
+        labels:
+          severity: medium
+        annotations:
+          summary: "Request refusal ratio is high (brain-overview)"
+          description: "The five-minute ratio of refusals to requests exceeds 5%. Open brain-overview."

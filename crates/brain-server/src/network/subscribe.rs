@@ -414,6 +414,7 @@ impl SubscriptionRegistry {
         req: &SubscribeRequest,
         frame_tx: flume::Sender<crate::connection::OutgoingFrame>,
         similarity_reference: Option<[f32; brain_embed::VECTOR_DIM]>,
+        opening: Option<Frame>,
     ) -> Result<SubscriptionSetup, OpError> {
         let mut filter = parse_filter(req).map_err(OpError::Ops)?;
         // Inject the reference vector resolved by the caller
@@ -518,6 +519,15 @@ impl SubscriptionRegistry {
         tokio::spawn(
             async move {
                 let _slot = slot;
+                if let Some(frame) = opening {
+                    if frame_tx
+                        .send_async(crate::connection::OutgoingFrame::new(frame.encode()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
                 run_subscription_task(
                     stream_id,
                     target_shard,
@@ -1137,6 +1147,7 @@ mod slot_reclaim_tests {
                 &req,
                 frame_tx,
                 None,
+                None,
             )
             .await
             .expect("start ok");
@@ -1170,6 +1181,7 @@ mod slot_reclaim_tests {
                 &all_pass_request(),
                 frame_tx,
                 None,
+                None,
             )
             .await
             .expect("first start ok");
@@ -1185,6 +1197,7 @@ mod slot_reclaim_tests {
                 0,
                 &all_pass_request(),
                 frame_tx2,
+                None,
                 None,
             )
             .await
@@ -1215,6 +1228,7 @@ mod slot_reclaim_tests {
                     &all_pass_request(),
                     frame_tx,
                     None,
+                    None,
                 )
                 .await
                 .expect("start within reclaimed cap");
@@ -1230,6 +1244,7 @@ mod slot_reclaim_tests {
                 0,
                 &all_pass_request(),
                 frame_tx,
+                None,
                 None,
             )
             .await

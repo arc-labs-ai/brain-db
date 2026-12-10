@@ -108,13 +108,13 @@ async fn round_trip(
     req: RequestBody,
 ) -> (u16, ResponseBody) {
     let opcode = req.opcode().as_u16();
-    let payload = req.encode();
+    let payload = support_harness::operation_payload(&req, None);
     send_frame(client, Frame::new(opcode, FLAG_EOS, stream_id, payload)).await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode resp");
     (resp_opcode, body)
@@ -156,7 +156,6 @@ async fn start_in_space() -> Space {
         97,
         RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
-            request_id: rid(),
             act_as: None,
         }),
     )
@@ -172,7 +171,6 @@ async fn start_in_space() -> Space {
         RequestBody::Encode(EncodeRequest {
             text: "the quarterly planning notes were filed".into(),
             session_id: 0,
-            request_id: rid(),
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: None,
@@ -202,7 +200,6 @@ async fn make_entity(client: &mut TcpStream, stream_id: u32, name: &str) -> [u8;
             aliases: vec![],
             attributes_blob: Vec::new(),
             session_id: 0,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: None,
         }),
     )
@@ -243,7 +240,6 @@ fn create_request(
         valid_from_unix_nanos: 0,
         valid_to_unix_nanos: 0,
         session_id: 0,
-        request_id: rid(),
         act_as: None,
     }
 }
@@ -306,7 +302,6 @@ fn traverse(start_entity: [u8; 16], relation_types: Vec<String>, max_depth: u32)
         max_nodes: 100,
         time_at_unix_nanos: 0,
         include_superseded: false,
-        request_id: rid(),
         act_as: None,
     })
 }
@@ -316,7 +311,6 @@ fn tombstone(relation_id: [u8; 16]) -> RequestBody {
         relation_id,
         reason: 2,
         reason_message: "test tombstone".into(),
-        request_id: rid(),
         act_as: None,
     })
 }
@@ -722,7 +716,6 @@ async fn supersede_replaces_the_relation_and_extends_its_chain() {
         RequestBody::RelationSupersede(RelationSupersedeRequest {
             old_relation_id: old_id,
             new_relation,
-            request_id: rid(),
             act_as: None,
         })
     };

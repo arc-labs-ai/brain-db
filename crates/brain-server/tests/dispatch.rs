@@ -31,6 +31,10 @@ use tokio::net::TcpStream;
 
 // Pull every brain-server source the connection layer reaches into the
 // test binary so `crate::` resolves the same as in main.rs.
+use brain_server::config;
+
+mod support_harness;
+
 use brain_server::metrics;
 use brain_server::network::auth;
 use brain_server::network::connection;
@@ -166,6 +170,8 @@ async fn start_with_shards(n_shards: usize, limits: ConnectionLimits) -> Server 
         std::sync::Arc::new(crate::auth::AuthStore::open(&p).expect("open auth store"))
     };
     let topology = Topology {
+        boot_nonce: brain_server::shard::BootNonce::from_clock(),
+        connection_sequence: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
         shards: Arc::new(handles.clone()),
         routing,
         server_caps: Arc::new(ServerCapabilities::v1_default(
@@ -252,6 +258,7 @@ where
 }
 
 async fn send_frame(client: &mut TcpStream, frame: Frame) {
+    let frame = support_harness::with_request_envelope(frame);
     client.write_all(&frame.encode()).await.expect("send");
     client.flush().await.expect("flush");
 }
@@ -282,8 +289,11 @@ async fn complete_handshake(
     .await;
     let welcome_frame = read_one_frame(client).await.expect("read WELCOME");
     assert_eq!(welcome_frame.header.opcode_u16(), Opcode::Welcome.as_u16());
-    let welcome = match ResponseBody::decode(Opcode::Welcome, &welcome_frame.payload)
-        .expect("decode welcome")
+    let welcome = match ResponseBody::decode(
+        Opcode::Welcome,
+        support_harness::operation_frame_body(&welcome_frame),
+    )
+    .expect("decode welcome")
     {
         ResponseBody::Welcome(w) => w,
         other => panic!("expected Welcome, got {other:?}"),
@@ -305,8 +315,11 @@ async fn complete_handshake(
     .await;
     let auth_ok_frame = read_one_frame(client).await.expect("read AUTH_OK");
     assert_eq!(auth_ok_frame.header.opcode_u16(), Opcode::AuthOk.as_u16());
-    let auth_ok = match ResponseBody::decode(Opcode::AuthOk, &auth_ok_frame.payload)
-        .expect("decode auth_ok")
+    let auth_ok = match ResponseBody::decode(
+        Opcode::AuthOk,
+        support_harness::operation_frame_body(&auth_ok_frame),
+    )
+    .expect("decode auth_ok")
     {
         ResponseBody::AuthOk(a) => a,
         other => panic!("expected AuthOk, got {other:?}"),
@@ -393,24 +406,27 @@ async fn namespace_txn_quota_refusals_release_connection_routes() {
         create_space_stream,
         RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: None,
         }),
     )
     .await;
     if create_reply.header.opcode_u16() == Opcode::Error.as_u16() {
-        let error = ResponseBody::decode(Opcode::Error, &create_reply.payload)
-            .expect("decode SPACE_CREATE refusal");
+        let error = ResponseBody::decode(
+            Opcode::Error,
+            support_harness::operation_frame_body(&create_reply),
+        )
+        .expect("decode SPACE_CREATE refusal");
         panic!("SPACE_CREATE refusal before quota test: {error:?}");
     }
     assert_eq!(
         create_reply.header.opcode_u16(),
         Opcode::SpaceCreateResp.as_u16()
     );
-    let ResponseBody::SpaceCreate(created) =
-        ResponseBody::decode(Opcode::SpaceCreateResp, &create_reply.payload)
-            .expect("decode exact-space creation")
-    else {
+    let ResponseBody::SpaceCreate(created) = ResponseBody::decode(
+        Opcode::SpaceCreateResp,
+        support_harness::operation_frame_body(&create_reply),
+    )
+    .expect("decode exact-space creation") else {
         panic!("expected exact-space creation response");
     };
     assert!(
@@ -426,7 +442,8 @@ async fn namespace_txn_quota_refusals_release_connection_routes() {
         let reply = exchange(&mut client, stream(id), begin(id)).await;
         assert_eq!(reply.header.opcode_u16(), Opcode::Error.as_u16());
         let ResponseBody::Error(error) =
-            ResponseBody::decode(Opcode::Error, &reply.payload).expect("decode quota refusal")
+            ResponseBody::decode(Opcode::Error, support_harness::operation_frame_body(&reply))
+                .expect("decode quota refusal")
         else {
             panic!("expected quota refusal");
         };
@@ -465,7 +482,6 @@ async fn act_as_namespace_rejects_invalid_name_under_wildcard_before_space_creat
     for (index, namespace) in invalid_names.iter().enumerate() {
         let request = RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: Some(brain_protocol::ActAs {
                 namespace: namespace.clone(),
                 space: "must-not-be-created".to_owned(),
@@ -489,7 +505,8 @@ async fn act_as_namespace_rejects_invalid_name_under_wildcard_before_space_creat
             .expect("read invalid namespace response");
         assert_eq!(reply.header.opcode_u16(), Opcode::Error.as_u16());
         let ResponseBody::Error(error) =
-            ResponseBody::decode(Opcode::Error, &reply.payload).expect("decode error")
+            ResponseBody::decode(Opcode::Error, support_harness::operation_frame_body(&reply))
+                .expect("decode error")
         else {
             panic!("expected invalid namespace error");
         };
@@ -573,7 +590,6 @@ async fn ops_before_auth_are_rejected() {
     let encode = EncodeRequest {
         text: "hello".into(),
         session_id: 0,
-        request_id: [0u8; 16],
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -619,10 +635,13 @@ async fn ping_pong_with_timestamp() {
     .await;
     let resp = read_one_frame(&mut client).await.expect("read PONG");
     assert_eq!(resp.header.opcode_u16(), Opcode::Pong.as_u16());
-    let pong = match ResponseBody::decode(Opcode::Pong, &resp.payload).expect("decode pong") {
-        ResponseBody::Pong(p) => p,
-        other => panic!("expected Pong, got {other:?}"),
-    };
+    let pong =
+        match ResponseBody::decode(Opcode::Pong, support_harness::operation_frame_body(&resp))
+            .expect("decode pong")
+        {
+            ResponseBody::Pong(p) => p,
+            other => panic!("expected Pong, got {other:?}"),
+        };
     let _: PongResponse = pong;
     assert_eq!(pong.client_timestamp_unix_nanos, ts, "ts echoed");
     assert!(
@@ -707,7 +726,6 @@ async fn encode_round_trips_through_shard() {
     let encode = EncodeRequest {
         text: "hello world".into(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -731,15 +749,20 @@ async fn encode_round_trips_through_shard() {
     // boundary; assert one of the two.
     let opcode = resp.header.opcode_u16();
     if opcode == Opcode::EncodeResp.as_u16() {
-        let body =
-            ResponseBody::decode(Opcode::EncodeResp, &resp.payload).expect("decode encode resp");
+        let body = ResponseBody::decode(
+            Opcode::EncodeResp,
+            support_harness::operation_frame_body(&resp),
+        )
+        .expect("decode encode resp");
         let r: EncodeResponse = match body {
             ResponseBody::Encode(r) => r,
             other => panic!("expected EncodeResponse, got {other:?}"),
         };
         let _ = r; // memory_id may be NULL on the stub path; that's fine
     } else if opcode == Opcode::Error.as_u16() {
-        let body = ResponseBody::decode(Opcode::Error, &resp.payload).expect("decode error");
+        let body =
+            ResponseBody::decode(Opcode::Error, support_harness::operation_frame_body(&resp))
+                .expect("decode error");
         let _err: ErrorResponse = match body {
             ResponseBody::Error(e) => e,
             other => panic!("expected ErrorResponse, got {other:?}"),
@@ -766,7 +789,6 @@ async fn forget_without_a_served_space_is_refused_not_reported_forgotten() {
     let forget = ForgetRequest {
         memory_id,
         mode: ForgetMode::Soft,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         act_as: None,
     };
@@ -783,7 +805,7 @@ async fn forget_without_a_served_space_is_refused_not_reported_forgotten() {
     let resp = read_one_frame(&mut client).await.expect("read forget resp");
     assert_eq!(resp.header.opcode_u16(), Opcode::Error.as_u16());
     assert!(matches!(
-        ResponseBody::decode(Opcode::Error, &resp.payload).unwrap(),
+        ResponseBody::decode(Opcode::Error, support_harness::operation_frame_body(&resp)).unwrap(),
         ResponseBody::Error(_)
     ));
 
@@ -812,7 +834,6 @@ async fn recall_returns_single_frame_eos_in_v1() {
         include_edges: false,
         include_graph: false,
         include_text: false,
-        request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
         txn_id: None,
         act_as: None,
         // No shape declared and no cell addressed: the answer is PASSAGES,

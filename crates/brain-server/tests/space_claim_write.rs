@@ -60,17 +60,31 @@ async fn round_trip(
     stream_id: u32,
     req: RequestBody,
 ) -> (u16, ResponseBody) {
+    round_trip_keyed(client, stream_id, req, None).await
+}
+
+async fn round_trip_keyed(
+    client: &mut TcpStream,
+    stream_id: u32,
+    req: RequestBody,
+    key: Option<[u8; 16]>,
+) -> (u16, ResponseBody) {
     let opcode = req.opcode().as_u16();
     send_frame(
         client,
-        Frame::new(opcode, FLAG_EOS, stream_id, req.encode()),
+        Frame::new(
+            opcode,
+            FLAG_EOS,
+            stream_id,
+            support_harness::operation_payload(&req, key),
+        ),
     )
     .await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode resp");
     (resp_opcode, body)
@@ -124,7 +138,6 @@ async fn handshake_as(client: &mut TcpStream, token: &[u8]) {
 async fn create_space(client: &mut TcpStream, stream_id: u32) {
     let request = SpaceCreateRequest {
         metadata: None,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: None,
     };
     let (opcode, body) = round_trip(client, stream_id, RequestBody::SpaceCreate(request)).await;
@@ -212,7 +225,6 @@ async fn encode(client: &mut TcpStream, stream_id: u32, text: &str) -> u128 {
     let request = RequestBody::Encode(EncodeRequest {
         text: text.into(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -241,7 +253,6 @@ async fn create_named_subject(client: &mut TcpStream, stream_id: u32, name: &str
         aliases: Vec::new(),
         attributes_blob: Vec::new(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: None,
     });
     match round_trip(client, stream_id, request).await {
@@ -257,34 +268,42 @@ async fn create_named_subject(client: &mut TcpStream, stream_id: u32, name: &str
 fn claim_request(
     subject: [u8; 16],
     evidence: u128,
-    request_id: [u8; 16],
-) -> StatementCreateRequest {
-    StatementCreateRequest {
-        kind: StatementKindWire::Fact,
-        subject,
-        predicate: "facts:likes".into(),
-        object: StatementObjectWire::Value(StatementValueWire::Text("tea".into())),
-        confidence: 0.8,
-        evidence: EvidenceRefWire::Inline(vec![
-            brain_core::MemoryId::from_raw(evidence).to_be_bytes()
-        ]),
-        extractor_id: 0,
-        valid_from_unix_nanos: 0,
-        valid_to_unix_nanos: 0,
-        event_at_unix_nanos: 0,
-        schema_version: 0,
-        session_id: 0,
-        request_id,
-        act_as: None,
-    }
+    key: [u8; 16],
+) -> ([u8; 16], StatementCreateRequest) {
+    (
+        key,
+        StatementCreateRequest {
+            kind: StatementKindWire::Fact,
+            subject,
+            predicate: "facts:likes".into(),
+            object: StatementObjectWire::Value(StatementValueWire::Text("tea".into())),
+            confidence: 0.8,
+            evidence: EvidenceRefWire::Inline(vec![
+                brain_core::MemoryId::from_raw(evidence).to_be_bytes()
+            ]),
+            extractor_id: 0,
+            valid_from_unix_nanos: 0,
+            valid_to_unix_nanos: 0,
+            event_at_unix_nanos: 0,
+            schema_version: 0,
+            session_id: 0,
+            act_as: None,
+        },
+    )
 }
 
 async fn create_claim(
     client: &mut TcpStream,
     stream_id: u32,
-    request: StatementCreateRequest,
+    (key, request): ([u8; 16], StatementCreateRequest),
 ) -> (u16, ResponseBody) {
-    round_trip(client, stream_id, RequestBody::StatementCreate(request)).await
+    round_trip_keyed(
+        client,
+        stream_id,
+        RequestBody::StatementCreate(request),
+        Some(key),
+    )
+    .await
 }
 
 fn error_of(response: (u16, ResponseBody)) -> ErrorResponse {
@@ -382,15 +401,12 @@ async fn claim_write_over_native_statement_create() {
     assert_eq!(created.chain_root, created.statement_id);
     assert_eq!(created.auto_superseded, [0; 16]);
 
-    let (_, repeat) =
-        create_claim(&mut client, 7, claim_request(subject, memory, request_id)).await;
-    let ResponseBody::StatementCreate(repeat) = repeat else {
-        panic!("repeat failed: {repeat:?}");
-    };
-    assert_eq!(repeat.statement_id, created.statement_id);
+    let repeat =
+        error_of(create_claim(&mut client, 7, claim_request(subject, memory, request_id)).await);
+    assert_eq!(repeat.code, ErrorCodeWire::IdempotencyConflict as u16);
 
     let mut different = claim_request(subject, memory, request_id);
-    different.confidence = 0.5;
+    different.1.confidence = 0.5;
     let conflict = error_of(create_claim(&mut client, 9, different).await);
     assert_eq!(
         conflict.category,
@@ -428,7 +444,6 @@ async fn claim_write_refuses_tombstoned_and_merged_subjects() {
         merged,
         confidence: 0.9,
         reason: "the same person".into(),
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: None,
     });
     match round_trip(&mut client, 11, merge).await {
@@ -438,7 +453,6 @@ async fn claim_write_refuses_tombstoned_and_merged_subjects() {
     let tombstone = RequestBody::EntityTombstone(brain_protocol::EntityTombstoneRequest {
         entity_id: retired,
         reason: "no longer relevant".into(),
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: None,
     });
     match round_trip(&mut client, 13, tombstone).await {
@@ -580,7 +594,6 @@ async fn claim_write_refuses_missing_space() {
             RequestBody::Encode(EncodeRequest {
                 text: "no space".into(),
                 session_id: 0,
-                request_id: *uuid::Uuid::now_v7().as_bytes(),
                 txn_id: None,
                 occurred_at_unix_nanos: None,
                 act_as: None,
@@ -630,7 +643,7 @@ async fn claim_write_refuses_a_value_over_the_statement_cap() {
     let cap = brain_ops::handlers::limits::STATEMENT_VALUE_MAX_BYTES;
     let with_value = |value: StatementValueWire| {
         let mut request = claim_request(subject, memory, *uuid::Uuid::now_v7().as_bytes());
-        request.object = StatementObjectWire::Value(value);
+        request.1.object = StatementObjectWire::Value(value);
         request
     };
     let mut stream = 5;
@@ -695,10 +708,10 @@ async fn claim_write_keeps_the_requested_schema_version() {
     let memory = encode(&mut client, 3, "the user drinks tea every morning").await;
     let subject = create_subject(&mut client, 101).await;
     let mut request = claim_request(subject, memory, *uuid::Uuid::now_v7().as_bytes());
-    request.schema_version = 5;
+    request.1.schema_version = 5;
     let versioned = created(create_claim(&mut client, 5, request).await);
     let mut request = claim_request(subject, memory, *uuid::Uuid::now_v7().as_bytes());
-    request.object = StatementObjectWire::Value(StatementValueWire::Text("coffee".into()));
+    request.1.object = StatementObjectWire::Value(StatementValueWire::Text("coffee".into()));
     let defaulted = created(create_claim(&mut client, 7, request).await);
     drop(client);
     let data_dir = fixture.data_dir;
@@ -750,7 +763,7 @@ async fn claim_write_stores_the_authenticated_writer() {
         "a request id reused by another credential is a conflict: {conflict:?}"
     );
     let mut request = claim_request(subject, memory, *uuid::Uuid::now_v7().as_bytes());
-    request.object = StatementObjectWire::Value(StatementValueWire::Text("coffee".into()));
+    request.1.object = StatementObjectWire::Value(StatementValueWire::Text("coffee".into()));
     let other_id = created(create_claim(&mut second, 5, request).await);
 
     drop((first, second));
@@ -846,8 +859,8 @@ async fn claim_reads_serve_the_exact_generation() {
     let memory = encode(&mut client, 3, "the user drinks tea every morning").await;
     let subject = create_subject(&mut client, 101).await;
     let mut request = claim_request(subject, memory, *uuid::Uuid::now_v7().as_bytes());
-    request.schema_version = 5;
-    request.session_id = 9;
+    request.1.schema_version = 5;
+    request.1.session_id = 9;
     let id = created(create_claim(&mut client, 5, request).await);
 
     let (opcode, body) = round_trip(&mut client, 7, get_claim(id)).await;

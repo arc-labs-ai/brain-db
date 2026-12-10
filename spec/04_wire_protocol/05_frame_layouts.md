@@ -2,6 +2,9 @@
 
 The payload layout for every request and response frame. Frame headers are documented in [`02_wire_format.md`](02_wire_format.md); payload encoding (CBOR + little-endian f32) is in the same file. This file focuses on the structured fields per opcode.
 
+The layouts below describe bodies. Operation requests and first responses
+prefix their bodies with the [metadata envelope](02_wire_format.md#9-operation-metadata).
+
 ## Request Frames
 
 ### Shared request field: `act_as`
@@ -18,12 +21,12 @@ struct ActAs {
 
 The selector field is named `space`, not `space_id`. `space_id` is the derived 16-byte storage id (`UUIDv5(namespace, space)`) everywhere else in this protocol; the input string that it is derived from is a different value and carries a different name. The server derives `space_id` at request ingress and never parses the string for sub-scopes.
 
-`act_as: Option<ActAs>` appears on **every tenant-scoped request** — all 58 of them:
+`act_as: Option<ActAs>` appears on **every tenant-scoped request**:
 
 | Family | Requests carrying `act_as` |
 |---|---|
 | Cognitive | `ENCODE`, `ENCODE_VECTOR_DIRECT`, `RECALL`, `PLAN`, `REASON`, `FORGET`, `LINK`, `UNLINK`, `MEMORY_LIST`, `MEMORY_INSPECT`, `MEMORY_FEEDBACK` |
-| Registry | `SPACE_CREATE`, `SPACE_LIST`, `SPACE_DELETE`, `SESSION_CREATE`, `SESSION_LIST`, `SESSION_DELETE` |
+| Registry | `SPACE_CREATE`, `SPACE_LIST`, `SPACE_DELETE`, `SPACE_STATE`, `RECEIPT_LOOKUP`, `SESSION_CREATE`, `SESSION_LIST`, `SESSION_DELETE` |
 | LLM credential | `LLM_CREDENTIAL_PUT`, `LLM_CREDENTIAL_GET`, `LLM_CREDENTIAL_DELETE`, `LLM_CREDENTIAL_VERIFY` |
 | Schema | `SCHEMA_UPLOAD`, `SCHEMA_GET`, `SCHEMA_LIST`, `SCHEMA_VALIDATE`, `SCHEMA_REPLACE`, `SCHEMA_DROP` |
 | Entity | `ENTITY_CREATE`, `ENTITY_GET`, `ENTITY_UPDATE`, `ENTITY_RENAME`, `ENTITY_MERGE`, `ENTITY_UNMERGE`, `ENTITY_RESOLVE`, `ENTITY_LIST`, `ENTITY_TOMBSTONE` |
@@ -47,7 +50,6 @@ It is honored only if the connection principal holds `can_act_as` and `act_as.na
 struct EncodeRequest {
     text: String,
     session_id: SessionId,                   // 8 bytes / u64; 0 = the default session
-    request_id: RequestId,                   // 16 bytes; required for idempotency
     txn_id: Option<TxnId>,                   // 16 bytes; if part of a transaction
     occurred_at_unix_nanos: Option<u64>,     // client event time; None when unknown
     act_as: Option<ActAs>,                   // effective identity; None = the connection's own identity
@@ -65,7 +67,7 @@ Fields:
 
 - `text` — the content to encode. UTF-8. Maximum length is 1 MiB (`MAX_TEXT_BYTES`), fixed in the build: there is no config key for it. Text that is longer than that, or empty **after a Unicode-whitespace trim** — so `" "` is empty — is rejected with `InvalidArgument` naming the `text` field.
 - `session_id` — the session to encode into, an opaque client-chosen `u64`. `0` is the default session. A session is a **soft grouping within a space**, never an isolation boundary; see [`../02_data_model/03_sessions.md`](../02_data_model/03_sessions.md).
-- `request_id` — UUIDv7 recommended; required for idempotent retry.
+- For an idempotent retry, reuse the envelope’s `idempotency_key`.
 - `txn_id` — if non-None, the encode is buffered as part of the transaction and applied at `TXN_COMMIT`.
 - `occurred_at_unix_nanos` — client-supplied **event time**: when the memory's content actually happened, as opposed to `created_at` (the server's write time). `None` when the client doesn't know it. Lets time-aware clients store the real timeline instead of cramming dates into the text; echoed back on `RECALL` (`MemoryResult.occurred_at_unix_nanos`) and carried durably through the WAL so it survives recovery.
 - `allow_duplicates` — opt **out** of content dedup. The default (`false`, omitted from the CBOR map) dedupes on `(space_id, session_id, BLAKE3(text))`: a repeat of byte-identical text returns the existing `memory_id` with `was_deduplicated = true` and writes nothing new. Set `true` when the same text is a genuinely distinct observation that must coexist — e.g. the same fact re-stated at a different `occurred_at`.
@@ -88,7 +90,6 @@ struct EncodeVectorDirectRequest {
     kind: MemoryKind,
     salience_hint: f32,
     edges: Vec<EdgeRequest>,
-    request_id: RequestId,
     txn_id: Option<TxnId>,                   // an exact space refuses ENCODE_VECTOR_DIRECT with ExactSpaceUnsupported
     deduplicate: bool,
     act_as: Option<ActAs>,
@@ -127,7 +128,6 @@ struct RecallRequest {
     include_edges: bool,                     // include each result's memory edges
     include_graph: bool,                     // opt in to bounded memory-to-memory edge expansion
     include_text: bool,                      // include the stored text
-    request_id: Option<RequestId>,           // optional; for tracing
     txn_id: Option<TxnId>,                   // read-your-writes against a txn's pending buffer
     trace: bool,                             // opt-in structured RecallTrace on the final frame
     act_as: Option<ActAs>,                   // effective identity; None = the connection's own identity
@@ -158,7 +158,6 @@ Fields:
 - `txn_id` — when set, lane reads include that transaction's buffered writes over the pinned generation snapshot.
 - `include_text` — if true, each result carries the memory's stored UTF-8 text, at the cost of one batched read against the per-shard `texts` table. When unset, `MemoryResult.text` is the empty string.
 - `trace` — opt-in structured observability. When true the **final** response frame carries a populated `trace: RecallTrace` (retriever lanes, filter-chain survivor counts, fusion scores, rerank outcome, total wall-time). Zero-cost when false. Distinct from the debug-only `QUERY_TRACE` op, which returns rendered text.
-- `request_id` — optional; for tracing/logging only, not for idempotency.
 
 RECALL does **not** accept a pre-computed cue vector, and has no `include_vectors`: the server embeds `cue_text` itself, and results never carry raw vectors. The raw-vector ingress path is `ENCODE_VECTOR_DIRECT` (§2).
 
@@ -171,7 +170,6 @@ struct PlanRequest {
     budget: PlanBudget,
     strategy_hint: Option<PlanStrategy>,
     session_filter: Option<Vec<SessionId>>,
-    request_id: Option<RequestId>,
     txn_id: Option<TxnId>,                   // an exact space refuses PLAN with ExactSpaceUnsupported
     trace: bool,                             // opt-in structured PlanTrace on the final frame
     act_as: Option<ActAs>,                   // effective identity; None = the connection's own identity
@@ -214,7 +212,6 @@ struct ReasonRequest {
     session_filter: Option<Vec<SessionId>>,
     max_inferences: u32,                     // max inference steps to emit
     budget_wall_time_ms: u32,                // wall-clock cap
-    request_id: Option<RequestId>,
     txn_id: Option<TxnId>,                   // an exact space refuses REASON with ExactSpaceUnsupported
     trace: bool,                             // opt-in structured ReasonTrace on the final frame
     act_as: Option<ActAs>,                   // effective identity; None = the connection's own identity
@@ -241,7 +238,6 @@ Fields:
 struct ForgetRequest {
     memory_id: MemoryId,
     mode: ForgetMode,                        // Soft or Hard
-    request_id: RequestId,                   // required for idempotency
     txn_id: Option<TxnId>,
     act_as: Option<ActAs>,                   // effective identity; None = the connection's own identity
 }
@@ -255,7 +251,7 @@ enum ForgetMode {
 Notes:
 
 - `mode = Soft` is the default for `FORGET_REQ`; `Hard` requires the agent to have appropriate permissions.
-- `request_id` is mandatory — like `ENCODE`, FORGET is idempotent on the request_id.
+- To retry FORGET idempotently, reuse the request envelope’s `idempotency_key`.
 
 ### 7. SUBSCRIBE_REQ (0x30)
 
@@ -395,7 +391,6 @@ struct LinkRequest {
     target: MemoryId,
     kind: EdgeKind,
     weight: f32,
-    request_id: RequestId,                   // required for idempotency
     txn_id: Option<TxnId>,
     act_as: Option<ActAs>,
 }
@@ -404,7 +399,6 @@ struct UnlinkRequest {
     source: MemoryId,
     target: MemoryId,
     kind: EdgeKind,                          // (source, target, kind) identifies the edge
-    request_id: RequestId,
     txn_id: Option<TxnId>,
     act_as: Option<ActAs>,
 }
@@ -461,7 +455,6 @@ A foreign-tenant id is deliberately indistinguishable from a missing one.
 
 ```rust
 struct MemoryFeedbackRequest {
-    request_id: RequestId,                   // nonzero; feedback is idempotent on it
     recall_request_id: Option<RequestId>,    // optional (omitted when absent): the recall being judged
     items: Vec<MemoryFeedbackItem>,          // 1..=64, each naming a distinct memory
     act_as: Option<ActAs>,
@@ -476,10 +469,10 @@ struct MemoryFeedbackItem {
 
 The caller's verdicts on memories a recall returned. They feed recall ranking in the caller's `(namespace, space)`; they change no memory and no claim. Requires the `ENCODE` permission bit, because the request writes.
 
-- A nil `request_id`, an empty `items`, more than 64 items, or a memory named twice refuses the whole frame as `MalformedPayload`. Nothing is recorded from a refused frame.
+- An empty `items`, more than 64 items, or a memory named twice refuses the whole frame as `MalformedPayload`. Nothing is recorded from a refused frame.
 - A `verdict` byte outside `0..=2` refuses the whole frame. There is no unknown-verdict fallback: a misread verdict would move ranking the wrong way.
 - `Wrong` is a ranking signal, not a correction. The response names the current claims the `Wrong` memories evidence; the caller changes them with `STATEMENT_SUPERSEDE` or `STATEMENT_RETRACT`.
-- A repeat of a `request_id` counts once and is answered from the first application's receipt.
+- A repeat of an envelope `idempotency_key` counts once and is answered from the first application's receipt.
 
 ### 29. GET_CAPABILITIES_REQ (0x32)
 
@@ -520,7 +513,6 @@ struct MaterializeProceduralRequest {
     top_k: u32,
     min_confidence: f32,
     categories: Vec<String>,                 // empty = every behaviour category
-    request_id: RequestId,
     act_as: Option<ActAs>,
 }
 ```
@@ -532,7 +524,6 @@ The space registry. **Non-admin**, scoped to the caller's `(namespace, space)`. 
 ```rust
 struct SpaceCreateRequest {
     metadata: Option<Vec<u8>>,               // opaque caller blob (quota hints, labels)
-    request_id: RequestId,
     act_as: Option<ActAs>,
 }
 
@@ -542,12 +533,11 @@ struct SpaceListRequest {
 }
 
 struct SpaceDeleteRequest {
-    request_id: RequestId,
     act_as: Option<ActAs>,
 }
 ```
 
-`SPACE_CREATE` is idempotent: a create for an existing space returns the existing row with `created = false`, and a retry with the `request_id` that created the space returns the original answer, `created = true`. A space must be created with `SPACE_CREATE` before any memory read or write in it; a read or write in a space never created is refused with `InvalidArgument` (code 64, `0x0040`) and the message "space not found". No write creates a space.
+`SPACE_CREATE` is idempotent: a create for an existing space returns the existing row with `created = false`, and a retry with the envelope idempotency key that created the space returns the original answer, `created = true`. A space must be created with `SPACE_CREATE` before any memory read or write in it; a read or write in a space never created is refused with `InvalidArgument` (code 64, `0x0040`) and the message "space not found". No write creates a space.
 
 `SPACE_DELETE` is GDPR erasure of the caller's effective space: every row under `(namespace, space)` is removed, hard and immediately. There is no soft mode.
 
@@ -559,7 +549,6 @@ The session registry. **Non-admin**, scoped to the caller's `(namespace, space)`
 struct SessionCreateRequest {
     session_id: SessionId,                   // the client's opaque u64
     title: Option<String>,
-    request_id: RequestId,
     act_as: Option<ActAs>,
 }
 
@@ -571,7 +560,6 @@ struct SessionListRequest {
 struct SessionDeleteRequest {
     session_id: SessionId,
     hard: bool,                              // false (default) = soft, 7-day grace; true = zero immediately
-    request_id: RequestId,
     act_as: Option<ActAs>,
 }
 ```
@@ -579,6 +567,25 @@ struct SessionDeleteRequest {
 `SESSION_CREATE` is idempotent. `SESSION_LIST` returns one space's sessions newest-first by `last_active`. The default session (`session_id = 0`) is **non-deletable**.
 
 These are the tenant-facing registry ops, and they are the only session surface that works: `SESSION_CREATE` carries the optional `title` and is `act_as`-aware. Sessions cannot be renamed through either interface.
+
+### SPACE_STATE (0x007D / 0x00FD)
+
+The request selects the effective space using optional `act_as`. The
+response reports counts and logical live bytes in the four store classes,
+with the current stats epoch. Records measure encoded memory values,
+vectors measure stored embedding bytes, lexical measures indexed UTF-8 text,
+and graph measures encoded entity and relation rows. Rebuilding statistics
+report `unknown/rebuilding`. Missing or corrupt statistics report
+`unknown/unavailable`. See the [CBOR layout](02_wire_format.md#9-operation-metadata).
+
+### RECEIPT_LOOKUP (0x007E / 0x00FE)
+
+The request carries optional `act_as` and exactly one lookup selector
+under `by`. A completed receipt under the effective space returns
+`found` with the original receipt. An admitted, unfinished operation
+returns `in_flight`. A missing, expired or out-of-scope receipt returns
+`not_found`. The lookup's own receipt is in its response envelope.
+See the [CBOR layout](02_wire_format.md#9-operation-metadata).
 
 ### 33a. LLM_CREDENTIAL_PUT_REQ (0x76) / GET (0x77) / DELETE (0x78) / VERIFY (0x79)
 
@@ -597,7 +604,6 @@ struct LlmCredentialPutRequest {
     provider: String,                        // "openai" | "anthropic"
     model: String,                           // what this key should serve
     api_key: String,                         // sealed on arrival; never returned
-    request_id: RequestId,
     act_as: Option<ActAs>,
     scope: CredentialScope,
 }
@@ -608,13 +614,11 @@ struct LlmCredentialGetRequest {
 }
 
 struct LlmCredentialDeleteRequest {
-    request_id: RequestId,
     act_as: Option<ActAs>,
     scope: CredentialScope,
 }
 
 struct LlmCredentialVerifyRequest {
-    request_id: RequestId,
     act_as: Option<ActAs>,
     scope: CredentialScope,
 }
@@ -1361,7 +1365,7 @@ struct MaterializeProceduralResponse {
 ```rust
 struct SpaceCreateResponse {
     space: String,                           // the human-readable structured space string, not the derived id
-    created: bool,                           // false when the space already existed; a retry of the creating request_id answers true again
+    created: bool,                           // false when the space already existed; a retry of the creating idempotency key answers true again
     created_at_unix_nanos: u64,
     last_active_unix_nanos: u64,
     memory_count: u64,

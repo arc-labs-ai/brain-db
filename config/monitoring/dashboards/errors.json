@@ -15,17 +15,17 @@
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum by (op) (rate(brain_request_total{status=\"error\"}[5m]))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        { "expr": "sum by (op) (rate(brain_requests_total{outcome=\"failed\"}[5m]))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
       ]
     },
     {
       "id": 2,
-      "title": "Request Timeout Rate",
+      "title": "Request Refusal Rate",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum by (op) (rate(brain_request_total{status=\"timeout\"}[5m]))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        { "expr": "sum by (op) (rate(brain_requests_total{outcome=\"refused\"}[5m]))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
       ]
     },
     {

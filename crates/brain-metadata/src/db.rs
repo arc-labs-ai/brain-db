@@ -514,6 +514,18 @@ impl MetadataDb {
         Self::finish_open(db, path)
     }
 
+    /// Open or create shard metadata and attribute backend traffic to its owner.
+    pub fn open_counted(
+        path: impl AsRef<Path>,
+        counters: Arc<crate::counting_backend::IoCounters>,
+    ) -> Result<Self, MetadataDbError> {
+        let path = path.as_ref().to_path_buf();
+        let mut builder = Database::builder();
+        builder.set_cache_size(crate::page_cache::metadata_bytes());
+        let db = crate::counting_backend::create_counted(&builder, &path, counters)?;
+        Self::finish_open(db, path)
+    }
+
     /// Open or create a metadata file with an admitted page cache.
     ///
     /// The cache must fit within the grant. The database and its outstanding

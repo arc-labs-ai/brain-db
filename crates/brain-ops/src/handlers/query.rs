@@ -64,7 +64,6 @@ pub fn handle_query_explain<K: brain_metadata::SubjectDataKeys>(
         include_edges: false,
         include_graph: query.entity_anchor.is_some(),
         include_text: true,
-        request_id: Some(query.request_id),
         txn_id: None,
         trace: false,
         act_as: None,

@@ -86,8 +86,6 @@ fn is_zero_u32(v: &u32) -> bool {
 pub struct EncodeRequest {
     pub text: String,
     pub session_id: WireSessionId,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Client-supplied event time — when the memory's content actually
@@ -220,8 +218,6 @@ pub struct EncodeVectorDirectRequest {
     pub kind: MemoryKindWire,
     pub salience_hint: f32,
     pub edges: Vec<EdgeRequest>,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     pub deduplicate: bool,
@@ -278,8 +274,6 @@ pub struct RecallRequest {
     /// text. Costs one batched read against the per-shard `texts`
     /// table. When unset, `MemoryResult.text` is the empty string.
     pub include_text: bool,
-    #[serde(with = "crate::cbor::opt_byte_array16")]
-    pub request_id: Option<WireUuid>,
     /// When set, RECALL reads against a snapshot that includes the
     /// txn's pending writes (read-your-writes).
     #[serde(with = "crate::cbor::opt_byte_array16")]
@@ -439,8 +433,6 @@ pub struct PlanRequest {
     pub strategy_hint: Option<PlanStrategy>,
     pub session_filter: Option<Vec<WireSessionId>>,
     #[serde(with = "crate::cbor::opt_byte_array16")]
-    pub request_id: Option<WireUuid>,
-    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Opt-in per-stage observability. When `true`, the FINAL response
     /// frame carries a populated `trace: PlanTrace` describing every node
@@ -475,8 +467,6 @@ pub struct ReasonRequest {
     pub max_inferences: u32,
     pub budget_wall_time_ms: u32,
     #[serde(with = "crate::cbor::opt_byte_array16")]
-    pub request_id: Option<WireUuid>,
-    #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Opt-in per-stage observability. When `true`, the FINAL response
     /// frame carries a populated `trace: ReasonTrace` describing the full
@@ -499,8 +489,6 @@ pub struct ReasonRequest {
 pub struct ForgetRequest {
     pub memory_id: WireMemoryId,
     pub mode: ForgetMode,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Effective identity this forget runs as, on behalf of the
@@ -810,8 +798,6 @@ pub struct MemoryFeedbackItem {
 /// that breaks one is refused whole, at construction and at decode.
 #[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum MemoryFeedbackBoundError {
-    #[error("request_id must be nonzero")]
-    NilRequestId,
     #[error("items must name at least one memory")]
     NoItems,
     #[error("items carries {count} entries; at most {MEMORY_FEEDBACK_MAX_ITEMS} are accepted")]
@@ -829,11 +815,11 @@ pub enum MemoryFeedbackBoundError {
 }
 
 /// `MEMORY_FEEDBACK_REQ` — the caller's verdicts on memories a recall
-/// returned. Idempotent on `request_id`: a repeat is answered from the first
-/// application's receipt and counts once.
+/// returned. When the envelope carries an idempotency key, a repeat is
+/// answered from the first application’s receipt and counts once.
 ///
 /// Holds 1..=[`MEMORY_FEEDBACK_MAX_ITEMS`] items, each naming a distinct
-/// memory, under a nonzero `request_id`. [`MemoryFeedbackRequest::new`] and
+/// memory. [`MemoryFeedbackRequest::new`] and
 /// the decoder refuse anything else.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(
@@ -841,24 +827,19 @@ pub enum MemoryFeedbackBoundError {
     into = "MemoryFeedbackRequestFields"
 )]
 pub struct MemoryFeedbackRequest {
-    request_id: WireUuid,
     recall_request_id: Option<WireUuid>,
     items: Vec<MemoryFeedbackItem>,
     act_as: Option<ActAs>,
 }
 
 impl MemoryFeedbackRequest {
-    /// Build a feedback request, refusing a nil `request_id`, an empty or
+    /// Build a feedback request, refusing empty or
     /// oversized `items`, and a memory named twice.
     pub fn new(
-        request_id: WireUuid,
         recall_request_id: Option<WireUuid>,
         items: Vec<MemoryFeedbackItem>,
         act_as: Option<ActAs>,
     ) -> Result<Self, MemoryFeedbackBoundError> {
-        if request_id == [0u8; 16] {
-            return Err(MemoryFeedbackBoundError::NilRequestId);
-        }
         if items.is_empty() {
             return Err(MemoryFeedbackBoundError::NoItems);
         }
@@ -875,17 +856,10 @@ impl MemoryFeedbackRequest {
             return Err(MemoryFeedbackBoundError::DuplicateMemory { memory_id: pair[0] });
         }
         Ok(Self {
-            request_id,
             recall_request_id,
             items,
             act_as,
         })
-    }
-
-    /// Idempotency key of this feedback.
-    #[must_use]
-    pub fn request_id(&self) -> WireUuid {
-        self.request_id
     }
 
     /// The recall whose results this feedback judges, when the caller kept it.
@@ -912,8 +886,6 @@ impl MemoryFeedbackRequest {
 /// [`MemoryFeedbackRequest::new`].
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct MemoryFeedbackRequestFields {
-    #[serde(with = "serde_bytes")]
-    request_id: WireUuid,
     #[serde(
         with = "crate::cbor::opt_byte_array16",
         default,
@@ -929,19 +901,13 @@ impl TryFrom<MemoryFeedbackRequestFields> for MemoryFeedbackRequest {
     type Error = MemoryFeedbackBoundError;
 
     fn try_from(fields: MemoryFeedbackRequestFields) -> Result<Self, Self::Error> {
-        Self::new(
-            fields.request_id,
-            fields.recall_request_id,
-            fields.items,
-            fields.act_as,
-        )
+        Self::new(fields.recall_request_id, fields.items, fields.act_as)
     }
 }
 
 impl From<MemoryFeedbackRequest> for MemoryFeedbackRequestFields {
     fn from(request: MemoryFeedbackRequest) -> Self {
         Self {
-            request_id: request.request_id,
             recall_request_id: request.recall_request_id,
             items: request.items,
             act_as: request.act_as,
@@ -2696,8 +2662,6 @@ pub struct LinkRequest {
     pub kind: EdgeKindWire,
     /// `[0, 1]` for most kinds; `[-1, 1]` for `Contradicts`.
     pub weight: f32,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Effective identity this link runs as, on behalf of the
@@ -2715,8 +2679,6 @@ pub struct UnlinkRequest {
     pub source: WireMemoryId,
     pub target: WireMemoryId,
     pub kind: EdgeKindWire,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     #[serde(with = "crate::cbor::opt_byte_array16")]
     pub txn_id: Option<WireUuid>,
     /// Effective identity this unlink runs as, on behalf of the
@@ -2948,7 +2910,6 @@ mod serde_smoke {
             kind: MemoryKindWire::Semantic,
             salience_hint: 0.5,
             edges: vec![],
-            request_id: [3u8; 16],
             txn_id: None,
             deduplicate: false,
             act_as: None,
@@ -2968,7 +2929,8 @@ mod serde_smoke {
 
         // The raw little-endian f32 trailer bytes must NOT appear inside
         // the CBOR section.
-        let raw = crate::cbor::f32_slice_to_le_bytes(&vector);
+        let mut raw = Vec::new();
+        crate::cbor::append_f32_le(&vector, &mut raw);
         assert!(
             !cbor_a.windows(raw.len()).any(|w| w == raw.as_slice()),
             "CBOR section must not contain the raw f32 vector bytes"
@@ -3006,7 +2968,6 @@ mod serde_smoke {
         let req = EncodeRequest {
             text: "trace me".into(),
             session_id: 3,
-            request_id: [7u8; 16],
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: None,
@@ -3144,7 +3105,6 @@ mod feedback_tests {
 
     fn request_fields(items: Vec<MemoryFeedbackItem>) -> MemoryFeedbackRequestFields {
         MemoryFeedbackRequestFields {
-            request_id: [7; 16],
             recall_request_id: None,
             items,
             act_as: None,
@@ -3154,7 +3114,6 @@ mod feedback_tests {
     #[test]
     fn feedback_request_round_trips_every_verdict() {
         let request = MemoryFeedbackRequest::new(
-            [7; 16],
             Some([9; 16]),
             vec![
                 item(11, FeedbackVerdictWire::Used),
@@ -3185,27 +3144,16 @@ mod feedback_tests {
 
     #[test]
     fn feedback_request_accepts_the_item_ceiling() {
-        let request = MemoryFeedbackRequest::new([7; 16], None, items(64), None).expect("64");
+        let request = MemoryFeedbackRequest::new(None, items(64), None).expect("64");
         let body = RequestBody::MemoryFeedback(request);
         let decoded = RequestBody::decode(body.opcode(), &body.encode()).expect("decode");
         assert_eq!(decoded, body);
     }
 
     #[test]
-    fn feedback_request_refuses_nil_request_id() {
-        assert_eq!(
-            MemoryFeedbackRequest::new([0; 16], None, items(1), None),
-            Err(MemoryFeedbackBoundError::NilRequestId)
-        );
-        let mut fields = request_fields(items(1));
-        fields.request_id = [0; 16];
-        assert_request_refused(&fields, "request_id must be nonzero");
-    }
-
-    #[test]
     fn feedback_request_refuses_no_items() {
         assert_eq!(
-            MemoryFeedbackRequest::new([7; 16], None, Vec::new(), None),
+            MemoryFeedbackRequest::new(None, Vec::new(), None),
             Err(MemoryFeedbackBoundError::NoItems)
         );
         assert_request_refused(&request_fields(Vec::new()), "at least one memory");
@@ -3214,7 +3162,7 @@ mod feedback_tests {
     #[test]
     fn feedback_request_refuses_items_over_the_ceiling() {
         assert_eq!(
-            MemoryFeedbackRequest::new([7; 16], None, items(65), None),
+            MemoryFeedbackRequest::new(None, items(65), None),
             Err(MemoryFeedbackBoundError::TooManyItems { count: 65 })
         );
         assert_request_refused(&request_fields(items(65)), "carries 65 entries");
@@ -3225,7 +3173,7 @@ mod feedback_tests {
         let mut twice = items(3);
         twice.push(item(1001, FeedbackVerdictWire::Wrong));
         assert_eq!(
-            MemoryFeedbackRequest::new([7; 16], None, twice.clone(), None),
+            MemoryFeedbackRequest::new(None, twice.clone(), None),
             Err(MemoryFeedbackBoundError::DuplicateMemory { memory_id: 1001 })
         );
         assert_request_refused(&request_fields(twice), "more than once");
@@ -3240,13 +3188,10 @@ mod feedback_tests {
         }
         #[derive(serde::Serialize)]
         struct RawRequest {
-            #[serde(with = "serde_bytes")]
-            request_id: WireUuid,
             items: Vec<RawItem>,
         }
         let frame = |verdict| {
             to_cbor_bytes(&RawRequest {
-                request_id: [7; 16],
                 items: vec![RawItem {
                     memory_id: 11,
                     verdict,

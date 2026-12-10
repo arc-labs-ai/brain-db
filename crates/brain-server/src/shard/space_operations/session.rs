@@ -100,7 +100,7 @@ impl SpaceOperations {
             let job = SessionForgetWrite {
                 session,
                 mode,
-                request_id: request.request_id,
+                request_id: caller.operation_key()?,
             };
             let batch = self.submit(key, job, JobClass::Foreground, None).await?;
             memories_forgotten += u64::from(batch.forgotten);

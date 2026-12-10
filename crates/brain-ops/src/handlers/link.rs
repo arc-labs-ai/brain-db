@@ -14,19 +14,24 @@ use crate::handlers::forget::GenerationRows;
 use crate::state::idempotency::{hash_link_request, hash_unlink_request};
 use crate::txn::{BufferedLink, BufferedReplay, BufferedUnlink, TxnBuffer};
 
-pub async fn handle_link(req: LinkRequest, ctx: &OpsContext) -> Result<LinkResponse, OpError> {
+pub async fn handle_link(
+    req: LinkRequest,
+    request_id: [u8; 16],
+    ctx: &OpsContext,
+) -> Result<LinkResponse, OpError> {
     validated_link_weight(&req)?;
     let (txn_id, reader) = exact_transaction(ctx, req.txn_id)?;
-    handle_link_in_txn(req, txn_id, ctx, reader)
+    handle_link_in_txn(req, request_id, txn_id, ctx, reader)
 }
 
 pub async fn handle_unlink(
     req: UnlinkRequest,
+    request_id: [u8; 16],
     ctx: &OpsContext,
 ) -> Result<UnlinkResponse, OpError> {
     validate_unlink(&req)?;
     let (txn_id, reader) = exact_transaction(ctx, req.txn_id)?;
-    handle_unlink_in_txn(req, txn_id, ctx, reader)
+    handle_unlink_in_txn(req, request_id, txn_id, ctx, reader)
 }
 
 fn exact_transaction(
@@ -83,6 +88,7 @@ fn exact_endpoint_states(
 
 fn handle_link_in_txn(
     req: LinkRequest,
+    request_id: [u8; 16],
     txn_id: [u8; 16],
     ctx: &OpsContext,
     reader: &ResidentSpaceRead,
@@ -91,7 +97,7 @@ fn handle_link_in_txn(
     let target = MemoryId::from(req.target);
     let kind = EdgeKind::from(req.kind);
     let op = LinkOp {
-        request_id: RequestId::from(req.request_id),
+        request_id: RequestId::from(request_id),
         source,
         target,
         kind,
@@ -101,7 +107,7 @@ fn handle_link_in_txn(
     let request_hash = hash_link_request(&op);
 
     let replay = |buf: &mut TxnBuffer| {
-        if let Some(prior) = buf.request_hashes.get(&req.request_id) {
+        if let Some(prior) = buf.request_hashes.get(&request_id) {
             if prior != &request_hash {
                 return Err(OpError::Conflict(
                     "link in-txn request_id replay with different params".into(),
@@ -114,7 +120,7 @@ fn handle_link_in_txn(
                 weight,
                 created_at_unix_nanos,
                 already_existed,
-            }) = buf.request_id_cache.get(&req.request_id)
+            }) = buf.request_id_cache.get(&request_id)
             {
                 return Ok(Some(LinkResponse {
                     source: (*source).into(),
@@ -174,14 +180,14 @@ fn handle_link_in_txn(
             target,
             kind,
             weight: req.weight,
-            request_id: req.request_id,
+            request_id,
             request_hash,
             created_at_unix_nanos: created_at,
             space_id: ctx.executor.caller_space,
         })?;
-        buf.request_hashes.insert(req.request_id, request_hash);
+        buf.request_hashes.insert(request_id, request_hash);
         buf.request_id_cache.insert(
-            req.request_id,
+            request_id,
             BufferedReplay::Link {
                 source,
                 target,
@@ -204,6 +210,7 @@ fn handle_link_in_txn(
 
 fn handle_unlink_in_txn(
     req: UnlinkRequest,
+    request_id: [u8; 16],
     txn_id: [u8; 16],
     ctx: &OpsContext,
     reader: &ResidentSpaceRead,
@@ -212,7 +219,7 @@ fn handle_unlink_in_txn(
     let target = MemoryId::from(req.target);
     let kind = EdgeKind::from(req.kind);
     let op = UnlinkOp {
-        request_id: RequestId::from(req.request_id),
+        request_id: RequestId::from(request_id),
         source,
         target,
         kind,
@@ -221,7 +228,7 @@ fn handle_unlink_in_txn(
     let request_hash = hash_unlink_request(&op);
 
     let cached = ctx.with_transaction_buffer(txn_id, |buf| {
-        if let Some(prior) = buf.request_hashes.get(&req.request_id) {
+        if let Some(prior) = buf.request_hashes.get(&request_id) {
             if prior != &request_hash {
                 return Err(OpError::Conflict(
                     "unlink in-txn request_id replay with different params".into(),
@@ -232,7 +239,7 @@ fn handle_unlink_in_txn(
                 target,
                 kind,
                 removed,
-            }) = buf.request_id_cache.get(&req.request_id)
+            }) = buf.request_id_cache.get(&request_id)
             {
                 return Ok(Some(UnlinkResponse {
                     source: (*source).into(),
@@ -272,7 +279,7 @@ fn handle_unlink_in_txn(
         source,
         target,
         kind,
-        request_id: req.request_id,
+        request_id,
         request_hash,
         created_at_unix_nanos: created_at,
         space_id: ctx.executor.caller_space,
@@ -287,9 +294,9 @@ fn handle_unlink_in_txn(
         if owns_endpoints {
             buf.mark_edge_unlinked(source, kind, target);
         }
-        buf.request_hashes.insert(req.request_id, request_hash);
+        buf.request_hashes.insert(request_id, request_hash);
         buf.request_id_cache.insert(
-            req.request_id,
+            request_id,
             BufferedReplay::Unlink {
                 source,
                 target,

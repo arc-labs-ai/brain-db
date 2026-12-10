@@ -2624,7 +2624,6 @@ mod tests {
             include_edges: true,
             include_graph: false,
             include_text: true,
-            request_id: None,
             txn_id: None,
             trace: false,
             act_as: None,

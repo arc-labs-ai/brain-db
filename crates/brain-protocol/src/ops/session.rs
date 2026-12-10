@@ -30,8 +30,6 @@ pub struct SessionCreateRequest {
     pub session_id: WireSessionId,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub title: Option<String>,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,
 }
@@ -81,8 +79,6 @@ pub struct SessionDeleteRequest {
     /// `true` ⇒ hard tombstone (immediate); `false` (default) ⇒ soft.
     #[serde(default)]
     pub hard: bool,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,
 }

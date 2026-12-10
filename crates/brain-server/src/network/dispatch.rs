@@ -18,6 +18,12 @@
 
 #![cfg(target_os = "linux")]
 
+use brain_protocol::envelope::{
+    carries_envelope, RequestEnvelope, ResponseEnvelope, ServerRequestId,
+};
+use brain_protocol::receipt::{Receipt, ReceiptOutcome};
+use brain_telemetry::StageClock;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -67,6 +73,8 @@ pub enum ConnPhase {
 
 /// Mutable per-connection state. Lives on the receiver-loop stack.
 pub struct ConnState {
+    operation_connection: Option<u64>,
+    operation_sequence: u32,
     pub phase: ConnPhase,
     pub connection_id: [u8; 16],
     pub negotiated_version: u8,
@@ -102,6 +110,8 @@ pub struct ConnState {
 impl ConnState {
     pub fn new(transport_confidential: bool) -> Self {
         Self {
+            operation_connection: None,
+            operation_sequence: 0,
             phase: ConnPhase::AwaitingHello,
             connection_id: [0u8; 16],
             negotiated_version: 0,
@@ -110,6 +120,21 @@ impl ConnState {
             txn_shards: TxnShardRouter::new(),
             transport_confidential,
         }
+    }
+
+    fn next_refusal_id(&mut self, topology: &Topology) -> ServerRequestId {
+        let connection = *self.operation_connection.get_or_insert_with(|| {
+            topology
+                .connection_sequence
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        });
+        self.operation_sequence = self
+            .operation_sequence
+            .checked_add(1)
+            .expect("connection operation sequence exhausted");
+        topology
+            .boot_nonce
+            .refused(connection, self.operation_sequence)
     }
 }
 
@@ -335,6 +360,8 @@ impl TxnShardRouter {
 /// the space-id hash + shard lookup.
 #[derive(Clone)]
 pub struct Topology {
+    pub boot_nonce: crate::shard::BootNonce,
+    pub connection_sequence: Arc<std::sync::atomic::AtomicU64>,
     pub shards: Arc<Vec<ShardHandle>>,
     pub routing: Arc<arc_swap::ArcSwap<RoutingTable>>,
     pub server_caps: Arc<ServerCapabilities>,
@@ -380,6 +407,10 @@ pub enum Action {
 }
 
 pub struct OpDispatch {
+    metadata: RequestEnvelope,
+    clock: StageClock,
+    refusal_id: ServerRequestId,
+    counts: Arc<crate::metrics::request::RequestMetrics>,
     pub stream_id: u32,
     pub req: RequestBody,
     pub target_shard: u16,
@@ -407,7 +438,42 @@ pub struct OpDispatch {
     pub act_as: Option<brain_protocol::ActAs>,
 }
 
+impl OpDispatch {
+    pub fn is_cancellable(&self) -> bool {
+        self.metadata.idempotency_key.is_none() && crate::shard::is_cancellable_read(&self.req)
+    }
+
+    pub fn ingress_refusal(&self) -> IngressRefusal {
+        IngressRefusal {
+            opcode: self.req.opcode().as_u16(),
+            id: self.refusal_id,
+        }
+    }
+
+    pub fn refuse(&self, frame: Frame) -> Frame {
+        self.ingress_refusal().attach(frame, &self.counts)
+    }
+}
+
+pub struct IngressRefusal {
+    opcode: u16,
+    id: ServerRequestId,
+}
+
+impl IngressRefusal {
+    pub fn attach(
+        &self,
+        mut frame: Frame,
+        counts: &crate::metrics::request::RequestMetrics,
+    ) -> Frame {
+        counts.record_ingress_refusal(self.opcode);
+        attach_ingress_receipt(&mut frame, self.opcode, self.id);
+        frame
+    }
+}
+
 pub struct SubscribeStart {
+    pub receipt_id: ServerRequestId,
     /// Stream id the SUBSCRIBE_REQ rode in on (and where SUBSCRIPTION_
     /// EVENT frames flow out).
     pub stream_id: u32,
@@ -429,6 +495,7 @@ pub struct SubscribeStart {
 
 pub enum CancelSubscribe {
     Unsubscribe {
+        receipt_id: ServerRequestId,
         request_stream_id: u32,
         req: brain_protocol::envelope::request::UnsubscribeRequest,
         bound_space: SpaceId,
@@ -447,6 +514,24 @@ pub enum CancelSubscribe {
 /// `state` for handshake / phase transitions. Pure aside from
 /// `SystemTime::now()` in PONG and AUTH_OK.
 pub fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Topology) -> Action {
+    let op = frame.header.opcode_u16();
+    let stream = frame.header.stream_id_u32();
+    let carries = Opcode::from_u16(op).map_or(stream != 0, carries_envelope);
+    let mut action = dispatch_frame_inner(frame, state, topology);
+    if carries {
+        if let Action::Inline(frame) | Action::CloseWith(frame) = &mut action {
+            if frame.header.opcode_u16() == Opcode::Error.as_u16() {
+                topology.request_metrics.record_ingress_refusal(op);
+            }
+            let id = state.next_refusal_id(topology);
+            attach_ingress_receipt(frame, op, id);
+        }
+    }
+    action
+}
+
+fn dispatch_frame_inner(frame: Frame, state: &mut ConnState, topology: &Topology) -> Action {
+    let clock = StageClock::start();
     let opcode = match Opcode::from_u16(frame.header.opcode_u16()) {
         Ok(o) => o,
         Err(_) => {
@@ -534,7 +619,28 @@ pub fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Topology) 
     }
 
     // Decode the body.
-    let req = match RequestBody::decode(opcode, &frame.payload) {
+    let (metadata, payload) = if carries_envelope(opcode) {
+        match RequestEnvelope::decode_prefix(&frame.payload) {
+            Ok(prefix) => prefix,
+            Err(error) => {
+                return Action::Inline(error_frame(
+                    stream_id,
+                    protocol_error_to_code(&error),
+                    &error.to_string(),
+                ));
+            }
+        }
+    } else {
+        (RequestEnvelope::default(), frame.payload.as_slice())
+    };
+    if metadata
+        .trace_context
+        .as_ref()
+        .is_some_and(|context| context.parent().is_none())
+    {
+        topology.request_metrics.record_malformed_trace_context();
+    }
+    let req = match RequestBody::decode(opcode, payload) {
         Ok(b) => b,
         Err(e) => {
             return Action::Inline(error_frame(
@@ -606,6 +712,7 @@ pub fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Topology) 
                 ));
             }
             return Action::Subscribe(SubscribeStart {
+                receipt_id: state.next_refusal_id(topology),
                 stream_id,
                 req: sub_req,
                 target_shard,
@@ -615,6 +722,7 @@ pub fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Topology) 
         }
         RequestBody::Unsubscribe(un_req) => {
             return Action::CancelSubscribe(CancelSubscribe::Unsubscribe {
+                receipt_id: state.next_refusal_id(topology),
                 request_stream_id: stream_id,
                 req: un_req,
                 bound_space: scope.space_id,
@@ -638,6 +746,15 @@ pub fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Topology) 
     let mut target_shard =
         pick_target_shard(bound_shard, &routing, brain_protocol::act_as_of(&req))
             .unwrap_or(bound_shard);
+    if let RequestBody::ReceiptLookup(request) = &req {
+        if let brain_protocol::ops::receipt_lookup::ReceiptLookupBy::ServerRequestId(id) =
+            request.by
+        {
+            if usize::from(id.shard()) < topology.shards.len() {
+                target_shard = id.shard();
+            }
+        }
+    }
     // Transaction shard affinity. A txn's `TxnStore` lives on the shard the
     // `TXN_BEGIN` landed on; a delegated begin routes to the target space's
     // shard (via `pick_target_shard`'s `act_as` branch), but the matching
@@ -687,6 +804,10 @@ pub fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Topology) 
     let act_as = brain_protocol::act_as_of(&req).cloned();
 
     Action::OpDispatch(OpDispatch {
+        metadata,
+        clock,
+        refusal_id: state.next_refusal_id(topology),
+        counts: topology.request_metrics.clone(),
         stream_id: frame.header.stream_id_u32(),
         req,
         target_shard,
@@ -898,10 +1019,12 @@ pub async fn run_op_dispatch(
         _ => None,
     };
     let stream_id = op.stream_id;
+    let opcode = op.req.opcode();
+    let refuse = |frame| vec![op.refuse(frame)];
     let shard = match shards.get(op.target_shard as usize) {
         Some(s) => s,
         None => {
-            return vec![error_frame(
+            return refuse(error_frame(
                 stream_id,
                 ErrorCode::ShardUnavailable,
                 &format!(
@@ -909,7 +1032,7 @@ pub async fn run_op_dispatch(
                     op.target_shard,
                     shards.len()
                 ),
-            )];
+            ));
         }
     };
     // Build the caller. For an `act_as` request the effective caller runs as
@@ -928,22 +1051,21 @@ pub async fn run_op_dispatch(
                 if let Some(begin) = &mut pending_begin {
                     begin.kind = TxnRouteOutcomeKind::BeginRejected;
                 }
-                return vec![error_frame(stream_id, ErrorCode::ActAsDenied, &message)];
+                return refuse(error_frame(stream_id, ErrorCode::ActAsDenied, &message));
             }
         },
         None => op.scope.to_caller(op.connection_id),
     };
-    let opcode = op.req.opcode();
     if matches!(&op.req, RequestBody::Recall(recall) if recall.scope == RecallScopeWire::Namespace)
     {
         if let Err(error) = caller.require(bits::RECALL, "RECALL") {
-            return vec![error_frame_from_op_error(opcode, stream_id, &error)];
+            return refuse(error_frame_from_op_error(opcode, stream_id, &error));
         }
-        return vec![error_frame(
+        return refuse(error_frame(
             stream_id,
             ErrorCode::InvalidArgument,
             "recall requires exactly one space",
-        )];
+        ));
     }
     // A delegated caller can never hold LLM_CREDENTIAL (it is not delegable),
     // so this only ever matters for the principal's own identity.
@@ -952,56 +1074,28 @@ pub async fn run_op_dispatch(
     } else {
         caller
     };
-    // Root of the per-request trace. Held open for the whole op; the shard
-    // re-enters a clone via `.instrument()` so `brain.encode` nests under it
-    // across the Tokio→Glommio hop. This is a trace root while the wire carries
-    // no `traceparent`; once the wire carries one it becomes a child of the
-    // remote context.
-    //
-    // `brain.space_id` is the EFFECTIVE identity (the target under act_as).
-    // Under delegation we also record the acting connection principal —
-    // per RFC 8693 the acting party is never erased from the audit trail.
-    let request_span = tracing::info_span!(
-        "client.request",
-        brain.operation = ?opcode,
-        brain.space_id = %caller.space_id.0,
-        brain.shard = op.target_shard,
-        brain.stream_id = stream_id,
-        trace_id = tracing::field::Empty,
-        span_id = tracing::field::Empty,
-        brain.act_as = tracing::field::Empty,
-        brain.principal_space_id = tracing::field::Empty,
-        brain.principal_key_hash = tracing::field::Empty,
-    );
-    if caller.delegated {
-        request_span.record("brain.act_as", true);
-        request_span.record(
-            "brain.principal_space_id",
-            tracing::field::display(op.scope.space_id.0),
-        );
-        request_span.record(
-            "brain.principal_key_hash",
-            tracing::field::display(hex32(&op.scope.key_hash)),
-        );
-    }
-    // Surface the OTel trace/span id on the request span so the JSON log
-    // formatter (which emits span fields) carries them — operators pivot
-    // trace↔logs by id. The id is assigned synchronously when the OTel layer
-    // sees the new span, so it is readable here. No-op when tracing is
-    // disabled: the context then holds an invalid (all-zero) span context.
-    {
-        use opentelemetry::trace::TraceContextExt as _;
-        use tracing_opentelemetry::OpenTelemetrySpanExt as _;
-        let cx = request_span.context();
-        let span_ctx = cx.span().span_context().clone();
-        if span_ctx.is_valid() {
-            request_span.record("trace_id", span_ctx.trace_id().to_string());
-            request_span.record("span_id", span_ctx.span_id().to_string());
-        }
-    }
-    let result = shard
-        .dispatch_op(op.req, caller, request_span.clone())
+    let refusal_id = op.refusal_id;
+    let counts = op.counts;
+    let completed = shard
+        .dispatch_operation(
+            op.req,
+            caller,
+            tracing::Span::current(),
+            op.metadata,
+            op.clock,
+        )
         .await;
+    let (result, envelope) = match completed {
+        Ok(reply) => {
+            let envelope = ResponseEnvelope {
+                server_request_id: reply.receipt.server_request_id,
+                receipt: reply.receipt,
+                trace_id: reply.trace_id,
+            };
+            (reply.result, Some(envelope))
+        }
+        Err(error) => (Err(error), None),
+    };
 
     if let (Some(tx), Some(kind)) = (txn_route_tx.as_ref(), txn_kind) {
         if let Some(outcome) = classify_txn_route_outcome(kind, &result) {
@@ -1013,7 +1107,23 @@ pub async fn run_op_dispatch(
         }
     }
 
-    frames_from_dispatch_result(opcode, stream_id, result)
+    let mut frames = frames_from_dispatch_result(opcode, stream_id, result);
+    if let Some(envelope) = envelope {
+        if let Some((last, preceding)) = frames.split_last_mut() {
+            for (index, frame) in preceding.iter_mut().enumerate() {
+                attach_envelope(frame, envelope.clone());
+                if frame.header.opcode_u16() == Opcode::Error.as_u16() {
+                    frames.truncate(index + 1);
+                    return frames;
+                }
+            }
+            attach_envelope(last, envelope);
+        }
+    } else if let Some(first) = frames.first_mut() {
+        counts.record_ingress_refusal(opcode.as_u16());
+        attach_ingress_receipt(first, opcode.as_u16(), refusal_id);
+    }
+    frames
 }
 
 fn frames_from_dispatch_result(
@@ -1371,11 +1481,9 @@ fn error_details_for(e: &OpError) -> Option<ErrorDetails> {
     }
 }
 
-pub fn error_frame_from_op_error(opcode: Opcode, stream_id: u32, e: &OpError) -> Frame {
+fn wire_error(e: &OpError) -> (ErrorCode, Option<u32>) {
     use brain_ops::error::ErrorCode as OpCode;
-
-    let op_code = e.error_code();
-    let (code, retry_after_ms) = match op_code {
+    match e.error_code() {
         OpCode::InvalidRequest => (ErrorCode::InvalidArgument, None),
         OpCode::SpaceRequired => (ErrorCode::SpaceRequired, None),
         OpCode::ExactSpaceUnsupported => (ErrorCode::ExactSpaceUnsupported, None),
@@ -1407,7 +1515,69 @@ pub fn error_frame_from_op_error(opcode: Opcode, stream_id: u32, e: &OpError) ->
         OpCode::QueryTimeout => (ErrorCode::QueryTimeout, None),
         OpCode::Cancelled => (ErrorCode::Cancelled, None),
         OpCode::InternalError => (ErrorCode::Internal, None),
+    }
+}
+
+pub fn receipt_outcome(result: &Result<brain_ops::DispatchOutcome, OpError>) -> ReceiptOutcome {
+    match result {
+        Ok(_) => ReceiptOutcome::Ok,
+        Err(error) => outcome_for_code(wire_error(error).0),
+    }
+}
+
+fn outcome_for_code(code: ErrorCode) -> ReceiptOutcome {
+    let wire = ErrorCodeWire::from(code) as u16;
+    if matches!(
+        code.category(),
+        brain_protocol::error::ErrorCategory::Internal
+            | brain_protocol::error::ErrorCategory::OperatorIntervention
+    ) {
+        ReceiptOutcome::Failed { code: wire }
+    } else {
+        ReceiptOutcome::Refused { code: wire }
+    }
+}
+
+pub fn attach_ingress_receipt(frame: &mut Frame, opcode: u16, id: ServerRequestId) {
+    let outcome = match ResponseBody::decode(Opcode::Error, &frame.payload) {
+        Ok(ResponseBody::Error(error)) => ReceiptOutcome::Refused { code: error.code },
+        _ => ReceiptOutcome::Ok,
     };
+    attach_envelope(
+        frame,
+        ResponseEnvelope {
+            server_request_id: id,
+            receipt: Receipt::new(opcode, id, outcome),
+            trace_id: None,
+        },
+    );
+}
+
+fn attach_envelope(frame: &mut Frame, mut envelope: ResponseEnvelope) {
+    let opcode = frame.header.opcode_u16();
+    let flags = frame.header.flags_u8();
+    let stream = frame.header.stream_id_u32();
+    let mut payload = Vec::with_capacity(frame.payload.len());
+    envelope.encode_into(&mut payload);
+    payload.extend_from_slice(&frame.payload);
+    match Frame::try_new(opcode, flags, stream, payload) {
+        Ok(encoded) => *frame = encoded,
+        Err(_) => {
+            *frame = oversize_response_frame(stream, frame.payload.len());
+            envelope.receipt.outcome = outcome_for_code(ErrorCode::OversizePayload);
+            let mut payload = Vec::new();
+            envelope.encode_into(&mut payload);
+            payload.extend_from_slice(&frame.payload);
+            *frame = Frame::new(Opcode::Error.as_u16(), FLAG_EOS, stream, payload);
+        }
+    }
+}
+
+pub fn error_frame_from_op_error(opcode: Opcode, stream_id: u32, e: &OpError) -> Frame {
+    use brain_ops::error::ErrorCode as OpCode;
+
+    let op_code = e.error_code();
+    let (code, retry_after_ms) = wire_error(e);
     let wire_code = ErrorCodeWire::from(code) as u16;
     if matches!(op_code, OpCode::InternalError | OpCode::PermanentFault) {
         let diagnostic = match e {
@@ -1555,6 +1725,8 @@ mod tests {
         // dropped at the end of the test anyway.
         std::mem::forget(tmp);
         Topology {
+            boot_nonce: crate::shard::BootNonce::from_clock(),
+            connection_sequence: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             shards: Arc::new(Vec::new()),
             routing: Arc::new(arc_swap::ArcSwap::from_pointee(
                 RoutingTable::new(1, std::collections::HashMap::new()).unwrap(),
@@ -1579,6 +1751,8 @@ mod tests {
         );
         std::mem::forget(tmp);
         Topology {
+            boot_nonce: crate::shard::BootNonce::from_clock(),
+            connection_sequence: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             shards: Arc::new(Vec::new()),
             routing: Arc::new(arc_swap::ArcSwap::from_pointee(
                 RoutingTable::new(shard_count, std::collections::HashMap::new()).unwrap(),
@@ -1631,14 +1805,13 @@ mod tests {
         let body = RequestBody::Encode(brain_protocol::envelope::request::EncodeRequest {
             text: "hello".into(),
             session_id: 0,
-            request_id: [0u8; 16],
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: None,
             wait: brain_protocol::WaitMode::Ack,
             allow_duplicates: false,
         });
-        let frame = Frame::new(Opcode::EncodeReq.as_u16(), FLAG_EOS, 1, body.encode());
+        let frame = operation_frame(Opcode::EncodeReq.as_u16(), 1, &body);
         let action = dispatch_frame(frame, &mut state, &topo);
         match action {
             Action::Inline(f) => {
@@ -1787,7 +1960,7 @@ mod tests {
             ),
         ] {
             let opcode = request.opcode();
-            let frame = Frame::new(opcode.as_u16(), FLAG_EOS, 5, request.encode());
+            let frame = operation_frame(opcode.as_u16(), 5, &request);
             // Only Subscribe and CancelSubscribe can change the registry.
             let Action::Inline(response) = dispatch_frame(frame, &mut state, &topology) else {
                 panic!("{opcode:?} should return an inline refusal");
@@ -1803,18 +1976,26 @@ mod tests {
         a
     }
 
+    fn operation_frame(opcode: u16, stream: u32, body: &RequestBody) -> Frame {
+        let mut payload = Vec::new();
+        RequestEnvelope::default()
+            .encode_into(&mut payload)
+            .unwrap();
+        payload.extend(body.encode());
+        Frame::new(opcode, FLAG_EOS, stream, payload)
+    }
+
     fn encode_op_frame() -> Frame {
         let body = RequestBody::Encode(brain_protocol::envelope::request::EncodeRequest {
             text: "hello".into(),
             session_id: 0,
-            request_id: [0u8; 16],
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: None,
             wait: brain_protocol::WaitMode::Ack,
             allow_duplicates: false,
         });
-        Frame::new(Opcode::EncodeReq.as_u16(), FLAG_EOS, 1, body.encode())
+        operation_frame(Opcode::EncodeReq.as_u16(), 1, &body)
     }
 
     /// Drive HELLO + AUTH with `secret` and return the established state.
@@ -1910,7 +2091,14 @@ mod tests {
     /// The wire code carried by an ERROR frame.
     fn error_code_of(frame: &Frame) -> u16 {
         assert_eq!(frame.header.opcode_u16(), Opcode::Error.as_u16());
-        match ResponseBody::decode(Opcode::Error, &frame.payload).expect("error body decodes") {
+        let body = if frame.header.stream_id_u32() == 0 {
+            &frame.payload
+        } else {
+            ResponseEnvelope::decode_prefix(&frame.payload)
+                .expect("error envelope decodes")
+                .1
+        };
+        match ResponseBody::decode(Opcode::Error, body).expect("error body decodes") {
             ResponseBody::Error(e) => e.code,
             other => panic!("expected an error response, got {other:?}"),
         }
@@ -2070,7 +2258,7 @@ mod tests {
             timeout_seconds: 30,
             act_as: Some(act_as),
         });
-        let frame = Frame::new(Opcode::TxnBegin.as_u16(), FLAG_EOS, 1, begin.encode());
+        let frame = operation_frame(Opcode::TxnBegin.as_u16(), 1, &begin);
         match dispatch_frame(frame, &mut state, &topo) {
             Action::OpDispatch(op) => {
                 assert_eq!(
@@ -2086,7 +2274,7 @@ mod tests {
         // NOT the bound shard.
         let commit =
             RequestBody::TxnCommit(brain_protocol::envelope::request::TxnCommitRequest { txn_id });
-        let frame = Frame::new(Opcode::TxnCommit.as_u16(), FLAG_EOS, 3, commit.encode());
+        let frame = operation_frame(Opcode::TxnCommit.as_u16(), 3, &commit);
         match dispatch_frame(frame, &mut state, &topo) {
             Action::OpDispatch(op) => {
                 assert_eq!(
@@ -2103,7 +2291,7 @@ mod tests {
         // response is reachable.
         let commit =
             RequestBody::TxnCommit(brain_protocol::envelope::request::TxnCommitRequest { txn_id });
-        let frame = Frame::new(Opcode::TxnCommit.as_u16(), FLAG_EOS, 5, commit.encode());
+        let frame = operation_frame(Opcode::TxnCommit.as_u16(), 5, &commit);
         match dispatch_frame(frame, &mut state, &topo) {
             Action::OpDispatch(op) => assert_eq!(op.target_shard, target_shard),
             _ => panic!("expected OpDispatch for retried TXN_COMMIT"),
@@ -2112,7 +2300,7 @@ mod tests {
         // TXN_ABORT for the same txn is likewise pinned to the begin shard.
         let abort =
             RequestBody::TxnAbort(brain_protocol::envelope::request::TxnAbortRequest { txn_id });
-        let frame = Frame::new(Opcode::TxnAbort.as_u16(), FLAG_EOS, 7, abort.encode());
+        let frame = operation_frame(Opcode::TxnAbort.as_u16(), 7, &abort);
         match dispatch_frame(frame, &mut state, &topo) {
             Action::OpDispatch(op) => {
                 assert_eq!(
@@ -2192,7 +2380,6 @@ mod tests {
             let body = RequestBody::Encode(brain_protocol::envelope::request::EncodeRequest {
                 text: "hello".into(),
                 session_id: 0,
-                request_id: [stream as u8; 16],
                 txn_id: None,
                 occurred_at_unix_nanos: None,
                 act_as: Some(brain_protocol::ActAs {
@@ -2204,7 +2391,7 @@ mod tests {
                 wait: brain_protocol::WaitMode::Ack,
                 allow_duplicates: false,
             });
-            let frame = Frame::new(Opcode::EncodeReq.as_u16(), FLAG_EOS, stream, body.encode());
+            let frame = operation_frame(Opcode::EncodeReq.as_u16(), stream, &body);
             match dispatch_frame(frame, &mut state, &topo) {
                 Action::OpDispatch(op) => {
                     shards_reached.insert(op.target_shard);
@@ -2384,11 +2571,14 @@ mod tests {
             timeout_seconds: 30,
             act_as: None,
         });
-        let frame = Frame::new(Opcode::TxnBegin.as_u16(), FLAG_EOS, 1, begin.encode());
+        let frame = operation_frame(Opcode::TxnBegin.as_u16(), 1, &begin);
         match dispatch_frame(frame, &mut state, &topo) {
             Action::Inline(reply) => {
                 assert_eq!(reply.header.opcode_u16(), Opcode::Error.as_u16());
-                match ResponseBody::decode(Opcode::Error, &reply.payload) {
+                match ResponseBody::decode(
+                    Opcode::Error,
+                    ResponseEnvelope::decode_prefix(&reply.payload).unwrap().1,
+                ) {
                     Ok(ResponseBody::Error(e)) => assert_eq!(
                         e.code,
                         ErrorCodeWire::from(ErrorCode::TransactionLimitExceeded) as u16,
@@ -2408,7 +2598,7 @@ mod tests {
         let commit = RequestBody::TxnCommit(brain_protocol::envelope::request::TxnCommitRequest {
             txn_id: first_open,
         });
-        let frame = Frame::new(Opcode::TxnCommit.as_u16(), FLAG_EOS, 3, commit.encode());
+        let frame = operation_frame(Opcode::TxnCommit.as_u16(), 3, &commit);
         match dispatch_frame(frame, &mut state, &topo) {
             Action::OpDispatch(op) => assert_eq!(
                 op.target_shard, bound_shard,
@@ -2440,7 +2630,7 @@ mod tests {
                 timeout_seconds: 30,
                 act_as: None,
             });
-            Frame::new(Opcode::TxnBegin.as_u16(), FLAG_EOS, 1, begin.encode())
+            operation_frame(Opcode::TxnBegin.as_u16(), 1, &begin)
         };
 
         for i in 0..ACTIVE_TXN_ROUTE_CAP {
@@ -2586,7 +2776,7 @@ mod tests {
                 let mut state = establish(&topo, minted.secret_bytes.to_vec());
                 let dispatch_terminal =
                     |state: &mut ConnState, opcode: Opcode, req: &RequestBody| {
-                        let frame = Frame::new(opcode.as_u16(), FLAG_EOS, 3, req.encode());
+                        let frame = operation_frame(opcode.as_u16(), 3, req);
                         let Action::OpDispatch(op) = dispatch_frame(frame, state, &topo) else {
                             panic!("expected terminal dispatch");
                         };
@@ -2691,7 +2881,7 @@ mod tests {
         let commit = RequestBody::TxnCommit(TxnCommitRequest { txn_id });
         let abort = RequestBody::TxnAbort(TxnAbortRequest { txn_id });
         let dispatch = |state: &mut ConnState, opcode: Opcode, req: &RequestBody, cell: &str| {
-            let frame = Frame::new(opcode.as_u16(), FLAG_EOS, 1, req.encode());
+            let frame = operation_frame(opcode.as_u16(), 1, req);
             let Action::OpDispatch(op) = dispatch_frame(frame, state, &topo) else {
                 panic!("{cell}: expected transaction dispatch");
             };
@@ -2875,6 +3065,10 @@ mod tests {
         let txn_id = [0x33; 16];
         assert!(router.begin(txn_id, 4));
         let op = OpDispatch {
+            refusal_id: ServerRequestId(1),
+            metadata: RequestEnvelope::default(),
+            clock: StageClock::start(),
+            counts: Arc::new(crate::metrics::request::RequestMetrics::new()),
             stream_id: 3,
             req: RequestBody::TxnBegin(brain_protocol::envelope::request::TxnBeginRequest {
                 txn_id,
@@ -2889,9 +3083,13 @@ mod tests {
         };
         let (tx, rx) = flume::unbounded();
         let frames = run_op_dispatch(op, Arc::new(Vec::new()), Some(tx)).await;
-        let ResponseBody::Error(error) =
-            ResponseBody::decode(Opcode::Error, &frames[0].payload).unwrap()
-        else {
+        let ResponseBody::Error(error) = ResponseBody::decode(
+            Opcode::Error,
+            ResponseEnvelope::decode_prefix(&frames[0].payload)
+                .unwrap()
+                .1,
+        )
+        .unwrap() else {
             panic!("expected a shard-unavailable error");
         };
         assert_eq!(error.code, ErrorCodeWire::ShardUnavailable as u16);
@@ -3075,7 +3273,7 @@ mod tests {
         let commit = RequestBody::TxnCommit(brain_protocol::envelope::request::TxnCommitRequest {
             txn_id: [0x11; 16],
         });
-        let frame = Frame::new(Opcode::TxnCommit.as_u16(), FLAG_EOS, 1, commit.encode());
+        let frame = operation_frame(Opcode::TxnCommit.as_u16(), 1, &commit);
         match dispatch_frame(frame, &mut state, &topo) {
             Action::OpDispatch(op) => assert_eq!(op.target_shard, bound_shard),
             _ => panic!("expected OpDispatch"),
@@ -3203,7 +3401,7 @@ mod tests {
             timeout_seconds: 30,
             act_as: None,
         });
-        let frame = Frame::new(Opcode::TxnBegin.as_u16(), FLAG_EOS, 1, begin.encode());
+        let frame = operation_frame(Opcode::TxnBegin.as_u16(), 1, &begin);
         assert!(matches!(
             dispatch_frame(frame, &mut state, &topo),
             Action::OpDispatch(_)
@@ -3212,7 +3410,7 @@ mod tests {
 
         let commit =
             RequestBody::TxnCommit(brain_protocol::envelope::request::TxnCommitRequest { txn_id });
-        let frame = Frame::new(Opcode::TxnCommit.as_u16(), FLAG_EOS, 3, commit.encode());
+        let frame = operation_frame(Opcode::TxnCommit.as_u16(), 3, &commit);
         assert!(matches!(
             dispatch_frame(frame, &mut state, &topo),
             Action::OpDispatch(_)
@@ -3250,6 +3448,10 @@ mod tests {
     async fn commit_that_never_reaches_shard_reports_no_terminal() {
         let (tx, rx) = flume::unbounded::<TxnRouteOutcome>();
         let op = OpDispatch {
+            refusal_id: ServerRequestId(1),
+            metadata: RequestEnvelope::default(),
+            clock: StageClock::start(),
+            counts: Arc::new(crate::metrics::request::RequestMetrics::new()),
             stream_id: 3,
             req: RequestBody::TxnCommit(brain_protocol::envelope::request::TxnCommitRequest {
                 txn_id: [0x9c; 16],

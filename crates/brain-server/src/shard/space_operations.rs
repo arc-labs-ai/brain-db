@@ -446,6 +446,30 @@ impl SpaceOperations {
             .ok_or_else(|| unavailable("namespace has no registered name"))
     }
 
+    pub fn receipt_namespace(
+        &self,
+        caller: &RequestCaller,
+        create: Option<brain_protocol::SpaceCreateRequest>,
+    ) -> Result<[u8; 16], OpError> {
+        let catalog = self.stores.catalog();
+        let paths = match self.resolve_authenticated_namespace(caller) {
+            Ok(id) => catalog.lookup(id),
+            Err(OpError::NotFound { .. }) if create.is_some() => None,
+            Err(error) => return Err(error),
+        };
+        if let Some(paths) = paths {
+            return Ok(*paths.uuid().as_bytes());
+        }
+
+        let request = create.ok_or_else(|| unavailable("namespace address is unavailable"))?;
+        brain_ops::dispatch::prepare_native_space_create(caller.clone(), request)?;
+        let id = self.stores.admit_namespace(&caller.namespace)?;
+        catalog
+            .lookup(id)
+            .map(|paths| *paths.uuid().as_bytes())
+            .ok_or_else(|| unavailable("namespace address is unavailable"))
+    }
+
     fn resolve_authenticated_namespace(
         &self,
         caller: &RequestCaller,

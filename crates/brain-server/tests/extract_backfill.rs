@@ -110,13 +110,13 @@ async fn handshake(client: &mut TcpStream, token: &[u8]) {
 
 async fn round_trip(client: &mut TcpStream, stream_id: u32, req: RequestBody) -> ResponseBody {
     let opcode = req.opcode().as_u16();
-    let payload = req.encode();
+    let payload = support_harness::operation_payload(&req, None);
     send_frame(client, Frame::new(opcode, FLAG_EOS, stream_id, payload)).await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
     ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode resp")
 }
@@ -125,7 +125,6 @@ async fn round_trip(client: &mut TcpStream, stream_id: u32, req: RequestBody) ->
 async fn create_space(client: &mut TcpStream, stream_id: u32) {
     let req = SpaceCreateRequest {
         metadata: None,
-        request_id: *Uuid::now_v7().as_bytes(),
         act_as: None,
     };
     match round_trip(client, stream_id, RequestBody::SpaceCreate(req)).await {
@@ -169,7 +168,6 @@ async fn encode_one(client: &mut TcpStream, stream_id: u32, text: &str) -> Memor
     let req = EncodeRequest {
         text: text.into(),
         session_id: 1,
-        request_id: *Uuid::now_v7().as_bytes(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,

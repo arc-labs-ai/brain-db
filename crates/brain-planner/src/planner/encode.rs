@@ -50,6 +50,7 @@ pub const DEFAULT_ENCODE_SALIENCE: f32 = 0.5;
 /// always reports the policy kind/salience, dedup on, and no edges.
 pub fn plan_encode_inner(
     req: &EncodeRequest,
+    request_id: RequestId,
     ctx: &PlannerContext,
 ) -> Result<EncodePlan, PlanError> {
     validate_text(&req.text)?;
@@ -61,9 +62,7 @@ pub fn plan_encode_inner(
 
     Ok(EncodePlan {
         shard: 0,
-        idempotency_check: IdempotencyCheckStep {
-            request_id: RequestId::from(req.request_id),
-        },
+        idempotency_check: IdempotencyCheckStep { request_id },
         embedding: EmbeddingStep {
             text: req.text.clone(),
             cache_lookup: true,
@@ -185,7 +184,6 @@ mod tests {
         EncodeRequest {
             text: "hello".into(),
             session_id: 42,
-            request_id: [1u8; 16],
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: None,
@@ -196,7 +194,12 @@ mod tests {
 
     #[test]
     fn happy_path_plan_shape() {
-        let plan = plan_encode_inner(&base_request(), &PlannerContext::default()).unwrap();
+        let plan = plan_encode_inner(
+            &base_request(),
+            RequestId::from([1u8; 16]),
+            &PlannerContext::default(),
+        )
+        .unwrap();
         assert_eq!(plan.shard, 0);
         match plan.context_resolution {
             ContextResolutionStep::Explicit(id) => assert_eq!(id, SessionId(42)),
@@ -218,7 +221,12 @@ mod tests {
     /// the server policy, never client-supplied machinery.
     #[test]
     fn router_defaults_are_applied() {
-        let plan = plan_encode_inner(&base_request(), &PlannerContext::default()).unwrap();
+        let plan = plan_encode_inner(
+            &base_request(),
+            RequestId::from([1u8; 16]),
+            &PlannerContext::default(),
+        )
+        .unwrap();
         assert_eq!(plan.wal_append.kind, DEFAULT_ENCODE_KIND);
         assert!((plan.wal_append.salience_initial - DEFAULT_ENCODE_SALIENCE).abs() < f32::EPSILON);
         assert!(plan.deduplicate, "text encode dedup is always on");
@@ -229,7 +237,7 @@ mod tests {
     fn empty_text_is_rejected() {
         let mut r = base_request();
         r.text = String::new();
-        match plan_encode_inner(&r, &PlannerContext::default()) {
+        match plan_encode_inner(&r, RequestId::from([1u8; 16]), &PlannerContext::default()) {
             Err(PlanError::InvalidParameters { field, .. }) => assert_eq!(field, "text"),
             other => panic!("expected InvalidParameters[text], got {other:?}"),
         }
@@ -251,7 +259,7 @@ mod tests {
         ] {
             let mut r = base_request();
             r.text = blank.to_string();
-            match plan_encode_inner(&r, &PlannerContext::default()) {
+            match plan_encode_inner(&r, RequestId::from([1u8; 16]), &PlannerContext::default()) {
                 Err(PlanError::InvalidParameters { field, reason }) => {
                     assert_eq!(field, "text", "{blank:?}");
                     assert!(
@@ -277,7 +285,9 @@ mod tests {
     fn text_with_surrounding_whitespace_is_accepted() {
         let mut r = base_request();
         r.text = "  a real memory  ".to_string();
-        assert!(plan_encode_inner(&r, &PlannerContext::default()).is_ok());
+        assert!(
+            plan_encode_inner(&r, RequestId::from([1u8; 16]), &PlannerContext::default()).is_ok()
+        );
         assert!(
             validate_text(" x ").is_ok(),
             "one real character is content"
@@ -288,7 +298,7 @@ mod tests {
     fn oversize_text_is_rejected() {
         let mut r = base_request();
         r.text = "a".repeat(MAX_TEXT_BYTES + 1);
-        match plan_encode_inner(&r, &PlannerContext::default()) {
+        match plan_encode_inner(&r, RequestId::from([1u8; 16]), &PlannerContext::default()) {
             Err(PlanError::InvalidParameters { field, reason }) => {
                 assert_eq!(field, "text");
                 assert!(reason.contains("MAX_TEXT_BYTES"));

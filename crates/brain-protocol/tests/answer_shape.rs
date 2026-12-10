@@ -154,7 +154,6 @@ fn base_request() -> RecallRequest {
         include_edges: false,
         include_graph: false,
         include_text: true,
-        request_id: None,
         txn_id: None,
         trace: false,
         act_as: None,

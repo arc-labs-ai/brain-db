@@ -114,7 +114,7 @@ Field-level validation is **one** code. `InvalidArgument` names the offending in
 
 | Code | Meaning |
 |---|---|
-| `IdempotencyConflict` | Same request_id with different parameters |
+| `IdempotencyConflict` | Idempotency key conflicts with an existing operation |
 | `TransactionConflict` | Transaction commit failed due to a conflict (e.g., a referenced memory was forgotten between operations) |
 | `TransactionTimeout` | Transaction timed out before commit |
 | `StreamIdInUse` | Tried to open a stream with an already-active stream_id |
@@ -283,7 +283,12 @@ The recommended client retry policy:
 | `Unavailable` | Retry after `retry_after_ms` with backoff |
 | `OperatorIntervention` | Don't retry; the shard or stored engine state needs investigation before any request on it can succeed |
 
-For idempotent operations (those with `request_id`), retries are safe — duplicates are deduplicated. For non-idempotent operations (`PLAN`, `REASON`), retries may produce different but valid results.
+Retry a keyed write with the same envelope `idempotency_key`. For
+operations with a cached answer, a replay returns that answer and the
+original receipt with `replayed=true`. Other completed mutations return
+`IdempotencyConflict` with the original receipt marked replayed. An in-flight
+conflict also returns a response envelope, with its own refusal receipt and
+no work facts. A repeated read may run again and produce a new result.
 
 ### 7. Error propagation
 
@@ -463,7 +468,6 @@ Per-opcode validation, after the payload has decoded successfully.
 - `text` MUST be valid UTF-8.
 - `text` MUST NOT be empty after Unicode whitespace trim.
 - `text.len()` MUST be ≤ `MAX_TEXT_BYTES` (1 MiB).
-- `request_id` MUST NOT be the all-zero `RequestId`.
 - `session_id` is the client's own opaque `u64`; `0` is the default session and any value is acceptable.
 
 `ENCODE` carries no `kind`, no `salience_hint` and no edge list — the client contract is text plus provenance, and kind, salience and edges are the write pipeline's business. The rules for those three fields belong to `ENCODE_VECTOR_DIRECT` below, which is the admin / bulk-import path that still carries them.
@@ -505,7 +509,6 @@ These are checked in order — dimension first (cheapest), then finiteness, then
 #### 16.5 FORGET
 
 - `memory_id` MUST be a valid `MemoryId` belonging to the agent.
-- `request_id` MUST NOT be the all-zero value.
 - `mode` MUST be either `Soft` or `Hard`.
 
 #### 16.6 SUBSCRIBE
@@ -566,7 +569,6 @@ Violations return `InvalidArgument` (category `Validation`) with `details.field`
 | `aliases.len()` | ≤ 256 | `InvalidArgument` |
 | each `alias` | non-empty after `.trim()`; ≤ 256 bytes | `InvalidArgument` |
 | `attributes_blob` | ≤ 64 KiB | `InvalidArgument` |
-| `request_id` | non-zero UUIDv7 | `InvalidArgument` |
 
 Aliases are deduplicated server-side on the normalized form before insertion. A request supplying duplicates is **not** rejected — duplicates are silently collapsed.
 
@@ -702,7 +704,7 @@ Per typed-graph request, the server runs validations in this order. The first fa
 3. **Op-specific field-level rules** (§16.9.2 – §16.9.7). Various codes per table.
 4. **Cross-field rules** (e.g. `survivor != merged`). Op-specific codes.
 5. **Existence / registry checks** (entity exists, type registered, schema declared). Op-specific codes.
-6. **Idempotency replay check**. Cached response returned if `request_id` is a duplicate match; mismatch raises `IdempotencyConflict`.
+6. **Idempotency replay check**. Cached response returned if the envelope idempotency key is a duplicate match; mismatch raises `IdempotencyConflict`.
 7. **Handler proceeds.** Errors from this point are storage / commit failures (`Internal`).
 
 ### 17. Cross-frame validation

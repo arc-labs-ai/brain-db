@@ -192,6 +192,8 @@ async fn start_admin_with_diagnostics(
         store
     };
     let topology = Topology {
+        boot_nonce: brain_server::shard::BootNonce::from_clock(),
+        connection_sequence: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
         shards: shards.clone(),
         routing,
         server_caps: Arc::new(ServerCapabilities::v1_default(
@@ -2208,7 +2210,6 @@ async fn dispatch_single(
 async fn create_space(shard: &ShardHandle, caller: RequestCaller) {
     let req = WireRequestBody::SpaceCreate(SpaceCreateRequest {
         metadata: None,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: None,
     });
     match dispatch_single(shard, caller, req).await {
@@ -2222,7 +2223,6 @@ async fn encode_into(shard: &ShardHandle, caller: RequestCaller, text: &str) {
     let req = WireRequestBody::Encode(EncodeRequest {
         text: text.into(),
         session_id: 1,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,

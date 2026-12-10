@@ -770,7 +770,6 @@ mod validate_relation_tests {
             max_nodes: 10,
             time_at_unix_nanos,
             include_superseded: false,
-            request_id: [0u8; 16],
             act_as: None,
         }
     }
@@ -826,7 +825,6 @@ mod validate_relation_tests {
             valid_from_unix_nanos: 0,
             valid_to_unix_nanos: 0,
             session_id: 0,
-            request_id: [0u8; 16],
             act_as: None,
         }
     }

@@ -79,6 +79,13 @@ fn admin_authorized(req: &Request<Incoming>, state: &AdminState) -> bool {
 /// [`build_admin`] and [`build_unified`]. Every route is gated on the
 /// operator admin secret.
 fn attach_v1_routes(r: Router<Incoming>, state: Arc<AdminState>) -> Router<Incoming> {
+    let r = with_state(
+        r,
+        Method::PUT,
+        "/v1/telemetry",
+        state.clone(),
+        crate::admin::handlers::telemetry::put,
+    );
     // ──────── Snapshot family (POST / GET / DELETE) ────────────────────
     // One handler dispatches on (method, path) internally.
     let r = with_state_prefix(

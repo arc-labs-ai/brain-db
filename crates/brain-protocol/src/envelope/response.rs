@@ -22,7 +22,7 @@
 //! unfamiliar value does not destroy the rest of the frame; the `*Wire`
 //! enums provide the known construction vocabulary and boundary conversions.
 
-use crate::cbor::{from_cbor_bytes, to_cbor_bytes};
+use crate::cbor::{from_cbor_bytes, write_cbor};
 use crate::codec::opcode::Opcode;
 use crate::connection::handshake::{AuthOkPayload, WelcomePayload};
 use crate::error::ProtocolError;
@@ -48,9 +48,11 @@ pub use crate::ops::llm_credential::*;
 pub use crate::ops::memory::*;
 pub use crate::ops::procedural::*;
 pub use crate::ops::query::*;
+pub use crate::ops::receipt_lookup::ReceiptLookupResponse;
 pub use crate::ops::relation::*;
 pub use crate::ops::session::*;
 pub use crate::ops::space::*;
+pub use crate::ops::space_state::SpaceStateResponse;
 pub use crate::ops::statement::*;
 pub use crate::ops::subscribe::*;
 pub use crate::ops::txn::*;
@@ -166,6 +168,8 @@ pub enum ResponseBody {
     // Space & session registry.
     SpaceCreate(SpaceCreateResponse),
     SpaceList(SpaceListResponse),
+    ReceiptLookup(ReceiptLookupResponse),
+    SpaceState(SpaceStateResponse),
     SpaceDelete(SpaceDeleteResponse),
     SessionCreate(SessionCreateResponse),
     SessionList(SessionListResponse),
@@ -256,6 +260,8 @@ impl ResponseBody {
             Self::MaterializeProcedural(_) => Opcode::MaterializeProceduralResp,
             Self::SpaceCreate(_) => Opcode::SpaceCreateResp,
             Self::SpaceList(_) => Opcode::SpaceListResp,
+            Self::ReceiptLookup(_) => Opcode::ReceiptLookupResp,
+            Self::SpaceState(_) => Opcode::SpaceStateResp,
             Self::SpaceDelete(_) => Opcode::SpaceDeleteResp,
             Self::SessionCreate(_) => Opcode::SessionCreateResp,
             Self::SessionList(_) => Opcode::SessionListResp,
@@ -293,89 +299,97 @@ impl ResponseBody {
         }
     }
 
-    /// Encode the structured body to bytes via CBOR. Vector blobs (where
-    /// supported) are appended by callers at the [`crate::Frame`] layer.
+    /// Encode the body, including a raw vector tail when the opcode uses one.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
+        let mut buffer = Vec::new();
+        self.encode_into(&mut buffer);
+        buffer
+    }
+
+    /// Append the body after any metadata prefix.
+    pub fn encode_into(&self, buffer: &mut Vec<u8>) {
         match self {
-            Self::Welcome(r) => to_cbor_bytes(r),
-            Self::AuthOk(r) => to_cbor_bytes(r),
-            Self::Encode(r) => to_cbor_bytes(r),
-            Self::EncodeVectorDirect(r) => to_cbor_bytes(r),
-            Self::Recall(r) => to_cbor_bytes(r),
-            Self::Plan(r) => to_cbor_bytes(r),
-            Self::Reason(r) => to_cbor_bytes(r),
-            Self::Forget(r) => to_cbor_bytes(r),
-            Self::Link(r) => to_cbor_bytes(r),
-            Self::Unlink(r) => to_cbor_bytes(r),
-            Self::MemoryList(r) => to_cbor_bytes(r),
-            Self::MemoryInspect(r) => to_cbor_bytes(r),
-            Self::MemoryFeedback(r) => to_cbor_bytes(r),
-            Self::GraphFetch(r) => to_cbor_bytes(r),
-            Self::SubscribeEvent(r) => to_cbor_bytes(r),
-            Self::Unsubscribe(r) => to_cbor_bytes(r),
-            Self::GetCapabilities(r) => to_cbor_bytes(r),
-            Self::TxnBegin(r) => to_cbor_bytes(r),
-            Self::TxnCommit(r) => to_cbor_bytes(r),
-            Self::TxnAbort(r) => to_cbor_bytes(r),
-            Self::CancelStreamAck(r) => to_cbor_bytes(r),
-            Self::Pong(r) => to_cbor_bytes(r),
-            Self::ServerPing(r) => to_cbor_bytes(r),
-            Self::AdminListMergeProposals(r) => to_cbor_bytes(r),
-            Self::AdminApproveMerge(r) => to_cbor_bytes(r),
-            Self::AdminRejectMerge(r) => to_cbor_bytes(r),
-            Self::AdminListPendingContradictions(r) => to_cbor_bytes(r),
-            Self::EntityCreate(r) => to_cbor_bytes(r),
-            Self::EntityGet(r) => to_cbor_bytes(r),
-            Self::EntityUpdate(r) => to_cbor_bytes(r),
-            Self::EntityRename(r) => to_cbor_bytes(r),
-            Self::EntityMerge(r) => to_cbor_bytes(r),
-            Self::EntityUnmerge(r) => to_cbor_bytes(r),
-            Self::EntityResolve(r) => to_cbor_bytes(r),
-            Self::EntityList(r) => to_cbor_bytes(r),
-            Self::EntityTypeList(r) => to_cbor_bytes(r),
-            Self::EntityTombstone(r) => to_cbor_bytes(r),
-            Self::StatementCreate(r) => to_cbor_bytes(r),
-            Self::StatementGet(r) => to_cbor_bytes(r),
-            Self::StatementSupersede(r) => to_cbor_bytes(r),
-            Self::StatementTombstone(r) => to_cbor_bytes(r),
-            Self::StatementRetract(r) => to_cbor_bytes(r),
-            Self::StatementHistory(r) => to_cbor_bytes(r),
-            Self::StatementList(r) => to_cbor_bytes(r),
-            Self::StatementResolveConflict(r) => to_cbor_bytes(r),
-            Self::StatementVoid(r) => to_cbor_bytes(r),
-            Self::StatementRetier(r) => to_cbor_bytes(r),
-            Self::RelationCreate(r) => to_cbor_bytes(r),
-            Self::RelationGet(r) => to_cbor_bytes(r),
-            Self::RelationSupersede(r) => to_cbor_bytes(r),
-            Self::RelationTombstone(r) => to_cbor_bytes(r),
-            Self::RelationListFrom(r) => to_cbor_bytes(r),
-            Self::RelationListTo(r) => to_cbor_bytes(r),
-            Self::RelationTraverse(r) => to_cbor_bytes(r),
-            Self::SchemaUpload(r) => to_cbor_bytes(r),
-            Self::SchemaGet(r) => to_cbor_bytes(r),
-            Self::SchemaList(r) => to_cbor_bytes(r),
-            Self::SchemaValidate(r) => to_cbor_bytes(r),
-            Self::SchemaReplace(r) => to_cbor_bytes(r),
-            Self::SchemaDrop(r) => to_cbor_bytes(r),
-            Self::ExtractorList(r) => to_cbor_bytes(r),
-            Self::QueryExplain(r) => to_cbor_bytes(r),
-            Self::QueryTrace(r) => to_cbor_bytes(r),
-            Self::MaterializeProcedural(r) => to_cbor_bytes(r),
-            Self::SpaceCreate(r) => to_cbor_bytes(r),
-            Self::SpaceList(r) => to_cbor_bytes(r),
-            Self::SpaceDelete(r) => to_cbor_bytes(r),
-            Self::SessionCreate(r) => to_cbor_bytes(r),
-            Self::SessionList(r) => to_cbor_bytes(r),
-            Self::SessionDelete(r) => to_cbor_bytes(r),
-            Self::LlmCredentialPut(r) => to_cbor_bytes(r),
-            Self::LlmCredentialGet(r) => to_cbor_bytes(r),
-            Self::LlmCredentialDelete(r) => to_cbor_bytes(r),
-            Self::LlmCredentialVerify(r) => to_cbor_bytes(r),
-            Self::EmbedCredentialPut(r) => to_cbor_bytes(r),
-            Self::EmbedCredentialGet(r) => to_cbor_bytes(r),
-            Self::EmbedCredentialDelete(r) => to_cbor_bytes(r),
-            Self::Error(r) => to_cbor_bytes(r),
+            Self::Welcome(r) => write_cbor(r, buffer),
+            Self::AuthOk(r) => write_cbor(r, buffer),
+            Self::Encode(r) => write_cbor(r, buffer),
+            Self::EncodeVectorDirect(r) => write_cbor(r, buffer),
+            Self::Recall(r) => write_cbor(r, buffer),
+            Self::Plan(r) => write_cbor(r, buffer),
+            Self::Reason(r) => write_cbor(r, buffer),
+            Self::Forget(r) => write_cbor(r, buffer),
+            Self::Link(r) => write_cbor(r, buffer),
+            Self::Unlink(r) => write_cbor(r, buffer),
+            Self::MemoryList(r) => write_cbor(r, buffer),
+            Self::MemoryInspect(r) => write_cbor(r, buffer),
+            Self::MemoryFeedback(r) => write_cbor(r, buffer),
+            Self::GraphFetch(r) => write_cbor(r, buffer),
+            Self::SubscribeEvent(r) => write_cbor(r, buffer),
+            Self::Unsubscribe(r) => write_cbor(r, buffer),
+            Self::GetCapabilities(r) => write_cbor(r, buffer),
+            Self::TxnBegin(r) => write_cbor(r, buffer),
+            Self::TxnCommit(r) => write_cbor(r, buffer),
+            Self::TxnAbort(r) => write_cbor(r, buffer),
+            Self::CancelStreamAck(r) => write_cbor(r, buffer),
+            Self::Pong(r) => write_cbor(r, buffer),
+            Self::ServerPing(r) => write_cbor(r, buffer),
+            Self::AdminListMergeProposals(r) => write_cbor(r, buffer),
+            Self::AdminApproveMerge(r) => write_cbor(r, buffer),
+            Self::AdminRejectMerge(r) => write_cbor(r, buffer),
+            Self::AdminListPendingContradictions(r) => write_cbor(r, buffer),
+            Self::EntityCreate(r) => write_cbor(r, buffer),
+            Self::EntityGet(r) => write_cbor(r, buffer),
+            Self::EntityUpdate(r) => write_cbor(r, buffer),
+            Self::EntityRename(r) => write_cbor(r, buffer),
+            Self::EntityMerge(r) => write_cbor(r, buffer),
+            Self::EntityUnmerge(r) => write_cbor(r, buffer),
+            Self::EntityResolve(r) => write_cbor(r, buffer),
+            Self::EntityList(r) => write_cbor(r, buffer),
+            Self::EntityTypeList(r) => write_cbor(r, buffer),
+            Self::EntityTombstone(r) => write_cbor(r, buffer),
+            Self::StatementCreate(r) => write_cbor(r, buffer),
+            Self::StatementGet(r) => write_cbor(r, buffer),
+            Self::StatementSupersede(r) => write_cbor(r, buffer),
+            Self::StatementTombstone(r) => write_cbor(r, buffer),
+            Self::StatementRetract(r) => write_cbor(r, buffer),
+            Self::StatementHistory(r) => write_cbor(r, buffer),
+            Self::StatementList(r) => write_cbor(r, buffer),
+            Self::StatementResolveConflict(r) => write_cbor(r, buffer),
+            Self::StatementVoid(r) => write_cbor(r, buffer),
+            Self::StatementRetier(r) => write_cbor(r, buffer),
+            Self::RelationCreate(r) => write_cbor(r, buffer),
+            Self::RelationGet(r) => write_cbor(r, buffer),
+            Self::RelationSupersede(r) => write_cbor(r, buffer),
+            Self::RelationTombstone(r) => write_cbor(r, buffer),
+            Self::RelationListFrom(r) => write_cbor(r, buffer),
+            Self::RelationListTo(r) => write_cbor(r, buffer),
+            Self::RelationTraverse(r) => write_cbor(r, buffer),
+            Self::SchemaUpload(r) => write_cbor(r, buffer),
+            Self::SchemaGet(r) => write_cbor(r, buffer),
+            Self::SchemaList(r) => write_cbor(r, buffer),
+            Self::SchemaValidate(r) => write_cbor(r, buffer),
+            Self::SchemaReplace(r) => write_cbor(r, buffer),
+            Self::SchemaDrop(r) => write_cbor(r, buffer),
+            Self::ExtractorList(r) => write_cbor(r, buffer),
+            Self::QueryExplain(r) => write_cbor(r, buffer),
+            Self::QueryTrace(r) => write_cbor(r, buffer),
+            Self::MaterializeProcedural(r) => write_cbor(r, buffer),
+            Self::SpaceCreate(r) => write_cbor(r, buffer),
+            Self::SpaceList(r) => write_cbor(r, buffer),
+            Self::ReceiptLookup(r) => write_cbor(r, buffer),
+            Self::SpaceState(r) => write_cbor(r, buffer),
+            Self::SpaceDelete(r) => write_cbor(r, buffer),
+            Self::SessionCreate(r) => write_cbor(r, buffer),
+            Self::SessionList(r) => write_cbor(r, buffer),
+            Self::SessionDelete(r) => write_cbor(r, buffer),
+            Self::LlmCredentialPut(r) => write_cbor(r, buffer),
+            Self::LlmCredentialGet(r) => write_cbor(r, buffer),
+            Self::LlmCredentialDelete(r) => write_cbor(r, buffer),
+            Self::LlmCredentialVerify(r) => write_cbor(r, buffer),
+            Self::EmbedCredentialPut(r) => write_cbor(r, buffer),
+            Self::EmbedCredentialGet(r) => write_cbor(r, buffer),
+            Self::EmbedCredentialDelete(r) => write_cbor(r, buffer),
+            Self::Error(r) => write_cbor(r, buffer),
         }
     }
 
@@ -458,6 +472,8 @@ impl ResponseBody {
             }
             Opcode::SpaceCreateResp => Self::SpaceCreate(from_cbor_bytes(bytes)?),
             Opcode::SpaceListResp => Self::SpaceList(from_cbor_bytes(bytes)?),
+            Opcode::ReceiptLookupResp => Self::ReceiptLookup(from_cbor_bytes(bytes)?),
+            Opcode::SpaceStateResp => Self::SpaceState(from_cbor_bytes(bytes)?),
             Opcode::SpaceDeleteResp => Self::SpaceDelete(from_cbor_bytes(bytes)?),
             Opcode::SessionCreateResp => Self::SessionCreate(from_cbor_bytes(bytes)?),
             Opcode::SessionListResp => Self::SessionList(from_cbor_bytes(bytes)?),

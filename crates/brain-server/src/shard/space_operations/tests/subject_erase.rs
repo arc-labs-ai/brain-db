@@ -357,11 +357,16 @@ fn warm_memory_index_drops_forgotten_and_erased_rows() {
             let body = RequestBody::Forget(ForgetRequest {
                 memory_id: memory.raw(),
                 mode: ForgetMode::Soft,
-                request_id: [lsn as u8; 16],
                 txn_id: None,
                 act_as: None,
             });
-            let operation = brain_ops::NativeSingleOperation::prepare(&caller, body).unwrap();
+            let operation = brain_ops::NativeSingleOperation::prepare(
+                &caller
+                    .clone()
+                    .with_operation_key(*uuid::Uuid::now_v7().as_bytes()),
+                body,
+            )
+            .unwrap();
             let forget = glommio::spawn_local(owner.clone().single_operation(caller, operation));
             let message = drain.recv_async().await.unwrap();
             let [record] = message.records.as_slice() else {
@@ -540,11 +545,16 @@ async fn forget_for_linking(
     let request = RequestBody::Forget(ForgetRequest {
         memory_id: memory.raw(),
         mode: ForgetMode::Soft,
-        request_id: [4; 16],
         txn_id: None,
         act_as: None,
     });
-    let operation = brain_ops::NativeSingleOperation::prepare(&caller, request).unwrap();
+    let operation = brain_ops::NativeSingleOperation::prepare(
+        &caller
+            .clone()
+            .with_operation_key(*uuid::Uuid::now_v7().as_bytes()),
+        request,
+    )
+    .unwrap();
     let forget = glommio::spawn_local(
         owner
             .clone()

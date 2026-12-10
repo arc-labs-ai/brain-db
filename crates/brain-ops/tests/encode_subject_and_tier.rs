@@ -76,11 +76,10 @@ fn caller(fix: &PublishedSpace, subject: SubjectId) -> RequestCaller {
     .with_space_string(SPACE.into())
 }
 
-fn encode_req(request_id: [u8; 16], text: &str) -> EncodeRequest {
+fn encode_req(text: &str) -> EncodeRequest {
     EncodeRequest {
         text: text.into(),
         session_id: 42,
-        request_id,
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -97,11 +96,15 @@ async fn prepare_as(
 ) -> PreparedNativeEncode {
     let space = fix.space(SPACE);
     let ctx = fix.context_for(space);
-    ValidatedNativeEncode::new(encode_req([rid; 16], text), &caller, &ctx.planner_ctx)
-        .unwrap()
-        .select(ctx, fix.namespace(), fix.read(space).identity())
-        .await
-        .expect("encode preparation must succeed")
+    ValidatedNativeEncode::new(
+        encode_req(text),
+        &caller.with_operation_key([rid; 16]),
+        &ctx.planner_ctx,
+    )
+    .unwrap()
+    .select(ctx, fix.namespace(), fix.read(space).identity())
+    .await
+    .expect("encode preparation must succeed")
 }
 
 /// §3c: "A first-party write names itself." The row carries the credential's

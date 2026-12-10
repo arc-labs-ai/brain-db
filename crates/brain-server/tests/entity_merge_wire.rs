@@ -113,20 +113,16 @@ async fn round_trip(
     req: RequestBody,
 ) -> (u16, ResponseBody) {
     let opcode = req.opcode().as_u16();
-    let payload = req.encode();
+    let payload = support_harness::operation_payload(&req, None);
     send_frame(client, Frame::new(opcode, FLAG_EOS, stream_id, payload)).await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode resp");
     (resp_opcode, body)
-}
-
-fn rid() -> [u8; 16] {
-    *uuid::Uuid::now_v7().as_bytes()
 }
 
 /// Register the default caller's namespace on the shard before it boots.
@@ -157,7 +153,6 @@ async fn start_in_space() -> (Server, TcpStream) {
         99,
         RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
-            request_id: rid(),
             act_as: None,
         }),
     )
@@ -185,7 +180,6 @@ async fn create_typed(
             aliases: vec![],
             attributes_blob: Vec::new(),
             session_id: 0,
-            request_id: rid(),
             act_as: None,
         }),
     )
@@ -237,7 +231,6 @@ async fn resolve(
             resolution_context: String::new(),
             entity_type_hint,
             allow_create: false,
-            request_id: rid(),
             act_as: None,
         }),
     )
@@ -268,7 +261,6 @@ fn merge(survivor: [u8; 16], merged: [u8; 16], confidence: f32) -> RequestBody {
         merged,
         confidence,
         reason: "duplicate found".into(),
-        request_id: rid(),
         act_as: None,
     })
 }
@@ -277,7 +269,6 @@ fn tombstone(entity_id: [u8; 16]) -> RequestBody {
     RequestBody::EntityTombstone(EntityTombstoneRequest {
         entity_id,
         reason: "obsolete".into(),
-        request_id: rid(),
         act_as: None,
     })
 }
@@ -289,7 +280,6 @@ fn record_alias(entity_id: [u8; 16], alias: &str) -> RequestBody {
         canonical_name: alias.into(),
         aliases: vec![],
         attributes_blob: Vec::new(),
-        request_id: rid(),
         act_as: None,
     })
 }
@@ -361,7 +351,6 @@ async fn merge_then_unmerge_restores_both_entities() {
         11,
         RequestBody::EntityUnmerge(EntityUnmergeRequest {
             merged_entity: alyss,
-            request_id: rid(),
             act_as: None,
         }),
     )
@@ -547,7 +536,6 @@ async fn resolve_with_allow_create_is_refused() {
             resolution_context: String::new(),
             entity_type_hint: PERSON_TYPE_ID,
             allow_create: true,
-            request_id: rid(),
             act_as: None,
         }),
     )

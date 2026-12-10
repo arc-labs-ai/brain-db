@@ -222,13 +222,13 @@ opcode           0x0021 (RECALL_REQ)
 flags            0x00
 header_crc32c    <computed>
 stream_id        7 (client-allocated, odd)
-payload_len      <size of CBOR-encoded RecallRequest>
+payload_len      <size of request envelope and RecallRequest>
 reserved         0
 payload_crc32c   <computed>
 reserved         0..0
 ```
 
-Plus the CBOR-encoded RecallRequest payload. See [`05_frame_layouts.md`](05_frame_layouts.md) for layout.
+The payload contains the CBOR request envelope followed by the CBOR RecallRequest. See [`05_frame_layouts.md`](05_frame_layouts.md) for layout.
 
 #### 7.3 RECALL response frame (intermediate, with one result)
 
@@ -240,7 +240,7 @@ opcode           0x00A1 (RECALL_RESP)
 flags            0x00  (not EOS yet)
 header_crc32c    <computed>
 stream_id        7
-payload_len      <size of one MemoryResult>
+payload_len      <size of response envelope and response body>
 reserved         0
 payload_crc32c   <computed>
 reserved         0..0
@@ -280,30 +280,85 @@ Within payloads, encodings (CBOR maps and little-endian f32 vectors) have their 
 
 ## Payload Encoding
 
-### 9. Two sections, one payload
+### 9. Operation metadata
 
-A single payload may carry both:
+An operation request carries a request envelope, including an empty map
+when no metadata is supplied. The first response carries the response
+envelope even when that response is an operation error. Later frames of
+the same response stream carry only their per-frame bodies. This includes
+the change events after the first SUBSCRIBE response. An ERROR on stream
+0, CLIENT_PONG and CANCEL_STREAM_ACK are connection or stream-control
+frames without operation envelopes.
 
-- **Structured data** (memory IDs, scores, salience, metadata) — a [CBOR](https://www.rfc-editor.org/rfc/rfc8949) map.
-- **Raw vector bytes** (`f32` arrays representing embeddings) — appended after the CBOR map, read as a plain little-endian `f32` array.
+**CBOR rules.** Every struct below is a CBOR map with text-string keys equal to the field names, emitted in the
+order listed, definite lengths, preferred (minimal-length) integer encoding. Decoders accept any key order and ignore
+unknown keys (the existing brain-protocol rule). An absent optional field is omitted, never encoded as null; a
+measured zero is present. 16-byte ids (`idempotency_key`, `trace_id`, `namespace`, `space`, `server_request_id`) are
+CBOR byte strings of exactly 16 bytes; `server_request_id` is the u128 big-endian. `traceparent` is a text string of
+exactly 55 ASCII characters (W3C version `00`); `tracestate` a text string of at most 512 bytes. HELLO, AUTH,
+WELCOME, AUTH_OK, PING, PONG, SERVER_PING, CLIENT_PONG, CANCEL_STREAM, CANCEL_STREAM_ACK and BYE carry only their
+bodies. A malformed trace context is counted and ignored while the operation proceeds.
 
-The structured part is portable: any language decodes the CBOR map with a stock library, which is what lets Brain ship no client. The raw vector part is a contiguous `f32` array with no per-element decode. **Only `ENCODE_VECTOR_DIRECT_REQ` has one**: clients send text, and Brain owns the embedding model, so every other payload in either direction is CBOR and nothing else.
+| struct | key (in order) | CBOR type | presence |
+|---|---|---|---|
+| RequestEnvelope | `trace_context` | map TraceContext | omitted when absent |
+| | `idempotency_key` | bstr(16) | omitted when absent |
+| TraceContext | `traceparent` | tstr(55) | required |
+| | `tracestate` | tstr | omitted when absent |
+| ResponseEnvelope | `server_request_id` | bstr(16) | required |
+| | `receipt` | map Receipt | required |
+| | `trace_id` | bstr(16) | present while the tracing switch is on, else omitted |
+| Receipt | `op` | uint (request opcode) | required |
+| | `namespace` | bstr(16) namespace id | omitted when the op resolved no namespace |
+| | `space` | bstr(16) space id | omitted when the op had no space |
+| | `server_request_id` | bstr(16) | required; the original id on a replay |
+| | `replayed` | bool | required |
+| | `stages_us` | map uint stage code → uint µs | required (may be empty) |
+| | `total_us` | uint | required |
+| | `memories_read`, `memories_written`, `rows_scanned`, `bytes_read`, `bytes_written` | uint | each omitted when absent |
+| | `provider_calls`, `embed_tokens`, `cache_hits`, `cache_misses` | uint | each omitted when absent |
+| | `provider_usage` | array (1–4) of ProviderUsage | omitted when empty |
+| | `schema_version` | uint | omitted when absent |
+| | `schema_decl` | map SchemaDecl | omitted when absent |
+| | `outcome` | map Outcome | required |
+| ProviderUsage | `model`, `calls`, `prompt_tokens`, `completion_tokens` | tstr, uint, uint, uint | model and calls required; tokens omitted when the provider did not report them |
+| SchemaDecl | `kind`, `id` | uint (1 entity type, 2 predicate, 3 relation type), uint | required |
+| Outcome | `kind`, `code` | tstr `ok` / `refused` / `failed`, uint engine error code | `code` omitted for `ok`, required otherwise |
+| SpaceStateRequest | `act_as` | existing ActAs map | omitted when None |
+| SpaceStateResponse | `counts`, `stored_bytes`, `stats_epoch` | Known SpaceCounts, Known StoreClassBytes, uint | required |
+| Known | `state`, `value` / `reason` | tstr `exact` + value map, or tstr `unknown` + tstr `rebuilding` / `unavailable` | required |
+| SpaceCounts | `memories`, `entities`, `relations`, `sessions` | uint each | required |
+| StoreClassBytes | `records`, `vectors`, `lexical`, `graph` | uint each (logical bytes, see "Space state") | required |
+| ReceiptLookupRequest | `by`, `act_as` | map with exactly one of `idempotency_key` / `server_request_id` (bstr(16)); ActAs | `by` required; `act_as` omitted when None |
+| ReceiptLookupResponse | `state`, `receipt` | tstr `found` / `in_flight` / `not_found`; map Receipt | `receipt` only with `found` |
+
+**Stage codes.** 0 `queue`, 1 `admit`, 2 `route`, 3 `embed`, 4 `plan`, 5 `retrieve`, 6 `rank`, 7 `wal`, 8 `apply`,
+9 `index`, 10 `execute`, 11 `respond` (`Stage::COUNT = 12`). `provider_usage` aggregates per model; a fifth distinct
+model in one request folds into the fourth entry renamed `other`.
+
+**Opcodes.** SPACE_STATE `0x007D` / `0x00FD`; RECEIPT_LOOKUP `0x007E` / `0x00FE`.
+
+**Golden vectors** (hex of the exact bytes an encoder emits; every codec test decodes and re-encodes them):
+- RequestEnvelope `{trace_context: {traceparent: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"}, idempotency_key: 000102…0f}`:
+  `a26d74726163655f636f6e74657874a16b7472616365706172656e74783730302d30616637363531393136636434336464383434386562323131633830333139632d623761643662373136393230333333312d30316f6964656d706f74656e63795f6b657950000102030405060708090a0b0c0d0e0f`
+- ResponseEnvelope of an ENCODE (op `0x0020`, namespace `11`×16, space `22`×16, server_request_id `5eed000100030000000000000000002a`, stages queue 12, admit 3, route 2, embed 840, wal 95, apply 41, index 17, respond 6, total 1016, memories_written 1, bytes_written 512, provider_calls 1, embed_tokens 9, cache_hits 0, cache_misses 1, provider_usage `[{model: "text-embedding-3-small", calls: 1, prompt_tokens: 9}]`, outcome ok, trace_id `0af7651916cd43dd8448eb211c80319c`):
+  `a3717365727665725f726571756573745f6964505eed000100030000000000000000002a6772656365697074af626f701820696e616d65737061636550111111111111111111111111111111116573706163655022222222222222222222222222222222717365727665725f726571756573745f6964505eed000100030000000000000000002a687265706c61796564f4697374616765735f7573a8000c010302020319034807185f08182909110b0668746f74616c5f75731903f8706d656d6f726965735f7772697474656e016d62797465735f7772697474656e1902006e70726f76696465725f63616c6c73016c656d6265645f746f6b656e73096a63616368655f68697473006c63616368655f6d6973736573016e70726f76696465725f757361676581a3656d6f64656c76746578742d656d62656464696e672d332d736d616c6c6563616c6c73016d70726f6d70745f746f6b656e7309676f7574636f6d65a1646b696e64626f6b6874726163655f6964500af7651916cd43dd8448eb211c80319c`
+- ResponseEnvelope of a refused RECALL (op `0x0021`, same ids, stages queue 10, admit 2, route 1, respond 3, total 16, outcome refused code 64, tracing off):
+  `a2717365727665725f726571756573745f6964505eed000100030000000000000000002a6772656365697074a8626f701821696e616d65737061636550111111111111111111111111111111116573706163655022222222222222222222222222222222717365727665725f726571756573745f6964505eed000100030000000000000000002a687265706c61796564f4697374616765735f7573a4000a010202010b0368746f74616c5f757310676f7574636f6d65a2646b696e64677265667573656464636f64651840`
 
 ### 10. The payload layout
 
-A typical payload:
-
 ```
-+----------------------------------+
-| CBOR-encoded map (N bytes)       |
-+----------------------------------+
-| raw f32 vectors (M bytes)        |
-+----------------------------------+
+[operation envelope CBOR] [body CBOR] [raw f32 tail, ENCODE_VECTOR_DIRECT only]
 ```
 
-**The raw section is located by where the CBOR item ends, not by an offset field.** There is no `vector_offset` and no `vector_dim` key in any payload: the decoder reads the leading CBOR item, is told how many bytes it consumed, and reads `payload[consumed..]` as the vector. The vector's length is `trailing_len / 4` floats. Exactly one frame in the protocol carries a trailing section — `ENCODE_VECTOR_DIRECT_REQ` (§15) — so every other payload is CBOR and nothing else.
+Each CBOR item is self-delimiting. Start the body immediately after the
+envelope, or at byte zero if the frame carries no envelope. The raw tail,
+where present, begins immediately after the body and encodes contiguous
+little-endian `f32` values. Its length in bytes divided by four gives the
+vector dimension.
 
-A `RECALL` request is one of those: a CBOR map with no raw section at all.
+The `RECALL` request body is a CBOR map with no raw section.
 
 ```
 {
@@ -394,7 +449,6 @@ The split: structured data goes through CBOR (portable, self-describing), bulk v
   "kind":              <u8 enum: Episodic | Semantic; Consolidated refused>,
   "salience_hint":     <f32 in [0, 1]>,
   "edges":             <array of edge requests; at most 64>,
-  "request_id":        <16-byte string>,
   "txn_id":            <16-byte string, or the key omitted>,
   "deduplicate":       <bool>,
   "act_as":            <ActAs, or the key omitted>
@@ -407,7 +461,7 @@ Followed by the raw vector. The model fingerprint identifies which embedding mod
 
 ### 16. RECALL request payload
 
-`RECALL` does **not** accept a pre-supplied cue vector. The request is the CBOR map shown in §10 and nothing follows it: the server embeds `cue_text` itself, which is what keeps the cue and the stored corpus on one model fingerprint. The raw-vector ingress path is `ENCODE_VECTOR_DIRECT` and only that.
+`RECALL` does **not** accept a pre-supplied cue vector. The CBOR body shown in §10 ends the request payload: the server embeds `cue_text` itself, which is what keeps the cue and the stored corpus on one model fingerprint. The raw-vector ingress path is `ENCODE_VECTOR_DIRECT` and only that.
 
 The full field list (types, required/optional, sentinels) for RECALL_REQ and every other opcode is in [`05_frame_layouts.md`](05_frame_layouts.md).
 

@@ -9,6 +9,7 @@ publish.workspace = true
 description = "Metadata store (redb) and graph storage for Brain."
 
 [dependencies]
+ciborium.workspace = true
 brain-crypto = { path = "../brain-crypto" }
 brain-core = { path = "../brain-core" }
 brain-storage = { path = "../brain-storage" }

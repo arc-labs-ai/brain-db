@@ -24,6 +24,8 @@ pub mod machine;
 pub mod metrics;
 #[cfg(target_os = "linux")]
 pub mod network;
+#[cfg(all(target_os = "linux", feature = "telemetry"))]
+mod request_traces;
 #[cfg(target_os = "linux")]
 pub mod residency;
 #[cfg(target_os = "linux")]
@@ -933,12 +935,29 @@ mod linux_main {
             }),
             classifier,
         );
+        let tracing_cfg = &cfg.monitoring.tracing;
+        let sample_ppm = match tracing_cfg.sampler.as_str() {
+            "always_on" => 1_000_000,
+            "ratio" | "parent_based" => {
+                (tracing_cfg.sample_ratio.clamp(0.0, 1.0) * 1_000_000.0) as u32
+            }
+            _ => 0,
+        };
+        let telemetry_switches = Arc::new(brain_telemetry::TelemetrySwitches::new(
+            true,
+            tracing_cfg.enabled,
+            sample_ppm,
+            1_000_000,
+        ));
+        let boot_nonce = crate::shard::BootNonce::from_clock();
         let (shards, joiners) = match spawn_shards(
             &cfg,
             deps,
             key_sources.clone(),
             live_config.worker_intervals(),
             boot_memory,
+            boot_nonce,
+            telemetry_switches.clone(),
         ) {
             Ok(pair) => pair,
             Err(rc) => return rc,
@@ -1019,6 +1038,8 @@ mod linux_main {
         let request_metrics = Arc::new(crate::metrics::request::RequestMetrics::new());
 
         let topology = Topology {
+            boot_nonce,
+            connection_sequence: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             shards,
             routing,
             server_caps,
@@ -1035,6 +1056,15 @@ mod linux_main {
             let _otel_provider = log_handle.attach_otel(&cfg.monitoring.tracing);
 
             let signal = shutdown.signal();
+
+            #[cfg(feature = "telemetry")]
+            let _trace_export = tokio::spawn(tracing::Instrument::in_current_span(
+                crate::request_traces::export(
+                    topology.shards.clone(),
+                    cfg.monitoring.tracing.clone(),
+                    signal.clone(),
+                ),
+            ));
 
             let connection_metrics = Arc::new(crate::connection::ConnectionMetrics::default());
 
@@ -1055,7 +1085,8 @@ mod linux_main {
                     key_sources.clone(),
                 )
                 .with_recent_errors(recent_errors)
-                .with_live_config(live_config),
+                .with_live_config(live_config)
+                .with_telemetry_switches(telemetry_switches),
             );
 
             let public = crate::admin::AdminServer::public(
@@ -1336,6 +1367,8 @@ mod linux_main {
         key_sources: Option<Arc<crate::shard::keys::KeystoreKeySources>>,
         worker_intervals: LiveWorkerIntervalPublisher,
         boot_memory: &crate::machine::BootMemory,
+        boot_nonce: crate::shard::BootNonce,
+        telemetry_switches: Arc<brain_telemetry::TelemetrySwitches>,
     ) -> Result<(Vec<ShardHandle>, Vec<ShardJoiner>), ExitCode> {
         let shard_count = cfg.storage.shards();
         let spawn_cfg = ShardSpawnConfig::from_config(cfg, deps)
@@ -1343,6 +1376,8 @@ mod linux_main {
                 tracing::error!(error = %error, "invalid shard spawn configuration");
                 ExitCode::FAILURE
             })?
+            .with_boot_nonce(boot_nonce)
+            .with_telemetry_switches(telemetry_switches)
             .with_live_worker_intervals(worker_intervals)
             .with_generation_custody(key_sources);
         let configs = vec![spawn_cfg; shard_count];

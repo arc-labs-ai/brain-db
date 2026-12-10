@@ -139,6 +139,7 @@ impl NativeSpaceEdit {
         let mut hasher = blake3::Hasher::new_derive_key(DIGEST_CONTEXT);
         hasher.update(space.0.as_bytes());
         hash_writer(&mut hasher, &writer);
+        let request_id = caller.operation_key()?;
         let (request, request_id) = match body {
             RequestBody::StatementSupersede(request) => {
                 let old = statement(request.old_statement_id)?;
@@ -152,7 +153,7 @@ impl NativeSpaceEdit {
                     predicate: request.new_statement.predicate,
                     new,
                 };
-                (edit, request.request_id)
+                (edit, request_id)
             }
             RequestBody::StatementTombstone(request) => {
                 reason_message(&request.reason_message)?;
@@ -160,7 +161,7 @@ impl NativeSpaceEdit {
                 hasher.update(&[2, request.reason]);
                 hash_target(&mut hasher, request.statement_id, &request.reason_message);
                 let id = statement(request.statement_id)?;
-                (EditRequest::Tombstone { id, reason }, request.request_id)
+                (EditRequest::Tombstone { id, reason }, request_id)
             }
             RequestBody::StatementRetract(request) => {
                 reason_message(&request.reason_message)?;
@@ -168,14 +169,14 @@ impl NativeSpaceEdit {
                 hasher.update(&[3, request.reason]);
                 hash_target(&mut hasher, request.statement_id, &request.reason_message);
                 let id = statement(request.statement_id)?;
-                (EditRequest::Retract { id }, request.request_id)
+                (EditRequest::Retract { id }, request_id)
             }
             RequestBody::StatementVoid(request) => {
                 reason_message(&request.reason_message)?;
                 hasher.update(&[4]);
                 hash_target(&mut hasher, request.statement_id, &request.reason_message);
                 let id = statement(request.statement_id)?;
-                (EditRequest::Void { id }, request.request_id)
+                (EditRequest::Void { id }, request_id)
             }
             RequestBody::StatementResolveConflict(request) => {
                 reason_message(&request.reason_message)?;
@@ -186,10 +187,7 @@ impl NativeSpaceEdit {
                     &request.reason_message,
                 );
                 let survivor = statement(request.survivor_statement_id)?;
-                (
-                    EditRequest::ResolveConflict { survivor },
-                    request.request_id,
-                )
+                (EditRequest::ResolveConflict { survivor }, request_id)
             }
             RequestBody::StatementRetier(request) => {
                 reason_message(&request.reason_message)?;
@@ -203,10 +201,10 @@ impl NativeSpaceEdit {
                 hasher.update(&[6, request.new_tier]);
                 hash_target(&mut hasher, request.statement_id, &request.reason_message);
                 let id = statement(request.statement_id)?;
-                (EditRequest::Retier { id, new_tier }, request.request_id)
+                (EditRequest::Retier { id, new_tier }, request_id)
             }
             body => {
-                let (graph, request_id) = GraphRequest::prepare(&mut hasher, body)?;
+                let (graph, request_id) = GraphRequest::prepare(&mut hasher, body, request_id)?;
                 (EditRequest::Graph(graph), request_id)
             }
         };
@@ -764,52 +762,69 @@ mod tests {
         caller(permissions).delegated(Some(FIXTURE_SUBJECT))
     }
 
-    fn retract(id: StatementId, request: u8) -> RequestBody {
-        RequestBody::StatementRetract(StatementRetractRequest {
-            statement_id: id.to_bytes(),
-            reason: TombstoneReason::UserRequest.as_u8(),
-            reason_message: "wrong".into(),
-            request_id: [request; 16],
-            act_as: None,
-        })
+    fn prepare(
+        caller: &RequestCaller,
+        (key, body): ([u8; 16], RequestBody),
+    ) -> Result<NativeSpaceEdit, OpError> {
+        NativeSpaceEdit::prepare(&caller.clone().with_operation_key(key), body)
     }
 
-    fn tombstone(id: StatementId, request: u8) -> RequestBody {
-        RequestBody::StatementTombstone(StatementTombstoneRequest {
-            statement_id: id.to_bytes(),
-            reason: TombstoneReason::UserRequest.as_u8(),
-            reason_message: String::new(),
-            request_id: [request; 16],
-            act_as: None,
-        })
+    fn retract(id: StatementId, request: u8) -> ([u8; 16], RequestBody) {
+        (
+            [request; 16],
+            RequestBody::StatementRetract(StatementRetractRequest {
+                statement_id: id.to_bytes(),
+                reason: TombstoneReason::UserRequest.as_u8(),
+                reason_message: "wrong".into(),
+                act_as: None,
+            }),
+        )
     }
 
-    fn void(id: StatementId, request: u8) -> RequestBody {
-        RequestBody::StatementVoid(StatementVoidRequest {
-            statement_id: id.to_bytes(),
-            reason_message: "never true".into(),
-            request_id: [request; 16],
-            act_as: None,
-        })
+    fn tombstone(id: StatementId, request: u8) -> ([u8; 16], RequestBody) {
+        (
+            [request; 16],
+            RequestBody::StatementTombstone(StatementTombstoneRequest {
+                statement_id: id.to_bytes(),
+                reason: TombstoneReason::UserRequest.as_u8(),
+                reason_message: String::new(),
+                act_as: None,
+            }),
+        )
     }
 
-    fn retier(id: StatementId, tier: TrustTier, request: u8) -> RequestBody {
-        RequestBody::StatementRetier(StatementRetierRequest {
-            statement_id: id.to_bytes(),
-            new_tier: tier_to_byte(tier),
-            reason_message: String::new(),
-            request_id: [request; 16],
-            act_as: None,
-        })
+    fn void(id: StatementId, request: u8) -> ([u8; 16], RequestBody) {
+        (
+            [request; 16],
+            RequestBody::StatementVoid(StatementVoidRequest {
+                statement_id: id.to_bytes(),
+                reason_message: "never true".into(),
+                act_as: None,
+            }),
+        )
     }
 
-    fn resolve(survivor: StatementId, request: u8) -> RequestBody {
-        RequestBody::StatementResolveConflict(StatementResolveConflictRequest {
-            survivor_statement_id: survivor.to_bytes(),
-            reason_message: String::new(),
-            request_id: [request; 16],
-            act_as: None,
-        })
+    fn retier(id: StatementId, tier: TrustTier, request: u8) -> ([u8; 16], RequestBody) {
+        (
+            [request; 16],
+            RequestBody::StatementRetier(StatementRetierRequest {
+                statement_id: id.to_bytes(),
+                new_tier: tier_to_byte(tier),
+                reason_message: String::new(),
+                act_as: None,
+            }),
+        )
+    }
+
+    fn resolve(survivor: StatementId, request: u8) -> ([u8; 16], RequestBody) {
+        (
+            [request; 16],
+            RequestBody::StatementResolveConflict(StatementResolveConflictRequest {
+                survivor_statement_id: survivor.to_bytes(),
+                reason_message: String::new(),
+                act_as: None,
+            }),
+        )
     }
 
     fn refused_as_invalid(result: Result<NativeSpaceEdit, OpError>, needle: &str) {
@@ -918,28 +933,34 @@ mod tests {
             id
         }
 
-        fn supersede(&self, old: StatementId, object: &str, request: u8) -> RequestBody {
-            RequestBody::StatementSupersede(StatementSupersedeRequest {
-                old_statement_id: old.to_bytes(),
-                new_statement: StatementCreateRequest {
-                    kind: StatementKindWire::Fact,
-                    subject: self.subject.to_bytes(),
-                    predicate: "facts:lives_in".into(),
-                    object: StatementObjectWire::Value(StatementValueWire::Text(object.into())),
-                    confidence: 0.8,
-                    evidence: EvidenceRefWire::Inline(vec![self.evidence.to_be_bytes()]),
-                    extractor_id: 0,
-                    valid_from_unix_nanos: T0 + DAY,
-                    valid_to_unix_nanos: 0,
-                    event_at_unix_nanos: 0,
-                    schema_version: 0,
-                    session_id: 0,
-                    request_id: [0; 16],
+        fn supersede(
+            &self,
+            old: StatementId,
+            object: &str,
+            request: u8,
+        ) -> ([u8; 16], RequestBody) {
+            (
+                [request; 16],
+                RequestBody::StatementSupersede(StatementSupersedeRequest {
+                    old_statement_id: old.to_bytes(),
+                    new_statement: StatementCreateRequest {
+                        kind: StatementKindWire::Fact,
+                        subject: self.subject.to_bytes(),
+                        predicate: "facts:lives_in".into(),
+                        object: StatementObjectWire::Value(StatementValueWire::Text(object.into())),
+                        confidence: 0.8,
+                        evidence: EvidenceRefWire::Inline(vec![self.evidence.to_be_bytes()]),
+                        extractor_id: 0,
+                        valid_from_unix_nanos: T0 + DAY,
+                        valid_to_unix_nanos: 0,
+                        event_at_unix_nanos: 0,
+                        schema_version: 0,
+                        session_id: 0,
+                        act_as: None,
+                    },
                     act_as: None,
-                },
-                request_id: [request; 16],
-                act_as: None,
-            })
+                }),
+            )
         }
 
         fn stage(&self, edit: &NativeSpaceEdit, at: u64) -> Result<SpaceEdit, OpError> {
@@ -994,7 +1015,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    NativeRoute::of(body.clone(), brain_core::SpaceId::from([7; 16])),
+                    NativeRoute::of(body.1.clone(), brain_core::SpaceId::from([7; 16])),
                     NativeRoute::Owner(OwnerRequest::Edit(_))
                 ),
                 "{body:?}"
@@ -1009,7 +1030,7 @@ mod tests {
             NativeRoute::Owner(OwnerRequest::Read(_))
         ));
         refused_as_invalid(
-            NativeSpaceEdit::prepare(&caller(RESOLVING), read),
+            prepare(&caller(RESOLVING), ([1; 16], read)),
             "a space edit is",
         );
     }
@@ -1019,43 +1040,56 @@ mod tests {
         let full = caller(RESOLVING);
         let id = StatementId::new();
         refused_as_invalid(
-            NativeSpaceEdit::prepare(&full, retract(StatementId::from_bytes([0; 16]), 1)),
+            prepare(&full, retract(StatementId::from_bytes([0; 16]), 1)),
             "nonzero",
         );
-        refused_as_invalid(NativeSpaceEdit::prepare(&full, void(id, 0)), "request_id");
-        let RequestBody::StatementRetier(mut bad_tier) = retier(id, TrustTier::Observed, 1) else {
+        refused_as_invalid(prepare(&full, void(id, 0)), "request_id");
+        let (bad_tier_key, RequestBody::StatementRetier(mut bad_tier)) =
+            retier(id, TrustTier::Observed, 1)
+        else {
             unreachable!()
         };
         bad_tier.new_tier = 9;
         refused_as_invalid(
-            NativeSpaceEdit::prepare(&full, RequestBody::StatementRetier(bad_tier)),
+            prepare(
+                &full,
+                (bad_tier_key, RequestBody::StatementRetier(bad_tier)),
+            ),
             "new_tier",
         );
-        let RequestBody::StatementTombstone(mut bad_reason) = tombstone(id, 1) else {
+        let (bad_reason_key, RequestBody::StatementTombstone(mut bad_reason)) = tombstone(id, 1)
+        else {
             unreachable!()
         };
         bad_reason.reason = 0;
         refused_as_invalid(
-            NativeSpaceEdit::prepare(&full, RequestBody::StatementTombstone(bad_reason)),
+            prepare(
+                &full,
+                (bad_reason_key, RequestBody::StatementTombstone(bad_reason)),
+            ),
             "tombstone_reason",
         );
-        let RequestBody::StatementVoid(mut long) = void(id, 1) else {
+        let (long_key, RequestBody::StatementVoid(mut long)) = void(id, 1) else {
             unreachable!()
         };
         long.reason_message = "x".repeat(REASON_MESSAGE_MAX_BYTES + 1);
         assert!(matches!(
-            NativeSpaceEdit::prepare(&full, RequestBody::StatementVoid(long)),
+            prepare(&full, (long_key, RequestBody::StatementVoid(long))),
             Err(OpError::InvalidField { field, .. }) if field == "reason_message"
         ));
 
         let generation = Generation::open();
         let with = |edit: &dyn Fn(&mut StatementCreateRequest)| {
-            let RequestBody::StatementSupersede(mut request) = generation.supersede(id, "x", 1)
+            let (request_key, RequestBody::StatementSupersede(mut request)) =
+                generation.supersede(id, "x", 1)
             else {
                 unreachable!()
             };
             edit(&mut request.new_statement);
-            NativeSpaceEdit::prepare(&full, RequestBody::StatementSupersede(request))
+            prepare(
+                &full,
+                (request_key, RequestBody::StatementSupersede(request)),
+            )
         };
         refused_as_invalid(with(&|r| r.kind = StatementKindWire::Event), "Event");
         refused_as_invalid(with(&|r| r.event_at_unix_nanos = T0), "event_at");
@@ -1075,12 +1109,12 @@ mod tests {
         let encode = caller(bits::ENCODE | bits::FORGET);
         for body in [retract(id, 1), void(id, 1), resolve(id, 1)] {
             assert!(matches!(
-                NativeSpaceEdit::prepare(&encode, body),
+                prepare(&encode, body),
                 Err(OpError::Unauthorized(_))
             ));
         }
-        assert!(NativeSpaceEdit::prepare(&encode, generation.supersede(id, "x", 1)).is_ok());
-        assert!(NativeSpaceEdit::prepare(&encode, tombstone(id, 1)).is_ok());
+        assert!(prepare(&encode, generation.supersede(id, "x", 1)).is_ok());
+        assert!(prepare(&encode, tombstone(id, 1)).is_ok());
     }
 
     #[test]
@@ -1088,26 +1122,24 @@ mod tests {
         let generation = Generation::open();
         let id = StatementId::new();
         let full = caller(RESOLVING);
-        let first = NativeSpaceEdit::prepare(&full, generation.supersede(id, "x", 1)).unwrap();
-        let again = NativeSpaceEdit::prepare(&full, generation.supersede(id, "x", 1)).unwrap();
+        let first = prepare(&full, generation.supersede(id, "x", 1)).unwrap();
+        let again = prepare(&full, generation.supersede(id, "x", 1)).unwrap();
         assert_eq!(first.digest(), again.digest());
         assert_ne!(first, again, "each prepare mints its own replacement id");
         assert_ne!(first.digest(), [0; 32]);
-        let other_object =
-            NativeSpaceEdit::prepare(&full, generation.supersede(id, "y", 1)).unwrap();
+        let other_object = prepare(&full, generation.supersede(id, "y", 1)).unwrap();
         assert_ne!(first.digest(), other_object.digest());
         let other_writer =
-            NativeSpaceEdit::prepare(&delegated(RESOLVING), generation.supersede(id, "x", 1))
-                .unwrap();
+            prepare(&delegated(RESOLVING), generation.supersede(id, "x", 1)).unwrap();
         assert_ne!(first.digest(), other_writer.digest());
 
-        let RequestBody::StatementVoid(mut reworded) = void(id, 1) else {
+        let (reworded_key, RequestBody::StatementVoid(mut reworded)) = void(id, 1) else {
             unreachable!()
         };
         reworded.reason_message = "other".into();
-        let plain = NativeSpaceEdit::prepare(&full, void(id, 1)).unwrap();
+        let plain = prepare(&full, void(id, 1)).unwrap();
         let reworded =
-            NativeSpaceEdit::prepare(&full, RequestBody::StatementVoid(reworded)).unwrap();
+            prepare(&full, (reworded_key, RequestBody::StatementVoid(reworded))).unwrap();
         assert_ne!(plain.digest(), reworded.digest());
         assert_eq!(plain.request_id(), RequestId::from([1; 16]));
         assert_eq!(plain.space(), space());
@@ -1118,18 +1150,14 @@ mod tests {
         let generation = Generation::open();
         let asserted = generation.claim("london", TrustTier::Asserted);
         let observed_caller = delegated(bits::ENCODE);
-        let low =
-            NativeSpaceEdit::prepare(&observed_caller, generation.supersede(asserted, "paris", 1))
-                .unwrap();
+        let low = prepare(&observed_caller, generation.supersede(asserted, "paris", 1)).unwrap();
         assert!(matches!(
             generation.stage(&low, T0 + DAY),
             Err(OpError::Unauthorized(_))
         ));
 
         let asserted_caller = caller(bits::ENCODE);
-        let edit =
-            NativeSpaceEdit::prepare(&asserted_caller, generation.supersede(asserted, "paris", 2))
-                .unwrap();
+        let edit = prepare(&asserted_caller, generation.supersede(asserted, "paris", 2)).unwrap();
         let staged = generation.stage(&edit, T0 + DAY).unwrap();
         let SpaceEditOp::Supersede { old, new } = staged.op() else {
             panic!("expected a supersede, got {:?}", staged.op());
@@ -1139,30 +1167,36 @@ mod tests {
         assert_eq!(staged.origin().request_digest, edit.digest());
         assert_eq!(staged.origin().at_unix_nanos, T0 + DAY);
 
-        let RequestBody::StatementSupersede(mut other_predicate) =
+        let (other_predicate_key, RequestBody::StatementSupersede(mut other_predicate)) =
             generation.supersede(asserted, "paris", 3)
         else {
             unreachable!()
         };
         other_predicate.new_statement.predicate = "facts:works_at".into();
-        let edit = NativeSpaceEdit::prepare(
+        let edit = prepare(
             &asserted_caller,
-            RequestBody::StatementSupersede(other_predicate),
+            (
+                other_predicate_key,
+                RequestBody::StatementSupersede(other_predicate),
+            ),
         )
         .unwrap();
         assert!(matches!(
             generation.stage(&edit, T0),
             Err(OpError::InvalidRequest(reason)) if reason.contains("predicate")
         ));
-        let RequestBody::StatementSupersede(mut other_subject) =
+        let (other_subject_key, RequestBody::StatementSupersede(mut other_subject)) =
             generation.supersede(asserted, "paris", 4)
         else {
             unreachable!()
         };
         other_subject.new_statement.subject = [0x33; 16];
-        let edit = NativeSpaceEdit::prepare(
+        let edit = prepare(
             &asserted_caller,
-            RequestBody::StatementSupersede(other_subject),
+            (
+                other_subject_key,
+                RequestBody::StatementSupersede(other_subject),
+            ),
         )
         .unwrap();
         assert!(matches!(
@@ -1182,25 +1216,24 @@ mod tests {
             resolve(asserted, 3),
             retier(asserted, TrustTier::Observed, 4),
         ] {
-            let edit = NativeSpaceEdit::prepare(&low, body).unwrap();
+            let edit = prepare(&low, body).unwrap();
             assert!(
                 matches!(generation.stage(&edit, T0), Err(OpError::Unauthorized(_))),
                 "{edit:?}"
             );
         }
         let high = caller(RESOLVING);
-        let edit = NativeSpaceEdit::prepare(&high, retract(asserted, 5)).unwrap();
+        let edit = prepare(&high, retract(asserted, 5)).unwrap();
         assert!(matches!(
             generation.stage(&edit, T0).unwrap().op(),
             SpaceEditOp::Retract { id } if *id == asserted
         ));
-        let above_own =
-            NativeSpaceEdit::prepare(&high, retier(asserted, TrustTier::Curated, 6)).unwrap();
+        let above_own = prepare(&high, retier(asserted, TrustTier::Curated, 6)).unwrap();
         assert!(matches!(
             generation.stage(&above_own, T0),
             Err(OpError::Unauthorized(reason)) if reason.contains("above")
         ));
-        let resolve = NativeSpaceEdit::prepare(&high, resolve(asserted, 7)).unwrap();
+        let resolve = prepare(&high, resolve(asserted, 7)).unwrap();
         assert!(matches!(
             generation.stage(&resolve, T0).unwrap().op(),
             SpaceEditOp::ResolveConflict { subject, predicate, survivor }
@@ -1214,13 +1247,13 @@ mod tests {
     fn native_edit_stage_refuses_another_space_and_an_absent_claim() {
         let generation = Generation::open();
         let full = caller(RESOLVING);
-        let absent = NativeSpaceEdit::prepare(&full, retract(StatementId::new(), 1)).unwrap();
+        let absent = prepare(&full, retract(StatementId::new(), 1)).unwrap();
         assert!(matches!(
             generation.stage(&absent, T0),
             Err(OpError::NotFound { .. })
         ));
         let claim = generation.claim("london", TrustTier::Asserted);
-        let edit = NativeSpaceEdit::prepare(&full, retract(claim, 2)).unwrap();
+        let edit = prepare(&full, retract(claim, 2)).unwrap();
         let mut target = generation.target(T0);
         target.namespace = NamespaceId::from(NS + 1);
         let rtxn = generation.db.read_txn().unwrap();
@@ -1247,8 +1280,7 @@ mod tests {
         let generation = Generation::open();
         let full = caller(RESOLVING);
         let old = generation.claim("london", TrustTier::Asserted);
-        let supersede =
-            NativeSpaceEdit::prepare(&full, generation.supersede(old, "paris", 1)).unwrap();
+        let supersede = prepare(&full, generation.supersede(old, "paris", 1)).unwrap();
         let staged = generation.stage(&supersede, T0 + DAY).unwrap();
         let outcome = generation.commit(&staged, 10);
         assert!(
@@ -1267,7 +1299,7 @@ mod tests {
             Some(new.to_bytes())
         );
 
-        let first = NativeSpaceEdit::prepare(&full, void(new, 2)).unwrap();
+        let first = prepare(&full, void(new, 2)).unwrap();
         let staged = generation.stage(&first, T0 + 2 * DAY).unwrap();
         let SpaceEditOp::Void {
             caused_end_unix_nanos,
@@ -1291,7 +1323,7 @@ mod tests {
         );
         assert!(generation.row(old).is_current());
 
-        let again = NativeSpaceEdit::prepare(&full, void(new, 3)).unwrap();
+        let again = prepare(&full, void(new, 3)).unwrap();
         let staged = generation.stage(&again, T0 + 3 * DAY).unwrap();
         let checked = generation.check(&staged).unwrap();
         assert_eq!(checked, SpaceEditAnswer::AlreadyVoided { id: new });
@@ -1320,7 +1352,7 @@ mod tests {
         let generation = Generation::open();
         let full = caller(RESOLVING);
         let claim = generation.claim("london", TrustTier::Asserted);
-        let first = NativeSpaceEdit::prepare(&full, retier(claim, TrustTier::Observed, 1)).unwrap();
+        let first = prepare(&full, retier(claim, TrustTier::Observed, 1)).unwrap();
         let staged = generation.stage(&first, T0).unwrap();
         let outcome = generation.commit(&staged, 10);
         assert_eq!(
@@ -1332,7 +1364,7 @@ mod tests {
                 previous_tier: tier_to_byte(TrustTier::Asserted),
             })
         );
-        let again = NativeSpaceEdit::prepare(&full, retier(claim, TrustTier::Observed, 2)).unwrap();
+        let again = prepare(&full, retier(claim, TrustTier::Observed, 2)).unwrap();
         let staged = generation.stage(&again, T0 + 1).unwrap();
         let checked = generation.check(&staged).unwrap();
         assert_eq!(
@@ -1362,7 +1394,7 @@ mod tests {
         let generation = Generation::open();
         let full = caller(RESOLVING);
         let claim = generation.claim("london", TrustTier::Asserted);
-        let tombstoned = NativeSpaceEdit::prepare(&full, tombstone(claim, 1)).unwrap();
+        let tombstoned = prepare(&full, tombstone(claim, 1)).unwrap();
         let staged = generation.stage(&tombstoned, T0).unwrap();
         generation.commit(&staged, 10);
 
@@ -1378,7 +1410,7 @@ mod tests {
             ),
             Ok(ResponseBody::StatementTombstone(_))
         ));
-        let retracted = NativeSpaceEdit::prepare(&full, retract(claim, 2)).unwrap();
+        let retracted = prepare(&full, retract(claim, 2)).unwrap();
         let staged = generation.stage(&retracted, T0 + 1).unwrap();
         let checked = generation.check(&staged).unwrap();
         assert_eq!(checked, withdrawn);
@@ -1444,7 +1476,7 @@ mod tests {
         let generation = Generation::open();
         let full = caller(RESOLVING);
         let claim = generation.claim("london", TrustTier::Asserted);
-        let first = NativeSpaceEdit::prepare(&full, retract(claim, 1)).unwrap();
+        let first = prepare(&full, retract(claim, 1)).unwrap();
         let staged = generation.stage(&first, T0).unwrap();
         let applied = generation.commit(&staged, 10);
         let answered = first
@@ -1458,7 +1490,7 @@ mod tests {
             })
         );
 
-        let again = NativeSpaceEdit::prepare(&full, retract(claim, 1)).unwrap();
+        let again = prepare(&full, retract(claim, 1)).unwrap();
         let restaged = generation.stage(&again, T0 + DAY).unwrap();
         let repeat = generation.commit(&restaged, 11);
         assert!(
@@ -1472,7 +1504,7 @@ mod tests {
             answered
         );
 
-        let other = NativeSpaceEdit::prepare(&full, retract(claim, 2)).unwrap();
+        let other = prepare(&full, retract(claim, 2)).unwrap();
         assert!(matches!(
             other.response(&restaged, &repeat, view!(generation)),
             Err(OpError::PermanentFault(_))
@@ -1492,10 +1524,10 @@ mod tests {
             Err(OpError::PermanentFault(_))
         ));
         let mut changed = retract(claim, 1);
-        if let RequestBody::StatementRetract(request) = &mut changed {
+        if let RequestBody::StatementRetract(request) = &mut changed.1 {
             request.reason_message = "another reason".into();
         }
-        let changed = NativeSpaceEdit::prepare(&full, changed).unwrap();
+        let changed = prepare(&full, changed).unwrap();
         assert!(matches!(
             changed.recorded_response(&receipt, view!(generation)),
             Err(OpError::Conflict(_))
@@ -1541,7 +1573,7 @@ mod tests {
             Err(OpError::QuotaExceeded(_))
         ));
         drop(rtxn);
-        let edit = NativeSpaceEdit::prepare(&caller(RESOLVING), retract(claim, 1)).unwrap();
+        let edit = prepare(&caller(RESOLVING), retract(claim, 1)).unwrap();
         assert!(matches!(
             generation.stage(&edit, T0),
             Err(OpError::QuotaExceeded(_))

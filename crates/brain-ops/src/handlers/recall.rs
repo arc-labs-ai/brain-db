@@ -2018,7 +2018,6 @@ pub mod tests {
             include_edges: false,
             include_graph: false,
             include_text: true,
-            request_id: None,
             txn_id: None,
             trace: false,
             act_as: None,
@@ -2716,7 +2715,6 @@ pub mod tests {
                 limit: 10,
                 retrievers: RetrieverSelectionWire::Auto,
                 fusion_config: None,
-                request_id: [1; 16],
             },
             act_as: None,
         }

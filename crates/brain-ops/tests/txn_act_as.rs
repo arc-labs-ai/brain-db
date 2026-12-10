@@ -120,7 +120,6 @@ fn delegated_forget_is_claimed_and_replayed_under_begin_scope() {
             RequestBody::Forget(ForgetRequest {
                 memory_id: memory_id.raw(),
                 mode: ForgetMode::Soft,
-                request_id: [0x22; 16],
                 txn_id: Some(txn_id),
                 act_as: None,
             }),
@@ -208,7 +207,6 @@ fn txn_begun_with_act_as_buffers_encode_under_delegated_identity() {
             EncodeRequest {
                 text: "the acme deployment shipped on friday".into(),
                 session_id: 1,
-                request_id: [0x11; 16],
                 txn_id: Some(txn_id),
                 occurred_at_unix_nanos: None,
                 act_as: None,

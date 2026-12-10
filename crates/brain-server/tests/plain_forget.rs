@@ -106,17 +106,31 @@ async fn round_trip(
     stream_id: u32,
     req: RequestBody,
 ) -> (u16, ResponseBody) {
+    round_trip_keyed(client, stream_id, req, None).await
+}
+
+async fn round_trip_keyed(
+    client: &mut TcpStream,
+    stream_id: u32,
+    req: RequestBody,
+    key: Option<[u8; 16]>,
+) -> (u16, ResponseBody) {
     let opcode = req.opcode().as_u16();
     send_frame(
         client,
-        Frame::new(opcode, FLAG_EOS, stream_id, req.encode()),
+        Frame::new(
+            opcode,
+            FLAG_EOS,
+            stream_id,
+            support_harness::operation_payload(&req, key),
+        ),
     )
     .await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode resp");
     (resp_opcode, body)
@@ -143,7 +157,6 @@ async fn create_space(client: &mut TcpStream) {
         99,
         RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
-            request_id: request_id(),
             act_as: None,
         }),
     )
@@ -188,7 +201,6 @@ async fn encode(client: &mut TcpStream, stream_id: u32, text: &str) -> u128 {
         RequestBody::Encode(EncodeRequest {
             text: text.into(),
             session_id: 0,
-            request_id: request_id(),
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: None,
@@ -203,11 +215,10 @@ async fn encode(client: &mut TcpStream, stream_id: u32, text: &str) -> u128 {
     }
 }
 
-fn forget_request(memory_id: u128, mode: ForgetMode, request_id: [u8; 16]) -> RequestBody {
+fn forget_request(memory_id: u128, mode: ForgetMode) -> RequestBody {
     RequestBody::Forget(ForgetRequest {
         memory_id,
         mode,
-        request_id,
         txn_id: None,
         act_as: None,
     })
@@ -223,10 +234,11 @@ async fn forget_with(
     memory_id: u128,
     request_id: [u8; 16],
 ) -> ForgetResponse {
-    let (opcode, body) = round_trip(
+    let (opcode, body) = round_trip_keyed(
         client,
         stream_id,
-        forget_request(memory_id, ForgetMode::Soft, request_id),
+        forget_request(memory_id, ForgetMode::Soft),
+        Some(request_id),
     )
     .await;
     match body {
@@ -260,7 +272,6 @@ async fn recall(client: &mut TcpStream, stream_id: u32, cue: &str) -> Vec<u128> 
         include_edges: false,
         include_graph: false,
         include_text: false,
-        request_id: Some(request_id()),
         txn_id: None,
         act_as: None,
         want: None,
@@ -367,16 +378,23 @@ async fn repeated_forget_is_already_forgotten_and_a_retry_replays() {
 
     let first = forget_with(&mut client, 5, memory, first_request).await;
     assert!(!first.was_already_forgotten);
-    let retry = forget_with(&mut client, 7, memory, first_request).await;
-    assert!(!retry.was_already_forgotten, "a retry replays: {retry:?}");
+    let retry = round_trip_keyed(
+        &mut client,
+        7,
+        forget_request(memory, ForgetMode::Soft),
+        Some(first_request),
+    )
+    .await;
+    assert_eq!(error_code(retry), ErrorCodeWire::IdempotencyConflict as u16);
     let again = forget(&mut client, 9, memory).await;
     assert!(again.was_already_forgotten, "{again:?}");
     assert_eq!(again.edges_removed, 0);
 
-    let reused = round_trip(
+    let reused = round_trip_keyed(
         &mut client,
         11,
-        forget_request(other, ForgetMode::Soft, first_request),
+        forget_request(other, ForgetMode::Soft),
+        Some(first_request),
     )
     .await;
     assert_eq!(
@@ -411,7 +429,7 @@ async fn forget_of_an_unknown_or_foreign_memory_is_not_found() {
         let response = round_trip(
             &mut client,
             stream,
-            forget_request(memory, ForgetMode::Hard, request_id()),
+            forget_request(memory, ForgetMode::Hard),
         )
         .await;
         assert_eq!(error_code(response), ErrorCodeWire::MemoryNotFound as u16);
@@ -457,7 +475,6 @@ fn link_request(source: u128, target: u128) -> RequestBody {
         target,
         kind: EdgeKindWire::Supports,
         weight: 0.5,
-        request_id: request_id(),
         txn_id: None,
         act_as: None,
     })
@@ -468,7 +485,6 @@ fn unlink_request(source: u128, target: u128) -> RequestBody {
         source,
         target,
         kind: EdgeKindWire::Supports,
-        request_id: request_id(),
         txn_id: None,
         act_as: None,
     })
@@ -516,17 +532,6 @@ async fn plain_link_and_unlink_commit_in_the_space() {
     server.stop().await;
 }
 
-fn unlink_with(source: u128, target: u128, request_id: [u8; 16]) -> RequestBody {
-    RequestBody::Unlink(UnlinkRequest {
-        source,
-        target,
-        kind: EdgeKindWire::Supports,
-        request_id,
-        txn_id: None,
-        act_as: None,
-    })
-}
-
 fn removed_flag(response: (u16, ResponseBody)) -> bool {
     match response.1 {
         ResponseBody::Unlink(r) => r.removed,
@@ -550,22 +555,26 @@ async fn unlink_noop_retry_does_not_delete_a_later_edge() {
     let first = request_id();
 
     assert!(!removed_flag(
-        round_trip(&mut client, 5, unlink_with(source, target, first)).await
+        round_trip_keyed(&mut client, 5, unlink_request(source, target), Some(first)).await
     ));
     assert!(!already_existed_flag(
         round_trip(&mut client, 7, link_request(source, target)).await
     ));
-    assert!(
-        !removed_flag(round_trip(&mut client, 9, unlink_with(source, target, first)).await),
-        "a retry of the no-op replays removed:false"
-    );
+    let retry = round_trip_keyed(&mut client, 9, unlink_request(source, target), Some(first)).await;
+    assert_eq!(error_code(retry), ErrorCodeWire::IdempotencyConflict as u16);
     assert!(
         already_existed_flag(round_trip(&mut client, 11, link_request(source, target)).await),
         "the later edge survives the retry"
     );
 
     let other_target = encode(&mut client, 13, "noop unlink other target").await;
-    let response = round_trip(&mut client, 15, unlink_with(source, other_target, first)).await;
+    let response = round_trip_keyed(
+        &mut client,
+        15,
+        unlink_request(source, other_target),
+        Some(first),
+    )
+    .await;
     assert_eq!(
         error_code(response),
         ErrorCodeWire::IdempotencyConflict as u16
@@ -578,15 +587,24 @@ async fn unlink_noop_retry_does_not_delete_a_later_edge() {
     let server = start_with_real_keystore(data_dir.path()).await;
     let token = server.mint("test", space, brain_metadata::api_keys::bits::FULL);
     let mut client = connect(&server, &token).await;
-    assert!(
-        !removed_flag(round_trip(&mut client, 1, unlink_with(source, target, first)).await),
-        "the no-op answer survives a restart"
+    assert_eq!(
+        error_code(
+            round_trip_keyed(&mut client, 1, unlink_request(source, target), Some(first)).await
+        ),
+        ErrorCodeWire::IdempotencyConflict as u16,
+        "the completed key survives a restart"
     );
     assert!(
         already_existed_flag(round_trip(&mut client, 3, link_request(source, target)).await),
         "the later edge survives the restarted retry"
     );
-    let response = round_trip(&mut client, 5, unlink_with(source, other_target, first)).await;
+    let response = round_trip_keyed(
+        &mut client,
+        5,
+        unlink_request(source, other_target),
+        Some(first),
+    )
+    .await;
     assert_eq!(
         error_code(response),
         ErrorCodeWire::IdempotencyConflict as u16
@@ -622,12 +640,7 @@ async fn plain_forget_crash_child() {
         brain_metadata::api_keys::bits::FULL,
     );
     let mut client = connect(&server, &token).await;
-    let _ = round_trip(
-        &mut client,
-        1,
-        forget_request(memory, ForgetMode::Hard, request_id()),
-    )
-    .await;
+    let _ = round_trip(&mut client, 1, forget_request(memory, ForgetMode::Hard)).await;
     panic!("the post-sync barrier must keep the FORGET pending");
 }
 

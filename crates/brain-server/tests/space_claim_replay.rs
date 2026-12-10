@@ -56,17 +56,31 @@ async fn round_trip(
     stream_id: u32,
     req: RequestBody,
 ) -> (u16, ResponseBody) {
+    round_trip_keyed(client, stream_id, req, None).await
+}
+
+async fn round_trip_keyed(
+    client: &mut TcpStream,
+    stream_id: u32,
+    req: RequestBody,
+    key: Option<[u8; 16]>,
+) -> (u16, ResponseBody) {
     let opcode = req.opcode().as_u16();
     send_frame(
         client,
-        Frame::new(opcode, FLAG_EOS, stream_id, req.encode()),
+        Frame::new(
+            opcode,
+            FLAG_EOS,
+            stream_id,
+            support_harness::operation_payload(&req, key),
+        ),
     )
     .await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode resp");
     (resp_opcode, body)
@@ -120,7 +134,6 @@ async fn handshake_as(client: &mut TcpStream, token: &[u8]) {
 async fn create_space(client: &mut TcpStream, stream_id: u32) {
     let request = SpaceCreateRequest {
         metadata: None,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: None,
     };
     let (opcode, body) = round_trip(client, stream_id, RequestBody::SpaceCreate(request)).await;
@@ -208,7 +221,6 @@ async fn encode(client: &mut TcpStream, stream_id: u32, text: &str) -> u128 {
     let request = RequestBody::Encode(EncodeRequest {
         text: text.into(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -232,7 +244,6 @@ async fn create_subject(client: &mut TcpStream, stream_id: u32) -> [u8; 16] {
         aliases: Vec::new(),
         attributes_blob: Vec::new(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: None,
     });
     match round_trip(client, stream_id, request).await {
@@ -245,11 +256,7 @@ async fn create_subject(client: &mut TcpStream, stream_id: u32) -> [u8; 16] {
     }
 }
 
-fn claim_request(
-    subject: [u8; 16],
-    evidence: u128,
-    request_id: [u8; 16],
-) -> StatementCreateRequest {
+fn claim_request(subject: [u8; 16], evidence: u128) -> StatementCreateRequest {
     StatementCreateRequest {
         kind: StatementKindWire::Fact,
         subject,
@@ -265,7 +272,6 @@ fn claim_request(
         event_at_unix_nanos: 0,
         schema_version: 0,
         session_id: 0,
-        request_id,
         act_as: None,
     }
 }
@@ -274,8 +280,15 @@ async fn create_claim(
     client: &mut TcpStream,
     stream_id: u32,
     request: StatementCreateRequest,
+    key: [u8; 16],
 ) -> (u16, ResponseBody) {
-    round_trip(client, stream_id, RequestBody::StatementCreate(request)).await
+    round_trip_keyed(
+        client,
+        stream_id,
+        RequestBody::StatementCreate(request),
+        Some(key),
+    )
+    .await
 }
 
 fn claim_records(shard: &std::path::Path) -> Vec<brain_storage::wal::payload::SpaceClaimPayload> {
@@ -403,7 +416,7 @@ async fn write_one_claim(space: [u8; 16]) -> Written {
     .await;
     let request_id = *uuid::Uuid::now_v7().as_bytes();
     let (opcode, body) =
-        create_claim(&mut client, 5, claim_request(subject, memory, request_id)).await;
+        create_claim(&mut client, 5, claim_request(subject, memory), request_id).await;
     let ResponseBody::StatementCreate(created) = body else {
         panic!("claim write failed: opcode={opcode} body={body:?}");
     };

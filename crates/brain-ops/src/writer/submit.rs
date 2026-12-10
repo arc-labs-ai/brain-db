@@ -785,9 +785,13 @@ impl RealWriterHandle {
         // (after the post-commit worker fan-out) and is patched onto the
         // same struct just before we Arc-wrap and return.
         let committed_at = (cache.now_unix_nanos)();
-        let purge_phase_tags = purge_admission
-            .as_ref()
-            .map(|_| write.phases.iter().map(Phase::tag).collect::<Vec<_>>());
+        let purge_phase_tags = purge_admission.as_ref().map(|_| {
+            write
+                .phases
+                .iter()
+                .map(Phase::write_phase)
+                .collect::<Vec<_>>()
+        });
         let apply_metrics = metrics.clone();
         let apply = move || {
             let metrics = apply_metrics;
@@ -1136,7 +1140,7 @@ fn record_phase_outcomes(
     duration: std::time::Duration,
 ) {
     for phase in &write.phases {
-        metrics.record_submit(phase.tag(), outcome, duration);
+        metrics.record_submit(phase.write_phase(), outcome, duration);
     }
 }
 
@@ -1189,7 +1193,7 @@ async fn wal_append_for_write(
         })? {
             Some(payload) => mapped.push(payload),
             None => {
-                metrics.record_wal_skip(phase.tag());
+                metrics.record_wal_skip(phase.write_phase());
                 tracing::debug!(
                     target: "brain_ops::writer",
                     write_id = ?write.write_id,

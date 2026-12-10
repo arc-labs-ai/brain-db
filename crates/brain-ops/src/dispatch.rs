@@ -18,6 +18,7 @@ use crate::error::OpError;
 /// tests use [`RequestCaller::for_tests`].
 #[derive(Debug, Clone)]
 pub struct RequestCaller {
+    operation_key: Option<[u8; 16]>,
     /// Authenticated space, resolved from the API key.
     pub space_id: SpaceId,
     /// Tenant identity (reserved audit tag; currently zeroed).
@@ -92,7 +93,21 @@ impl RequestCaller {
             transport_confidential: false,
             delegated: false,
             delegated_subject: None,
+            operation_key: None,
         }
+    }
+
+    /// Bind the write key after operation admission.
+    #[must_use]
+    pub fn with_operation_key(mut self, key: [u8; 16]) -> Self {
+        self.operation_key = Some(key);
+        self
+    }
+
+    /// The native idempotency key, or the admitted operation identity.
+    pub fn operation_key(&self) -> Result<[u8; 16], OpError> {
+        self.operation_key
+            .ok_or_else(|| OpError::Internal("operation identity is unavailable".into()))
     }
 
     /// Mark this request as having arrived over a connection that protects
@@ -131,6 +146,7 @@ impl RequestCaller {
             transport_confidential: true,
             delegated: false,
             delegated_subject: None,
+            operation_key: None,
         }
     }
 
@@ -333,13 +349,13 @@ pub struct PreparedNativeSpaceCreate {
 
 impl PreparedNativeSpaceCreate {
     #[must_use]
-    pub fn into_parts(self) -> (String, SpaceId, String, SpaceCreateRequest) {
+    pub fn into_parts(self) -> (String, SpaceId, String, [u8; 16], SpaceCreateRequest) {
         (
             self.namespace,
             self.space,
             self.effective_label,
+            self.request_id,
             SpaceCreateRequest {
-                request_id: self.request_id,
                 metadata: self.metadata,
                 act_as: None,
             },
@@ -369,14 +385,10 @@ pub fn prepare_native_space_create(
         ));
     }
 
-    let RequestBody::SpaceCreate(SpaceCreateRequest {
-        request_id,
-        metadata,
-        ..
-    }) = body
-    else {
+    let RequestBody::SpaceCreate(SpaceCreateRequest { metadata, .. }) = body else {
         unreachable!("wrapped a SpaceCreate body above")
     };
+    let request_id = caller.operation_key()?;
     Ok(PreparedNativeSpaceCreate {
         namespace: caller.namespace,
         space: caller.space_id,
@@ -461,18 +473,18 @@ pub async fn dispatch(
     let ctx = per_request_ctx.as_ref().unwrap_or(ctx);
     let single = DispatchOutcome::single;
     match req {
-        RequestBody::Forget(r) => crate::forget::handle_forget(r, ctx)
+        RequestBody::Forget(r) => crate::forget::handle_forget(r, caller.operation_key()?, ctx)
             .await
             .map(|b| single(ResponseBody::Forget(b))),
 
         // -----------------------------------------------------------
         // LINK / UNLINK.
         // -----------------------------------------------------------
-        RequestBody::Link(r) => crate::link::handle_link(r, ctx)
+        RequestBody::Link(r) => crate::link::handle_link(r, caller.operation_key()?, ctx)
             .await
             .map(|b| single(ResponseBody::Link(b))),
 
-        RequestBody::Unlink(r) => crate::link::handle_unlink(r, ctx)
+        RequestBody::Unlink(r) => crate::link::handle_unlink(r, caller.operation_key()?, ctx)
             .await
             .map(|b| single(ResponseBody::Unlink(b))),
 
@@ -770,9 +782,10 @@ fn required_permission(req: &RequestBody) -> Option<(u32, &'static str)> {
         RequestBody::SpaceCreate(_) | RequestBody::SessionCreate(_) => {
             (perm_bits::ENCODE, "REGISTRY_CREATE")
         }
-        RequestBody::SpaceList(_) | RequestBody::SessionList(_) => {
-            (perm_bits::RECALL, "REGISTRY_LIST")
-        }
+        RequestBody::SpaceList(_)
+        | RequestBody::SessionList(_)
+        | RequestBody::SpaceState(_)
+        | RequestBody::ReceiptLookup(_) => (perm_bits::RECALL, "REGISTRY_LIST"),
         RequestBody::SpaceDelete(_) | RequestBody::SessionDelete(_) => {
             (perm_bits::FORGET, "REGISTRY_DELETE")
         }
@@ -956,7 +969,6 @@ mod tests {
                     target,
                     kind: EdgeKindWire::Caused,
                     weight: 0.5,
-                    request_id: [1; 16],
                     txn_id: Some(txn_id),
                     act_as: None,
                 }),
@@ -974,7 +986,6 @@ mod tests {
                     source,
                     target,
                     kind: EdgeKindWire::Caused,
-                    request_id: [2; 16],
                     txn_id: Some(txn_id),
                     act_as: None,
                 }),
@@ -990,7 +1001,6 @@ mod tests {
                 RequestBody::Forget(ForgetRequest {
                     memory_id: source,
                     mode: ForgetMode::Soft,
-                    request_id: [3; 16],
                     txn_id: Some(txn_id),
                     act_as: None,
                 }),
@@ -1071,7 +1081,6 @@ mod tests {
         RequestBody::Encode(EncodeRequest {
             text: "hi".into(),
             session_id: 0,
-            request_id: [0u8; 16],
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: None,
@@ -1093,7 +1102,6 @@ mod tests {
     fn feedback_req(memory_id: u128) -> RequestBody {
         RequestBody::MemoryFeedback(
             brain_protocol::envelope::request::MemoryFeedbackRequest::new(
-                [3; 16],
                 None,
                 vec![brain_protocol::envelope::request::MemoryFeedbackItem {
                     memory_id,
@@ -1134,19 +1142,18 @@ mod tests {
         let allocation = metadata.as_ptr();
         let request_id = [7; 16];
         let prepared = prepare_native_space_create(
-            caller,
+            caller.with_operation_key(request_id),
             SpaceCreateRequest {
-                request_id,
                 metadata: Some(metadata),
                 act_as: None,
             },
         )
         .unwrap();
-        let (namespace, target, label, request) = prepared.into_parts();
+        let (namespace, target, label, key, request) = prepared.into_parts();
         assert_eq!(namespace, "1acme_eu");
         assert_eq!(target, space(1));
         assert!(label.is_empty());
-        assert_eq!(request.request_id, request_id);
+        assert_eq!(key, request_id);
         assert!(request.act_as.is_none());
         let metadata = request.metadata.unwrap();
         assert_eq!(metadata, [0, 1, 2, 255]);
@@ -1163,9 +1170,8 @@ mod tests {
             .with_space_string(label.into())
             .delegated(None);
         let prepared = prepare_native_space_create(
-            caller,
+            caller.with_operation_key([8; 16]),
             SpaceCreateRequest {
-                request_id: [8; 16],
                 metadata: Some(Vec::new()),
                 act_as: Some(supplied_create_selector()),
             },
@@ -1177,8 +1183,8 @@ mod tests {
                 namespace.to_owned(),
                 target,
                 label.to_owned(),
+                [8; 16],
                 SpaceCreateRequest {
-                    request_id: [8; 16],
                     metadata: Some(Vec::new()),
                     act_as: None,
                 },
@@ -1192,7 +1198,6 @@ mod tests {
         let result = prepare_native_space_create(
             caller,
             SpaceCreateRequest {
-                request_id: [9; 16],
                 metadata: None,
                 act_as: Some(supplied_create_selector()),
             },
@@ -1216,7 +1221,6 @@ mod tests {
             let result = prepare_native_space_create(
                 caller,
                 SpaceCreateRequest {
-                    request_id: [10; 16],
                     metadata: None,
                     act_as: Some(supplied_create_selector()),
                 },
@@ -1373,7 +1377,6 @@ mod tests {
                 RequestBody::SchemaReplace(SchemaReplaceRequest {
                     schema_document: "namespace acme\n".into(),
                     force_drop_existing: true,
-                    request_id: [1; 16],
                     act_as: None,
                     scope: SchemaScope::Namespace,
                 }),
@@ -1386,7 +1389,6 @@ mod tests {
                     target_kind: brain_protocol::schema_drop_target::PREDICATE,
                     target_name: "prefers".into(),
                     force: true,
-                    request_id: [2; 16],
                     act_as: None,
                     scope: SchemaScope::Namespace,
                 }),
@@ -1457,11 +1459,9 @@ mod tests {
             RequestBody::AdminListMergeProposals(AdminListMergeProposalsRequest { limit: 0 }),
             RequestBody::AdminApproveMerge(AdminApproveMergeRequest {
                 proposal_id: [7u8; 16],
-                request_id: [8u8; 16],
             }),
             RequestBody::AdminRejectMerge(AdminRejectMergeRequest {
                 proposal_id: [7u8; 16],
-                request_id: [9u8; 16],
             }),
         ];
         let data_plane = strict(
@@ -1496,7 +1496,6 @@ mod tests {
             resolution_context: String::new(),
             entity_type_hint: 0,
             allow_create,
-            request_id: [1; 16],
             act_as: None,
         })
     }

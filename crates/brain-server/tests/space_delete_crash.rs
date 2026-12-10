@@ -120,7 +120,6 @@ fn crash_reached(namespace_root: &Path) -> PathBuf {
 
 fn delete_request(space: Space) -> RequestBody {
     RequestBody::SpaceDelete(SpaceDeleteRequest {
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: space.act_as(SUBJECT),
     })
 }

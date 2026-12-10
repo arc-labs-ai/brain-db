@@ -81,6 +81,7 @@ pub struct AdminState {
     /// Resolved startup configuration.
     pub config: Arc<Config>,
     live_config: Option<Arc<LiveConfig>>,
+    telemetry_switches: Arc<brain_telemetry::TelemetrySwitches>,
     /// Per-op request counters / histograms / in-flight gauges.
     /// Same instance shared with `Topology::request_metrics`.
     pub request_metrics: Arc<RequestMetrics>,
@@ -125,6 +126,12 @@ impl AdminState {
             connections,
             config,
             live_config: None,
+            telemetry_switches: Arc::new(brain_telemetry::TelemetrySwitches::new(
+                true,
+                false,
+                0,
+                u32::MAX,
+            )),
             request_metrics,
             auth_store,
             subject_eraser: None,
@@ -179,6 +186,20 @@ impl AdminState {
         self
     }
 
+    #[must_use]
+    pub fn with_telemetry_switches(
+        mut self,
+        switches: Arc<brain_telemetry::TelemetrySwitches>,
+    ) -> Self {
+        self.telemetry_switches = switches;
+        self
+    }
+
+    #[must_use]
+    pub fn telemetry_switches(&self) -> &brain_telemetry::TelemetrySwitches {
+        &self.telemetry_switches
+    }
+
     /// Borrow-only view consumed by `crate::metrics::format::format`.
     /// Cheap; clones nothing.
     pub fn metrics_snapshot(&self) -> MetricsSnapshot<'_> {
@@ -189,6 +210,7 @@ impl AdminState {
             shards: self.shards.as_slice(),
             connections: self.connections.as_ref(),
             request_metrics: self.request_metrics.as_ref(),
+            telemetry_switches: self.telemetry_switches(),
             config: self.config.as_ref(),
         }
     }

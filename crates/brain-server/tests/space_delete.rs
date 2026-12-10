@@ -53,10 +53,6 @@ const RELATED_TO: &str = "brain:related_to";
 /// The admin bearer token `config::Config::for_tests` configures.
 const ADMIN_TOKEN: &str = "test-admin-token";
 
-fn rid() -> [u8; 16] {
-    *uuid::Uuid::now_v7().as_bytes()
-}
-
 fn hex(bytes: [u8; 16]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -121,17 +117,13 @@ fn session_deleted(response: (u16, ResponseBody)) -> SessionDeleteResponse {
 // ---------------------------------------------------------------------------
 
 fn space_delete(act_as: Option<ActAs>) -> RequestBody {
-    RequestBody::SpaceDelete(SpaceDeleteRequest {
-        request_id: rid(),
-        act_as,
-    })
+    RequestBody::SpaceDelete(SpaceDeleteRequest { act_as })
 }
 
 fn session_delete(space: Space, session: u64, hard: bool) -> RequestBody {
     RequestBody::SessionDelete(SessionDeleteRequest {
         session_id: session,
         hard,
-        request_id: rid(),
         act_as: space.act_as(SUBJECT),
     })
 }
@@ -140,7 +132,6 @@ fn encode_request(space: Space, subject: &str, session: u64, text: &str) -> Requ
     RequestBody::Encode(EncodeRequest {
         text: text.into(),
         session_id: session,
-        request_id: rid(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: space.act_as(subject),
@@ -244,7 +235,6 @@ fn reads(space: Space, seeded: &Seeded) -> Vec<(&'static str, RequestBody)> {
                 include_edges: false,
                 include_graph: false,
                 include_text: true,
-                request_id: Some(rid()),
                 txn_id: None,
                 act_as: reader(),
                 want: None,
@@ -279,7 +269,6 @@ fn reads(space: Space, seeded: &Seeded) -> Vec<(&'static str, RequestBody)> {
                 resolution_context: String::new(),
                 entity_type_hint: PERSON,
                 allow_create: false,
-                request_id: rid(),
                 act_as: reader(),
             }),
         ),
@@ -312,7 +301,6 @@ fn reads(space: Space, seeded: &Seeded) -> Vec<(&'static str, RequestBody)> {
                 max_nodes: 100,
                 time_at_unix_nanos: 0,
                 include_superseded: false,
-                request_id: rid(),
                 act_as: reader(),
             }),
         ),
@@ -407,7 +395,6 @@ async fn seed(client: &mut Client, space: Space) -> Seeded {
             valid_from_unix_nanos: 0,
             valid_to_unix_nanos: 0,
             session_id: 0,
-            request_id: rid(),
             act_as: space.act_as(SUBJECT),
         }))
         .await
@@ -429,7 +416,6 @@ async fn seed(client: &mut Client, space: Space) -> Seeded {
             event_at_unix_nanos: 0,
             schema_version: 0,
             session_id: 0,
-            request_id: rid(),
             act_as: space.act_as(SUBJECT),
         }))
         .await
@@ -700,7 +686,6 @@ async fn a_deleted_space_is_gone_whole_and_its_sibling_is_complete() {
     let recreated = match client
         .call(RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
-            request_id: rid(),
             act_as: TARGET.act_as(SUBJECT),
         }))
         .await

@@ -1,0 +1,33 @@
+target: all
+
+usage_report:
+  reporting_enabled: false
+
+server:
+  http_listen_port: 3200
+  grpc_listen_port: 9095
+
+querier:
+  frontend_worker:
+    frontend_address: "127.0.0.1:9095"
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: "0.0.0.0:4317"
+
+storage:
+  trace:
+    backend: local
+    wal:
+      path: /var/tempo/wal
+    local:
+      path: /var/tempo/blocks
+
+backend_worker:
+  backend_scheduler_addr: "127.0.0.1:9095"
+  finish_on_shutdown_timeout: 5s
+  compaction:
+    block_retention: 336h

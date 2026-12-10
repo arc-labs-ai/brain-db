@@ -161,6 +161,29 @@ impl SpaceOperations {
             .await
     }
 
+    pub async fn space_state(
+        self: Arc<Self>,
+        caller: RequestCaller,
+    ) -> Result<brain_protocol::ops::space_state::SpaceStateResponse, OpError> {
+        let key = self.slot_key(&caller).await?;
+        let (_, read) = self
+            .registry
+            .acquire_read(key, self.wait_until(None), None)
+            .await?;
+        let span = tracing::Span::current();
+        glommio::executor()
+            .spawn_blocking(move || {
+                span.in_scope(|| {
+                    read.records()
+                        .with_scoped_snapshot(unavailable, |txn, scope| {
+                            brain_metadata::space_stats::read_space_state(txn, scope)
+                                .map_err(unavailable)
+                        })
+                })
+            })
+            .await
+    }
+
     /// Serve a memory, claim, graph, session or schema read from the caller's
     /// exact generation, in that generation's own namespace and space.
     pub async fn read_space(

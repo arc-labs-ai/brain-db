@@ -345,10 +345,9 @@ fn recall_fills_buffer_then_boost_worker_applies() {
         let mut ctx = brain_ops::test_support::ops_context_for_tests(fx.executor, tempdir.path());
 
         // Encode two memories.
-        let encode_req = |rid: [u8; 16], text: &str| EncodeRequest {
+        let encode_req = |text: &str| EncodeRequest {
             text: text.into(),
             session_id: 1,
-            request_id: rid,
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: None,
@@ -356,15 +355,15 @@ fn recall_fills_buffer_then_boost_worker_applies() {
             allow_duplicates: false,
         };
         let _ = dispatch(
-            RequestBody::Encode(encode_req([1; 16], "alpha")),
-            brain_ops::RequestCaller::for_tests(),
+            RequestBody::Encode(encode_req("alpha")),
+            brain_ops::RequestCaller::for_tests().with_operation_key([1; 16]),
             &ctx,
         )
         .await
         .unwrap();
         let _ = dispatch(
-            RequestBody::Encode(encode_req([2; 16], "beta")),
-            brain_ops::RequestCaller::for_tests(),
+            RequestBody::Encode(encode_req("beta")),
+            brain_ops::RequestCaller::for_tests().with_operation_key([2; 16]),
             &ctx,
         )
         .await
@@ -399,7 +398,6 @@ fn recall_fills_buffer_then_boost_worker_applies() {
             include_edges: false,
             include_graph: false,
             include_text: false,
-            request_id: None,
             txn_id: None,
             act_as: None,
             want: None,

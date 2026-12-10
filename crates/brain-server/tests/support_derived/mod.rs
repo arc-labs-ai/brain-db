@@ -176,14 +176,19 @@ impl Client {
         let opcode = req.opcode().as_u16();
         send_frame(
             &mut self.stream,
-            Frame::new(opcode, FLAG_EOS, stream_id, req.encode()),
+            Frame::new(
+                opcode,
+                FLAG_EOS,
+                stream_id,
+                crate::support_harness::operation_payload(&req, None),
+            ),
         )
         .await;
         let resp = read_one_frame(&mut self.stream).await;
         let resp_opcode = resp.header.opcode_u16();
         let body = ResponseBody::decode(
             Opcode::from_u16(resp_opcode).expect("known opcode"),
-            &resp.payload,
+            crate::support_harness::operation_response(&resp.payload),
         )
         .expect("decode resp");
         if let ResponseBody::Error(error) = &body {
@@ -199,7 +204,6 @@ impl Client {
     pub async fn create_space(&mut self, space: Space, subject: &str) {
         let request = RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: space.act_as(subject),
         });
         match self.call(request).await {
@@ -214,7 +218,6 @@ impl Client {
         let request = RequestBody::Encode(EncodeRequest {
             text: text.into(),
             session_id: 0,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: space.act_as(subject),
@@ -240,7 +243,6 @@ impl Client {
             aliases: Vec::new(),
             attributes_blob: Vec::new(),
             session_id: 0,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: space.act_as(subject),
         });
         match self.call(request).await {
@@ -254,7 +256,6 @@ impl Client {
         let request = RequestBody::Forget(ForgetRequest {
             memory_id: memory,
             mode: ForgetMode::Soft,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             txn_id: None,
             act_as: space.act_as(subject),
         });
@@ -276,7 +277,6 @@ impl Client {
             resolution_context: String::new(),
             entity_type_hint: type_hint,
             allow_create: false,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: space.act_as("resolver"),
         });
         match self.call(request).await {
@@ -394,13 +394,20 @@ impl Subscription {
                 Opcode::SubscribeReq.as_u16(),
                 FLAG_EOS,
                 1,
-                RequestBody::Subscribe(request).encode(),
+                crate::support_harness::operation_payload(&RequestBody::Subscribe(request), None),
             ),
         )
         .await;
-        // A subscription sends no opener frame; it is registered once the
-        // dispatcher has read the request.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let opening = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_one_frame(&mut stream),
+        )
+        .await
+        .expect("subscription opener");
+        assert!(
+            crate::support_harness::is_subscription_opener(&opening),
+            "{opening:?}"
+        );
         Self { stream }
     }
 

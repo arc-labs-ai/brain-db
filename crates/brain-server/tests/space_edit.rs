@@ -62,13 +62,30 @@ async fn send_frame(client: &mut TcpStream, frame: Frame) {
 }
 
 async fn call(client: &mut TcpStream, request: RequestBody) -> (u16, ResponseBody) {
+    call_keyed(client, request, None).await
+}
+
+async fn call_keyed(
+    client: &mut TcpStream,
+    request: RequestBody,
+    key: Option<[u8; 16]>,
+) -> (u16, ResponseBody) {
     let opcode = request.opcode().as_u16();
-    send_frame(client, Frame::new(opcode, FLAG_EOS, 1, request.encode())).await;
+    send_frame(
+        client,
+        Frame::new(
+            opcode,
+            FLAG_EOS,
+            1,
+            support_harness::operation_payload(&request, key),
+        ),
+    )
+    .await;
     let response = read_one_frame(client).await;
     let opcode = response.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(opcode).expect("known opcode"),
-        &response.payload,
+        support_harness::operation_response(&response.payload),
     )
     .expect("decode response");
     (opcode, body)
@@ -237,7 +254,7 @@ fn edit_payloads(data_dir: &std::path::Path) -> Vec<Vec<u8>> {
 async fn create_space(client: &mut TcpStream) {
     let request = RequestBody::SpaceCreate(SpaceCreateRequest {
         metadata: None,
-        request_id: rid(),
+
         act_as: None,
     });
     match call(client, request).await {
@@ -250,7 +267,7 @@ async fn encode(client: &mut TcpStream, text: &str) -> u128 {
     let request = RequestBody::Encode(EncodeRequest {
         text: text.into(),
         session_id: 0,
-        request_id: rid(),
+
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -270,7 +287,7 @@ async fn create_subject(client: &mut TcpStream) -> [u8; 16] {
         aliases: Vec::new(),
         attributes_blob: Vec::new(),
         session_id: 0,
-        request_id: rid(),
+
         act_as: None,
     });
     match call(client, request).await {
@@ -301,7 +318,7 @@ fn claim(
         event_at_unix_nanos: 0,
         schema_version: 0,
         session_id: 0,
-        request_id: rid(),
+
         act_as: None,
     }
 }
@@ -383,10 +400,11 @@ async fn seed_claims(client: &mut TcpStream, other: &mut TcpStream) -> Claims {
 }
 
 /// One request per operation, each under its own request id.
-fn edit_requests(claims: &Claims) -> Vec<(&'static str, RequestBody)> {
+fn edit_requests(claims: &Claims) -> Vec<(&'static str, [u8; 16], RequestBody)> {
     vec![
         (
             "supersede",
+            rid(),
             RequestBody::StatementSupersede(StatementSupersedeRequest {
                 old_statement_id: claims.superseded,
                 new_statement: claim(
@@ -396,55 +414,60 @@ fn edit_requests(claims: &Claims) -> Vec<(&'static str, RequestBody)> {
                     "green tea",
                     claims.memory,
                 ),
-                request_id: rid(),
+
                 act_as: None,
             }),
         ),
         (
             "tombstone",
+            rid(),
             RequestBody::StatementTombstone(StatementTombstoneRequest {
                 statement_id: claims.tombstoned,
                 reason: USER_REQUEST,
                 reason_message: "no longer true".into(),
-                request_id: rid(),
+
                 act_as: None,
             }),
         ),
         (
             "retract",
+            rid(),
             RequestBody::StatementRetract(StatementRetractRequest {
                 statement_id: claims.retracted,
                 reason: USER_REQUEST,
                 reason_message: "said in error".into(),
-                request_id: rid(),
+
                 act_as: None,
             }),
         ),
         (
             "void",
+            rid(),
             RequestBody::StatementVoid(StatementVoidRequest {
                 statement_id: claims.voided,
                 reason_message: "never true".into(),
-                request_id: rid(),
+
                 act_as: None,
             }),
         ),
         (
             "retier",
+            rid(),
             RequestBody::StatementRetier(StatementRetierRequest {
                 statement_id: claims.retiered,
                 new_tier: 1,
                 reason_message: "only observed".into(),
-                request_id: rid(),
+
                 act_as: None,
             }),
         ),
         (
             "resolve",
+            rid(),
             RequestBody::StatementResolveConflict(StatementResolveConflictRequest {
                 survivor_statement_id: claims.survivor,
                 reason_message: "she moved".into(),
-                request_id: rid(),
+
                 act_as: None,
             }),
         ),
@@ -453,10 +476,16 @@ fn edit_requests(claims: &Claims) -> Vec<(&'static str, RequestBody)> {
 
 /// Sends every edit and checks each answer. Returns the supersede's new
 /// claim.
-async fn apply_edits(client: &mut TcpStream, edits: &[(&'static str, RequestBody)]) -> [u8; 16] {
+async fn apply_edits(
+    client: &mut TcpStream,
+    edits: &[(&'static str, [u8; 16], RequestBody)],
+) -> [u8; 16] {
     let mut replacement = None;
-    for (operation, request) in edits {
-        match (*operation, call(client, request.clone()).await) {
+    for (operation, key, request) in edits {
+        match (
+            *operation,
+            call_keyed(client, request.clone(), Some(*key)).await,
+        ) {
             ("supersede", (_, ResponseBody::StatementSupersede(answer))) => {
                 assert_ne!(answer.new_statement_id, [0; 16]);
                 assert_eq!(answer.version, 2, "{answer:?}");
@@ -542,14 +571,14 @@ async fn each_correction_commits_one_edit_of_the_space() {
 
     // A repeat answers from the receipt and appends nothing, even though
     // the claim it names has since been withdrawn.
-    let (_, tombstone) = &edits[1];
+    let (_, tombstone_key, tombstone) = &edits[1];
     assert!(matches!(
-        call(&mut client, tombstone.clone()).await,
+        call_keyed(&mut client, tombstone.clone(), Some(*tombstone_key)).await,
         (_, ResponseBody::StatementTombstone(_))
     ));
-    let (_, supersede) = &edits[0];
+    let (_, supersede_key, supersede) = &edits[0];
     assert!(matches!(
-        call(&mut client, supersede.clone()).await,
+        call_keyed(&mut client, supersede.clone(), Some(*supersede_key)).await,
         (_, ResponseBody::StatementSupersede(_))
     ));
 
@@ -558,7 +587,14 @@ async fn each_correction_commits_one_edit_of_the_space() {
         unreachable!()
     };
     other.reason_message = "another reason".into();
-    let conflict = error_of(call(&mut client, RequestBody::StatementTombstone(other)).await);
+    let conflict = error_of(
+        call_keyed(
+            &mut client,
+            RequestBody::StatementTombstone(other),
+            Some(*tombstone_key),
+        )
+        .await,
+    );
     assert!(
         conflict.message.contains("different params"),
         "{conflict:?}"
@@ -570,7 +606,7 @@ async fn each_correction_commits_one_edit_of_the_space() {
         edit_records(data_dir.path()),
         edits
             .iter()
-            .map(|(_, request)| brain_core::RequestId::from(request_id(request)))
+            .map(|(_, key, _)| brain_core::RequestId::from(*key))
             .collect::<Vec<_>>(),
         "one record per edit; repeats and the conflict append nothing"
     );
@@ -594,7 +630,7 @@ async fn refused_corrections_append_nothing() {
                 statement_id: claims.retiered,
                 new_tier: 3,
                 reason_message: String::new(),
-                request_id: rid(),
+
                 act_as: None,
             }),
         )
@@ -615,7 +651,7 @@ async fn refused_corrections_append_nothing() {
                     "lisbon",
                     claims.memory,
                 ),
-                request_id: rid(),
+
                 act_as: None,
             }),
         )
@@ -633,7 +669,7 @@ async fn refused_corrections_append_nothing() {
             RequestBody::StatementVoid(StatementVoidRequest {
                 statement_id: rid(),
                 reason_message: String::new(),
-                request_id: rid(),
+
                 act_as: None,
             }),
         )
@@ -648,7 +684,7 @@ async fn refused_corrections_append_nothing() {
             RequestBody::StatementResolveConflict(StatementResolveConflictRequest {
                 survivor_statement_id: claims.retiered,
                 reason_message: String::new(),
-                request_id: rid(),
+
                 act_as: None,
             }),
         )
@@ -702,9 +738,9 @@ async fn edits_replay_into_a_generation_that_lost_them() {
         let mut client = connect(&server, space).await;
         assert_edited(&mut client, &claims, replacement).await;
         // A repeat after replay answers from the replayed receipt.
-        let (_, retier) = &edits[4];
+        let (_, retier_key, retier) = &edits[4];
         assert!(matches!(
-            call(&mut client, retier.clone()).await,
+            call_keyed(&mut client, retier.clone(), Some(*retier_key)).await,
             (_, ResponseBody::StatementRetier(answer)) if answer.previous_tier == 2
         ));
         drop(client);
@@ -715,25 +751,6 @@ async fn edits_replay_into_a_generation_that_lost_them() {
         edits.len(),
         "replay and repeats append nothing"
     );
-}
-
-fn request_id(request: &RequestBody) -> [u8; 16] {
-    match request {
-        RequestBody::EntityUpdate(request) => request.request_id,
-        RequestBody::EntityRename(request) => request.request_id,
-        RequestBody::EntityMerge(request) => request.request_id,
-        RequestBody::EntityUnmerge(request) => request.request_id,
-        RequestBody::EntityTombstone(request) => request.request_id,
-        RequestBody::RelationSupersede(request) => request.request_id,
-        RequestBody::RelationTombstone(request) => request.request_id,
-        RequestBody::StatementSupersede(request) => request.request_id,
-        RequestBody::StatementTombstone(request) => request.request_id,
-        RequestBody::StatementRetract(request) => request.request_id,
-        RequestBody::StatementVoid(request) => request.request_id,
-        RequestBody::StatementRetier(request) => request.request_id,
-        RequestBody::StatementResolveConflict(request) => request.request_id,
-        other => panic!("not an edit: {other:?}"),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -752,7 +769,7 @@ async fn create_entity(client: &mut TcpStream, name: &str) -> [u8; 16] {
         aliases: Vec::new(),
         attributes_blob: Vec::new(),
         session_id: 0,
-        request_id: rid(),
+
         act_as: None,
     });
     match call(client, request).await {
@@ -775,7 +792,7 @@ fn relation_body(from: [u8; 16], to: [u8; 16], memory: u128) -> RelationCreateRe
         valid_from_unix_nanos: 0,
         valid_to_unix_nanos: 0,
         session_id: 0,
-        request_id: rid(),
+
         act_as: None,
     }
 }
@@ -855,75 +872,82 @@ async fn seed_graph(client: &mut TcpStream) -> Graph {
 
 /// One request per entity and relation operation, each under its own
 /// request id, in an order every one of them applies in.
-fn graph_requests(graph: &Graph) -> Vec<(&'static str, RequestBody)> {
+fn graph_requests(graph: &Graph) -> Vec<(&'static str, [u8; 16], RequestBody)> {
     let mut replacement = relation_body(graph.ada, graph.bob, graph.memory);
     replacement.confidence = 0.5;
     vec![
         (
             "update",
+            rid(),
             RequestBody::EntityUpdate(EntityUpdateRequest {
                 entity_id: graph.ada,
                 canonical_name: "ada".into(),
                 aliases: vec!["countess".into()],
                 attributes_blob: Vec::new(),
-                request_id: rid(),
+
                 act_as: None,
             }),
         ),
         (
             "rename",
+            rid(),
             RequestBody::EntityRename(EntityRenameRequest {
                 entity_id: graph.ada,
                 new_canonical_name: "ada lovelace".into(),
                 move_to_alias: true,
-                request_id: rid(),
+
                 act_as: None,
             }),
         ),
         (
             "merge",
+            rid(),
             RequestBody::EntityMerge(EntityMergeRequest {
                 survivor: graph.ada,
                 merged: graph.lovelace,
                 confidence: 0.9,
                 reason: "the same person".into(),
-                request_id: rid(),
+
                 act_as: None,
             }),
         ),
         (
             "unmerge",
+            rid(),
             RequestBody::EntityUnmerge(EntityUnmergeRequest {
                 merged_entity: graph.lovelace,
-                request_id: rid(),
+
                 act_as: None,
             }),
         ),
         (
             "relation supersede",
+            rid(),
             RequestBody::RelationSupersede(RelationSupersedeRequest {
                 old_relation_id: graph.knows,
                 new_relation: replacement,
-                request_id: rid(),
+
                 act_as: None,
             }),
         ),
         (
             "relation tombstone",
+            rid(),
             RequestBody::RelationTombstone(RelationTombstoneRequest {
                 relation_id: graph.met,
                 reason: USER_REQUEST,
                 reason_message: "never met".into(),
-                request_id: rid(),
+
                 act_as: None,
             }),
         ),
         (
             "entity tombstone",
+            rid(),
             RequestBody::EntityTombstone(EntityTombstoneRequest {
                 entity_id: graph.carol,
                 reason: "no longer relevant".into(),
-                request_id: rid(),
+
                 act_as: None,
             }),
         ),
@@ -935,11 +959,14 @@ fn graph_requests(graph: &Graph) -> Vec<(&'static str, RequestBody)> {
 async fn apply_graph_edits(
     client: &mut TcpStream,
     graph: &Graph,
-    edits: &[(&'static str, RequestBody)],
+    edits: &[(&'static str, [u8; 16], RequestBody)],
 ) -> [u8; 16] {
     let mut replacement = None;
-    for (operation, request) in edits {
-        match (*operation, call(client, request.clone()).await) {
+    for (operation, key, request) in edits {
+        match (
+            *operation,
+            call_keyed(client, request.clone(), Some(*key)).await,
+        ) {
             ("update", (_, ResponseBody::EntityUpdate(answer))) => {
                 assert_eq!(answer.entity.entity_id, graph.ada);
                 assert!(
@@ -1035,22 +1062,29 @@ async fn each_graph_correction_commits_one_edit_of_the_space() {
 
     // A repeat answers from the receipt and appends nothing; an update or
     // rename answers the entity as it reads now.
-    let (_, merge) = &edits[2];
-    let (_, first) = call(&mut client, merge.clone()).await;
+    let (_, merge_key, merge) = &edits[2];
+    let (_, first) = call_keyed(&mut client, merge.clone(), Some(*merge_key)).await;
     assert!(matches!(first, ResponseBody::EntityMerge(_)), "{first:?}");
-    let (_, update) = &edits[0];
+    let (_, update_key, update) = &edits[0];
     assert!(matches!(
-        call(&mut client, update.clone()).await,
+        call_keyed(&mut client, update.clone(), Some(*update_key)).await,
         (_, ResponseBody::EntityUpdate(answer)) if answer.entity.entity_id == graph.ada
     ));
 
     // The same request id with other content is a conflict.
-    let (_, tombstone) = &edits[6];
+    let (_, tombstone_key, tombstone) = &edits[6];
     let RequestBody::EntityTombstone(mut other) = tombstone.clone() else {
         unreachable!()
     };
     other.reason = "another reason".into();
-    let conflict = error_of(call(&mut client, RequestBody::EntityTombstone(other)).await);
+    let conflict = error_of(
+        call_keyed(
+            &mut client,
+            RequestBody::EntityTombstone(other),
+            Some(*tombstone_key),
+        )
+        .await,
+    );
     assert!(
         conflict.message.contains("different params"),
         "{conflict:?}"
@@ -1064,7 +1098,7 @@ async fn each_graph_correction_commits_one_edit_of_the_space() {
             RequestBody::EntityTombstone(EntityTombstoneRequest {
                 entity_id: rid(),
                 reason: String::new(),
-                request_id: rid(),
+
                 act_as: None,
             }),
         )
@@ -1075,7 +1109,6 @@ async fn each_graph_correction_commits_one_edit_of_the_space() {
         unreachable!()
     };
     itself.merged = itself.survivor;
-    itself.request_id = rid();
     let itself = error_of(call(&mut client, RequestBody::EntityMerge(itself)).await);
     assert!(itself.message.contains("itself"), "{itself:?}");
     let mut retyped = relation_body(graph.ada, graph.bob, graph.memory);
@@ -1086,7 +1119,7 @@ async fn each_graph_correction_commits_one_edit_of_the_space() {
             RequestBody::RelationSupersede(RelationSupersedeRequest {
                 old_relation_id: replacement,
                 new_relation: retyped,
-                request_id: rid(),
+
                 act_as: None,
             }),
         )
@@ -1100,7 +1133,7 @@ async fn each_graph_correction_commits_one_edit_of_the_space() {
         edit_records(data_dir.path()),
         edits
             .iter()
-            .map(|(_, request)| brain_core::RequestId::from(request_id(request)))
+            .map(|(_, key, _)| brain_core::RequestId::from(*key))
             .collect::<Vec<_>>(),
         "one record per edit; repeats, the conflict and refusals append nothing"
     );
@@ -1145,9 +1178,9 @@ async fn graph_edits_replay_into_a_generation_that_lost_them() {
         let mut client = connect(&server, space).await;
         assert_graph_edited(&mut client, &graph, replacement).await;
         // A repeat after replay answers from the replayed receipt.
-        let (_, supersede) = &edits[4];
+        let (_, supersede_key, supersede) = &edits[4];
         assert!(matches!(
-            call(&mut client, supersede.clone()).await,
+            call_keyed(&mut client, supersede.clone(), Some(*supersede_key)).await,
             (_, ResponseBody::RelationSupersede(answer)) if answer.new_relation_id == replacement
         ));
         drop(client);
@@ -1182,13 +1215,20 @@ async fn subscribe(server: &support_harness::Server, space: [u8; 16]) -> TcpStre
             Opcode::SubscribeReq.as_u16(),
             FLAG_EOS,
             1,
-            RequestBody::Subscribe(request).encode(),
+            crate::support_harness::operation_payload(&RequestBody::Subscribe(request), None),
         ),
     )
     .await;
-    // A subscription sends no opener frame; it is registered once the
-    // dispatcher has read the request.
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let opening = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_one_frame(&mut stream),
+    )
+    .await
+    .expect("subscription opener");
+    assert!(
+        crate::support_harness::is_subscription_opener(&opening),
+        "{opening:?}"
+    );
     stream
 }
 
@@ -1253,9 +1293,9 @@ async fn applied_edits_publish_their_events_on_their_space_only() {
     let replacement = apply_graph_edits(&mut client, &graph, &edits).await;
     let claim_edits = edit_requests(&claims);
     let superseding = apply_edits(&mut client, &claim_edits).await;
-    let (_, merge) = &edits[2];
+    let (_, merge_key, merge) = &edits[2];
     assert!(matches!(
-        call(&mut client, merge.clone()).await,
+        call_keyed(&mut client, merge.clone(), Some(*merge_key)).await,
         (_, ResponseBody::EntityMerge(_))
     ));
     let (_, tombstoned) = call(
@@ -1263,7 +1303,7 @@ async fn applied_edits_publish_their_events_on_their_space_only() {
         RequestBody::EntityTombstone(EntityTombstoneRequest {
             entity_id: stranger_entity,
             reason: "moved away".into(),
-            request_id: rid(),
+
             act_as: None,
         }),
     )

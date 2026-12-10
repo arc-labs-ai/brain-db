@@ -63,20 +63,51 @@ async fn round_trip(
     stream_id: u32,
     req: RequestBody,
 ) -> (u16, ResponseBody) {
+    round_trip_keyed(client, stream_id, req, None).await
+}
+
+async fn round_trip_keyed(
+    client: &mut TcpStream,
+    stream_id: u32,
+    req: RequestBody,
+    key: Option<[u8; 16]>,
+) -> (u16, ResponseBody) {
+    let (opcode, body, _) = round_trip_receipted(client, stream_id, req, key).await;
+    (opcode, body)
+}
+
+async fn round_trip_receipted(
+    client: &mut TcpStream,
+    stream_id: u32,
+    req: RequestBody,
+    key: Option<[u8; 16]>,
+) -> (u16, ResponseBody, brain_protocol::receipt::Receipt) {
     let opcode = req.opcode().as_u16();
     send_frame(
         client,
-        Frame::new(opcode, FLAG_EOS, stream_id, req.encode()),
+        Frame::new(
+            opcode,
+            FLAG_EOS,
+            stream_id,
+            support_harness::operation_payload(&req, key),
+        ),
     )
     .await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
+    let (envelope, payload) =
+        brain_protocol::envelope::ResponseEnvelope::decode_prefix(&resp.payload)
+            .expect("response envelope");
+    assert_eq!(
+        envelope.server_request_id,
+        envelope.receipt.server_request_id
+    );
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        payload,
     )
     .expect("decode resp");
-    (resp_opcode, body)
+    (resp_opcode, body, envelope.receipt)
 }
 
 async fn handshake_as(client: &mut TcpStream, token: &[u8]) {
@@ -129,10 +160,9 @@ fn act_as(namespace: &str) -> ActAs {
     }
 }
 
-fn space_create(namespace: &str, request_id: [u8; 16]) -> RequestBody {
+fn space_create(namespace: &str) -> RequestBody {
     RequestBody::SpaceCreate(SpaceCreateRequest {
         metadata: None,
-        request_id,
         act_as: Some(act_as(namespace)),
     })
 }
@@ -141,7 +171,6 @@ fn encode(namespace: &str, text: &str) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
         text: text.into(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: Some(act_as(namespace)),
@@ -166,7 +195,6 @@ fn recall(namespace: &str, cue: &str) -> RequestBody {
         include_edges: false,
         include_graph: false,
         include_text: false,
-        request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
         txn_id: None,
         act_as: Some(act_as(namespace)),
         want: None,
@@ -224,7 +252,9 @@ async fn space_create_admits_a_namespace_the_server_has_never_seen() {
     let mut client = service_connection(&server).await;
 
     let request_id = *uuid::Uuid::now_v7().as_bytes();
-    let (opcode, body) = round_trip(&mut client, 1, space_create(PROVISIONED, request_id)).await;
+    let (opcode, body, original) =
+        round_trip_receipted(&mut client, 1, space_create(PROVISIONED), Some(request_id)).await;
+    assert!(!original.replayed);
     match body {
         ResponseBody::SpaceCreate(response) if opcode == Opcode::SpaceCreateResp.as_u16() => {
             assert!(response.created, "the first SPACE_CREATE creates the space");
@@ -232,20 +262,17 @@ async fn space_create_admits_a_namespace_the_server_has_never_seen() {
         other => panic!("SPACE_CREATE on a fresh server failed: opcode={opcode} body={other:?}"),
     }
 
-    let (opcode, body) = round_trip(&mut client, 3, space_create(PROVISIONED, request_id)).await;
-    match body {
-        ResponseBody::SpaceCreate(response) if opcode == Opcode::SpaceCreateResp.as_u16() => {
-            assert!(
-                response.created,
-                "a retried SPACE_CREATE replays the first answer"
-            );
-        }
-        other => panic!("retried SPACE_CREATE failed: opcode={opcode} body={other:?}"),
-    }
-    let (opcode, body) = round_trip(
+    let (opcode, body, replay) =
+        round_trip_receipted(&mut client, 3, space_create(PROVISIONED), Some(request_id)).await;
+    assert_eq!(replay, original.into_replayed());
+    assert_eq!(opcode, Opcode::Error.as_u16());
+    assert!(matches!(body, ResponseBody::Error(error)
+        if error.code == brain_protocol::shared::enums::ErrorCodeWire::IdempotencyConflict as u16));
+    let (opcode, body) = round_trip_keyed(
         &mut client,
         5,
-        space_create(PROVISIONED, *uuid::Uuid::now_v7().as_bytes()),
+        space_create(PROVISIONED),
+        Some(*uuid::Uuid::now_v7().as_bytes()),
     )
     .await;
     match body {

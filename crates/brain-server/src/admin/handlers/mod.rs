@@ -23,4 +23,5 @@ pub mod rebuild;
 pub mod schema;
 pub mod shard;
 pub mod snapshot;
+pub mod telemetry;
 pub mod worker;

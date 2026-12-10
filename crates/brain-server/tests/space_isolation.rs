@@ -119,22 +119,42 @@ async fn send_frame(client: &mut TcpStream, frame: Frame) {
     client.flush().await.expect("flush");
 }
 
+struct OperationRequest(RequestBody, Option<[u8; 16]>);
+
+impl From<RequestBody> for OperationRequest {
+    fn from(body: RequestBody) -> Self {
+        Self(body, None)
+    }
+}
+
+impl From<(RequestBody, [u8; 16])> for OperationRequest {
+    fn from((body, key): (RequestBody, [u8; 16])) -> Self {
+        Self(body, Some(key))
+    }
+}
+
 async fn round_trip(
     client: &mut TcpStream,
     stream_id: u32,
-    req: RequestBody,
+    request: impl Into<OperationRequest>,
 ) -> (u16, ResponseBody) {
+    let OperationRequest(req, key) = request.into();
     let opcode = req.opcode().as_u16();
     send_frame(
         client,
-        Frame::new(opcode, FLAG_EOS, stream_id, req.encode()),
+        Frame::new(
+            opcode,
+            FLAG_EOS,
+            stream_id,
+            support_harness::operation_payload(&req, key),
+        ),
     )
     .await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode resp");
     (resp_opcode, body)
@@ -197,18 +217,22 @@ async fn encode_with_request_id(
     text: &str,
     request_id: [u8; 16],
 ) -> (u128, u64) {
-    let (opcode, body) = round_trip(client, stream_id, encode_request(text, request_id)).await;
+    let (opcode, body) = round_trip(
+        client,
+        stream_id,
+        (encode_request(text, request_id), request_id),
+    )
+    .await;
     match body {
         ResponseBody::Encode(r) if opcode == Opcode::EncodeResp.as_u16() => (r.memory_id, r.lsn),
         other => panic!("encode failed: opcode={opcode} body={other:?}"),
     }
 }
 
-fn encode_request(text: &str, request_id: [u8; 16]) -> RequestBody {
+fn encode_request(text: &str, _request_id: [u8; 16]) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
         text: text.into(),
         session_id: 0,
-        request_id,
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -227,14 +251,14 @@ async fn encode_in_transaction(
     let req = EncodeRequest {
         text: text.into(),
         session_id: 0,
-        request_id,
         txn_id: Some(txn_id),
         occurred_at_unix_nanos: None,
         act_as: None,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
     };
-    let (opcode, body) = round_trip(client, stream_id, RequestBody::Encode(req)).await;
+    let (opcode, body) =
+        round_trip(client, stream_id, (RequestBody::Encode(req), request_id)).await;
     match body {
         ResponseBody::Encode(response) if opcode == Opcode::EncodeResp.as_u16() => {
             (response.memory_id, response.lsn)
@@ -253,39 +277,47 @@ async fn stage_transaction_link_unlink_forget(
     forgotten_id: u128,
 ) {
     let requests = [
-        RequestBody::Link(LinkRequest {
-            source: source_id,
-            target: survivor_id,
-            kind: EdgeKindWire::References,
-            weight: 1.0,
-            request_id: [0xE1; 16],
-            txn_id: Some(txn_id),
-            act_as: None,
-        }),
-        RequestBody::Link(LinkRequest {
-            source: source_id,
-            target: unlinked_id,
-            kind: EdgeKindWire::References,
-            weight: 1.0,
-            request_id: [0xE2; 16],
-            txn_id: Some(txn_id),
-            act_as: None,
-        }),
-        RequestBody::Unlink(UnlinkRequest {
-            source: source_id,
-            target: unlinked_id,
-            kind: EdgeKindWire::References,
-            request_id: [0xE3; 16],
-            txn_id: Some(txn_id),
-            act_as: None,
-        }),
-        RequestBody::Forget(ForgetRequest {
-            memory_id: forgotten_id,
-            mode: ForgetMode::Hard,
-            request_id: [0xE4; 16],
-            txn_id: Some(txn_id),
-            act_as: None,
-        }),
+        (
+            RequestBody::Link(LinkRequest {
+                source: source_id,
+                target: survivor_id,
+                kind: EdgeKindWire::References,
+                weight: 1.0,
+                txn_id: Some(txn_id),
+                act_as: None,
+            }),
+            [0xE1; 16],
+        ),
+        (
+            RequestBody::Link(LinkRequest {
+                source: source_id,
+                target: unlinked_id,
+                kind: EdgeKindWire::References,
+                weight: 1.0,
+                txn_id: Some(txn_id),
+                act_as: None,
+            }),
+            [0xE2; 16],
+        ),
+        (
+            RequestBody::Unlink(UnlinkRequest {
+                source: source_id,
+                target: unlinked_id,
+                kind: EdgeKindWire::References,
+                txn_id: Some(txn_id),
+                act_as: None,
+            }),
+            [0xE3; 16],
+        ),
+        (
+            RequestBody::Forget(ForgetRequest {
+                memory_id: forgotten_id,
+                mode: ForgetMode::Hard,
+                txn_id: Some(txn_id),
+                act_as: None,
+            }),
+            [0xE4; 16],
+        ),
     ];
     let [link_survivor, link_unlinked, unlink, forget] = requests;
     for (stream_id, request, target_id) in [
@@ -505,15 +537,17 @@ async fn native_txn_admission_refusal_retry() {
     assert!(transaction_frames(&baseline).is_empty());
 
     let link = |request_id, weight| {
-        RequestBody::Link(LinkRequest {
-            source: source_id,
-            target: destination_id,
-            kind: EdgeKindWire::References,
-            weight,
+        (
+            RequestBody::Link(LinkRequest {
+                source: source_id,
+                target: destination_id,
+                kind: EdgeKindWire::References,
+                weight,
+                txn_id: Some(txn_id),
+                act_as: None,
+            }),
             request_id,
-            txn_id: Some(txn_id),
-            act_as: None,
-        })
+        )
     };
     preview_error(
         round_trip(&mut sibling, 3, link([0xA6; 16], 0.5)).await,
@@ -691,11 +725,15 @@ async fn native_txn_precommitted_targets() {
         target: target_id,
         kind: EdgeKindWire::References,
         weight: 0.75,
-        request_id: [0xD6; 16],
         txn_id: Some(target_txn),
         act_as: None,
     };
-    let (opcode, body) = round_trip(&mut target, 11, RequestBody::Link(link_request.clone())).await;
+    let (opcode, body) = round_trip(
+        &mut target,
+        11,
+        (RequestBody::Link(link_request.clone()), [0xD6; 16]),
+    )
+    .await;
     assert_eq!(opcode, Opcode::LinkResp.as_u16());
     let ResponseBody::Link(link_response) = body else {
         panic!("expected LINK response: {body:?}");
@@ -704,14 +742,16 @@ async fn native_txn_precommitted_targets() {
     let (opcode, body) = round_trip(
         &mut target,
         13,
-        RequestBody::Unlink(UnlinkRequest {
-            source: source_id,
-            target: target_id,
-            kind: EdgeKindWire::References,
-            request_id: [0xD7; 16],
-            txn_id: Some(target_txn),
-            act_as: None,
-        }),
+        (
+            RequestBody::Unlink(UnlinkRequest {
+                source: source_id,
+                target: target_id,
+                kind: EdgeKindWire::References,
+                txn_id: Some(target_txn),
+                act_as: None,
+            }),
+            [0xD7; 16],
+        ),
     )
     .await;
     assert_eq!(opcode, Opcode::UnlinkResp.as_u16());
@@ -719,37 +759,42 @@ async fn native_txn_precommitted_targets() {
     let (opcode, body) = round_trip(
         &mut target,
         15,
-        RequestBody::Forget(ForgetRequest {
-            memory_id: target_id,
-            mode: ForgetMode::Hard,
-            request_id: [0xD8; 16],
-            txn_id: Some(target_txn),
-            act_as: None,
-        }),
+        (
+            RequestBody::Forget(ForgetRequest {
+                memory_id: target_id,
+                mode: ForgetMode::Hard,
+                txn_id: Some(target_txn),
+                act_as: None,
+            }),
+            [0xD8; 16],
+        ),
     )
     .await;
     assert_eq!(opcode, Opcode::ForgetResp.as_u16());
     assert!(
         matches!(body, ResponseBody::Forget(response) if !response.was_already_forgotten && response.edges_removed == 0)
     );
-    let (opcode, body) = round_trip(&mut target, 29, RequestBody::Link(link_request)).await;
-    assert_eq!(opcode, Opcode::LinkResp.as_u16());
-    let ResponseBody::Link(retry_response) = body else {
-        panic!("expected LINK retry response: {body:?}");
-    };
-    assert_eq!(retry_response, link_response);
+    let (opcode, body) = round_trip(
+        &mut target,
+        29,
+        (RequestBody::Link(link_request), [0xD6; 16]),
+    )
+    .await;
+    preview_error((opcode, body), ErrorCodeWire::IdempotencyConflict);
     let (opcode, body) = round_trip(
         &mut target,
         27,
-        RequestBody::Link(LinkRequest {
-            source: source_id,
-            target: stale_peer_id,
-            kind: EdgeKindWire::References,
-            weight: 0.25,
-            request_id: [0xDD; 16],
-            txn_id: Some(target_txn),
-            act_as: None,
-        }),
+        (
+            RequestBody::Link(LinkRequest {
+                source: source_id,
+                target: stale_peer_id,
+                kind: EdgeKindWire::References,
+                weight: 0.25,
+                txn_id: Some(target_txn),
+                act_as: None,
+            }),
+            [0xDD; 16],
+        ),
     )
     .await;
     assert_eq!(opcode, Opcode::Error.as_u16());
@@ -759,15 +804,17 @@ async fn native_txn_precommitted_targets() {
     let (opcode, body) = round_trip(
         &mut target,
         17,
-        RequestBody::Link(LinkRequest {
-            source: source_id,
-            target: target_id,
-            kind: EdgeKindWire::References,
-            weight: 0.25,
-            request_id: [0xDB; 16],
-            txn_id: Some(target_txn),
-            act_as: None,
-        }),
+        (
+            RequestBody::Link(LinkRequest {
+                source: source_id,
+                target: target_id,
+                kind: EdgeKindWire::References,
+                weight: 0.25,
+                txn_id: Some(target_txn),
+                act_as: None,
+            }),
+            [0xDB; 16],
+        ),
     )
     .await;
     assert_eq!(opcode, Opcode::Error.as_u16());
@@ -777,13 +824,15 @@ async fn native_txn_precommitted_targets() {
     let (opcode, body) = round_trip(
         &mut target,
         19,
-        RequestBody::Forget(ForgetRequest {
-            memory_id: source_id,
-            mode: ForgetMode::Hard,
-            request_id: [0xDC; 16],
-            txn_id: Some(target_txn),
-            act_as: None,
-        }),
+        (
+            RequestBody::Forget(ForgetRequest {
+                memory_id: source_id,
+                mode: ForgetMode::Hard,
+                txn_id: Some(target_txn),
+                act_as: None,
+            }),
+            [0xDC; 16],
+        ),
     )
     .await;
     assert_eq!(opcode, Opcode::ForgetResp.as_u16());
@@ -802,14 +851,16 @@ async fn native_txn_precommitted_targets() {
     let (opcode, body) = round_trip(
         &mut sibling,
         11,
-        RequestBody::Unlink(UnlinkRequest {
-            source: source_id,
-            target: target_id,
-            kind: EdgeKindWire::References,
-            request_id: [0xD9; 16],
-            txn_id: Some(sibling_txn),
-            act_as: None,
-        }),
+        (
+            RequestBody::Unlink(UnlinkRequest {
+                source: source_id,
+                target: target_id,
+                kind: EdgeKindWire::References,
+                txn_id: Some(sibling_txn),
+                act_as: None,
+            }),
+            [0xD9; 16],
+        ),
     )
     .await;
     assert_eq!(opcode, Opcode::UnlinkResp.as_u16());
@@ -817,15 +868,17 @@ async fn native_txn_precommitted_targets() {
     let (opcode, body) = round_trip(
         &mut sibling,
         13,
-        RequestBody::Link(LinkRequest {
-            source: source_id,
-            target: target_id,
-            kind: EdgeKindWire::References,
-            weight: 0.5,
-            request_id: [0xDA; 16],
-            txn_id: Some(sibling_txn),
-            act_as: None,
-        }),
+        (
+            RequestBody::Link(LinkRequest {
+                source: source_id,
+                target: target_id,
+                kind: EdgeKindWire::References,
+                weight: 0.5,
+                txn_id: Some(sibling_txn),
+                act_as: None,
+            }),
+            [0xDA; 16],
+        ),
     )
     .await;
     assert_eq!(opcode, Opcode::LinkResp.as_u16());
@@ -932,15 +985,17 @@ async fn native_txn_forget_high_degree() {
     let (opcode, body) = round_trip(
         &mut client,
         3,
-        RequestBody::Link(LinkRequest {
-            source: anchor,
-            target: duplicate_peer,
-            kind: EdgeKindWire::References,
-            weight: 0.75,
-            request_id: [0xE3; 16],
-            txn_id: Some(txn_id),
-            act_as: None,
-        }),
+        (
+            RequestBody::Link(LinkRequest {
+                source: anchor,
+                target: duplicate_peer,
+                kind: EdgeKindWire::References,
+                weight: 0.75,
+                txn_id: Some(txn_id),
+                act_as: None,
+            }),
+            [0xE3; 16],
+        ),
     )
     .await;
     assert_eq!(opcode, Opcode::LinkResp.as_u16());
@@ -948,14 +1003,16 @@ async fn native_txn_forget_high_degree() {
     let (opcode, body) = round_trip(
         &mut client,
         5,
-        RequestBody::Unlink(UnlinkRequest {
-            source: anchor,
-            target: unlinked_peer,
-            kind: EdgeKindWire::References,
-            request_id: [0xE4; 16],
-            txn_id: Some(txn_id),
-            act_as: None,
-        }),
+        (
+            RequestBody::Unlink(UnlinkRequest {
+                source: anchor,
+                target: unlinked_peer,
+                kind: EdgeKindWire::References,
+                txn_id: Some(txn_id),
+                act_as: None,
+            }),
+            [0xE4; 16],
+        ),
     )
     .await;
     assert_eq!(opcode, Opcode::UnlinkResp.as_u16());
@@ -964,13 +1021,15 @@ async fn native_txn_forget_high_degree() {
     let (opcode, body) = round_trip(
         &mut client,
         7,
-        RequestBody::Forget(ForgetRequest {
-            memory_id: anchor,
-            mode: ForgetMode::Soft,
-            request_id: [0xE5; 16],
-            txn_id: Some(txn_id),
-            act_as: None,
-        }),
+        (
+            RequestBody::Forget(ForgetRequest {
+                memory_id: anchor,
+                mode: ForgetMode::Soft,
+                txn_id: Some(txn_id),
+                act_as: None,
+            }),
+            [0xE5; 16],
+        ),
     )
     .await;
     assert_eq!(opcode, Opcode::ForgetResp.as_u16());
@@ -1097,32 +1156,38 @@ fn preview_requests(
     source: u128,
     target: u128,
     request_tag: u8,
-) -> [RequestBody; 3] {
+) -> [(RequestBody, [u8; 16]); 3] {
     [
-        RequestBody::Link(LinkRequest {
-            source,
-            target,
-            kind: EdgeKindWire::References,
-            weight: 1.0,
-            request_id: [request_tag; 16],
-            txn_id: Some(txn_id),
-            act_as: None,
-        }),
-        RequestBody::Unlink(UnlinkRequest {
-            source,
-            target,
-            kind: EdgeKindWire::References,
-            request_id: [request_tag + 1; 16],
-            txn_id: Some(txn_id),
-            act_as: None,
-        }),
-        RequestBody::Forget(ForgetRequest {
-            memory_id: target,
-            mode: ForgetMode::Hard,
-            request_id: [request_tag + 2; 16],
-            txn_id: Some(txn_id),
-            act_as: None,
-        }),
+        (
+            RequestBody::Link(LinkRequest {
+                source,
+                target,
+                kind: EdgeKindWire::References,
+                weight: 1.0,
+                txn_id: Some(txn_id),
+                act_as: None,
+            }),
+            [request_tag; 16],
+        ),
+        (
+            RequestBody::Unlink(UnlinkRequest {
+                source,
+                target,
+                kind: EdgeKindWire::References,
+                txn_id: Some(txn_id),
+                act_as: None,
+            }),
+            [request_tag + 1; 16],
+        ),
+        (
+            RequestBody::Forget(ForgetRequest {
+                memory_id: target,
+                mode: ForgetMode::Hard,
+                txn_id: Some(txn_id),
+                act_as: None,
+            }),
+            [request_tag + 2; 16],
+        ),
     ]
 }
 
@@ -1209,9 +1274,12 @@ async fn assert_generation_preview_refusal(fault: PreviewGenerationFault) {
 
     let requests = preview_requests(txn_id, source, target, 0x78)
         .into_iter()
-        .chain([RequestBody::TxnCommit(TxnCommitRequest { txn_id })]);
+        .map(OperationRequest::from)
+        .chain([OperationRequest::from(RequestBody::TxnCommit(
+            TxnCommitRequest { txn_id },
+        ))]);
     for (index, request) in requests.enumerate() {
-        let operation = request.opcode();
+        let operation = request.0.opcode();
         let response = round_trip(&mut client, 5 + index as u32 * 2, request).await;
         let error = preview_error(response, code);
         assert!(
@@ -1511,7 +1579,6 @@ fn forget_generation_memory(path: &std::path::Path, memory_id: u128) {
 async fn create_space(client: &mut TcpStream, stream_id: u32) {
     let request = SpaceCreateRequest {
         metadata: None,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: None,
     };
     let (opcode, body) = round_trip(client, stream_id, RequestBody::SpaceCreate(request)).await;
@@ -1692,7 +1759,6 @@ async fn recall_ids_with_txn(
         include_edges: false,
         include_graph: false,
         include_text: false,
-        request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
         txn_id,
         act_as: None,
         // No shape declared and no cell addressed: the answer is PASSAGES,
@@ -1850,7 +1916,6 @@ fn recall_request_for_test(cue: &str) -> RecallRequest {
         include_edges: false,
         include_graph: false,
         include_text: false,
-        request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
         txn_id: None,
         act_as: None,
         want: None,
@@ -2279,7 +2344,6 @@ async fn assert_generation_custody_refusal(root: &std::path::Path, fault: Genera
             1,
             RequestBody::SpaceCreate(SpaceCreateRequest {
                 metadata: None,
-                request_id: *uuid::Uuid::now_v7().as_bytes(),
                 act_as: None,
             }),
         )
@@ -3577,13 +3641,15 @@ async fn native_txn_forget_only_restart_child() {
     let (opcode, response) = round_trip(
         &mut a,
         5,
-        RequestBody::Forget(ForgetRequest {
-            memory_id,
-            mode: ForgetMode::Hard,
-            request_id: CRASH_FORGET_ONLY_REQUEST_ID,
-            txn_id: Some(CRASH_FORGET_ONLY_TXN_ID),
-            act_as: None,
-        }),
+        (
+            RequestBody::Forget(ForgetRequest {
+                memory_id,
+                mode: ForgetMode::Hard,
+                txn_id: Some(CRASH_FORGET_ONLY_TXN_ID),
+                act_as: None,
+            }),
+            CRASH_FORGET_ONLY_REQUEST_ID,
+        ),
     )
     .await;
     assert_eq!(opcode, Opcode::ForgetResp.as_u16());
@@ -3591,15 +3657,17 @@ async fn native_txn_forget_only_restart_child() {
     let (opcode, response) = round_trip(
         &mut a,
         7,
-        RequestBody::Link(LinkRequest {
-            source: memory_id,
-            target: survivor_id,
-            kind: EdgeKindWire::References,
-            weight: 1.0,
-            request_id: [0xD0; 16],
-            txn_id: Some(CRASH_FORGET_ONLY_TXN_ID),
-            act_as: None,
-        }),
+        (
+            RequestBody::Link(LinkRequest {
+                source: memory_id,
+                target: survivor_id,
+                kind: EdgeKindWire::References,
+                weight: 1.0,
+                txn_id: Some(CRASH_FORGET_ONLY_TXN_ID),
+                act_as: None,
+            }),
+            [0xD0; 16],
+        ),
     )
     .await;
     assert_eq!(opcode, Opcode::Error.as_u16());
@@ -3851,7 +3919,6 @@ async fn claim_client(server: &support_harness::Server, space: [u8; 16]) -> (Tcp
         aliases: Vec::new(),
         attributes_blob: Vec::new(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: None,
     });
     let subject = match round_trip(&mut client, 101, request).await {
@@ -3888,7 +3955,6 @@ async fn write_claim(
         event_at_unix_nanos: 0,
         schema_version: 0,
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: None,
     };
     let (opcode, body) = round_trip(client, stream_id, RequestBody::StatementCreate(request)).await;

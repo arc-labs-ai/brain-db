@@ -269,7 +269,7 @@ impl SchemaWrite {
                     Err(answer) => return Ok(PreparedSchema::Answer(answer)),
                 };
                 (
-                    request.request_id,
+                    caller.operation_key()?,
                     Change::Upload {
                         document: request.schema_document,
                         schema,
@@ -292,7 +292,7 @@ impl SchemaWrite {
                     Err(answer) => return Ok(PreparedSchema::Answer(answer)),
                 };
                 (
-                    request.request_id,
+                    caller.operation_key()?,
                     Change::Replace {
                         document: request.schema_document,
                         schema,
@@ -343,7 +343,7 @@ impl SchemaWrite {
                 let qualified = QualifiedName::new(&format!("{namespace}:{local}"))
                     .map_err(|error| OpError::InvalidRequest(error.to_string()))?;
                 (
-                    request.request_id,
+                    caller.operation_key()?,
                     Change::Drop {
                         target_kind: request.target_kind,
                         target_name: local.to_owned(),

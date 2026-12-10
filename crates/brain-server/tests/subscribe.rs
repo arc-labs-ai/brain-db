@@ -28,8 +28,12 @@ use brain_server::network::routing;
 use brain_server::shard;
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
+use brain_server::config;
 use connection::{ConnectionLimits, ConnectionListener, ShutdownSignal, ShutdownTrigger, Topology};
 use routing::RoutingTable;
+
+mod support_harness;
+
 use shard::{spawn_shard, ShardHandle, ShardJoiner, ShardSpawnConfig};
 
 struct TestStubDispatcher;
@@ -187,6 +191,8 @@ async fn start_with_shards_limits_dispatcher(
         std::sync::Arc::new(crate::auth::AuthStore::open(&p).expect("open auth store"))
     };
     let topology = Topology {
+        boot_nonce: brain_server::shard::BootNonce::from_clock(),
+        connection_sequence: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
         shards: Arc::new(handles.clone()),
         routing,
         server_caps: Arc::new(ServerCapabilities::v1_default(
@@ -251,7 +257,6 @@ async fn create_space(client: &mut TcpStream, stream_id: u32) {
             stream_id,
             RequestBody::SpaceCreate(SpaceCreateRequest {
                 metadata: None,
-                request_id: *uuid::Uuid::now_v7().as_bytes(),
                 act_as: None,
             })
             .encode(),
@@ -262,7 +267,7 @@ async fn create_space(client: &mut TcpStream, stream_id: u32) {
     let opcode = frame.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(opcode).expect("known opcode"),
-        &frame.payload,
+        support_harness::operation_frame_body(&frame),
     )
     .expect("decode SPACE_CREATE response");
     assert!(
@@ -273,6 +278,18 @@ async fn create_space(client: &mut TcpStream, stream_id: u32) {
 }
 
 async fn read_one_frame<S>(stream: &mut S) -> Result<Frame, String>
+where
+    S: AsyncReadExt + Unpin,
+{
+    loop {
+        let frame = read_wire_frame(stream).await?;
+        if !support_harness::is_subscription_opener(&frame) {
+            return Ok(frame);
+        }
+    }
+}
+
+async fn read_wire_frame<S>(stream: &mut S) -> Result<Frame, String>
 where
     S: tokio::io::AsyncRead + Unpin,
 {
@@ -300,6 +317,7 @@ where
 }
 
 async fn send_frame(client: &mut TcpStream, frame: Frame) {
+    let frame = support_harness::with_request_envelope(frame);
     client.write_all(&frame.encode()).await.expect("send");
     client.flush().await.expect("flush");
 }
@@ -374,7 +392,6 @@ fn encode_request(text: &str, _kind: MemoryKindWire) -> EncodeRequest {
     EncodeRequest {
         text: text.into(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -426,8 +443,15 @@ async fn subscribe_receives_encode_events() {
         ),
     )
     .await;
-    // Give the per-sub task time to spawn + register.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let opening = tokio::time::timeout(Duration::from_secs(5), read_wire_frame(&mut sub_client))
+        .await
+        .expect("subscription opener")
+        .expect("read subscription opener");
+    assert_eq!(opening.header.stream_id_u32(), sub_stream);
+    assert!(
+        support_harness::is_subscription_opener(&opening),
+        "{opening:?}"
+    );
 
     // ENCODE from the writer connection.
     send_frame(
@@ -759,7 +783,9 @@ async fn subscribe_from_lsn_replays_historical_encodes() {
             break;
         };
         if frame.header.opcode_u16() == Opcode::Error.as_u16() {
-            let body = ResponseBody::decode(Opcode::Error, &frame.payload).expect("decode");
+            let body =
+                ResponseBody::decode(Opcode::Error, support_harness::operation_frame_body(&frame))
+                    .expect("decode");
             panic!("got Error frame from subscribe-replay: {body:?}");
         }
         if frame.header.opcode_u16() == Opcode::SubscribeEvent.as_u16()
@@ -850,7 +876,9 @@ async fn subscribe_include_history_replays_historical_encodes() {
             break;
         };
         if frame.header.opcode_u16() == Opcode::Error.as_u16() {
-            let body = ResponseBody::decode(Opcode::Error, &frame.payload).expect("decode");
+            let body =
+                ResponseBody::decode(Opcode::Error, support_harness::operation_frame_body(&frame))
+                    .expect("decode");
             panic!("got Error frame from include_history replay: {body:?}");
         }
         if frame.header.opcode_u16() == Opcode::SubscribeEvent.as_u16()
@@ -931,7 +959,11 @@ async fn subscribe_spaces_filter_isolates_per_space() {
     )
     .await;
     let enc_b_frame = read_one_frame(&mut writer_b).await.expect("enc B resp");
-    let b_mem = match ResponseBody::decode(Opcode::EncodeResp, &enc_b_frame.payload).expect("dec B")
+    let b_mem = match ResponseBody::decode(
+        Opcode::EncodeResp,
+        support_harness::operation_frame_body(&enc_b_frame),
+    )
+    .expect("dec B")
     {
         ResponseBody::Encode(r) => r.memory_id,
         other => panic!("expected Encode, got {other:?}"),
@@ -950,7 +982,11 @@ async fn subscribe_spaces_filter_isolates_per_space() {
     )
     .await;
     let enc_a_frame = read_one_frame(&mut writer_a).await.expect("enc A resp");
-    let a_mem = match ResponseBody::decode(Opcode::EncodeResp, &enc_a_frame.payload).expect("dec A")
+    let a_mem = match ResponseBody::decode(
+        Opcode::EncodeResp,
+        support_harness::operation_frame_body(&enc_a_frame),
+    )
+    .expect("dec A")
     {
         ResponseBody::Encode(r) => r.memory_id,
         other => panic!("expected Encode, got {other:?}"),
@@ -976,9 +1012,10 @@ async fn subscribe_spaces_filter_isolates_per_space() {
             && frame.header.stream_id_u32() == sub_stream
             && frame.header.flags_u8() & FLAG_EOS == 0
         {
-            if let Ok(ResponseBody::SubscribeEvent(ev)) =
-                ResponseBody::decode(Opcode::SubscribeEvent, &frame.payload)
-            {
+            if let Ok(ResponseBody::SubscribeEvent(ev)) = ResponseBody::decode(
+                Opcode::SubscribeEvent,
+                support_harness::operation_frame_body(&frame),
+            ) {
                 if ev.memory_id == a_mem {
                     saw_a = true;
                 } else if ev.memory_id == b_mem {
@@ -1057,7 +1094,9 @@ async fn subscribe_from_lsn_zero_replays_everything_in_wal() {
             break;
         }
         if frame.header.opcode_u16() == Opcode::Error.as_u16() {
-            let body = ResponseBody::decode(Opcode::Error, &frame.payload).expect("decode");
+            let body =
+                ResponseBody::decode(Opcode::Error, support_harness::operation_frame_body(&frame))
+                    .expect("decode");
             panic!("from_lsn=0 must NOT error; got: {body:?}");
         }
     }
@@ -1087,7 +1126,8 @@ async fn assert_subscribe_error(client: &mut TcpStream, stream_id: u32, code: Er
         .expect("subscribe error");
     assert_eq!(frame.header.stream_id_u32(), stream_id);
     assert_eq!(frame.header.opcode_u16(), Opcode::Error.as_u16());
-    let body = ResponseBody::decode(Opcode::Error, &frame.payload).expect("decode error");
+    let body = ResponseBody::decode(Opcode::Error, support_harness::operation_frame_body(&frame))
+        .expect("decode error");
     let ResponseBody::Error(error) = body else {
         panic!("expected error, got {body:?}");
     };
@@ -1387,7 +1427,8 @@ async fn subscribe_over_stream_cap_returns_stream_limit_exceeded() {
         5,
         "the error must ride the rejected stream's id"
     );
-    let body = ResponseBody::decode(Opcode::Error, &frame.payload).expect("decode error body");
+    let body = ResponseBody::decode(Opcode::Error, support_harness::operation_frame_body(&frame))
+        .expect("decode error body");
     match body {
         ResponseBody::Error(e) => assert!(
             e.message.contains("stream limit"),
@@ -1452,7 +1493,7 @@ async fn encode_once(
     let opcode = frame.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(opcode).expect("known opcode"),
-        &frame.payload,
+        support_harness::operation_frame_body(&frame),
     )
     .expect("decode encode resp");
     match body {
@@ -1548,8 +1589,11 @@ async fn subscribe_similar_to_delivers_near_duplicate_not_unrelated() {
         "expected a SUBSCRIBE_EVENT, got opcode 0x{:02x}",
         frame.header.opcode_u16()
     );
-    let body =
-        ResponseBody::decode(Opcode::SubscribeEvent, &frame.payload).expect("decode sub event");
+    let body = ResponseBody::decode(
+        Opcode::SubscribeEvent,
+        support_harness::operation_frame_body(&frame),
+    )
+    .expect("decode sub event");
     match body {
         ResponseBody::SubscribeEvent(ev) => assert_eq!(
             ev.memory_id, near_id,
@@ -1586,7 +1630,6 @@ async fn encode_vector_direct_and_get_id(
         kind: MemoryKindWire::Episodic,
         salience_hint: 0.5,
         edges: vec![],
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         deduplicate: false,
         act_as: None,
@@ -1609,8 +1652,11 @@ async fn encode_vector_direct_and_get_id(
         Opcode::EncodeVectorDirectResp.as_u16(),
         "expected EncodeVectorDirect response on stream {stream}",
     );
-    let body = ResponseBody::decode(Opcode::EncodeVectorDirectResp, &frame.payload)
-        .expect("decode vector-direct response");
+    let body = ResponseBody::decode(
+        Opcode::EncodeVectorDirectResp,
+        support_harness::operation_frame_body(&frame),
+    )
+    .expect("decode vector-direct response");
     let ResponseBody::EncodeVectorDirect(encoded) = body else {
         panic!("expected EncodeVectorDirect response, got {body:?}");
     };
@@ -1655,8 +1701,11 @@ async fn subscribe_similar_to_uses_vector_direct_anchor() {
         .expect("expected event for the matching vector");
     assert_eq!(frame.header.stream_id_u32(), sub_stream);
     assert_eq!(frame.header.opcode_u16(), Opcode::SubscribeEvent.as_u16());
-    let body = ResponseBody::decode(Opcode::SubscribeEvent, &frame.payload)
-        .expect("decode subscription event");
+    let body = ResponseBody::decode(
+        Opcode::SubscribeEvent,
+        support_harness::operation_frame_body(&frame),
+    )
+    .expect("decode subscription event");
     let ResponseBody::SubscribeEvent(event) = body else {
         panic!("expected SubscribeEvent, got {body:?}");
     };
@@ -1719,7 +1768,8 @@ async fn subscribe_similar_to_bad_reference_is_rejected() {
         "a bad similarity reference must return an Error frame"
     );
     assert_eq!(frame.header.stream_id_u32(), sub_stream);
-    let body = ResponseBody::decode(Opcode::Error, &frame.payload).expect("decode error body");
+    let body = ResponseBody::decode(Opcode::Error, support_harness::operation_frame_body(&frame))
+        .expect("decode error body");
     let ResponseBody::Error(error) = body else {
         panic!("expected Error body, got {body:?}");
     };

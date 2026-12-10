@@ -61,6 +61,7 @@ fn validate_encode_request(
 
 /// An owned ENCODE authorized for the effective caller's named space.
 pub struct ValidatedNativeEncode {
+    request_id: [u8; 16],
     request: EncodeRequest,
     namespace_name: String,
     space: SpaceId,
@@ -82,6 +83,7 @@ impl ValidatedNativeEncode {
         }
         validate_encode_request(&request, context)?;
         Ok(Self {
+            request_id: caller.operation_key()?,
             request,
             namespace_name: caller.namespace.clone(),
             space: caller.space_id,
@@ -146,6 +148,7 @@ impl ValidatedNativeEncode {
         let content_hash = (!self.request.allow_duplicates)
             .then(|| *blake3::hash(self.request.text.as_bytes()).as_bytes());
         Ok(PreparedNativeEncode {
+            request_id: self.request_id,
             request: self.request,
             identity,
             namespace,
@@ -161,6 +164,7 @@ impl ValidatedNativeEncode {
 
 /// Exact request facts retained through preflight, embedding and write assembly.
 pub struct PreparedNativeEncode {
+    request_id: [u8; 16],
     request: EncodeRequest,
     identity: SpaceIdentity,
     namespace: NamespaceId,
@@ -182,7 +186,7 @@ impl PreparedNativeEncode {
     }
 
     pub fn request_id(&self) -> RequestId {
-        RequestId::from(self.request.request_id)
+        RequestId::from(self.request_id)
     }
 
     pub fn request_digest(&self) -> &[u8; 32] {
@@ -333,7 +337,7 @@ impl PreparedNativeEncode {
             session_id,
             salience_initial: DEFAULT_SALIENCE,
             fingerprint: self.embedding_model_fp,
-            request_id: self.request.request_id,
+            request_id: self.request_id,
             request_hash: self.request_digest,
             created_at_unix_nanos,
             occurred_at_unix_nanos: self.request.occurred_at_unix_nanos,
@@ -424,7 +428,6 @@ mod tests {
         EncodeRequest {
             text: "first observation".into(),
             session_id: 7,
-            request_id: [1; 16],
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: None,
@@ -435,6 +438,7 @@ mod tests {
 
     fn native_encode_caller(space: SpaceId, permissions: u32) -> RequestCaller {
         RequestCaller::from_scope(space, [1; 16], [2; 16], "tenant".into(), permissions)
+            .with_operation_key([1; 16])
     }
 
     fn native_encode_identity(space: SpaceId) -> SpaceIdentity {
@@ -579,7 +583,7 @@ mod tests {
             request.txn_id = Some([9; 16]);
             let text_address = request.text.as_ptr() as usize;
             let text_digest = *blake3::hash(request.text.as_bytes()).as_bytes();
-            let request_id = RequestId::from(request.request_id);
+            let request_id = RequestId::from(caller.operation_key().unwrap());
             let session = SessionId::from(request.session_id);
             let selected_fp = [4; 16];
             let subject =
@@ -696,7 +700,7 @@ mod tests {
         assert_eq!(buffered.text, request.text);
         assert_eq!(buffered.vector, vector);
         assert_eq!(buffered.session_id, SessionId::from(request.session_id));
-        assert_eq!(buffered.request_id, request.request_id);
+        assert_eq!(buffered.request_id, caller.operation_key().unwrap());
         assert_eq!(buffered.request_hash, request_hash);
         assert_eq!(buffered.created_at_unix_nanos, 100);
         assert_eq!(buffered.occurred_at_unix_nanos, Some(72));
@@ -859,8 +863,6 @@ mod tests {
         let request = digest_request();
         let original = request_digest(&request);
         let mut changed = request.clone();
-        changed.request_id = [9; 16];
-        assert_eq!(original, request_digest(&changed));
         changed.txn_id = Some([8; 16]);
         assert_eq!(original, request_digest(&changed));
         changed.wait = brain_protocol::ops::memory::WaitMode::Derived;

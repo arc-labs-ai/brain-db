@@ -104,14 +104,19 @@ async fn round_trip(
     let opcode = req.opcode().as_u16();
     send_frame(
         client,
-        Frame::new(opcode, FLAG_EOS, stream_id, req.encode()),
+        Frame::new(
+            opcode,
+            FLAG_EOS,
+            stream_id,
+            support_harness::operation_payload(&req, None),
+        ),
     )
     .await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode resp");
     (resp_opcode, body)
@@ -170,7 +175,6 @@ async fn encode_as(
     let req = EncodeRequest {
         text: text.into(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as,
@@ -208,7 +212,6 @@ async fn recall_ids_as(
         include_edges: false,
         include_graph: false,
         include_text: false,
-        request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
         txn_id: None,
         act_as,
         // No shape declared and no cell addressed: the answer is PASSAGES,
@@ -252,7 +255,6 @@ fn act_as(namespace: &str, space: &str) -> ActAs {
 async fn create_space_as(client: &mut TcpStream, stream_id: u32, namespace: &str, space: &str) {
     let request = RequestBody::SpaceCreate(brain_protocol::envelope::request::SpaceCreateRequest {
         metadata: None,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: Some(act_as(namespace, space)),
     });
     let (opcode, body) = round_trip(client, stream_id, request).await;
@@ -304,7 +306,6 @@ async fn encode_in_txn(
     let req = EncodeRequest {
         text: text.into(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: Some(txn_id),
         occurred_at_unix_nanos: None,
         act_as,
@@ -450,7 +451,6 @@ async fn act_as_without_grant_is_denied() {
     let req = EncodeRequest {
         text: "should be rejected before it ever writes".into(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: Some(act_as("tenant_a", "space-a")),
@@ -572,7 +572,6 @@ async fn act_as_outside_allowlist_is_denied() {
     let req = EncodeRequest {
         text: "target namespace is not in may_act".into(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: Some(act_as("tenant_x", "space-x")),
@@ -617,7 +616,6 @@ async fn malformed_act_as_space_refuses_write_and_subscribe() {
         let encode = EncodeRequest {
             text: "malformed delegation must leave no memory".into(),
             session_id: 0,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: Some(act_as(namespace, &space)),
@@ -664,7 +662,6 @@ async fn malformed_act_as_space_refuses_write_and_subscribe() {
         let create =
             RequestBody::SpaceCreate(brain_protocol::envelope::request::SpaceCreateRequest {
                 metadata: None,
-                request_id: *uuid::Uuid::now_v7().as_bytes(),
                 act_as: Some(act_as(namespace, live_space)),
             });
         let (opcode, body) = round_trip(&mut svc, stream_id + 4, create).await;
@@ -1048,7 +1045,6 @@ async fn schema_upload_as(
             schema_document: doc.into(),
             dry_run: false,
             allow_breaking: false,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as,
             scope: brain_protocol::SchemaScope::Space,
         }),
@@ -1241,7 +1237,6 @@ async fn a_delegated_identity_never_outranks_its_delegator() {
         RequestBody::Encode(EncodeRequest {
             text: "delegated write".into(),
             session_id: 0,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: Some(selector),
@@ -1341,7 +1336,6 @@ define predicate prefers { kind: Preference object: Value<text> }
 "
             .into(),
             force_drop_existing: true,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: Some(selector),
             scope: brain_protocol::SchemaScope::Space,
         })
@@ -1423,7 +1417,6 @@ async fn act_as_grant_beyond_delegator_is_denied() {
     let replace = RequestBody::SchemaReplace(SchemaReplaceRequest {
         schema_document: "namespace tenant_a\ndefine predicate prefers { kind: Preference object: Value<text> }\n".into(),
         force_drop_existing: true,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: Some(act_as_granting("tenant_a", "space-a", bits::ADMIN)),
         scope: brain_protocol::SchemaScope::Space,
     });
@@ -1449,7 +1442,6 @@ async fn act_as_grant_beyond_delegator_is_denied() {
     let req = EncodeRequest {
         text: "never written".into(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: Some(act_as_granting("tenant_a", "space-a", bits::ADMIN)),
@@ -1529,7 +1521,6 @@ async fn delegated_typed_graph_writes_stay_in_the_delegated_space_and_say_which_
             aliases: vec![],
             attributes_blob: Vec::new(),
             session_id: 0,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: as_a(),
         }),
     )
@@ -1573,7 +1564,6 @@ async fn delegated_typed_graph_writes_stay_in_the_delegated_space_and_say_which_
             aliases: vec![],
             attributes_blob: Vec::new(),
             session_id: 0,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: None,
         }),
     )
@@ -1597,7 +1587,6 @@ async fn delegated_typed_graph_writes_stay_in_the_delegated_space_and_say_which_
                 // that validation would fire before any scope check.
                 aliases: vec![],
                 attributes_blob: Vec::new(),
-                request_id: *uuid::Uuid::now_v7().as_bytes(),
                 act_as: as_a(),
             }),
         ),
@@ -1609,7 +1598,6 @@ async fn delegated_typed_graph_writes_stay_in_the_delegated_space_and_say_which_
                 canonical_name: "Owned By B".into(),
                 aliases: vec![],
                 attributes_blob: Vec::new(),
-                request_id: *uuid::Uuid::now_v7().as_bytes(),
                 act_as: as_b(),
             }),
         ),
@@ -1620,7 +1608,6 @@ async fn delegated_typed_graph_writes_stay_in_the_delegated_space_and_say_which_
                 entity_id,
                 new_canonical_name: "Renamed By B".into(),
                 move_to_alias: false,
-                request_id: *uuid::Uuid::now_v7().as_bytes(),
                 act_as: as_b(),
             }),
         ),
@@ -1630,7 +1617,6 @@ async fn delegated_typed_graph_writes_stay_in_the_delegated_space_and_say_which_
             RequestBody::EntityTombstone(EntityTombstoneRequest {
                 entity_id,
                 reason: "not yours".into(),
-                request_id: *uuid::Uuid::now_v7().as_bytes(),
                 act_as: as_b(),
             }),
         ),
@@ -1679,7 +1665,6 @@ async fn delegated_typed_graph_writes_stay_in_the_delegated_space_and_say_which_
             aliases: vec![],
             attributes_blob: Vec::new(),
             session_id: 0,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: as_b(),
         }),
     )

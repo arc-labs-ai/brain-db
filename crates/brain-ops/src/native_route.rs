@@ -52,6 +52,8 @@ pub enum OwnerRequest {
     SpaceCreate(SpaceCreateRequest),
     /// SPACE_DELETE: retires the caller's generation.
     SpaceDelete(SpaceDeleteRequest),
+    SpaceState(brain_protocol::ops::space_state::SpaceStateRequest),
+    ReceiptLookup(brain_protocol::ops::receipt_lookup::ReceiptLookupRequest),
     /// SESSION_DELETE of an exact space: forgets the session's memories in
     /// its generation.
     SessionDelete(SessionDeleteRequest),
@@ -109,6 +111,8 @@ impl NativeRoute {
             RequestBody::QueryExplain(request) => owner(OwnerRequest::QueryExplain(request)),
             RequestBody::SpaceCreate(request) => owner(OwnerRequest::SpaceCreate(request)),
             RequestBody::SpaceDelete(request) => owner(OwnerRequest::SpaceDelete(request)),
+            RequestBody::SpaceState(request) => owner(OwnerRequest::SpaceState(request)),
+            RequestBody::ReceiptLookup(request) => owner(OwnerRequest::ReceiptLookup(request)),
             RequestBody::TxnBegin(request) => owner(OwnerRequest::TxnBegin(request)),
             RequestBody::TxnCommit(request) => owner(OwnerRequest::TxnCommit(request)),
             RequestBody::TxnAbort(request) => owner(OwnerRequest::TxnAbort(request)),

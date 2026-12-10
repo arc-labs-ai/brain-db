@@ -730,7 +730,6 @@ mod validate_statement_tests {
             event_at_unix_nanos: 0,
             schema_version: 0,
             session_id: 0,
-            request_id: [0u8; 16],
             act_as: None,
         }
     }

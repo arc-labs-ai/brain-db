@@ -198,7 +198,6 @@ async fn encode_round_trip(
     let req = EncodeRequest {
         text: text.into(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -255,7 +254,6 @@ async fn recall(client: &mut TcpStream, stream_id: u32, cue: &str) -> RecallResp
         include_edges: false,
         include_graph: false,
         include_text: true,
-        request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
         txn_id: None,
         // Empty + include_other_spaces=false ⇒ server scopes to the
         // calling connection's space (the [7;16] write space).

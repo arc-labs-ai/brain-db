@@ -92,10 +92,11 @@ impl NativeFeedback {
             });
         }
         let space = caller.space_id;
+        let request_id = caller.operation_key()?;
         Ok(Self {
             space,
-            request_id: RequestId::from(request.request_id()),
-            digest: digest(space, &request, &items),
+            request_id: RequestId::from(request_id),
+            digest: digest(space, request_id, &request, &items),
             items: usage,
         })
     }
@@ -223,12 +224,13 @@ fn invalid(reason: &str) -> OpError {
 
 fn digest(
     space: SpaceId,
+    request_id: [u8; 16],
     request: &MemoryFeedbackRequest,
     items: &[&MemoryFeedbackItem],
 ) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new_derive_key(DIGEST_CONTEXT);
     hasher.update(space.0.as_bytes());
-    hasher.update(&request.request_id());
+    hasher.update(&request_id);
     hash_optional(&mut hasher, request.recall_request_id());
     for item in items {
         hasher.update(&item.memory_id.to_be_bytes());
@@ -360,6 +362,7 @@ mod tests {
 
     fn caller(permissions: u32) -> RequestCaller {
         RequestCaller::from_scope(space(), [0; 16], [7; 16], "acme".into(), permissions)
+            .with_operation_key([1; 16])
     }
 
     fn memory(slot: u64) -> MemoryId {
@@ -374,12 +377,12 @@ mod tests {
         }
     }
 
-    fn request(id: u8, items: Vec<MemoryFeedbackItem>) -> MemoryFeedbackRequest {
-        MemoryFeedbackRequest::new([id; 16], None, items, None).unwrap()
+    fn request(items: Vec<MemoryFeedbackItem>) -> MemoryFeedbackRequest {
+        MemoryFeedbackRequest::new(None, items, None).unwrap()
     }
 
     fn prepare(items: Vec<MemoryFeedbackItem>) -> Result<NativeFeedback, OpError> {
-        NativeFeedback::prepare(&caller(perm_bits::ENCODE), request(1, items))
+        NativeFeedback::prepare(&caller(perm_bits::ENCODE), request(items))
     }
 
     fn refused_as_invalid(result: Result<NativeFeedback, OpError>, needle: &str) {
@@ -515,7 +518,6 @@ mod tests {
         nil_claim.statement_id = Some([0; 16]);
         refused_as_invalid(prepare(vec![nil_claim]), "statement_id");
         let nil_recall = MemoryFeedbackRequest::new(
-            [1; 16],
             Some([0; 16]),
             vec![item(memory(1), FeedbackVerdictWire::Used)],
             None,
@@ -531,7 +533,7 @@ mod tests {
     fn native_feedback_requires_the_encode_bit() {
         let result = NativeFeedback::prepare(
             &caller(perm_bits::RECALL),
-            request(1, vec![item(memory(1), FeedbackVerdictWire::Used)]),
+            request(vec![item(memory(1), FeedbackVerdictWire::Used)]),
         );
         assert!(
             matches!(result, Err(OpError::Unauthorized(_))),
@@ -544,7 +546,7 @@ mod tests {
         let items: Vec<_> = (1..=65)
             .map(|slot| item(memory(slot), FeedbackVerdictWire::Used))
             .collect();
-        assert!(MemoryFeedbackRequest::new([1; 16], None, items.clone(), None).is_err());
+        assert!(MemoryFeedbackRequest::new(None, items.clone(), None).is_err());
         let feedback = prepare(items[..64].to_vec()).unwrap();
         assert_eq!(feedback.items().len(), 64);
     }

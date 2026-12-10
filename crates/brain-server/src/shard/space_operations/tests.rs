@@ -323,10 +323,11 @@ async fn native_space_create_dispatch_publishes_distinct_sibling_generations() {
                 .dispatch_op(
                     RequestBody::SpaceCreate(SpaceCreateRequest {
                         metadata: None,
-                        request_id,
                         act_as: None,
                     }),
-                    caller.with_space_string(label.into()),
+                    caller
+                        .with_space_string(label.into())
+                        .with_operation_key(request_id),
                     tracing::Span::none(),
                 )
                 .await
@@ -349,7 +350,6 @@ async fn native_space_create_dispatch_publishes_distinct_sibling_generations() {
             .dispatch_op(
                 RequestBody::SpaceCreate(SpaceCreateRequest {
                     metadata: None,
-                    request_id: [43; 16],
                     act_as: None,
                 }),
                 denied_caller,
@@ -472,7 +472,6 @@ async fn native_space_create_refuses_missing_or_damaged_custody() {
                 .dispatch_op(
                     RequestBody::SpaceCreate(SpaceCreateRequest {
                         metadata: None,
-                        request_id: [46; 16],
                         act_as: None,
                     }),
                     caller,
@@ -593,7 +592,6 @@ async fn native_space_create_refuses_missing_or_damaged_custody() {
         .dispatch_op(
             RequestBody::SpaceCreate(SpaceCreateRequest {
                 metadata: None,
-                request_id: [50; 16],
                 act_as: None,
             }),
             caller,
@@ -682,7 +680,6 @@ async fn native_space_create_initializes_custody_for_the_first_space() {
         .dispatch_op(
             RequestBody::SpaceCreate(SpaceCreateRequest {
                 metadata: None,
-                request_id: [47; 16],
                 act_as: None,
             }),
             caller,
@@ -916,7 +913,6 @@ fn txn_owner_request_validation() {
         reader(RequestBody::Forget(ForgetRequest {
             memory_id: 1,
             mode: ForgetMode::Soft,
-            request_id: [0x99; 16],
             txn_id: Some(txn_id),
             act_as: None,
         })),
@@ -1177,7 +1173,6 @@ async fn txn_plan_and_reason_refusals_count_no_read() {
                 },
                 strategy_hint: None,
                 session_filter: None,
-                request_id: None,
                 txn_id: Some(txn_id),
                 trace: false,
                 act_as: None,
@@ -1192,7 +1187,6 @@ async fn txn_plan_and_reason_refusals_count_no_read() {
                 session_filter: None,
                 max_inferences: 1,
                 budget_wall_time_ms: 100,
-                request_id: None,
                 txn_id: Some(txn_id),
                 trace: false,
                 act_as: None,
@@ -1961,7 +1955,6 @@ async fn exact_space_refuses_namespace_writes_that_skip_its_generation() {
     let encode = EncodeRequest {
         text: TEXT.into(),
         session_id: 9,
-        request_id: [50; 16],
         txn_id: None,
         occurred_at_unix_nanos: Some(81),
         act_as: None,
@@ -1990,7 +1983,6 @@ async fn exact_space_refuses_namespace_writes_that_skip_its_generation() {
             kind: brain_protocol::MemoryKindWire::Semantic,
             salience_hint: 0.5,
             edges: Vec::new(),
-            request_id: [53; 16],
             txn_id: None,
             deduplicate: false,
             act_as: None,
@@ -2016,16 +2008,12 @@ async fn exact_space_refuses_namespace_writes_that_skip_its_generation() {
             RequestBody::SessionDelete(brain_protocol::SessionDeleteRequest {
                 session_id: 9,
                 hard: true,
-                request_id: [52; 16],
                 act_as: None,
             }),
         ),
         (
             "SPACE_DELETE",
-            RequestBody::SpaceDelete(brain_protocol::SpaceDeleteRequest {
-                request_id: [51; 16],
-                act_as: None,
-            }),
+            RequestBody::SpaceDelete(brain_protocol::SpaceDeleteRequest { act_as: None }),
         ),
     ];
     for (name, request) in generation_deletes {
@@ -2131,7 +2119,6 @@ async fn native_memory_routes_require_space() {
             RequestBody::Encode(EncodeRequest {
                 text: TEXT.into(),
                 session_id: 9,
-                request_id: [60; 16],
                 txn_id: None,
                 occurred_at_unix_nanos: Some(81),
                 act_as: None,
@@ -2157,7 +2144,6 @@ async fn native_memory_routes_require_space() {
         },
         strategy_hint: None,
         session_filter: None,
-        request_id: None,
         txn_id: None,
         trace: false,
         act_as: None,
@@ -2173,7 +2159,6 @@ async fn native_memory_routes_require_space() {
                 session_filter: None,
                 max_inferences: 4,
                 budget_wall_time_ms: 100,
-                request_id: None,
                 txn_id: None,
                 trace: false,
                 act_as: None,
@@ -2196,7 +2181,6 @@ async fn native_memory_routes_require_space() {
                     limit: 10,
                     retrievers: brain_protocol::RetrieverSelectionWire::Auto,
                     fusion_config: None,
-                    request_id: [61; 16],
                 },
                 act_as: None,
             }),
@@ -2206,7 +2190,6 @@ async fn native_memory_routes_require_space() {
             RequestBody::SessionCreate(brain_protocol::SessionCreateRequest {
                 session_id: 11,
                 title: Some("refused".into()),
-                request_id: [62; 16],
                 act_as: None,
             }),
         ),
@@ -2220,14 +2203,12 @@ async fn native_memory_routes_require_space() {
             "ADMIN_APPROVE_MERGE",
             RequestBody::AdminApproveMerge(brain_protocol::AdminApproveMergeRequest {
                 proposal_id: [63; 16],
-                request_id: [64; 16],
             }),
         ),
         (
             "ADMIN_REJECT_MERGE",
             RequestBody::AdminRejectMerge(brain_protocol::AdminRejectMergeRequest {
                 proposal_id: [63; 16],
-                request_id: [65; 16],
             }),
         ),
         (
@@ -2282,7 +2263,6 @@ async fn native_memory_routes_require_space() {
             RequestBody::SessionDelete(brain_protocol::SessionDeleteRequest {
                 session_id: 9,
                 hard: false,
-                request_id: [71; 16],
                 act_as: None,
             }),
         ),
@@ -2296,7 +2276,6 @@ async fn native_memory_routes_require_space() {
                 kind: brain_protocol::MemoryKindWire::Semantic,
                 salience_hint: 0.5,
                 edges: Vec::new(),
-                request_id: [70; 16],
                 txn_id: None,
                 deduplicate: false,
                 act_as: None,
@@ -2310,7 +2289,6 @@ async fn native_memory_routes_require_space() {
                 top_k: 0,
                 min_confidence: 0.0,
                 categories: Vec::new(),
-                request_id: [69; 16],
                 act_as: None,
             }),
         ),
@@ -2413,7 +2391,6 @@ async fn native_owner_materialize() {
             RequestBody::Encode(EncodeRequest {
                 text: TEXT.into(),
                 session_id: 9,
-                request_id: [60; 16],
                 txn_id: None,
                 occurred_at_unix_nanos: Some(81),
                 act_as: None,
@@ -2456,7 +2433,6 @@ async fn native_owner_materialize() {
                 aliases: Vec::new(),
                 attributes_blob: Vec::new(),
                 session_id: 9,
-                request_id: [68; 16],
                 act_as: None,
             }),
             creator,
@@ -2473,7 +2449,6 @@ async fn native_owner_materialize() {
         top_k: 0,
         min_confidence: 0.0,
         categories: Vec::new(),
-        request_id: [67; 16],
         act_as: None,
     };
     let materialize = |request, caller| {
@@ -2546,10 +2521,9 @@ async fn native_owner_materialize() {
                     event_at_unix_nanos: 0,
                     schema_version: 0,
                     session_id: 9,
-                    request_id: [72 + index as u8; 16],
                     act_as: None,
                 }),
-                caller.clone(),
+                caller.clone().with_operation_key([index as u8 + 1; 16]),
                 tracing::Span::none(),
             )
             .await
@@ -2644,7 +2618,6 @@ async fn native_owner_session() {
         brain_protocol::SessionCreateRequest {
             session_id: 11,
             title: None,
-            request_id: [72; 16],
             act_as: None,
         },
     ))
@@ -2661,7 +2634,6 @@ async fn native_owner_session() {
     let encoded = dispatch(RequestBody::Encode(EncodeRequest {
         text: TEXT.into(),
         session_id: 9,
-        request_id: [73; 16],
         txn_id: None,
         occurred_at_unix_nanos: Some(81),
         act_as: None,
@@ -2691,16 +2663,19 @@ async fn native_owner_session() {
     assert_eq!(listed.sessions[0].memory_count, 1);
 
     for (request_id, forgotten) in [([74; 16], 1), ([75; 16], 0)] {
-        let DispatchOutcome::Single(ResponseBody::SessionDelete(deleted)) = dispatch(
-            RequestBody::SessionDelete(brain_protocol::SessionDeleteRequest {
-                session_id: 9,
-                hard: false,
-                request_id,
-                act_as: None,
-            }),
-        )
-        .await
-        .unwrap() else {
+        let DispatchOutcome::Single(ResponseBody::SessionDelete(deleted)) = handle
+            .dispatch_op(
+                RequestBody::SessionDelete(brain_protocol::SessionDeleteRequest {
+                    session_id: 9,
+                    hard: false,
+                    act_as: None,
+                }),
+                caller.clone().with_operation_key(request_id),
+                tracing::Span::none(),
+            )
+            .await
+            .unwrap()
+        else {
             panic!("expected the exact-space session delete acknowledgment");
         };
         assert_eq!(deleted.space_id, first.space().0.into_bytes());
@@ -2759,7 +2734,6 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
                 ),
                 dry_run: false,
                 allow_breaking: false,
-                request_id: [39; 16],
                 act_as: None,
                 scope: brain_protocol::SchemaScope::Space,
             }),
@@ -2774,44 +2748,48 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
     let request = EncodeRequest {
         text: TEXT.into(),
         session_id: 9,
-        request_id: [40; 16],
         txn_id: None,
         occurred_at_unix_nanos: Some(81),
         act_as: None,
         wait: WaitMode::Ack,
         allow_duplicates: false,
     };
-    let dispatch = |request: EncodeRequest, caller: RequestCaller| {
+    let dispatch = |request: EncodeRequest, caller: RequestCaller, key| {
         let handle = handle.clone();
         async move {
             handle
-                .dispatch_op(RequestBody::Encode(request), caller, tracing::Span::none())
+                .dispatch_op(
+                    RequestBody::Encode(request),
+                    caller.with_operation_key(key),
+                    tracing::Span::none(),
+                )
                 .await
         }
     };
     let mut forbidden = caller.clone();
     forbidden.namespace = FOREIGN_NAMESPACE.into();
-    assert!(dispatch(request.clone(), forbidden).await.is_err());
+    assert!(dispatch(request.clone(), forbidden, [40; 16])
+        .await
+        .is_err());
     let mut txn = request.clone();
     // A transaction id never begun is refused before anything is embedded
     // or buffered.
     txn.txn_id = Some([11; 16]);
     assert!(matches!(
-        dispatch(txn, caller.clone()).await,
+        dispatch(txn, caller.clone(), [40; 16]).await,
         Err(DispatchError::Op(OpError::TxnNotFound))
     ));
     let mut derived = request.clone();
     derived.wait = WaitMode::Derived;
     assert!(matches!(
-        dispatch(derived, caller.clone()).await,
+        dispatch(derived, caller.clone(), [40; 16]).await,
         Err(DispatchError::Op(OpError::InvalidRequest(_)))
     ));
     assert_eq!(embedder.calls.load(Ordering::Relaxed), embeds_at_boot);
 
     let mut failed = request.clone();
-    failed.request_id = [41; 16];
     failed.text = "fixture provider refusal".into();
-    let refusal = dispatch(failed, caller.clone()).await;
+    let refusal = dispatch(failed, caller.clone(), [41; 16]).await;
     assert!(
         matches!(
             refusal,
@@ -2823,7 +2801,9 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
     );
 
     let DispatchOutcome::Single(ResponseBody::Encode(inserted)) =
-        dispatch(request.clone(), caller.clone()).await.unwrap()
+        dispatch(request.clone(), caller.clone(), [40; 16])
+            .await
+            .unwrap()
     else {
         panic!("expected exact ENCODE acknowledgment");
     };
@@ -2843,7 +2823,9 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
     assert!(!inserted.was_deduplicated);
     assert!(inserted.trace.is_none());
     let DispatchOutcome::Single(ResponseBody::Encode(repeated)) =
-        dispatch(request.clone(), caller.clone()).await.unwrap()
+        dispatch(request.clone(), caller.clone(), [40; 16])
+            .await
+            .unwrap()
     else {
         panic!("expected original ENCODE acknowledgment");
     };
@@ -2851,13 +2833,12 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
     let mut conflict = request.clone();
     conflict.occurred_at_unix_nanos = Some(82);
     assert!(matches!(
-        dispatch(conflict, caller.clone()).await,
+        dispatch(conflict, caller.clone(), [40; 16]).await,
         Err(DispatchError::Op(OpError::Conflict(_)))
     ));
-    let mut duplicate = request.clone();
-    duplicate.request_id = [42; 16];
+    let duplicate = request.clone();
     let DispatchOutcome::Single(ResponseBody::Encode(hit)) =
-        dispatch(duplicate, caller.clone()).await.unwrap()
+        dispatch(duplicate, caller.clone(), [42; 16]).await.unwrap()
     else {
         panic!("expected content-hit acknowledgment");
     };
@@ -2870,13 +2851,11 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
 
     let mut slow_request = request.clone();
     slow_request.text = RACE_TEXT.into();
-    slow_request.request_id = [43; 16];
-    let mut fast_request = slow_request.clone();
-    fast_request.request_id = [44; 16];
-    let slower = dispatch(slow_request, caller.clone());
+    let fast_request = slow_request.clone();
+    let slower = dispatch(slow_request, caller.clone(), [43; 16]);
     let faster = async {
         embedder.embedding_paused.notified().await;
-        let result = dispatch(fast_request, caller.clone()).await;
+        let result = dispatch(fast_request, caller.clone(), [44; 16]).await;
         embedder.resume_embedding.notify_one();
         result
     };
@@ -4467,15 +4446,13 @@ mod derivation {
                     aliases: Vec::new(),
                     attributes_blob: Vec::new(),
                     session_id: 0,
-                    request_id: [4; 16],
                     act_as: None,
                 })
             };
-            let write = glommio::spawn_local(
-                owner
-                    .clone()
-                    .write_graph(caller.clone(), create("Bob Smith")),
-            );
+            let write = glommio::spawn_local(owner.clone().write_graph(
+                caller.clone().with_operation_key([4; 16]),
+                create("Bob Smith"),
+            ));
             let message = drain.recv_async().await.unwrap();
             deliver(message, &owner, Lsn(1));
             let ResponseBody::EntityCreate(created) = write.await.unwrap() else {
@@ -4483,7 +4460,10 @@ mod derivation {
             };
             let ResponseBody::EntityCreate(repeat) = owner
                 .clone()
-                .write_graph(caller.clone(), create("Bob Smith"))
+                .write_graph(
+                    caller.clone().with_operation_key([4; 16]),
+                    create("Bob Smith"),
+                )
                 .await
                 .unwrap()
             else {
@@ -4493,7 +4473,7 @@ mod derivation {
             assert!(matches!(
                 owner
                     .clone()
-                    .write_graph(caller.clone(), create("Alice"))
+                    .write_graph(caller.clone().with_operation_key([4; 16]), create("Alice"))
                     .await,
                 Err(OpError::Conflict(_))
             ));
@@ -4508,15 +4488,10 @@ mod derivation {
 
             // An entity created with no end user is the tenant's own name.
             let anonymous = fixture.caller(fixture.first, None);
-            let tenant = || {
-                let mut body = create("Carol");
-                if let RequestBody::EntityCreate(request) = &mut body {
-                    request.request_id = [5; 16];
-                }
-                body
-            };
-            let write =
-                glommio::spawn_local(owner.clone().write_graph(anonymous.clone(), tenant()));
+            let write = glommio::spawn_local(owner.clone().write_graph(
+                anonymous.clone().with_operation_key([5; 16]),
+                create("Carol"),
+            ));
             let message = drain.recv_async().await.unwrap();
             deliver(message, &owner, Lsn(2));
             let ResponseBody::EntityCreate(tenant_created) = write.await.unwrap() else {
@@ -4524,7 +4499,10 @@ mod derivation {
             };
             let ResponseBody::EntityCreate(tenant_repeat) = owner
                 .clone()
-                .write_graph(anonymous.clone(), tenant())
+                .write_graph(
+                    anonymous.clone().with_operation_key([5; 16]),
+                    create("Carol"),
+                )
                 .await
                 .unwrap()
             else {

@@ -55,6 +55,7 @@ use super::{now_unix_nanos, require_scope, SpaceOperations};
 
 /// A STATEMENT_CREATE as a claim of the caller's generation.
 pub struct ClaimWrite {
+    request_id: RequestId,
     request: StatementCreateRequest,
     writer: ClaimWriter,
 }
@@ -163,15 +164,15 @@ impl SpaceOperations {
         require_scope(&caller)?;
         validate_statement_create_request(&request)?;
         let writer = caller.claim_writer()?;
-        if request.request_id == [0; 16] {
-            return Err(OpError::InvalidRequest(
-                "STATEMENT_CREATE requires a nonzero request_id".into(),
-            ));
-        }
+        let request_id = caller.operation_key()?.into();
         let key = self.slot_key(&caller).await?;
         self.submit(
             key,
-            ClaimWrite { request, writer },
+            ClaimWrite {
+                request_id,
+                request,
+                writer,
+            },
             JobClass::Foreground,
             None,
         )
@@ -191,7 +192,7 @@ impl SpaceOperations {
         require_scope(&caller)?;
         let request = GraphRequest::prepare(body)?;
         let origin = DerivationOrigin::Request {
-            request_id: request.request_id(),
+            request_id: caller.operation_key()?.into(),
             request_digest: request.digest(&caller),
         };
         let write = GraphWrite {
@@ -592,9 +593,12 @@ impl ClaimWrite {
         self,
         ctx: &LaneCtx<'_>,
     ) -> Result<Stage<StatementCreateResponse, PendingClaim>, StageError> {
-        let Self { request, writer } = self;
+        let Self {
+            request_id,
+            request,
+            writer,
+        } = self;
         let records = ctx.records();
-        let request_id = RequestId::from(request.request_id);
         let digest = claim_request_digest(&request, &writer);
         if let Some(receipt) = records.claim_receipt(request_id).map_err(unavailable)? {
             if receipt.request_digest() == digest {
@@ -607,8 +611,8 @@ impl ClaimWrite {
         }
         let (payload, claim) = claim_from_request(
             &request,
-            ctx.identity(),
-            ctx.namespace(),
+            request_id,
+            ctx,
             digest,
             StatementId::new(),
             now_unix_nanos()?,
@@ -1117,8 +1121,8 @@ fn claim_response(receipt: &brain_metadata::SpaceClaimReceipt) -> StatementCreat
 /// Builds the WAL payload and the generation claim from one request; validity `0` is absent.
 fn claim_from_request(
     request: &StatementCreateRequest,
-    identity: SpaceIdentity,
-    namespace: NamespaceId,
+    request_id: RequestId,
+    ctx: &LaneCtx<'_>,
     digest: [u8; 32],
     statement_id: StatementId,
     created_at_unix_nanos: u64,
@@ -1166,15 +1170,16 @@ fn claim_from_request(
         ),
         error => invalid("claim", &error),
     })?;
+    let identity = ctx.identity();
     let payload = SpaceClaimPayload::new(
         identity,
-        RequestId::from(request.request_id),
+        request_id,
         digest,
         created_at_unix_nanos,
         wal_claim,
     )
     .map_err(|error| invalid("claim", &error))?;
-    let claim = GenerationClaim::from_wal(identity, namespace, &payload)
+    let claim = GenerationClaim::from_wal(identity, ctx.namespace(), &payload)
         .map_err(|error| claim_error(error.into()))?;
     Ok((payload, claim))
 }
@@ -1266,7 +1271,7 @@ enum GraphRequest {
 
 impl GraphRequest {
     /// Refuses a request whose shape no generation accepts: an invalid field,
-    /// relation properties, or a missing request id.
+    /// or relation properties.
     fn prepare(body: brain_protocol::envelope::request::RequestBody) -> Result<Self, OpError> {
         use brain_protocol::envelope::request::RequestBody;
         let request = match body {
@@ -1293,19 +1298,7 @@ impl GraphRequest {
                 ));
             }
         };
-        if request.request_id().0.is_nil() {
-            return Err(OpError::InvalidRequest(
-                "a graph write requires a nonzero request_id".into(),
-            ));
-        }
         Ok(request)
-    }
-
-    fn request_id(&self) -> RequestId {
-        RequestId::from(match self {
-            Self::Entity(request) => request.request_id,
-            Self::Relation { request, .. } => request.request_id,
-        })
     }
 
     fn answer(&self) -> GraphAnswer {
@@ -1375,7 +1368,7 @@ impl GraphRequest {
         subject: Option<SubjectId>,
         at_unix_nanos: u64,
     ) -> Result<SpaceDerivation, OpError> {
-        let request_id = self.request_id();
+        let request_id = derivation_request_id(origin);
         let (graph, session) = match self {
             Self::Entity(request) => {
                 let entity_type = entity_type_qname(operation, request.entity_type_id)?;
@@ -1449,7 +1442,7 @@ impl GraphRequest {
         subject: Option<SubjectId>,
         keys: &dyn brain_metadata::tables::entity_mention::EntityKeys,
     ) -> Result<ResponseBody, OpError> {
-        let request_id = self.request_id();
+        let request_id = derivation_request_id(origin);
         match self {
             Self::Entity(request) => {
                 let minted =

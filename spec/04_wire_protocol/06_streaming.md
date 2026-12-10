@@ -76,6 +76,11 @@ EOS commits the sender to "no more frames on this stream". A stream may stay ope
 
 ## 4. Frame ordering
 
+The first response on an operation stream starts with its
+[response envelope](02_wire_format.md#9-operation-metadata). This carries
+the receipt for opening a subscription before any change events. Later
+frames on that stream carry only their bodies.
+
 ### 4.1 Within a stream
 
 Frames within a stream are ordered: the receiver observes them in the order the sender sent them. TCP guarantees this within a connection.

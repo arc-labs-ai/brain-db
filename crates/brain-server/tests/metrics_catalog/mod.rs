@@ -125,10 +125,23 @@ impl Catalog {
 
             let line = text[..start].bytes().filter(|b| *b == b'\n').count() + 1;
             if let Some((name, labels)) = site {
-                if let Some(family) = families.get_mut(&name) {
+                let family_name = ["_bucket", "_sum", "_count"]
+                    .into_iter()
+                    .filter_map(|suffix| name.strip_suffix(suffix))
+                    .find(|base| {
+                        families
+                            .get(*base)
+                            .is_some_and(|family| family.kind == MetricKind::Histogram)
+                    })
+                    .unwrap_or(&name);
+                if let Some(family) = families.get_mut(family_name) {
                     family.site_count += 1;
-                    family.labels.extend(labels);
-                    sites.insert(name);
+                    family.labels.extend(
+                        labels
+                            .into_iter()
+                            .filter(|label| label != "le" || family.kind != MetricKind::Histogram),
+                    );
+                    sites.insert(family_name.to_owned());
                 } else if name.starts_with("brain_") || name.starts_with("process_") {
                     unrecognized.push((name, line));
                 }
@@ -441,7 +454,13 @@ fn writeln_site(
     let rest = &fmt[end..];
     let labels = if rest.starts_with("{{") {
         let close = rest.find("}}").unwrap_or(rest.len());
-        keys(&rest[2..close])
+        let mut labels = keys(&rest[2..close]);
+        if let Some(assignment) = resolve_assignment(assignments, "labels", offset)
+            .filter(|_| rest.starts_with("{{{labels}"))
+        {
+            labels.extend(assignment.labels);
+        }
+        labels
     } else if rest.starts_with('{') {
         let close = rest.find('}')?;
         let ident = &rest[1..close];
@@ -592,15 +611,14 @@ fn catalog_resolves_known_families() {
     let c = Catalog::parse();
     for (name, kind, labels) in [
         (
-            "brain_request_total",
+            "brain_requests_total",
             MetricKind::Counter,
-            &["op", "status"][..],
+            &["shard", "op", "outcome"][..],
         ),
-        ("brain_request_active", MetricKind::Gauge, &["op"][..]),
         (
-            "brain_request_duration_ms",
+            "brain_operation_duration_seconds",
             MetricKind::Histogram,
-            &["op"][..],
+            &["shard", "op"][..],
         ),
         (
             "brain_worker_cycles_total",
@@ -622,9 +640,9 @@ fn catalog_resolves_known_families() {
         ("process_memory_resident_bytes", MetricKind::Gauge, &[][..]),
         ("process_memory_virtual_bytes", MetricKind::Gauge, &[][..]),
         (
-            "brain_writer_stage_duration_ms",
+            "brain_stage_duration_seconds",
             MetricKind::Histogram,
-            &["shard", "stage"][..],
+            &["shard", "op", "stage"][..],
         ),
         (
             "brain_query_latency_ms",
@@ -681,11 +699,11 @@ fn catalog_is_not_vacuous() {
     let c = Catalog::parse();
     assert!(c.names().len() >= 90);
     assert!(c
-        .allowed_labels("brain_request_duration_ms_bucket")
+        .allowed_labels("brain_operation_duration_seconds_bucket")
         .unwrap()
         .contains("le"));
     assert!(!c
-        .allowed_labels("brain_request_total")
+        .allowed_labels("brain_requests_total")
         .unwrap()
         .contains("le"));
 }

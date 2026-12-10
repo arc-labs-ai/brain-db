@@ -180,7 +180,6 @@ mod tests {
             },
             strategy_hint: None,
             session_filter: None,
-            request_id: None,
             txn_id: None,
             act_as: None,
             trace: false,

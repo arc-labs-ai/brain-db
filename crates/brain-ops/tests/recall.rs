@@ -208,7 +208,6 @@ fn recall_req(cue: &str, max_results: u32) -> RecallRequest {
         include_edges: false,
         include_graph: false,
         include_text: false,
-        request_id: None,
         txn_id: None,
         act_as: None,
         want: None,

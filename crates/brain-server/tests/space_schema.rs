@@ -116,13 +116,31 @@ impl Client {
     }
 
     async fn call(&mut self, request: RequestBody) -> ResponseBody {
+        self.call_with_key(request, None).await
+    }
+
+    async fn call_keyed(&mut self, (key, request): ([u8; 16], RequestBody)) -> ResponseBody {
+        self.call_with_key(request, Some(key)).await
+    }
+
+    async fn call_with_key(&mut self, request: RequestBody, key: Option<[u8; 16]>) -> ResponseBody {
         let stream_id = self.next_stream;
         self.next_stream += 2;
-        send(&mut self.stream, request.opcode(), stream_id, request).await;
+        let frame = Frame::new(
+            request.opcode().as_u16(),
+            FLAG_EOS,
+            stream_id,
+            support_harness::operation_payload(&request, key),
+        );
+        self.stream
+            .write_all(&frame.encode())
+            .await
+            .expect("send request");
+        self.stream.flush().await.expect("flush request");
         let response = read_one_frame(&mut self.stream).await;
         ResponseBody::decode(
             Opcode::from_u16(response.header.opcode_u16()).expect("known opcode"),
-            &response.payload,
+            support_harness::operation_response(&response.payload),
         )
         .expect("decode response")
     }
@@ -130,7 +148,6 @@ impl Client {
     async fn create_space(&mut self, space: Space) {
         let request = RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: act_as(space),
         });
         match self.call(request).await {
@@ -149,7 +166,7 @@ impl Client {
         dry_run: bool,
     ) -> u32 {
         match self
-            .call(upload_request(space, request_id, document, dry_run))
+            .call_keyed(upload_request(space, request_id, document, dry_run))
             .await
         {
             ResponseBody::SchemaUpload(response) => {
@@ -191,7 +208,6 @@ impl Client {
             target_kind: schema_drop_target::PREDICATE,
             target_name: name.into(),
             force: false,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: act_as(space),
             scope: SchemaScope::Space,
         });
@@ -222,15 +238,17 @@ fn upload_request(
     request_id: [u8; 16],
     document: &str,
     dry_run: bool,
-) -> RequestBody {
-    RequestBody::SchemaUpload(SchemaUploadRequest {
-        schema_document: document.into(),
-        dry_run,
-        allow_breaking: false,
+) -> ([u8; 16], RequestBody) {
+    (
         request_id,
-        act_as: act_as(space),
-        scope: SchemaScope::Space,
-    })
+        RequestBody::SchemaUpload(SchemaUploadRequest {
+            schema_document: document.into(),
+            dry_run,
+            allow_breaking: false,
+            act_as: act_as(space),
+            scope: SchemaScope::Space,
+        }),
+    )
 }
 
 fn error_code(body: &ResponseBody) -> u16 {
@@ -321,17 +339,16 @@ async fn a_space_schema_refuses_a_conflicting_repeat_and_drops_only_declarations
     let replace = RequestBody::SchemaReplace(SchemaReplaceRequest {
         schema_document: ROLES.into(),
         force_drop_existing: true,
-        request_id,
         act_as: act_as(TARGET),
         scope: SchemaScope::Space,
     });
     assert_eq!(
-        error_code(&svc.call(replace).await),
+        error_code(&svc.call_keyed((request_id, replace)).await),
         ErrorCodeWire::IdempotencyConflict as u16,
         "one request id under another operation"
     );
     let changed = svc
-        .call(upload_request(TARGET, request_id, LIKES, false))
+        .call_keyed(upload_request(TARGET, request_id, LIKES, false))
         .await;
     assert_eq!(
         error_code(&changed),
@@ -349,7 +366,7 @@ async fn a_space_schema_refuses_a_conflicting_repeat_and_drops_only_declarations
 
     let foreign = ROLES.replace("namespace tenant_space_schema", "namespace other_tenant");
     let refused = svc
-        .call(upload_request(
+        .call_keyed(upload_request(
             TARGET,
             *uuid::Uuid::now_v7().as_bytes(),
             &foreign,
@@ -379,7 +396,6 @@ fn claim(subject: [u8; 16], evidence: u128, predicate: &str, object: &str) -> Re
         event_at_unix_nanos: 0,
         schema_version: 0,
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: act_as(TARGET),
     })
 }
@@ -448,7 +464,6 @@ define predicate hobby {
         .call(RequestBody::Encode(EncodeRequest {
             text: "Priya was an engineer, became a manager, and plays chess and go".into(),
             session_id: 0,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: act_as(TARGET),
@@ -466,7 +481,6 @@ define predicate hobby {
             aliases: Vec::new(),
             attributes_blob: Vec::new(),
             session_id: 0,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: act_as(TARGET),
         }))
         .await
@@ -511,7 +525,6 @@ async fn a_space_caller_declares_and_validates_at_space_scope_only() {
         schema_document: ROLES.into(),
         dry_run: false,
         allow_breaking: false,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: act_as(TARGET),
         scope: SchemaScope::Namespace,
     });
@@ -593,7 +606,7 @@ mod crash {
         let server = start_with_real_keystore_paused_after_sync(data_dir, &marker).await;
         let mut svc = Client::connect(&server).await;
         tokio::spawn(async move {
-            svc.call(upload_request(TARGET, REQUEST, ROLES, false))
+            svc.call_keyed(upload_request(TARGET, REQUEST, ROLES, false))
                 .await;
         });
         let started = Instant::now();

@@ -1234,15 +1234,13 @@ mod tests {
             [8; 16],
             fixture.caller.namespace.clone(),
             brain_metadata::api_keys::bits::FULL,
-        );
+        )
+        .with_operation_key([9; 16]);
         let (deleted, ()) = futures_lite::future::zip(
-            fixture.owner.clone().delete_space(
-                caller,
-                brain_protocol::SpaceDeleteRequest {
-                    request_id: [0x63; 16],
-                    act_as: None,
-                },
-            ),
+            fixture
+                .owner
+                .clone()
+                .delete_space(caller, brain_protocol::SpaceDeleteRequest { act_as: None }),
             async {
                 fixture.acknowledge(1).await;
                 while fixture.owner.stats.attempt(fixture.identity).is_some() {

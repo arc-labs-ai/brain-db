@@ -467,6 +467,7 @@ dependencies = [
  "brain-protocol",
  "brain-storage",
  "bytemuck",
+ "ciborium",
  "criterion",
  "futures-lite",
  "glommio",
@@ -620,6 +621,7 @@ dependencies = [
  "brain-protocol",
  "brain-rerank",
  "brain-storage",
+ "brain-telemetry",
  "brain-workers",
  "bytes",
  "flume 0.11.1",
@@ -677,6 +679,14 @@ dependencies = [
  "thiserror 1.0.69",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "brain-telemetry"
+version = "0.4.3"
+dependencies = [
+ "blake3",
+ "brain-protocol",
 ]
 
 [[package]]

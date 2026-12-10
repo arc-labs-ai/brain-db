@@ -174,18 +174,7 @@ enum ShardRequest {
         reply_tx: Sender<Result<(u64, SlotVersion), ShardOpError>>,
     },
     /// Route a native request using its authenticated effective caller.
-    DispatchOp {
-        req: Box<RequestBody>,
-        caller: brain_ops::RequestCaller,
-        query_deadline_at: Option<std::time::Instant>,
-        reply_tx: oneshot::Sender<Result<brain_ops::DispatchOutcome, OpError>>,
-        /// The connection-layer `client.request` span. `tracing::Span` is a
-        /// `Send + Sync` handle, so it rides the channel unchanged; the shard
-        /// re-enters it via `.instrument()` so the `brain.encode` span nests
-        /// under it even though span context is thread-local and does not
-        /// follow the Tokio→Glommio hop on its own.
-        parent_span: tracing::Span,
-    },
+    DispatchOp(Box<DispatchWork>),
     /// Append a pre-built record to the WAL. Returns the durable LSN.
     /// Low-level op — `RealWriterHandle` wraps the real
     /// encode/forget/link payload construction inside a higher-level op.
@@ -237,11 +226,18 @@ enum ShardRequest {
     /// Snapshot the HNSW index counts. Used by the admin `/metrics`
     /// path to emit `brain_hnsw_*` families.
     HnswSnapshot { reply_tx: Sender<HnswCounts> },
+    #[cfg(feature = "telemetry")]
+    DrainSpans {
+        buffer: Vec<brain_telemetry::SpanRecord>,
+        reply_tx: oneshot::Sender<Vec<brain_telemetry::SpanRecord>>,
+    },
+    TelemetrySnapshot {
+        buffer: brain_telemetry::RecorderSnapshot,
+        reply_tx: oneshot::Sender<TelemetrySnapshot>,
+    },
     /// Sample the shard's on-disk storage footprint. Used by the
     /// admin `/metrics` path to emit `brain_wal_*`,
-    /// `brain_metadata_size_bytes`, and `brain_arena_*` families. The
-    /// handler does blocking `fs::metadata`, acceptable on the
-    /// dedicated per-core thread at scrape cadence.
+    /// `brain_metadata_size_bytes`, and `brain_arena_*` families.
     StorageStats {
         reply_tx: Sender<StorageStatsSnapshot>,
     },
@@ -341,6 +337,21 @@ enum ShardRequest {
     },
 }
 
+struct DispatchWork {
+    req: RequestBody,
+    caller: brain_ops::RequestCaller,
+    query_deadline_at: Option<std::time::Instant>,
+    reply_tx: oneshot::Sender<ShardReply>,
+    metadata: brain_protocol::envelope::RequestEnvelope,
+    clock: brain_telemetry::StageClock,
+    /// The connection-layer `client.request` span. `tracing::Span` is a
+    /// `Send + Sync` handle, so it rides the channel unchanged; the shard
+    /// re-enters it via `.instrument()` so the `brain.encode` span nests
+    /// under it even though span context is thread-local and does not
+    /// follow the Tokio→Glommio hop on its own.
+    parent_span: tracing::Span,
+}
+
 /// Action verbs for the `WorkerControl` shard request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkerAction {
@@ -372,6 +383,17 @@ impl HnswCounts {
             self.tombstone_count as f64 / self.node_count as f64
         }
     }
+}
+
+/// Shard-local telemetry copied into the scraper's recording buffer.
+pub struct TelemetrySnapshot {
+    pub recording: brain_telemetry::RecorderSnapshot,
+    pub spans_sampled: u64,
+    pub spans_dropped: u64,
+    pub receipt_entries: u64,
+    pub receipt_evictions: u64,
+    #[cfg(feature = "telemetry")]
+    pub metadata_io: brain_metadata::counting_backend::IoSnapshot,
 }
 
 /// On-disk storage footprint surfaced by
@@ -600,6 +622,9 @@ impl PublicationCache {
 #[derive(Clone)]
 pub struct ShardSpawnConfig {
     runtime_memory: Option<ShardRuntimeMemory>,
+    boot_nonce: BootNonce,
+    receipt_config: crate::config::ReceiptConfig,
+    telemetry_switches: Arc<brain_telemetry::TelemetrySwitches>,
     channel_capacity: usize,
     /// How many shards this deployment runs in total (`[storage]
     /// shard_count`). A shard only ever reads its own data, so handlers
@@ -1109,6 +1134,21 @@ const SHARD_CHANNEL_CAPACITY: usize = 1024;
 
 impl ShardSpawnConfig {
     #[must_use]
+    pub fn with_telemetry_switches(
+        mut self,
+        switches: Arc<brain_telemetry::TelemetrySwitches>,
+    ) -> Self {
+        self.telemetry_switches = switches;
+        self
+    }
+
+    #[must_use]
+    pub fn with_boot_nonce(mut self, nonce: BootNonce) -> Self {
+        self.boot_nonce = nonce;
+        self
+    }
+
+    #[must_use]
     pub fn with_runtime_memory(
         mut self,
         memory: &crate::machine::BootMemory,
@@ -1128,6 +1168,14 @@ impl ShardSpawnConfig {
     pub fn new(data_dir: impl Into<PathBuf>, dispatcher: Arc<dyn Dispatcher>) -> Self {
         Self {
             runtime_memory: None,
+            boot_nonce: BootNonce::from_clock(),
+            receipt_config: crate::config::ReceiptConfig::default(),
+            telemetry_switches: Arc::new(brain_telemetry::TelemetrySwitches::new(
+                true,
+                false,
+                0,
+                u32::MAX,
+            )),
             channel_capacity: SHARD_CHANNEL_CAPACITY,
             total_shards: 1,
             data_dir: data_dir.into(),
@@ -1200,6 +1248,14 @@ impl ShardSpawnConfig {
 
         Ok(Self {
             runtime_memory: None,
+            boot_nonce: BootNonce::from_clock(),
+            receipt_config: cfg.monitoring.receipts.clone(),
+            telemetry_switches: Arc::new(brain_telemetry::TelemetrySwitches::new(
+                true,
+                false,
+                0,
+                u32::MAX,
+            )),
             channel_capacity: SHARD_CHANNEL_CAPACITY,
             total_shards: cfg.storage.shards(),
             data_dir: cfg.storage.data_dir.clone(),
@@ -1458,6 +1514,9 @@ impl ShardSpawnConfig {
 /// handle's send/recv helpers.
 #[derive(Debug, thiserror::Error)]
 pub enum ShardError {
+    #[error("failed to open shard receipt store: {0}")]
+    ReceiptStore(#[from] brain_metadata::receipt_store::ReceiptStoreError),
+
     #[error("shard has shut down or is unreachable")]
     ShardDisconnected,
 
@@ -2073,6 +2132,31 @@ impl ShardHandle {
     /// Sample this shard's on-disk storage footprint for the admin
     /// `/metrics` exposition. The shard handler stats the WAL
     /// directory and `metadata.redb`, and reads the arena
+    #[cfg(feature = "telemetry")]
+    pub async fn drain_spans(
+        &self,
+        buffer: Vec<brain_telemetry::SpanRecord>,
+    ) -> Result<Vec<brain_telemetry::SpanRecord>, ShardError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send_async(ShardRequest::DrainSpans { buffer, reply_tx })
+            .await
+            .map_err(|_| ShardError::ShardDisconnected)?;
+        reply_rx.await.map_err(|_| ShardError::ShardDisconnected)
+    }
+
+    pub async fn telemetry_snapshot(
+        &self,
+        buffer: brain_telemetry::RecorderSnapshot,
+    ) -> Result<TelemetrySnapshot, ShardError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send_async(ShardRequest::TelemetrySnapshot { buffer, reply_tx })
+            .await
+            .map_err(|_| ShardError::ShardDisconnected)?;
+        reply_rx.await.map_err(|_| ShardError::ShardDisconnected)
+    }
+
     /// capacity / allocator occupancy in-process.
     pub async fn storage_stats(&self) -> Result<StorageStatsSnapshot, ShardError> {
         let (reply_tx, reply_rx) = flume::bounded(1);
@@ -2338,24 +2422,42 @@ impl ShardHandle {
         caller: brain_ops::RequestCaller,
         parent_span: tracing::Span,
     ) -> Result<brain_ops::DispatchOutcome, DispatchError> {
+        self.dispatch_operation(
+            req,
+            caller,
+            parent_span,
+            brain_protocol::envelope::RequestEnvelope::default(),
+            brain_telemetry::StageClock::start(),
+        )
+        .await?
+        .result
+    }
+
+    pub async fn dispatch_operation(
+        &self,
+        req: RequestBody,
+        caller: brain_ops::RequestCaller,
+        parent_span: tracing::Span,
+        metadata: brain_protocol::envelope::RequestEnvelope,
+        clock: brain_telemetry::StageClock,
+    ) -> Result<ShardReply, DispatchError> {
         let query_deadline_at =
             matches!(&req, RequestBody::Recall(_) | RequestBody::QueryExplain(_))
                 .then(|| std::time::Instant::now() + std::time::Duration::from_secs(30));
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send_async(ShardRequest::DispatchOp {
-                req: Box::new(req),
+            .send_async(ShardRequest::DispatchOp(Box::new(DispatchWork {
+                req,
                 caller,
                 query_deadline_at,
                 reply_tx,
                 parent_span,
-            })
+                metadata,
+                clock,
+            })))
             .await
             .map_err(|_| DispatchError::ShardDisconnected)?;
-        reply_rx
-            .await
-            .map_err(|_| DispatchError::ShardDisconnected)?
-            .map_err(DispatchError::Op)
+        reply_rx.await.map_err(|_| DispatchError::ShardDisconnected)
     }
 
     /// Auto-abort every Active txn this shard holds for the given
@@ -2437,6 +2539,12 @@ pub enum AppendWalError {
 /// Caller-facing error for [`ShardHandle::dispatch_op`]. Either the
 /// shard's request channel is closed (lifecycle) or `brain_ops::dispatch`
 /// returned a structured `OpError` (op-time).
+pub struct ShardReply {
+    pub result: Result<brain_ops::DispatchOutcome, DispatchError>,
+    pub receipt: brain_protocol::receipt::Receipt,
+    pub trace_id: Option<[u8; 16]>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DispatchError {
     #[error("shard has shut down or is unreachable")]
@@ -2486,7 +2594,19 @@ impl Drop for ShardJoiner {
 // Per-shard owned state
 // ---------------------------------------------------------------------------
 
+mod operation_receipts;
+mod request_identity;
+pub use request_identity::BootNonce;
+
 struct Shard {
+    recorder: Rc<RefCell<brain_telemetry::Recorder>>,
+    #[cfg(feature = "telemetry")]
+    span_ring: Rc<RefCell<brain_telemetry::SpanRing>>,
+    #[cfg(feature = "telemetry")]
+    metadata_io: Arc<brain_metadata::counting_backend::IoCounters>,
+    telemetry_switches: Arc<brain_telemetry::TelemetrySwitches>,
+    request_ids: request_identity::ShardRequestIds,
+    receipts: Rc<operation_receipts::OperationReceipts>,
     /// `Rc<RefCell<…>>` so the shard's worker adapters — `ShardSnapshotSource`
     /// among them — can hold an
     /// independent handle into the same on-disk arena. The main loop's
@@ -2707,36 +2827,6 @@ fn extraction_backlog(
 }
 
 impl Shard {
-    /// Count the live rows in `MEMORIES_TABLE`. There is exactly one
-    /// arena slot per memory row (occupied + tombstoned until reclaimed),
-    /// so this is the authoritative source for arena occupancy on the
-    /// `/metrics` path. A read failure degrades to 0 so a transient redb
-    /// hiccup never fails the scrape.
-    fn memory_row_count(&self) -> u64 {
-        use brain_metadata::tables::memory::MEMORIES_TABLE;
-        use redb::ReadableTableMetadata;
-
-        // Sums every namespace's store. Each namespace has its own database,
-        // and arena occupancy is a shard-wide figure, so it must stay a sum: a
-        // single handle here under-reports every tenant but one, and the shard
-        // store holds no memory row at all.
-        self.ops
-            .executor
-            .stores
-            .sweep_targets()
-            .into_iter()
-            .map(|store| {
-                let Ok(rtxn) = store.read_txn() else {
-                    return 0;
-                };
-                let Ok(table) = rtxn.open_table(MEMORIES_TABLE) else {
-                    return 0;
-                };
-                table.len().unwrap_or(0)
-            })
-            .sum()
-    }
-
     /// Read the memory's stored vector within the given namespace and space.
     /// Returns `None` when the memory is missing, inactive, in another space,
     /// or has no readable stored vector.
@@ -2981,59 +3071,54 @@ impl Shard {
         }
     }
 
-    /// Sample the shard's on-disk storage footprint for `/metrics`.
-    /// WAL + metadata sizes are stat'd off disk; arena capacity comes
-    /// from the live arena header. Occupancy is the metadata memory-row
-    /// count, not the arena `SlotAllocator`, which the writer bypasses by
-    /// minting slots from the persisted cursor.
-    /// Blocking `fs::metadata` is fine here — this runs on the
-    /// shard's own core at scrape cadence, and a missing/rotated file
-    /// degrades to 0 rather than failing the scrape.
-    fn storage_stats(&self) -> StorageStatsSnapshot {
-        // On-disk size is the sum over every namespace's store.
-        let metadata_size_bytes: u64 = self
-            .ops
-            .executor
-            .stores
-            .sweep_targets()
-            .into_iter()
-            .map(|store| {
-                std::fs::metadata(store.path())
-                    .map(|m| m.len())
-                    .unwrap_or(0)
-            })
-            .sum();
+    /// Sample storage footprint without blocking the shard executor.
+    fn storage_stats(&self) -> impl Future<Output = StorageStatsSnapshot> + 'static {
+        use brain_metadata::tables::memory::MEMORIES_TABLE;
+        use redb::ReadableTableMetadata;
 
-        // The shard root comes from the SHARD-level store deliberately. A
-        // per-namespace database lives under `ns/<id>/`, so taking its parent
-        // would yield that directory rather than the shard root and the wal dir
-        // would be wrong. Same reasoning as the namespace-catalog path lookup in
-        // `brain-ops`'s dispatch.
-        let shard_metadata_path = self.ops.executor.stores.shared().path().to_path_buf();
-        // The shard root is metadata.redb's parent; derive the wal dir
-        // from it so we go through the same layout the writer uses.
-        let wal_dir = shard_metadata_path
-            .parent()
-            .map(|root| brain_storage::ShardPaths::at(root).wal_dir())
-            .unwrap_or_else(|| shard_metadata_path.clone());
-        let (wal_size_bytes, wal_segments) = brain_storage::wal_segment_stats(&wal_dir);
-
+        let stores = self.ops.executor.stores.clone();
         let capacity_slots = self.arena.borrow().capacity_slots();
-        let arena_capacity_bytes = capacity_slots * brain_storage::SLOT_SIZE_BYTES as u64;
-        let arena_slots_used = self.memory_row_count();
-        // The free-list reclamation worker isn't wired yet, so there are
-        // no reclaimed-and-reusable slots to report.
-        let arena_slots_free = 0;
-        let arena_used_bytes = arena_slots_used * brain_storage::SLOT_SIZE_BYTES as u64;
-
-        StorageStatsSnapshot {
-            wal_size_bytes,
-            wal_segments,
-            metadata_size_bytes,
-            arena_capacity_bytes,
-            arena_used_bytes,
-            arena_slots_used,
-            arena_slots_free,
+        let wal_dir = brain_storage::ShardPaths::at(&self.shard_root).wal_dir();
+        let span = tracing::Span::current();
+        async move {
+            glommio::executor()
+                .spawn_blocking(move || {
+                    span.in_scope(|| {
+                        let (wal_size_bytes, wal_segments) =
+                            brain_storage::wal_segment_stats(&wal_dir);
+                        let mut metadata_size_bytes = 0;
+                        let mut arena_slots_used = 0;
+                        for store in stores.sweep_targets() {
+                            match std::fs::metadata(store.path()) {
+                                Ok(metadata) => metadata_size_bytes += metadata.len(),
+                                Err(error) => debug!(%error, "storage size unavailable"),
+                            }
+                            match store
+                                .read_txn()
+                                .map_err(|error| error.to_string())
+                                .and_then(|txn| {
+                                    let table = txn
+                                        .open_table(MEMORIES_TABLE)
+                                        .map_err(|error| error.to_string())?;
+                                    table.len().map_err(|error| error.to_string())
+                                }) {
+                                Ok(rows) => arena_slots_used += rows,
+                                Err(error) => debug!(%error, "storage row count unavailable"),
+                            }
+                        }
+                        let slot_bytes = brain_storage::SLOT_SIZE_BYTES as u64;
+                        StorageStatsSnapshot {
+                            wal_size_bytes,
+                            wal_segments,
+                            metadata_size_bytes,
+                            arena_capacity_bytes: capacity_slots * slot_bytes,
+                            arena_used_bytes: arena_slots_used * slot_bytes,
+                            arena_slots_used,
+                            arena_slots_free: 0,
+                        }
+                    })
+                })
+                .await
         }
     }
 
@@ -4341,6 +4426,14 @@ fn spawn_shard_with_bounds(
     let dir = cfg.data_dir.join(shard_id.to_string());
     brain_storage::ensure_dirs(&dir).map_err(|e| ShardError::dir_create(dir.clone(), e))?;
     let paths = brain_storage::ShardPaths::at(&dir);
+    let receipt_dir = cfg.data_dir.join("receipts");
+    std::fs::create_dir_all(&receipt_dir)
+        .map_err(|error| ShardError::dir_create(receipt_dir.clone(), error))?;
+    let receipt_store = Arc::new(brain_metadata::receipt_store::ReceiptStore::open(
+        &receipt_dir.join(format!("shard-{shard_id}.redb")),
+        cfg.receipt_config.capacity,
+        cfg.receipt_config.ttl_secs,
+    )?);
 
     // ---- 2. UUID (generate or read existing) -------------------------------
     let uuid_path = paths.shard_uuid();
@@ -4370,7 +4463,13 @@ fn spawn_shard_with_bounds(
     // also gives a replayed entity phase the `EntityKeys` handle neither shim
     // could carry.
     let metadata_path = paths.metadata_db();
-    let metadata: SharedMetadataDb = Arc::new(MetadataDb::open(&metadata_path)?);
+    #[cfg(feature = "telemetry")]
+    let metadata_io = Arc::new(brain_metadata::counting_backend::IoCounters::default());
+    #[cfg(feature = "telemetry")]
+    let metadata = MetadataDb::open_counted(&metadata_path, Arc::clone(&metadata_io))?;
+    #[cfg(not(feature = "telemetry"))]
+    let metadata = MetadataDb::open(&metadata_path)?;
+    let metadata: SharedMetadataDb = Arc::new(metadata);
 
     // The durable binding owns the vector space even when the arena is lost.
     // A surviving arena establishes an absent binding with its original model.
@@ -6135,6 +6234,14 @@ fn spawn_shard_with_bounds(
                 scheduler.len(),
             );
             let shard = Shard {
+                #[cfg(feature = "telemetry")]
+                span_ring: Rc::new(RefCell::new(brain_telemetry::SpanRing::with_capacity(1024))),
+                #[cfg(feature = "telemetry")]
+                metadata_io,
+                telemetry_switches: cfg.telemetry_switches,
+                receipts: Rc::new(operation_receipts::OperationReceipts::new(receipt_store)),
+                recorder: Rc::new(RefCell::new(brain_telemetry::Recorder::with_capacity(0))),
+                request_ids: request_identity::ShardRequestIds::new(cfg.boot_nonce, shard_id),
                 arena: arena_cell,
                 allocator,
                 wal: wal_cell,
@@ -6347,6 +6454,7 @@ async fn shard_main_loop(
         .capacity()
         .expect("dispatch permit channel is bounded");
     let worker_status = worker_status::WorkerStatus::new();
+    let receipt_flush = shard.receipts.start_flush();
     debug!(max_in_flight, "shard executor entering main loop");
     while let Ok(req) = rx.recv_async().await {
         match req {
@@ -6462,14 +6570,60 @@ async fn shard_main_loop(
                     debug!("HnswSnapshot reply dropped (caller gone)");
                 }
             }
+            #[cfg(feature = "telemetry")]
+            ShardRequest::DrainSpans {
+                mut buffer,
+                reply_tx,
+            } => {
+                shard.span_ring.borrow_mut().drain_into(&mut buffer);
+                if reply_tx.send(buffer).is_err() {
+                    debug!("DrainSpans reply dropped (caller gone)");
+                }
+            }
+            ShardRequest::TelemetrySnapshot {
+                mut buffer,
+                reply_tx,
+            } => {
+                shard.recorder.borrow().snapshot_into(&mut buffer);
+                #[cfg(feature = "telemetry")]
+                let (spans_sampled, spans_dropped) = {
+                    let spans = shard.span_ring.borrow();
+                    (spans.sampled(), spans.dropped())
+                };
+                #[cfg(not(feature = "telemetry"))]
+                let (spans_sampled, spans_dropped) = (0, 0);
+                let snapshot = TelemetrySnapshot {
+                    recording: buffer,
+                    spans_sampled,
+                    spans_dropped,
+                    receipt_entries: shard.receipts.entries(),
+                    receipt_evictions: shard.receipts.evictions(),
+                    #[cfg(feature = "telemetry")]
+                    metadata_io: shard.metadata_io.snapshot(),
+                };
+                if reply_tx.send(snapshot).is_err() {
+                    debug!("TelemetrySnapshot reply dropped (caller gone)");
+                }
+            }
             ShardRequest::StorageStats { reply_tx } => {
                 if reply_tx.is_disconnected() {
                     continue;
                 }
-                let stats = shard.storage_stats();
-                if reply_tx.send_async(stats).await.is_err() {
-                    debug!("StorageStats reply dropped (caller gone)");
-                }
+                let sample = shard.storage_stats();
+                let span = tracing::Span::current();
+                admit_and_spawn(permit_rx.clone(), permit_tx.clone(), move || {
+                    async move {
+                        if reply_tx.is_disconnected() {
+                            return;
+                        }
+                        let stats = sample.await;
+                        if reply_tx.send_async(stats).await.is_err() {
+                            debug!("StorageStats reply dropped (caller gone)");
+                        }
+                    }
+                    .instrument(span)
+                })
+                .await;
             }
             ShardRequest::SpaceRegistrySample { reply_tx } => {
                 if reply_tx.is_disconnected() {
@@ -6670,13 +6824,16 @@ async fn shard_main_loop(
                     debug!("AuditQuery reply dropped (caller gone)");
                 }
             }
-            ShardRequest::DispatchOp {
-                req,
-                caller,
-                query_deadline_at,
-                reply_tx,
-                parent_span,
-            } => {
+            ShardRequest::DispatchOp(work) => {
+                let DispatchWork {
+                    req,
+                    caller,
+                    query_deadline_at,
+                    reply_tx,
+                    parent_span,
+                    metadata,
+                    clock,
+                } = *work;
                 // The shard is single-threaded but dispatches concurrently:
                 // each !Send request is detached onto this executor with
                 // `spawn_local`, never `spawn`. The permit bound is derived
@@ -6701,11 +6858,46 @@ async fn shard_main_loop(
                 // other cheap requests. In-order service of a saturated shard
                 // is preferable to a second scheduling lane with unreasoned
                 // starvation behavior.
-                let cancellable = is_cancellable_read(&req);
+                use brain_protocol::receipt::Stage;
+                let recorder = Rc::clone(&shard.recorder);
+                let switches = Arc::clone(&shard.telemetry_switches);
+                #[cfg(feature = "telemetry")]
+                let span_ring = Rc::clone(&shard.span_ring);
+                let receipts = Rc::clone(&shard.receipts);
+                let read_only = req.is_read_only();
+                let id = shard.request_ids.next();
+                let opcode = req.opcode();
+                #[cfg(feature = "telemetry")]
+                let parent = metadata
+                    .trace_context
+                    .as_ref()
+                    .and_then(|trace| trace.parent());
+                #[cfg(feature = "telemetry")]
+                let trace_id = switches.tracing_enabled().then(|| {
+                    parent.map_or_else(|| id.0.to_be_bytes(), |(trace_id, _, _)| trace_id)
+                });
+                #[cfg(not(feature = "telemetry"))]
+                let trace_id = None;
+                let operation_key = metadata.idempotency_key.unwrap_or_else(|| {
+                    caller
+                        .operation_key()
+                        .unwrap_or_else(|_| id.0.to_be_bytes())
+                });
+                let caller = caller.with_operation_key(operation_key);
+                let space = caller.space_id;
+                clock.mark(Stage::Queue);
+                let cancellable = metadata.idempotency_key.is_none() && is_cancellable_read(&req);
                 admit_and_spawn(permit_rx.clone(), permit_tx.clone(), move || {
                     dispatch_reply(reply_tx, cancellable, "DispatchOp", async move {
                         use brain_ops::NativeRoute;
-                        let route = NativeRoute::for_caller(*req, &caller)?;
+                        clock.mark(Stage::Admit);
+                        let mut receipt_scope = None;
+                        let mut flight = None;
+                        let mut original = None;
+                        let result = async {
+                        let route = NativeRoute::for_caller(req, &caller);
+                        clock.mark(Stage::Route);
+                        let route = route?;
                         // A refused route, transactional or not, answers
                         // before any transaction or space is read.
                         match &route {
@@ -6721,6 +6913,46 @@ async fn shard_main_loop(
                             NativeRoute::Transaction(_)
                             | NativeRoute::Owner(_)
                             | NativeRoute::Catalog(_) => {}
+                        }
+                        if metadata.idempotency_key.is_some() || opcode == brain_protocol::Opcode::ReceiptLookupReq {
+                            let operations = space_operations.clone();
+                            let resolving = caller.clone();
+                            let create = match &route {
+                                NativeRoute::Owner(brain_ops::OwnerRequest::SpaceCreate(request)) => Some(request.clone()),
+                                _ => None,
+                            };
+                            let span = tracing::Span::current();
+                            let namespace = glommio::executor().spawn_blocking(move || {
+                                span.in_scope(|| operations.receipt_namespace(&resolving, create))
+                            }).await?;
+                            let scope = operation_receipts::ReceiptScope {
+                                namespace,
+                                space: *space.0.as_bytes(),
+                            };
+                            receipt_scope = Some(scope);
+                            if let Some(key) = metadata.idempotency_key {
+                                use operation_receipts::Admission;
+                                match receipts.admit(scope, key, id).await? {
+                                    Admission::New(reservation) => flight = Some(reservation),
+                                    Admission::Existing(receipt) if !read_only => {
+                                        let supports_replay = matches!(route,
+                                            NativeRoute::Owner(brain_ops::OwnerRequest::Encode(_)
+                                                | brain_ops::OwnerRequest::Edit(_)
+                                                | brain_ops::OwnerRequest::MemoryFeedback(_)
+                                                | brain_ops::OwnerRequest::Schema(_)));
+                                        let can_replay = supports_replay && receipt.op == opcode.as_u16()
+                                            && receipt.outcome == brain_protocol::receipt::ReceiptOutcome::Ok;
+                                        original = Some(receipt);
+                                        if !can_replay {
+                                            return Err(OpError::Conflict("idempotency key already completed".into()));
+                                        }
+                                    }
+                                    Admission::InFlight => {
+                                        return Err(OpError::Conflict("idempotency key in flight".into()));
+                                    }
+                                    Admission::Existing(_) => {}
+                                }
+                            }
                         }
                         let authorized_ops = if let Some((txn_id, purpose)) = native_transaction_reader(&route) {
                             let (authority, reader) = space_operations
@@ -6814,6 +7046,20 @@ async fn shard_main_loop(
                                 // A space is deleted by retiring its exact
                                 // generation; a caller without an exact space is
                                 // refused.
+                                brain_ops::OwnerRequest::SpaceState(_) => space_operations
+                                    .space_state(caller)
+                                    .await
+                                    .map(|response| brain_ops::DispatchOutcome::single(
+                                        brain_protocol::envelope::response::ResponseBody::SpaceState(response),
+                                    )),
+                                brain_ops::OwnerRequest::ReceiptLookup(request) => {
+                                    let scope = receipt_scope.expect("receipt lookup resolves its scope");
+                                    receipts.lookup(scope, request.by).await.map(|response|
+                                        brain_ops::DispatchOutcome::single(
+                                            brain_protocol::envelope::response::ResponseBody::ReceiptLookup(response),
+                                        )
+                                    )
+                                }
                                 brain_ops::OwnerRequest::SpaceDelete(request) => space_operations
                                     .delete_space(caller, request)
                                     .await
@@ -6903,6 +7149,47 @@ async fn shard_main_loop(
                                     )),
                             },
                         }
+                        }.await;
+                        if result.is_ok() && !matches!(opcode, brain_protocol::Opcode::EncodeReq | brain_protocol::Opcode::RecallReq) {
+                            clock.mark(Stage::Execute);
+                        }
+                        clock.mark(Stage::Respond);
+                        let (stages_us, total_us) = clock.finish();
+                        let outcome = crate::network::receipt_outcome(&result);
+                        let mut receipt = brain_protocol::receipt::Receipt::new(opcode.as_u16(), id, outcome);
+                        if space != brain_core::SpaceId::NIL {
+                            receipt.space = Some(*space.0.as_bytes());
+                        }
+                        receipt.namespace = receipt_scope.map(|scope| scope.namespace);
+                        receipt.stages_us = stages_us;
+                        receipt.total_us = total_us;
+                        if switches.counters_enabled() {
+                            recorder.borrow_mut().fold(&receipt);
+                        }
+                        #[cfg(feature = "telemetry")]
+                        if let Some(trace_id) = trace_id {
+                            let refused = matches!(outcome, brain_protocol::receipt::ReceiptOutcome::Refused { .. });
+                            if switches.sampler().keeps(id, parent.is_some_and(|(_, _, sampled)| sampled), refused, total_us) {
+                                let unix_now = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+                                    Ok(elapsed) => u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+                                    Err(error) => {
+                                        debug!(%error, "trace timestamp unavailable");
+                                        0
+                                    }
+                                };
+                                span_ring.borrow_mut().push(brain_telemetry::SpanRecord::from_receipt(
+                                    &receipt,
+                                    trace_id,
+                                    parent.map(|(_, span, _)| span),
+                                    unix_now,
+                                ));
+                            }
+                        }
+                        if let Some(reservation) = flight {
+                            reservation.complete(receipt.clone());
+                        }
+                        let receipt = original.map_or(receipt, |receipt| receipt.into_replayed());
+                        ShardReply { result: result.map_err(DispatchError::Op), receipt, trace_id }
                     })
                     .instrument(parent_span)
                 })
@@ -6960,6 +7247,8 @@ async fn shard_main_loop(
     for _ in 0..max_in_flight {
         let _ = permit_rx.recv_async().await;
     }
+    receipt_flush.cancel().await;
+    shard.receipts.flush().await;
     shard.space_operations.clone().close().await;
 
     // Clean shutdown: drain worker scheduler and classifier → final snapshot → WAL
@@ -8279,7 +8568,6 @@ mod tests {
             .dispatch_op(
                 RequestBody::SpaceCreate(SpaceCreateRequest {
                     metadata: None,
-                    request_id: [47; 16],
                     act_as: None,
                 }),
                 new_caller,
@@ -8325,7 +8613,6 @@ mod tests {
                 RequestBody::Encode(EncodeRequest {
                     text: text.into(),
                     session_id: 1,
-                    request_id: *uuid::Uuid::now_v7().as_bytes(),
                     txn_id: None,
                     occurred_at_unix_nanos: None,
                     act_as: None,
@@ -8360,7 +8647,6 @@ mod tests {
                     resolution_context: String::new(),
                     entity_type_hint: 0,
                     allow_create: true,
-                    request_id: [4; 16],
                     act_as: None,
                 }),
                 caller.clone(),
@@ -8384,7 +8670,6 @@ mod tests {
                     resolution_context: String::new(),
                     entity_type_hint: 0,
                     allow_create: false,
-                    request_id: [4; 16],
                     act_as: None,
                 }),
                 caller.clone(),
@@ -8421,16 +8706,12 @@ mod tests {
         );
         let cfg = stub_spawn_config(dir.path()).with_generation_custody(Some(keys));
         let (handle, joiner) = spawn_shard(0, cfg).expect("spawn shard");
-        let delete = |request: u8| {
-            RequestBody::SpaceDelete(brain_protocol::SpaceDeleteRequest {
-                request_id: [request; 16],
-                act_as: None,
-            })
-        };
+        let delete =
+            || RequestBody::SpaceDelete(brain_protocol::SpaceDeleteRequest { act_as: None });
 
         let unscoped = handle
             .dispatch_op(
-                delete(1),
+                delete(),
                 brain_ops::RequestCaller::for_tests(),
                 tracing::Span::none(),
             )
@@ -8441,7 +8722,11 @@ mod tests {
         );
         for (request, existed) in [(2, true), (3, false)] {
             let deleted = handle
-                .dispatch_op(delete(request), caller.clone(), tracing::Span::none())
+                .dispatch_op(
+                    delete(),
+                    caller.clone().with_operation_key([request; 16]),
+                    tracing::Span::none(),
+                )
                 .await;
             assert!(
                 matches!(

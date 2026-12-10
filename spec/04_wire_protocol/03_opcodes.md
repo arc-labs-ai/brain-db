@@ -181,6 +181,18 @@ the op** while derivation resolves credentials at the namespace: a space-scoped
 key would never be used, and accepting one would leave a tenant with a
 credential that silently does nothing.
 
+### 1.6d Space state and receipt lookup
+
+| Opcode | Name | Direction | Purpose |
+|---|---|---|---|
+| 0x007D | `SPACE_STATE_REQ` | C → S | Read statistics for the effective space |
+| 0x00FD | `SPACE_STATE_RESP` | S → C | Exact-or-unknown counts and logical bytes, with stats epoch |
+| 0x007E | `RECEIPT_LOOKUP_REQ` | C → S | Look up an operation receipt within the effective space |
+| 0x00FE | `RECEIPT_LOOKUP_RESP` | S → C | Found with original receipt, in flight, or not found |
+
+Both requests require RECALL (`REGISTRY_LIST`) permission. Their body
+maps and response envelopes are defined in [the wire format](02_wire_format.md#9-operation-metadata).
+
 ### 1.7 Errors
 
 | Opcode | Name | Direction | Purpose |
@@ -313,8 +325,8 @@ The substrate `RECALL` opcode (`0x0021`) is the primary vector recall. The pipel
 | Opcode | Name | Body | Response |
 |---|---|---|---|
 | 0x0170 | `ADMIN_LIST_MERGE_PROPOSALS` | limit | the caller's Pending entity-merge proposals |
-| 0x0171 | `ADMIN_APPROVE_MERGE` | proposal_id, request_id | proposal_id, merge audit_id |
-| 0x0172 | `ADMIN_REJECT_MERGE` | proposal_id, request_id | proposal_id |
+| 0x0171 | `ADMIN_APPROVE_MERGE` | proposal_id | proposal_id, merge audit_id |
+| 0x0172 | `ADMIN_REJECT_MERGE` | proposal_id | proposal_id |
 | 0x0178 | `ADMIN_LIST_PENDING_CONTRADICTIONS` | limit | list of open Fact-vs-Fact contradictions |
 
 Responses live at `0x01F0–0x01FF`: `0x01F0`, `0x01F1`, `0x01F2` and `0x01F8` respectively.
@@ -364,8 +376,8 @@ Within the substrate namespace (`0x00xx`), the following low-byte ranges are res
 - 0x70–0x75 / 0xF0–0xF5 — **allocated** to the space & session registry (§1.6a).
 - 0x76–0x79 / 0xF6–0xF9 — **allocated** to the tenant LLM provider credential ops (§1.6b).
 - 0x7A–0x7C / 0xFA–0xFC — **allocated** to the tenant embedding credential ops (§1.6c).
-- 0x7D–0x7F (server-bound, `0x007D–0x007F`) — reserved for future C → S substrate operations.
-- 0xFD–0xFE (client-bound, `0x00FD–0x00FE`) — reserved for future S → C substrate operations.
+- 0x7D–0x7E / 0xFD–0xFE — **allocated** to space state and receipt lookup (§1.6d).
+- `0x007F` — reserved for a future C → S substrate operation.
 
 Within the typed-graph namespace (`0x01xx`):
 
@@ -415,7 +427,7 @@ The single frame in each direction carries the entire request/response. The stre
 
 ```
 client: REQ (stream_id=N, EOS)
-server: RESP (stream_id=N, no EOS) [first results]
+server: RESP (stream_id=N, no EOS) [response envelope and first results]
 server: RESP (stream_id=N, no EOS) [more results]
 ...
 server: RESP (stream_id=N, EOS)    [final batch or empty terminator]
@@ -427,7 +439,7 @@ The server emits intermediate frames as results become available; the EOS frame 
 
 ```
 client: SUBSCRIBE_REQ (stream_id=N, EOS)
-server: SUBSCRIBE_EVENT (stream_id=N) [ongoing]
+server: SUBSCRIBE_EVENT (stream_id=N) [response envelope and subscription open]
 server: SUBSCRIBE_EVENT (stream_id=N) [as events occur]
 ...
 
@@ -464,19 +476,19 @@ Each operation in a transaction is its own stream. The transaction lifecycle has
 [connection established, AUTH_OK received]
 
 C → S: ENCODE_REQ(stream_id=1, EOS)
-       payload: {text: "Hello world", session_id: 0, request_id: <uuid>}
+       payload: cbor({idempotency_key: <16 bytes>}) + cbor({text: "Hello world", session_id: 0})
 S → C: ENCODE_RESP(stream_id=1, EOS)
-       payload: {memory_id: <id>, status: ok}
+       payload: cbor(ResponseEnvelope) + cbor({memory_id: <id>, status: ok})
 ```
 
 ### 7.2 RECALL flow
 
 ```
 C → S: RECALL_REQ(stream_id=3, EOS)
-       payload: {cue_text: "what about budgets", max_results: 0, ...}
+       payload: cbor({}) + cbor({cue_text: "what about budgets", max_results: 0, ...})
 
 S → C: RECALL_RESP(stream_id=3, EOS)
-       payload: {answer_kind: Many, memories: [r1..r5], is_final: true, ...}
+       payload: cbor(ResponseEnvelope) + cbor({answer_kind: Many, memories: [r1..r5], is_final: true, ...})
 ```
 
 One request frame, one response frame. The membership band that decides `answer_kind` has to see the whole filtered candidate pool before it can say whether the answer is `Single`, `Many` or `None`, so there is no partial result to emit early. A client that wants incremental frames wants `PLAN` or `REASON`.
@@ -496,7 +508,7 @@ The client measures RTT from the timestamp difference.
 
 Adding new opcodes is a wire-protocol-version bump (see §"Versioning" below). The protocol's design accommodates additions:
 
-- Reserved ranges in both namespaces (substrate 0x7D–0x7F / 0xFD–0xFE; typed-graph 0x0100–0x011F / 0x0180–0x018F) leave room. `0x70`–`0x7C` and `0xF0`–`0xFC` are allocated (§1.6a, §1.6b, §1.6c), not reserved.
+- Reserved ranges in both namespaces (substrate 0x007F; typed-graph 0x0100–0x011F / 0x0180–0x018F) leave room. `0x70`–`0x7E` and `0xF0`–`0xFE` are allocated (§1.6a–§1.6d), not reserved.
 - Existing opcodes are stable; their semantics don't change within a version.
 - Negotiation at handshake gives both sides a chance to know what the other supports.
 

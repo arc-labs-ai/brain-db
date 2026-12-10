@@ -6,7 +6,6 @@
 //! CREATE and DELETE echo the human-readable effective space as `space`;
 //! LIST carries one `SpaceView` per space, each with its own `space` string.
 
-use crate::envelope::request::WireUuid;
 use crate::ops::memory::ActAs;
 
 /// One space row in a [`SpaceListResponse`].
@@ -34,8 +33,6 @@ pub struct SpaceCreateRequest {
     /// provision.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub metadata: Option<Vec<u8>>,
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,
 }
@@ -84,8 +81,6 @@ pub struct SpaceListResponse {
 /// every row under `(namespace, space)`. Hard/immediate.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SpaceDeleteRequest {
-    #[serde(with = "serde_bytes")]
-    pub request_id: WireUuid,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,
 }

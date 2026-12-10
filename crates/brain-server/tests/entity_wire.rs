@@ -119,13 +119,13 @@ async fn round_trip(
     req: RequestBody,
 ) -> (u16, ResponseBody) {
     let opcode = req.opcode().as_u16();
-    let payload = req.encode();
+    let payload = support_harness::operation_payload(&req, None);
     send_frame(client, Frame::new(opcode, FLAG_EOS, stream_id, payload)).await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode resp");
     (resp_opcode, body)
@@ -163,7 +163,6 @@ async fn start_in_space() -> (Server, TcpStream) {
         99,
         RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
-            request_id: rid(),
             act_as: None,
         }),
     )
@@ -183,7 +182,6 @@ fn create_request(name: &str, attributes_blob: &[u8]) -> RequestBody {
         aliases: vec![],
         attributes_blob: attributes_blob.to_vec(),
         session_id: 0,
-        request_id: rid(),
         act_as: None,
     })
 }
@@ -235,7 +233,6 @@ fn update(entity_id: [u8; 16], canonical_name: &str, attributes_blob: &[u8]) -> 
         canonical_name: canonical_name.into(),
         aliases: vec![],
         attributes_blob: attributes_blob.to_vec(),
-        request_id: rid(),
         act_as: None,
     })
 }
@@ -245,7 +242,6 @@ fn rename(entity_id: [u8; 16], new_canonical_name: &str) -> RequestBody {
         entity_id,
         new_canonical_name: new_canonical_name.into(),
         move_to_alias: true,
-        request_id: rid(),
         act_as: None,
     })
 }
@@ -381,7 +377,6 @@ async fn entity_create_unknown_type_returns_error() {
             aliases: vec![],
             attributes_blob: Vec::new(),
             session_id: 0,
-            request_id: rid(),
             act_as: None,
         }),
     )

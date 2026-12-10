@@ -48,6 +48,10 @@ use brain_server::network::connection;
 use brain_server::network::routing;
 use brain_server::shard;
 
+use brain_server::config;
+
+mod support_harness;
+
 use connection::{ConnectionLimits, ConnectionListener, ShutdownSignal, ShutdownTrigger, Topology};
 use routing::RoutingTable;
 use shard::ShardHandle;
@@ -85,6 +89,8 @@ fn empty_topology() -> Topology {
         store
     };
     Topology {
+        boot_nonce: brain_server::shard::BootNonce::from_clock(),
+        connection_sequence: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
         shards: Arc::new(Vec::<ShardHandle>::new()),
         routing: Arc::new(arc_swap::ArcSwap::from_pointee(
             RoutingTable::new(1, std::collections::HashMap::new()).expect("routing table"),
@@ -800,16 +806,16 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
         15,
         RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: None,
         }),
     )
     .await;
     let frame = cancellation_reply(&mut client, 15, Opcode::SpaceCreateResp).await;
-    let ResponseBody::SpaceCreate(space) =
-        ResponseBody::decode(Opcode::SpaceCreateResp, &frame.payload)
-            .expect("decode space creation")
-    else {
+    let ResponseBody::SpaceCreate(space) = ResponseBody::decode(
+        Opcode::SpaceCreateResp,
+        support_harness::operation_response(&frame.payload),
+    )
+    .expect("decode space creation") else {
         panic!("expected space creation response");
     };
     assert!(space.created, "authenticated space was created");
@@ -823,7 +829,6 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
         RequestBody::Encode(EncodeRequest {
             text: WRITE_TEXT.into(),
             session_id: 0,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: None,
@@ -853,9 +858,11 @@ async fn cancel_stream_aborts_reads_preserves_writes_and_acks_idle_streams() {
     );
     dispatcher.write.release.add_permits(1);
     let frame = cancellation_reply(&mut client, 1, Opcode::EncodeResp).await;
-    let ResponseBody::Encode(write) =
-        ResponseBody::decode(Opcode::EncodeResp, &frame.payload).expect("decode write response")
-    else {
+    let ResponseBody::Encode(write) = ResponseBody::decode(
+        Opcode::EncodeResp,
+        support_harness::operation_response(&frame.payload),
+    )
+    .expect("decode write response") else {
         panic!("expected write response");
     };
     assert!(write.lsn > 0);
@@ -979,7 +986,6 @@ async fn send_gated_recall(client: &mut TcpStream, stream_id: u32) {
             include_edges: false,
             include_graph: false,
             include_text: false,
-            request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
             txn_id: None,
             act_as: None,
             want: None,
@@ -995,7 +1001,11 @@ async fn send_request(client: &mut TcpStream, stream_id: u32, request: RequestBo
         request.opcode().as_u16(),
         FLAG_EOS,
         stream_id,
-        request.encode(),
+        if brain_protocol::envelope::carries_envelope(request.opcode()) {
+            support_harness::operation_payload(&request, None)
+        } else {
+            request.encode()
+        },
     );
     client
         .write_all(&frame.encode())
@@ -1022,8 +1032,11 @@ async fn cancellation_reply(client: &mut TcpStream, stream_id: u32, opcode: Opco
         .expect("read reply");
     assert_eq!(frame.header.stream_id_u32(), stream_id);
     if opcode != Opcode::Error && frame.header.opcode_u16() == Opcode::Error.as_u16() {
-        let error =
-            ResponseBody::decode(Opcode::Error, &frame.payload).expect("decode unexpected error");
+        let error = ResponseBody::decode(
+            Opcode::Error,
+            support_harness::operation_response(&frame.payload),
+        )
+        .expect("decode unexpected error");
         panic!("expected {opcode:?} on stream {stream_id}, received {error:?}");
     }
     assert_eq!(frame.header.opcode_u16(), opcode.as_u16());
@@ -1031,9 +1044,11 @@ async fn cancellation_reply(client: &mut TcpStream, stream_id: u32, opcode: Opco
 }
 
 fn assert_wire_error(frame: &Frame, expected: u16) {
-    let ResponseBody::Error(error) =
-        ResponseBody::decode(Opcode::Error, &frame.payload).expect("decode error")
-    else {
+    let ResponseBody::Error(error) = ResponseBody::decode(
+        Opcode::Error,
+        support_harness::operation_response(&frame.payload),
+    )
+    .expect("decode error") else {
         panic!("expected error response");
     };
     assert_eq!(error.code, expected);

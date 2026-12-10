@@ -1,8 +1,8 @@
 //! CBOR encode/decode helpers for request and response bodies.
 //!
-//! The wire payload is split into two sections: a self-describing CBOR
-//! map carrying the structured fields, followed by an optional trailing
-//! raw little-endian `f32` section carrying embedding vectors. Vectors
+//! An operation payload starts with a CBOR metadata map followed by the
+//! structured body's CBOR and, for direct vector encode, a trailing raw
+//! little-endian `f32` section. Vectors
 //! never enter the CBOR — keeping per-float tagging out of the encoding
 //! and the bytes contiguous for bulk copy. CBOR is RFC 8949; any
 //! language reads a payload with a stock decoder, which is what lets
@@ -22,9 +22,14 @@ use crate::error::ProtocolError;
 /// unreachable error path is unwrapped with a descriptive message.
 pub fn to_cbor_bytes<T: Serialize>(value: &T) -> Vec<u8> {
     let mut buf = Vec::new();
-    ciborium::into_writer(value, &mut buf)
-        .expect("invariant: CBOR encode of an owned value is infallible");
+    write_cbor(value, &mut buf);
     buf
+}
+
+/// Append one CBOR value to an existing payload buffer.
+pub fn write_cbor<T: Serialize>(value: &T, buffer: &mut Vec<u8>) {
+    ciborium::into_writer(value, buffer)
+        .expect("invariant: CBOR encode of an owned value is infallible");
 }
 
 /// Decode a CBOR `T` from `bytes`, requiring that the whole buffer is
@@ -55,12 +60,11 @@ pub fn from_cbor_prefix<T: DeserializeOwned>(bytes: &[u8]) -> Result<(T, usize),
 
 /// Pack an `f32` slice into a contiguous little-endian byte vector for
 /// the trailing raw-vector section.
-pub fn f32_slice_to_le_bytes(v: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(v.len() * 4);
-    for f in v {
-        out.extend_from_slice(&f.to_le_bytes());
+pub fn append_f32_le(values: &[f32], buffer: &mut Vec<u8>) {
+    buffer.reserve(std::mem::size_of_val(values));
+    for value in values {
+        buffer.extend_from_slice(&value.to_le_bytes());
     }
-    out
 }
 
 /// Read a little-endian `f32` vector out of the trailing raw section.
@@ -213,6 +217,58 @@ pub mod opt_byte_array16 {
     }
 }
 
+/// A 16-byte wire id, accepting a CBOR byte string only.
+pub mod byte_array16 {
+    use serde::de::{Deserializer, Visitor};
+    use serde::Serializer;
+
+    pub fn serialize<S: Serializer>(id: &[u8; 16], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(id)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 16], D::Error> {
+        struct IdVisitor;
+
+        impl Visitor<'_> for IdVisitor {
+            type Value = [u8; 16];
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a 16-byte CBOR byte string")
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+                bytes
+                    .try_into()
+                    .map_err(|_| E::invalid_length(bytes.len(), &self))
+            }
+        }
+
+        deserializer.deserialize_bytes(IdVisitor)
+    }
+}
+
+/// An optional id whose key is omitted when absent.
+pub mod opt_strict_byte_array16 {
+    use serde::{Deserializer, Serializer};
+
+    #[allow(clippy::ref_option)] // Serde passes a reference to the field.
+    pub fn serialize<S: Serializer>(
+        id: &Option<[u8; 16]>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match id {
+            Some(id) => super::byte_array16::serialize(id, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<[u8; 16]>, D::Error> {
+        super::byte_array16::deserialize(deserializer).map(Some)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,7 +310,7 @@ mod tests {
         let vec = vec![1.0f32, -2.5, 3.25];
         let mut payload = to_cbor_bytes(&s);
         let cbor_len = payload.len();
-        payload.extend_from_slice(&f32_slice_to_le_bytes(&vec));
+        append_f32_le(&vec, &mut payload);
 
         let (back, consumed): (Sample, usize) = from_cbor_prefix(&payload).expect("prefix");
         assert_eq!(back, s);

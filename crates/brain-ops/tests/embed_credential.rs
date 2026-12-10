@@ -337,7 +337,6 @@ fn put_body(provider: &str, api_key: &str) -> RequestBody {
     RequestBody::EmbedCredentialPut(EmbedCredentialPutRequest {
         provider: provider.into(),
         api_key: api_key.into(),
-        request_id: [1u8; 16],
         act_as: None,
     })
 }
@@ -347,10 +346,7 @@ fn get_body() -> RequestBody {
 }
 
 fn delete_body() -> RequestBody {
-    RequestBody::EmbedCredentialDelete(EmbedCredentialDeleteRequest {
-        request_id: [2u8; 16],
-        act_as: None,
-    })
+    RequestBody::EmbedCredentialDelete(EmbedCredentialDeleteRequest { act_as: None })
 }
 
 async fn send(
@@ -650,7 +646,6 @@ fn a_chat_key_and_an_embedding_key_coexist_through_dispatch() {
                 base_url: "https://api.anthropic.com/v1".into(),
                 model: "claude-haiku-4-5".into(),
                 api_key: "sk-chat-not-a-real-key".into(),
-                request_id: [3u8; 16],
                 act_as: None,
             }),
         )
@@ -719,7 +714,6 @@ fn revoking_the_embedding_key_leaves_the_chat_key_standing() {
                 base_url: "https://api.openai.com/v1".into(),
                 model: "gpt-4.1-mini".into(),
                 api_key: "sk-chat-not-a-real-key".into(),
-                request_id: [4u8; 16],
                 act_as: None,
             }),
         )
@@ -1016,18 +1010,21 @@ async fn encode_in_space(
     let request = brain_protocol::EncodeRequest {
         text: text.into(),
         session_id: 42,
-        request_id,
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
         wait: brain_protocol::WaitMode::Ack,
         allow_duplicates: false,
     };
-    ValidatedNativeEncode::new(request, &caller, &ctx.planner_ctx)?
-        .select(ctx, fixture.namespace(), fixture.read(space).identity())
-        .await?
-        .embed()
-        .await
+    ValidatedNativeEncode::new(
+        request,
+        &caller.with_operation_key(request_id),
+        &ctx.planner_ctx,
+    )?
+    .select(ctx, fixture.namespace(), fixture.read(space).identity())
+    .await?
+    .embed()
+    .await
 }
 
 fn published_operator() -> (PublishedSpace, Arc<AtomicUsize>) {
@@ -1147,7 +1144,6 @@ fn recall_body(cue: &str) -> brain_protocol::RecallRequest {
         include_edges: false,
         include_graph: false,
         include_text: false,
-        request_id: None,
         txn_id: None,
         trace: false,
         act_as: None,

@@ -209,11 +209,10 @@ impl Seeder<'_> {
         request: SessionDeleteRequest,
     ) -> (Result<SessionDeleteResponse, OpError>, Vec<Vec<MemoryId>>) {
         let hard = request.hard;
-        let mut delete = glommio::spawn_local(
-            self.owner
-                .clone()
-                .delete_session(full_caller(identity), request),
-        );
+        let mut delete = glommio::spawn_local(self.owner.clone().delete_session(
+            full_caller(identity).with_operation_key(*uuid::Uuid::now_v7().as_bytes()),
+            request,
+        ));
         let mut records = Vec::new();
         loop {
             let next =
@@ -316,7 +315,6 @@ fn request(session: SessionId, hard: bool) -> SessionDeleteRequest {
     SessionDeleteRequest {
         session_id: session.raw(),
         hard,
-        request_id: [0x5D; 16],
         act_as: None,
     }
 }

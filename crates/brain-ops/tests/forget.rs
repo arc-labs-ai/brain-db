@@ -101,13 +101,15 @@ impl Fixture {
             .with_session_id([99; 16])
     }
 
-    fn preview(&self, request: ForgetRequest) -> (ForgetResponse, bool) {
-        let (body, member) =
-            NativeSingleOperation::prepare(&self.caller(), RequestBody::Forget(request))
-                .unwrap()
-                .preview(self.published.read(self.space), 3)
-                .unwrap()
-                .into_parts();
+    fn preview(&self, request: ([u8; 16], ForgetRequest)) -> (ForgetResponse, bool) {
+        let (body, member) = NativeSingleOperation::prepare(
+            &self.caller().with_operation_key(request.0),
+            RequestBody::Forget(request.1),
+        )
+        .unwrap()
+        .preview(self.published.read(self.space), 3)
+        .unwrap()
+        .into_parts();
         (forget_response(body), member.is_some())
     }
 
@@ -147,10 +149,18 @@ impl Fixture {
         (store, authority, ctx)
     }
 
-    async fn buffer(&self, ctx: &OpsContext, request: ForgetRequest) -> ForgetResponse {
-        let outcome = dispatch(RequestBody::Forget(request), self.caller(), ctx)
-            .await
-            .unwrap();
+    async fn buffer(
+        &self,
+        ctx: &OpsContext,
+        (key, request): ([u8; 16], ForgetRequest),
+    ) -> ForgetResponse {
+        let outcome = dispatch(
+            RequestBody::Forget(request),
+            self.caller().with_operation_key(key),
+            ctx,
+        )
+        .await
+        .unwrap();
         forget_response(single_body(outcome))
     }
 
@@ -194,14 +204,21 @@ fn forget_response(body: ResponseBody) -> ForgetResponse {
     response
 }
 
-fn request(id: MemoryId, tag: u8, mode: ForgetMode, txn_id: Option<[u8; 16]>) -> ForgetRequest {
-    ForgetRequest {
-        memory_id: id.raw(),
-        mode,
-        request_id: [tag; 16],
-        txn_id,
-        act_as: None,
-    }
+fn request(
+    id: MemoryId,
+    tag: u8,
+    mode: ForgetMode,
+    txn_id: Option<[u8; 16]>,
+) -> ([u8; 16], ForgetRequest) {
+    (
+        [tag; 16],
+        ForgetRequest {
+            memory_id: id.raw(),
+            mode,
+            txn_id,
+            act_as: None,
+        },
+    )
 }
 
 #[test]
@@ -263,7 +280,7 @@ fn forget_handler_refuses_without_transaction_id() {
         let id = fix.seed("standalone belongs to the owner");
         let context = fix.published.context();
         assert!(matches!(
-            handle_forget(request(id, 96, ForgetMode::Hard, None), context).await,
+            handle_forget(request(id, 96, ForgetMode::Hard, None).1, [96; 16], context).await,
             Err(OpError::TxnNotFound)
         ));
         assert_eq!(fix.tombstoned_at(id), None);
@@ -279,7 +296,7 @@ fn forget_handler_refuses_without_exact_reader() {
         let txn_id = [97; 16];
         let request = request(id, 97, ForgetMode::Hard, Some(txn_id));
         assert!(matches!(
-            handle_forget(request.clone(), fix.published.context()).await,
+            handle_forget(request.1.clone(), request.0, fix.published.context()).await,
             Err(OpError::TxnNotFound)
         ));
 
@@ -292,7 +309,7 @@ fn forget_handler_refuses_without_exact_reader() {
             .with_caller_connection_id(authority.connection_id())
             .with_transaction_authority(authority.clone());
         assert!(matches!(
-            handle_forget(request, &context).await,
+            handle_forget(request.1, request.0, &context).await,
             Err(OpError::TxnNotFound)
         ));
         store

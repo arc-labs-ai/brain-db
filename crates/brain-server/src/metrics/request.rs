@@ -61,6 +61,9 @@ const N_OP_STATUS: usize = OP_LABELS.len() * STATUS_LABELS.len();
 /// instance per server, shared via `Arc` across the connection layer
 /// and the admin exposition path.
 pub struct RequestMetrics {
+    ingress_refusals: [Counter; 513],
+    malformed_trace_contexts: Counter,
+    scrape_timeouts: Counter,
     /// `op × status` → counter. Indexed by `op_idx * 3 + status_idx`.
     totals: Vec<Counter>,
     /// One histogram per op. Sized 10 — one per `OP_LABELS` entry.
@@ -84,10 +87,47 @@ impl RequestMetrics {
             active.push(Gauge::new());
         }
         Self {
+            ingress_refusals: std::array::from_fn(|_| Counter::new()),
+            malformed_trace_contexts: Counter::new(),
+            scrape_timeouts: Counter::new(),
             totals,
             durations,
             active,
         }
+    }
+
+    pub fn record_ingress_refusal(&self, opcode: u16) {
+        #[cfg(feature = "telemetry")]
+        self.ingress_refusals[usize::from(opcode).min(512)].inc();
+        #[cfg(not(feature = "telemetry"))]
+        {
+            let _opcode = opcode;
+        }
+    }
+
+    pub fn ingress_refusals(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
+        self.ingress_refusals
+            .iter()
+            .enumerate()
+            .map(|(index, counter)| (index, counter.get()))
+    }
+
+    pub fn record_malformed_trace_context(&self) {
+        #[cfg(feature = "telemetry")]
+        self.malformed_trace_contexts.inc();
+    }
+
+    pub fn malformed_trace_contexts(&self) -> u64 {
+        self.malformed_trace_contexts.get()
+    }
+
+    pub fn record_scrape_timeout(&self) {
+        #[cfg(feature = "telemetry")]
+        self.scrape_timeouts.inc();
+    }
+
+    pub fn scrape_timeouts(&self) -> u64 {
+        self.scrape_timeouts.get()
     }
 
     /// Read a counter by `(op_idx, status_idx)`. Intended for

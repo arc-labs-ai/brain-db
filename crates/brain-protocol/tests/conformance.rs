@@ -332,7 +332,6 @@ fn sample_encode() -> EncodeRequest {
     EncodeRequest {
         text: "the sky is blue".into(),
         session_id: 1,
-        request_id: RID,
         txn_id: None,
         occurred_at_unix_nanos: Some(1_700_000_000_000_000_000),
         act_as: None,
@@ -347,7 +346,6 @@ fn sample_encode_act_as() -> EncodeRequest {
     EncodeRequest {
         text: "on behalf of a tenant".into(),
         session_id: 1,
-        request_id: RID,
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: Some(ActAs {
@@ -370,7 +368,6 @@ fn sample_encode_vector_direct() -> EncodeVectorDirectRequest {
         kind: MemoryKindWire::Episodic,
         salience_hint: 0.25,
         edges: Vec::new(),
-        request_id: RID,
         txn_id: None,
         deduplicate: false,
         act_as: None,
@@ -548,7 +545,6 @@ fn sample_statement_create() -> StatementCreateRequest {
         event_at_unix_nanos: 0,
         schema_version: 1,
         session_id: 7,
-        request_id: RID,
         act_as: None,
     }
 }
@@ -565,7 +561,6 @@ fn sample_relation_create() -> RelationCreateRequest {
         valid_from_unix_nanos: 1_700_000_000_000_000_000,
         valid_to_unix_nanos: 0,
         session_id: 9,
-        request_id: RID,
         act_as: None,
     }
 }
@@ -1222,7 +1217,6 @@ fn corpus() -> Vec<Case> {
         include_edges: true,
         include_graph: false,
         include_text: true,
-        request_id: Some(RID),
         txn_id: None,
         act_as: None,
         want: Some(WantWire::Singular),
@@ -1252,7 +1246,6 @@ fn corpus() -> Vec<Case> {
         include_edges: false,
         include_graph: false,
         include_text: false,
-        request_id: Some(RID),
         txn_id: None,
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
@@ -1272,7 +1265,6 @@ fn corpus() -> Vec<Case> {
     let forget = ForgetRequest {
         memory_id: mid(),
         mode: ForgetMode::Soft,
-        request_id: RID,
         txn_id: None,
         act_as: None,
     };
@@ -1284,7 +1276,6 @@ fn corpus() -> Vec<Case> {
     let forget_act_as = ForgetRequest {
         memory_id: mid(),
         mode: ForgetMode::Soft,
-        request_id: RID,
         txn_id: None,
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
@@ -1315,7 +1306,6 @@ fn corpus() -> Vec<Case> {
         },
         strategy_hint: None,
         session_filter: None,
-        request_id: Some(RID),
         txn_id: None,
         trace: true,
         act_as: Some(ActAs {
@@ -1338,7 +1328,6 @@ fn corpus() -> Vec<Case> {
         session_filter: None,
         max_inferences: 5,
         budget_wall_time_ms: 1_000,
-        request_id: Some(RID),
         txn_id: None,
         trace: true,
         act_as: Some(ActAs {
@@ -1361,7 +1350,6 @@ fn corpus() -> Vec<Case> {
         aliases: vec!["Ada L.".into()],
         attributes_blob: b"role=engineer".to_vec(),
         session_id: 0,
-        request_id: RID,
         act_as: None,
     };
     cases.push(req_case(
@@ -1377,7 +1365,6 @@ fn corpus() -> Vec<Case> {
         aliases: vec!["Ada L.".into()],
         attributes_blob: b"role=engineer".to_vec(),
         session_id: 0,
-        request_id: RID,
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
             space: SPACE_STR.into(),
@@ -1404,7 +1391,6 @@ fn corpus() -> Vec<Case> {
         schema_document: "namespace org\ndefine entity_type Person { attributes {} }\n".into(),
         dry_run: false,
         allow_breaking: false,
-        request_id: RID,
         act_as: None,
         scope: SchemaScope::Namespace,
     };
@@ -1419,7 +1405,6 @@ fn corpus() -> Vec<Case> {
         top_k: 20,
         min_confidence: 0.5,
         categories: vec!["tone".into()],
-        request_id: RID,
         act_as: None,
     };
     cases.push(req_case(
@@ -1467,7 +1452,6 @@ fn corpus() -> Vec<Case> {
             lexical_weight: 0.25,
             graph_weight: 0.25,
         }),
-        request_id: RID,
     };
     let query_explain = QueryExplainRequest {
         query: query.clone(),
@@ -2026,7 +2010,6 @@ fn corpus() -> Vec<Case> {
     // ---- Space & session registry ----
     let space_create_req = SpaceCreateRequest {
         metadata: Some(vec![0x01, 0x02, 0x03]),
-        request_id: RID,
         act_as: None,
     };
     cases.push(req_case(
@@ -2071,10 +2054,7 @@ fn corpus() -> Vec<Case> {
         ResponseBody::SpaceList(space_list_resp.clone()),
         &space_list_resp,
     ));
-    let space_delete_req = SpaceDeleteRequest {
-        request_id: RID,
-        act_as: None,
-    };
+    let space_delete_req = SpaceDeleteRequest { act_as: None };
     cases.push(req_case(
         "req_space_delete",
         RequestBody::SpaceDelete(space_delete_req.clone()),
@@ -2093,7 +2073,6 @@ fn corpus() -> Vec<Case> {
     let session_create_req = SessionCreateRequest {
         session_id: 7,
         title: Some("project alpha".into()),
-        request_id: RID,
         act_as: None,
     };
     cases.push(req_case(
@@ -2141,7 +2120,6 @@ fn corpus() -> Vec<Case> {
     let session_delete_req = SessionDeleteRequest {
         session_id: 7,
         hard: false,
-        request_id: RID,
         act_as: None,
     };
     cases.push(req_case(
@@ -2174,7 +2152,6 @@ fn corpus() -> Vec<Case> {
         base_url: "https://api.openai.com/v1".into(),
         model: "gpt-4.1-mini".into(),
         api_key: "sk-test-not-a-real-key".into(),
-        request_id: RID,
         act_as: None,
     };
     cases.push(req_case(
@@ -2231,10 +2208,7 @@ fn corpus() -> Vec<Case> {
         &llm_credential_get_resp_empty,
     ));
 
-    let llm_credential_delete_req = LlmCredentialDeleteRequest {
-        request_id: RID,
-        act_as: None,
-    };
+    let llm_credential_delete_req = LlmCredentialDeleteRequest { act_as: None };
     cases.push(req_case(
         "req_llm_credential_delete",
         RequestBody::LlmCredentialDelete(llm_credential_delete_req.clone()),
@@ -2247,10 +2221,7 @@ fn corpus() -> Vec<Case> {
         &llm_credential_delete_resp,
     ));
 
-    let llm_credential_verify_req = LlmCredentialVerifyRequest {
-        request_id: RID,
-        act_as: None,
-    };
+    let llm_credential_verify_req = LlmCredentialVerifyRequest { act_as: None };
     cases.push(req_case(
         "req_llm_credential_verify",
         RequestBody::LlmCredentialVerify(llm_credential_verify_req.clone()),
@@ -2291,7 +2262,6 @@ fn corpus() -> Vec<Case> {
     let embed_credential_put_req = EmbedCredentialPutRequest {
         provider: "house-openai".into(),
         api_key: "not-a-real-key".into(),
-        request_id: RID,
         act_as: None,
     };
     cases.push(req_case(
@@ -2359,10 +2329,7 @@ fn corpus() -> Vec<Case> {
         &embed_credential_get_resp_empty,
     ));
 
-    let embed_credential_delete_req = EmbedCredentialDeleteRequest {
-        request_id: RID,
-        act_as: None,
-    };
+    let embed_credential_delete_req = EmbedCredentialDeleteRequest { act_as: None };
     cases.push(req_case(
         "req_embed_credential_delete",
         RequestBody::EmbedCredentialDelete(embed_credential_delete_req.clone()),
@@ -2426,7 +2393,6 @@ fn corpus() -> Vec<Case> {
 
     let admin_approve_merge_req = AdminApproveMergeRequest {
         proposal_id: PROPOSAL_A,
-        request_id: RID,
     };
     cases.push(req_case(
         "req_admin_approve_merge",
@@ -2445,7 +2411,6 @@ fn corpus() -> Vec<Case> {
 
     let admin_reject_merge_req = AdminRejectMergeRequest {
         proposal_id: PROPOSAL_B,
-        request_id: [0xa4; 16],
     };
     cases.push(req_case(
         "req_admin_reject_merge",
@@ -2744,7 +2709,6 @@ fn corpus() -> Vec<Case> {
     // and `attributes_blob` is a bare `Vec<u8>` with NO `serde_bytes` attribute —
     // it must encode as a CBOR *array of integers*, not a byte string. An SDK
     // that maps every blob field to bytes produces different bytes here.
-    // `entity_id` (EID) and `request_id` (RID) differ so a transposition shows.
     let entity_update = EntityUpdateRequest {
         entity_id: EID,
         canonical_name: "Ada Lovelace".into(),
@@ -2754,7 +2718,6 @@ fn corpus() -> Vec<Case> {
             "Countess of Lovelace".into(),
         ],
         attributes_blob: b"role=mathematician;team=analytical-engine".to_vec(),
-        request_id: RID,
         act_as: None,
     };
     cases.push(req_case(
@@ -2773,7 +2736,6 @@ fn corpus() -> Vec<Case> {
         entity_id: EID,
         new_canonical_name: "Augusta Ada King".into(),
         move_to_alias: true,
-        request_id: RID,
         act_as: None,
     };
     cases.push(req_case(
@@ -2782,17 +2744,14 @@ fn corpus() -> Vec<Case> {
         &entity_rename,
     ));
 
-    // ENTITY_MERGE (0x0134). Three distinct 16-byte ids in one payload
-    // (survivor / merged / request_id) — the only entity vector that can catch a
-    // survivor-vs-merged swap, which is a silent data-destroying bug on the
-    // server. `confidence` is f32: 0.87 is not representable in binary16, so the
+    // ENTITY_MERGE (0x0134) pins distinct survivor and merged ids.
+    // `confidence` is f32: 0.87 is not representable in binary16, so the
     // golden bytes pin a 4-byte CBOR float and an SDK widening to f64 fails.
     let entity_merge = EntityMergeRequest {
         survivor: EID,
         merged: ENT_DUP,
         confidence: 0.87,
         reason: "same github handle and work email domain".into(),
-        request_id: RID,
         act_as: None,
     };
     cases.push(req_case(
@@ -2806,7 +2765,6 @@ fn corpus() -> Vec<Case> {
     // that names it after the survivor still round-trips against itself.
     let entity_unmerge = EntityUnmergeRequest {
         merged_entity: ENT_DUP,
-        request_id: RID,
         act_as: None,
     };
     cases.push(req_case(
@@ -2827,7 +2785,6 @@ fn corpus() -> Vec<Case> {
         resolution_context: "standup notes: mentioned alongside Charles Babbage".into(),
         entity_type_hint: 7,
         allow_create: true,
-        request_id: RID,
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
             space: SPACE_STR.into(),
@@ -2885,7 +2842,6 @@ fn corpus() -> Vec<Case> {
     let entity_tombstone = EntityTombstoneRequest {
         entity_id: ENT_STALE,
         reason: "bad extraction: matched a product name, not a person".into(),
-        request_id: RID,
         act_as: None,
     };
     cases.push(req_case(
@@ -3095,10 +3051,8 @@ fn corpus() -> Vec<Case> {
     ));
 
     // RELATION_SUPERSEDE (0x0152). The only case that pins a *nested*
-    // `RelationCreateRequest` inside another request map. The inner
-    // `request_id` differs from the outer one on purpose: an SDK that flattens
-    // the two, or reuses the outer id for the inner map, is caught. This is
-    // also the only relation case with a non-empty `properties_blob`, a
+    // `RelationCreateRequest` inside another request map. This is the only
+    // relation case with a non-empty `properties_blob`, a
     // non-zero `extractor_id`, and a non-zero `valid_to_unix_nanos` (the
     // existing `req_relation_create` leaves all three at their sentinels).
     // NOTE: `properties_blob` is a plain `Vec<u8>` with no `serde_bytes`
@@ -3116,10 +3070,8 @@ fn corpus() -> Vec<Case> {
             valid_from_unix_nanos: EVENT_AT,
             valid_to_unix_nanos: EVENT_AT + 86_400_000_000_000,
             session_id: 11,
-            request_id: REL_NEW_ID,
             act_as: Some(graph_act_as.clone()),
         },
-        request_id: RID,
         act_as: None,
     };
     cases.push(req_case(
@@ -3137,7 +3089,6 @@ fn corpus() -> Vec<Case> {
         relation_id: REL_ID,
         reason: 2,
         reason_message: "superseded by a corrected extraction run".into(),
-        request_id: RID,
         act_as: None,
     };
     cases.push(req_case(
@@ -3204,7 +3155,6 @@ fn corpus() -> Vec<Case> {
         max_nodes: 500,
         time_at_unix_nanos: EVENT_AT,
         include_superseded: true,
-        request_id: RID,
         act_as: Some(graph_act_as.clone()),
     };
     cases.push(req_case(
@@ -3412,9 +3362,6 @@ fn corpus() -> Vec<Case> {
     //     `StatementValueWire::Blob`, i.e. externally-tagged inside
     //     externally-tagged: `{"Value": {"Blob": [202,254,208,13]}}`.
     //   * non-zero `extractor_id`, non-zero `valid_to`, `schema_version` 4.
-    //
-    // The inner `request_id` differs from the outer one so a flattening SDK is
-    // caught.
     let statement_supersede = StatementSupersedeRequest {
         old_statement_id: STMT_OLD_ID,
         new_statement: StatementCreateRequest {
@@ -3432,10 +3379,8 @@ fn corpus() -> Vec<Case> {
             event_at_unix_nanos: EVENT_AT + 1_800_000_000_000,
             schema_version: 4,
             session_id: 11,
-            request_id: STMT_NEW_ID,
             act_as: Some(graph_act_as.clone()),
         },
-        request_id: RID,
         act_as: None,
     };
     cases.push(req_case(
@@ -3452,7 +3397,6 @@ fn corpus() -> Vec<Case> {
         statement_id: STMT_ID,
         reason: 3,
         reason_message: "predicate org:works_on removed in schema v4".into(),
-        request_id: RID,
         act_as: None,
     };
     cases.push(req_case(
@@ -3471,7 +3415,6 @@ fn corpus() -> Vec<Case> {
         statement_id: STMT_OLD_ID,
         reason: 2,
         reason_message: "user asked to delete the dietary-preference statement".into(),
-        request_id: RID,
         act_as: None,
     };
     cases.push(req_case(
@@ -3489,7 +3432,6 @@ fn corpus() -> Vec<Case> {
     let statement_resolve_conflict = StatementResolveConflictRequest {
         survivor_statement_id: STMT_NEW_ID,
         reason_message: "the curated claim stands; the extraction was wrong".into(),
-        request_id: RID,
         act_as: None,
     };
     cases.push(req_case(
@@ -3501,7 +3443,6 @@ fn corpus() -> Vec<Case> {
     let statement_void = StatementVoidRequest {
         statement_id: STMT_OLD_ID,
         reason_message: "the interval was never valid: the import double-counted".into(),
-        request_id: RID,
         act_as: None,
     };
     cases.push(req_case(
@@ -3515,7 +3456,6 @@ fn corpus() -> Vec<Case> {
         new_tier: 3,
         statement_id: STMT_NEW_ID,
         reason_message: "a curator vouched for it after review".into(),
-        request_id: RID,
         act_as: None,
     };
     cases.push(req_case(
@@ -3524,10 +3464,8 @@ fn corpus() -> Vec<Case> {
         &statement_retier,
     ));
 
-    // STATEMENT_HISTORY (0x0145). The smallest request in the family — two
-    // fields, no `request_id` and no `act_as`. Pins exactly that: an SDK that
-    // assumes every typed-graph request carries a `request_id` emits a
-    // three-key map and fails. `include_tombstoned` is `true`, the non-default.
+    // STATEMENT_HISTORY (0x0145) has two fields.
+    // `include_tombstoned` is `true`, the non-default.
     let statement_history_req = StatementHistoryRequest {
         anchor_id: STMT_OLD_ID,
         include_tombstoned: true,
@@ -3795,8 +3733,7 @@ fn corpus() -> Vec<Case> {
     //
     // Distinct from RID / SPACE / EID / SID so a fixture that echoes the
     // wrong id field fails loudly rather than matching by coincidence.
-    /// Transaction handle. Distinct from RID so an SDK that confuses
-    /// `txn_id` with `request_id` produces different bytes.
+    /// Transaction handle.
     const TXN_ID: [u8; 16] = [0x88; 16];
     /// Second space id — pins the *list* shape of `SubscriptionFilter::spaces`
     /// (a one-element list and a scalar are easy to conflate).
@@ -3859,7 +3796,6 @@ fn corpus() -> Vec<Case> {
             "namespace org\ndefine entity_type Person { attributes { joined_at: timestamp } }\n"
                 .into(),
         force_drop_existing: true,
-        request_id: RID,
         act_as: None,
         scope: SchemaScope::Namespace,
     };
@@ -3877,7 +3813,6 @@ fn corpus() -> Vec<Case> {
         target_kind: 1,
         target_name: "mentors".into(),
         force: true,
-        request_id: RID,
         act_as: None,
         scope: SchemaScope::Namespace,
     };
@@ -3937,7 +3872,6 @@ fn corpus() -> Vec<Case> {
         schema_document: "namespace org\ndefine entity_type Person\n".into(),
         dry_run: false,
         allow_breaking: false,
-        request_id: RID,
         act_as: tenant(1 << 4),
         scope: SchemaScope::Namespace,
     };
@@ -4251,16 +4185,13 @@ fn corpus() -> Vec<Case> {
     //
     // `Contradicts` is the one edge kind whose weight range is [-1, 1]; the
     // negative weight pins the signed f32 path that every other weight field
-    // in the corpus (all non-negative) leaves untested. `txn_id` is `Some`
-    // and distinct from `request_id`, so the optional-uuid codec
-    // (`opt_byte_array16`) is exercised in its present form, and the two
-    // 16-byte ids can't be swapped unnoticed.
+    // in the corpus (all non-negative) leaves untested. A present `txn_id`
+    // exercises the optional UUID codec.
     let link_req = LinkRequest {
         source: LINK_SRC,
         target: LINK_DST,
         kind: EdgeKindWire::Contradicts,
         weight: -0.75,
-        request_id: RID,
         txn_id: Some(TXN_ID),
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),
@@ -4281,7 +4212,6 @@ fn corpus() -> Vec<Case> {
         source: LINK_SRC,
         target: LINK_DST,
         kind: EdgeKindWire::PartOf,
-        request_id: RID,
         txn_id: Some(TXN_ID),
         act_as: Some(ActAs {
             namespace: "tenant-acme".into(),

@@ -64,22 +64,28 @@ async fn send_frame(client: &mut TcpStream, frame: Frame) {
     client.flush().await.expect("flush");
 }
 
-async fn round_trip(
+async fn round_trip_keyed(
     client: &mut TcpStream,
     stream_id: u32,
     req: RequestBody,
+    key: Option<[u8; 16]>,
 ) -> (u16, ResponseBody) {
     let opcode = req.opcode().as_u16();
     send_frame(
         client,
-        Frame::new(opcode, FLAG_EOS, stream_id, req.encode()),
+        Frame::new(
+            opcode,
+            FLAG_EOS,
+            stream_id,
+            support_harness::operation_payload(&req, key),
+        ),
     )
     .await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode resp");
     (resp_opcode, body)
@@ -142,10 +148,14 @@ impl Client {
     /// Overloaded (busy with background extraction), the same request is
     /// resent after the answer's `retry_after_ms`.
     async fn call(&mut self, req: RequestBody) -> (u16, ResponseBody) {
+        self.call_keyed(req, None).await
+    }
+
+    async fn call_keyed(&mut self, req: RequestBody, key: Option<[u8; 16]>) -> (u16, ResponseBody) {
         for _ in 0..OWNER_BUSY_MAX_ATTEMPTS {
             let stream_id = self.next_stream_id;
             self.next_stream_id += 2;
-            match round_trip(&mut self.stream, stream_id, req.clone()).await {
+            match round_trip_keyed(&mut self.stream, stream_id, req.clone(), key).await {
                 (opcode, ResponseBody::Error(error))
                     if opcode == Opcode::Error.as_u16()
                         && error.code == ErrorCodeWire::Overloaded as u16 =>
@@ -165,7 +175,6 @@ impl Client {
         let request = RequestBody::Encode(EncodeRequest {
             text: text.into(),
             session_id: 0,
-            request_id: rid(),
             txn_id: None,
             occurred_at_unix_nanos: None,
             act_as: None,
@@ -189,7 +198,6 @@ impl Client {
                 aliases: Vec::new(),
                 attributes_blob: Vec::new(),
                 session_id: 0,
-                request_id: rid(),
                 act_as: None,
             }))
             .await
@@ -212,7 +220,6 @@ impl Client {
             event_at_unix_nanos: 0,
             schema_version: 0,
             session_id: 0,
-            request_id: rid(),
             act_as: None,
         };
         match self.call(RequestBody::StatementCreate(request)).await {
@@ -234,9 +241,9 @@ impl Client {
                 statement_id: None,
             })
             .collect();
-        let request = MemoryFeedbackRequest::new(request_id, None, items, None)
-            .expect("well-formed feedback");
-        self.call(RequestBody::MemoryFeedback(request)).await
+        let request = MemoryFeedbackRequest::new(None, items, None).expect("well-formed feedback");
+        self.call_keyed(RequestBody::MemoryFeedback(request), Some(request_id))
+            .await
     }
 
     async fn feedback(
@@ -384,7 +391,6 @@ impl Fixture {
         };
         let request = RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
-            request_id: rid(),
             act_as: None,
         });
         match client.call(request).await {

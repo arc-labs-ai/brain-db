@@ -191,11 +191,11 @@ fn every_referenced_metric_is_emitted() {
 fn emitted_set_parser_finds_known_metrics() {
     let catalog = Catalog::parse();
     assert!(
-        catalog.names().contains("brain_request_total"),
-        "emitted-set parser failed to find brain_request_total — parser is broken",
+        catalog.names().contains("brain_requests_total"),
+        "emitted-set parser failed to find brain_requests_total — parser is broken",
     );
     assert_eq!(
-        catalog.family("brain_request_total").unwrap().kind,
+        catalog.family("brain_requests_total").unwrap().kind,
         MetricKind::Counter
     );
     assert!(

@@ -103,14 +103,19 @@ async fn connect(server: &support_harness::Server) -> TcpStream {
 async fn call(client: &mut TcpStream, stream_id: u32, req: RequestBody) -> (u16, ResponseBody) {
     send_frame(
         client,
-        Frame::new(req.opcode().as_u16(), FLAG_EOS, stream_id, req.encode()),
+        Frame::new(
+            req.opcode().as_u16(),
+            FLAG_EOS,
+            stream_id,
+            support_harness::operation_payload(&req, None),
+        ),
     )
     .await;
     let resp = read_one_frame(client).await;
     let opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(opcode).expect("known opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode response");
     (opcode, body)
@@ -120,7 +125,6 @@ fn encode(text: String) -> RequestBody {
     RequestBody::Encode(EncodeRequest {
         text,
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -138,7 +142,6 @@ async fn sequential_writes(server: &support_harness::Server) -> Vec<(u32, u16, R
         1,
         RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
             act_as: None,
         }),
     )

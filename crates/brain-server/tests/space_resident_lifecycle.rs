@@ -1834,7 +1834,6 @@ fn exact_recall_returns_expected_hits_from_pinned_generation() {
                     include_edges: true,
                     include_graph: false,
                     include_text: true,
-                    request_id: None,
                     txn_id: None,
                     trace: false,
                     act_as: None,
@@ -2250,12 +2249,11 @@ mod byo_recall {
             }
         }
 
-        async fn register(&self, key: &str, request_id: u8, replaced: bool) {
+        async fn register(&self, key: &str, replaced: bool) {
             let response = handle_embed_credential_put(
                 EmbedCredentialPutRequest {
                     provider: PROVIDER.into(),
                     api_key: key.into(),
-                    request_id: [request_id; 16],
                     act_as: None,
                 },
                 &self.caller,
@@ -2280,7 +2278,6 @@ mod byo_recall {
                 include_edges: false,
                 include_graph: false,
                 include_text: true,
-                request_id: None,
                 txn_id: None,
                 trace: false,
                 act_as: None,
@@ -2321,7 +2318,7 @@ mod byo_recall {
     fn byo_query_embedding_is_cached() {
         run_in_glommio(|| async {
             let fixture = ByoRecall::new();
-            fixture.register(FIRST_KEY, 1, false).await;
+            fixture.register(FIRST_KEY, false).await;
             fixture.assert_calls(0, 0);
             fixture.recall().await;
             fixture.assert_calls(1, 0);
@@ -2334,10 +2331,10 @@ mod byo_recall {
     fn byo_rotation_misses_embed_cache() {
         run_in_glommio(|| async {
             let fixture = ByoRecall::new();
-            fixture.register(FIRST_KEY, 1, false).await;
+            fixture.register(FIRST_KEY, false).await;
             fixture.recall().await;
             fixture.assert_calls(1, 0);
-            fixture.register(ROTATED_KEY, 2, true).await;
+            fixture.register(ROTATED_KEY, true).await;
             fixture.assert_calls(1, 0);
             fixture.recall().await;
             fixture.assert_calls(1, 1);
@@ -2436,7 +2433,6 @@ fn exact_recall_analysis_preserves_results() {
                 include_edges: false,
                 include_graph: false,
                 include_text: true,
-                request_id: None,
                 txn_id: None,
                 trace,
                 act_as: None,
@@ -5246,13 +5242,13 @@ async fn check_scoped_forget_scan_expiry(incoming: bool, degree: u64) {
     let request = ForgetRequest {
         memory_id: anchor.into(),
         mode: ForgetMode::Soft,
-        request_id: [0x63; 16],
         txn_id: Some(txn_id),
         act_as: None,
     };
 
+    let key = [0x63; 16];
     assert!(matches!(
-        handle_forget(request.clone(), &ctx).await,
+        handle_forget(request.clone(), key, &ctx).await,
         Err(OpError::TxnExpired)
     ));
     // Worker entry, candidate 1, lease refresh, candidate 65. The executor
@@ -5264,8 +5260,8 @@ async fn check_scoped_forget_scan_expiry(incoming: bool, degree: u64) {
             assert_eq!(buffer.ops_count(), 0);
             assert!(buffer.forgets.is_empty());
             assert!(buffer.tombstoned.is_empty());
-            assert!(!buffer.request_id_cache.contains_key(&request.request_id));
-            assert!(!buffer.request_hashes.contains_key(&request.request_id));
+            assert!(!buffer.request_id_cache.contains_key(&key));
+            assert!(!buffer.request_hashes.contains_key(&key));
             Ok(())
         })
         .unwrap();
@@ -5277,7 +5273,7 @@ async fn check_scoped_forget_scan_expiry(incoming: bool, degree: u64) {
     // A scan with time remaining reaches candidate 66, whose missing peer
     // makes any traversal past the expiry checkpoint observable.
     assert!(matches!(
-        handle_forget(request, &ctx).await,
+        handle_forget(request, key, &ctx).await,
         Err(OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(message)))
             if message == ResidentSpaceRecordsError::MemoryOwnerMismatch.to_string()
     ));
@@ -7159,11 +7155,11 @@ mod stats_crash {
             [1; 16],
             NAMESPACE.into(),
             brain_metadata::api_keys::bits::ENCODE,
-        );
+        )
+        .with_operation_key(REQUEST);
         let request = RequestBody::Encode(EncodeRequest {
             text: "one durable memory across the stats crash".into(),
             session_id: 0,
-            request_id: REQUEST,
             txn_id: None,
             occurred_at_unix_nanos: Some(1),
             act_as: None,
@@ -7532,11 +7528,10 @@ mod native_encode_owner {
                 credentials,
             };
             assert!(matches!(
-                owner.call(RequestBody::SpaceCreate(SpaceCreateRequest {
+                owner.call_as(RequestBody::SpaceCreate(SpaceCreateRequest {
                     metadata: None,
-                    request_id: [99; 16],
                     act_as: None,
-                })).await.unwrap(),
+                }), owner.caller.clone().with_operation_key([99; 16])).await.unwrap(),
                 ResponseBody::SpaceCreate(response) if response.created
             ));
             owner.register(
@@ -7584,8 +7579,17 @@ mod native_encode_owner {
             }
         }
 
-        async fn encode(&self, request: EncodeRequest) -> Result<EncodeResponse, OpError> {
-            match self.call(RequestBody::Encode(request)).await? {
+        async fn encode(
+            &self,
+            (request, key): (EncodeRequest, [u8; 16]),
+        ) -> Result<EncodeResponse, OpError> {
+            match self
+                .call_as(
+                    RequestBody::Encode(request),
+                    self.caller.clone().with_operation_key(key),
+                )
+                .await?
+            {
                 ResponseBody::Encode(response) => Ok(response),
                 other => panic!("expected ENCODE, got {other:?}"),
             }
@@ -7646,17 +7650,19 @@ mod native_encode_owner {
         }
     }
 
-    fn request(id: u8, text: &str, txn_id: Option<[u8; 16]>) -> EncodeRequest {
-        EncodeRequest {
-            text: text.into(),
-            session_id: 0,
-            request_id: [id; 16],
-            txn_id,
-            occurred_at_unix_nanos: Some(1),
-            act_as: None,
-            wait: WaitMode::Ack,
-            allow_duplicates: false,
-        }
+    fn request(id: u8, text: &str, txn_id: Option<[u8; 16]>) -> (EncodeRequest, [u8; 16]) {
+        (
+            EncodeRequest {
+                text: text.into(),
+                session_id: 0,
+                txn_id,
+                occurred_at_unix_nanos: Some(1),
+                act_as: None,
+                wait: WaitMode::Ack,
+                allow_duplicates: false,
+            },
+            [id; 16],
+        )
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7668,26 +7674,23 @@ mod native_encode_owner {
         let scratch = TempDir::new().unwrap();
         let active = || active_records(owner.root.path(), SPACE, Some(scratch.path()));
         let (original, records) = active();
-        let create = |id| {
+        let create = || {
             RequestBody::SpaceCreate(SpaceCreateRequest {
                 metadata: None,
-                request_id: [id; 16],
                 act_as: None,
             })
         };
-        let delete = |id| {
-            RequestBody::SpaceDelete(SpaceDeleteRequest {
-                request_id: [id; 16],
-                act_as: None,
-            })
-        };
+        let delete = || RequestBody::SpaceDelete(SpaceDeleteRequest { act_as: None });
 
-        let replay = owner.call(create(99)).await.unwrap();
+        let replay = owner
+            .call_as(create(), owner.caller.clone().with_operation_key([99; 16]))
+            .await
+            .unwrap();
         let ResponseBody::SpaceCreate(replay) = replay else {
             panic!("expected original create receipt");
         };
         assert!(replay.created);
-        let existing = owner.call(create(100)).await.unwrap();
+        let existing = owner.call(create()).await.unwrap();
         let ResponseBody::SpaceCreate(existing) = existing else {
             panic!("expected existing space");
         };
@@ -7707,7 +7710,7 @@ mod native_encode_owner {
         };
         let mut reader = owner.caller.clone();
         reader.permissions = bits::RECALL;
-        for refused in [create(102), delete(103)] {
+        for refused in [create(), delete()] {
             let error = owner.call_as(refused, reader.clone()).await.unwrap_err();
             assert_eq!(error.error_code(), ErrorCode::Unauthorized);
             assert_eq!(
@@ -7721,17 +7724,17 @@ mod native_encode_owner {
             ResponseBody::MemoryInspect(response) if response.text == "generation one memory"
         ));
         assert!(matches!(
-            owner.call(delete(104)).await.unwrap(),
+            owner.call(delete()).await.unwrap(),
             ResponseBody::SpaceDelete(response) if response.existed && response.memories_forgotten == 1
         ));
         let absent = owner.call(inspect()).await.unwrap_err();
         assert_eq!(absent.error_code(), ErrorCode::InvalidRequest);
         assert!(matches!(
-            owner.call(delete(105)).await.unwrap(),
+            owner.call(delete()).await.unwrap(),
             ResponseBody::SpaceDelete(response) if !response.existed
         ));
         assert!(matches!(
-            owner.call(create(106)).await.unwrap(),
+            owner.call(create()).await.unwrap(),
             ResponseBody::SpaceCreate(response) if response.created && response.memory_count == 0
         ));
         let fresh = active().0;
@@ -7900,10 +7903,7 @@ mod native_encode_owner {
             owner.encode(original.clone()).await,
             Err(OpError::Conflict(_))
         ));
-        let duplicate = EncodeRequest {
-            request_id: [2; 16],
-            ..original
-        };
+        let duplicate = (original.0, [2; 16]);
         let replay = owner.encode(duplicate.clone()).await.unwrap();
         assert!(replay.was_deduplicated);
         assert_eq!(replay.memory_id, first.memory_id);

@@ -23,13 +23,11 @@ fn deleter(space: SpaceId) -> RequestCaller {
         brain_metadata::api_keys::bits::FULL,
     )
     .with_space_string(format!("space-{}", space.0))
+    .with_operation_key([9; 16])
 }
 
-fn delete(request: u8) -> SpaceDeleteRequest {
-    SpaceDeleteRequest {
-        request_id: [request; 16],
-        act_as: None,
-    }
+fn delete() -> SpaceDeleteRequest {
+    SpaceDeleteRequest { act_as: None }
 }
 
 fn key(fixture: &Fixture, identity: SpaceIdentity) -> SlotKey {
@@ -126,7 +124,7 @@ fn retire_erases_only_the_space_and_a_repeat_finds_nothing() {
         let sibling_placement = placement(&fixture, fixture.sibling);
 
         let caller = deleter(fixture.first.space());
-        let deleting = glommio::spawn_local(owner.clone().delete_space(caller.clone(), delete(9)));
+        let deleting = glommio::spawn_local(owner.clone().delete_space(caller.clone(), delete()));
         let message = drain.recv_async().await.unwrap();
         let order = expect_retire(&message, fixture.first);
         assert_eq!(order.local_namespace(), fixture.namespace);
@@ -165,7 +163,7 @@ fn retire_erases_only_the_space_and_a_repeat_finds_nothing() {
         // A repeat, and a delete of a space never created, change nothing.
         let repeat = owner
             .clone()
-            .delete_space(caller.clone(), delete(10))
+            .delete_space(caller.clone().with_operation_key([10; 16]), delete())
             .await
             .unwrap();
         assert!(!repeat.existed);
@@ -174,7 +172,7 @@ fn retire_erases_only_the_space_and_a_repeat_finds_nothing() {
         assert!(
             !owner
                 .clone()
-                .delete_space(never, delete(11))
+                .delete_space(never.with_operation_key([11; 16]), delete())
                 .await
                 .unwrap()
                 .existed
@@ -200,7 +198,7 @@ fn a_write_queued_behind_the_delete_is_answered_absent() {
         let deleting = glommio::spawn_local(
             owner
                 .clone()
-                .delete_space(deleter(fixture.first.space()), delete(9)),
+                .delete_space(deleter(fixture.first.space()), delete()),
         );
         glommio::timer::sleep(Duration::from_millis(50)).await;
         let behind = fixture.intent(fixture.first, &writer, 2, RequestId::from([2; 16]), 11);
@@ -240,7 +238,7 @@ fn a_reader_admitted_before_the_delete_drains_before_the_erase() {
             let owner = owner.clone();
             async move {
                 let response = owner
-                    .delete_space(deleter(fixture.first.space()), delete(9))
+                    .delete_space(deleter(fixture.first.space()), delete())
                     .await;
                 seen.set(true);
                 response
@@ -290,7 +288,7 @@ fn a_legal_hold_refuses_the_delete_with_nothing_changed() {
         assert!(matches!(
             owner
                 .clone()
-                .delete_space(deleter(fixture.first.space()), delete(9))
+                .delete_space(deleter(fixture.first.space()), delete())
                 .await,
             Err(OpError::Conflict(_))
         ));
@@ -312,16 +310,18 @@ fn a_delete_or_create_meeting_a_delete_under_way_is_refused_as_retryable() {
     run_on_shard(move || async move {
         let (owner, drain) = fixture.owner();
         let caller = deleter(fixture.first.space());
-        let deleting = glommio::spawn_local(owner.clone().delete_space(caller.clone(), delete(9)));
+        let deleting = glommio::spawn_local(owner.clone().delete_space(caller.clone(), delete()));
         let message = drain.recv_async().await.unwrap();
         expect_retire(&message, fixture.first);
 
         assert!(is_retryable_refusal(
-            owner.clone().delete_space(caller.clone(), delete(10)).await
+            owner
+                .clone()
+                .delete_space(caller.clone().with_operation_key([10; 16]), delete())
+                .await
         ));
         let create = SpaceCreateRequest {
             metadata: None,
-            request_id: [12; 16],
             act_as: None,
         };
         assert!(is_retryable_refusal(
@@ -348,13 +348,12 @@ fn a_create_whose_space_is_deleted_after_publication_is_refused_as_retryable() {
         let caller = deleter(fixture.first.space());
         let create = SpaceCreateRequest {
             metadata: None,
-            request_id: [12; 16],
             act_as: None,
         };
         let (key, active) = owner.publish(caller.clone(), create).await.unwrap();
         assert_eq!(active.placement().intent().identity(), fixture.first);
 
-        let deleting = glommio::spawn_local(owner.clone().delete_space(caller.clone(), delete(9)));
+        let deleting = glommio::spawn_local(owner.clone().delete_space(caller.clone(), delete()));
         let message = drain.recv_async().await.unwrap();
         expect_retire(&message, fixture.first);
         deliver(message, &owner, Lsn(1));
@@ -376,7 +375,7 @@ fn recreating_a_deleted_space_publishes_a_new_generation() {
         let (owner, drain) = fixture.owner();
         encode(&fixture, &owner, &drain, fixture.first, 1, 1).await;
         let caller = deleter(fixture.first.space());
-        let deleting = glommio::spawn_local(owner.clone().delete_space(caller.clone(), delete(9)));
+        let deleting = glommio::spawn_local(owner.clone().delete_space(caller.clone(), delete()));
         let message = drain.recv_async().await.unwrap();
         deliver(message, &owner, Lsn(2));
         assert!(deleting.await.unwrap().existed);
@@ -387,7 +386,6 @@ fn recreating_a_deleted_space_publishes_a_new_generation() {
                 caller,
                 SpaceCreateRequest {
                     metadata: None,
-                    request_id: [12; 16],
                     act_as: None,
                 },
             )
@@ -424,7 +422,7 @@ fn an_unresolved_retire_record_faults_the_space_until_restart() {
         let deleting = glommio::spawn_local(
             owner
                 .clone()
-                .delete_space(deleter(fixture.first.space()), delete(9)),
+                .delete_space(deleter(fixture.first.space()), delete()),
         );
         let message = drain.recv_async().await.unwrap();
         expect_retire(&message, fixture.first);
@@ -467,13 +465,16 @@ fn a_delete_needs_forget_and_a_named_request() {
             brain_metadata::api_keys::bits::RECALL,
         );
         assert!(matches!(
-            owner.clone().delete_space(reader, delete(9)).await,
+            owner.clone().delete_space(reader, delete()).await,
             Err(OpError::Unauthorized(_))
         ));
         assert!(matches!(
             owner
                 .clone()
-                .delete_space(deleter(fixture.first.space()), delete(0))
+                .delete_space(
+                    deleter(fixture.first.space()).with_operation_key([0; 16]),
+                    delete()
+                )
                 .await,
             Err(OpError::InvalidField { .. })
         ));

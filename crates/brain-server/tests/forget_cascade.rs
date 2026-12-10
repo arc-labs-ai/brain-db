@@ -75,21 +75,22 @@ async fn round_trip(
     let opcode = req.opcode().as_u16();
     send_frame(
         client,
-        Frame::new(opcode, FLAG_EOS, stream_id, req.encode()),
+        Frame::new(
+            opcode,
+            FLAG_EOS,
+            stream_id,
+            support_harness::operation_payload(&req, None),
+        ),
     )
     .await;
     let resp = read_one_frame(client).await;
     let resp_opcode = resp.header.opcode_u16();
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("opcode"),
-        &resp.payload,
+        support_harness::operation_response(&resp.payload),
     )
     .expect("decode resp");
     (resp_opcode, body)
-}
-
-fn rid() -> [u8; 16] {
-    *uuid::Uuid::now_v7().as_bytes()
 }
 
 async fn handshake(client: &mut TcpStream, token: &[u8]) {
@@ -142,7 +143,6 @@ async fn handshake(client: &mut TcpStream, token: &[u8]) {
 async fn create_space(client: &mut TcpStream, stream_id: u32) {
     let req = SpaceCreateRequest {
         metadata: None,
-        request_id: rid(),
         act_as: None,
     };
     let (op, body) = round_trip(client, stream_id, RequestBody::SpaceCreate(req)).await;
@@ -181,7 +181,6 @@ async fn encode(client: &mut TcpStream, stream_id: u32, text: &str) -> u128 {
     let req = EncodeRequest {
         text: text.into(),
         session_id: 0,
-        request_id: rid(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -202,7 +201,6 @@ async fn create_entity(client: &mut TcpStream, stream_id: u32, name: &str) -> [u
         aliases: vec![],
         attributes_blob: Vec::new(),
         session_id: 0,
-        request_id: rid(),
         act_as: None,
     };
     let (op, body) = round_trip(client, stream_id, RequestBody::EntityCreate(req)).await;
@@ -240,7 +238,6 @@ async fn create_statement_citing(
         event_at_unix_nanos: 0,
         schema_version: 0,
         session_id: 0,
-        request_id: rid(),
         act_as: None,
     };
     let (op, body) = round_trip(client, stream_id, RequestBody::StatementCreate(req)).await;
@@ -259,7 +256,6 @@ async fn forget(client: &mut TcpStream, stream_id: u32, memory_id: u128) {
     let req = ForgetRequest {
         memory_id,
         mode: ForgetMode::Hard,
-        request_id: rid(),
         txn_id: None,
         act_as: None,
     };

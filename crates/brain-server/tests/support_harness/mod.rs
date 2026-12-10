@@ -654,6 +654,8 @@ where
         .secret_bytes
         .to_vec();
     let topology = Topology {
+        boot_nonce: brain_server::shard::BootNonce::from_clock(),
+        connection_sequence: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
         shards: shards.clone(),
         routing,
         server_caps: Arc::new(ServerCapabilities::v1_default(
@@ -705,4 +707,83 @@ where
         default_space,
         _data_dir: None,
     }
+}
+
+pub fn operation_payload(
+    body: &brain_protocol::envelope::request::RequestBody,
+    key: Option<[u8; 16]>,
+) -> Vec<u8> {
+    let mut payload = Vec::new();
+    brain_protocol::envelope::RequestEnvelope {
+        idempotency_key: key,
+        ..Default::default()
+    }
+    .encode_into(&mut payload)
+    .expect("encode the request envelope");
+    payload.extend(body.encode());
+    payload
+}
+
+pub fn operation_response(payload: &[u8]) -> &[u8] {
+    let (envelope, body) = brain_protocol::envelope::ResponseEnvelope::decode_prefix(payload)
+        .expect("decode the response envelope");
+    assert_eq!(
+        envelope.server_request_id,
+        envelope.receipt.server_request_id
+    );
+    body
+}
+
+pub fn with_request_envelope(frame: brain_protocol::Frame) -> brain_protocol::Frame {
+    use brain_protocol::{
+        envelope::{carries_envelope, RequestEnvelope},
+        Opcode,
+    };
+    let opcode = frame.header.opcode_u16();
+    if !Opcode::from_u16(opcode).is_ok_and(carries_envelope) {
+        return frame;
+    }
+    let mut payload = Vec::new();
+    RequestEnvelope::default()
+        .encode_into(&mut payload)
+        .expect("encode request envelope");
+    payload.extend(frame.payload);
+    brain_protocol::Frame::new(
+        opcode,
+        frame.header.flags_u8(),
+        frame.header.stream_id_u32(),
+        payload,
+    )
+}
+
+pub fn operation_frame_body(frame: &brain_protocol::Frame) -> &[u8] {
+    use brain_protocol::{envelope::carries_envelope, Opcode};
+    let opcode = Opcode::from_u16(frame.header.opcode_u16()).expect("known response opcode");
+    if frame.header.stream_id_u32() != 0
+        && carries_envelope(opcode)
+        && opcode != Opcode::SubscribeEvent
+    {
+        operation_response(&frame.payload)
+    } else {
+        &frame.payload
+    }
+}
+
+pub fn is_subscription_opener(frame: &brain_protocol::Frame) -> bool {
+    use brain_protocol::{envelope::ResponseEnvelope, receipt::ReceiptOutcome, Opcode};
+    if frame.header.opcode_u16() != Opcode::SubscribeEvent.as_u16() || frame.header.flags_u8() != 0
+    {
+        return false;
+    }
+    let Ok((envelope, rest)) = ResponseEnvelope::decode_prefix(&frame.payload) else {
+        return false;
+    };
+    assert!(rest.is_empty(), "subscription opener has no event body");
+    assert_eq!(envelope.receipt.op, Opcode::SubscribeReq.as_u16());
+    assert_eq!(envelope.receipt.outcome, ReceiptOutcome::Ok);
+    assert_eq!(
+        envelope.server_request_id,
+        envelope.receipt.server_request_id
+    );
+    true
 }

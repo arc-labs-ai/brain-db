@@ -95,7 +95,7 @@ impl Transaction {
     async fn dispatch(
         &self,
         fixture: &PublishedSpace,
-        request: RequestBody,
+        (key, request): ([u8; 16], RequestBody),
     ) -> Result<DispatchOutcome, OpError> {
         let space = self.authority.space();
         let ctx = fixture
@@ -105,7 +105,7 @@ impl Transaction {
             .with_caller_connection_id(CONN)
             .with_transaction_authority(self.authority.clone())
             .with_transaction_space_reader(fixture.read(space).clone())?;
-        dispatch(request, self.caller.clone(), &ctx).await
+        dispatch(request, self.caller.clone().with_operation_key(key), &ctx).await
     }
 }
 
@@ -123,14 +123,13 @@ fn txn_buffered_memory_is_stamped_with_caller_namespace() {
             EncodeRequest {
                 text: "the acme deployment shipped on friday".into(),
                 session_id: 1,
-                request_id: [0x11; 16],
                 txn_id: Some(txn.id),
                 occurred_at_unix_nanos: None,
                 act_as: None,
                 wait: WaitMode::Ack,
                 allow_duplicates: false,
             },
-            &txn.caller,
+            &txn.caller.clone().with_operation_key([0x11; 16]),
             &fixture.context_for(space).planner_ctx,
         )
         .unwrap()
@@ -187,25 +186,29 @@ fn txn_link_and_unlink_stay_inside_the_owning_space() {
         let source = seed("acme alpha");
         let target = seed("acme beta");
         let link = |txn_id, request_id| {
-            RequestBody::Link(LinkRequest {
-                source: source.raw(),
-                target: target.raw(),
-                kind: EdgeKindWire::Caused,
-                weight: 0.5,
+            (
                 request_id,
-                txn_id: Some(txn_id),
-                act_as: None,
-            })
+                RequestBody::Link(LinkRequest {
+                    source: source.raw(),
+                    target: target.raw(),
+                    kind: EdgeKindWire::Caused,
+                    weight: 0.5,
+                    txn_id: Some(txn_id),
+                    act_as: None,
+                }),
+            )
         };
         let unlink = |txn_id, request_id| {
-            RequestBody::Unlink(UnlinkRequest {
-                source: source.raw(),
-                target: target.raw(),
-                kind: EdgeKindWire::Caused,
+            (
                 request_id,
-                txn_id: Some(txn_id),
-                act_as: None,
-            })
+                RequestBody::Unlink(UnlinkRequest {
+                    source: source.raw(),
+                    target: target.raw(),
+                    kind: EdgeKindWire::Caused,
+                    txn_id: Some(txn_id),
+                    act_as: None,
+                }),
+            )
         };
 
         let owner = Transaction::begin(&fixture, space, [2; 16]);

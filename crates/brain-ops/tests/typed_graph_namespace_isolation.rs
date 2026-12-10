@@ -204,7 +204,6 @@ fn resolve_entity(fix: &PublishedSpace, space: SpaceId, name: &str) -> EntityRes
         resolution_context: String::new(),
         entity_type_hint: 0,
         allow_create: false,
-        request_id: [0u8; 16],
         act_as: None,
     };
     let outcome =

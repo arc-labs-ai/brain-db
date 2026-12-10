@@ -58,6 +58,7 @@ where
 }
 
 async fn send_frame(client: &mut TcpStream, frame: Frame) -> std::io::Result<()> {
+    let frame = support_harness::with_request_envelope(frame);
     client.write_all(&frame.encode()).await?;
     client.flush().await
 }
@@ -110,7 +111,6 @@ async fn encode_text(client: &mut TcpStream, stream_id: u32, text: &str) {
     let req = EncodeRequest {
         text: text.into(),
         session_id: 0,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -136,7 +136,6 @@ async fn encode_text(client: &mut TcpStream, stream_id: u32, text: &str) {
 async fn create_space(client: &mut TcpStream) {
     let body = RequestBody::SpaceCreate(SpaceCreateRequest {
         metadata: None,
-        request_id: *uuid::Uuid::now_v7().as_bytes(),
         act_as: None,
     });
     let opcode = body.opcode().as_u16();
@@ -181,7 +180,6 @@ fn recall_request() -> RecallRequest {
         include_edges: false,
         include_graph: false,
         include_text: false,
-        request_id: Some(*uuid::Uuid::now_v7().as_bytes()),
         txn_id: None,
         act_as: None,
         // No shape declared and no cell addressed: the answer is PASSAGES,

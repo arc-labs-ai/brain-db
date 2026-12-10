@@ -752,7 +752,7 @@ pub fn entity_type_list_in(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brain_core::{EntityType, MemoryId, NamespaceId, RequestId, SessionId};
+    use brain_core::{EntityType, MemoryId, NamespaceId, SessionId};
     use brain_metadata::entity::ops::{entity_put, MentionWrite};
     use brain_metadata::tables::entity_mention::{
         fixture_entity_keys, AttributeIntent, MentionPayload, FIXTURE_SUBJECT,
@@ -772,7 +772,6 @@ mod tests {
             resolution_context,
             entity_type_hint: 0,
             allow_create: false,
-            request_id: RequestId::new().into(),
             act_as: None,
         };
 
@@ -916,7 +915,6 @@ mod tests {
             aliases: vec!["Priya".into(), "P. Patel".into()],
             attributes_blob: Vec::new(),
             session_id: 0,
-            request_id: [0; 16],
             act_as: None,
         };
         assert!(validate_entity_create_request(&req).is_ok());
@@ -952,7 +950,6 @@ mod tests {
             resolution_context: String::new(),
             entity_type_hint,
             allow_create: false,
-            request_id: [0; 16],
             act_as: None,
         };
 

@@ -299,7 +299,7 @@ fn unauthorized(err: &OpError) -> &str {
 
 /// Every currency-moving request, aimed at `target`, in one list so no test
 /// can cover three of the four by accident.
-fn all_four(target: [u8; 16], rid: u8) -> Vec<(&'static str, RequestBody)> {
+fn all_four(target: [u8; 16]) -> Vec<(&'static str, RequestBody)> {
     vec![
         (
             "STATEMENT_RETRACT",
@@ -307,7 +307,6 @@ fn all_four(target: [u8; 16], rid: u8) -> Vec<(&'static str, RequestBody)> {
                 statement_id: target,
                 reason: 2,
                 reason_message: "retract".into(),
-                request_id: [rid; 16],
                 act_as: None,
             }),
         ),
@@ -316,7 +315,6 @@ fn all_four(target: [u8; 16], rid: u8) -> Vec<(&'static str, RequestBody)> {
             RequestBody::StatementResolveConflict(StatementResolveConflictRequest {
                 survivor_statement_id: target,
                 reason_message: "resolve".into(),
-                request_id: [rid.wrapping_add(1); 16],
                 act_as: None,
             }),
         ),
@@ -325,7 +323,6 @@ fn all_four(target: [u8; 16], rid: u8) -> Vec<(&'static str, RequestBody)> {
             RequestBody::StatementVoid(StatementVoidRequest {
                 statement_id: target,
                 reason_message: "void".into(),
-                request_id: [rid.wrapping_add(2); 16],
                 act_as: None,
             }),
         ),
@@ -335,7 +332,6 @@ fn all_four(target: [u8; 16], rid: u8) -> Vec<(&'static str, RequestBody)> {
                 statement_id: target,
                 new_tier: tier_byte::REPORTED,
                 reason_message: "retier".into(),
-                request_id: [rid.wrapping_add(3); 16],
                 act_as: None,
             }),
         ),
@@ -358,7 +354,7 @@ fn a_key_without_resolve_is_refused_all_four_operations() {
         "RESOLVE must be in no bundle"
     );
 
-    for (op, body) in all_four(target, 0x30) {
+    for (op, body) in all_four(target) {
         let err = edit(&fix, body, fix.caller(bits::FULL)).expect_err(op);
         let msg = unauthorized(&err);
         assert!(
@@ -387,7 +383,7 @@ fn a_tier_below_the_contest_maximum_is_refused_whichever_side_it_argues_for() {
     // Side one: the Curated claim IS the target.
     set_tier(&fix.records, winner, tier_byte::CURATED);
     set_tier(&fix.records, loser, tier_byte::OBSERVED);
-    for (op, body) in all_four(winner, 0x40) {
+    for (op, body) in all_four(winner) {
         let err = edit(&fix, body, fix.caller(bits::RESOLVE)).expect_err(op);
         let msg = unauthorized(&err);
         assert!(
@@ -402,7 +398,7 @@ fn a_tier_below_the_contest_maximum_is_refused_whichever_side_it_argues_for() {
     // it.
     set_tier(&fix.records, winner, tier_byte::OBSERVED);
     set_tier(&fix.records, loser, tier_byte::CURATED);
-    for (op, body) in all_four(winner, 0x50) {
+    for (op, body) in all_four(winner) {
         let err = edit(&fix, body, fix.caller(bits::RESOLVE)).expect_err(op);
         let msg = unauthorized(&err);
         assert!(
@@ -429,7 +425,6 @@ fn a_delegated_identity_cannot_defeat_an_asserted_claim() {
         RequestBody::StatementVoid(StatementVoidRequest {
             statement_id: target,
             reason_message: "void".into(),
-            request_id: [0x61; 16],
             act_as: None,
         }),
         actor,
@@ -448,7 +443,6 @@ fn a_delegated_identity_cannot_defeat_an_asserted_claim() {
         RequestBody::StatementVoid(StatementVoidRequest {
             statement_id: target,
             reason_message: "void".into(),
-            request_id: [0x62; 16],
             act_as: None,
         }),
         fix.caller(bits::RESOLVE),
@@ -473,7 +467,6 @@ fn a_void_reverts_the_valid_to_it_caused_and_the_displaced_claim_reads_current()
         RequestBody::StatementVoid(StatementVoidRequest {
             statement_id: winner,
             reason_message: "the import double-counted; it was never true".into(),
-            request_id: [0x71; 16],
             act_as: None,
         }),
         fix.caller(bits::RESOLVE),
@@ -535,7 +528,6 @@ fn a_void_reverts_the_valid_to_it_caused_and_the_displaced_claim_reads_current()
         RequestBody::StatementVoid(StatementVoidRequest {
             statement_id: winner,
             reason_message: "again".into(),
-            request_id: [0x72; 16],
             act_as: None,
         }),
         fix.caller(bits::RESOLVE),
@@ -558,42 +550,29 @@ fn retier_is_gated_on_resolve_and_never_raises_above_the_actors_ceiling() {
     let target = fix.create_claim(2, subject, PREDICATE, StatementKind::Fact, "berlin", T1, 0);
     set_tier(&fix.records, target, tier_byte::OBSERVED);
 
-    let retier = |new_tier: u8, rid: u8| {
+    let retier = |new_tier: u8| {
         RequestBody::StatementRetier(StatementRetierRequest {
             statement_id: target,
             new_tier,
             reason_message: "reviewed".into(),
-            request_id: [rid; 16],
             act_as: None,
         })
     };
 
     // ADMIN is not the gate.
-    let err = edit(
-        &fix,
-        retier(tier_byte::ASSERTED, 0x81),
-        fix.caller(bits::ADMIN),
-    )
-    .expect_err("ADMIN alone must not re-tier");
+    let err = edit(&fix, retier(tier_byte::ASSERTED), fix.caller(bits::ADMIN))
+        .expect_err("ADMIN alone must not re-tier");
     assert!(unauthorized(&err).contains("CURRENCY_MOVE"));
 
     // Raising above the actor's own ceiling is refused even with RESOLVE.
-    let err = edit(
-        &fix,
-        retier(tier_byte::CURATED, 0x82),
-        fix.caller(bits::RESOLVE),
-    )
-    .expect_err("a tier is never settable above the acting identity's own");
+    let err = edit(&fix, retier(tier_byte::CURATED), fix.caller(bits::RESOLVE))
+        .expect_err("a tier is never settable above the acting identity's own");
     let msg = unauthorized(&err);
     assert!(msg.contains("Curated") && msg.contains("Asserted"), "{msg}");
 
     // Lowering, and raising to the actor's own ceiling, are both allowed.
-    let out = edit(
-        &fix,
-        retier(tier_byte::ASSERTED, 0x83),
-        fix.caller(bits::RESOLVE),
-    )
-    .expect("re-tier to the actor's own ceiling");
+    let out = edit(&fix, retier(tier_byte::ASSERTED), fix.caller(bits::RESOLVE))
+        .expect("re-tier to the actor's own ceiling");
     match out {
         ResponseBody::StatementRetier(r) => {
             assert_eq!(r.previous_tier, tier_byte::OBSERVED);
@@ -602,12 +581,8 @@ fn retier_is_gated_on_resolve_and_never_raises_above_the_actors_ceiling() {
     }
     assert_eq!(read_row(&fix.records, target).tier, tier_byte::ASSERTED);
 
-    let out = edit(
-        &fix,
-        retier(tier_byte::REPORTED, 0x84),
-        fix.caller(bits::RESOLVE),
-    )
-    .expect("lowering a tier is always allowed");
+    let out = edit(&fix, retier(tier_byte::REPORTED), fix.caller(bits::RESOLVE))
+        .expect("lowering a tier is always allowed");
     match out {
         ResponseBody::StatementRetier(r) => assert_eq!(r.previous_tier, tier_byte::ASSERTED),
         other => panic!("expected StatementRetier, got {other:?}"),
@@ -629,7 +604,6 @@ fn resolve_conflict_refuses_a_cell_with_no_open_contest() {
         RequestBody::StatementResolveConflict(StatementResolveConflictRequest {
             survivor_statement_id: target,
             reason_message: "resolve".into(),
-            request_id: [0x91; 16],
             act_as: None,
         }),
         fix.caller(bits::RESOLVE),
@@ -653,7 +627,7 @@ fn resolve_conflict_refuses_a_cell_with_no_open_contest() {
 fn an_absent_target_is_not_found_before_the_tier_gate_speaks() {
     let fix = fixture();
     let unknown = StatementId::new().to_bytes();
-    for (op, body) in all_four(unknown, 0xA0) {
+    for (op, body) in all_four(unknown) {
         let err = edit(&fix, body, fix.caller(bits::RESOLVE)).expect_err(op);
         assert_eq!(
             err.error_code(),
@@ -678,24 +652,22 @@ fn retract_needs_resolve_and_then_reports_a_grace_deadline() {
     let subject = fix.seed_entity("ada");
     let target = fix.create_claim(2, subject, PREDICATE, StatementKind::Fact, "berlin", T1, 0);
 
-    let retract = |rid: u8| {
+    let retract = || {
         RequestBody::StatementRetract(StatementRetractRequest {
             statement_id: target,
             reason: 4,
             reason_message: "wrong extraction".into(),
-            request_id: [rid; 16],
             act_as: None,
         })
     };
 
     // The gate: the write bundle, and even `FULL`, is refused.
-    let err =
-        edit(&fix, retract(0x50), fix.caller(bits::FULL)).expect_err("FULL carries no RESOLVE");
+    let err = edit(&fix, retract(), fix.caller(bits::FULL)).expect_err("FULL carries no RESOLVE");
     unauthorized(&err);
 
     // With the bit, an `Asserted` identity against its own `Asserted`
     // claim is at the contest maximum, so the operation runs.
-    let out = edit(&fix, retract(0x51), fix.caller(bits::FULL | bits::RESOLVE))
+    let out = edit(&fix, retract(), fix.caller(bits::FULL | bits::RESOLVE))
         .expect("retract with RESOLVE at the contest maximum");
     match out {
         ResponseBody::StatementRetract(r) => {
