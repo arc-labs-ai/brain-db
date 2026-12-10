@@ -337,7 +337,7 @@ async fn validate_dry_run_returns_would_be_version() {
         RequestBody::SchemaValidate(SchemaValidateRequest {
             schema_document: ACME_V1.into(),
             act_as: None,
-            scope: SchemaScope::Space,
+            scope: Some(SchemaScope::Space),
         }),
     )
     .await;
@@ -365,7 +365,7 @@ async fn validate_dry_run_returns_would_be_version() {
         RequestBody::SchemaValidate(SchemaValidateRequest {
             schema_document: ACME_V1.into(),
             act_as: None,
-            scope: SchemaScope::Space,
+            scope: Some(SchemaScope::Space),
         }),
     )
     .await;

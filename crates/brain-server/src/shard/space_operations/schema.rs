@@ -73,7 +73,7 @@ fn request_scope(request: &RequestBody) -> Option<SchemaScope> {
         RequestBody::SchemaUpload(request) => Some(request.scope),
         RequestBody::SchemaReplace(request) => Some(request.scope),
         RequestBody::SchemaDrop(request) => Some(request.scope),
-        RequestBody::SchemaValidate(request) => Some(request.scope),
+        RequestBody::SchemaValidate(request) => Some(request.scope.unwrap_or(SchemaScope::Space)),
         _ => None,
     }
 }

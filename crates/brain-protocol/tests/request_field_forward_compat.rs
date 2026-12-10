@@ -322,7 +322,7 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
         "SchemaUploadRequest",
         &["schema_document", "dry_run", "allow_breaking", "scope"],
     ),
-    ("SchemaValidateRequest", &["schema_document", "scope"]),
+    ("SchemaValidateRequest", &["schema_document"]),
     ("SessionCreateRequest", &["session_id"]),
     ("SessionDeleteRequest", &["session_id"]),
     ("SessionListRequest", &["limit"]),

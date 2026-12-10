@@ -125,7 +125,7 @@ fn a_delegation_that_names_nothing_can_do_nothing() {
         let validate = RequestBody::SchemaValidate(SchemaValidateRequest {
             schema_document: SCHEMA.into(),
             act_as: act_as(bits::RECALL),
-            scope: SchemaScope::Space,
+            scope: Some(SchemaScope::Space),
         });
         assert_schema_owner(&delegated(&fixture, bits::RECALL), validate);
     })

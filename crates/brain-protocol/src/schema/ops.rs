@@ -122,18 +122,9 @@ pub struct SchemaValidateRequest {
     /// connection's own key-bound identity. See [`ActAs`].
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub act_as: Option<ActAs>,
-    /// Which scope the document would be validated against: the namespace
-    /// base, or an overlay at the caller's effective space.
-    ///
-    /// VALIDATE exists to predict UPLOAD, and an upload resolves its
-    /// references against the scope it lands in. Validating a space's
-    /// document against the namespace base reports references to the
-    /// space's own types as undeclared and predicts the wrong next version,
-    /// so the selector has to be the same one UPLOAD takes.
-    ///
-    /// ALWAYS ON THE WIRE, for the reason stated on
-    /// [`SchemaUploadRequest::scope`].
-    pub scope: SchemaScope,
+    /// Explicit validation scope. Omission lets Brain resolve the scope.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub scope: Option<SchemaScope>,
 }
 
 /// `SCHEMA_REPLACE` (`0x0127`). Destructive counterpart to

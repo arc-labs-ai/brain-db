@@ -3780,7 +3780,7 @@ fn corpus() -> Vec<Case> {
         schema_document: "namespace org\ndefine relation_type mentors { from Person to Person }\n"
             .into(),
         act_as: None,
-        scope: SchemaScope::Namespace,
+        scope: Some(SchemaScope::Namespace),
     };
     cases.push(req_case(
         "req_schema_validate",
@@ -3860,7 +3860,7 @@ fn corpus() -> Vec<Case> {
     ));
     let schema_validate_act_as = SchemaValidateRequest {
         act_as: tenant(0),
-        scope: SchemaScope::Space,
+        scope: Some(SchemaScope::Space),
         ..schema_validate_req.clone()
     };
     cases.push(req_case(

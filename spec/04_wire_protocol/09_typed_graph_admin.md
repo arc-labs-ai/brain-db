@@ -89,7 +89,8 @@ itself alone and a namespace-wide lookup is never answered from one space's
 private declaration.
 
 **Which operations carry `scope`.** `SCHEMA_UPLOAD`, `SCHEMA_VALIDATE`,
-`SCHEMA_REPLACE` and `SCHEMA_DROP` all do, always on the wire. `SCHEMA_GET`
+`SCHEMA_REPLACE` and `SCHEMA_DROP` all do. Only `SCHEMA_VALIDATE` permits
+omission. `SCHEMA_GET`
 and `SCHEMA_LIST` do not, and the asymmetry is the point: a write has to say
 where it lands, because inferring the scope from `act_as.space` would turn
 every ordinary namespace-wide upload into a per-space overlay — nearly every
@@ -214,8 +215,11 @@ There is no per-version `change_summary`. A listing is an index, not a changelog
 pub struct SchemaValidateRequest {
     pub schema_document: String,
     pub act_as: Option<ActAs>,
+    pub scope: Option<SchemaScope>,
 }
 ```
+
+When the request addresses an exact space, omission selects that space.
 
 #### Response — `SchemaValidateResponse`
 

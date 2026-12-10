@@ -1066,7 +1066,7 @@ mod tests {
             RequestBody::SchemaValidate(SchemaValidateRequest {
                 schema_document: "namespace acme\n".into(),
                 act_as: Some(sel.clone()),
-                scope: SchemaScope::Namespace,
+                scope: Some(SchemaScope::Namespace),
             }),
             RequestBody::SchemaReplace(SchemaReplaceRequest {
                 schema_document: "namespace acme\n".into(),

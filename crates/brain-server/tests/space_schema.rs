@@ -542,7 +542,7 @@ async fn a_space_caller_declares_and_validates_at_space_scope_only() {
         })
     };
     assert_eq!(
-        error_code(&svc.call(validate(SchemaScope::Namespace)).await),
+        error_code(&svc.call(validate(Some(SchemaScope::Namespace))).await),
         ErrorCodeWire::InvalidArgument as u16,
         "validating at scope=namespace is refused for a space caller"
     );
@@ -553,13 +553,16 @@ async fn a_space_caller_declares_and_validates_at_space_scope_only() {
         }
         other => panic!("SCHEMA_VALIDATE failed: {other:?}"),
     };
-    assert_eq!(would_be(svc.call(validate(SchemaScope::Space)).await), 1);
+    assert_eq!(
+        would_be(svc.call(validate(Some(SchemaScope::Space))).await),
+        1
+    );
     svc.upload(TARGET, *uuid::Uuid::now_v7().as_bytes(), ROLES, false)
         .await;
     assert_eq!(
-        would_be(svc.call(validate(SchemaScope::Space)).await),
+        would_be(svc.call(validate(None)).await),
         2,
-        "validate predicts the space's next version"
+        "omitted scope validates against the space's next version"
     );
     assert_eq!(
         schema_records(data_dir.path()),
