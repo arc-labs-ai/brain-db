@@ -18,7 +18,8 @@ use brain_metadata::{
 };
 use brain_ops::{
     dispatch,
-    handlers::txn::{begin_scoped, TxnAuthority, TxnStore},
+    handlers::txn::{begin_scoped, handle_txn_begin, TxnAuthority, TxnStore},
+    link::{handle_link, handle_unlink},
     test_support::run_in_glommio,
     ErrorCode, NativeSingleOperation, OpError, OpsContext, RequestCaller,
 };
@@ -113,16 +114,21 @@ impl Fixture {
         response
     }
 
-    fn preview_unlink(&self) -> UnlinkResponse {
-        let body = RequestBody::Unlink(UnlinkRequest {
+    fn unlink(&self) -> UnlinkRequest {
+        UnlinkRequest {
             source: self.source.raw(),
             target: self.target.raw(),
             kind: EdgeKindWire::Caused,
             request_id: [20; 16],
             txn_id: None,
             act_as: None,
-        });
-        let ResponseBody::Unlink(response) = self.preview(body).unwrap() else {
+        }
+    }
+
+    fn preview_unlink(&self) -> UnlinkResponse {
+        let ResponseBody::Unlink(response) =
+            self.preview(RequestBody::Unlink(self.unlink())).unwrap()
+        else {
             panic!("expected UNLINK response");
         };
         response
@@ -346,4 +352,98 @@ fn unlink_previews_removal_of_existing_edge() {
 fn unlink_non_existent_edge_returns_false_not_error() {
     let fix = Fixture::new();
     assert!(!fix.preview_unlink().removed);
+}
+
+#[test]
+fn transaction_link_and_unlink_require_an_exact_reader() {
+    run_in_glommio(|| async {
+        let fix = Fixture::new();
+        let txn_id = [6; 16];
+        let connection_id = [7; 16];
+        let ctx = fix
+            .published
+            .context_for(fix.space)
+            .clone()
+            .with_txn_store(Arc::new(TxnStore::default()))
+            .with_caller_connection_id(connection_id);
+        handle_txn_begin(
+            TxnBeginRequest {
+                txn_id,
+                timeout_seconds: 60,
+                act_as: None,
+            },
+            connection_id,
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+        let mut link = fix.link(fix.target.raw(), EdgeKindWire::Caused, 0.5);
+        link.txn_id = Some(txn_id);
+        let mut unlink = fix.unlink();
+        unlink.txn_id = Some(txn_id);
+
+        let link_error = handle_link(link, &ctx).await.unwrap_err();
+        let unlink_error = handle_unlink(unlink, &ctx).await.unwrap_err();
+        assert_eq!(link_error.error_code(), ErrorCode::TxnNotFound);
+        assert_eq!(unlink_error.error_code(), ErrorCode::TxnNotFound);
+        assert_eq!(
+            ctx.with_transaction_buffer(txn_id, |buf| Ok(buf.ops_count()))
+                .unwrap(),
+            0
+        );
+        fix.assert_no_link();
+    });
+}
+
+#[test]
+fn transaction_link_and_unlink_require_a_transaction_id() {
+    run_in_glommio(|| async {
+        let fix = Fixture::new();
+        let txn_id = [6; 16];
+        let ctx = fix.begin(txn_id);
+        let link = fix.link(fix.target.raw(), EdgeKindWire::Caused, 0.5);
+
+        let link_error = handle_link(link, &ctx).await.unwrap_err();
+        let unlink_error = handle_unlink(fix.unlink(), &ctx).await.unwrap_err();
+        assert_eq!(link_error.error_code(), ErrorCode::TxnNotFound);
+        assert_eq!(unlink_error.error_code(), ErrorCode::TxnNotFound);
+        assert_eq!(
+            ctx.with_transaction_buffer(txn_id, |buf| Ok(buf.ops_count()))
+                .unwrap(),
+            0
+        );
+        fix.assert_no_link();
+    });
+}
+
+#[test]
+fn exact_transaction_link_and_unlink_replay_the_original_preview() {
+    run_in_glommio(|| async {
+        let fix = Fixture::new();
+        let txn_id = [6; 16];
+        let ctx = fix.begin(txn_id);
+        let mut link = fix.link(fix.target.raw(), EdgeKindWire::Caused, 0.5);
+        link.txn_id = Some(txn_id);
+        let mut unlink = fix.unlink();
+        unlink.txn_id = Some(txn_id);
+
+        let first_link = handle_link(link.clone(), &ctx).await.unwrap();
+        let replayed_link = handle_link(link, &ctx).await.unwrap();
+        assert!(!first_link.already_existed);
+        assert!(!replayed_link.already_existed);
+        assert_eq!(
+            replayed_link.created_at_unix_nanos,
+            first_link.created_at_unix_nanos
+        );
+
+        assert!(handle_unlink(unlink.clone(), &ctx).await.unwrap().removed);
+        assert!(handle_unlink(unlink, &ctx).await.unwrap().removed);
+        assert_eq!(
+            ctx.with_transaction_buffer(txn_id, |buf| Ok(buf.ops_count()))
+                .unwrap(),
+            2
+        );
+        fix.assert_no_link();
+    });
 }

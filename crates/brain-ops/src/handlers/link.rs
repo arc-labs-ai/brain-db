@@ -1,293 +1,49 @@
-//! LINK / UNLINK handlers — submit Link / Unlink phases through the
-//! unified writer; in-TXN ops buffer for later commit.
+//! LINK and UNLINK validation and preview for an exact space generation.
 
 use crate::clock::now_unix_nanos;
 use brain_core::edges::edge::EdgeWeight;
-use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NodeRef, RequestId};
-use brain_planner::{LinkOp, UnlinkOp, WriterError};
+use brain_core::{EdgeKind, MemoryId, RequestId};
+use brain_planner::{executor::ResidentSpaceRead, LinkOp, UnlinkOp};
 use brain_protocol::envelope::request::{EdgeKindWire, LinkRequest, UnlinkRequest};
 use brain_protocol::envelope::response::{LinkResponse, UnlinkResponse};
-use redb::ReadableTable;
 
-use crate::apply::edge::{require_live_owned_endpoint, EndpointRefusal};
+use crate::apply::edge::EndpointRefusal;
 use crate::context::OpsContext;
 use crate::error::OpError;
 use crate::handlers::forget::GenerationRows;
-use crate::handlers::writer_handle::real_writer_handle;
 use crate::state::idempotency::{hash_link_request, hash_unlink_request};
 use crate::txn::{BufferedLink, BufferedReplay, BufferedUnlink, TxnBuffer};
-use crate::write::{Phase, PhaseAck, Write, WriteId};
 
 pub async fn handle_link(req: LinkRequest, ctx: &OpsContext) -> Result<LinkResponse, OpError> {
-    let kind = EdgeKind::from(req.kind);
-    let weight = EdgeWeight::new(req.weight, kind)
-        .map_err(|err| OpError::InvalidRequest(format!("LINK {err}")))?
-        .get();
-    validate_distinct_endpoints("LINK", req.source, req.target)?;
-
-    if let Some(txn_id) = req.txn_id {
-        return handle_link_in_txn(req, txn_id, ctx).await;
-    }
-
-    let source = MemoryId::from(req.source);
-    let target = MemoryId::from(req.target);
-
-    let real_writer = real_writer_handle(ctx)?;
-    let write_id =
-        WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
-    let request_hash = hash_link_request(&LinkOp {
-        request_id: RequestId::from(req.request_id),
-        source,
-        target,
-        kind,
-        weight,
-        space_id: ctx.executor.caller_space,
-    });
-
-    // Idempotency replay short-circuit + conflict detection.
-    match real_writer.idempotency_lookup(write_id, Some(request_hash)) {
-        crate::writer::submit::CacheLookup::Hit(_cached) => {
-            // Idempotency replay: mirror the original
-            // outcome transparently. The original was a successful
-            // insert, so `already_existed=false` — same shape as the
-            // first response. No fresh write — counts don't bump again
-            // because submit returns early before apply_link runs.
-            return Ok(LinkResponse {
-                source: source.into(),
-                target: target.into(),
-                kind: EdgeKindWire::from(kind),
-                weight,
-                created_at_unix_nanos: 0,
-                already_existed: false,
-            });
-        }
-        crate::writer::submit::CacheLookup::Conflict => {
-            return Err(map_writer_err(WriterError::Conflict(
-                "link request_id replay with different params".into(),
-            )));
-        }
-        crate::writer::submit::CacheLookup::Miss => {}
-    }
-
-    // Validate endpoints + compute already_existed in one rtxn. The
-    // wire response needs `already_existed` to distinguish a fresh
-    // edge from an overwrite, and the submit ack doesn't surface it.
-    let already_existed = peek_link_state(ctx, source, target, kind)?;
-
-    let created_at = now_unix_nanos();
-    let phase = Phase::Link {
-        from: NodeRef::Memory(source),
-        to: NodeRef::Memory(target),
-        kind: EdgeKindRef::Builtin(kind),
-        weight,
-        origin: brain_metadata::tables::edge::origin::EXPLICIT,
-        derived_by: brain_metadata::tables::edge::derived_by::CLIENT,
-        disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
-        created_at_unix_nanos: created_at,
-    };
-    let write = Write::single(write_id, ctx.executor.caller_space, phase)
-        .with_namespace(ctx.executor.caller_namespace)
-        .with_request_hash(request_hash);
-    let ack = real_writer.submit(write).await.map_err(map_writer_err)?;
-
-    // Project the single PhaseAck back into the wire shape.
-    debug_assert!(matches!(ack.single_phase(), PhaseAck::Linked));
-    Ok(LinkResponse {
-        source: source.into(),
-        target: target.into(),
-        kind: EdgeKindWire::from(kind),
-        weight,
-        created_at_unix_nanos: created_at,
-        already_existed,
-    })
-}
-
-/// Validate both endpoints and check for an existing edge in one read transaction.
-fn peek_link_state(
-    ctx: &OpsContext,
-    source: MemoryId,
-    target: MemoryId,
-    kind: EdgeKind,
-) -> Result<bool, OpError> {
-    let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
-        OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
-    })?;
-    let mem_t = rtxn
-        .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
-        .map_err(|e| {
-            OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
-        })?;
-    let caller =
-        brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
-    for (role, id) in [("source", source), ("target", target)] {
-        require_live_owned_endpoint(&mem_t, caller, id)
-            .map_err(link_read_error)?
-            .map_err(|refusal| refusal.into_op_error(role, id))?;
-    }
-
-    let edges_t = rtxn
-        .open_table(brain_metadata::tables::edge::EDGES_TABLE)
-        .map_err(|e| {
-            OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
-        })?;
-    let key = brain_metadata::tables::edge::EdgeKey {
-        from: NodeRef::Memory(source),
-        kind: EdgeKindRef::Builtin(kind),
-        to: NodeRef::Memory(target),
-        disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
-    }
-    .encode();
-    let found = {
-        let found = edges_t
-            .get(key.as_slice())
-            .map_err(link_read_error)?
-            .is_some();
-        found
-    };
-    Ok(found)
-}
-
-fn link_read_error(error: impl std::fmt::Display) -> OpError {
-    OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(
-        error.to_string(),
-    ))
+    validated_link_weight(&req)?;
+    let (txn_id, reader) = exact_transaction(ctx, req.txn_id)?;
+    handle_link_in_txn(req, txn_id, ctx, reader)
 }
 
 pub async fn handle_unlink(
     req: UnlinkRequest,
     ctx: &OpsContext,
 ) -> Result<UnlinkResponse, OpError> {
-    validate_distinct_endpoints("UNLINK", req.source, req.target)?;
-
-    if let Some(txn_id) = req.txn_id {
-        return handle_unlink_in_txn(req, txn_id, ctx).await;
-    }
-    let source = MemoryId::from(req.source);
-    let target = MemoryId::from(req.target);
-    let kind = EdgeKind::from(req.kind);
-
-    let real_writer = real_writer_handle(ctx)?;
-    let write_id =
-        WriteId::from_request(RequestId::from(req.request_id), ctx.executor.caller_space);
-    let request_hash = hash_unlink_request(&UnlinkOp {
-        request_id: RequestId::from(req.request_id),
-        source,
-        target,
-        kind,
-        space_id: ctx.executor.caller_space,
-    });
-
-    match real_writer.idempotency_lookup(write_id, Some(request_hash)) {
-        crate::writer::submit::CacheLookup::Hit(_cached) => {
-            // Replay mirrors the original outcome. The first call had
-            // an existing edge to remove (otherwise it would have been
-            // a no-op and stamped removed=false; we only stamp the
-            // cache after the wtxn commits, so the first call's ack
-            // existing means it actually removed something).
-            return Ok(UnlinkResponse {
-                source: source.into(),
-                target: target.into(),
-                kind: EdgeKindWire::from(kind),
-                removed: true,
-            });
-        }
-        crate::writer::submit::CacheLookup::Conflict => {
-            return Err(map_writer_err(WriterError::Conflict(
-                "unlink request_id replay with different params".into(),
-            )));
-        }
-        crate::writer::submit::CacheLookup::Miss => {}
-    }
-
-    // Peek the edge to compute `removed`: the wire response needs to
-    // distinguish a real delete from a no-op, and apply_unlink doesn't
-    // surface it on its phase ack. The peek is scoped the way the apply
-    // guard is, so an edge the caller does not own reports `removed: false`
-    // — the answer an absent edge gets — and the flag is never an existence
-    // oracle over another tenant's graph.
-    let removed = committed_endpoint_ownership(ctx, source, target)? == [true, true]
-        && peek_edge_exists(ctx, source, target, kind)?;
-
-    let phase = Phase::Unlink {
-        from: NodeRef::Memory(source),
-        to: NodeRef::Memory(target),
-        kind: EdgeKindRef::Builtin(kind),
-        disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
-    };
-    let write = Write::single(write_id, ctx.executor.caller_space, phase)
-        .with_namespace(ctx.executor.caller_namespace)
-        .with_request_hash(request_hash);
-    let ack = real_writer.submit(write).await.map_err(map_writer_err)?;
-    debug_assert!(matches!(ack.single_phase(), PhaseAck::Unlinked));
-    Ok(UnlinkResponse {
-        source: source.into(),
-        target: target.into(),
-        kind: EdgeKindWire::from(kind),
-        removed,
-    })
+    validate_unlink(&req)?;
+    let (txn_id, reader) = exact_transaction(ctx, req.txn_id)?;
+    handle_unlink_in_txn(req, txn_id, ctx, reader)
 }
 
-/// Whether the caller's `(namespace, space)` owns each committed endpoint.
-/// An endpoint that is missing, or owned by another
-/// tenant, answers `false` — the same answer, so a caller learns nothing
-/// about ids outside its own scope. UNLINK uses this to decide whether the
-/// edge is its to report on at all; the apply layer re-asks inside the write
-/// txn as the authoritative guard.
-fn committed_endpoint_ownership(
+fn exact_transaction(
     ctx: &OpsContext,
-    source: MemoryId,
-    target: MemoryId,
-) -> Result<[bool; 2], OpError> {
-    let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
-        OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
-    })?;
-    let mem_t = rtxn
-        .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
-        .map_err(|e| {
-            OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
-        })?;
-    let caller =
-        brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
-    let owned = |id: MemoryId| -> bool {
-        mem_t
-            .get(id.to_be_bytes())
-            .ok()
-            .flatten()
-            .map(|g| g.value())
-            .is_some_and(|m| caller.owns(m.namespace_id, m.space_id_bytes))
-    };
-    Ok([owned(source), owned(target)])
+    txn_id: Option<[u8; 16]>,
+) -> Result<([u8; 16], &ResidentSpaceRead), OpError> {
+    let txn_id = txn_id.ok_or(OpError::TxnNotFound)?;
+    let reader = ctx
+        .transaction_space_reader(txn_id)?
+        .ok_or(OpError::TxnNotFound)?;
+    Ok((txn_id, reader))
 }
 
-fn transaction_link_endpoint_states(
-    ctx: &OpsContext,
-    txn_id: [u8; 16],
-    source: MemoryId,
-    target: MemoryId,
-) -> Result<[TransactionEndpointState; 2], OpError> {
-    if let Some(reader) = ctx.transaction_space_reader(txn_id)? {
-        return exact_endpoint_states(reader, source, target);
-    }
-    let rtxn = ctx
-        .executor
-        .tenant_store()?
-        .read_txn()
-        .map_err(link_read_error)?;
-    let mem_t = rtxn
-        .open_table(brain_metadata::tables::memory::MEMORIES_TABLE)
-        .map_err(link_read_error)?;
-    let caller =
-        brain_metadata::RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
-    let mut states = [TransactionEndpointState::Missing; 2];
-    for (index, id) in [source, target].into_iter().enumerate() {
-        states[index] =
-            match require_live_owned_endpoint(&mem_t, caller, id).map_err(link_read_error)? {
-                Ok(()) => TransactionEndpointState::Active,
-                Err(EndpointRefusal::NotFound) => TransactionEndpointState::Missing,
-                Err(EndpointRefusal::Forgotten) => TransactionEndpointState::Forgotten,
-            };
-    }
-    Ok(states)
+fn link_read_error(error: impl std::fmt::Display) -> OpError {
+    OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(
+        error.to_string(),
+    ))
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -325,69 +81,12 @@ fn exact_endpoint_states(
     ])
 }
 
-fn transaction_endpoint_ownership(
-    ctx: &OpsContext,
-    txn_id: [u8; 16],
-    source: MemoryId,
-    target: MemoryId,
-) -> Result<[bool; 2], OpError> {
-    if let Some(reader) = ctx.transaction_space_reader(txn_id)? {
-        return Ok(exact_endpoint_states(reader, source, target)?
-            .map(|state| state == TransactionEndpointState::Active));
-    }
-    committed_endpoint_ownership(ctx, source, target)
-}
-
-fn transaction_edge_exists(
-    ctx: &OpsContext,
-    txn_id: [u8; 16],
-    source: MemoryId,
-    kind: EdgeKind,
-    target: MemoryId,
-) -> Result<bool, OpError> {
-    if let Some(reader) = ctx.transaction_space_reader(txn_id)? {
-        return reader
-            .memory_edge_exists(source, kind, target)
-            .map_err(link_read_error);
-    }
-    peek_edge_exists(ctx, source, target, kind)
-}
-
-/// Read EDGES_TABLE for the (source, kind, target) tuple. Returns
-/// `true` if the canonical forward row exists. Used by handle_unlink
-/// to compute the `removed` wire flag pre-submit.
-fn peek_edge_exists(
-    ctx: &OpsContext,
-    source: MemoryId,
-    target: MemoryId,
-    kind: EdgeKind,
-) -> Result<bool, OpError> {
-    let rtxn = ctx.executor.tenant_store()?.read_txn().map_err(|e| {
-        OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
-    })?;
-    let edges_t = rtxn
-        .open_table(brain_metadata::tables::edge::EDGES_TABLE)
-        .map_err(|e| {
-            OpError::ExecError(brain_planner::ExecError::MetadataReadFailed(e.to_string()))
-        })?;
-    let key = brain_metadata::tables::edge::EdgeKey {
-        from: NodeRef::Memory(source),
-        kind: EdgeKindRef::Builtin(kind),
-        to: NodeRef::Memory(target),
-        disambiguator: brain_metadata::tables::edge::zero_disambiguator(),
-    }
-    .encode();
-    let hit = edges_t.get(key.as_slice()).ok().flatten();
-    Ok(hit.is_some())
-}
-
-async fn handle_link_in_txn(
+fn handle_link_in_txn(
     req: LinkRequest,
     txn_id: [u8; 16],
     ctx: &OpsContext,
+    reader: &ResidentSpaceRead,
 ) -> Result<LinkResponse, OpError> {
-    ctx.validate_transaction_active(txn_id)?;
-
     let source = MemoryId::from(req.source);
     let target = MemoryId::from(req.target);
     let kind = EdgeKind::from(req.kind);
@@ -440,9 +139,11 @@ async fn handle_link_in_txn(
         return Ok(resp);
     }
 
-    let committed = transaction_link_endpoint_states(ctx, txn_id, source, target)?;
+    let committed = exact_endpoint_states(reader, source, target)?;
     let committed_has = !committed.contains(&TransactionEndpointState::Forgotten)
-        && transaction_edge_exists(ctx, txn_id, source, kind, target)?;
+        && reader
+            .memory_edge_exists(source, kind, target)
+            .map_err(link_read_error)?;
     ctx.with_transaction_buffer(txn_id, |buf| {
         if let Some(response) = replay(buf)? {
             return Ok(response);
@@ -501,13 +202,12 @@ async fn handle_link_in_txn(
     })
 }
 
-async fn handle_unlink_in_txn(
+fn handle_unlink_in_txn(
     req: UnlinkRequest,
     txn_id: [u8; 16],
     ctx: &OpsContext,
+    reader: &ResidentSpaceRead,
 ) -> Result<UnlinkResponse, OpError> {
-    ctx.validate_transaction_active(txn_id)?;
-
     let source = MemoryId::from(req.source);
     let target = MemoryId::from(req.target);
     let kind = EdgeKind::from(req.kind);
@@ -561,9 +261,12 @@ async fn handle_unlink_in_txn(
     // When the caller owns both endpoints through committed memories or buffered ENCODEs,
     // UNLINK marks the edge identity even if the edge is absent, so Forget excludes a later
     // LINK of that identity from its removal count and the transaction lens hides it.
-    let ownership = transaction_endpoint_ownership(ctx, txn_id, source, target)?;
-    let committed_has =
-        ownership == [true; 2] && transaction_edge_exists(ctx, txn_id, source, kind, target)?;
+    let ownership = exact_endpoint_states(reader, source, target)?
+        .map(|state| state == TransactionEndpointState::Active);
+    let committed_has = ownership == [true; 2]
+        && reader
+            .memory_edge_exists(source, kind, target)
+            .map_err(link_read_error)?;
     let created_at = now_unix_nanos();
     let buffered = BufferedUnlink {
         source,
@@ -677,12 +380,6 @@ fn validate_distinct_endpoints(op: &str, source: u128, target: u128) -> Result<(
         )));
     }
     Ok(())
-}
-
-/// Project a writer fault into the wire error taxonomy. The writer's own
-/// variants already carry the classification, so this forwards them intact.
-fn map_writer_err(err: WriterError) -> OpError {
-    OpError::ExecError(brain_planner::ExecError::WriterFailed(err))
 }
 
 #[cfg(test)]
