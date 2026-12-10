@@ -7608,7 +7608,7 @@ mod tests {
         .await
         .expect("a held status read must not park data dispatch");
         assert!(
-            matches!(data, Err(DispatchError::Op(OpError::Unauthorized(_)))),
+            matches!(data, Err(DispatchError::Op(OpError::SpaceRequired))),
             "an unscoped TXN_COMMIT is refused before its transaction is looked up: {data:?}"
         );
         gate.release();
@@ -8436,7 +8436,7 @@ mod tests {
             )
             .await;
         assert!(
-            matches!(&unscoped, Err(DispatchError::Op(OpError::Unauthorized(_)))),
+            matches!(&unscoped, Err(DispatchError::Op(OpError::SpaceRequired))),
             "{unscoped:?}"
         );
         for (request, existed) in [(2, true), (3, false)] {
