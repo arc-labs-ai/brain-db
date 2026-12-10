@@ -70,7 +70,6 @@ use brain_protocol::{
     GraphNodeKindWire,
 };
 
-use crate::context::OpsContext;
 use crate::error::OpError;
 
 /// Cursor wire-format version. A mismatch means the cursor is stale.
@@ -142,19 +141,6 @@ const FLAG_TOMBSTONED: u8 = 0b0100;
 const FLAG_MEMORY_EDGES: u8 = 0b1000;
 
 type StmtKey = (u32, [u8; 16], [u8; 16], u8, u32, u8, [u8; 16]);
-
-pub fn handle_graph_fetch(
-    req: GraphFetchRequest,
-    ctx: &OpsContext,
-) -> Result<GraphFetchResponseFrame, OpError> {
-    let store = ctx.executor.tenant_store()?;
-    let keys = store.entity_keys()?;
-    let rtxn = store
-        .read_txn()
-        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-    let scope = RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
-    graph_fetch_in(&rtxn, scope, keys, req)
-}
 
 /// GRAPH_FETCH of one store's read transaction: one page of `scope`'s typed
 /// graph and the cursor that resumes it. `keys` names entities and opens the

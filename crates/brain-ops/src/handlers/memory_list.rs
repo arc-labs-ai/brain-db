@@ -23,14 +23,12 @@ use brain_metadata::tables::memory::{
     SPACE_TIMELINE_KEY_LEN,
 };
 use brain_metadata::RowScope;
-use brain_metadata::TextReader;
 use brain_protocol::{
     MemoryListDirWire, MemoryListItem, MemoryListRequest, MemoryListResponseFrame,
     MemoryListSortWire, MemoryListTimeAxisWire,
 };
 use redb::ReadableTable;
 
-use crate::context::OpsContext;
 use crate::error::OpError;
 use crate::handlers::cursor::PageBudget;
 use crate::handlers::limits::{check_entry_count, MEMORY_LIST_KINDS_MAX_ENTRIES};
@@ -60,24 +58,6 @@ const MAX_LIMIT: u32 = 100;
 // CBOR allowance for the item map and its field names (205 bytes),
 // fixed values (up to 118 bytes), and the text length prefix (up to 9 bytes).
 const ITEM_OVERHEAD_BYTES: usize = 205 + 118 + 9;
-
-pub async fn handle_memory_list(
-    req: MemoryListRequest,
-    ctx: &OpsContext,
-) -> Result<MemoryListResponseFrame, OpError> {
-    let scope = RowScope::new(ctx.executor.caller_namespace, ctx.executor.caller_space);
-    let store = ctx.executor.tenant_store()?;
-    let rtxn = store
-        .read_txn()
-        .map_err(|e| OpError::Internal(format!("read_txn: {e}")))?;
-    let texts = TextReader::open(&rtxn, store.subject_keys(), scope)
-        .map_err(|e| OpError::Internal(format!("open texts: {e}")))?;
-    memory_list_in(&rtxn, scope, req, |row| {
-        texts
-            .get_string(row.memory_id())
-            .map_err(|e| OpError::Internal(format!("text read: {e}")))
-    })
-}
 
 /// MEMORY_LIST answered from `rtxn` for a caller in `scope`: one keyset page
 /// of the scope's memory timeline. `text_of` opens one listed row's text.
