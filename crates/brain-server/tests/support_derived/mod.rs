@@ -285,21 +285,15 @@ impl Client {
         }
     }
 
-    /// Poll until extraction has named `name` in the space, and answer the
-    /// entity's id and type.
-    pub async fn wait_extracted(&mut self, space: Space, name: &str) -> ([u8; 16], u32) {
-        let started = Instant::now();
-        let entity = loop {
-            let answer = self.resolve(space, name, 0).await;
-            if answer.outcome == brain_protocol::ResolutionOutcomeWire::Resolved {
-                break answer.resolved_entity;
-            }
-            assert!(
-                started.elapsed() < POLL_DEADLINE,
-                "{name} was never extracted in {space:?}"
-            );
-            tokio::time::sleep(POLL_INTERVAL).await;
-        };
+    /// Read an entity named by a completed extraction.
+    pub async fn extracted_entity(&mut self, space: Space, name: &str) -> ([u8; 16], u32) {
+        let answer = self.resolve(space, name, 0).await;
+        assert_eq!(
+            answer.outcome,
+            brain_protocol::ResolutionOutcomeWire::Resolved,
+            "{name} was not extracted in {space:?}"
+        );
+        let entity = answer.resolved_entity;
         let request = RequestBody::EntityGet(EntityGetRequest {
             entity_id: entity,
             act_as: space.act_as("reader"),
@@ -450,6 +444,22 @@ impl Subscription {
                 outcome,
                 edges_written,
             });
+        }
+    }
+
+    /// Wait for successful extraction of every requested memory.
+    pub async fn wait_for_extraction(&mut self, memories: &[u128]) {
+        let deadline = Instant::now() + POLL_DEADLINE;
+        let mut pending = memories.to_vec();
+        while !pending.is_empty() {
+            let event = self
+                .next_stage(deadline.saturating_duration_since(Instant::now()))
+                .await
+                .unwrap_or_else(|| panic!("extractor stages did not complete for {pending:?}"));
+            if event.kind == StageKind::Extractor && pending.contains(&event.memory) {
+                assert_eq!(event.outcome, StageOutcome::Ok, "{event:?}");
+                pending.retain(|memory| *memory != event.memory);
+            }
         }
     }
 

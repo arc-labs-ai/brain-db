@@ -972,7 +972,7 @@ mod tests {
                     txn_id: Some(txn_id),
                     act_as: None,
                 }),
-                caller.clone(),
+                caller.clone().with_operation_key([1; 16]),
                 &transaction_ctx,
             )
             .await
@@ -989,7 +989,7 @@ mod tests {
                     txn_id: Some(txn_id),
                     act_as: None,
                 }),
-                caller.clone(),
+                caller.clone().with_operation_key([2; 16]),
                 &transaction_ctx,
             )
             .await
@@ -1004,7 +1004,7 @@ mod tests {
                     txn_id: Some(txn_id),
                     act_as: None,
                 }),
-                caller,
+                caller.with_operation_key([3; 16]),
                 &transaction_ctx,
             )
             .await

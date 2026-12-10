@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use brain_metadata::SpaceWork;
-use brain_protocol::{ResolutionOutcomeWire, StageKind, StageOutcome};
+use brain_protocol::ResolutionOutcomeWire;
 
 use brain_server::config;
 
@@ -88,19 +88,9 @@ async fn entities_resolve_by_vector_only_in_their_own_space() {
         .encode(TARGET, SUBJECT, "A. Johnson met B. Smith on 2024-03-01.")
         .await
         .memory_id;
-    let deadline = Instant::now() + POLL_DEADLINE;
-    loop {
-        let event = events
-            .next_stage(deadline.saturating_duration_since(Instant::now()))
-            .await
-            .expect("the encoded memory's extractor stage must complete");
-        if event.memory == memory && event.kind == StageKind::Extractor {
-            assert_eq!(event.outcome, StageOutcome::Ok, "{event:?}");
-            break;
-        }
-    }
+    events.wait_for_extraction(&[memory]).await;
     drop(events);
-    let (extracted, person) = svc.wait_extracted(TARGET, "A. Johnson").await;
+    let (extracted, person) = svc.extracted_entity(TARGET, "A. Johnson").await;
     let acme = svc.create_entity(TARGET, SUBJECT, ORGANIZATION, ACME).await;
     let johnson = svc
         .wait_resolved_by_vector(TARGET, JOHNSON_VARIANT, person)
@@ -288,12 +278,15 @@ async fn an_entity_that_loses_its_name_settles_and_its_hint_clears() {
     // The names a memory's extraction finds cannot be embedded, so they wait
     // under the space's hint.
     dispatcher.fail_texts(&["Q. Ghost", "R. Phantom"]);
+    let mut events = Subscription::open(&server, TARGET).await;
     let memory = svc
         .encode(TARGET, SUBJECT, "Q. Ghost met R. Phantom.")
         .await
         .memory_id;
-    svc.wait_extracted(TARGET, "Q. Ghost").await;
-    svc.wait_extracted(TARGET, "R. Phantom").await;
+    events.wait_for_extraction(&[memory]).await;
+    drop(events);
+    svc.extracted_entity(TARGET, "Q. Ghost").await;
+    svc.extracted_entity(TARGET, "R. Phantom").await;
     let marked = open_copy(&control, scratch.path()).expect("the control store opens");
     assert!(hint_pending(&marked, TARGET, SpaceWork::EntityVectors));
 

@@ -103,6 +103,7 @@ async fn link_stages_settle_in_their_space_and_edges_stay_there() {
         svc.create_space(space, SUBJECT).await;
     }
     let mut target_events = Subscription::open(&server, TARGET).await;
+    let mut extraction_events = Subscription::open(&server, TARGET).await;
     let mut sibling_events = Subscription::open(&server, SIBLING).await;
 
     let first = svc.encode(TARGET, SUBJECT, INVOICE).await;
@@ -183,18 +184,13 @@ async fn link_stages_settle_in_their_space_and_edges_stay_there() {
         (memory_bytes(b), WIRE_SIMILAR_TO, memory_bytes(a)),
     );
     let followed = (memory_bytes(a), WIRE_FOLLOWED_BY, memory_bytes(b));
-    let started = Instant::now();
-    let wire = loop {
-        let edges = wire_memory_edges(&mut svc, TARGET).await;
-        if edges.contains(&followed) && (edges.contains(&ab) || edges.contains(&ba)) {
-            break edges;
-        }
-        assert!(
-            started.elapsed() < POLL_DEADLINE,
-            "the target's graph never showed A-B: {edges:?}"
-        );
-        tokio::time::sleep(POLL_INTERVAL).await;
-    };
+    extraction_events.wait_for_extraction(&[a, b]).await;
+    drop(extraction_events);
+    let wire = wire_memory_edges(&mut svc, TARGET).await;
+    assert!(
+        wire.contains(&followed) && (wire.contains(&ab) || wire.contains(&ba)),
+        "{wire:?}"
+    );
     let target_ids: Vec<[u8; 16]> = target_memories.iter().copied().map(memory_bytes).collect();
     assert!(
         wire.iter()
