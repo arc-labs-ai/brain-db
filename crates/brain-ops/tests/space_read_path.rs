@@ -208,6 +208,7 @@ mod tests {
             brain_metadata::namespace::namespace_intern_or_get(&wtxn, "tenant", 1).unwrap();
         wtxn.commit().unwrap();
 
+        drop(fixture.tenant);
         let mut ctx = fixture.ctx;
         ctx.executor = ctx.executor.with_caller_namespace(namespace);
         let tenant = tenant_store_for(&ctx, namespace);
