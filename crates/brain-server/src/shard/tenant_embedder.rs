@@ -419,36 +419,36 @@ impl TenantEmbedderResolver for StoreTenantEmbedderResolver {
         namespace: &str,
         space: [u8; 16],
     ) -> Result<Option<Arc<dyn Dispatcher>>, TenantEmbedderResolutionError> {
-        let resolved = {
+        let resolved = self
+            .credentials
+            .resolve(namespace, space, CredentialPurpose::Embedding)
+            .map_err(TenantEmbedderResolutionError::CredentialLookup)?;
+        let mut superseded = [None, None];
+        {
             let mut held = self.dispatchers.lock();
-            let resolved = self
-                .credentials
-                .resolve(namespace, space, CredentialPurpose::Embedding)
-                .map_err(TenantEmbedderResolutionError::CredentialLookup)?;
             match &resolved {
                 None => {
-                    held.remove(namespace, space);
-                    held.remove(namespace, SPACE_BASE);
+                    superseded[0] = held.remove(namespace, space);
+                    superseded[1] = held.remove(namespace, SPACE_BASE);
                 }
                 Some(status) => {
                     if status.space != space {
-                        held.remove(namespace, space);
+                        superseded[0] = held.remove(namespace, space);
                     }
                     if let Some(found) = held.get(namespace, status.space) {
                         if found.status == *status {
                             return Ok(Some(found.dispatcher.clone()));
                         }
                     }
-                    held.remove(namespace, status.space);
+                    superseded[1] = held.remove(namespace, status.space);
                 }
             }
-            resolved
-        };
+        }
+        drop(superseded);
         let Some(status) = resolved else {
             return Ok(None);
         };
         let dispatcher = self.build(namespace, space, &status)?;
-        let mut held = self.dispatchers.lock();
         let current = self
             .credentials
             .resolve(namespace, space, CredentialPurpose::Embedding)
@@ -456,6 +456,7 @@ impl TenantEmbedderResolver for StoreTenantEmbedderResolver {
         if current.as_ref() != Some(&status) {
             return Err(TenantEmbedderResolutionError::CredentialChanged);
         }
+        let mut held = self.dispatchers.lock();
         if let Some(found) = held.get(namespace, status.space) {
             if found.status == status {
                 return Ok(Some(Arc::clone(&found.dispatcher)));
@@ -668,7 +669,7 @@ mod tests {
     /// A one-shard deployment holding `NS` and `OTHER_NS`, and an access
     /// facade over the directories they own. Each namespace's credentials
     /// land in its own directory under `dir`.
-    fn access(dir: &tempfile::TempDir, ring: KeyRing) -> Arc<LlmCredentialAccess> {
+    fn directory(dir: &tempfile::TempDir) -> Arc<ShardNamespaceDirectory> {
         let shard = Arc::new(
             brain_metadata::MetadataDb::open(dir.path().join("metadata.redb"))
                 .expect("the shard store"),
@@ -683,13 +684,14 @@ mod tests {
         }
         let stores =
             brain_planner::executor::context::NamespaceStores::new(shard, dir.path().to_path_buf());
-        Arc::new(LlmCredentialAccess::new(
-            Arc::new(ring),
-            Arc::new(ShardNamespaceDirectory::new(
-                stores.shared().clone(),
-                stores.catalog().clone(),
-            )),
+        Arc::new(ShardNamespaceDirectory::new(
+            stores.shared().clone(),
+            stores.catalog().clone(),
         ))
+    }
+
+    fn access(dir: &tempfile::TempDir, ring: KeyRing) -> Arc<LlmCredentialAccess> {
+        Arc::new(LlmCredentialAccess::new(Arc::new(ring), directory(dir)))
     }
 
     fn ring() -> KeyRing {
@@ -737,6 +739,65 @@ mod tests {
         let vector = futures_lite::future::block_on(d.embed("a memory"))
             .expect("the scripted endpoint answers");
         assert_eq!(vector[0], 1.0);
+    }
+
+    #[test]
+    fn tenant_embedder_unlocked_resolve_lets_other_namespaces_proceed() {
+        use crate::shard::credential_resolver::tests::ParkedCredentialDirectory;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // Park either the initial resolution or the post-build recheck.
+        for park_on_call in [1, 3] {
+            let dir = tempfile::tempdir().unwrap();
+            let directory = directory(&dir);
+            let ring = Arc::new(ring());
+            {
+                let seed = LlmCredentialAccess::new(Arc::clone(&ring), directory.clone());
+                for namespace in [NS, OTHER_NS] {
+                    register(
+                        &seed,
+                        DeclScope::base(namespace),
+                        CredentialPurpose::Embedding,
+                        BASE_URL,
+                        "sk-tenant-embedding",
+                        NOW,
+                    );
+                }
+            }
+            let (parked, entered, release) =
+                ParkedCredentialDirectory::new(directory, NS, park_on_call);
+            let access = Arc::new(LlmCredentialAccess::new(ring, parked));
+            let resolver = resolver(access, &ScriptedTransport::new());
+            let held = resolver
+                .embedder_for(OTHER_NS, SPACE_BASE)
+                .unwrap()
+                .unwrap();
+
+            std::thread::scope(|threads| {
+                let first = threads.spawn(|| resolver.embedder_for(NS, SPACE_BASE));
+                entered
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("namespace A must reach its credential lookup");
+                let (done, result) = mpsc::channel();
+                let resolver = &resolver;
+                let sibling = threads.spawn(move || {
+                    let dispatcher = resolver.embedder_for(OTHER_NS, SPACE_BASE);
+                    done.send(dispatcher)
+                        .expect("report namespace B resolution");
+                });
+
+                let resolved = result.recv_timeout(Duration::from_secs(2));
+                release.send(()).expect("release namespace A lookup");
+                assert!(first.join().unwrap().unwrap().is_some());
+                sibling.join().unwrap();
+                let found = resolved
+                    .expect("namespace B stalled behind namespace A's credential lookup")
+                    .unwrap()
+                    .unwrap();
+                assert!(Arc::ptr_eq(&held, &found));
+            });
+        }
     }
 
     /// A registered embedding credential at the namespace base serves that tenant's embedder.
