@@ -7445,8 +7445,8 @@ mod native_encode_owner {
     use brain_ops::{DispatchOutcome, RequestCaller};
     use brain_protocol::envelope::{request::RequestBody, response::ResponseBody};
     use brain_protocol::{
-        EncodeRequest, EncodeResponse, SpaceCreateRequest, TxnAbortRequest, TxnBeginRequest,
-        TxnCommitRequest, WaitMode,
+        EncodeRequest, EncodeResponse, MemoryInspectRequest, SpaceCreateRequest,
+        SpaceDeleteRequest, TxnAbortRequest, TxnBeginRequest, TxnCommitRequest, WaitMode,
     };
     use brain_server::shard::{
         credential_resolver::ShardCredentials, keys, spawn_shard, DispatchError, ShardClassifier,
@@ -7565,9 +7565,17 @@ mod native_encode_owner {
         }
 
         async fn call(&self, body: RequestBody) -> Result<ResponseBody, OpError> {
+            self.call_as(body, self.caller.clone()).await
+        }
+
+        async fn call_as(
+            &self,
+            body: RequestBody,
+            caller: RequestCaller,
+        ) -> Result<ResponseBody, OpError> {
             match self
                 .shard
-                .dispatch_op(body, self.caller.clone(), tracing::Span::none())
+                .dispatch_op(body, caller, tracing::Span::none())
                 .await
             {
                 Ok(DispatchOutcome::Single(response)) => Ok(response),
@@ -7649,6 +7657,90 @@ mod native_encode_owner {
             wait: WaitMode::Ack,
             allow_duplicates: false,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn space_owner_lifecycle() {
+        use brain_metadata::api_keys::bits;
+        use brain_ops::ErrorCode;
+
+        let owner = Owner::start().await;
+        let scratch = TempDir::new().unwrap();
+        let active = || active_records(owner.root.path(), SPACE, Some(scratch.path()));
+        let (original, records) = active();
+        let create = |id| {
+            RequestBody::SpaceCreate(SpaceCreateRequest {
+                metadata: None,
+                request_id: [id; 16],
+                act_as: None,
+            })
+        };
+        let delete = |id| {
+            RequestBody::SpaceDelete(SpaceDeleteRequest {
+                request_id: [id; 16],
+                act_as: None,
+            })
+        };
+
+        let replay = owner.call(create(99)).await.unwrap();
+        let ResponseBody::SpaceCreate(replay) = replay else {
+            panic!("expected original create receipt");
+        };
+        assert!(replay.created);
+        let existing = owner.call(create(100)).await.unwrap();
+        let ResponseBody::SpaceCreate(existing) = existing else {
+            panic!("expected existing space");
+        };
+        assert!(!existing.created);
+        assert_eq!(replay.space, SPACE.name);
+        assert_eq!(existing.created_at_unix_nanos, replay.created_at_unix_nanos);
+
+        let memory = owner
+            .encode(request(101, "generation one memory", None))
+            .await
+            .unwrap();
+        let inspect = || {
+            RequestBody::MemoryInspect(MemoryInspectRequest {
+                memory_id: memory.memory_id,
+                act_as: None,
+            })
+        };
+        let mut reader = owner.caller.clone();
+        reader.permissions = bits::RECALL;
+        for refused in [create(102), delete(103)] {
+            let error = owner.call_as(refused, reader.clone()).await.unwrap_err();
+            assert_eq!(error.error_code(), ErrorCode::Unauthorized);
+            assert_eq!(
+                active().0,
+                original,
+                "refusal changed the active generation"
+            );
+        }
+        assert!(matches!(
+            owner.call(inspect()).await.unwrap(),
+            ResponseBody::MemoryInspect(response) if response.text == "generation one memory"
+        ));
+        assert!(matches!(
+            owner.call(delete(104)).await.unwrap(),
+            ResponseBody::SpaceDelete(response) if response.existed && response.memories_forgotten == 1
+        ));
+        let absent = owner.call(inspect()).await.unwrap_err();
+        assert_eq!(absent.error_code(), ErrorCode::InvalidRequest);
+        assert!(matches!(
+            owner.call(delete(105)).await.unwrap(),
+            ResponseBody::SpaceDelete(response) if !response.existed
+        ));
+        assert!(matches!(
+            owner.call(create(106)).await.unwrap(),
+            ResponseBody::SpaceCreate(response) if response.created && response.memory_count == 0
+        ));
+        let fresh = active().0;
+        assert_eq!(fresh.space(), original.space());
+        assert_ne!(fresh.generation(), original.generation());
+        assert!(!records.exists());
+        let old_memory = owner.call(inspect()).await.unwrap_err();
+        assert_eq!(old_memory.error_code(), ErrorCode::MemoryNotFound);
+        assert!(owner.finish((1, 0)).await.is_empty());
     }
 
     async fn tenant_endpoint() -> (String, Arc<AtomicUsize>) {

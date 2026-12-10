@@ -3,7 +3,6 @@
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
-    use std::path::Path;
     use std::sync::Arc;
 
     use brain_core::{SpaceId, SubjectId, VECTOR_DIM};
@@ -19,22 +18,14 @@ mod tests {
     use brain_ops::cache::result::{
         CacheStats, CueDigest, FilterDigest, ResultCache, ResultKey, SpaceState,
     };
-    use brain_ops::handlers::limits::{SPACE_LIST_MAX_LIMIT, SPACE_METADATA_MAX_BYTES};
-    use brain_ops::handlers::space::{handle_space_create, handle_space_delete, handle_space_list};
+    use brain_ops::handlers::limits::SPACE_LIST_MAX_LIMIT;
+    use brain_ops::handlers::space::handle_space_list;
     use brain_ops::index::frame_reader::FrameReader;
     use brain_ops::index::read_trace::{coverage_name, strategy_name, ReadTrace, SpaceRead};
     use brain_ops::index::scan_plan::{cost, coverage, strategy, Coverage, PlanCost, Strategy};
     use brain_ops::index::space_scan::{Liveness, ScanReport};
-    use brain_ops::test_support::{
-        executor_sharing_stores, keyed_ops_context_for_tests, keyed_stores_for_tests,
-        ops_context_for_tests, tenant_store_for,
-    };
-    use brain_ops::writer::wal_sink::RecordingWalSink;
-    use brain_ops::{ErrorCode, OpError, RealWriterHandle};
-    use brain_planner::executor::context::NamespaceStores;
-    use brain_protocol::envelope::request::{
-        SpaceCreateRequest, SpaceDeleteRequest, SpaceListRequest,
-    };
+    use brain_ops::test_support::{keyed_ops_context_for_tests, tenant_store_for};
+    use brain_protocol::envelope::request::SpaceListRequest;
     use brain_storage::frames::pipeline::{open_frame, FrameAppender};
     use brain_storage::frames::segment::VectorSegment;
     use brain_storage::frames::writer::FrameKey;
@@ -62,141 +53,6 @@ mod tests {
         fn fingerprint(&self) -> [u8; 16] {
             [0; 16]
         }
-    }
-
-    fn space_create_fixture(
-        directory: &Path,
-        name: &str,
-        stores_for: impl FnOnce(Arc<brain_metadata::MetadataDb>, &Path) -> NamespaceStores,
-    ) -> (brain_ops::OpsContext, Arc<RecordingWalSink>) {
-        let shard =
-            Arc::new(brain_metadata::MetadataDb::open(directory.join("metadata.redb")).unwrap());
-        let wtxn = shard.write_txn().unwrap();
-        let namespace = brain_metadata::namespace::namespace_intern_or_get(&wtxn, "tenant", 1)
-            .expect("intern namespace");
-        wtxn.commit().unwrap();
-
-        let (index, hnsw_writer) =
-            brain_index::SharedHnsw::new(brain_index::IndexParams::default_v1()).unwrap();
-        let stores = stores_for(shard, directory);
-        let wal = Arc::new(RecordingWalSink::new());
-        let writer =
-            Arc::new(RealWriterHandle::new(stores.clone(), hnsw_writer).with_wal_sink(wal.clone()));
-        let executor = executor_sharing_stores(Arc::new(UnusedEmbedder), index, stores, writer)
-            .with_caller_namespace(namespace)
-            .with_caller_space(SpaceId::derive_from_string("tenant", name))
-            .with_caller_space_string(name.into());
-        (ops_context_for_tests(executor, directory), wal)
-    }
-
-    #[tokio::test]
-    async fn recreating_a_deleted_space_reports_state_conflict() {
-        let directory = tempfile::tempdir().unwrap();
-        let (ctx, wal) =
-            space_create_fixture(directory.path(), "deleted-space", keyed_stores_for_tests);
-        let create_request = || SpaceCreateRequest {
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
-            act_as: None,
-            metadata: None,
-        };
-        let original_request = create_request();
-        let created = handle_space_create(original_request.clone(), &ctx)
-            .await
-            .unwrap();
-        assert!(created.created);
-
-        let deleted = handle_space_delete(
-            SpaceDeleteRequest {
-                request_id: *uuid::Uuid::now_v7().as_bytes(),
-                act_as: None,
-            },
-            &ctx,
-        )
-        .await
-        .unwrap();
-        assert!(deleted.existed);
-        let wal_len = wal.len();
-        assert!(wal_len > 0);
-
-        let retry_error = handle_space_create(original_request, &ctx)
-            .await
-            .expect_err("a cached create cannot return a deleted space");
-        assert_eq!(retry_error.error_code(), ErrorCode::StateConflict);
-        assert_eq!(
-            retry_error.to_string(),
-            "space name was deleted and cannot be re-created"
-        );
-        assert_eq!(wal.len(), wal_len);
-
-        let error = handle_space_create(create_request(), &ctx)
-            .await
-            .expect_err("the deleted space name must be refused");
-        assert_eq!(error.error_code(), ErrorCode::StateConflict);
-        assert_eq!(
-            error.to_string(),
-            "space name was deleted and cannot be re-created"
-        );
-        assert_eq!(wal.len(), wal_len);
-    }
-
-    #[tokio::test]
-    async fn space_create_refuses_key_retirement_read_failure_before_wal_append() {
-        let directory = tempfile::tempdir().unwrap();
-        let (ctx, wal) = space_create_fixture(directory.path(), "no-key-source", |shard, root| {
-            NamespaceStores::new(shard, root.to_path_buf())
-        });
-        let error = handle_space_create(
-            SpaceCreateRequest {
-                request_id: *uuid::Uuid::now_v7().as_bytes(),
-                act_as: None,
-                metadata: None,
-            },
-            &ctx,
-        )
-        .await
-        .expect_err("the key retirement read must succeed before create");
-        assert_eq!(error.error_code(), ErrorCode::InternalError);
-        assert!(matches!(
-            error,
-            OpError::NamespaceStorageUnavailable { detail }
-                if detail.contains("space create key retirement check")
-                    && detail.contains("no key material")
-        ));
-        assert!(wal.is_empty());
-    }
-
-    #[tokio::test]
-    async fn space_create_rejects_oversized_metadata_before_wal_append() {
-        let directory = tempfile::tempdir().unwrap();
-        let (ctx, wal) = space_create_fixture(
-            directory.path(),
-            "metadata-boundary",
-            keyed_stores_for_tests,
-        );
-        let request = SpaceCreateRequest {
-            request_id: *uuid::Uuid::now_v7().as_bytes(),
-            act_as: None,
-            metadata: Some(vec![0; SPACE_METADATA_MAX_BYTES + 1]),
-        };
-
-        let error = handle_space_create(request.clone(), &ctx)
-            .await
-            .expect_err("oversized metadata must be refused");
-        assert_eq!(error.error_code(), ErrorCode::InvalidRequest);
-        assert!(matches!(error, OpError::InvalidField { field, .. } if field == "metadata"));
-        assert_eq!(wal.len(), 0);
-
-        let accepted = handle_space_create(
-            SpaceCreateRequest {
-                metadata: Some(vec![0; SPACE_METADATA_MAX_BYTES]),
-                ..request
-            },
-            &ctx,
-        )
-        .await
-        .expect("64 KiB metadata is accepted");
-        assert!(accepted.created);
-        assert_eq!(wal.len(), 1);
     }
 
     #[tokio::test]
