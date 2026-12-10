@@ -4,10 +4,15 @@ Reference Grafana dashboards Brain ships with.
 
 ## 1. The dashboards
 
-Brain ships eight Grafana dashboard definitions, as JSON, in
+Brain ships Grafana dashboard definitions as JSON in
 `config/monitoring/dashboards/`:
 
-- **Overview**: high-level health.
+- **Overview**: health, request and refusal rates, stage latency, and resource use.
+- **Attribution**: executor work by shard, disk I/O and fsync, memory by structure, and provider calls and tokens.
+- **Drill-down**: operation rate and stage latency, shard queue and admission signals, traces, and CPU profiles.
+- **Memory-growth watch**: resident memory by structure, unattributed growth, and 24-hour and 7-day comparisons.
+- **Pipeline**: ENCODE and RECALL stage means, refusals, and write-lane backpressure and queues.
+- **Resources**: executor and blocking-pool work, disk I/O, resident memory, and provider activity.
 - **Per-shard**: detailed view of a single shard.
 - **Storage**: arena, WAL, metadata.
 - **HNSW**: index health.
@@ -16,14 +21,11 @@ Brain ships eight Grafana dashboard definitions, as JSON, in
 - **Errors**: error rates and breakdowns.
 - **Capacity**: utilization and growth.
 
-They use the metrics catalogued in [`01_signals.md`](01_signals.md). Every
-panel below names the series it reads, because a panel is a claim about a
-metric name and a label set: a query naming a label that does not exist returns
-empty and renders as a blank panel, with no error anywhere to notice. The
-three label facts that catch most panels are that the **request family carries
-no `shard` label**, the **connection and frame families carry none either**, and
-the **process families carry none** — per-shard breakdowns are only available
-on the families recorded inside a shard.
+The engine dashboards use the metrics catalogued in [Signals](01_signals.md).
+Request counters and stage histograms carry `shard`. Connection, frame and
+process metrics are process-wide. The API layer owns the Gateway → Brain
+dashboard and its ClickHouse datasource. That dashboard links to the engine
+trace by trace ID.
 
 ## 2. Overview dashboard
 
@@ -37,16 +39,12 @@ Panels:
   table showing the `version` and `git_commit` labels, not as a stat.
 - **Shards**: `brain_shards_total`.
 - **Active connections**: `sum(brain_connections_active)`.
-- **In-flight requests**: `sum(brain_request_active)`.
-- **Request rate by op**: `sum by (op) (rate(brain_request_total[5m]))`.
-- **Latency p50 / p99**:
-  `histogram_quantile(0.99, sum by (le) (rate(brain_request_duration_ms_bucket[5m])))`.
-  Add `op` to the `by` clause for a per-operation breakdown. Whatever threshold
-  line the panel draws is a **target**, not a level the engine has been
-  measured at — see §13.
-- **Error rate**: `sum(rate(brain_request_total{status="error"}[5m]))`. The
-  status values are `success`, `error` and `timeout` exactly — there is no
-  `error_<code>` form to match with a regex.
+- **Request rate by op**: `sum by (op) (rate(brain_requests_total[5m]))`.
+- **Refusal rate**: `sum(rate(brain_requests_total{outcome="refused"}[5m]))`.
+- **Stage latency p99**:
+  `histogram_quantile(0.99, sum by (op, stage, le) (rate(brain_stage_duration_seconds_bucket[5m])))`.
+- **Error rate**: `sum(rate(brain_requests_total{outcome="failed"}[5m]))`.
+
 - **Resident memory**: `process_memory_resident_bytes`.
 
 There is **no memory-count gauge** to put on this dashboard. The nearest
@@ -55,6 +53,15 @@ including tombstoned ones; a live count comes from `GET /v1/diagnostics/debug-sn
 metrics.
 
 This is the "first dashboard to look at" when something feels wrong.
+
+### Pipeline stage queries
+
+The Pipeline dashboard groups stage time by operation and stage. For mean
+stage time per shard-served request over a window, divide each stage's
+histogram sum rate by the operation's request rate with `shard!="none"`.
+For the mean duration among requests that reached a stage, divide its sum
+rate by its own histogram count rate. An operation's latency percentile
+cannot be calculated by adding its stage percentiles.
 
 ## 3. Per-shard dashboard
 
@@ -70,7 +77,7 @@ the `shard` label only exists on families recorded inside a shard:
   `brain_hnsw_tombstone_ratio`.
 - Read path: `brain_query_total`, `brain_query_latency_ms`,
   `brain_query_outcome_total`, and the `brain_retriever_*` lanes.
-- Write path: `brain_writer_submit_total`, `brain_writer_stage_duration_ms`,
+- Write path: `brain_writer_submit_total`, `brain_stage_duration_seconds{op="encode"}`,
   `brain_writer_apply_errors_total`.
 - Workers: the `brain_worker_*` family, labelled `(shard, worker)`.
 - Derivation backlog: `brain_extraction_queue_depth`,
@@ -197,9 +204,9 @@ Error breakdown.
 Panels:
 
 - **Request errors by op**:
-  `sum by (op) (rate(brain_request_total{status="error"}[5m]))`, and the same
-  for `status="timeout"`, which is a distinct terminal status rather than a
-  kind of error.
+  `sum by (op) (rate(brain_requests_total{outcome="failed"}[5m]))`. Filter
+  `outcome="refused"` for refusals.
+
 - **Write-path errors**:
   `sum by (phase, error) (rate(brain_writer_apply_errors_total[5m]))`. This is
   the family that says *which* write failed and why.
@@ -211,11 +218,8 @@ Panels:
   three edge workers. These mean a write succeeded and its derivation did not.
 - **Recent error details**: a logs panel, which needs Loki or Elastic.
 
-**Errors by code is not available from metrics, and errors by shard is not
-either.** `status` has three values and no code dimension, and the request
-family has no `shard` label. A per-code breakdown comes from the logs, where
-`error_code` is a field. `brain_writer_apply_errors_total{error=}` is the one
-emitted error-kind axis, and it covers the write path only.
+Group by `shard` for a shard breakdown. Read individual error codes from
+logs or receipts. Write-path apply errors also carry the `error` label.
 
 ## 9. Capacity dashboard
 
@@ -275,8 +279,7 @@ Common variables across dashboards:
   label — `label_values(brain_hnsw_node_count, shard)` works;
   `label_values(up, shard)` returns nothing, because `up` is Prometheus's own
   scrape series and carries `job` and `instance` only.
-- `$op`: which operation, from `label_values(brain_request_total, op)` — ten
-  values.
+- `$op`: which operation, from `label_values(brain_requests_total, op)`.
 - `$time_range`: time window, Grafana's built-in.
 
 These let one dashboard serve multiple shards and operations without
@@ -289,21 +292,13 @@ templates it literally: `{shard="$shard"}` against a family whose label is
 Some panels have associated alert rules (next file). Grafana shows alert state on the panel:
 
 ```
-[Latency p99 panel]
+[Stage latency p99 panel]
   Current:  <whatever this deployment is doing>
   Alert:    OK   (threshold: 50 ms — a TARGET, not a measured figure)
 ```
 
-**The 50 ms threshold is a design target.** No p99 has ever been measured on
-Brain — not for a request, not for a retriever lane, not for a write stage.
-Every percentile in this chapter and in chapter 19 is an intention, and the
-alert threshold is set from the intention.
-
-The practical consequence for a panel: a threshold line is a statement about
-what the deployment wants, so it has to be re-set against what the deployment
-actually does. Read the "current" value as the only measurement on the panel,
-and treat a breach as "slower than we intended", not "slower than Brain is
-known to be".
+The 50 ms line is a design target. Use the displayed stage p99 and the
+deployment's measured latency to assess a breach.
 
 ## 14. The "annotations"
 

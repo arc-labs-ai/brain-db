@@ -1,6 +1,6 @@
 # 17.01 Signals (Metrics, Logs, Traces)
 
-> **TL;DR.** Brain emits three observability signals: Prometheus / OpenMetrics-format metrics (counters, gauges, histograms — per-shard and per-operation, never per-tenant), structured logs in a compact or JSON format with consistent fields, and OpenTelemetry traces that nest the shard's spans under the connection layer's request span. Traces are server-side only: the wire carries no inbound trace context. All three are continuously emitted; operators consume them via Prometheus / Loki / Tempo or equivalents.
+> Brain exposes Prometheus metrics by shard and operation, structured logs, and sampled OpenTelemetry request traces with W3C context propagation.
 
 ## Metrics
 
@@ -11,17 +11,14 @@ The metrics Brain exposes — what they mean, how to read them, and why they exi
 Brain emits metrics in OpenMetrics format (Prometheus-compatible) on the `/metrics` HTTP endpoint:
 
 ```
-# HELP brain_request_total Total requests.
-# TYPE brain_request_total counter
-brain_request_total{op="encode",status="success"} 12345
-brain_request_total{op="recall",status="success"} 67890
+# HELP brain_requests_total Total requests.
+# TYPE brain_requests_total counter
+brain_requests_total{shard="0",op="encode",outcome="ok"} 12345
+brain_requests_total{shard="none",op="recall",outcome="refused"} 7
 
-# HELP brain_request_duration_ms Request duration histogram.
-# TYPE brain_request_duration_ms histogram
-brain_request_duration_ms_bucket{op="encode",le="0.005"} 100
-brain_request_duration_ms_bucket{op="encode",le="0.010"} 9000
-brain_request_duration_ms_bucket{op="encode",le="0.025"} 12000
-brain_request_duration_ms_bucket{op="encode",le="+Inf"} 12345
+# TYPE brain_stage_duration_seconds histogram
+brain_stage_duration_seconds_bucket{shard="0",op="encode",stage="wal",le="0.001024"} 9000
+brain_stage_duration_seconds_bucket{shard="0",op="encode",stage="wal",le="+Inf"} 12345
 ```
 
 The endpoint is on a separate port from the data plane (default 9091).
@@ -40,39 +37,44 @@ Per the [Prometheus naming guide](https://prometheus.io/docs/practices/naming/).
 
 ## 3. Request metrics
 
-Per-operation counters and histograms:
+| Request path | Stages in order |
+|---|---|
+| Shard-served ENCODE | queue, admit, route, embed, wal, apply, index, respond |
+| Shard-served RECALL | queue, admit, route, embed, plan, retrieve, rank, respond |
+| Other shard-served operations | queue, admit, route, execute, respond |
+| Refused at admit or route | Stages through the refusal, then respond |
+| Failed mid-operation | Stages reached, then respond |
+| Refused before shard service | No stages |
 
-```
-brain_request_total{op=, status=}
-brain_request_duration_ms{op=}           # histogram
-brain_request_active{op=}                # currently in-flight
-```
+The receipt stage codes are 0 `queue`, 1 `admit`, 2 `route`, 3 `embed`,
+4 `plan`, 5 `retrieve`, 6 `rank`, 7 `wal`, 8 `apply`, 9 `index`,
+10 `execute`, and 11 `respond`.
 
-The request family is **process-wide, not per-shard**. It is recorded at the
-connection layer before the request reaches a shard, so there is no `shard`
-label on any of the three
-(`crates/brain-server/src/metrics/format.rs:1620-1661`). Per-shard read and
-write volume comes from `brain_query_*` and `brain_writer_*`, which are
-recorded inside the shard and do carry one.
+The stage clock starts when the frame arrives on the connection task.
+`queue` ends when the shard picks up the request. The clock moves to the shard
+with the request, and each reached stage is marked once. `respond` runs from
+the end of the last work stage to the shard's reply and is marked before the
+receipt is built and folded into the recorder. Subsequent connection-level
+frame encoding is outside the stages and `total_us`.
 
-`op` takes exactly ten values — the operations that travel the dispatch path
-(`crates/brain-server/src/metrics/request.rs:38-49`):
+When counters are enabled, each shard folds a served request once into
+`brain_requests_total{shard,op,outcome}` and
+`brain_stage_duration_seconds{shard,op,stage}`. The outcome values are
+`ok`, `refused`, and `failed`. The connection layer counts pre-shard refusals
+with `shard="none",outcome="refused"`. SUBSCRIBE admission is counted at the
+connection layer. Each request contributes once.
 
-```
-encode, recall, plan, reason, forget, link, unlink,
-txn_begin, txn_commit, txn_abort
-```
+The shard owns its recorder. It uses fixed arrays of counters and 32 log₂
+histogram buckets per operation and stage, allocated at boot. Folding uses
+plain shard-local counters, without locks, allocations or awaits. Labels come
+from closed operation, stage and outcome sets. Namespace and space are never
+metric labels.
 
-The subscribe family, `ping`, `hello`, `auth` and `bye` are **not** on that
-path and are not counted here; they are visible through the connection and
-frame counters instead (`crates/brain-server/src/metrics/request.rs:123-130`).
-There is no `admin_*` op: admin traffic arrives on its own HTTP listener.
-
-`status` takes exactly three values — `success`, `error`, `timeout`
-(`crates/brain-server/src/metrics/request.rs:52-57`). `error` is the catch-all
-for every wire-level error response; there is no `error_<code>` form, so a
-matcher like `status=~"error.*"` buys nothing over `status="error"` and a
-per-code breakdown has to come from the logs.
+The counters and tracing switches can be updated through
+[`PUT /v1/telemetry`](04_admin_ops.md#telemetry). With the Cargo feature
+`telemetry` disabled, the recorder fold, request span building and span ring
+compile out and the scrape omits the recording families. The stage clock,
+receipts and receipt store operate in every build and switch state.
 
 ## 4. Server and shard metrics
 
@@ -107,49 +109,17 @@ alerting on.
 
 ## 5a. Write-path metrics
 
-The write path publishes its own family, which is where a slow write is
-diagnosed — `brain_request_duration_ms{op="encode"}` says a write is slow, these
-say which part of it is:
+Read write-stage timings from `brain_stage_duration_seconds{op="encode"}`.
+Submission accounting uses a fixed array indexed by the closed write-phase
+enum.
 
 ```
-brain_writer_stage_duration_ms{shard=,stage=}      # histogram, per write stage
 brain_writer_submit_total{shard=,phase=,outcome=}
-brain_writer_submit_duration_seconds{shard=,phase=} # histogram
-brain_writer_idempotency_total{shard=,outcome=}    # hit | miss | conflict
+brain_writer_submit_duration_seconds{shard=,phase=}
+brain_writer_idempotency_total{shard=,outcome=}
 brain_writer_wal_skip_total{shard=,phase=}
 brain_writer_apply_errors_total{shard=,phase=,error=}
 ```
-
-`stage` takes exactly five values
-(`crates/brain-ops/src/metrics/write_stage.rs:111-117`):
-
-| `stage` | What it times |
-|---|---|
-| `wal_append` | durable WAL append through the shard's sink, including the group-commit wait |
-| `redb_apply` | every phase applied into the open write transaction, plus the idempotency stamp — all the redb work *before* the commit |
-| `redb_commit` | `WriteTransaction::commit` on the shard's metadata DB |
-| `hnsw_insert` | vector insert into the shard's HNSW graph |
-| `tantivy_index` | hand-off of the memory text to the lexical indexer queue (the queue hand-off, not the indexing) |
-
-`redb_apply` and `redb_commit` are deliberately separate. Apply is how much
-work the write asks of redb; commit is what durability costs. One combined
-`redb` timer cannot tell a wide multi-phase write from a slow disk, and those
-have different remedies.
-
-Two consequences for reading these:
-
-- `wal_append` includes the group-commit window, so under light load it sits
-  near the 100 µs window rather than near the device's latency. A rise under
-  light load is the device; a fall under heavy load is batching working.
-- `tantivy_index` is a hand-off, so it is small and flat. Lexical-index lag
-  shows up in the indexer's own worker metrics, not here.
-
-Mind the two label vocabularies: `stage` on the stage histogram takes the five
-values above, while `phase` on the submit and skip counters names the write
-phase (`upsert_memory`, `link`, …). They are different axes — a stage is a step
-every write goes through, a phase is a kind of work a particular write asks
-for — and a query that mixes them up returns nothing rather than erroring
-(`crates/brain-server/src/metrics/format.rs:1175-1292`).
 
 ## 6. HNSW metrics
 
@@ -419,12 +389,15 @@ label: connections terminate at the connection layer, which fronts all shards.
 ## 9b. Tracing metrics
 
 ```
-brain_tracing_spans_dropped_total               # export buffer was full
-brain_tracing_export_errors_total               # OTLP export failed or timed out
+brain_trace_spans_sampled_total{shard}
+brain_trace_spans_dropped_total{shard}
+brain_trace_context_malformed_total
+brain_tracing_export_errors_total
 ```
 
-The observability pipeline reports its own failures. A dropped span is a hole in
-the trace that nothing else would reveal.
+A full shard ring drops the new record and increments that shard's drop
+counter. Malformed inbound trace context is counted by the server. Export
+errors count failed or timed-out exports.
 
 ## 10. Resource metrics
 
@@ -455,8 +428,8 @@ standard-named and unprefixed: they describe the process, not Brain.
 Most metrics are counters. Rates (req/s, errors/s) are derived in PromQL:
 
 ```
-rate(brain_request_total{op="encode",status="success"}[5m])
-sum(rate(brain_request_total[5m])) by (op)
+rate(brain_requests_total{op="encode",outcome="ok"}[5m])
+sum(rate(brain_requests_total[5m])) by (op)
 ```
 
 The dashboards (next file) show these.
@@ -475,11 +448,9 @@ histogram (`crates/brain-server/src/metrics/histogram.rs:31-34`). The bounds are
 deployments cannot be aggregated across them, and the whole point of exposing a
 histogram rather than a quantile is that it aggregates.
 
-These are the default bounds, which the request and query latency families use.
-A family whose range is known to be narrower sets its own — the write-stage
-histogram gives each stage its own bounds, because a WAL append and a Tantivy
-hand-off do not share a useful scale. Read the `le` values on the series rather
-than assuming the defaults.
+Query latency families use the default bounds. The stage recorder indexes
+fixed log₂ buckets using integer microseconds, caps the index at 31 and
+exposes the histogram in seconds. Read the `le` values on the series.
 
 A millisecond histogram accumulates its `_sum` scaled by 1000 and divides at
 exposition, which is how the rendered `_sum` carries a decimal place without an
@@ -493,7 +464,7 @@ needs no adjustment.
 Labels with high cardinality (per-space, per-session) create explosion. Brain avoids them in metrics:
 
 - ✓ Shard label: low cardinality, one series per configured shard.
-- ✓ Operation label: low cardinality, exactly ten values.
+- ✓ Operation label: low cardinality, fixed operation set.
 - ✓ Retriever / tier / worker / reason labels: low cardinality, fixed sets.
 - ✗ `space_id`: high cardinality (up to 10⁶ per namespace); **never** a metric label.
 - ✗ `session_id`: unbounded, client-chosen; never a metric label.
@@ -528,7 +499,7 @@ which is the mechanism behind most recall decay.
 
 ## 15. Labels: shard ID
 
-The `shard` label is the shard's **index**, a small unsigned integer counting
+Except for connection-layer request counts (`shard="none"`), the `shard` label is the shard's **index**, a small unsigned integer counting
 from zero (`crates/brain-core/src/ids.rs:27`). It is not a UUID:
 
 ```
@@ -609,28 +580,28 @@ and firewall the port.
 
 ## 20. The metric catalog
 
-This file is the catalog. The authority behind it is the exposition itself:
-every series and every label value on it is written by one function, which
-walks the server state and renders the whole `/metrics` body in a stable order
-(`crates/brain-server/src/metrics/format.rs:53-81`). Reading that function is
-how a name gets settled when a dashboard disagrees with a document.
+| Family | Labels | Kind |
+|---|---|---|
+| `brain_stage_duration_seconds` | `shard,op,stage` | Histogram |
+| `brain_requests_total` | `shard,op,outcome` | Counter |
+| `brain_trace_spans_sampled_total` | `shard` | Counter |
+| `brain_trace_spans_dropped_total` | `shard` | Counter |
+| `brain_trace_context_malformed_total` | None | Counter |
+| `brain_telemetry_enabled` | `switch` | Gauge |
+| `brain_storage_io_bytes_total` | `shard,store,direction` | Counter |
+| `brain_page_cache_misses_total` | `shard` | Counter |
+| `brain_page_cache_fills_total` | `shard` | Counter |
+| `brain_scrape_shard_timeouts_total` | None | Counter |
+| `brain_receipt_store_entries` | `shard` | Gauge |
+| `brain_receipt_store_evicted_total` | `shard` | Counter |
 
-**The body carries 94 metric families: 88 `brain_` and six `process_`.** Each
-one is declared by exactly one `emit_header` call in that file, and a test
-asserts the declared set and the emitted set are identical — a header with no
-emission site, or an emission site with no header, fails CI
-(`crates/brain-server/tests/metrics_catalog/mod.rs`). Counting `brain_*` string
-literals in `crates/` gives a larger number and is the wrong way to count:
-crate names, log targets and `_bucket` / `_sum` / `_count` suffixes all match
-that pattern without being families.
+The request counter and stage histogram replace the former connection-layer
+request families and writer stage-duration histogram.
 
-The shipped alert rules are checked against it in CI: the suite parses the
-emitted names out of the exposition and rejects any rule referencing a series
-the server does not emit, so an alert cannot silently point at a metric that
-does not exist. The dashboard JSON is checked for shape and for the `brain_*` /
-`process_*` prefix taxonomy, which catches a mistyped family but **not** a
-plausible-looking name that was never emitted — dashboard panels need the names
-confirmed against the exposition by hand.
+For a scrape, each shard fills a snapshot buffer supplied and reused by the
+scraper. A shard that misses the 250 ms timeout is omitted and the timeout
+counter increments. The admin thread merges and formats snapshots. Blocking
+storage metadata reads run on the blocking pool.
 
 ---
 
@@ -745,14 +716,9 @@ one. The ones that recur:
   is often the only place the real reason appears.
 - `skipped`, `worker`, `lsn`, and per-worker counts.
 
-The request's identity is on the enclosing `client.request` span rather than on
-the event: `brain.operation`, `brain.space_id` (the **effective** identity),
-`brain.shard`, `brain.stream_id`, and `trace_id` / `span_id` once known. Under
-delegation it also carries `brain.act_as`, `brain.principal_space_id`,
-`brain.principal_key_hash` and `brain.effective_namespace`.
-
-There is **no `request_id` log field** and **no `stack` field**: no call site
-records a backtrace.
+Request log context carries the operation, effective space, shard and stream.
+Under delegation it also carries the acting and principal identity. The
+response envelope and receipt carry `server_request_id`.
 
 ## 25. The `target` hierarchy
 
@@ -903,18 +869,12 @@ touching the rest. Statement-level SQL-style tracing is not a concern here —
 Brain has no SQL layer; its storage is redb and tantivy, and their per-operation
 detail is behind `trace` on the owning module.
 
-Sampling that *does* exist is for **traces**, not logs: `[monitoring.tracing]
-sampler` and `sample_ratio` (§42).
+Request trace sampling is controlled separately (§42).
 
 ## 31. Per-request logging
 
-Each request, by default, emits one INFO log at completion:
-
-```json
-{"ts":"...","level":"info","operation":"encode","shard":3,"space_id":"...","request_id":"...","duration_ms":8,"status":"success","msg":"encode completed"}
-```
-
-For DEBUG, additional logs at start, mid-points, end.
+Use the response envelope's `server_request_id` to identify an individual
+request. When a `trace_id` is present, use it to look up sampled spans.
 
 ## 32. There is no adaptive log-rate control
 
@@ -933,7 +893,7 @@ Two consequences worth planning for:
   `format = "json"` and lets the container runtime's driver own the sink.
 
 The pipeline that *does* drop under pressure is the trace exporter, and it
-counts what it drops — `brain_tracing_spans_dropped_total` (§9b, §51).
+counts what it drops — `brain_trace_spans_dropped_total` (§9b, §51).
 
 ## 33. The "message" field guidance
 
@@ -956,23 +916,10 @@ Good:
 "salience": 0.8
 ```
 
-## 34. There is no inbound trace-context propagation
+## 34. Inbound trace context
 
-**A client cannot pass a trace id to Brain.** The wire protocol carries no
-`traceparent` field, so a client-supplied context is not consumed and nothing
-of the caller's reaches the logs (§46).
-
-What *is* on the log line is Brain's **own** ids. The `client.request` span
-records `trace_id` and `span_id` once the OTel pipeline has assigned them, and
-the JSON formatter emits span fields, so an entry can be pivoted to Brain's
-trace — not to the caller's:
-
-```json
-{"span":{"name":"client.request","trace_id":"...","span_id":"..."}}
-```
-
-Joining a client trace to a Brain trace is done by timestamp and by
-`brain.space_id`, not by a shared id.
+Clients propagate W3C context in the native request envelope (§46). The
+response's `trace_id` identifies the trace to query in the collector.
 
 ## 35. The "structured exception" handling
 
@@ -1035,19 +982,8 @@ whatever rotates the file the output is redirected into.
 Logs need no flush step: they are written to stdout per event, not buffered by
 Brain, so an event that has been emitted has left the process.
 
-The pipeline that does need one is **tracing**. The OTLP exporter's batch
-processor is flushed by dropping the `TracerProvider` the server holds alive
-(`crates/brain-server/src/bootstrap/tracing.rs:48-50`); spans still in that
-batch at an abrupt exit are lost and are not counted, because the counter lives
-in the same process.
-
-```
-1. Stop accepting new connections.
-2. In-flight requests drain and emit their logs.
-3. Each shard takes a final checkpoint and closes its files.
-4. The tracer provider drops, flushing the span batch.
-5. Process exits.
-```
+The process tracing provider flushes its own batches at shutdown. Request
+records in the in-memory shard rings can be lost on abrupt process exit.
 
 ---
 
@@ -1061,96 +997,38 @@ Brain uses [OpenTelemetry](https://opentelemetry.io/) — the industry standard.
 
 ## 40. The span hierarchy
 
-A typical request produces a hierarchy:
+A sampled shard-served request produces one request span and one child for
+each marked stage (§3). The request span is a child of the incoming parent
+span when valid W3C context arrives. Otherwise it is the trace root.
 
-```
-[client.request]              root, opened at the connection layer
-  ├── [brain.embed]           on the shard, in the embed phase
-  │     └── [brain.embedder.cache_lookup]
-  ├── [brain.wal.append]      in the writer's submit path
-  ├── [brain.metadata.write]
-  └── [brain.hnsw.insert]
-```
+## 41. Recording and draining spans
 
-`client.request` is the trace root, opened in the connection layer
-(`crates/brain-server/src/network/dispatch.rs:876-888`); the shard re-enters a
-clone of it so the storage spans nest under it across the Tokio→Glommio hop
-(`crates/brain-server/src/bootstrap/tracing.rs:17-32`). The three storage spans
-are opened inside the writer's submit path
-(`crates/brain-ops/src/writer/submit.rs:316,344,368`).
-
-**There is no per-opcode handler span** — no `brain.encode`, no `brain.recall`.
-The storage spans attach directly to the request root. The admin listener has
-its own pair, `http.connection` and `http.request`
-(`crates/brain-http/src/observability/span.rs:19,43`), and the connection loop
-opens one more request-level span, `brain.request`
-(`crates/brain-server/src/network/connection.rs:845`).
-
-Each span has:
-
-- A name.
-- Start / end timestamps.
-- Status (success / error).
-- Optional attributes (key-value pairs).
-- A parent span ID (for the tree structure).
-
-## 41. The instrumented operations
-
-The engine creates **eight span kinds, and no others**. No `#[instrument]`
-attribute is used anywhere, so the list is exactly the explicit macro call
-sites:
-
-| Span | Where |
-|---|---|
-| `client.request` | data-plane root, connection layer |
-| `brain.request` | request-level span in the connection loop |
-| `brain.embed` | the embed phase of a write |
-| `brain.embedder.cache_lookup` | inside that |
-| `brain.wal.append` | writer submit path |
-| `brain.metadata.write` | writer submit path |
-| `brain.hnsw.insert` | writer submit path |
-| `http.connection` / `http.request` | the admin listener |
-
-What is **not** traced, and therefore not diagnosable from a trace:
-
-- Query planning and execution — no planner or retriever span, so a slow
-  RECALL's lane breakdown comes from `brain_retriever_latency_ms`, not a trace.
-- The lexical index. `brain.wal.append`, `metadata.write` and `hnsw.insert`
-  cover three of the five write stages; `tantivy_index` and `redb_commit` have
-  no span, only a bucket in `brain_writer_stage_duration_ms`.
-- The arena, which the live write path does not touch at all.
-- Cross-shard fan-out.
-- Background worker cycles — those are metrics only
-  (`brain_worker_*`), which is also why a worker's cost is a cycle duration
-  rather than a tree.
-
-So a trace covers the synchronous write path and the request's identity. For
-read-path and worker timing, read the metrics.
+The shard builds span records from the stage clock after responding. The
+shard-owned ring has a fixed capacity set at boot. The exporter drains it
+through a shard message with a caller-supplied buffer, then converts the
+records and exports off-shard. The process OpenTelemetry layer handles
+process spans. Request export uses the ring pipeline.
 
 ## 42. Sampling
 
-Tracing every request is expensive. Brain samples:
+The shard makes one sampling decision at request end, in this order.
 
-```toml
-[monitoring.tracing]
-sampler = "ratio"
-sample_ratio = 0.01         # 1% of requests
-```
+1. With tracing off, skip span recording.
+2. Keep a request with an incoming sampled parent.
+3. Keep a refusal or any request with `total_us >= slow_threshold_us`.
+4. Otherwise keep the request when
+   `hash(server_request_id) % 1_000_000 < sample_ppm`.
 
-The sampler takes one of four names
-(`crates/brain-server/src/config/mod.rs:1370-1376`):
+The defaults are 10,000 parts per million and 250,000 microseconds. Both
+thresholds are runtime settings (§43).
 
-- `always_off`: 0%. The default, and it builds no pipeline at all.
-- `always_on`: 100%. For debugging.
-- `ratio`: the fraction in `sample_ratio`, clamped to `[0.0, 1.0]`. Read only
-  when the sampler is `ratio`.
-- `parent_based`: defer to the incoming decision.
+## 43. Trace identity and sampling
 
-## 43. The "head sampling" vs "tail sampling"
-
-Brain implements head-based sampling: the decision is made at request start.
-
-For tail-based sampling (decide based on latency or errors after the fact), use a tracing collector that supports it (Tempo, Honeycomb).
+Admission assigns the trace ID before the sampling decision. For shard-served
+requests, the response envelope includes that ID while tracing is enabled,
+even when the sampler skips the spans. With tracing disabled or on refusal
+before shard service, the response omits `trace_id`. Pre-shard refusals
+produce no spans. See [runtime telemetry settings](04_admin_ops.md#telemetry).
 
 ## 44. The export
 
@@ -1164,49 +1042,27 @@ endpoint = "http://otel-collector:4318/v1/traces"
 service_name = "brain-server"
 ```
 
-The transport is HTTP, not gRPC, so the collector's port is the OTLP/HTTP one —
-4318 by OTel convention, and that path is the default when the endpoint is left
-unset (`crates/brain-server/src/bootstrap/tracing.rs:46`). Batching is the
-OpenTelemetry SDK's own and is not exposed as config. `service_name` becomes
-the OTel `service.name` resource attribute on every span.
+The exporter sends OTLP/HTTP to the configured collector. `service_name`
+becomes the OpenTelemetry `service.name` resource attribute. The
+`enabled` setting provides the initial tracing switch, which defaults to
+false.
 
-`enabled` is the master switch and defaults to false, so a deployment that
-configures nothing exports nothing. With `enabled = true` and an empty
-endpoint, tracing degrades to a stdout exporter rather than failing.
+## 45. Span identity and timing
 
-The collector handles forwarding to the backend (Jaeger, Tempo, etc.).
+The request span ID is the last eight bytes of the server request ID. Stage
+span IDs replace its first byte with the stage code plus one. Span
+timestamps come from the stage clock.
 
-## 45. Span attributes
+## 46. W3C propagation
 
-The `client.request` root records
-(`crates/brain-server/src/network/dispatch.rs:873-885`):
-
-- `brain.operation`: the opcode.
-- `brain.space_id`: the **effective** identity — the target under delegation.
-- `brain.shard`: the target shard's index.
-- `brain.stream_id`: which multiplexed stream carried the request.
-- `trace_id` / `span_id`: recorded once the ids are known.
-
-Under delegation it additionally records `brain.act_as`,
-`brain.principal_space_id`, `brain.principal_key_hash` and
-`brain.effective_namespace`. The acting party is never erased from the trail:
-the span names both who asked and on whose behalf.
-
-Duration and status are the span's own — a span carries its start and end, so
-re-recording the elapsed time as an attribute would be a second, disagreeable
-copy of it.
-
-## 46. The propagation
-
-Brain emits **server-side spans only**. The wire protocol carries no
-`traceparent` field, so a client-supplied trace context is not consumed and
-`client.request` is a trace root rather than a child of the caller's span
-(`crates/brain-server/src/bootstrap/tracing.rs:10-15`).
-
-The consequence for an operator is concrete: a client trace and a Brain trace
-are two separate traces, joined by timestamp and by `brain.space_id`, not by a
-shared trace id. Carrying the standard W3C `traceparent` on the wire is what
-would make them one tree.
+Native clients send optional `trace_context` on the request envelope. It
+carries `traceparent` (55 ASCII characters, W3C version `00`) and optional
+`tracestate` (at most 512 bytes). The edge forwards incoming HTTP context
+using the same envelope. A valid `traceparent` supplies the trace ID and
+parent span ID. Without valid context, Brain uses the 16 bytes of
+`server_request_id` as the root trace ID. Malformed `traceparent` increments
+`brain_trace_context_malformed_total` and the request proceeds as if no
+context arrived.
 
 ## 47. Cross-node propagation — not shipped
 
@@ -1215,118 +1071,53 @@ context across: no node, no membership, no node-to-node frame (see
 [16.04](../16_sharding/04_clustered.md), which describes a subsystem that does
 not exist).
 
-Cross-**shard** work is not traced either. A namespace-wide RECALL fans out to
-every shard's executor and merges, and no span is opened for the fan-out or for
-any shard's part in it, so the whole operation appears as one
-`client.request` with no children on the read path.
+## 48. Sampling propagation
 
-## 48. The sampling propagation
+A sampled parent forces the keep decision when tracing is enabled. Other
+requests use the refusal, latency and deterministic sampling rules in §42.
 
-The `parent_based` sampler defers to an incoming decision, which is the right
-behaviour once the wire carries one. Until it does, there is no parent context
-to read, so `parent_based` falls through to its own root decision and the
-client's choice has no effect on what Brain samples. Set the sampler to match
-the client's rate rather than expecting it to be inherited.
+## 49. Stage timing
 
-## 49. Span events — not used
+Child spans show the timing of each marked stage. The stage histogram
+aggregates these timings by shard, operation and stage.
 
-Brain records **no span events**: there is no `add_event` call anywhere in
-`crates/`, so no trace carries a point-in-time marker inside a span.
+## 50. Recording overhead
 
-Fine-grained timing inside a span comes from child spans where they exist
-(§41), and otherwise from the histogram families — `brain_writer_stage_duration_ms`
-for the write stages, `brain_retriever_latency_ms` for the read lanes. The
-`tracing` events the code *does* emit arrive as log records, correlated to the
-span through the `span` / `spans` keys the JSON formatter adds (§34).
+Request recording is benchmarked against a telemetry-feature-off build.
+The stage clock remains active for receipts in both builds.
 
-## 50. The performance overhead
+## 51. Export under pressure
 
-Tracing has overhead. **None of the figures below has been measured on Brain**
-— they are order-of-magnitude budgets, not results:
+Collector latency and availability affect the exporter task. Once the ring
+fills, the shard drops new records and increments
+`brain_trace_spans_dropped_total{shard}`. The shard continues serving
+requests.
 
-- Span creation: ~1 µs.
-- Attribute setting: ~100 ns per attribute.
-- Export: batched and async, around 1% CPU at modest sample rates.
+## 52. Cardinality
 
-Under 0.1% at 1% sampling, and 1-2% at 100%, are what the design aims at.
-Measure before relying on either. What *is* certain is the floor: with
-`enabled = false` or the sampler resolving to `always_off`, no pipeline is
-built at all, so the cost is zero rather than small.
+Request metrics use the closed label sets in §3. Use the response trace ID
+for individual request investigations.
 
-## 51. The "trace not exported" path
+## 53. Context across executors
 
-If the export pipeline is down or backed up:
+The connection task passes request identity, trace context and the stage clock
+to the shard with the dispatched operation.
 
-- Spans queue in the OpenTelemetry SDK's batch processor.
-- When that queue is full, a finished span is discarded and counted.
-- Operations continue normally. Export failure never fails a request.
+## 54. Trace lookup
 
-Both counters below are fed from OpenTelemetry's process-global error handler,
-which classifies by error variant: a failed or timed-out export attempt is an
-export error, the batch processor's "buffer full" send failure is a dropped
-span (`crates/brain-server/src/metrics/otel.rs:1-18`).
+Use the response envelope's `trace_id` to query the collector. A sampled
+request with inbound context appears under the same trace ID as its caller.
 
-```
-brain_tracing_spans_dropped_total
-brain_tracing_export_errors_total
-```
+## 55. Tracing disabled
 
-## 52. The "high-cardinality" warning
+The request stage clock still supplies receipt timings when tracing is
+disabled. The shard skips request span recording and export.
 
-Some attributes would have very high cardinality — memory ids, request ids —
-and Brain does not record them on spans. The root span's attributes are bounded
-by the identity and routing of the request: operation, space, shard, stream.
+## 56. Reading a trace
 
-This matters because the cardinality rule that governs metric labels does not
-transfer cleanly to traces: a tracing backend indexes attributes, so an
-unbounded attribute inflates the index rather than multiplying series. A
-one-off investigation that needs a memory id reads it from the logs, where the
-id is already a field, and joins to the trace by trace id.
-
-## 53. The async runtime tracing
-
-Span context is thread-local, and so is `tracing`'s current-span stack.
-Glommio's per-core executors keep their own thread-locals, so context does not
-follow the Tokio→Glommio hop on its own: the connection layer carries the
-`tracing::Span` handle itself across the shard channel and the shard re-enters
-it, which is what keeps the request and its storage spans in one tree
-(`crates/brain-server/src/bootstrap/tracing.rs:17-32`).
-
-Span creation and close are thread-agnostic. Only the batched OTLP export needs
-the Tokio runtime, and that runs on its own task, so emitting spans from a
-Glommio thread is sound.
-
-## 54. The "trace ID in logs"
-
-Logs include the trace ID:
-
-```json
-{"ts":"...","level":"info","trace_id":"abc...","span_id":"def..."}
-```
-
-Operators can pivot from a trace to logs (in Tempo / Loki / etc.) by trace ID.
-The root span records `trace_id` and `span_id` as fields once they are known,
-which is what puts them on the log line.
-
-## 55. The "no trace" fallback
-
-If tracing isn't configured:
-
-- Brain runs normally.
-- No spans are created or exported.
-- Performance is unchanged.
-
-Tracing is opt-in. Brain doesn't require a tracing backend.
-
-## 56. The "useful traces" examples
-
-Examples of what traces help diagnose:
-
-- "Why is this RECALL slow?" → trace shows time in embedder vs HNSW vs metadata fetch.
-- "Where's the bottleneck?" → trace shows the sequential dependencies.
-- "Did the client retry?" → trace shows multiple spans on the same request.
-
-Traces complement metrics (which show aggregates) by showing individual requests.
+For a slow RECALL, inspect embed, plan, retrieve and rank. For a slow ENCODE,
+inspect embed, WAL, apply and index. The queue and respond stages show time
+around the operation itself.
 
 ---
 

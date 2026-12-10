@@ -10,7 +10,7 @@ Authentication is required: admin keys are distinct from agent keys (see §12). 
 
 **Every parameter on this plane is a query parameter, not a JSON body**, except
 the routes that genuinely carry one (`POST /v1/api-keys`,
-`POST /v1/snapshots/{id}/restore`, the backfill routes). A body sent to a
+`POST /v1/snapshots/{id}/restore`, `PUT /v1/telemetry`, the backfill routes). A body sent to a
 query-parameter route is **read and discarded**, and `?shard=` defaults to
 shard 0 — so a `-d '{"shard":3}'` silently operates on shard 0:
 
@@ -28,7 +28,7 @@ Health and metrics live on a separate **public listener** (`[server] metrics_add
 - **Maintenance**: rebuild-ann, gc, vacuum.
 - **Snapshots**: create, list, restore.
 - **Workers**: list, stop, start, run-now.
-- **Configuration**: reload, get, set.
+- **Configuration**: reload, get, set, runtime telemetry.
 - **Audit**: query, export.
 - **Diagnostics**: profile, debug-snapshot.
 
@@ -42,7 +42,7 @@ Database-wide counters are exposed via `GET /metrics` on the metrics listener (P
 curl -s http://127.0.0.1:9091/metrics | grep '^brain_'
 ```
 
-The exposition includes `brain_shards_total`, `brain_wal_size_bytes`, `brain_hnsw_node_count`, `brain_hnsw_tombstone_count` / `brain_hnsw_tombstone_ratio`, and the `brain_request_*` request counters and histograms, among others. For per-shard detail, use the `GET /v1/shards` route (see §11). The admin plane has no per-space route (see §10).
+The exposition includes `brain_shards_total`, `brain_wal_size_bytes`, `brain_hnsw_node_count`, `brain_hnsw_tombstone_count` / `brain_hnsw_tombstone_ratio`, and `brain_requests_total` and `brain_stage_duration_seconds`, among others. For per-shard detail, use the `GET /v1/shards` route (see §11). The admin plane has no per-space route (see §10).
 
 ### Health
 
@@ -338,7 +338,7 @@ The route is `POST /v1/config` — the same path as the `GET`, distinguished by
 method, and it takes the key and value as **query parameters**, not a JSON
 body. There is no `/v1/config/set`.
 
-**Exactly one key is settable at runtime: `monitoring.logging.level`**
+**`POST /v1/config` sets one key: `monitoring.logging.level`**
 (`crates/brain-server/src/admin/handlers/config/set.rs:27`). Every other key
 answers `501` with a `restart-required` marker naming the key, rather than a
 no-op success — a configuration call that reports success and changes nothing
@@ -349,6 +349,43 @@ Raising the log level live is the case that has to work without a restart: it
 is what an operator reaches for while an incident is in progress, and
 restarting the process to see more of it destroys the state they were trying to
 observe. `BRAIN_LOG` sets the same filter at boot.
+
+### Telemetry
+
+`GET /v1/telemetry` returns the current switches as HTTP 200 JSON.
+`PUT /v1/telemetry` takes a partial JSON object with the same fields. It
+updates supplied values without a restart, preserves omitted values, and
+returns the resulting view as HTTP 200 JSON. Both methods require admin
+authentication.
+
+```json
+{
+  "counters": true,
+  "tracing": false,
+  "sample_ppm": 10000,
+  "slow_threshold_us": 250000
+}
+```
+
+`counters` and `tracing` are booleans. `sample_ppm` is an integer in
+`0..=1000000`. `slow_threshold_us` is an unsigned 32-bit integer in
+microseconds. Out-of-range values return HTTP 400 naming the field.
+
+The initial switch values and shard ring capacity are loaded at boot.
+`[monitoring.tracing].enabled` supplies the initial tracing switch and
+defaults to false.
+
+```toml
+[monitoring.telemetry]
+counters = true
+span_ring_capacity = 4096
+sample_ppm = 10000
+slow_threshold_us = 250000
+```
+
+`span_ring_capacity` is per shard and must be a power of two of at least 2.
+Invalid settings refuse startup and name the key. Ring capacity is a boot
+setting. Use the telemetry endpoint to change the four runtime fields.
 
 ## 8. Audit operations
 
@@ -470,10 +507,8 @@ Space deletion is the native data-plane operation `SPACE_DELETE` (opcode
 the caller's *own* space, resolved from the API key or `act_as`. It needs a
 data-plane key with the `FORGET` permission and no admin secret.
 
-```python
-# Python SDK; the key selects the space.
-client.delete_space(SpaceDeleteRequest(request_id=new_id()))
-```
+The caller's key selects the space. The native response includes its server
+request ID and receipt in the response envelope.
 
 brain-edge exposes the same operation as `DELETE /v1/spaces`, with no id in the
 path: it deletes the caller's own space.

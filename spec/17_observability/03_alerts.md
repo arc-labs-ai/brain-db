@@ -63,23 +63,17 @@ name the rules ship with (`config/monitoring/alerts/brain-rules.yml:17`).
 ```yaml
 - alert: BrainHighErrorRate
   expr: |
-    sum(rate(brain_request_total{status="error"}[5m]))
-      / clamp_min(sum(rate(brain_request_total[5m])), 1) > 0.05
+    sum(rate(brain_requests_total{outcome="failed"}[5m]))
+      / clamp_min(sum(rate(brain_requests_total[5m])), 1) > 0.05
   for: 5m
   severity: critical
   summary: "Brain error-response rate above 5%"
 ```
 
-More than 5% of dispatched requests terminating in an ERROR status for 5
-minutes.
-
-`brain_request_total` carries exactly two labels, `op` and `status`
-(`crates/brain-server/src/metrics/format.rs:1602-1612`) — there is no `shard`
-label on the request family, so `by (shard)` yields one series with an empty
-shard and a summary that templates to nothing. `status` takes exactly
-`success`, `error` or `timeout` (`crates/brain-server/src/metrics/request.rs:56`);
-a `status=~"error.*"` regex buys nothing over `status="error"`. The `clamp_min`
-keeps the ratio defined when the denominator rate is zero.
+The rule fires when more than 5% of counted requests have outcome `failed`
+for five minutes. The request counter carries `shard`, `op`, and `outcome`.
+Pre-shard refusals contribute to the denominator with `shard="none"`. The
+`clamp_min` keeps the ratio defined when the request rate is zero.
 
 ### data_loss_potential
 
@@ -178,17 +172,14 @@ key. Retention cadence says nothing about when a checkpoint last completed.
 
 ```yaml
 - alert: BrainHighLatency
-  expr: histogram_quantile(0.99, sum by (le) (rate(brain_request_duration_ms_bucket[5m]))) > 50
+  expr: histogram_quantile(0.99, sum by (op, stage, le) (rate(brain_stage_duration_seconds_bucket[5m]))) > 0.05
   for: 10m
   severity: high
-  summary: "Brain p99 request latency above the 50ms target"
+  summary: "Brain stage p99 latency above 50 ms"
 ```
 
-p99 latency above **target** for a sustained period — 50 ms is the design
-goal in chapter 19, not a level Brain has been measured at. Add `op` to the `by` clause to
-page per operation instead of in aggregate — `op` is a real label on this
-family, one of ten dispatched operations
-(`crates/brain-server/src/metrics/request.rs:38-49`). `shard` is not.
+The histogram is in seconds. Each series measures a single operation and
+stage. Use receipt `total_us` for whole-request latency evidence.
 
 ### worker_stuck
 
@@ -312,17 +303,13 @@ template `{{ $labels.shard }}` correctly.
 
 ```yaml
 - alert: BrainEmbedderSlow
-  expr: histogram_quantile(0.99, sum(rate(brain_embedder_duration_ms_bucket[5m])) by (le)) > 50
+  expr: histogram_quantile(0.99, sum by (le) (rate(brain_stage_duration_seconds_bucket{stage="embed"}[5m]))) > 0.05
   for: 10m
   severity: medium
   summary: "Embedder p99 > 50ms"
 ```
 
-Embedder is slower than expected.
-
-The `brain_embedder_*` family is not emitted. Until it is, embed cost shows up
-inside `brain_request_duration_ms{op="encode"}`, which is emitted and which an
-embedder stall dominates.
+The rule measures the embed stage across operations.
 
 ### connections_growing
 
@@ -374,6 +361,9 @@ is where a healthy-looking server silently stops learning. These watch it.
   severity: medium
   summary: "Derivation admission budget has been fully held for 15m"
 ```
+
+`BrainDerivationQueueStale` is the queue-age alert. It evaluates the maximum
+reported age per instance. The threshold is 3,600 seconds for 30 minutes.
 
 The first is the unusual one and the reason the exposition emits no `0`
 placeholder for a shard whose metadata read failed: a fabricated zero is a
@@ -433,12 +423,9 @@ severity.
   severity: low
 ```
 
-The OTLP exporter reported failed or timed-out attempts — traces are not
-reaching the collector. Its companion,
-`brain_tracing_spans_dropped_total`, counts spans discarded because the batch
-buffer was full, which is back-pressure rather than a broken pipe. Both are
-process-global and labelless
-(`crates/brain-server/src/metrics/format.rs:86-111`).
+The OTLP exporter reported failed or timed-out attempts. Inspect
+`brain_trace_spans_dropped_total{shard}` for spans dropped when a shard's ring
+fills.
 
 ### extractor_backpressure
 
@@ -518,7 +505,7 @@ Default thresholds as shipped:
 
 | Threshold | Severity | Where the number comes from |
 |---|---|---|
-| p99 request latency > 50 ms | high | a **design target** — no p99 has been measured |
+| p99 stage latency > 50 ms | high | a **design target** — no p99 has been measured |
 | Error rate > 5% | critical | policy |
 | Tombstone ratio > 30% | medium | the maintenance worker's own `tombstone_full_rebuild` |
 | Arena above 90% of capacity | medium | policy |
@@ -531,7 +518,7 @@ measured its own p99 should replace it rather than inherit it.
 ```yaml
 # Deployment SLO — set from THIS deployment's measured p99, not from the target.
 - alert: ProdLatencyHigh
-  expr: histogram_quantile(0.99, ...) > 50
+  expr: histogram_quantile(0.99, ...) > 0.05
   ...
 ```
 
