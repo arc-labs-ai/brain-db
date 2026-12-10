@@ -80,23 +80,53 @@ pub fn resolve_statement_triple_with_sessions(
     memory_id: MemoryId,
     sessions: Option<&SessionScope>,
 ) -> Option<EvidenceTriple> {
+    match resolve_statement_triple_checked(rtxn, keys, scope, memory_id, sessions, None) {
+        Ok(triple) => triple,
+        Err(error) => {
+            tracing::debug!(%error, "statement triple unavailable");
+            None
+        }
+    }
+}
+
+pub fn resolve_statement_triple_checked(
+    rtxn: &redb::ReadTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    memory_id: MemoryId,
+    sessions: Option<&SessionScope>,
+    ctx: Option<&dyn super::reasoning_read::ReasoningContext>,
+) -> Result<Option<EvidenceTriple>, super::ExecError> {
     let mut best: Option<Statement> = None;
-    evidence::visit_statements_for_memory(rtxn, scope, memory_id, sessions, |stmt| match &best {
-        Some(current) if current.confidence >= stmt.confidence => {}
-        _ => best = Some(stmt),
-    });
-    let stmt = best?;
-    let subject = evidence::render_subject(rtxn, keys, &stmt.subject, sessions)?;
-    let predicate = predicate_get(rtxn, stmt.predicate)
-        .ok()
-        .flatten()?
-        .canonical();
-    let object = evidence::render_object(rtxn, keys, &stmt.object, sessions)?;
-    Some(EvidenceTriple {
-        subject,
-        predicate,
-        object,
-    })
+    evidence::visit_statements_checked(
+        rtxn,
+        scope,
+        memory_id,
+        sessions,
+        ctx,
+        |stmt| match &best {
+            Some(current) if current.confidence >= stmt.confidence => {}
+            _ => best = Some(stmt),
+        },
+    )?;
+    let Some(stmt) = best else {
+        return Ok(None);
+    };
+    let predicate =
+        predicate_get(rtxn, stmt.predicate).map_err(super::reasoning_read::read_error)?;
+    let triple = (|| {
+        let subject = evidence::render_subject(rtxn, keys, &stmt.subject, sessions)?;
+        let object = evidence::render_object(rtxn, keys, &stmt.object, sessions)?;
+        Some(EvidenceTriple {
+            subject,
+            predicate: predicate?.canonical(),
+            object,
+        })
+    })();
+    if let Some(ctx) = ctx {
+        ctx.check()?;
+    }
+    Ok(triple)
 }
 
 /// Bounded structural-fit multiplier for `candidate` against

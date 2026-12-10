@@ -12,6 +12,9 @@ use redb::ReadableTable;
 
 use crate::plan::common::SessionScope;
 
+use super::reasoning_read::{read_error, ReasoningContext};
+use super::ExecError;
+
 pub fn statement_allowed(
     rtxn: &redb::ReadTransaction,
     scope: RowScope,
@@ -39,26 +42,42 @@ pub fn visit_statements_for_memory(
     scope: RowScope,
     memory: MemoryId,
     sessions: Option<&SessionScope>,
-    mut visit: impl FnMut(Statement),
+    visit: impl FnMut(Statement),
 ) {
-    let Ok(table) = rtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE) else {
-        return;
+    if let Err(error) = visit_statements_checked(rtxn, scope, memory, sessions, None, visit) {
+        tracing::debug!(%error, "statement evidence unavailable");
+    }
+}
+
+pub fn visit_statements_checked(
+    rtxn: &redb::ReadTransaction,
+    scope: RowScope,
+    memory: MemoryId,
+    sessions: Option<&SessionScope>,
+    ctx: Option<&dyn ReasoningContext>,
+    mut visit: impl FnMut(Statement),
+) -> Result<(), ExecError> {
+    let table = match rtxn.open_table(STATEMENTS_BY_EVIDENCE_TABLE) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+        Err(error) => return Err(read_error(error)),
     };
     let mid = memory.to_be_bytes();
     let lo = (scope.namespace_id, scope.space_id_bytes, mid, [0u8; 16]);
     let hi = (scope.namespace_id, scope.space_id_bytes, mid, [0xFFu8; 16]);
-    let Ok(range) = table.range(lo..=hi) else {
-        return;
-    };
-    for entry in range {
-        let Ok((key, _)) = entry else { continue };
+    for entry in table.range(lo..=hi).map_err(read_error)? {
+        if let Some(ctx) = ctx {
+            ctx.admit_edge()?;
+        }
+        let (key, _) = entry.map_err(read_error)?;
         let (_, _, _, sid) = key.value();
-        if let Ok(Some(stmt)) = statement_get(rtxn, StatementId::from_bytes(sid)) {
+        if let Some(stmt) = statement_get(rtxn, StatementId::from_bytes(sid)).map_err(read_error)? {
             if !stmt.tombstoned && statement_allowed(rtxn, scope, stmt.id, sessions) {
                 visit(stmt);
             }
         }
     }
+    Ok(())
 }
 
 fn render_entity(
@@ -129,6 +148,7 @@ fn render_value(value: &StatementValue) -> String {
 mod tests {
     use super::*;
     use crate::plan::common::SessionScope;
+
     use brain_core::{EntityId, MemoryId, NamespaceId, SessionId, SpaceId};
     use brain_metadata::entity::ops::{entity_mention_record, entity_put, MentionWrite};
     use brain_metadata::entity::types::entity_type_intern;

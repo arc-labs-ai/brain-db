@@ -48,8 +48,10 @@ use brain_metadata::{MemoryPayloadError, TextReader};
 
 use super::context::ExecutorContext;
 use super::evidence;
-use super::path::memory_allowed;
+use super::reasoning_read::ReasoningContext;
+use super::ExecError;
 use crate::plan::common::SessionScope;
+use std::cell::RefCell;
 
 /// Multiplier applied to evidence that is older than the newest evidence
 /// asserting the opposite state (or whose statement has been closed /
@@ -373,7 +375,7 @@ pub fn memory_time(rtxn: &redb::ReadTransaction, scope: RowScope, id: MemoryId) 
 enum Admission<'a> {
     RowScope,
     Sessions {
-        ctx: &'a ExecutorContext,
+        ctx: &'a dyn ReasoningContext,
         sessions: &'a SessionScope,
     },
 }
@@ -383,6 +385,7 @@ pub struct StanceRows<'a> {
     rtxn: &'a redb::ReadTransaction,
     scope: RowScope,
     admission: Admission<'a>,
+    failure: RefCell<Option<ExecError>>,
 }
 
 impl<'a> StanceRows<'a> {
@@ -391,6 +394,7 @@ impl<'a> StanceRows<'a> {
             rtxn,
             scope,
             admission: Admission::RowScope,
+            failure: RefCell::new(None),
         }
     }
 
@@ -400,10 +404,34 @@ impl<'a> StanceRows<'a> {
         ctx: &'a ExecutorContext,
         sessions: &'a SessionScope,
     ) -> Self {
+        Self::reasoning(rtxn, scope, ctx, sessions)
+    }
+
+    pub fn reasoning(
+        rtxn: &'a redb::ReadTransaction,
+        scope: RowScope,
+        ctx: &'a dyn ReasoningContext,
+        sessions: &'a SessionScope,
+    ) -> Self {
         Self {
             rtxn,
             scope,
             admission: Admission::Sessions { ctx, sessions },
+            failure: RefCell::new(None),
+        }
+    }
+
+    pub fn finish(&self) -> Result<(), ExecError> {
+        match self.failure.take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn exact_context(&self) -> Option<&dyn ReasoningContext> {
+        match self.admission {
+            Admission::Sessions { ctx, .. } if ctx.exact() => Some(ctx),
+            _ => None,
         }
     }
 
@@ -415,11 +443,20 @@ impl<'a> StanceRows<'a> {
     }
 
     fn allows_memory(&self, id: MemoryId) -> bool {
+        if self.failure.borrow().is_some() {
+            return false;
+        }
         match &self.admission {
             Admission::RowScope => true,
-            Admission::Sessions { ctx, sessions } => {
-                memory_allowed(self.rtxn, ctx, id, sessions).unwrap_or(false)
-            }
+            Admission::Sessions { ctx, sessions } => match ctx.allows(self.rtxn, id, sessions) {
+                Ok(allowed) => allowed,
+                Err(error) => {
+                    if ctx.exact() {
+                        self.failure.replace(Some(error));
+                    }
+                    false
+                }
+            },
         }
     }
 
@@ -436,13 +473,30 @@ impl<'a> StanceRows<'a> {
 
     fn statements_for_memory(&self, memory: MemoryId) -> Vec<Statement> {
         let mut statements = Vec::new();
-        evidence::visit_statements_for_memory(
-            self.rtxn,
-            self.scope,
-            memory,
-            self.sessions(),
-            |stmt| statements.push(stmt),
-        );
+        if self.failure.borrow().is_some() {
+            return statements;
+        }
+        if let Some(ctx) = self.exact_context() {
+            if let Err(error) = evidence::visit_statements_checked(
+                self.rtxn,
+                self.scope,
+                memory,
+                self.sessions(),
+                Some(ctx),
+                |stmt| statements.push(stmt),
+            ) {
+                self.failure.replace(Some(error));
+                statements.clear();
+            }
+        } else {
+            evidence::visit_statements_for_memory(
+                self.rtxn,
+                self.scope,
+                memory,
+                self.sessions(),
+                |stmt| statements.push(stmt),
+            );
+        }
         statements
     }
 

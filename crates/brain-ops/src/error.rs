@@ -513,7 +513,9 @@ impl OpError {
                 PlanError::Unsupported(_) => ErrorCode::InvalidRequest,
             },
             Self::ExecError(e) => match e {
-                ExecError::EmbedFailed(_)
+                ExecError::ReasoningBudget
+                | ExecError::ReasoningInterrupted(_)
+                | ExecError::EmbedFailed(_)
                 | ExecError::IndexSearchFailed(_)
                 | ExecError::MetadataReadFailed(_)
                 | ExecError::Unsupported(_)

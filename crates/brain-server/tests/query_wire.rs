@@ -697,7 +697,7 @@ async fn query_explain_enforces_effective_scope() {
     server.stop().await;
 }
 
-fn refusal_reason() -> RequestBody {
+fn reason_request() -> RequestBody {
     RequestBody::Reason(ReasonRequest {
         observation: ObservationInput::ByText("deployment failed".into()),
         depth: 1,
@@ -795,7 +795,7 @@ async fn space_refusal_missing_space_families() {
             act_as: None,
         }),
         explain(text_only_query("deployment failed"), None),
-        refusal_reason(),
+        reason_request(),
         RequestBody::TxnBegin(TxnBeginRequest {
             txn_id: sample_request_id(),
             timeout_seconds: 30,
@@ -971,21 +971,6 @@ async fn space_refusal_unsupported_exact_space() {
     let mut vector = vec![0.0; brain_embed::VECTOR_DIM];
     vector[0] = 1.0;
     let requests = [
-        RequestBody::Plan(PlanRequest {
-            start: PlanState::ByText("deployment failed".into()),
-            goal: PlanState::ByText("deployment healthy".into()),
-            budget: PlanBudget {
-                max_steps: 10,
-                max_wall_time_ms: 1_000,
-                max_branches_explored: 100,
-            },
-            strategy_hint: None,
-            session_filter: None,
-            txn_id: None,
-            trace: false,
-            act_as: None,
-        }),
-        refusal_reason(),
         RequestBody::QueryTrace(QueryTraceRequest {
             query: text_only_query("deployment failed"),
             act_as: None,
@@ -1004,6 +989,61 @@ async fn space_refusal_unsupported_exact_space() {
         }),
     ];
     assert_refusal_codes(&mut client, requests, 0x004E).await;
+
+    let plan = RequestBody::Plan(PlanRequest {
+        start: PlanState::ByMemoryId(0),
+        goal: PlanState::ByMemoryId(0),
+        budget: PlanBudget {
+            max_steps: 10,
+            max_wall_time_ms: 1_000,
+            max_branches_explored: 8,
+        },
+        strategy_hint: None,
+        session_filter: None,
+        txn_id: None,
+        trace: false,
+        act_as: None,
+    });
+
+    let (_, body) = round_trip(&mut client, 7, plan).await;
+    let ResponseBody::Plan(frame) = body else {
+        panic!("{body:?}")
+    };
+    assert!(frame.is_final);
+    assert_eq!(
+        frame.plan_status,
+        Some(brain_protocol::envelope::response::PlanStatus::NoPathFound)
+    );
+
+    let reason = reason_request();
+    send_frame(
+        &mut client,
+        Frame::new(reason.opcode().as_u16(), FLAG_EOS, 9, reason.encode()),
+    )
+    .await;
+    for final_frame in [false, true] {
+        let frame = read_one_frame(&mut client).await;
+        assert_eq!(frame.header.stream_id_u32(), 9);
+        assert_eq!(frame.header.flags_u8() & FLAG_EOS != 0, final_frame);
+        let body = ResponseBody::decode(
+            Opcode::ReasonResp,
+            support_harness::operation_frame_body(&frame),
+        )
+        .unwrap();
+        let ResponseBody::Reason(response) = body else {
+            panic!("{body:?}")
+        };
+        assert_eq!(response.is_final, final_frame);
+        if final_frame {
+            assert_eq!(
+                response.reason_status,
+                Some(brain_protocol::envelope::response::ReasonStatus::Complete)
+            );
+        } else {
+            assert!(response.inferences[0].supporting_memories.is_empty());
+            assert!(response.inferences[0].contradicting_memories.is_empty());
+        }
+    }
 
     drop(client);
     server.stop().await;

@@ -12,6 +12,7 @@ mod evidence;
 mod path;
 mod query_context;
 pub mod reason;
+mod reasoning_read;
 mod resident_space_links;
 mod resident_space_records;
 mod resident_space_vectors;
@@ -25,9 +26,10 @@ pub use context::{
     BackfillControl, ExecutorContext, PendingMemorySnapshot, SharedMetadataDb, TxnSnapshot,
 };
 pub use error::ExecError;
-pub use path::{execute_path, execute_path_stream};
+pub use path::{execute_path, execute_path_stream, path_stream};
 pub use query_context::{ExecutionContext, QueryDeadline, QueryExecutionError, QueryInterrupted};
-pub use reason::{execute_reason, execute_reason_stream};
+pub use reason::{execute_reason, execute_reason_stream, reason_stream};
+pub use reasoning_read::ResidentReasoning;
 pub use resident_space_links::{
     plan_space_links, propose_space_links, PlannedSpaceLinks, SpaceLinkPlan, TEMPORAL_PROBE_ROWS,
 };

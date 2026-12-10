@@ -25,7 +25,6 @@ use brain_index::{
     RankedItemId, SemanticFilters, SemanticFiltersConfigSlot, SemanticQuery,
     SemanticRetrieverConfig, SemanticScope,
 };
-use brain_metadata::tables::edge::{list_memory_edges_from, list_memory_edges_to};
 use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_metadata::TextReader;
 use brain_protocol::envelope::request::PlanState;
@@ -36,6 +35,7 @@ use crate::vsa::{cosine_to_centroid, semantic_centroid};
 
 use super::context::ExecutorContext;
 use super::error::ExecError;
+use super::reasoning_read::ReasoningContext;
 use super::result::{
     Path, PathFrame, PathResult, PathStream, PathStreamTerminal, PlanExecutionMetadata, PlanStatus,
     PlanTraceDirection, PlanTraceMeetingPoint, PlanTraceNode,
@@ -62,8 +62,16 @@ pub async fn execute_path_stream(
     ctx: &ExecutorContext,
     trace: bool,
 ) -> Result<PathStream, ExecError> {
+    path_stream(plan, ctx, trace)
+}
+
+pub fn path_stream(
+    plan: PathPlan,
+    ctx: &dyn ReasoningContext,
+    trace: bool,
+) -> Result<PathStream, ExecError> {
     let top_n = plan.scoring.top_n.max(1);
-    let result = execute_path(plan, ctx, trace).await?;
+    let result = execute_path_inner(plan, ctx, trace)?;
     let paths_emitted = u32::try_from(result.paths.len().min(top_n)).unwrap_or(u32::MAX);
     let frames: Vec<PathFrame> = result
         .paths
@@ -95,6 +103,15 @@ pub async fn execute_path(
     ctx: &ExecutorContext,
     trace: bool,
 ) -> Result<PathResult, ExecError> {
+    execute_path_inner(plan, ctx, trace)
+}
+
+fn execute_path_inner(
+    plan: PathPlan,
+    ctx: &dyn ReasoningContext,
+    trace: bool,
+) -> Result<PathResult, ExecError> {
+    ctx.check()?;
     // 1. Resolve endpoints. ByMemoryId is direct; ByText runs a
     //    small ANN search; ByVector isn't wired yet.
     //    Each side resolves to a ranked candidate list; the two lists are
@@ -165,39 +182,6 @@ pub async fn execute_path(
         status: bfs.status,
         trace: bfs.trace,
     })
-}
-
-/// A committed or pending memory is evidence owned by the caller and by an
-/// admitted session. Missing rows and in-flight deletions are not evidence.
-/// Relation rows have no session and remain traversable between admitted memories.
-pub fn memory_allowed(
-    rtxn: &redb::ReadTransaction,
-    ctx: &ExecutorContext,
-    id: MemoryId,
-    sessions: &SessionScope,
-) -> Result<bool, ExecError> {
-    if let Some(snap) = &ctx.txn {
-        if snap.tombstoned.contains(&id) {
-            return Ok(false);
-        }
-    }
-    let table = rtxn
-        .open_table(MEMORIES_TABLE)
-        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-    let row = table
-        .get(id.to_be_bytes())
-        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
-    if let Some(row) = row {
-        let row = row.value();
-        return Ok(row.namespace_id == ctx.caller_namespace.raw()
-            && row.space_id_bytes == <[u8; 16]>::from(ctx.caller_space)
-            && sessions.contains(row.session_id.into()));
-    }
-    Ok(ctx
-        .txn
-        .as_ref()
-        .and_then(|snap| snap.pending_memories.get(&id))
-        .is_some_and(|pending| sessions.contains(pending.session_id)))
 }
 
 /// Return up to `k` active memories admitted by the caller's evidence scope.
@@ -320,17 +304,14 @@ fn disjoint_endpoints(
 fn resolve_endpoint(
     state: &PlanState,
     sessions: &SessionScope,
-    ctx: &ExecutorContext,
+    ctx: &dyn ReasoningContext,
 ) -> Result<Vec<(MemoryId, f32)>, ExecError> {
     match state {
         PlanState::ByMemoryId(raw) => {
-            let store = ctx.tenant_store()?;
-            let rtxn = store
-                .read_txn()
-                .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
+            let rtxn = ctx.read()?;
             let id = MemoryId::from(*raw);
             // Tombstoned starts and goals yield an empty endpoint set.
-            if ctx.index.is_tombstoned(id) {
+            if ctx.is_tombstoned(id) {
                 return Ok(Vec::new());
             }
             // Tenant wall: the caller must not seed a traversal with another
@@ -339,13 +320,13 @@ fn resolve_endpoint(
             // tenant's subgraph text. An out-of-scope (or missing) id yields an
             // empty endpoint — indistinguishable from tombstoned, so it leaks
             // nothing (not even existence).
-            if !memory_allowed(&rtxn, ctx, id, sessions)? {
+            if !ctx.allows(&rtxn, id, sessions)? {
                 return Ok(Vec::new());
             }
             Ok(vec![(id, 1.0)])
         }
         PlanState::ByText(text) => {
-            search_scoped_memories(ctx, text, sessions, ENDPOINT_RECALL_K, ENDPOINT_RECALL_EF)
+            ctx.search(text, sessions, ENDPOINT_RECALL_K, ENDPOINT_RECALL_EF)
         }
         PlanState::ByVector { .. } => Err(ExecError::Unsupported(
             "PLAN endpoint ByVector — wire vector window not yet exposed to the executor",
@@ -389,7 +370,7 @@ fn run_bidirectional_bfs(
     max_paths: usize,
     goal_centroid: Option<&[f32; VECTOR_DIM]>,
     sessions: &SessionScope,
-    ctx: &ExecutorContext,
+    ctx: &dyn ReasoningContext,
     trace: bool,
 ) -> Result<BfsRaw, ExecError> {
     // Quick win: any start == any goal.
@@ -459,10 +440,7 @@ fn run_bidirectional_bfs(
 
     // Open one read txn for the whole BFS — repeated `read_txn()` calls
     // are cheap but not free, and the BFS may do hundreds of lookups.
-    let rtxn = ctx
-        .tenant_store()?
-        .read_txn()
-        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
+    let rtxn = ctx.read()?;
     // No edge tables to open: the convenience helpers take the read
     // txn directly and open the right table internally.
 
@@ -498,31 +476,17 @@ fn run_bidirectional_bfs(
             }
 
             // Fetch neighbours along this direction.
-            let mut neighbours: Vec<(EdgeKind, MemoryId, f32)> = if is_forward {
-                list_memory_edges_from(&rtxn, node, None, 0)
-                    .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?
-                    .rows
-                    .into_iter()
-                    .filter(|(k, _, _)| edge_kinds.contains(k))
-                    .map(|(k, t, data)| (k, t, data.weight))
-                    .collect()
-            } else {
-                list_memory_edges_to(&rtxn, node, None, 0)
-                    .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?
-                    .rows
-                    .into_iter()
-                    .filter(|(k, _, _)| edge_kinds.contains(k))
-                    .map(|(k, s, data)| (k, s, data.weight))
-                    .collect()
-            };
+            ctx.check()?;
+            let mut neighbours = ctx.neighbours(&rtxn, node, is_forward)?;
+            neighbours.retain(|(kind, _, _)| edge_kinds.contains(kind));
 
             // Drop committed tombstoned memories from PLAN traversals.
             // In-flight tombstones are applied after pending links are added.
-            neighbours.retain(|(_, other, _)| !ctx.index.is_tombstoned(*other));
+            neighbours.retain(|(_, other, _)| !ctx.is_tombstoned(*other));
 
             // Layer the txn snapshot on top: add pending links matching
             // this direction; remove pending unlinks.
-            if let Some(snap) = &ctx.txn {
+            if let Some(snap) = ctx.overlay() {
                 if is_forward {
                     for (src, kind, tgt, w) in &snap.pending_links {
                         if *src == node && edge_kinds.contains(kind) {
@@ -545,7 +509,7 @@ fn run_bidirectional_bfs(
 
             let mut scoped = Vec::with_capacity(neighbours.len());
             for neighbour in neighbours {
-                if memory_allowed(&rtxn, ctx, neighbour.1, sessions)? {
+                if ctx.allows(&rtxn, neighbour.1, sessions)? {
                     scoped.push(neighbour);
                 }
             }
@@ -764,19 +728,16 @@ fn reconstruct(
 
 fn hydrate_paths(
     raw: Vec<(Vec<MemoryId>, Vec<EdgeKind>, Vec<f32>)>,
-    ctx: &ExecutorContext,
+    ctx: &dyn ReasoningContext,
 ) -> Result<Vec<Path>, ExecError> {
-    let store = ctx.tenant_store()?;
-    let rtxn = store
-        .read_txn()
-        .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
+    let rtxn = ctx.read()?;
     let table = rtxn
         .open_table(MEMORIES_TABLE)
         .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
     // A memory's text is sealed under its own subject's data key, so a path
     // hydration needs the key source. A store with none renders no text and
     // refuses, rather than rendering a path with its bodies silently blank.
-    let texts = TextReader::open(&rtxn, store.subject_keys(), ctx.caller_scope())
+    let texts = TextReader::open(&rtxn, rtxn.subject_keys(), ctx.scope())
         .map_err(|e| ExecError::MetadataReadFailed(e.to_string()))?;
 
     let mut out = Vec::with_capacity(raw.len());
@@ -792,8 +753,7 @@ fn hydrate_paths(
             let (salience, is_pending) = if let Some(access) = row {
                 (access.value().salience, false)
             } else if let Some(pending) = ctx
-                .txn
-                .as_ref()
+                .overlay()
                 .and_then(|snap| snap.pending_memories.get(&id))
             {
                 (pending.salience, true)
@@ -897,7 +857,7 @@ fn score_path(p: &Path, scoring: &crate::plan::path::ScoringStep) -> f32 {
 fn build_endpoint_centroid(
     state: &PlanState,
     endpoints: &HashSet<MemoryId>,
-    ctx: &ExecutorContext,
+    ctx: &dyn ReasoningContext,
 ) -> Option<[f32; VECTOR_DIM]> {
     if endpoints.is_empty() {
         return None;
@@ -905,7 +865,7 @@ fn build_endpoint_centroid(
 
     // ByText uses the prepared query vector for the exact goal text.
     if let PlanState::ByText(text) = state {
-        return match ctx.query_cue(text) {
+        return match ctx.query_vector(text) {
             Ok(vector) => Some(vector),
             Err(e) => {
                 tracing::debug!(error = %e, "PLAN goal-centroid: prepared cue unavailable; skipping");
@@ -945,13 +905,11 @@ fn build_endpoint_centroid(
 /// that as "no centroid" rather than failing the whole PLAN.
 fn collect_endpoint_vectors(
     endpoints: &HashSet<MemoryId>,
-    ctx: &ExecutorContext,
+    ctx: &dyn ReasoningContext,
 ) -> Result<Vec<[f32; VECTOR_DIM]>, ExecError> {
-    let semantic = ctx.semantic_retriever()?;
-
     let mut out = Vec::with_capacity(endpoints.len());
     for &id in endpoints {
-        match semantic.vector_for(id) {
+        match ctx.vector_for(id) {
             Ok(Some(v)) => out.push(v),
             Ok(None) => {}
             Err(e) => {
@@ -977,7 +935,7 @@ fn collect_endpoint_vectors(
 fn order_by_goal_proximity(
     mut neighbours: Vec<(EdgeKind, MemoryId, f32)>,
     goal_centroid: Option<&[f32; VECTOR_DIM]>,
-    ctx: &ExecutorContext,
+    ctx: &dyn ReasoningContext,
     trace_scores: Option<&mut HashMap<MemoryId, f32>>,
 ) -> Vec<(EdgeKind, MemoryId, f32)> {
     let Some(centroid) = goal_centroid else {
@@ -1024,13 +982,11 @@ fn order_by_goal_proximity(
 fn neighbour_alignment_scores(
     neighbours: &[(EdgeKind, MemoryId, f32)],
     centroid: &[f32; VECTOR_DIM],
-    ctx: &ExecutorContext,
+    ctx: &dyn ReasoningContext,
 ) -> Result<Vec<f32>, ExecError> {
-    let semantic = ctx.semantic_retriever()?;
-
     let mut scores = Vec::with_capacity(neighbours.len());
     for (_, id, _) in neighbours {
-        let score = match semantic.vector_for(*id) {
+        let score = match ctx.vector_for(*id) {
             Ok(Some(v)) => cosine_to_centroid(&v, centroid),
             Ok(None) | Err(_) => 0.0,
         };

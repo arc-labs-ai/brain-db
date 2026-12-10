@@ -19,6 +19,7 @@ use std::collections::HashSet;
 
 use brain_core::MemoryId;
 use brain_metadata::TextReader;
+use brain_planner::executor::{reason_stream, QueryInterrupted, ResidentReasoning};
 use brain_planner::{
     execute_reason_stream, plan_reason_inner, InferenceKind as InternalInferenceKind,
     InferenceStep, InferenceStream, InferenceStreamTerminal, ReasonStatus,
@@ -26,6 +27,7 @@ use brain_planner::{
     ReasonTraceEdgeCandidate as InternalReasonTraceEdgeCandidate,
     ReasonTraceWalk as InternalReasonTraceWalk,
 };
+use brain_planner::{ExecError, ReasonPlan};
 use brain_protocol::envelope::request::{EdgeKindWire, ObservationInput, ReasonRequest};
 use brain_protocol::envelope::response::{
     InferenceKind, InferenceStep as WireInferenceStep, ReasonResponseFrame,
@@ -36,8 +38,9 @@ use brain_protocol::envelope::response::{
 
 use crate::context::OpsContext;
 use crate::error::OpError;
-use crate::query_cues::{prepare_query_cues, CuePreparation};
+use crate::query_cues::{prepare_query_cues, prepare_space_query_cues, CuePreparation};
 use crate::state::txn_lens::{build_executor_with_lens, validate_lens};
+use crate::RequestCaller;
 
 use super::limits::{check_byte_len, check_entry_count, REASONING_TEXT_MAX_BYTES};
 use super::query::MAX_SESSION_FILTER;
@@ -46,6 +49,28 @@ pub async fn handle_reason(
     req: ReasonRequest,
     ctx: &OpsContext,
 ) -> Result<Vec<ReasonResponseFrame>, OpError> {
+    let (mut plan, trace_requested, claim) = prepare_reason(&req, ctx)?;
+    let texts: Vec<&str> = match &plan.observation {
+        ObservationInput::ByText(text) => vec![text.as_str()],
+        ObservationInput::ByMemoryId(_) => Vec::new(),
+    };
+    validate_lens(ctx, req.txn_id)?;
+    let prepared = prepare_query_cues(ctx, &texts, &mut plan.budget_wall_time_ms).await?;
+    let stream = match prepared {
+        CuePreparation::BudgetExhausted => budget_exhausted(),
+        CuePreparation::Ready(cues) => {
+            let exec_ctx = build_executor_with_lens(ctx, req.txn_id)?.with_query_cues(cues);
+            execute_reason_stream(plan, &exec_ctx, trace_requested).await?
+        }
+    };
+
+    render(stream, &claim, |ids| fetch_trace_texts(ids, ctx))
+}
+
+fn prepare_reason(
+    req: &ReasonRequest,
+    ctx: &OpsContext,
+) -> Result<(ReasonPlan, bool, String), OpError> {
     // Capture the claim text before the planner consumes the request.
     // ByMemoryId observations don't carry text — v1 leaves the claim
     // field empty.
@@ -61,33 +86,104 @@ pub async fn handle_reason(
     }
     let trace_requested = req.trace;
 
-    let mut plan = plan_reason_inner(&req, &ctx.planner_ctx)?;
-    let texts: Vec<&str> = match &plan.observation {
-        ObservationInput::ByText(text) => vec![text.as_str()],
-        ObservationInput::ByMemoryId(_) => Vec::new(),
-    };
-    validate_lens(ctx, req.txn_id)?;
-    let prepared = prepare_query_cues(ctx, &texts, &mut plan.budget_wall_time_ms).await?;
-    let stream = match prepared {
-        CuePreparation::BudgetExhausted => InferenceStream {
-            steps: Vec::new(),
-            terminal: InferenceStreamTerminal {
-                status: ReasonStatus::BudgetExhausted,
-                confidence: 0.0,
-                steps_emitted: 0,
-                trace: None,
-            },
-        },
-        CuePreparation::Ready(cues) => {
-            let exec_ctx = build_executor_with_lens(ctx, req.txn_id)?.with_query_cues(cues);
-            execute_reason_stream(plan, &exec_ctx, trace_requested).await?
-        }
-    };
+    let plan = plan_reason_inner(req, &ctx.planner_ctx)?;
 
+    Ok((plan, trace_requested, claim))
+}
+
+pub struct PreparedReason {
+    plan: ReasonPlan,
+    trace: bool,
+    cues: CuePreparation,
+    claim: String,
+}
+
+impl PreparedReason {
+    pub async fn prepare(
+        req: &ReasonRequest,
+        caller: &RequestCaller,
+        ctx: &OpsContext,
+        deadline_at: std::time::Instant,
+    ) -> Result<Self, OpError> {
+        let (mut plan, trace, claim) = prepare_reason(req, ctx)?;
+        let texts: Vec<&str> = match &plan.observation {
+            ObservationInput::ByText(text) => vec![text.as_str()],
+            ObservationInput::ByMemoryId(_) => Vec::new(),
+        };
+
+        let wall = &mut plan.budget_wall_time_ms;
+        *wall = (*wall).min(
+            u32::try_from(
+                deadline_at
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_millis(),
+            )
+            .unwrap_or(u32::MAX),
+        );
+        let cues = prepare_space_query_cues(ctx, caller, &texts, wall).await?;
+        Ok(Self {
+            plan,
+            trace,
+            cues,
+            claim,
+        })
+    }
+
+    pub fn execute(
+        self,
+        records: &brain_planner::executor::ResidentSpaceRead,
+        keys: &brain_metadata::GenerationReadKeys,
+        overlay: Option<&brain_planner::TxnSnapshot>,
+        deadline: &brain_planner::executor::QueryDeadline,
+    ) -> Result<Vec<ReasonResponseFrame>, OpError> {
+        let CuePreparation::Ready(cues) = self.cues else {
+            return Self::timeout(&self.claim);
+        };
+        let result =
+            ResidentReasoning::with_snapshot(records, keys, &cues, overlay, deadline, |reader| {
+                let stream = reason_stream(self.plan, reader, self.trace)?;
+                render(stream, &self.claim, |ids| {
+                    read_trace_texts(ids, &reader.text_reader()?)
+                })
+            });
+        match result {
+            Err(OpError::ExecError(
+                ExecError::ReasoningBudget
+                | ExecError::ReasoningInterrupted(QueryInterrupted::Deadline),
+            )) => Self::timeout(&self.claim),
+            Err(OpError::ExecError(ExecError::ReasoningInterrupted(cause))) => {
+                Err(OpError::RecallInterrupted(cause))
+            }
+            result => result,
+        }
+    }
+
+    fn timeout(claim: &str) -> Result<Vec<ReasonResponseFrame>, OpError> {
+        render(budget_exhausted(), claim, |_| Ok(HashMap::new()))
+    }
+}
+
+fn budget_exhausted() -> InferenceStream {
+    InferenceStream {
+        steps: Vec::new(),
+        terminal: InferenceStreamTerminal {
+            status: ReasonStatus::BudgetExhausted,
+            confidence: 0.0,
+            steps_emitted: 0,
+            trace: None,
+        },
+    }
+}
+
+fn render(
+    stream: InferenceStream,
+    claim: &str,
+    read_texts: impl FnOnce(&HashSet<MemoryId>) -> Result<HashMap<MemoryId, String>, OpError>,
+) -> Result<Vec<ReasonResponseFrame>, OpError> {
     let mut frames: Vec<ReasonResponseFrame> = Vec::with_capacity(stream.steps.len() + 2);
     let had_steps = !stream.steps.is_empty();
     for step in stream.steps {
-        frames.push(step_to_wire(step, &claim));
+        frames.push(step_to_wire(step, claim));
     }
     // "No support, no contradiction" case: the base set was empty (the
     // space has no memory near the query). The executor emits no step,
@@ -98,7 +194,7 @@ pub async fn handle_reason(
         frames.push(ReasonResponseFrame {
             inferences: vec![WireInferenceStep {
                 step_index: 0,
-                claim: claim.clone(),
+                claim: claim.to_owned(),
                 supporting_memories: Vec::new(),
                 contradicting_memories: Vec::new(),
                 confidence: stream.terminal.confidence,
@@ -113,7 +209,7 @@ pub async fn handle_reason(
     // marks end-of-stream, plus the full per-stage trace when the
     // caller requested `trace = true`.
     let trace = match stream.terminal.trace {
-        Some(t) => Some(build_reason_trace(t, ctx)?),
+        Some(t) => Some(build_reason_trace(t, read_texts)?),
         None => None,
     };
     frames.push(ReasonResponseFrame {
@@ -188,8 +284,8 @@ fn to_wire_status(s: ReasonStatus) -> WireReasonStatus {
 /// `edge_kind` — a consumer can still tell supports from contradicts by the
 /// edge kind without a second top-level split.
 fn build_reason_trace(
-    trace: InternalReasonTrace,
-    ctx: &OpsContext,
+    meta: InternalReasonTrace,
+    read_texts: impl FnOnce(&HashSet<MemoryId>) -> Result<HashMap<MemoryId, String>, OpError>,
 ) -> Result<ReasonTrace, OpError> {
     let InternalReasonTrace {
         base,
@@ -199,7 +295,7 @@ fn build_reason_trace(
         contradicts_trim,
         scoring,
         centroid,
-    } = trace;
+    } = meta;
 
     // One batched text fetch for every distinct memory id appearing
     // anywhere in the trace: base candidates missing text, every
@@ -226,7 +322,7 @@ fn build_reason_trace(
     for s in &scoring {
         ids.insert(s.memory_id);
     }
-    let texts = fetch_trace_texts(&ids, ctx)?;
+    let texts = read_texts(&ids)?;
     let text_of = |id: MemoryId| texts.get(&id).cloned().unwrap_or_default();
 
     // The stance populations are reported as bare ids: each one is also a
@@ -437,6 +533,13 @@ fn fetch_trace_texts(
     let texts = TextReader::open(&rtxn, store.subject_keys(), ctx.executor.caller_scope())
         .map_err(|e| OpError::Internal(format!("reason trace open texts: {e}")))?;
 
+    read_trace_texts(ids, &texts)
+}
+
+fn read_trace_texts(
+    ids: &HashSet<MemoryId>,
+    texts: &TextReader<'_>,
+) -> Result<HashMap<MemoryId, String>, OpError> {
     let mut out = HashMap::with_capacity(ids.len());
     for &id in ids {
         // A memory with no text row renders with an empty body, as before. A

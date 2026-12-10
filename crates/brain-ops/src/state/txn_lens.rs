@@ -102,7 +102,7 @@ pub fn build_executor_with_lens(
 /// The buffer as PLAN and REASON read it: each edge the transaction leaves linked, with its last
 /// weight, and each edge it leaves unlinked, as directed rows in both orientations for a
 /// symmetric kind; its pending memories and tombstones.
-fn txn_snapshot(buf: &TxnBuffer) -> TxnSnapshot {
+pub fn txn_snapshot(buf: &TxnBuffer) -> TxnSnapshot {
     let mut pending_links = Vec::new();
     let mut pending_unlinks = HashSet::new();
     for edge in buf.pending_edges() {
