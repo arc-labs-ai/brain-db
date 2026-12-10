@@ -1183,8 +1183,8 @@ fn build_base_centroid(
 /// Multiplicative factor in `[0, 1]` that quiets evidence whose
 /// stored vector drifts away from the base set's consensus direction.
 /// Missing centroids, retrievers, and vectors give a neutral factor of
-/// `1.0`. An unreadable evidence vector fails the walk even when no
-/// centroid is available.
+/// `1.0`. Evidence vectors are read only when a centroid is available.
+/// An unreadable evidence vector fails the walk.
 ///
 /// The cosine is remapped from `[-1, 1]` to `[0, 1]` so an opposing
 /// vector zeros the contribution rather than flipping its sign.
@@ -1193,6 +1193,9 @@ fn topic_alignment_factor(
     base_centroid: Option<&[f32; VECTOR_DIM]>,
     ctx: &ExecutorContext,
 ) -> Result<f32, ExecError> {
+    let Some(centroid) = base_centroid else {
+        return Ok(1.0);
+    };
     let Ok(retriever) = ctx.semantic_retriever() else {
         return Ok(1.0);
     };
@@ -1200,9 +1203,6 @@ fn topic_alignment_factor(
         .vector_for(memory_id)
         .map_err(|error| ExecError::MetadataReadFailed(error.to_string()))?
     else {
-        return Ok(1.0);
-    };
-    let Some(centroid) = base_centroid else {
         return Ok(1.0);
     };
     let cos = cosine_to_centroid(&vector, centroid);
@@ -1696,7 +1696,21 @@ mod session_scope_tests {
     };
     use std::sync::Arc;
 
-    struct StoredVectors(HashMap<MemoryId, Option<[f32; VECTOR_DIM]>>);
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct StoredVectors {
+        vectors: HashMap<MemoryId, Option<[f32; VECTOR_DIM]>>,
+        reads: AtomicUsize,
+    }
+
+    impl StoredVectors {
+        fn new(vectors: HashMap<MemoryId, Option<[f32; VECTOR_DIM]>>) -> Self {
+            Self {
+                vectors,
+                reads: AtomicUsize::new(0),
+            }
+        }
+    }
 
     impl SemanticRetriever for StoredVectors {
         fn retrieve(
@@ -1710,7 +1724,8 @@ mod session_scope_tests {
         }
 
         fn vector_for(&self, id: MemoryId) -> Result<Option<[f32; VECTOR_DIM]>, SemanticError> {
-            match self.0.get(&id) {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            match self.vectors.get(&id) {
                 Some(Some(v)) => Ok(Some(*v)),
                 Some(None) => Err(SemanticError::PayloadUnreadable),
                 None => Ok(None),
@@ -1731,7 +1746,7 @@ mod session_scope_tests {
     fn ctx_with(stored: HashMap<MemoryId, Option<[f32; VECTOR_DIM]>>) -> ExecutorContext {
         let f = fixture(&[1], &[]);
         f.ctx
-            .with_semantic_retriever(Arc::new(StoredVectors(stored)))
+            .with_semantic_retriever(Arc::new(StoredVectors::new(stored)))
     }
 
     #[test]
@@ -1771,6 +1786,61 @@ mod session_scope_tests {
             (topic_alignment_factor(a, centroid.as_ref(), &ctx).unwrap() - 1.0).abs()
                 < f32::EPSILON
         );
+    }
+
+    #[test]
+    fn topic_alignment_without_centroid_reads_no_evidence() {
+        let f = fixture(&[1], &[]);
+        let id = f.ids[0];
+        let retriever = Arc::new(StoredVectors::new(HashMap::from([(id, None)])));
+        let ctx = f.ctx.with_semantic_retriever(retriever.clone());
+
+        assert!((topic_alignment_factor(id, None, &ctx).unwrap() - 1.0).abs() < f32::EPSILON);
+        assert_eq!(retriever.reads.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn topic_alignment_walk_propagates_unreadable_evidence() {
+        let f = fixture(&[1, 1, 1], &[(0, EdgeKind::Supports, 2)]);
+        let [first, second, evidence] = f.ids.as_slice() else {
+            panic!("expected two centroid inputs and one evidence memory");
+        };
+        let base = base_of(&[*first, *second]);
+        let observation = ObservationInput::ByMemoryId(first.raw());
+        for evidence_vector in [Some(unit(0)), None] {
+            let ctx = f
+                .ctx
+                .clone()
+                .with_semantic_retriever(Arc::new(StoredVectors::new(HashMap::from([
+                    (*first, Some(unit(0))),
+                    (*second, Some(unit(0))),
+                    (*evidence, evidence_vector),
+                ]))));
+            let (centroid, _) = build_base_centroid(&observation, &base, &ctx, false);
+            let centroid = centroid.expect("two readable base vectors");
+            let result = walk_outward(
+                &base,
+                &HashSet::from([EdgeKind::Supports]),
+                1,
+                5,
+                &ctx,
+                Instant::now(),
+                5_000,
+                Some(&centroid),
+                &SessionScope::default(),
+                false,
+            );
+            if evidence_vector.is_some() {
+                let (supporting, _, _) = result.unwrap();
+                assert!(supporting.iter().any(|item| item.memory_id == *evidence));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(ExecError::MetadataReadFailed(cause))
+                        if cause == SemanticError::PayloadUnreadable.to_string()
+                ));
+            }
+        }
     }
 
     #[test]

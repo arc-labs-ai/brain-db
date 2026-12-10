@@ -120,7 +120,9 @@ mod published_space {
 }
 
 mod plan_reason_space {
-    use super::FixtureCredential;
+    use brain_metadata::InMemoryEntityKeys;
+
+    use super::{published_space::NAMESPACE_NAME, FixtureCredential};
 
     include!("support/plan_reason_space.rs");
 
@@ -950,7 +952,7 @@ fn path_and_reason_use_namespace_credentials() {
 }
 
 #[test]
-fn reason_refuses_erased_alignment_evidence() {
+fn reason_refuses_erased_alignment_evidence_only_when_alignment_runs() {
     run_in_glommio(|| async {
         let fixture = PlanReasonSpace::new(Arc::new(CountingDispatcher::new(1)));
         let published = fixture.space();
@@ -974,17 +976,11 @@ fn reason_refuses_erased_alignment_evidence() {
         assert_eq!(reason_status(frames), Some(WireReasonStatus::Complete));
 
         fixture.erase_evidence_key();
-        let error = handle_reason(request(), &ctx)
-            .await
-            .expect_err("REASON must refuse erased alignment evidence without returning frames");
-        assert!(
-            matches!(
-                &error,
-                OpError::ExecError(ExecError::MetadataReadFailed(cause))
-                    if cause == &SemanticError::PayloadUnreadable.to_string()
-            ),
-            "{error:?}"
-        );
-        assert_eq!(error.error_code(), brain_ops::ErrorCode::InternalError);
+        let frames = handle_reason(request(), &ctx).await.unwrap();
+        assert!(frames
+            .iter()
+            .flat_map(|frame| &frame.inferences)
+            .any(|inference| inference.supporting_memories.contains(&evidence.raw())));
+        assert_eq!(reason_status(frames), Some(WireReasonStatus::Complete));
     });
 }

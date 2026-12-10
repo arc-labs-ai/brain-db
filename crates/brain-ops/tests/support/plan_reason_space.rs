@@ -2,10 +2,9 @@ use std::sync::{atomic::Ordering, Arc};
 
 use brain_core::{MemoryId, MemoryKind, SessionId};
 use brain_embed::{Dispatcher, VECTOR_DIM};
-use brain_metadata::InMemoryEntityKeys;
 use brain_ops::OpsContext;
 
-use super::published_space::{GenerationRetriever, MemorySeed, PublishedSpace, NAMESPACE_NAME};
+use super::published_space::{GenerationRetriever, MemorySeed, PublishedSpace};
 
 const SPACE_NAME: &str = "reasoning";
 pub const CUE: &str = "release";
