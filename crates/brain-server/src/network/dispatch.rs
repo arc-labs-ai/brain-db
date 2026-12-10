@@ -431,6 +431,7 @@ pub enum CancelSubscribe {
     Unsubscribe {
         request_stream_id: u32,
         req: brain_protocol::envelope::request::UnsubscribeRequest,
+        bound_space: SpaceId,
     },
     CancelStream {
         request_stream_id: u32,
@@ -613,16 +614,10 @@ pub fn dispatch_frame(frame: Frame, state: &mut ConnState, topology: &Topology) 
             });
         }
         RequestBody::Unsubscribe(un_req) => {
-            if scope.space_id == SpaceId::NIL {
-                return Action::Inline(error_frame_from_op_error(
-                    opcode,
-                    stream_id,
-                    &OpError::SpaceRequired,
-                ));
-            }
             return Action::CancelSubscribe(CancelSubscribe::Unsubscribe {
                 request_stream_id: stream_id,
                 req: un_req,
+                bound_space: scope.space_id,
             });
         }
         RequestBody::CancelStream(c_req) => {
@@ -1376,7 +1371,7 @@ fn error_details_for(e: &OpError) -> Option<ErrorDetails> {
     }
 }
 
-fn error_frame_from_op_error(opcode: Opcode, stream_id: u32, e: &OpError) -> Frame {
+pub fn error_frame_from_op_error(opcode: Opcode, stream_id: u32, e: &OpError) -> Frame {
     use brain_ops::error::ErrorCode as OpCode;
 
     let op_code = e.error_code();
@@ -1754,9 +1749,7 @@ mod tests {
 
     #[test]
     fn subscription_space_refusal_nil_and_delegation_precedence() {
-        use brain_protocol::ops::subscribe::{
-            SubscribeRequest, SubscriptionFilter, UnsubscribeRequest,
-        };
+        use brain_protocol::ops::subscribe::{SubscribeRequest, SubscriptionFilter};
 
         let topology = test_topology();
         let mut state = ConnState::new(true);
@@ -1788,12 +1781,6 @@ mod tests {
 
         for (request, expected) in [
             (RequestBody::Subscribe(subscribe), 0x004D),
-            (
-                RequestBody::Unsubscribe(UnsubscribeRequest {
-                    target_stream_id: 3,
-                }),
-                0x004D,
-            ),
             (
                 RequestBody::Subscribe(denied),
                 ErrorCodeWire::from(ErrorCode::ActAsDenied) as u16,

@@ -98,6 +98,10 @@ async fn exchange_hello(client: &mut TcpStream) {
 
 async fn complete_handshake(client: &mut TcpStream, token: &[u8]) {
     exchange_hello(client).await;
+    authenticate(client, token).await;
+}
+
+async fn authenticate(client: &mut TcpStream, token: &[u8]) {
     let auth = AuthPayload {
         method: AuthMethod::Token,
         credentials: AuthCredentials::Token(token.to_vec()),
@@ -831,6 +835,133 @@ async fn space_refusal_missing_space_families() {
     );
 
     drop(client);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn space_refusal_delegated_unsubscribe_uses_only_the_local_target() {
+    use std::time::Duration;
+
+    let data = tempfile::tempdir().expect("test data directory");
+    prepare_namespace(data.path());
+    let server = start_with_real_keystore(data.path()).await;
+    let space_name = "delegated-subscription";
+    let space = SpaceId::derive_from_string("test", space_name)
+        .0
+        .into_bytes();
+    let owner_token = server.mint("test", space, bits::FULL);
+    let mut owner = connect(&server, &owner_token).await;
+    create_space(&mut owner).await;
+
+    let nil = SpaceId::NIL.0.into_bytes();
+    let token =
+        server.mint_with_may_act("test", nil, bits::FULL | bits::ACT_AS, vec!["test".into()]);
+    let mut client = connect(&server, &token).await;
+    let mut other = TcpStream::connect(server.data_plane_addr)
+        .await
+        .expect("connect second client");
+    exchange_hello(&mut other).await;
+    let subscribe = RequestBody::Subscribe(SubscribeRequest {
+        filter: SubscriptionFilter {
+            session_filter: None,
+            kinds: None,
+            similar_to: None,
+            spaces: Some(vec![space]),
+            memory_ids: None,
+        },
+        include_history: false,
+        from_lsn: None,
+        max_inflight: 16,
+        act_as: Some(ActAs {
+            namespace: "test".into(),
+            space: space_name.into(),
+            subject: String::new(),
+            grant: bits::RECALL,
+        }),
+    });
+    let unsubscribe =
+        |target_stream_id| RequestBody::Unsubscribe(UnsubscribeRequest { target_stream_id });
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for stream in [1, 3] {
+            send_frame(
+                &mut client,
+                Frame::new(
+                    Opcode::SubscribeReq.as_u16(),
+                    FLAG_EOS,
+                    stream,
+                    subscribe.encode(),
+                ),
+            )
+            .await;
+        }
+
+        expect_error(
+            round_trip(&mut client, 5, unsubscribe(99)).await,
+            ErrorCodeWire::SpaceRequired,
+        );
+        expect_error(
+            round_trip(&mut other, 1, unsubscribe(1)).await,
+            ErrorCodeWire::NotAuthenticated,
+        );
+        authenticate(&mut other, &token).await;
+        expect_error(
+            round_trip(&mut other, 3, unsubscribe(1)).await,
+            ErrorCodeWire::SpaceRequired,
+        );
+
+        for (target, request_stream) in [(1, 7), (3, 9)] {
+            send_frame(
+                &mut client,
+                Frame::new(
+                    Opcode::UnsubscribeReq.as_u16(),
+                    FLAG_EOS,
+                    request_stream,
+                    unsubscribe(target).encode(),
+                ),
+            )
+            .await;
+
+            let mut ack = false;
+            let mut eos = false;
+            for _ in 0..2 {
+                let frame = read_one_frame(&mut client).await;
+                assert_eq!(frame.header.flags_u8() & FLAG_EOS, FLAG_EOS);
+                match frame.header.stream_id_u32() {
+                    stream if stream == request_stream => {
+                        assert!(!ack, "duplicate unsubscribe ACK");
+                        assert_eq!(frame.header.opcode_u16(), Opcode::UnsubscribeResp.as_u16());
+                        let ResponseBody::Unsubscribe(response) =
+                            ResponseBody::decode(Opcode::UnsubscribeResp, &frame.payload)
+                                .expect("decode unsubscribe ACK")
+                        else {
+                            panic!("expected unsubscribe ACK");
+                        };
+                        assert_eq!(response.target_stream_id, target);
+                        assert_eq!(response.final_lsn, 0);
+                        ack = true;
+                    }
+                    stream if stream == target => {
+                        assert!(!eos, "duplicate subscription EOS");
+                        assert_eq!(frame.header.opcode_u16(), Opcode::SubscribeEvent.as_u16());
+                        assert!(frame.payload.is_empty());
+                        eos = true;
+                    }
+                    stream => panic!("unexpected frame on stream {stream}"),
+                }
+            }
+            assert!(ack && eos);
+        }
+
+        expect_error(
+            round_trip(&mut client, 11, unsubscribe(1)).await,
+            ErrorCodeWire::SpaceRequired,
+        );
+    })
+    .await
+    .expect("subscription cancellation deadline");
+
+    drop((client, other, owner));
     server.stop().await;
 }
 
