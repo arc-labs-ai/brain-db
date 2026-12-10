@@ -21,11 +21,12 @@ use brain_protocol::envelope::response::{GetCapabilitiesRequest, ResponseBody};
 use brain_protocol::Frame;
 use brain_protocol::{
     ActAs, AdminListMergeProposalsRequest, EncodeRequest, EncodeVectorDirectRequest,
-    EntityGetRequest, ErrorCodeWire, ErrorResponse, MemoryKindWire, ObservationInput, PlanBudget,
-    PlanRequest, PlanState, QueryExplainRequest, QueryRequest, QueryTraceRequest, ReasonRequest,
-    RecallRequest, RetrieverSelectionWire, RetrieverWire, SchemaGetRequest, SessionListRequest,
-    SpaceCreateRequest, SpaceListRequest, SubscribeRequest, SubscriptionFilter, TxnBeginRequest,
-    UnsubscribeRequest, WaitMode,
+    EntityCreateRequest, EntityGetRequest, ErrorCodeWire, ErrorResponse, EvidenceRefWire,
+    MemoryKindWire, ObservationInput, PlanBudget, PlanRequest, PlanState, QueryExplainRequest,
+    QueryRequest, QueryTraceRequest, ReasonRequest, RecallRequest, RelationCreateRequest,
+    RelationListFromRequest, RelationSupersedeRequest, RetrieverSelectionWire, RetrieverWire,
+    SchemaGetRequest, SessionListRequest, SpaceCreateRequest, SpaceListRequest, SubscribeRequest,
+    SubscriptionFilter, TxnBeginRequest, UnsubscribeRequest, WaitMode,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -877,6 +878,162 @@ async fn space_refusal_unsupported_exact_space() {
     assert_refusal_codes(&mut client, requests, 0x004E).await;
 
     drop(client);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn space_refusal_relation_properties() {
+    let data = tempfile::tempdir().expect("test data directory");
+    let (server, mut owner) = start_active_space(data.path()).await;
+    let (opcode, body) = round_trip(
+        &mut owner,
+        3,
+        RequestBody::Encode(EncodeRequest {
+            text: "The owner recorded the graph evidence".into(),
+            session_id: 0,
+            request_id: sample_request_id(),
+            txn_id: None,
+            occurred_at_unix_nanos: None,
+            act_as: None,
+            wait: WaitMode::Ack,
+            allow_duplicates: false,
+        }),
+    )
+    .await;
+    let ResponseBody::Encode(encoded) = body else {
+        panic!("expected ENCODE response, got {body:?}");
+    };
+    assert_eq!(opcode, Opcode::EncodeResp.as_u16());
+
+    let mut entities = Vec::new();
+    for (stream, name) in [(5, "property-source"), (7, "property-target")] {
+        let (opcode, body) = round_trip(
+            &mut owner,
+            stream,
+            RequestBody::EntityCreate(EntityCreateRequest {
+                entity_type_id: 1,
+                canonical_name: name.into(),
+                aliases: vec![],
+                attributes_blob: vec![],
+                session_id: 0,
+                request_id: sample_request_id(),
+                act_as: None,
+            }),
+        )
+        .await;
+        let ResponseBody::EntityCreate(entity) = body else {
+            panic!("expected ENTITY_CREATE response, got {body:?}");
+        };
+        assert_eq!(opcode, Opcode::EntityCreateResp.as_u16());
+        entities.push(entity.entity_id);
+    }
+    let create = RelationCreateRequest {
+        relation_type: "brain:reports_to".into(),
+        from_entity: entities[0],
+        to_entity: entities[1],
+        properties_blob: vec![],
+        evidence: EvidenceRefWire::Inline(vec![
+            brain_core::MemoryId::from_raw(encoded.memory_id).to_be_bytes()
+        ]),
+        extractor_id: 0,
+        confidence: 0.9,
+        valid_from_unix_nanos: 0,
+        valid_to_unix_nanos: 0,
+        session_id: 0,
+        request_id: sample_request_id(),
+        act_as: None,
+    };
+    let mut with_properties = create.clone();
+    with_properties.properties_blob = vec![1];
+    let list = RequestBody::RelationListFrom(RelationListFromRequest {
+        from_entity: create.from_entity,
+        relation_type_filter: String::new(),
+        time_range_start_unix_nanos: 0,
+        time_range_end_unix_nanos: 0,
+        include_superseded: true,
+        include_tombstoned: true,
+        limit: 10,
+        cursor: vec![],
+        act_as: None,
+    });
+    let token = server.mint("test", server.default_space, bits::RECALL);
+    let mut reader = connect(&server, &token).await;
+    let rejected_create = RequestBody::RelationCreate(with_properties.clone());
+    assert_refusal_codes(
+        &mut reader,
+        [rejected_create.clone()],
+        ErrorCodeWire::PermissionDenied as u16,
+    )
+    .await;
+    expect_error(
+        round_trip(&mut owner, 9, rejected_create).await,
+        ErrorCodeWire::ExactSpaceUnsupported,
+    );
+    let mut malformed = create.clone();
+    malformed.confidence = 2.0;
+    expect_error(
+        round_trip(&mut owner, 11, RequestBody::RelationCreate(malformed)).await,
+        ErrorCodeWire::InvalidArgument,
+    );
+    let (_, body) = round_trip(&mut owner, 13, list.clone()).await;
+    let ResponseBody::RelationListFrom(empty) = body else {
+        panic!("expected empty relation history, got {body:?}");
+    };
+    assert!(empty.items.is_empty(), "{empty:?}");
+
+    let (opcode, body) =
+        round_trip(&mut owner, 15, RequestBody::RelationCreate(create.clone())).await;
+    let ResponseBody::RelationCreate(created) = body else {
+        panic!("expected RELATION_CREATE response, got {body:?}");
+    };
+    assert_eq!(opcode, Opcode::RelationCreateResp.as_u16());
+
+    let (_, body) = round_trip(&mut owner, 17, list.clone()).await;
+    let ResponseBody::RelationListFrom(before) = body else {
+        panic!("expected relation history, got {body:?}");
+    };
+    assert_eq!(before.items.len(), 1);
+    let request_id = sample_request_id();
+    let supersede = |new_relation| {
+        RequestBody::RelationSupersede(RelationSupersedeRequest {
+            old_relation_id: created.relation_id,
+            new_relation,
+            request_id,
+            act_as: None,
+        })
+    };
+    let rejected_supersede = supersede(with_properties);
+    expect_error(
+        round_trip(&mut reader, 5, rejected_supersede.clone()).await,
+        ErrorCodeWire::PermissionDenied,
+    );
+    expect_error(
+        round_trip(&mut owner, 19, rejected_supersede).await,
+        ErrorCodeWire::ExactSpaceUnsupported,
+    );
+    let mut malformed = create.clone();
+    malformed.valid_from_unix_nanos = 200;
+    malformed.valid_to_unix_nanos = 100;
+    expect_error(
+        round_trip(&mut owner, 21, supersede(malformed)).await,
+        ErrorCodeWire::InvalidArgument,
+    );
+    let (_, body) = round_trip(&mut owner, 23, list).await;
+    let ResponseBody::RelationListFrom(after) = body else {
+        panic!("expected unchanged relation history, got {body:?}");
+    };
+    assert_eq!(after, before);
+
+    let (opcode, body) = round_trip(&mut owner, 25, supersede(create)).await;
+    let ResponseBody::RelationSupersede(replacement) = body else {
+        panic!("expected RELATION_SUPERSEDE response, got {body:?}");
+    };
+    assert_eq!(opcode, Opcode::RelationSupersedeResp.as_u16());
+    assert_eq!(replacement.version, 2);
+    assert_ne!(replacement.new_relation_id, created.relation_id);
+
+    drop(reader);
+    drop(owner);
     server.stop().await;
 }
 

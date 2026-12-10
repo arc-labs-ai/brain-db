@@ -224,6 +224,15 @@ pub struct ExactSpaceRefusal {
 }
 
 impl ExactSpaceRefusal {
+    /// Nonempty properties on RELATION_CREATE or RELATION_SUPERSEDE.
+    #[must_use]
+    pub fn relation_properties(operation: &'static str) -> Self {
+        Self {
+            operation,
+            reason: ExactSpaceRefusalReason::RelationProperties,
+        }
+    }
+
     /// The refused operation's wire name.
     #[must_use]
     pub fn operation(&self) -> &'static str {
@@ -243,6 +252,8 @@ pub enum ExactSpaceRefusalReason {
     /// An ENTITY_RESOLVE that would mint an entity. A space's graph is
     /// written by extraction, ENTITY_CREATE and RELATION_CREATE.
     GraphEdit,
+    /// Exact-space relation writes accept only empty properties.
+    RelationProperties,
     /// Its effect lands in the namespace store and leaves the generation
     /// untouched while reporting success.
     NamespaceStore,
@@ -257,22 +268,33 @@ pub enum ExactSpaceRefusalReason {
 
 impl fmt::Display for ExactSpaceRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} is not supported on an exact space", self.operation)?;
-        match self.reason {
-            ExactSpaceRefusalReason::GraphEdit => f.write_str(
-                ": its graph is written by extraction, ENTITY_CREATE and RELATION_CREATE",
-            ),
-            ExactSpaceRefusalReason::NamespaceStore => Ok(()),
+        let detail = match self.reason {
+            ExactSpaceRefusalReason::RelationProperties => {
+                return write!(
+                    f,
+                    "{} properties are not supported on an exact space",
+                    self.operation
+                );
+            }
+            ExactSpaceRefusalReason::GraphEdit => {
+                ": its graph is written by extraction, ENTITY_CREATE and RELATION_CREATE"
+            }
+            ExactSpaceRefusalReason::NamespaceStore => "",
             ExactSpaceRefusalReason::NoGenerationReader => {
-                f.write_str(": its memories are read through RECALL and QUERY_EXPLAIN")
+                ": its memories are read through RECALL and QUERY_EXPLAIN"
             }
             ExactSpaceRefusalReason::ImplicitSession => {
-                f.write_str(": its sessions are created by the first ENCODE that names them")
+                ": its sessions are created by the first ENCODE that names them"
             }
             ExactSpaceRefusalReason::NoGenerationRecord => {
-                f.write_str(": its generation records no merge proposals or contradiction audits")
+                ": its generation records no merge proposals or contradiction audits"
             }
-        }
+        };
+        write!(
+            f,
+            "{} is not supported on an exact space{detail}",
+            self.operation
+        )
     }
 }
 

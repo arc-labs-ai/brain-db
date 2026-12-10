@@ -34,6 +34,7 @@ use redb::{ReadTransaction, ReadableTable};
 
 use crate::error::{caller_tombstone_reason, OpError};
 use crate::handlers::limits::{check_byte_len, REASON_MESSAGE_MAX_BYTES};
+use crate::ExactSpaceRefusal;
 
 #[cfg(test)]
 mod tests;
@@ -442,8 +443,8 @@ fn relation(id: [u8; 16]) -> Result<RelationId, OpError> {
 /// The replacement relation a supersede writes, under a freshly minted id.
 fn replacement(request: &RelationCreateRequest) -> Result<RelationReplacement, OpError> {
     if !request.properties_blob.is_empty() {
-        return Err(OpError::InvalidRequest(
-            "RELATION_SUPERSEDE properties are not supported on an exact space".into(),
+        return Err(OpError::ExactSpaceUnsupported(
+            ExactSpaceRefusal::relation_properties("RELATION_SUPERSEDE"),
         ));
     }
     let evidence = evidence_memory_ids_from_wire(&request.evidence)

@@ -19,7 +19,7 @@ use brain_metadata::{GenerationRootKeys, SpaceClaim as GenerationClaim};
 use brain_ops::handlers::statement::validate_statement_create_request;
 use brain_ops::index::text_indexer::LexicalChange;
 use brain_ops::writer::WalSinkError;
-use brain_ops::{OpError, RequestCaller};
+use brain_ops::{ExactSpaceRefusal, OpError, RequestCaller};
 use brain_planner::executor::ResidentSpaceRead;
 use brain_planner::executor::ResidentSpaceUse;
 use brain_protocol::envelope::response::ResponseBody;
@@ -1139,8 +1139,8 @@ impl GraphRequest {
             RequestBody::RelationCreate(request) => {
                 brain_ops::handlers::relation::validate_relation_create_request(&request)?;
                 if !request.properties_blob.is_empty() {
-                    return Err(OpError::InvalidRequest(
-                        "RELATION_CREATE properties are not supported on an exact space".into(),
+                    return Err(OpError::ExactSpaceUnsupported(
+                        ExactSpaceRefusal::relation_properties("RELATION_CREATE"),
                     ));
                 }
                 let evidence = brain_protocol::evidence_memory_ids_from_wire(&request.evidence)
