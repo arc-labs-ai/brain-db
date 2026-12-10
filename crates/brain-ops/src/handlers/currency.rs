@@ -29,7 +29,6 @@ use brain_metadata::RowScope;
 use brain_planner::resolution::CELL_ROW_CAP;
 use redb::{ReadTransaction, ReadableTable};
 
-use crate::context::OpsContext;
 use crate::error::OpError;
 
 /// The claims one currency-moving operation on `target` affects, and their
@@ -70,25 +69,6 @@ impl Contest {
     pub fn displaced(&self) -> &[StatementId] {
         &self.displaced
     }
-}
-
-/// Load the contest over `target`'s cell from the caller's tenant store.
-///
-/// `Err(NotFound)` when the target does not exist or belongs to another
-/// tenant — a caller never learns which (**I5**).
-pub fn load_contest(ctx: &OpsContext, target: StatementId) -> Result<Contest, OpError> {
-    let store = ctx
-        .executor
-        .tenant_store()
-        .map_err(|e| OpError::Internal(format!("tenant store: {e}")))?;
-    let rtxn = store
-        .read_txn()
-        .map_err(|e| OpError::Internal(format!("read txn: {e}")))?;
-    let scope = RowScope::from_bytes(
-        ctx.executor.caller_namespace.raw(),
-        <[u8; 16]>::from(ctx.executor.caller_space),
-    );
-    contest_in(&rtxn, scope, target)
 }
 
 /// Load the contest over `target`'s cell as `rtxn` sees it, inside `scope`.
@@ -245,21 +225,7 @@ fn cell_members(
     Ok(out)
 }
 
-/// Refuse unless the caller may move this contest's currency.
-///
-/// `RESOLVE` is checked here as well as at dispatch: this is the only place
-/// that knows the contest, so a future call site that reaches a handler
-/// directly still cannot skip the whole gate.
-pub fn require_currency_move(
-    ctx: &OpsContext,
-    op: &'static str,
-    permissions: u32,
-    contest: &Contest,
-) -> Result<(), OpError> {
-    require_currency_move_as(ctx.caller_trust_tier, op, permissions, contest)
-}
-
-/// [`require_currency_move`] for an acting identity of tier `actor`.
+/// Require `RESOLVE` and a trust tier at least as high as the contest's highest tier.
 pub fn require_currency_move_as(
     actor: TrustTier,
     op: &'static str,
@@ -332,7 +298,7 @@ mod tests {
         }
     }
 
-    /// An empty tier list cannot arise from `load_contest` (the target's own
+    /// An empty tier list cannot arise from `contest_in` (the target's own
     /// tier is always present), and if it ever did the gate refuses rather
     /// than admitting anyone.
     #[test]
