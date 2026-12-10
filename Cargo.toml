@@ -179,7 +179,7 @@ rayon = "1.12"
 parking_lot = "0.12"
 
 # Caches
-lru = "0.12"
+lru = "0.16"
 
 # Small-vector inline storage — used for evidence inline arrays
 # (≤ 8 entries) on Statement.
@@ -216,7 +216,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # Pinning explicitly because cross-crate version mismatches in this
 # stack are the #1 reported papercut.
 opentelemetry = "0.24"
-opentelemetry_sdk = { version = "0.24", features = ["rt-tokio"] }
+opentelemetry_sdk = { version = "0.32", features = ["rt-tokio"] }
 opentelemetry-otlp = { version = "0.17", default-features = false, features = [
     "trace",
     "http-proto",
