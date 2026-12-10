@@ -215,7 +215,7 @@ The cost is wire bandwidth — schemaless frames carry an extra 1-2 bytes for th
 
 A fixed `[u8; 16]` field is simpler for a client to read than a present-or-null union: the field is always there, always 16 bytes, and the all-zero value means absent. UUIDv7's first 48 bits are a unix-ms timestamp, so the all-zero value is unreachable — collision is impossible by construction. Keeping the field non-optional also keeps the per-opcode CBOR schemas ([`05_frame_layouts.md`](05_frame_layouts.md)) flat and the conformance vectors deterministic.
 
-**The sentinel governs response *view* fields, not every id field.** `EntityView.merged_into`, `StatementView.superseded_by` / `supersedes` and `RelationView.superseded_by` are plain `WireUuid`s carrying `[0; 16]` for absent; the full list is in [`02_wire_format.md`](02_wire_format.md) §20.6. Request fields that are genuinely optional — `txn_id`, a `RECALL` `request_id`, a relation sidecar's `relation_id` — are typed `Option<WireUuid>` and **are** CBOR optionals: absent means the key is omitted from the map, not that it carries sixteen zero bytes. A client must not read one convention as the other.
+**The sentinel governs response *view* fields, not every id field.** `EntityView.merged_into`, `StatementView.superseded_by` / `supersedes` and `RelationView.superseded_by` are plain `WireUuid`s carrying `[0; 16]` for absent; the full list is in [`02_wire_format.md`](02_wire_format.md) §20.6. Request fields that are genuinely optional — `txn_id`, a relation sidecar's `relation_id` — are typed `Option<WireUuid>` and **are** CBOR optionals: absent means the key is omitted from the map, not that it carries sixteen zero bytes. A client must not read one convention as the other.
 
 ## 13. Replace-not-merge on `ENTITY_UPDATE` / `STATEMENT_*` collection fields
 
@@ -264,17 +264,36 @@ The cost is later error reporting on malformed attribute bags: a bad bag is caug
 
 ### Choice
 
-The cache key is `blake3(effective space_id || request_id)` truncated to 16 bytes — the *effective* space, so a delegated `act_as` op can never replay another tenant's cached ack. Alongside it the entry stores a **per-op request hash** over the request's own fields; a lookup that matches the key but not the hash is a `Conflict` rather than a replay. The opcode is not part of the key. TTL is 24 h. See [`08_typed_graph_frames.md`](08_typed_graph_frames.md).
+The request envelope carries an optional `idempotency_key`, encoded as a
+16-byte CBOR byte string and omitted when absent. Exact-space encode, edit,
+usage and schema records scope the key to the effective space, including when
+delegated through `act_as`. The per-operation hash detects a key reused for a
+different request and returns `IDEMPOTENCY_CONFLICT` (`0x0060`). A replay returns
+the original answer and original `server_request_id`, with `replayed=true` in
+the receipt.
+
+For other mutations, a completed entry under the key returns
+`IDEMPOTENCY_CONFLICT` and the original receipt with `replayed=true`. An
+in-flight entry also returns `IDEMPOTENCY_CONFLICT`. Repeated read-only
+operations execute again, and the receipt store retains the first receipt for
+the key. The receipt store's default TTL is 24 hours.
 
 ### Why the request hash as well as the key?
 
-It defends against a client recycling a `request_id` for a different operation. Without the digest, the second request would silently receive the first one's cached response; with it, "same id, different params" is a structured `Conflict`.
+It defends against a client recycling an `idempotency_key` for a different operation. Without the digest, the second request would silently receive the first one's cached response; with it, "same id, different params" is a structured `Conflict`.
 
-## 17. UUIDv7 everywhere for first-class IDs
+## 17. Record and request identifiers
 
 ### Choice
 
-`EntityId`, `StatementId`, `RelationId`, `AuditId`, `MergeId`, `EvidenceOverflowId`, `request_id` are all UUIDv7. `EntityTypeId`, `RelationTypeId`, `PredicateId`, `ExtractorId` are `u32` interned ids.
+`EntityId`, `StatementId`, `RelationId`, `AuditId`, `MergeId`, `EvidenceOverflowId` are all UUIDv7. `EntityTypeId`, `RelationTypeId`, `PredicateId`, `ExtractorId` are `u32` interned ids.
+
+Brain assigns each operation a `server_request_id` as
+`boot (32 bits) || shard (16 bits) || sequence (80 bits)`. For a refusal
+before shard service, the shard field is `0xFFFF` and the sequence consists
+of the 48-bit connection id followed by a 32-bit per-connection counter.
+The response envelope and receipt carry the id as a 16-byte big-endian CBOR
+byte string. Its text representation is 32 lowercase hexadecimal characters.
 
 ### Reasoning
 
@@ -505,7 +524,7 @@ Reconnection re-establishes the connection from scratch: TCP, TLS, handshake. Ca
 
 In-flight streams cannot be resumed across reconnection. The exception is `SUBSCRIBE`, which carries a `from_lsn` parameter to resume the subscription from a specific log position. See [05. Operations](../05_operations/00_purpose.md) §SUBSCRIBE.
 
-For other operations (`RECALL`, `PLAN`, etc.), the client retries from scratch with idempotency (where applicable via `request_id`) on the new connection.
+For other operations (`RECALL`, `PLAN`, etc.), the client retries from scratch with idempotency (where applicable via the request envelope’s `idempotency_key`) on the new connection.
 
 ## 9. Network constraints
 

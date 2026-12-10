@@ -12,7 +12,11 @@ Cross-references:
 
 ## Conventions that hold across this file
 
-Two things apply to every frame below and are therefore stated once rather than repeated per struct.
+The layouts below describe operation bodies. The request envelope carries the
+optional `idempotency_key`. The response envelope carries `server_request_id`
+and `receipt`. A replay returns the original answer and original
+`server_request_id`, with `replayed=true` in the receipt. See
+[`01_design.md`](01_design.md) §16–17.
 
 **Every request in this file carries `act_as: Option<ActAs>`.** The typed-graph noun opcodes are all tenant-scoped, so each one takes the shared effective-identity selector defined in [`./05_frame_layouts.md`](./05_frame_layouts.md) §"Shared request field: `act_as`". It is omitted from the per-struct listings below to keep them readable; its absence from a listing does not mean the frame lacks it.
 
@@ -28,7 +32,7 @@ Defined once, reused across this section and Brain's [`./05_frame_layouts.md`](.
 
 | Wire alias | Rust type | Meaning |
 |---|---|---|
-| `WireUuid` | `[u8; 16]` | UUIDv7-shaped 128-bit identifier. Used for `EntityId`, `request_id`, `audit_id`, `merge_id`, etc. The all-zeros value `[0u8; 16]` is **reserved** as a sentinel — see "None encoding" below. |
+| `WireUuid` | `[u8; 16]` | UUIDv7-shaped 128-bit identifier. Used for `EntityId`, `audit_id`, `merge_id`, etc. The all-zeros value `[0u8; 16]` is **reserved** as a sentinel — see "None encoding" below. |
 | `EntityTypeId` | `u32` | Raw form of the registry id. `Person` is permanently `1` (seeded at db open); user-declared types from the schema DSL get monotonically-increasing ids ≥ 2. |
 | `AttributesBlob` | `Vec<u8>` | Opaque encoded attributes — rkyv-encoded `BTreeMap<String, Value>` validated against the entity type's attribute schema. The wire layer treats it as opaque bytes. |
 
@@ -69,7 +73,6 @@ pub struct EntityCreateRequest {
     pub aliases: Vec<String>,       // initial aliases (may be empty)
     pub attributes_blob: Vec<u8>,   // opaque attributes; may be empty
     pub session_id: u64,            // the session this row is attributed to; 0 = default session
-    pub request_id: WireUuid,       // idempotency key for retry-safe writes
 }
 ```
 
@@ -79,7 +82,7 @@ Semantics:
 2. A fresh `EntityId` (UUIDv7) is allocated by the server. Clients **must not** supply one.
 3. `attributes_blob` is stored verbatim and not interpreted by the wire layer. The schema DSL validates contents before commit.
 4. Aliases are stored verbatim; normalized forms feed the alias index.
-5. `request_id` participates in Brain's idempotency cache (24h TTL; see [`../05_operations/02_write_pipeline.md`](../05_operations/02_write_pipeline.md) for the idempotency contract). Resubmitting with the same `request_id` and identical params returns the cached response; identical id with different params → `ENTITY_AMBIGUOUS` error.
+5. Retry using the same envelope `idempotency_key`. The replay and conflict rules in [`01_design.md`](01_design.md) §16 apply.
 
 Validation rules: see [`./07_error_handling.md`](./07_error_handling.md).
 
@@ -98,7 +101,7 @@ The server returns an ERROR frame (opcode `0x00FF`) with one of:
 - `ENTITY_TYPE_MISMATCH` (`0x31`) — `entity_type_id` not registered.
 - `DUPLICATE_CANONICAL_NAME` (mapped via substrate `Conflict`) — `(entity_type_id, normalized_name)` already exists.
 - `INVALID_ARGUMENT` (substrate `0x40`) — empty / oversized name, oversized attributes, alias-count exceeds cap.
-- `IDEMPOTENCY_CONFLICT` (substrate `Conflict`) — same `request_id` with different params.
+- `IDEMPOTENCY_CONFLICT` (substrate `Conflict`) — same envelope `idempotency_key` with different params.
 
 See [`./07_error_handling.md`](./07_error_handling.md) for the complete mapping.
 
@@ -106,15 +109,16 @@ See [`./07_error_handling.md`](./07_error_handling.md) for the complete mapping.
 
 ```text
 C → S  frame: opcode=0x0130 stream_id=1 EOS
-       payload: cbor(EntityCreateRequest {
+       payload: cbor(RequestEnvelope { idempotency_key: <16 bytes> })
+                + cbor(EntityCreateRequest {
            entity_type_id: 1,                 // Person
            canonical_name: "Priya Patel",
            aliases: vec!["Priya", "P. Patel"],
            attributes_blob: vec![],            // none
-           request_id: <UUIDv7>,
        })
 S → C  frame: opcode=0x01B0 stream_id=1 EOS
-       payload: cbor(EntityCreateResponse {
+       payload: cbor(ResponseEnvelope { server_request_id: <16 bytes>, receipt: <Receipt> })
+                + cbor(EntityCreateResponse {
            entity_id: <fresh UUIDv7>,
        })
 ```
@@ -151,7 +155,7 @@ pub struct EntityGetResponse {
 
 #### No idempotency
 
-`ENTITY_GET` is a read; it carries no `request_id` and is not cached by the idempotency layer.
+`ENTITY_GET` is a read and executes again when the envelope key is repeated.
 
 ### ENTITY_UPDATE (0x0132)
 
@@ -163,7 +167,6 @@ pub struct EntityUpdateRequest {
     pub canonical_name: String,     // new desired canonical_name
     pub aliases: Vec<String>,       // full desired alias list (NOT a delta)
     pub attributes_blob: Vec<u8>,   // full desired attributes (NOT a delta)
-    pub request_id: WireUuid,
 }
 ```
 
@@ -173,7 +176,7 @@ Semantics:
 2. If `canonical_name` differs from the current row's, the handler triggers the rename path internally (old name moves into `aliases`, `embedding_version` bumps, exact-name index is rewritten). Equivalent to `ENTITY_RENAME` with `move_to_alias = true`.
 3. `entity_type` is **not mutable** via `ENTITY_UPDATE`. A future `RETYPE_ENTITY` opcode handles type changes.
 4. `updated_at_unix_nanos` is set to the server's clock.
-5. Idempotency via `request_id`.
+5. Idempotency via the request envelope’s `idempotency_key`.
 
 #### Response body — `EntityUpdateResponse`
 
@@ -199,7 +202,6 @@ pub struct EntityRenameRequest {
     pub entity_id: WireUuid,
     pub new_canonical_name: String,
     pub move_to_alias: bool,        // default = true; preserves the old name as an alias
-    pub request_id: WireUuid,
 }
 ```
 
@@ -234,7 +236,6 @@ pub struct EntityMergeRequest {
     pub merged: WireUuid,           // entity that gets redirected
     pub confidence: f32,            // [0.0, 1.0]; ≥0.95 = autonomous, [0.7,0.95) = needs review
     pub reason: String,             // human-readable; stored in audit
-    pub request_id: WireUuid,
 }
 ```
 
@@ -267,7 +268,6 @@ pub struct EntityMergeResponse {
 ```rust
 pub struct EntityUnmergeRequest {
     pub merged_entity: WireUuid,    // the entity that was merged
-    pub request_id: WireUuid,
 }
 ```
 
@@ -300,7 +300,6 @@ pub struct EntityResolveRequest {
     pub resolution_context: String, // surrounding text (≤ 100 chars consumed)
     pub entity_type_hint: u32,      // 0 = no hint; otherwise an EntityTypeId
     pub allow_create: bool,         // if true, tier 5 creates a fresh entity
-    pub request_id: WireUuid,
 }
 ```
 
@@ -379,7 +378,6 @@ The frame layout mirrors substrate `RECALL_RESP`, which is likewise a single EOS
 pub struct EntityTombstoneRequest {
     pub entity_id: WireUuid,
     pub reason: String,
-    pub request_id: WireUuid,
 }
 ```
 
@@ -431,13 +429,8 @@ Field semantics mirror `brain_core::Entity`. An unnamed entity — one whose eve
 
 ### Idempotency cache key (entity ops)
 
-For every opcode in this section that carries a `request_id`, Brain's idempotency layer keys on:
-
-```
-(space_id, opcode_u16, request_id, blake3(payload_bytes))
-```
-
-(Same shape as substrate, with the typed-graph opcode taking the same `Opcode` slot.) TTL is 24h. Stored responses include the full frame bytes so a duplicate hit is byte-identical, EOS-flag and all.
+Entity operations use the envelope key scoped to the effective space.
+See [`01_design.md`](01_design.md) §16 for request hashing and replay rules.
 
 ### Entity-frames implementation note
 
@@ -555,7 +548,6 @@ pub struct StatementCreateRequest {
     pub event_at_unix_nanos: u64,      // required for Event kind; 0 for others
     pub schema_version: u32,           // 0 = current
     pub session_id: u64,               // the session this row is attributed to; 0 = default session
-    pub request_id: WireUuid,
 }
 ```
 
@@ -622,7 +614,6 @@ pub struct StatementGetResponse {
 pub struct StatementSupersedeRequest {
     pub old_statement_id: WireUuid,
     pub new_statement: StatementCreateRequest,  // embedded; the server runs CREATE then links
-    pub request_id: WireUuid,
 }
 ```
 
@@ -653,7 +644,6 @@ pub struct StatementTombstoneRequest {
     pub statement_id: WireUuid,
     pub reason: u8,                    // matches StatementView.tombstone_reason values
     pub reason_message: String,        // ≤ 4 KiB
-    pub request_id: WireUuid,
 }
 ```
 
@@ -681,7 +671,6 @@ pub struct StatementRetractRequest {
     pub statement_id: WireUuid,
     pub reason: u8,
     pub reason_message: String,
-    pub request_id: WireUuid,
 }
 ```
 
@@ -851,7 +840,6 @@ pub struct RelationCreateRequest {
     pub valid_from_unix_nanos: u64,    // 0 = use extracted_at
     pub valid_to_unix_nanos: u64,      // 0 = open-ended
     pub session_id: u64,               // the session this row is attributed to; 0 = default session
-    pub request_id: WireUuid,
 }
 ```
 
@@ -902,7 +890,6 @@ Errors: substrate `NotFound` (no typed-graph-specific "relation_not_found" code 
 pub struct RelationSupersedeRequest {
     pub old_relation_id: WireUuid,
     pub new_relation: RelationCreateRequest,   // embedded
-    pub request_id: WireUuid,
 }
 
 pub struct RelationSupersedeResponse {
@@ -919,7 +906,6 @@ Atomic: create-new + link in one redb txn. Old relation's `valid_to` set to new'
 pub struct RelationTombstoneRequest {
     pub relation_id: WireUuid,
     pub reason: String,
-    pub request_id: WireUuid,
 }
 
 pub struct RelationTombstoneResponse {
@@ -974,7 +960,6 @@ pub struct RelationTraverseRequest {
     pub max_nodes: u32,                // 1..=1000 (caps output size)
     pub time_at_unix_nanos: u64,       // 0 = now; otherwise as-of view
     pub include_superseded: bool,
-    pub request_id: WireUuid,
 }
 ```
 

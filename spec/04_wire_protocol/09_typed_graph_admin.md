@@ -29,7 +29,12 @@ Request/response body schemas for every opcode in the `0x0120–0x012F` schema r
 
 Responses live at `0x01A0–0x01A7` (low byte with high bit set).
 
-All payloads follow the CBOR field-schema conventions in [`./08_typed_graph_frames.md`](./08_typed_graph_frames.md).
+All operation bodies follow the CBOR field-schema conventions in
+[`./08_typed_graph_frames.md`](./08_typed_graph_frames.md). The request envelope
+carries the optional `idempotency_key`. The response envelope carries
+`server_request_id` and `receipt`. A replay returns the original answer and
+original `server_request_id`, with `replayed=true` in the receipt. See
+[`01_design.md`](01_design.md) §16–17.
 
 ### SCHEMA_UPLOAD (0x0120)
 
@@ -40,7 +45,6 @@ pub struct SchemaUploadRequest {
     pub schema_document: String,       // DSL source text per §21
     pub dry_run: bool,                 // identical to SCHEMA_VALIDATE when true
     pub allow_breaking: bool,          // false = reject if migration would be required
-    pub request_id: WireUuid,
     pub act_as: Option<ActAs>,         // effective identity; the namespace checks bind to it
     pub scope: SchemaScope,            // WHERE the declarations land; always encoded
 }
@@ -704,7 +708,6 @@ pub struct QueryRequest {
     pub limit: u32,
     pub retrievers: RetrieverSelection,
     pub fusion_config: Option<FusionConfig>,
-    pub request_id: RequestId,
 }
 
 pub enum RetrieverSelection {
@@ -896,11 +899,9 @@ production read path is `RECALL` (`0x0021`).
 
 ### Idempotency for the introspection ops
 
-`QUERY_TRACE` with `request_id != [0;16]` populates the idempotency cache (same
-shape as substrate; 24h TTL). Cached responses are byte-identical, **including**
-the full streamed result sequence. Re-issuing the same `request_id` replays the
-entire stream from cache — useful for reproducibility in test suites. An
-operator wanting **fresh** trace output every time passes `request_id = [0;16]`.
+Reissuing `QUERY_TRACE` executes the read again. If the request carries an
+envelope `idempotency_key` already recorded for the space, the receipt store
+retains the first receipt for that key.
 `QUERY_EXPLAIN` does not execute, so idempotency is moot.
 
 ### Introspection transactions
@@ -1001,8 +1002,6 @@ Request body (CBOR map):
 ```
 {
     proposal_id: bytes[16],
-    request_id:  bytes[16],   // idempotency key; a retry under the same id
-                              // returns the first outcome
 }
 ```
 
@@ -1031,7 +1030,6 @@ Request body (CBOR map):
 ```
 {
     proposal_id: bytes[16],
-    request_id:  bytes[16],   // idempotency key
 }
 ```
 
