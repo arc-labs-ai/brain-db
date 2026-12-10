@@ -800,6 +800,10 @@ async fn do_extractor_cycle_inner(
     let stop_launching = || ctx.is_shutdown() || deadline.expired();
     let targets = ctx.ops.executor.stores.sweep_namespaces();
     prune_classifier_progress(worker, &targets);
+    let namespaces: Vec<_> = targets
+        .into_iter()
+        .map(|(namespace, _)| namespace)
+        .collect();
     let mut refresh = worker
         .hype
         .as_ref()
@@ -808,16 +812,24 @@ async fn do_extractor_cycle_inner(
             let cycle = worker
                 .refresh
                 .lock()
-                .begin(&targets, budget, |(namespace, _)| *namespace);
+                .begin(&namespaces, budget, |namespace| *namespace);
             (hype, cycle)
         });
-    for (_, store) in &targets {
+    for namespace in namespaces {
         if stop_launching() || remaining == 0 {
             break;
         }
+        let Some((_, store, _)) = ctx
+            .ops
+            .executor
+            .stores
+            .next_open_namespace(Included(namespace), namespace)
+        else {
+            continue;
+        };
         let cycle_ids = match crate::derivation_probe::timed_sync(
             crate::derivation_probe::Stage::LoadPending,
-            || load_pending_batch_in_store(worker, store, remaining),
+            || load_pending_batch_in_store(worker, &store, remaining),
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -835,15 +847,15 @@ async fn do_extractor_cycle_inner(
             run_bounded_concurrently(
                 cycle_ids
                     .chunks(micro_batch)
-                    .map(|chunk| process_chunk(worker, ctx, store, chunk, deadline)),
+                    .map(|chunk| process_chunk(worker, ctx, &store, chunk, deadline)),
                 max_in_flight,
                 stop_launching,
             ),
         )
         .await;
+        drop(store);
         if let Some((hype, cycle)) = refresh.as_mut() {
-            run_next_refresh_turn(worker, ctx, &targets, hype, cycle, deadline, stop_launching)
-                .await;
+            run_next_refresh_turn(worker, ctx, hype, cycle, deadline, stop_launching).await;
         }
     }
 
@@ -871,9 +883,7 @@ async fn do_extractor_cycle_inner(
     }
 
     if let Some((hype, cycle)) = refresh.as_mut() {
-        while run_next_refresh_turn(worker, ctx, &targets, hype, cycle, deadline, stop_launching)
-            .await
-        {}
+        while run_next_refresh_turn(worker, ctx, hype, cycle, deadline, stop_launching).await {}
     }
 
     let elapsed = started.elapsed();
@@ -3568,7 +3578,6 @@ fn open_sweep_text(
 async fn run_next_refresh_turn(
     worker: &ExtractorWorker,
     ctx: &WorkerContext,
-    targets: &[(brain_core::NamespaceId, MetadataStore)],
     hype: &HypeGenerator,
     cycle: &mut RefreshCycle,
     deadline: CycleDeadline,
@@ -3576,22 +3585,21 @@ async fn run_next_refresh_turn(
 ) -> bool {
     let turn = cycle.next_turn(&worker.refresh.lock(), &stop_launching);
     let Some(turn) = turn else { return false };
-    let index = targets
-        .binary_search_by_key(&turn.namespace(), |(namespace, _)| *namespace)
-        .expect("refresh turn namespace must be in the cycle targets");
-    let report = crate::derivation_probe::timed(
-        crate::derivation_probe::Stage::HypeRefresh,
-        run_refresh_turn(
-            worker,
-            ctx,
-            &targets[index].1,
-            hype,
-            &turn,
-            deadline,
-            stop_launching,
-        ),
-    )
-    .await;
+    let namespace = turn.namespace();
+    let report = if let Some((_, store, _)) = ctx
+        .ops
+        .executor
+        .stores
+        .next_open_namespace(Included(namespace), namespace)
+    {
+        crate::derivation_probe::timed(
+            crate::derivation_probe::Stage::HypeRefresh,
+            run_refresh_turn(worker, ctx, &store, hype, &turn, deadline, stop_launching),
+        )
+        .await
+    } else {
+        TurnReport::new(0, TurnEnd::Stopped(None))
+    };
     cycle.finish(&mut worker.refresh.lock(), turn, report);
     true
 }
@@ -17329,6 +17337,8 @@ define kind audit_entry {
             paged_targets: Option<Vec<SpaceDerivationTarget>>,
             queues: RefCell<Vec<(SpaceDerivationTarget, Vec<SpaceDerivationInput>)>>,
             pending_answer: RefCell<Option<SpaceDerivationPortError>>,
+            pending_store_owners:
+                RefCell<Option<(std::sync::Weak<brain_metadata::MetadataDb>, usize)>>,
             load_answers: RefCell<VecDeque<SpaceDerivationPortError>>,
             last_tracked_load: Cell<Option<SpaceDerivationTarget>>,
             head_snapshot: RefCell<Option<Vec<SpaceDerivationInput>>>,
@@ -17363,6 +17373,7 @@ define kind audit_entry {
                     paged_targets: None,
                     queues: RefCell::new(queues),
                     pending_answer: RefCell::new(None),
+                    pending_store_owners: RefCell::new(None),
                     load_answers: RefCell::new(VecDeque::new()),
                     last_tracked_load: Cell::new(None),
                     head_snapshot: RefCell::new(None),
@@ -17437,6 +17448,13 @@ define kind audit_entry {
                 Box::pin(async move {
                     self.last_tracked_load.set(None);
                     self.record(Call::Pending);
+                    if let Some((store, owners)) = self.pending_store_owners.borrow().as_ref() {
+                        assert_eq!(
+                            store.strong_count(),
+                            *owners,
+                            "the extractor sweep pinned the namespace store"
+                        );
+                    }
                     let page = if let Some(targets) = &self.paged_targets {
                         let index = match *cursor {
                             None => 0,
@@ -17779,6 +17797,27 @@ define kind audit_entry {
                 .iter()
                 .all(|(_, abandoned, entities)| abandoned.is_none() && *entities == 2));
             assert_eq!(env.runs.load(Ordering::SeqCst), 3);
+        }
+
+        #[test]
+        fn extractor_releases_sweep_handles_before_exact_space_derivation() {
+            let mut env = setup(brain_core::ExtractorKind::Pattern, None);
+            let store = env
+                .ctx
+                .ops
+                .executor
+                .stores
+                .get(target().namespace())
+                .unwrap();
+            let weak = Arc::downgrade(&store);
+            drop(store);
+            let port = FakePort::new(env.running.clone(), Vec::new());
+            *port.pending_store_owners.borrow_mut() = Some((weak.clone(), weak.strong_count()));
+            env.worker = env.worker.with_space_derivation(port.clone());
+
+            glommio::LocalExecutor::default()
+                .run(async { env.worker.run_cycle(&env.ctx).await.unwrap() });
+            assert!(port.calls().contains(&Call::Pending));
         }
 
         #[test]

@@ -13,7 +13,7 @@
 //! control store's write transaction before it checks its observation, so a
 //! mark that starts after the check commits after the clear.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -24,6 +24,7 @@ use brain_metadata::{
 };
 use brain_ops::OpError;
 use brain_planner::executor::context::NamespaceStores;
+use brain_planner::ExecError;
 use parking_lot::Mutex;
 
 use super::super::errors::unavailable;
@@ -44,7 +45,7 @@ pub trait HintStores {
 
 impl HintStores for NamespaceStores {
     fn control(&self, namespace: NamespaceId) -> Result<Arc<MetadataDb>, OpError> {
-        self.get(namespace).map_err(unavailable)
+        self.get(namespace).map_err(OpError::from)
     }
 
     fn namespaces(&self) -> Result<Vec<NamespaceId>, OpError> {
@@ -224,17 +225,19 @@ impl SpaceWorkHints {
     }
 
     /// Read the durable hints of `kind` from every namespace into memory,
-    /// once, and again after a truncated set has emptied. Blocking.
+    /// retrying after admission backpressure or after a truncated set empties. Blocking.
     pub fn load(&self, stores: &impl HintStores, kind: SpaceWork) -> Result<(), OpError> {
         let hints = self.kind(kind);
-        let room = {
+        let tracked: BTreeSet<_> = {
             let state = hints.state.lock();
             if state.loaded {
                 return Ok(());
             }
-            self.capacity.get().saturating_sub(state.tracked.len())
+            state.tracked.keys().copied().collect()
         };
+        let room = self.capacity.get() - tracked.len();
         let mut found = Vec::new();
+        let mut retry = false;
         let mut truncated = false;
         for namespace in stores.namespaces()? {
             let remaining = room - found.len();
@@ -242,12 +245,30 @@ impl SpaceWorkHints {
                 truncated = true;
                 break;
             }
-            let control = stores.control(namespace)?;
-            let txn = control.read_txn().map_err(unavailable)?;
-            let rows = work_pending_list(&txn, Some(kind), None, remaining).map_err(unavailable)?;
-            truncated |= rows.len() == remaining;
+            let rows = {
+                let control = match stores.control(namespace) {
+                    Ok(control) => control,
+                    Err(OpError::ExecError(ExecError::StoreAdmission(_))) => {
+                        retry = true;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                let txn = control.read_txn().map_err(unavailable)?;
+                let limit = remaining + tracked.len();
+                let rows = work_pending_list(&txn, Some(kind), None, limit).map_err(unavailable)?;
+                truncated |= rows.len() == limit;
+                rows
+            };
             for (space, _) in rows {
-                found.push(SlotKey::new(namespace, space)?);
+                let key = SlotKey::new(namespace, space)?;
+                if !tracked.contains(&key) {
+                    if found.len() == room {
+                        truncated = true;
+                        break;
+                    }
+                    found.push(key);
+                }
             }
         }
         let mut state = hints.state.lock();
@@ -267,7 +288,7 @@ impl SpaceWorkHints {
                 );
             }
         }
-        state.loaded = true;
+        state.loaded |= !retry;
         state.truncated |= truncated;
         hints.publish(&state);
         Ok(())
@@ -598,6 +619,24 @@ mod tests {
         let seen = hints.observe(b, DERIVATION);
         assert!(hints.clear(&stores, seen).unwrap());
         assert!(!stores.durable(b, DERIVATION));
+    }
+
+    #[test]
+    fn hint_load_counts_only_new_hints_against_remaining_capacity() {
+        let stores = TestStores::new(&[1, 2]);
+        let (a, b, c, d) = (key(1, 1), key(1, 2), key(1, 3), key(2, 1));
+        let hints = SpaceWorkHints::with_capacity(NonZeroUsize::new(3).unwrap());
+        for key in [a, d] {
+            hints.mark(&stores, key, LINKS, 1).unwrap();
+        }
+        for key in [b, c] {
+            write_mark(&stores, key, LINKS, 1).unwrap();
+        }
+
+        hints.load(&stores, LINKS).unwrap();
+        let snapshot = hints.list(LINKS);
+        assert_eq!(snapshot.spaces(), &[a, b, d]);
+        assert!(snapshot.truncated());
     }
 
     #[test]

@@ -152,7 +152,7 @@ pub fn open_slot(
     let custody = custody.existing(&paths)?;
     #[cfg(feature = "wal-crash-test-hooks")]
     fixtures::retire_marked_root(source, &custody, &signer, key)?;
-    let control = source.stores.get(namespace).map_err(unavailable)?;
+    let control = source.stores.get(namespace).map_err(OpError::from)?;
     revert_unlogged_retirement(&control, paths.uuid(), key.space()).map_err(unavailable)?;
     let selected = select(source, &custody, key)?;
     let identity = selected.pin.identity();
@@ -160,6 +160,7 @@ pub fn open_slot(
     admit(identity)?;
     let store = bounds.slot_store();
     let records = open_records(source, &custody, key, selected, read_capacity, store)?;
+    drop(control);
     let keys = custody
         .read_keys(identity, binding, store.read_keys())
         .map_err(unavailable)?;
@@ -194,7 +195,7 @@ fn select(
     custody: &NamespaceCustody,
     key: SlotKey,
 ) -> Result<Selected, OpError> {
-    let control = source.stores.get(key.namespace()).map_err(unavailable)?;
+    let control = source.stores.get(key.namespace()).map_err(OpError::from)?;
     custody
         .write(|keystore, ring| {
             Ok(select_active_space(
@@ -367,7 +368,7 @@ pub mod fixtures {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(unavailable(error)),
         }
-        let control = source.stores.get(key.namespace()).map_err(unavailable)?;
+        let control = source.stores.get(key.namespace()).map_err(OpError::from)?;
         let placement = SpacePlacements::new(control.db(), paths.uuid(), NonZeroU64::MIN)
             .and_then(|placements| placements.lookup(key.space()))
             .map_err(unavailable)?
