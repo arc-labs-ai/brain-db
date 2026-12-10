@@ -2540,6 +2540,7 @@ pub enum AppendWalError {
 /// shard's request channel is closed (lifecycle) or `brain_ops::dispatch`
 /// returned a structured `OpError` (op-time).
 pub struct ShardReply {
+    pub server_request_id: brain_protocol::envelope::ServerRequestId,
     pub result: Result<brain_ops::DispatchOutcome, DispatchError>,
     pub receipt: brain_protocol::receipt::Receipt,
     pub trace_id: Option<[u8; 16]>,
@@ -6866,9 +6867,15 @@ async fn shard_main_loop(
                     .as_ref()
                     .and_then(|trace| trace.parent());
                 #[cfg(feature = "telemetry")]
-                let trace_id = switches.tracing_enabled().then(|| {
-                    parent.map_or_else(|| id.0.to_be_bytes(), |(trace_id, _, _)| trace_id)
-                });
+                let trace_id = if switches.tracing_enabled() {
+                    match (&metadata.trace_context, parent) {
+                        (_, Some((trace_id, _, _))) => Some(trace_id),
+                        (None, None) => Some(id.0.to_be_bytes()),
+                        (Some(_), None) => None,
+                    }
+                } else {
+                    None
+                };
                 #[cfg(not(feature = "telemetry"))]
                 let trace_id = None;
                 let operation_key = metadata.idempotency_key.unwrap_or_else(|| {
@@ -6884,6 +6891,8 @@ async fn shard_main_loop(
                     dispatch_reply(reply_tx, cancellable, "DispatchOp", async move {
                         use brain_ops::NativeRoute;
                         clock.mark(Stage::Admit);
+                        let mut memories_written = None;
+                        let mut schema_version = None;
                         let mut receipt_scope = None;
                         let mut flight = None;
                         let mut original = None;
@@ -7101,9 +7110,13 @@ async fn shard_main_loop(
                                 brain_ops::OwnerRequest::Encode(request) => space_operations
                                     .encode(caller, request, &ops, writer)
                                     .await
-                                    .map(|response| brain_ops::DispatchOutcome::single(
-                                        brain_protocol::envelope::response::ResponseBody::Encode(response),
-                                    )),
+                                    .map(|(response, written, version)| {
+                                        memories_written = written;
+                                        schema_version = version;
+                                        brain_ops::DispatchOutcome::single(
+                                            brain_protocol::envelope::response::ResponseBody::Encode(response),
+                                        )
+                                    }),
                                 brain_ops::OwnerRequest::MemoryInspect(request) => space_operations
                                     .inspect(caller, request)
                                     .await
@@ -7181,6 +7194,23 @@ async fn shard_main_loop(
                             receipt.space = Some(*space.0.as_bytes());
                         }
                         receipt.namespace = receipt_scope.map(|scope| scope.namespace);
+                        receipt.memories_written = memories_written;
+                        if let Ok(brain_ops::DispatchOutcome::Single(body)) = &result {
+                            use brain_protocol::envelope::response::ResponseBody;
+                            let version = match body {
+                                ResponseBody::Recall(response) => {
+                                    receipt.memories_read = Some(response.memories.len() as u64);
+                                    None
+                                }
+                                ResponseBody::SchemaGet(response) => Some(response.schema_version),
+                                ResponseBody::SchemaUpload(response) => Some(response.schema_version),
+                                ResponseBody::SchemaReplace(response) => Some(response.schema_version),
+                                ResponseBody::SchemaDrop(response) => Some(response.schema_version),
+                                _ => None,
+                            };
+                            schema_version = version.filter(|version| *version != 0).map(u64::from).or(schema_version);
+                        }
+                        receipt.schema_version = schema_version;
                         receipt.stages_us = stages_us;
                         receipt.total_us = total_us;
                         if switches.counters_enabled() {
@@ -7209,7 +7239,7 @@ async fn shard_main_loop(
                             reservation.complete(receipt.clone());
                         }
                         let receipt = original.map_or(receipt, |receipt| receipt.into_replayed());
-                        ShardReply { result: result.map_err(DispatchError::Op), receipt, trace_id }
+                        ShardReply { server_request_id: id, result: result.map_err(DispatchError::Op), receipt, trace_id }
                     })
                     .instrument(parent_span)
                 })

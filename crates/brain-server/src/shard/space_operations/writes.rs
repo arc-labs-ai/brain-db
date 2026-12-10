@@ -42,7 +42,7 @@ use super::derivation::{
 };
 use super::derived_index::{EntityVectorsWrite, LinkWrite, PendingEntityVectors, PendingLinks};
 use super::edit::{EditWrite, PendingEdit};
-use super::encode::{ContentHitWrite, EncodeWrite, PendingEncode};
+use super::encode::{AppliedEncode, ContentHitWrite, EncodeWrite, PendingEncode};
 use super::erasure::{PendingSubjectErase, SpaceSubjectErasure, SubjectEraseWrite};
 use super::errors::{owner_faulted, unavailable};
 use super::now_unix_nanos;
@@ -86,7 +86,7 @@ pub trait SlotJob: Send + 'static {
 /// Every write a space serialises, each with its caller's reply.
 pub enum SlotWrite {
     /// An ENCODE with ACK that inserts one memory.
-    Encode(EncodeWrite, LaneReply<SpaceEncodeReceipt>),
+    Encode(EncodeWrite, LaneReply<AppliedEncode>),
     /// An ENCODE probe: a prior receipt or a content hit, never a WAL record.
     ContentHit(ContentHitWrite, LaneReply<Option<SpaceEncodeReceipt>>),
     /// TXN_COMMIT of a scoped transaction.
@@ -128,7 +128,7 @@ pub enum SlotWrite {
 }
 
 impl SlotJob for EncodeWrite {
-    type Output = SpaceEncodeReceipt;
+    type Output = AppliedEncode;
 
     fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
         SlotWrite::Encode(self, reply)
@@ -572,10 +572,7 @@ pub enum Effect {
 pub struct Answer(Reply);
 
 enum Reply {
-    Encode(
-        LaneReply<SpaceEncodeReceipt>,
-        Result<SpaceEncodeReceipt, OpError>,
-    ),
+    Encode(LaneReply<AppliedEncode>, Result<AppliedEncode, OpError>),
     ContentHit(
         LaneReply<Option<SpaceEncodeReceipt>>,
         Result<Option<SpaceEncodeReceipt>, OpError>,
@@ -674,7 +671,7 @@ pub enum Staged {
 
 /// A staged write waiting for its WAL record's disposition, with its reply.
 pub enum PendingWrite {
-    Encode(Box<PendingEncode>, LaneReply<SpaceEncodeReceipt>),
+    Encode(Box<PendingEncode>, LaneReply<AppliedEncode>),
     Transaction(Box<PendingTransaction>, LaneReply<TxnCommitResponse>),
     Single(Box<PendingTransaction>, LaneReply<ResponseBody>),
     Claim(Box<PendingClaim>, LaneReply<StatementCreateResponse>),
