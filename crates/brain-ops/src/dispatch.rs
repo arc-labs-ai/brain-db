@@ -445,6 +445,12 @@ pub async fn dispatch(
     ctx: &OpsContext,
 ) -> Result<DispatchOutcome, OpError> {
     let req = match crate::NativeRoute::for_caller(req, &caller)? {
+        #[cfg(not(test))]
+        crate::NativeRoute::Catalog(RequestBody::SpaceList(_)) => {
+            return Err(OpError::InvalidRequest(
+                "SPACE_LIST requires the shard space catalog".into(),
+            ));
+        }
         crate::NativeRoute::Catalog(body) => body,
         crate::NativeRoute::Transaction(body) => {
             let txn_id = match &body {
@@ -496,6 +502,7 @@ pub async fn dispatch(
                 .map(|b| single(ResponseBody::ExtractorList(b)))
         }
 
+        #[cfg(test)]
         RequestBody::SpaceList(r) => {
             let _store = admit_catalog_store(ctx).await?;
             crate::handlers::space::handle_space_list(r, ctx)

@@ -6980,6 +6980,14 @@ async fn shard_main_loop(
                             NativeRoute::Transaction(body) => {
                                 brain_ops::dispatch::dispatch(body, caller, &authorized_ops).await
                             }
+                            NativeRoute::Catalog(RequestBody::SpaceList(request)) => {
+                                space_operations
+                                    .list_spaces(caller, request, ops.single_shard_deployment())
+                                    .await
+                                    .map(|response| brain_ops::DispatchOutcome::single(
+                                        brain_protocol::envelope::response::ResponseBody::SpaceList(response),
+                                    ))
+                            }
                             NativeRoute::Catalog(body) => {
                                 brain_ops::dispatch::dispatch(body, caller, &ops).await
                             }

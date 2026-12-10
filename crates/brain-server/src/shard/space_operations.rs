@@ -4,6 +4,7 @@
 
 #![deny(clippy::await_holding_lock)]
 
+use std::num::{NonZeroU64, NonZeroUsize};
 #[cfg(feature = "wal-crash-test-hooks")]
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,14 +13,20 @@ use std::time::Instant;
 use crate::machine::StatsScanExecutor;
 use brain_core::{NamespaceId, RequestId, SessionId, SpaceId, TrustTier};
 use brain_metadata::tables::memory::MemorySubject;
+use brain_metadata::{PlacementState, SpacePlacement, SpacePlacements};
+use brain_ops::dispatch::blocking_storage;
+use brain_ops::handlers::limits::SPACE_LIST_MAX_LIMIT;
 use brain_ops::handlers::txn::TxnAuthority;
 use brain_ops::index::text_indexer::LexicalUpdates;
 use brain_ops::writer::{ChannelWalSink, WalSink, WalSinkError};
 use brain_ops::{OpError, RedbCommittedWatermark, RequestCaller};
 use brain_planner::executor::context::NamespaceStores;
 use brain_planner::executor::ResidentSpaceRead;
-use brain_protocol::envelope::response::TxnAbortResponse;
-use brain_protocol::{SpaceDeleteRequest, SpaceDeleteResponse, TxnBeginRequest, TxnBeginResponse};
+use brain_protocol::envelope::response::{SpaceView, TxnAbortResponse};
+use brain_protocol::{
+    SpaceDeleteRequest, SpaceDeleteResponse, SpaceListRequest, SpaceListResponse, TxnBeginRequest,
+    TxnBeginResponse,
+};
 use brain_storage::wal::Lsn;
 #[cfg(test)]
 use {
@@ -488,6 +495,128 @@ impl SpaceOperations {
 
 /// The read seam over the shard's space registry.
 impl SpaceOperations {
+    pub async fn list_spaces(
+        self: Arc<Self>,
+        caller: RequestCaller,
+        request: SpaceListRequest,
+        cross_shard_complete: bool,
+    ) -> Result<SpaceListResponse, OpError> {
+        if caller.namespace.is_empty() {
+            return Err(OpError::Unauthorized(
+                "an authenticated namespace is required to list spaces".into(),
+            ));
+        }
+        let operations = Arc::clone(&self);
+        let (namespace, caller) = blocking_storage(move || {
+            let namespace = match operations.resolve_authenticated_namespace(&caller) {
+                Ok(namespace) => Some(namespace),
+                Err(OpError::NotFound { .. }) => None,
+                Err(error) => return Err(error),
+            };
+            Ok((namespace, caller))
+        })
+        .await?;
+        let limit = match request.limit {
+            0 => SPACE_LIST_MAX_LIMIT,
+            limit => (limit as usize).min(SPACE_LIST_MAX_LIMIT),
+        };
+        let mut spaces = Vec::new();
+        if let Some(namespace) = namespace {
+            let mut after = None;
+            while spaces.len() < limit {
+                let page_size = NonZeroUsize::new((limit - spaces.len()).min(64))
+                    .expect("unfilled space list page");
+                let operations = Arc::clone(&self);
+                let (placements, next) = blocking_storage(move || {
+                    operations.with_space_catalog(namespace, |catalog| {
+                        catalog
+                            .catalog_page(after, page_size)
+                            .map(|page| page.into_parts())
+                            .map_err(unavailable)
+                    })
+                })
+                .await?;
+                for placement in placements {
+                    if !matches!(placement.state(), PlacementState::Active(_)) {
+                        continue;
+                    }
+                    let space = placement.intent().identity().space();
+                    if let Some(mut row) = self.list_space_row(namespace, placement).await? {
+                        if row.space.is_empty() && space == caller.space_id {
+                            row.space.clone_from(&caller.space_string);
+                        }
+                        spaces.push(row);
+                    }
+                }
+                match next {
+                    Some(cursor) => after = Some(cursor),
+                    None => break,
+                }
+            }
+        }
+        Ok(SpaceListResponse {
+            spaces,
+            cross_shard_complete,
+        })
+    }
+
+    fn with_space_catalog<T>(
+        &self,
+        namespace: NamespaceId,
+        read: impl FnOnce(SpacePlacements<'_>) -> Result<T, OpError>,
+    ) -> Result<T, OpError> {
+        let paths = self
+            .stores
+            .namespace_paths(namespace)
+            .map_err(OpError::from)?;
+        let control = self.stores.get(namespace).map_err(OpError::from)?;
+        let catalog = SpacePlacements::new(control.db(), paths.uuid(), NonZeroU64::MIN)
+            .map_err(unavailable)?;
+        read(catalog)
+    }
+
+    async fn list_space_row(
+        self: &Arc<Self>,
+        namespace: NamespaceId,
+        placement: SpacePlacement,
+    ) -> Result<Option<SpaceView>, OpError> {
+        let identity = placement.intent().identity();
+        let key = SlotKey::new(namespace, identity.space())?;
+        let read = match self.published(key, None).await {
+            Ok(published) if published.identity() == identity => {
+                published.read().map_err(OpError::from)
+            }
+            Ok(_) => return Ok(None),
+            Err(error) => Err(error),
+        };
+        let operations = Arc::clone(self);
+        blocking_storage(move || {
+            let row = read.and_then(|read| {
+                read.records()
+                    .with_scoped_snapshot(use_refusal, |txn, scope| {
+                        brain_metadata::space_get(txn, scope.namespace_id, scope.space_id_bytes)
+                            .map_err(unavailable)?
+                            .ok_or_else(|| unavailable("active space has no registry row"))
+                    })
+            });
+            operations.with_space_catalog(namespace, |catalog| {
+                if catalog.lookup(identity.space()).map_err(unavailable)? != Some(placement) {
+                    return Ok(None);
+                }
+                row.map(|row| {
+                    Some(SpaceView {
+                        space: row.space_string,
+                        created_at_unix_nanos: row.created_at_unix_nanos,
+                        last_active_unix_nanos: row.last_active_unix_nanos,
+                        memory_count: row.memory_count,
+                        session_count: row.session_count,
+                    })
+                })
+            })
+        })
+        .await
+    }
+
     /// The published read of the space `key` names: its Active exact
     /// generation, that generation's read keys, and the last LSN it applied.
     ///

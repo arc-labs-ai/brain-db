@@ -448,6 +448,15 @@ impl<'db> SpacePlacements<'db> {
         self.page(after, limit, PageKind::All)
     }
 
+    /// Read a placement batch for a namespace that may have no catalog yet.
+    pub fn catalog_page(
+        &self,
+        after: Option<SpaceId>,
+        limit: NonZeroUsize,
+    ) -> Result<SpacePlacementPage, PlacementError> {
+        self.page(after, limit, PageKind::Catalog)
+    }
+
     fn page(
         &self,
         after: Option<SpaceId>,
@@ -465,8 +474,21 @@ impl<'db> SpacePlacements<'db> {
         let upper = key(self.namespace, [u8::MAX; 16]);
         let range = (lower.as_ref(), Bound::Included(&upper));
         let txn = self.db.begin_read()?;
-        let placements = txn.open_table(PLACEMENTS)?;
-        let pending = txn.open_table(PENDING)?;
+        let placements = txn.open_table(PLACEMENTS);
+        let pending = txn.open_table(PENDING);
+        let (placements, pending) = match (placements, pending, &kind) {
+            (
+                Err(redb::TableError::TableDoesNotExist(_)),
+                Err(redb::TableError::TableDoesNotExist(_)),
+                PageKind::Catalog,
+            ) => {
+                return Ok(SpacePlacementPage {
+                    records: Vec::new(),
+                    next_after: None,
+                });
+            }
+            (placements, pending, _) => (placements?, pending?),
+        };
         let mut records = Vec::with_capacity(limit);
         match kind {
             PageKind::Pending => {
@@ -477,7 +499,7 @@ impl<'db> SpacePlacements<'db> {
                     records.push(placement);
                 }
             }
-            PageKind::All => {
+            PageKind::All | PageKind::Catalog => {
                 for entry in placements.range(range)?.take(limit) {
                     let (key, value) = entry?;
                     let placement = decode(key.value(), value.value())?;
@@ -682,6 +704,7 @@ enum Change<T> {
 enum PageKind {
     Pending,
     All,
+    Catalog,
 }
 
 fn table_presence(txn: &WriteTransaction) -> Result<(bool, bool), PlacementError> {
