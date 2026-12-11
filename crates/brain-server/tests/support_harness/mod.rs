@@ -390,7 +390,6 @@ pub async fn start_with_real_keystore_from_config(
         let deps = brain_server::shard::ShardDeps::new(
             dispatcher.clone(),
             Arc::new(brain_embed::CueCache::disabled()),
-            Arc::new(brain_workers::DisabledSummarizer),
             None,
             None,
             Some(sources.clone() as Arc<dyn brain_planner::executor::context::NamespaceKeySources>),

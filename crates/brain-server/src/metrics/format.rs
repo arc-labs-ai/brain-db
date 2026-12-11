@@ -89,7 +89,6 @@ pub async fn format(snap: &Snapshot<'_>) -> String {
     emit_extractor_metrics(&mut s, snap.shards);
     emit_temporal_edge_metrics(&mut s, snap.shards);
     emit_causal_edge_metrics(&mut s, snap.shards);
-    emit_statement_embed_metrics(&mut s, snap.shards);
     emit_cue_cache_metrics(&mut s, snap.shards);
     emit_confidence_sweep_metrics(&mut s, snap.shards);
     emit_llm_cache_sweep_metrics(&mut s, snap.shards);
@@ -1267,92 +1266,6 @@ fn emit_causal_edge_metrics(out: &mut String, shards: &[ShardHandle]) {
     }
 }
 
-/// Per-shard StatementEmbedWorker metric family. The worker is
-/// unconditional, so every shard contributes a row (no `Option`
-/// dispatch like the channel-driven workers).
-fn emit_statement_embed_metrics(out: &mut String, shards: &[ShardHandle]) {
-    emit_header(
-        out,
-        "brain_statement_embed_cycles_total",
-        "StatementEmbedWorker cycles executed (one per tick).",
-        "counter",
-    );
-    for shard in shards {
-        let snap = shard.statement_embed_metrics().snapshot();
-        let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
-        let _ = writeln!(
-            out,
-            "brain_statement_embed_cycles_total{labels} {}",
-            snap.cycles_total
-        );
-    }
-
-    emit_header(
-        out,
-        "brain_statement_embed_rows_embedded_total",
-        "Statements successfully inserted into the Statement HNSW.",
-        "counter",
-    );
-    for shard in shards {
-        let snap = shard.statement_embed_metrics().snapshot();
-        let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
-        let _ = writeln!(
-            out,
-            "brain_statement_embed_rows_embedded_total{labels} {}",
-            snap.rows_embedded_total
-        );
-    }
-
-    emit_header(
-        out,
-        "brain_statement_embed_rows_skipped_total",
-        "Queue rows the worker dropped without embedding (tombstoned, superseded, already in HNSW).",
-        "counter",
-    );
-    for shard in shards {
-        let snap = shard.statement_embed_metrics().snapshot();
-        let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
-        let _ = writeln!(
-            out,
-            "brain_statement_embed_rows_skipped_total{labels} {}",
-            snap.rows_skipped_total
-        );
-    }
-
-    emit_header(
-        out,
-        "brain_statement_embed_errors_total",
-        "Embedder batch failures during StatementEmbedWorker cycles.",
-        "counter",
-    );
-    for shard in shards {
-        let snap = shard.statement_embed_metrics().snapshot();
-        let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
-        let _ = writeln!(
-            out,
-            "brain_statement_embed_errors_total{labels} {}",
-            snap.embed_errors_total
-        );
-    }
-
-    emit_header(
-        out,
-        "brain_statement_embed_batch_duration_seconds",
-        "Wall-clock duration of one StatementEmbedWorker tick.",
-        "histogram",
-    );
-    for shard in shards {
-        let snap = shard.statement_embed_metrics().snapshot();
-        let inner = format!("shard=\"{}\"", shard.shard_id());
-        emit_worker_histogram(
-            out,
-            "brain_statement_embed_batch_duration_seconds",
-            &inner,
-            &snap.batch_duration_seconds,
-        );
-    }
-}
-
 /// Per-shard ConfidenceSweepWorker metric family. The handle is wired on
 /// every shard (no `Option` dispatch like the channel-driven workers), so a
 /// family sitting at zero means the sweep found no drift to write or the
@@ -1507,7 +1420,7 @@ fn emit_llm_cache_sweep_metrics(out: &mut String, shards: &[ShardHandle]) {
 /// Per-shard read-path retriever metric family. Labeled by
 /// `retriever = semantic | lexical | graph` (a bounded enum — no
 /// unbounded cardinality). Same dispatch shape as
-/// [`emit_statement_embed_metrics`]; recorded by the RECALL handler
+/// [`emit_confidence_sweep_metrics`]; recorded by the RECALL handler
 /// after each `execute`.
 fn emit_retriever_metrics(out: &mut String, shards: &[ShardHandle]) {
     emit_header(
@@ -1683,7 +1596,7 @@ fn emit_writer_metrics(out: &mut String, shards: &[ShardHandle]) {
 
 /// Per-shard end-to-end RECALL (query) metric family. `outcome_total`
 /// is labeled by `outcome = single | many | none` (a bounded enum).
-/// Same dispatch shape as [`emit_statement_embed_metrics`].
+/// Same dispatch shape as [`emit_confidence_sweep_metrics`].
 fn emit_query_metrics(out: &mut String, shards: &[ShardHandle]) {
     emit_header(out, "brain_query_total", "Recalls served.", "counter");
     for shard in shards {
@@ -1879,40 +1792,6 @@ fn emit_extractor_metrics(out: &mut String, shards: &[ShardHandle]) {
                 out,
                 "brain_extractor_hints_sent_total{labels} {}",
                 m.snapshot().hints_sent_total
-            );
-        }
-    }
-
-    emit_header(
-        out,
-        "brain_extractor_hype_deadline_deferrals_total",
-        "HyPE calls deferred because the remaining extractor cycle budget was below the minimum.",
-        "counter",
-    );
-    for shard in shards {
-        if let Some(m) = shard.extractor_metrics() {
-            let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
-            let _ = writeln!(
-                out,
-                "brain_extractor_hype_deadline_deferrals_total{labels} {}",
-                m.snapshot().hype_deadline_deferrals_total
-            );
-        }
-    }
-
-    emit_header(
-        out,
-        "brain_extractor_hype_deadline_timeouts_total",
-        "HyPE calls timed out by the extractor cycle deadline.",
-        "counter",
-    );
-    for shard in shards {
-        if let Some(m) = shard.extractor_metrics() {
-            let labels = format!("{{shard=\"{}\"}}", shard.shard_id());
-            let _ = writeln!(
-                out,
-                "brain_extractor_hype_deadline_timeouts_total{labels} {}",
-                m.snapshot().hype_deadline_timeouts_total
             );
         }
     }

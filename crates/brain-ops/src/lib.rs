@@ -81,11 +81,11 @@ pub use metrics::{
     IdempotencyOutcome, LlmCacheSweepMetrics, LlmCacheSweepMetricsSnapshot, PerPhaseSnapshot,
     QueryMetrics, QueryMetricsSnapshot, QueryOutcome, ResolverOutcome, RetrieverKind,
     RetrieverMetrics, RetrieverMetricsSnapshot, SchemaMigrationMetrics,
-    SchemaMigrationMetricsSnapshot, StatementEmbedMetrics, StatementEmbedMetricsSnapshot,
-    SubmitOutcome, TemporalEdgeMetrics, TemporalEdgeMetricsSnapshot, TemporalSkipReason, TierKind,
-    TierStatus, WorkerBucketSnapshot, WorkerHistogram, WorkerHistogramSnapshot, WriteStage,
-    WriteStageMetrics, WriteStageMetricsSnapshot, WriterMetrics, WriterMetricsSnapshot,
-    ITEM_KIND_LABELS, QUERY_OUTCOME_LABELS, RESOLVER_OUTCOME_LABELS, RETRIEVER_LABELS, TIER_LABELS,
+    SchemaMigrationMetricsSnapshot, SubmitOutcome, TemporalEdgeMetrics,
+    TemporalEdgeMetricsSnapshot, TemporalSkipReason, TierKind, TierStatus, WorkerBucketSnapshot,
+    WorkerHistogram, WorkerHistogramSnapshot, WriteStage, WriteStageMetrics,
+    WriteStageMetricsSnapshot, WriterMetrics, WriterMetricsSnapshot, ITEM_KIND_LABELS,
+    QUERY_OUTCOME_LABELS, RESOLVER_OUTCOME_LABELS, RETRIEVER_LABELS, TIER_LABELS,
     TIER_STATUS_LABELS, WRITE_STAGE_LABELS,
 };
 pub use native_edit::{edit_refusal, EditTarget, EditView, NativeSpaceEdit};

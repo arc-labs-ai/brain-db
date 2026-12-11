@@ -52,9 +52,8 @@ pub use worker::{drive_batch, Worker};
 // is reachable as `brain_workers::<worker>::<Type>`.
 pub use workers::{
     access_boost, ambiguity_resolver, auto_edge, cache_evict, causal_edge, confidence_sweep,
-    consolidation, counter_reconcile, decay, edge_scrub, extractor, hnsw_maint,
-    idempotency_cleanup, slot_reclaim, snapshot, space_graph_warm, space_link, statement_embed,
-    temporal_edge, wal_retention,
+    counter_reconcile, decay, edge_scrub, extractor, hnsw_maint, idempotency_cleanup, slot_reclaim,
+    snapshot, space_graph_warm, space_link, temporal_edge, wal_retention,
 };
 
 pub use workers::ambiguity_resolver::{AmbiguityResolverConfig, AmbiguityResolverWorker};
@@ -75,11 +74,6 @@ pub use workers::causal_edge::{
     DEFAULT_MAX_RELATED_STATEMENTS, DEFAULT_WHITELIST_QNAMES,
 };
 pub use workers::confidence_sweep::{ConfidenceSweepKnobs, ConfidenceSweepWorker};
-pub use workers::consolidation::{
-    cluster_by_similarity, cosine, deterministic_request_id, ClusterCandidate, ConsolidationWorker,
-    DEFAULT_CONSOLIDATION_SIMILARITY_THRESHOLD, DEFAULT_INITIAL_SALIENCE, DEFAULT_MIN_CLUSTER_SIZE,
-    DEFAULT_RECENCY_WINDOW,
-};
 pub use workers::counter_reconcile::CounterReconcileWorker;
 pub use workers::decay::{
     decayed_salience, half_life_days, DecayWorker, CONSOLIDATED_HALF_LIFE_DAYS,
@@ -92,7 +86,7 @@ pub use workers::entity_collect::{
 };
 pub use workers::extractor::{
     ExtractorKnobs, ExtractorWorker, DEFAULT_EXTRACTOR_DRAIN_PER_CYCLE,
-    DEFAULT_EXTRACTOR_HYPE_REFRESH_PER_CYCLE, DEFAULT_EXTRACTOR_SKIP_AUDITED,
+    DEFAULT_EXTRACTOR_SKIP_AUDITED,
 };
 pub use workers::frame_reclaim::FrameReclaimWorker;
 pub use workers::hnsw_maint::{
@@ -111,7 +105,6 @@ pub use workers::space_link::{
     LinkSettled, SpaceLinkPort, SpaceLinkProposal, SpaceLinkWorker, SPACE_LINK_TARGETS_PER_CYCLE,
     SPACE_LINK_WARM_STEPS_PER_CYCLE,
 };
-pub use workers::statement_embed::{StatementEmbedKnobs, StatementEmbedWorker};
 pub use workers::temporal_edge::{
     TemporalEdgeKnobs, TemporalEdgeWorker, DEFAULT_CROSS_SESSION,
     DEFAULT_TEMPORAL_EDGE_TOPICAL_THRESHOLD, DEFAULT_WEIGHT_MIN, DEFAULT_WINDOW_SECONDS,
@@ -122,6 +115,6 @@ pub use workers::wal_retention::{
     WalRetentionWorker,
 };
 pub use workers::{
-    DisabledResidencySource, HypeGenOutcome, HypeGenerator, ResidencyPass, ResidencyPassError,
-    ResidencyPassFuture, ResidencySource, ResidencyWorker,
+    DisabledResidencySource, ResidencyPass, ResidencyPassError, ResidencyPassFuture,
+    ResidencySource, ResidencyWorker,
 };

@@ -47,7 +47,7 @@ groups:
           description: >-
             Worker {{ $labels.worker }} on shard {{ $labels.shard }} reported
             cycle errors in the last 15m. The always-on set includes
-            correctness workers (ForgetCascade, SchemaMigration, StatementEmbed);
+            correctness workers (ForgetCascade, SchemaMigration);
             errors here degrade durability/correctness posture.
 
       # The derivation backlog is only observable while every shard reports it.
@@ -187,18 +187,6 @@ groups:
           description: >-
             Shard {{ $labels.shard }} arena is over 90% full. When the arena
             fills, encodes fail — provision more capacity or age out memories.
-
-      - alert: BrainStatementEmbedErrors
-        expr: increase(brain_statement_embed_errors_total[15m]) > 0
-        for: 15m
-        labels:
-          severity: medium
-        annotations:
-          summary: "Statement-embed worker is failing"
-          description: >-
-            The StatementEmbedWorker hit embedder batch failures on shard
-            {{ $labels.shard }} in the last 15m — new statements are not
-            entering the statement HNSW, so graph recall degrades.
 
       - alert: BrainConnectionsChurning
         expr: rate(brain_connections_closed_total[5m]) > 20

@@ -34,7 +34,7 @@ use brain_ops::OpsContext;
 use brain_planner::SharedMetadataDb;
 use brain_protocol::schema::ExtractorTarget;
 use brain_workers::derivation_probe::{self, Stage};
-use brain_workers::{ExtractorKnobs, ExtractorWorker, HypeGenerator, Worker, WorkerContext};
+use brain_workers::{ExtractorKnobs, ExtractorWorker, Worker, WorkerContext};
 use parking_lot::{Mutex as PLMutex, RwLock as PLRwLock};
 
 // ---------------------------------------------------------------------------
@@ -170,11 +170,6 @@ fn extraction_reply(seed: usize) -> String {
         statements.join(","),
         relations.join(",")
     )
-}
-
-/// A HyPE reply: the generator asks for a list of questions.
-fn hype_reply() -> String {
-    r#"["Who works on the migration?","What did the team decide about retries?","Which service owns the queue?","When did the rollout start?"]"#.into()
 }
 
 // ---------------------------------------------------------------------------
@@ -325,15 +320,12 @@ struct Fixture {
     llm_peak_live: Arc<AtomicUsize>,
     llm_admit_wait: Arc<std::sync::atomic::AtomicU64>,
     llm_request_bytes: Arc<std::sync::atomic::AtomicU64>,
-    hype_calls: Arc<AtomicUsize>,
-    hype_peak_live: Arc<AtomicUsize>,
-    hype_admit_wait: Arc<std::sync::atomic::AtomicU64>,
     _tempdir: tempfile::TempDir,
 }
 
 /// Build the whole derivation path: real pattern tier, a classifier tier
 /// whose per-batch forward pass costs `classifier_cost`, a real
-/// `LlmExtractor` over the delayed client, a wired HyPE generator, and the
+/// `LlmExtractor` over the delayed client and the
 /// resolver's embedding path.
 fn build(batch_size: usize, classifier_cost: Duration, provider_latency: Duration) -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
@@ -400,37 +392,8 @@ fn build(batch_size: usize, classifier_cost: Duration, provider_latency: Duratio
             .with_extractor_registry(registry),
     );
 
-    // ----- hype ----------------------------------------------------------
-    let hype_client = Arc::new(DelayedClient::new(
-        "stand-in/hype",
-        hype_reply(),
-        provider_latency,
-    ));
-    let hype_calls = hype_client.calls.clone();
-    let hype_peak_live = hype_client.peak_live.clone();
-    let hype_admit_wait = hype_client.admitted_after.clone();
-    let (text_dispatcher, text_receiver) =
-        brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
-    let _ = &text_receiver;
-    let hype = HypeGenerator::new(
-        Arc::new(brain_llm::FixedResolver::new(
-            hype_client as Arc<dyn LlmClient>,
-        )),
-        embedder.clone(),
-        Arc::new(PLRwLock::new(
-            brain_index::HypeHnswIndex::new(brain_index::hype_default_params()).unwrap(),
-        )),
-        ops.executor.stores.clone(),
-        brain_ops::index::text_indexer::LexicalUpdates::new(Some(Arc::new(text_dispatcher)), None),
-        Arc::new(PLMutex::new(
-            LlmCacheDb::open(tempdir.path().join("hype_cache.redb")).unwrap(),
-        )),
-        4,
-    );
-
     let (tx, rx) = flume::bounded::<brain_ops::ExtractorEnqueue>(1024);
     let worker = ExtractorWorker::new(rx)
-        .with_hype(hype)
         .with_embed_deps(EmbeddingDeps {
             hnsw: Arc::new(PLRwLock::new(
                 brain_index::entity_hnsw::EntityHnswIndex::new(
@@ -467,9 +430,6 @@ fn build(batch_size: usize, classifier_cost: Duration, provider_latency: Duratio
         llm_peak_live,
         llm_admit_wait,
         llm_request_bytes,
-        hype_calls,
-        hype_peak_live,
-        hype_admit_wait,
         _tempdir: tempdir,
     }
 }
@@ -631,7 +591,6 @@ async fn measure_with(
          prep reservation (this batch shape)={:.2} MiB\n\
          processed={processed}  wall={:.2}s  implied throughput={per_min:.0}/min\n\
          llm calls={} peak concurrent={} worst admit wait={:.1} ms\n\
-         hype calls={} peak concurrent={} worst admit wait={:.1} ms\n\
          probe cycle_total={:.2}s (probe covers {:.1}% of wall)\n{}",
         admission.budget_bytes() as f64 / (1024.0 * 1024.0),
         fx.llm_request_bytes.load(Ordering::SeqCst),
@@ -640,9 +599,6 @@ async fn measure_with(
         fx.llm_calls.load(Ordering::SeqCst),
         fx.llm_peak_live.load(Ordering::SeqCst),
         fx.llm_admit_wait.load(Ordering::SeqCst) as f64 / 1e6,
-        fx.hype_calls.load(Ordering::SeqCst),
-        fx.hype_peak_live.load(Ordering::SeqCst),
-        fx.hype_admit_wait.load(Ordering::SeqCst) as f64 / 1e6,
         total as f64 / 1e9,
         100.0 * total as f64 / wall.as_nanos() as f64,
         derivation_probe::report(),
@@ -662,8 +618,8 @@ async fn cost_per_cycle_as_the_graph_grows() {
     seed_corpus(&fx);
 
     println!(
-        "\ncycle  wall_s  pipeline_ms  tier_llm_ms  apply_ms  hype_ms  context_ms  vocab_ms  \
-         cand_ms  rowfacts_ms  gate_ms  prepadmit_ms  refresh_ms  per_min"
+        "\ncycle  wall_s  pipeline_ms  tier_llm_ms  apply_ms  context_ms  vocab_ms  \
+         cand_ms  rowfacts_ms  gate_ms  prepadmit_ms  per_min"
     );
     // The cycle embeds through `glommio::executor()`, which panics on a thread
     // with no executor set; one `LocalExecutor` drives every cycle on this
@@ -686,20 +642,18 @@ async fn cost_per_cycle_as_the_graph_grows() {
         let wall = wall.elapsed();
         let ms = |s: Stage| derivation_probe::read(s).0 as f64 / 1e6;
         println!(
-            "{cycle:>5}  {:>6.2}  {:>11.1}  {:>11.1}  {:>8.1}  {:>7.1}  {:>10.1}  {:>8.1}  \
-             {:>7.1}  {:>11.1}  {:>7.1}  {:>12.1}  {:>10.1}  {:>7.0}",
+            "{cycle:>5}  {:>6.2}  {:>11.1}  {:>11.1}  {:>8.1}  {:>10.1}  {:>8.1}  \
+             {:>7.1}  {:>11.1}  {:>7.1}  {:>12.1}  {:>7.0}",
             wall.as_secs_f64(),
             ms(Stage::Pipeline),
             ms(Stage::LlmTier),
             ms(Stage::Apply),
-            ms(Stage::HypePass),
             ms(Stage::ContextFetch),
             ms(Stage::Vocabulary),
             ms(Stage::CandidatePredicates),
             ms(Stage::RowFacts),
             ms(Stage::GateProbe),
             ms(Stage::PrepAdmit),
-            ms(Stage::HypeRefresh),
             processed as f64 * 60.0 / wall.as_secs_f64(),
         );
     }
@@ -805,9 +759,7 @@ async fn apply_cost_against_graph_size() {
     let fx = build(32, Duration::ZERO, Duration::ZERO);
     seed_corpus(&fx);
 
-    println!(
-        "\nmemories_applied  wall_s  apply_ms  apply_ms_per_memory  hype_ms  context_ms  per_min"
-    );
+    println!("\nmemories_applied  wall_s  apply_ms  apply_ms_per_memory  context_ms  per_min");
     // The cycle embeds through `glommio::executor()`, which panics on a thread
     // with no executor set; one `LocalExecutor` drives every cycle on this
     // thread, outside the per-cycle clock.
@@ -831,11 +783,10 @@ async fn apply_cost_against_graph_size() {
         applied += processed;
         let ms = |s: Stage| derivation_probe::read(s).0 as f64 / 1e6;
         println!(
-            "{applied:>16}  {:>6.2}  {:>8.1}  {:>19.2}  {:>7.1}  {:>10.1}  {:>7.0}",
+            "{applied:>16}  {:>6.2}  {:>8.1}  {:>19.2}  {:>10.1}  {:>7.0}",
             wall.as_secs_f64(),
             ms(Stage::Apply),
             ms(Stage::Apply) / processed.max(1) as f64,
-            ms(Stage::HypePass),
             ms(Stage::ContextFetch),
             processed as f64 * 60.0 / wall.as_secs_f64(),
         );

@@ -333,7 +333,6 @@ fn boot_refuses_an_auto_edge_top_k_above_the_link_cap() {
     let deps = brain_server::shard::ShardDeps::new(
         support_harness::stub_dispatcher(),
         Arc::new(brain_embed::CueCache::disabled()),
-        Arc::new(brain_workers::DisabledSummarizer),
         None,
         None,
         None,

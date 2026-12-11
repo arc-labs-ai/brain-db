@@ -813,13 +813,15 @@ async fn metrics_emits_worker_counters() {
     let server = start_admin_with_shards(1).await;
     let (code, body) = http_get(server.admin_addr, "/metrics").await;
     assert_eq!(code, 200);
-    // brain-workers ships 12 background workers per shard.
-    // We assert presence of at least the headline cycle counters for
-    // a couple of well-known names; counts are 0 (workers sleep).
-    for worker in ["decay", "consolidation", "hnsw_maintenance"] {
+    for worker in ["decay", "hnsw_maintenance"] {
         let needle = format!("brain_worker_cycles_total{{shard=\"0\",worker=\"{worker}\"}}");
         assert!(body.contains(&needle), "missing {needle}; body:\n{body}");
     }
+    for worker in ["consolidation", "statement_embed"] {
+        assert!(!body.contains(&format!("worker=\"{worker}\"")));
+    }
+    assert!(!body.contains("brain_statement_embed_"));
+    assert!(!body.contains("brain_extractor_hype_"));
     server.stop().await;
 }
 
@@ -1379,13 +1381,7 @@ async fn rebuild_ann_alias_still_works() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rebuild_index_each_target_returns_201() {
     let server = start_admin_with_shards(1).await;
-    for target in [
-        "memory_hnsw",
-        "entity_hnsw",
-        "hype_hnsw",
-        "statement_question_hnsw",
-        "all",
-    ] {
+    for target in ["memory_hnsw", "entity_hnsw", "all"] {
         let path = format!("/v1/rebuild?index={target}");
         let (code, body) = http_post_authed(server.admin_addr, &path).await;
         assert_eq!(code, 201, "rebuild {target} should 201; body:\n{body}");
@@ -1393,6 +1389,11 @@ async fn rebuild_index_each_target_returns_201() {
             body.contains("\"entries\""),
             "target {target} body:\n{body}"
         );
+    }
+    for target in ["hype_hnsw", "statement_question_hnsw"] {
+        let (status, body) =
+            http_post_authed(server.admin_addr, &format!("/v1/rebuild?index={target}")).await;
+        assert_eq!(status, 400, "retired target {target}: {body}");
     }
     server.stop().await;
 }

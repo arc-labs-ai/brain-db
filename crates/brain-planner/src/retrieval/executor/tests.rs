@@ -422,6 +422,7 @@ fn make_ctx_scoped(
         caller_namespace,
         caller_space,
         scope_mode,
+        #[cfg(feature = "rerank")]
         cross_encoder: None,
         space_vectors: None,
         semantic_query: Some(SemanticQuery::Text("test query".into())),
@@ -763,6 +764,7 @@ fn set_memory_created_at(metadata: &MetadataDb, slot: u64, created_at_unix_nanos
 fn post_fusion_reorder_is_bracketed_with_no_cross_encoder() {
     let sem = MockSemantic::ok(vec![ranked_memory(1, 1, 0.95), ranked_memory(2, 2, 0.80)]);
     let (_dir, ctx) = make_ctx(Some(sem), None, None);
+    #[cfg(feature = "rerank")]
     assert!(
         ctx.cross_encoder.is_none(),
         "fixture must load no cross-encoder"
@@ -1105,6 +1107,7 @@ fn dynamic_k_deepens_when_filters_thin_the_pool() {
         caller_namespace: brain_core::NamespaceId::SYSTEM.raw(),
         caller_space: brain_core::SpaceId::default(),
         scope_mode: brain_metadata::ScopeMode::Space,
+        #[cfg(feature = "rerank")]
         cross_encoder: None,
         space_vectors: None,
         semantic_query: Some(SemanticQuery::Text("test query".into())),
@@ -1257,6 +1260,7 @@ fn cue_ctx(metadata: MetadataDb) -> RetrievalExecutorContext {
         caller_namespace: brain_core::NamespaceId::SYSTEM.raw(),
         caller_space: brain_core::SpaceId::default(),
         scope_mode: brain_metadata::ScopeMode::Space,
+        #[cfg(feature = "rerank")]
         cross_encoder: None,
         space_vectors: None,
         semantic_query: Some(SemanticQuery::Text("test query".into())),
@@ -1531,6 +1535,7 @@ fn prf_reprobes_lexical_with_expansion_on_low_specificity_query() {
         caller_namespace: brain_core::NamespaceId::SYSTEM.raw(),
         caller_space: brain_core::SpaceId::default(),
         scope_mode: brain_metadata::ScopeMode::Space,
+        #[cfg(feature = "rerank")]
         cross_encoder: None,
         space_vectors: None,
         semantic_query: Some(SemanticQuery::Text("test query".into())),
@@ -1598,6 +1603,7 @@ fn an_expanded_lane_reports_the_total_fusion_received() {
         caller_namespace: brain_core::NamespaceId::SYSTEM.raw(),
         caller_space: brain_core::SpaceId::default(),
         scope_mode: brain_metadata::ScopeMode::Space,
+        #[cfg(feature = "rerank")]
         cross_encoder: None,
         space_vectors: None,
         semantic_query: Some(SemanticQuery::Text("test query".into())),
@@ -1649,6 +1655,7 @@ fn a_declining_lane_reports_no_candidates() {
         caller_namespace: brain_core::NamespaceId::SYSTEM.raw(),
         caller_space: brain_core::SpaceId::default(),
         scope_mode: brain_metadata::ScopeMode::Space,
+        #[cfg(feature = "rerank")]
         cross_encoder: None,
         space_vectors: None,
         semantic_query: None,
@@ -1705,6 +1712,7 @@ fn prf_skips_high_specificity_query() {
         caller_namespace: brain_core::NamespaceId::SYSTEM.raw(),
         caller_space: brain_core::SpaceId::default(),
         scope_mode: brain_metadata::ScopeMode::Space,
+        #[cfg(feature = "rerank")]
         cross_encoder: None,
         space_vectors: None,
         semantic_query: Some(SemanticQuery::Text("test query".into())),

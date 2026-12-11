@@ -139,17 +139,15 @@ pub struct Config {
     /// reports `rerank: false`, which is how a caller knows whether the
     /// results it holds were reranked.
     ///
-    /// Not part of the current release. The published image carries no
-    /// cross-encoder model, and `enabled = true` without one is a fatal
-    /// `ShardError::CrossEncoderInitFailed` at boot rather than a degradation —
-    /// so turning it on in the stock image stops the server starting.
+    /// Enabling rerank requires a build with the `rerank` feature and a
+    /// cross-encoder model. Otherwise shard startup refuses the configuration.
     #[serde(default)]
     pub rerank: RerankConfig,
     /// Extractor-pipeline tuning. Extraction itself is always-on and
     /// non-configurable — the three tiers (pattern, classifier, LLM)
     /// populate the typed graph that reads fuse, so there is no per-tier
     /// on/off gate. This section only carries per-tier tuning (classifier
-    /// model path / threshold, resolver threshold, HyPE question count).
+    /// model path / threshold and resolver threshold).
     #[serde(default)]
     pub extractors: ExtractorsConfig,
     #[serde(default)]
@@ -169,7 +167,7 @@ pub struct Config {
     /// backend is configured.
     #[serde(default)]
     pub summarizer: SummarizerConfig,
-    /// Default model id for every LLM consumer (write-time HyPE, the
+    /// Default model id for every LLM consumer (the
     /// extractor's LLM tier, the entity disambiguator, the summarizer),
     /// plus how stored tenant credentials are sealed. It holds no
     /// provider credential: each namespace registers its own. Section
@@ -802,9 +800,6 @@ pub struct ExtractorsConfig {
     /// Entity-resolution embedding tier tuning.
     #[serde(default)]
     pub resolver: ResolverExtractorConfig,
-    /// Write-time HyPE (hypothetical-question) generation tuning.
-    #[serde(default)]
-    pub hype: HypeExtractorConfig,
     /// LLM tier tuning.
     #[serde(default)]
     pub llm: LlmExtractorConfig,
@@ -896,36 +891,10 @@ fn default_resolver_embed_threshold() -> f32 {
     worker_defaults::EMBED_RESOLVE_THRESHOLD
 }
 
-/// `[extractors.hype]` TOML sub-section. Write-time hypothetical-
-/// question generation tuning. HyPE is **mandatory and always-on** —
-/// there is no flag to disable it, and the credential it depends on is
-/// resolved per namespace rather than configured here. The only tunable
-/// is the question count.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct HypeExtractorConfig {
-    /// Hypothetical questions generated per memory. Defaults to 6.
-    #[serde(default = "default_hype_num_questions")]
-    pub num_questions: usize,
-}
-
-impl Default for HypeExtractorConfig {
-    fn default() -> Self {
-        Self {
-            num_questions: default_hype_num_questions(),
-        }
-    }
-}
-
-fn default_hype_num_questions() -> usize {
-    6
-}
-
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct WorkersConfig {
     pub decay_interval_sec: Option<u64>,
-    pub consolidation_interval_sec: Option<u64>,
     pub hnsw_maintenance_interval_sec: Option<u64>,
     /// Cadence of the per-space HNSW graph build. A marked space waits at
     /// most this long for its own graph, so it is the degraded window a cold
@@ -1056,7 +1025,7 @@ impl WorkersConfig {
     /// worker with no cadence key — twelve workers, eleven keys — and its
     /// tick is a property of the build.
     #[must_use]
-    pub fn maintenance_worker_configs(&self) -> [(WorkerKind, WorkerConfig); 11] {
+    pub fn maintenance_worker_configs(&self) -> [(WorkerKind, WorkerConfig); 10] {
         let resolve = |kind: WorkerKind, declared: Option<u64>| {
             let mut cfg = WorkerConfig::defaults_for(kind);
             if let Some(secs) = declared {
@@ -1066,7 +1035,6 @@ impl WorkersConfig {
         };
         [
             resolve(WorkerKind::Decay, self.decay_interval_sec),
-            resolve(WorkerKind::Consolidation, self.consolidation_interval_sec),
             resolve(
                 WorkerKind::HnswMaintenance,
                 self.hnsw_maintenance_interval_sec,
@@ -2214,7 +2182,6 @@ fn coercion_reference() -> toml::Value {
     embedder.key_file = Some(PathBuf::new());
     let w = &mut cfg.workers;
     w.decay_interval_sec = Some(1);
-    w.consolidation_interval_sec = Some(1);
     w.hnsw_maintenance_interval_sec = Some(1);
     w.space_graph_warm_interval_sec = Some(1);
     w.idempotency_cleanup_interval_sec = Some(1);
@@ -2540,10 +2507,6 @@ impl Config {
         // Optional maintenance cadences: only constrained when set.
         for (name, v) in [
             ("workers.decay_interval_sec", w.decay_interval_sec),
-            (
-                "workers.consolidation_interval_sec",
-                w.consolidation_interval_sec,
-            ),
             (
                 "workers.hnsw_maintenance_interval_sec",
                 w.hnsw_maintenance_interval_sec,
@@ -2971,7 +2934,6 @@ mod tests {
     fn every_workers_cadence_reaches_its_worker() {
         let cfg = WorkersConfig {
             decay_interval_sec: Some(1_001),
-            consolidation_interval_sec: Some(1_002),
             hnsw_maintenance_interval_sec: Some(1_003),
             space_graph_warm_interval_sec: Some(1_012),
             idempotency_cleanup_interval_sec: Some(1_004),
@@ -2986,7 +2948,6 @@ mod tests {
 
         let WorkersConfig {
             decay_interval_sec,
-            consolidation_interval_sec,
             hnsw_maintenance_interval_sec,
             space_graph_warm_interval_sec,
             idempotency_cleanup_interval_sec,
@@ -3016,11 +2977,6 @@ mod tests {
                 "workers.decay_interval_sec",
                 WorkerKind::Decay,
                 decay_interval_sec,
-            ),
-            (
-                "workers.consolidation_interval_sec",
-                WorkerKind::Consolidation,
-                consolidation_interval_sec,
             ),
             (
                 "workers.hnsw_maintenance_interval_sec",

@@ -20,7 +20,6 @@ use std::time::Duration;
 pub enum WorkerKind {
     Decay,
     AccessBoost,
-    Consolidation,
     HnswMaintenance,
     IdempotencyCleanup,
     SlotReclamation,
@@ -92,15 +91,6 @@ pub enum WorkerKind {
     /// no-schema deployments resolve an empty whitelist and the
     /// worker no-ops.
     CausalEdge,
-    /// Drains the per-shard `STATEMENT_EMBED_QUEUE` redb table,
-    /// embeds each pending statement's `subject + predicate + object`
-    /// text via the shared embedder dispatcher, and inserts the resulting
-    /// 1024-d vector into the per-shard `StatementHnswIndex`. Without
-    /// this worker the statement HNSW stays empty forever and the
-    /// retrieval query path's statement-corpus semantic retriever returns
-    /// zero hits — retrieval recall over statements degenerates to
-    /// BM25 + graph only.
-    StatementEmbed,
     /// Walks active Statement rows and re-aggregates their stored
     /// confidence via noisy-OR with kind-specific decay. Without this
     /// worker long-running deployments accumulate overly-high
@@ -148,7 +138,6 @@ impl WorkerKind {
         match self {
             Self::Decay => "decay",
             Self::AccessBoost => "access_boost",
-            Self::Consolidation => "consolidation",
             Self::HnswMaintenance => "hnsw_maintenance",
             Self::IdempotencyCleanup => "idempotency_cleanup",
             Self::SlotReclamation => "slot_reclamation",
@@ -173,7 +162,6 @@ impl WorkerKind {
             Self::Extractor => "extractor",
             Self::TemporalEdge => "temporal_edge",
             Self::CausalEdge => "causal_edge",
-            Self::StatementEmbed => "statement_embed",
             Self::ConfidenceSweep => "confidence_sweep",
             Self::AmbiguityResolver => "ambiguity_resolver",
             Self::SpaceGraphWarm => "space_graph_warm",
@@ -207,7 +195,6 @@ impl WorkerConfig {
         let (enabled, interval, batch_size, max_runtime_ms) = match kind {
             WorkerKind::Decay => (true, Duration::from_secs(3600), 10_000, 5_000),
             WorkerKind::AccessBoost => (true, Duration::from_secs(10), 1_000, 500),
-            WorkerKind::Consolidation => (true, Duration::from_secs(300), 100, 10_000),
             WorkerKind::HnswMaintenance => (true, Duration::from_secs(300), 1, 60_000),
             WorkerKind::IdempotencyCleanup => (true, Duration::from_secs(3600), 10_000, 5_000),
             WorkerKind::SlotReclamation => (true, Duration::from_secs(600), 1_000, 5_000),
@@ -264,13 +251,6 @@ impl WorkerConfig {
             // less wakeup churn. max_runtime=5s caps any pathological
             // statement-by-subject scan.
             WorkerKind::CausalEdge => (true, Duration::from_millis(200), 64, 5_000),
-            // Statement-embed drains a redb queue, embeds in batches,
-            // and inserts into HNSW. 1s tick is more than enough to
-            // keep up with extractor throughput (statements/sec is
-            // bounded by LLM cost); batch_size=256 caps the per-cycle
-            // queue scan; max_runtime=5s stops the cycle between
-            // embedding requests once its runtime budget is exhausted.
-            WorkerKind::StatementEmbed => (true, Duration::from_secs(1), 256, 5_000),
             // Confidence sweep is a heavy-ish scan (each row touches
             // STATEMENTS_TABLE) but the per-row cost is small. 1 h tick
             // matches the decay worker; batch_size=256 paces the read

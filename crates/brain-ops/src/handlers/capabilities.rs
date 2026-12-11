@@ -32,7 +32,7 @@ use brain_metadata::space_schema::ActiveSpaceSchema;
 use brain_metadata::system_schema::SYSTEM_SCHEMA_NAMESPACE;
 use brain_protocol::envelope::response::{Capabilities, GetCapabilitiesResponse};
 
-use crate::context::{CrossEncoderSlot, OpsContext};
+use crate::context::OpsContext;
 
 /// Embedder output dimensionality, mirroring `brain_embed::VECTOR_DIM`.
 /// Part of Brain's substrate contract: a client reads it to size the
@@ -68,7 +68,7 @@ pub fn space_schema_namespaces(schema: Option<&ActiveSpaceSchema>) -> Vec<String
 /// `schema_namespaces`.
 #[must_use]
 pub fn capabilities(ctx: &OpsContext, schema_namespaces: Vec<String>) -> GetCapabilitiesResponse {
-    let rerank = matches!(ctx.cross_encoder, CrossEncoderSlot::Enabled(_));
+    let rerank = ctx.cross_encoder.is_enabled();
 
     // Snapshot the registry under one read lock — three booleans out.
     // Extraction is always-on (C0): the bits report whether an extractor of

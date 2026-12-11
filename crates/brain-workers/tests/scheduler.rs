@@ -364,8 +364,8 @@ fn shutdown_waits_for_in_progress_cycle() {
         sched
             .register(
                 Rc::new(TestWorker::new(
-                    "consolidation",
-                    WorkerKind::Consolidation,
+                    "decay",
+                    WorkerKind::Decay,
                     WorkerConfig {
                         enabled: true,
                         interval: Duration::from_millis(10),
@@ -750,7 +750,6 @@ fn default_cadence_table_is_pinned() {
     let cases: &[(WorkerKind, Duration, bool)] = &[
         (WorkerKind::Decay, Duration::from_secs(3600), true),
         (WorkerKind::AccessBoost, Duration::from_secs(10), true),
-        (WorkerKind::Consolidation, Duration::from_secs(300), true),
         (WorkerKind::HnswMaintenance, Duration::from_secs(300), true),
         (
             WorkerKind::IdempotencyCleanup,
