@@ -38,6 +38,8 @@ use crate::wal::group_commit::{
 };
 use crate::wal::reader::{WalReadError, WalReader};
 use crate::wal::record::{Lsn, WalRecord};
+#[cfg(feature = "telemetry")]
+use crate::wal::segment::WalBufferFootprint;
 use crate::wal::segment::{WalSegment, WalSegmentError, WAL_SEGMENT_HEADER_LEN};
 use crate::WAL_SEGMENT_SIZE_BYTES;
 
@@ -94,6 +96,8 @@ impl Default for WalConfig {
 /// Per-shard WAL handle. `!Send` / `!Sync` — lives on one Glommio executor.
 pub struct Wal {
     inner: RefCell<WalInner>,
+    #[cfg(feature = "telemetry")]
+    buffered_bytes: WalBufferFootprint,
     /// Serializes segment rollover. A task performing rollover holds this
     /// permit for the whole (drain old → create new → install new) sequence.
     /// A concurrent appender that also chose rollover blocks on this permit
@@ -220,6 +224,10 @@ impl Wal {
         let segment = WalSegment::create_new(&seg_path, 0, 1, shard_uuid).await?;
         fsync_dir(&dir_path)?;
 
+        #[cfg(feature = "telemetry")]
+        let buffered_bytes = WalBufferFootprint::default();
+        #[cfg(feature = "telemetry")]
+        let segment = segment.with_buffer_meter(buffered_bytes.clone());
         let fault = Rc::new(WalFault::new());
         let committer = GroupCommitter::start(segment, config.group_commit, fault.clone());
 
@@ -240,7 +248,16 @@ impl Wal {
                 barrier_running: false,
             }),
             rollover_lock: glommio::sync::Semaphore::new(1),
+            #[cfg(feature = "telemetry")]
+            buffered_bytes,
         })
+    }
+
+    /// Encoded records still held by the active or draining segment.
+    #[cfg(feature = "telemetry")]
+    #[must_use]
+    pub fn buffered_bytes(&self) -> u64 {
+        self.buffered_bytes.bytes()
     }
 
     #[must_use]
@@ -413,6 +430,10 @@ impl Wal {
         )
         .await?;
 
+        #[cfg(feature = "telemetry")]
+        let buffered_bytes = WalBufferFootprint::default();
+        #[cfg(feature = "telemetry")]
+        let segment = segment.with_buffer_meter(buffered_bytes.clone());
         let fault = Rc::new(WalFault::new());
         let committer = GroupCommitter::start(segment, config.group_commit, fault.clone());
 
@@ -433,6 +454,8 @@ impl Wal {
                 barrier_running: false,
             }),
             rollover_lock: glommio::sync::Semaphore::new(1),
+            #[cfg(feature = "telemetry")]
+            buffered_bytes,
         })
     }
 }
@@ -762,6 +785,8 @@ impl Wal {
         let new_segment =
             WalSegment::create_new(&new_path, new_seq, new_starting_lsn, shard_uuid).await?;
         fsync_dir(&dir)?;
+        #[cfg(feature = "telemetry")]
+        let new_segment = new_segment.with_buffer_meter(self.buffered_bytes.clone());
 
         // Step 3d: install the new committer + advance the sequence under a
         // short borrow. Resetting bytes to 0 is implicit in the fresh

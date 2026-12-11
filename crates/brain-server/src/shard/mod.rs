@@ -385,6 +385,8 @@ impl HnswCounts {
 /// Shard-local telemetry copied into the scraper's recording buffer.
 pub struct TelemetrySnapshot {
     pub recording: brain_telemetry::RecorderSnapshot,
+    #[cfg(feature = "telemetry")]
+    pub resources: ResourceSnapshot,
     pub spans_sampled: u64,
     pub spans_dropped: u64,
     pub span_drain_cycles: u64,
@@ -392,6 +394,70 @@ pub struct TelemetrySnapshot {
     pub receipt_evictions: u64,
     #[cfg(feature = "telemetry")]
     pub metadata_io: brain_metadata::counting_backend::IoSnapshot,
+}
+
+#[cfg(feature = "telemetry")]
+pub struct ResourceSnapshot {
+    pub foreground: std::time::Duration,
+    pub worker: Option<std::time::Duration>,
+    pub reserved: u64,
+    pub pending_receipts: u64,
+    pub wal_buffers: u64,
+}
+
+#[cfg(feature = "telemetry")]
+#[derive(Default)]
+struct BusyTime {
+    foreground: std::time::Duration,
+    worker: std::time::Duration,
+}
+
+#[cfg(feature = "telemetry")]
+impl BusyTime {
+    fn sample_queue(total: &mut std::time::Duration, queue: glommio::TaskQueueHandle) {
+        match glommio::executor().task_queue_stats(queue) {
+            Ok(stats) => *total += stats.runtime(),
+            Err(error) => debug!(%error, "shard task queue runtime unavailable"),
+        }
+    }
+
+    fn sample(
+        &mut self,
+        scheduler: Option<&WorkerScheduler>,
+        memory: &ShardRuntimeMemory,
+        receipts: &operation_receipts::OperationReceipts,
+        wal: Option<&Wal>,
+    ) -> ResourceSnapshot {
+        use brain_telemetry::MemoryFootprint;
+
+        Self::sample_queue(
+            &mut self.foreground,
+            glommio::executor().current_task_queue(),
+        );
+        let worker = scheduler
+            .and_then(WorkerScheduler::worker_task_queue)
+            .map(|queue| {
+                Self::sample_queue(&mut self.worker, queue);
+                self.worker
+            });
+        ResourceSnapshot {
+            foreground: self.foreground,
+            worker,
+            reserved: memory.memory_bytes(),
+            pending_receipts: receipts.memory_bytes(),
+            wal_buffers: wal.map_or(0, Wal::buffered_bytes),
+        }
+    }
+}
+
+#[cfg(feature = "telemetry")]
+impl brain_telemetry::MemoryFootprint for ShardRuntimeMemory {
+    fn memory_bytes(&self) -> u64 {
+        self.envelopes
+            .iter()
+            .map(|(_, budget)| budget.reserved_bytes())
+            .sum()
+    }
 }
 
 /// On-disk storage footprint surfaced by
@@ -2633,6 +2699,8 @@ impl ShardSpans {
 }
 
 struct Shard {
+    #[cfg(feature = "telemetry")]
+    runtime_memory: ShardRuntimeMemory,
     recorder: Rc<RefCell<brain_telemetry::Recorder>>,
     #[cfg(feature = "telemetry")]
     spans: Rc<RefCell<ShardSpans>>,
@@ -6042,6 +6110,8 @@ fn spawn_shard_with_bounds(
             summary.record_runtime(hnsw_shared.len(), scheduler.len());
             let shard = Shard {
                 #[cfg(feature = "telemetry")]
+                runtime_memory,
+                #[cfg(feature = "telemetry")]
                 spans: Rc::new(RefCell::new(ShardSpans::new(span_ready_for_shard))),
                 #[cfg(feature = "telemetry")]
                 metadata_io,
@@ -6261,6 +6331,8 @@ async fn shard_main_loop(
         .expect("dispatch permit channel is bounded");
     let worker_status = worker_status::WorkerStatus::new();
     let receipt_flush = shard.receipts.start_flush();
+    #[cfg(feature = "telemetry")]
+    let mut busy_time = BusyTime::default();
     debug!(max_in_flight, "shard executor entering main loop");
     while let Ok(req) = rx.recv_async().await {
         match req {
@@ -6398,6 +6470,13 @@ async fn shard_main_loop(
                 let (spans_sampled, spans_dropped, span_drain_cycles) = (0, 0, 0);
                 let snapshot = TelemetrySnapshot {
                     recording: buffer,
+                    #[cfg(feature = "telemetry")]
+                    resources: busy_time.sample(
+                        shard.scheduler.as_ref(),
+                        &shard.runtime_memory,
+                        &shard.receipts,
+                        shard.wal.borrow().as_ref(),
+                    ),
                     spans_sampled,
                     spans_dropped,
                     span_drain_cycles,

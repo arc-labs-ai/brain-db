@@ -310,6 +310,12 @@ impl WorkerScheduler {
         }
     }
 
+    /// The shared queue for registered worker tasks, when one has been created.
+    #[must_use]
+    pub fn worker_task_queue(&self) -> Option<TaskQueueHandle> {
+        self.background
+    }
+
     /// The worker queue, created on first use.
     ///
     /// Not built in `new()`: creating a task queue requires a running

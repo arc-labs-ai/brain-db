@@ -39,6 +39,8 @@ enum Entry {
 pub struct OperationReceipts {
     store: Arc<ReceiptStore>,
     pending: RefCell<HashMap<Key, Entry>>,
+    #[cfg(feature = "telemetry")]
+    pending_receipts: Cell<usize>,
     flush_at: Cell<Option<Instant>>,
     flush_waiter: Cell<Option<Waker>>,
     #[cfg(test)]
@@ -67,6 +69,10 @@ impl Flight {
             .pending
             .borrow_mut()
             .insert(self.key, Entry::Complete(Box::new(receipt), unix_seconds()));
+        #[cfg(feature = "telemetry")]
+        self.ledger
+            .pending_receipts
+            .set(self.ledger.pending_receipts.get() + 1);
         self.ledger.mark_dirty();
     }
 }
@@ -86,6 +92,8 @@ impl OperationReceipts {
             entries: Cell::new(store.entries_at_open()),
             store,
             pending: RefCell::new(HashMap::with_capacity(ReceiptStore::BATCH_LIMIT)),
+            #[cfg(feature = "telemetry")]
+            pending_receipts: Cell::new(0),
             flush_at: Cell::new(None),
             flush_waiter: Cell::new(None),
             #[cfg(test)]
@@ -262,6 +270,9 @@ impl OperationReceipts {
                 self.evictions
                     .set(self.evictions.get().saturating_add(summary.evicted));
                 let mut pending = self.pending.borrow_mut();
+                #[cfg(feature = "telemetry")]
+                self.pending_receipts
+                    .set(self.pending_receipts.get() - completed.len());
                 for key in completed {
                     pending.remove(&key);
                 }
@@ -271,6 +282,15 @@ impl OperationReceipts {
                 self.mark_dirty();
             }
         }
+    }
+}
+
+#[cfg(feature = "telemetry")]
+impl brain_telemetry::MemoryFootprint for OperationReceipts {
+    fn memory_bytes(&self) -> u64 {
+        let table = self.pending.borrow().capacity() * std::mem::size_of::<(Key, Entry)>();
+        let receipts = self.pending_receipts.get() * std::mem::size_of::<Receipt>();
+        (table + receipts) as u64
     }
 }
 

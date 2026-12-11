@@ -7,6 +7,7 @@
 
 mod io_tally;
 mod recorder;
+mod resources;
 mod ring;
 mod sampler;
 mod span;
@@ -15,6 +16,7 @@ mod switches;
 
 pub use io_tally::IoTally;
 pub use recorder::{Recorder, RecorderSnapshot};
+pub use resources::{MemoryFootprint, ResourceMetrics, ResourceShard, Structure, Work};
 pub use ring::SpanRing;
 pub use sampler::Sampler;
 pub use span::SpanRecord;
