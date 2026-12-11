@@ -86,13 +86,14 @@ use brain_storage::wal::{
         SpaceUsagePayload,
     },
     record::Lsn,
-    WalReader,
+    WalReader, WalRecord,
 };
 use brain_storage::{NamespaceCatalog, NamespaceUuid, ShardPaths, SpaceIdentity};
 use redb::ReadableTable;
 use tracing::{debug, info, warn};
 
 use super::keys::KeystoreKeySources;
+use super::quarantine::HeldRecords;
 use super::space_operations::{
     edit_of_record, edit_record_header, usage_batch_of_record, CustodyCache, CustodyError,
     CustodyOpenError, EditRecordError, EditRecordHeader, ErasedGeneration, NamespaceCustody,
@@ -124,6 +125,7 @@ impl ReconciledSpaceWal {
         shard_uuid: [u8; 16],
         stores: &NamespaceStores,
         custody: Option<Arc<KeystoreKeySources>>,
+        quarantine: &Arc<super::quarantine::Quarantine>,
         repair_capacity: NonZeroUsize,
     ) -> Result<(Option<RecoveryReport>, SlotAllocator, Self), ShardError> {
         let shared = stores.shared();
@@ -149,11 +151,9 @@ impl ReconciledSpaceWal {
                 }
                 require_repair_prefix(Some(required), Lsn(found))?;
             }
-            let sinks = ShardRecoverySinks::new(stores.clone()).with_space_custody(
-                custody,
-                pending,
-                repair_capacity,
-            )?;
+            let sinks = ShardRecoverySinks::new(stores.clone())
+                .with_holds(Arc::clone(quarantine))
+                .with_space_custody(custody, pending, repair_capacity)?;
             let (report, allocator) = recover(arena, &wal_dir, shard_uuid, &sinks)?;
             let skipped = match sinks.space {
                 Some(space) => space.finish(stores)?,
@@ -169,6 +169,7 @@ impl ReconciledSpaceWal {
             }
             (None, SlotAllocator::rebuild_from_arena(arena), 0)
         };
+        quarantine.persist_holds(stores.catalog())?;
         let through = Lsn(report.as_ref().map_or(0, |report| report.next_lsn - 1));
         require_repair_prefix(required, through)?;
         let proof = Self {
@@ -207,6 +208,44 @@ impl ReconciledSpaceWal {
             self.repair_capacity,
         )
     }
+}
+
+/// Replays a quarantined namespace's held records in LSN order on the running or booting shard.
+/// Every apply is idempotent on its LSN, so a rerun after an interrupted lift is safe.
+/// The caller removes the hold and lifts the gate.
+pub fn replay_held_namespace(
+    stores: &NamespaceStores,
+    custody: Arc<KeystoreKeySources>,
+    paths: &ShardPaths,
+    shard_uuid: [u8; 16],
+    namespace: NamespaceId,
+    address: NamespaceUuid,
+    resident: NonZeroUsize,
+) -> Result<u64, ShardError> {
+    let ns_paths = stores
+        .catalog()
+        .lookup(namespace)
+        .filter(|p| p.uuid() == address)
+        .ok_or_else(|| ShardError::QuarantinedNamespaceMissing(address.to_string()))?;
+    let records: Vec<WalRecord> = HeldRecords::load(&ns_paths)?.into_values().collect();
+    if records.is_empty() {
+        return Ok(0);
+    }
+    let view = stores.admitting(namespace);
+    let pending = SpaceRepairJournal::new(view.shared(), paths, shard_uuid, resident)?
+        .pending_all()?
+        .into_iter()
+        .filter(|intent| intent.target().namespace() == namespace)
+        .collect();
+    let sinks = ShardRecoverySinks::new(view.clone()).with_space_custody(
+        Some(custody),
+        pending,
+        resident,
+    )?;
+    let n = brain_storage::recovery::replay_held(&sinks, &records)?;
+    sinks.space.map(|s| s.finish(&view)).transpose()?;
+    debug!(namespace = %address, held_replayed = n, "held WAL records replayed");
+    Ok(n)
 }
 
 /// `found` must reach `required`, the highest bound of any pending repair.
@@ -3903,6 +3942,7 @@ mod tests {
             SHARD,
             &stores,
             Some(fixture.custody.clone()),
+            &Arc::new(crate::shard::quarantine::Quarantine::empty()),
             REPAIR_CAPACITY,
         )
         .unwrap();
@@ -7302,6 +7342,7 @@ mod tests {
             SHARD,
             &stores,
             Some(fixture.custody.clone()),
+            &Arc::new(crate::shard::quarantine::Quarantine::empty()),
             resident,
         )
         .unwrap();
@@ -7553,6 +7594,7 @@ mod tests {
                 SHARD,
                 &stores,
                 Some(fixture.custody.clone()),
+                &Arc::new(crate::shard::quarantine::Quarantine::empty()),
                 REPAIR_CAPACITY,
             )
             .unwrap();

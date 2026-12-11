@@ -1637,6 +1637,13 @@ pub enum ShardError {
     #[error("failed to launch Glommio executor: {0}")]
     Spawn(String),
 
+    /// A quarantined namespace's held WAL records could not be read or made durable.
+    #[error("custody quarantine hold failed: {0}")]
+    Quarantine(#[from] quarantine::QuarantineError),
+
+    #[error("namespace {0} is not in the shard catalog at its quarantined address")]
+    QuarantinedNamespaceMissing(String),
+
     #[error("failed to join shard executor thread: {0}")]
     Join(String),
 
@@ -3861,6 +3868,7 @@ async fn open_namespace_backlog(stores: NamespaceStores, stop: Rc<Cell<bool>>) {
 struct ShardRecoverySinks {
     stores: brain_planner::executor::context::NamespaceStores,
     space: Option<space_recovery::SpaceRecovery>,
+    holds: Option<Arc<quarantine::Quarantine>>,
 }
 
 /// A namespace's replay store and the resolver for its spaces' frame paths.
@@ -3898,7 +3906,17 @@ impl ShardRecoverySinks {
         Self {
             stores,
             space: None,
+            holds: None,
         }
+    }
+
+    fn with_holds(mut self, holds: Arc<quarantine::Quarantine>) -> Self {
+        self.holds = Some(holds);
+        self
+    }
+
+    fn held(&self, address: brain_storage::NamespaceUuid) -> bool {
+        self.holds.as_ref().is_some_and(|q| q.holds(address))
     }
 
     fn with_space_custody(
@@ -3940,6 +3958,22 @@ impl ShardRecoverySinks {
 }
 
 impl RecoverySinks for ShardRecoverySinks {
+    fn hold(
+        &self,
+        namespace: brain_storage::NamespaceUuid,
+        record: &WalRecord,
+    ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        match &self.holds {
+            Some(q) => {
+                q.hold(namespace, record);
+                Ok(())
+            }
+            None => Err(brain_storage::recovery::MetadataSinkError::ScopeMismatch(
+                "no quarantine holds records".into(),
+            )),
+        }
+    }
+
     fn durable_lsn(&self) -> u64 {
         MetadataSink::durable_lsn(self.stores.shared().as_ref())
     }
@@ -3949,6 +3983,10 @@ impl RecoverySinks for ShardRecoverySinks {
         lsn: brain_storage::wal::record::Lsn,
         record: &brain_storage::wal::payload::SpaceEncodePayload,
     ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        let address = record.identity().namespace();
+        if self.held(address) {
+            return Err(brain_storage::recovery::MetadataSinkError::Held(address));
+        }
         self.space
             .as_ref()
             .ok_or_else(|| {
@@ -3964,6 +4002,10 @@ impl RecoverySinks for ShardRecoverySinks {
         lsn: brain_storage::wal::record::Lsn,
         record: &brain_storage::wal::payload::SpaceTransactionPayload,
     ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        let address = record.identity().namespace();
+        if self.held(address) {
+            return Err(brain_storage::recovery::MetadataSinkError::Held(address));
+        }
         self.space
             .as_ref()
             .ok_or_else(|| {
@@ -3979,6 +4021,10 @@ impl RecoverySinks for ShardRecoverySinks {
         lsn: brain_storage::wal::record::Lsn,
         record: &brain_storage::wal::payload::SpaceClaimPayload,
     ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        let address = record.identity().namespace();
+        if self.held(address) {
+            return Err(brain_storage::recovery::MetadataSinkError::Held(address));
+        }
         self.space
             .as_ref()
             .ok_or_else(|| {
@@ -3994,6 +4040,10 @@ impl RecoverySinks for ShardRecoverySinks {
         lsn: brain_storage::wal::record::Lsn,
         record: &brain_storage::wal::payload::SpaceDerivationPayload,
     ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        let address = record.identity().namespace();
+        if self.held(address) {
+            return Err(brain_storage::recovery::MetadataSinkError::Held(address));
+        }
         self.space
             .as_ref()
             .ok_or_else(|| {
@@ -4009,6 +4059,10 @@ impl RecoverySinks for ShardRecoverySinks {
         lsn: brain_storage::wal::record::Lsn,
         record: &brain_storage::wal::payload::SpaceEditPayload,
     ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        let address = record.identity().namespace();
+        if self.held(address) {
+            return Err(brain_storage::recovery::MetadataSinkError::Held(address));
+        }
         self.space
             .as_ref()
             .ok_or_else(|| {
@@ -4024,6 +4078,10 @@ impl RecoverySinks for ShardRecoverySinks {
         lsn: brain_storage::wal::record::Lsn,
         record: &brain_storage::wal::payload::SpaceUsagePayload,
     ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        let address = record.identity().namespace();
+        if self.held(address) {
+            return Err(brain_storage::recovery::MetadataSinkError::Held(address));
+        }
         self.space
             .as_ref()
             .ok_or_else(|| {
@@ -4039,6 +4097,10 @@ impl RecoverySinks for ShardRecoverySinks {
         lsn: brain_storage::wal::record::Lsn,
         record: &brain_storage::wal::payload::SpaceConsolidationPayload,
     ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        let address = record.identity().namespace();
+        if self.held(address) {
+            return Err(brain_storage::recovery::MetadataSinkError::Held(address));
+        }
         self.space
             .as_ref()
             .ok_or_else(|| {
@@ -4054,6 +4116,10 @@ impl RecoverySinks for ShardRecoverySinks {
         lsn: brain_storage::wal::record::Lsn,
         record: &brain_storage::wal::payload::SpaceSchemaPayload,
     ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        let address = record.identity().namespace();
+        if self.held(address) {
+            return Err(brain_storage::recovery::MetadataSinkError::Held(address));
+        }
         self.space
             .as_ref()
             .ok_or_else(|| {
@@ -4069,6 +4135,10 @@ impl RecoverySinks for ShardRecoverySinks {
         lsn: brain_storage::wal::record::Lsn,
         record: &brain_storage::wal::payload::SpaceLinkPayload,
     ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        let address = record.identity().namespace();
+        if self.held(address) {
+            return Err(brain_storage::recovery::MetadataSinkError::Held(address));
+        }
         self.space
             .as_ref()
             .ok_or_else(|| {
@@ -4084,6 +4154,10 @@ impl RecoverySinks for ShardRecoverySinks {
         lsn: brain_storage::wal::record::Lsn,
         record: &brain_storage::wal::payload::SpaceEntityVectorsPayload,
     ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        let address = record.identity().namespace();
+        if self.held(address) {
+            return Err(brain_storage::recovery::MetadataSinkError::Held(address));
+        }
         self.space
             .as_ref()
             .ok_or_else(|| {
@@ -4099,6 +4173,10 @@ impl RecoverySinks for ShardRecoverySinks {
         lsn: brain_storage::wal::record::Lsn,
         record: &brain_storage::wal::payload::SpaceRetirePayload,
     ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        let address = record.identity().namespace();
+        if self.held(address) {
+            return Err(brain_storage::recovery::MetadataSinkError::Held(address));
+        }
         self.space
             .as_ref()
             .ok_or_else(|| {
@@ -4114,6 +4192,10 @@ impl RecoverySinks for ShardRecoverySinks {
         lsn: brain_storage::wal::record::Lsn,
         record: &brain_storage::wal::payload::SpaceSubjectErasePayload,
     ) -> Result<(), brain_storage::recovery::MetadataSinkError> {
+        let address = record.identity().namespace();
+        if self.held(address) {
+            return Err(brain_storage::recovery::MetadataSinkError::Held(address));
+        }
         self.space
             .as_ref()
             .ok_or_else(|| {
@@ -4131,6 +4213,15 @@ impl RecoverySinks for ShardRecoverySinks {
         if !self.registered(namespace)? {
             return Err(SinkRouteError::UnknownNamespace(namespace.raw()));
         }
+        let paths = self.stores.namespace_paths(namespace).map_err(|error| {
+            SinkRouteError::StoreUnavailable {
+                namespace: namespace.raw(),
+                reason: error.to_string(),
+            }
+        })?;
+        if self.held(paths.uuid()) {
+            return Err(SinkRouteError::Held(paths.uuid()));
+        }
         let store =
             self.stores
                 .get(namespace)
@@ -4138,12 +4229,6 @@ impl RecoverySinks for ShardRecoverySinks {
                     namespace: namespace.raw(),
                     reason: error.to_string(),
                 })?;
-        let paths = self.stores.namespace_paths(namespace).map_err(|error| {
-            SinkRouteError::StoreUnavailable {
-                namespace: namespace.raw(),
-                reason: error.to_string(),
-            }
-        })?;
         Ok(Arc::new(NamespaceRecoverySink { store, paths }))
     }
 
@@ -4680,6 +4765,7 @@ fn spawn_shard_with_bounds(
         shard_uuid,
         &stores,
         cfg.generation_custody.clone(),
+        &Arc::new(quarantine::Quarantine::empty()),
         std::num::NonZeroUsize::new(
             brain_core::bounds::space_registry_bounds(
                 brain_core::bounds::active(),
