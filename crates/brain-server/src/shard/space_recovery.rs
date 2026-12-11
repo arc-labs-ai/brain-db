@@ -95,8 +95,8 @@ use tracing::{debug, info, warn};
 use super::keys::KeystoreKeySources;
 use super::space_operations::{
     edit_of_record, edit_record_header, usage_batch_of_record, CustodyCache, CustodyError,
-    EditRecordError, EditRecordHeader, ErasedGeneration, NamespaceCustody, PayloadKeys, SlotKey,
-    SubjectEraseError, SubjectErasure,
+    CustodyOpenError, EditRecordError, EditRecordHeader, ErasedGeneration, NamespaceCustody,
+    PayloadKeys, SlotKey, SubjectEraseError, SubjectErasure,
 };
 use super::space_retire::GenerationRetirement;
 use super::{ShardError, ShardRecoverySinks};
@@ -699,7 +699,7 @@ impl SpaceRecovery {
         {
             return Err(scope("namespace control is not an existing file"));
         }
-        let custody = self.custody.existing(&paths).map_err(unavailable)?;
+        let custody = self.custody.existing(&paths).map_err(custody_unavailable)?;
         let root = custody
             .write(|keystore, ring| {
                 GenerationRootKeys::new(identity, keystore, ring)?.lookup_existing()
@@ -1908,6 +1908,12 @@ fn unavailable(error: impl std::fmt::Display) -> MetadataSinkError {
     MetadataSinkError::Transient(error.to_string())
 }
 
+/// A namespace whose existing custody does not open refuses the record under
+/// that cause, naming the keystore or replica path that refused.
+fn custody_unavailable(error: CustodyOpenError) -> MetadataSinkError {
+    MetadataSinkError::CustodyUnavailable(error.to_string())
+}
+
 #[cfg(test)]
 pub use tests::with_retired_replay_proof;
 
@@ -2592,6 +2598,40 @@ mod tests {
             .unwrap(),
             Some([0.25; brain_core::VECTOR_DIM]),
         );
+    }
+
+    /// A namespace whose destruction-log replica is gone refuses the boot at
+    /// the first record replayed into it, as custody naming the replica path,
+    /// on every attempt, and nothing is applied.
+    #[test]
+    fn startup_recovery_names_a_missing_custody_replica() {
+        let fixture = Fixture::new();
+        let payload = fixture.payload(3, "written before the replica was lost");
+        fixture.write_wal(vec![payload.wal_record()]);
+        let replica = fixture
+            .root
+            .path()
+            .join("replica")
+            .join(fixture.paths.uuid().to_string());
+        std::fs::remove_dir_all(&replica).unwrap();
+        for _ in 0..2 {
+            match spawn_shard(
+                0,
+                fixture.spawn_config(crate::shard::tests::stub_dispatcher()),
+            ) {
+                Err(ShardError::Recovery(RecoveryError::SinkError {
+                    lsn: 1,
+                    source: MetadataSinkError::CustodyUnavailable(reason),
+                })) => {
+                    assert!(reason.contains("keystore.replica_unavailable"), "{reason}");
+                    assert!(reason.contains(&replica.display().to_string()), "{reason}");
+                }
+                Err(error) => panic!("unexpected startup refusal: {error}"),
+                Ok(_) => panic!("startup replayed without the namespace's custody replica"),
+            }
+            let shared = MetadataDb::open(fixture.layout.metadata_db()).unwrap();
+            assert_eq!(MetadataSink::durable_lsn(&shared), 0);
+        }
     }
 
     struct ReadEmbedder;

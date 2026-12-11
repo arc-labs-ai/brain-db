@@ -75,7 +75,7 @@ pub use adapters::SpaceDerivationAdapter;
 pub use admin::{SpaceRequeueOutcome, SpaceRequeueReport};
 pub use backlog::SpaceDerivationBacklog;
 pub use consolidation::{ConsolidatedSummary, ConsolidationCommit};
-pub use custody::{CustodyCache, CustodyError, NamespaceCustody};
+pub use custody::{CustodyCache, CustodyError, CustodyOpenError, NamespaceCustody};
 #[cfg(test)]
 pub use edit::edit_record;
 pub use edit::{edit_of_record, edit_record_header, EditRecordError, EditRecordHeader};

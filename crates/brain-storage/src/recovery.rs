@@ -330,6 +330,12 @@ pub enum MetadataSinkError {
     /// under the same scope cannot make it belong, so replay stops.
     #[error("scope mismatch: {0}")]
     ScopeMismatch(String),
+    /// The record's namespace keeps its keys in a keystore that will not open,
+    /// such as one whose destruction-log replica is missing. This is not damaged
+    /// storage and not transient: nothing in that namespace replays until an
+    /// operator restores its custody, so replay stops and names the cause.
+    #[error("custody unavailable: {0}")]
+    CustodyUnavailable(String),
 }
 
 /// In-process test sink — records every `(lsn, payload)` pair, deduping

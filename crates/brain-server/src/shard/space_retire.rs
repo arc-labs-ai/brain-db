@@ -346,7 +346,7 @@ impl<'a> GenerationRetirement<'a> {
             .lookup(namespace)
             .ok_or(RetireCause::UnknownNamespace(namespace.raw()))?;
         let files = SpaceGenerationPaths::new(catalog.shard_root(), &paths, identity)?;
-        let custody = self.custody.existing(&paths)?;
+        let custody = self.custody.existing(&paths).map_err(OpError::from)?;
         Ok(RetireTarget {
             identity,
             namespace,

@@ -22,7 +22,7 @@ use brain_storage::{NamespacePaths, NamespaceUuid, SpaceIdentity};
 use parking_lot::{Mutex, RwLock};
 
 use super::unavailable;
-use crate::shard::keys::{KeystoreKeySources, NamespaceGenerationCustody};
+use crate::shard::keys::{KeystoreKeySources, NamespaceGenerationCustody, NamespaceKeystoreError};
 
 type Keystore = GenerationKeystore<Arc<FileReplica>>;
 
@@ -72,6 +72,24 @@ pub enum CustodyError {
     /// The write was refused and custody is unchanged.
     #[error(transparent)]
     Key(GenerationKeyError),
+}
+
+/// Why a namespace's existing custody did not open.
+#[derive(Debug, thiserror::Error)]
+pub enum CustodyOpenError {
+    /// This deployment holds no key material.
+    #[error("generation custody is unavailable")]
+    NoKeyMaterial,
+    /// The namespace's keystore, or its destruction-log replica, refused to
+    /// open. The cause names the path and the refusal.
+    #[error(transparent)]
+    Keystore(#[from] NamespaceKeystoreError),
+}
+
+impl From<CustodyOpenError> for OpError {
+    fn from(error: CustodyOpenError) -> Self {
+        unavailable(error)
+    }
 }
 
 /// A shared handle onto one namespace's keystore and deployment ring.
@@ -198,11 +216,9 @@ impl CustodyCache {
 
     /// The namespace's existing custody. Refused when the namespace has no
     /// persisted keystore. Blocking pool only.
-    pub fn existing(&self, paths: &NamespacePaths) -> Result<NamespaceCustody, OpError> {
+    pub fn existing(&self, paths: &NamespacePaths) -> Result<NamespaceCustody, CustodyOpenError> {
         self.resolve(paths, |sources| {
-            sources
-                .open_generation_custody_existing(paths)
-                .map_err(unavailable)
+            Ok(sources.open_generation_custody_existing(paths)?)
         })
     }
 
@@ -263,15 +279,15 @@ impl CustodyCache {
         self.opens.load(Ordering::Relaxed)
     }
 
-    fn resolve(
+    fn resolve<E: From<CustodyOpenError>>(
         &self,
         paths: &NamespacePaths,
-        open: impl FnOnce(&KeystoreKeySources) -> Result<NamespaceGenerationCustody, OpError>,
-    ) -> Result<NamespaceCustody, OpError> {
+        open: impl FnOnce(&KeystoreKeySources) -> Result<NamespaceGenerationCustody, E>,
+    ) -> Result<NamespaceCustody, E> {
         let sources = self
             .sources
             .as_deref()
-            .ok_or_else(|| unavailable("generation custody is unavailable"))?;
+            .ok_or(CustodyOpenError::NoKeyMaterial)?;
         let cell = Arc::clone(self.cells.lock().entry(paths.uuid()).or_default());
         let mut slot = cell.custody.lock();
         if let Some(custody) = slot.as_ref() {

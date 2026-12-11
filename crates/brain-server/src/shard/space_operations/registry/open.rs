@@ -149,7 +149,7 @@ pub fn open_slot(
         .ok_or_else(|| unavailable("generation custody is unavailable"))?
         .signer()
         .map_err(unavailable)?;
-    let custody = custody.existing(&paths)?;
+    let custody = custody.existing(&paths).map_err(OpError::from)?;
     #[cfg(feature = "wal-crash-test-hooks")]
     fixtures::retire_marked_root(source, &custody, &signer, key)?;
     let control = source.stores.get(namespace).map_err(OpError::from)?;
