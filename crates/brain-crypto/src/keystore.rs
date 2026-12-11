@@ -52,6 +52,11 @@
 //! - A keystore that has applied a destruction the log does not carry has
 //!   diverged and does not open either. Removing a record from the replica
 //!   therefore takes the keystore offline rather than restoring a key.
+//! - Only [`reanchor_destruction_log`] recovers a lost replica. It publishes a
+//!   new log whose first record is a signed operator attestation of the
+//!   keystore's head. That record exposes the loss of all preceding positions.
+//!   The next open applies the attestation. A keystore older than the attested
+//!   head is refused as diverged.
 //!
 //! # Erasure order
 //!
@@ -119,7 +124,7 @@ use crate::destruction_log::{
 use crate::generation::{GenerationBindingId, GenerationKeyNames, GenerationProbe};
 use crate::sealed::{Binding, CryptoError, KeyRing, SealedSecret};
 use crate::space_key::{wrapping_ring, NameTagMacKey, ReindexRefused, SpaceKey, TagReindex};
-use crate::write_once::{ReplicaError, WriteOnceReplica};
+use crate::write_once::{FileReplica, ReplicaError, WriteOnceReplica};
 
 mod persistence;
 pub use persistence::KeyPersistenceError;
@@ -254,6 +259,19 @@ impl KeyId {
         Self::derive(
             b"brain/keystore/row-key-wrapping/v1\0",
             &[namespace, space, subject, row],
+        )
+    }
+
+    /// The signed re-anchor record's id names the operator-attested head.
+    /// The record destroys no key.
+    #[must_use]
+    pub fn reanchor_attestation(head_seq: u64, head_hash: &ChainHash) -> Self {
+        Self::derive(
+            b"brain/destruction-log/reanchor-attestation/v1\0",
+            &[
+                &head_seq.to_string(),
+                &crate::destruction_log::hex(head_hash),
+            ],
         )
     }
 
@@ -466,9 +484,31 @@ pub struct Replayed {
     pub keys_destroyed: usize,
 }
 
+/// The attestation and pending destructions published to a re-anchored log.
+#[derive(Debug)]
+pub struct Reanchored {
+    /// Position the operator attested.
+    pub attested_head: u64,
+    /// Hash at the attested position.
+    pub attested_hash: ChainHash,
+    /// Pending destructions carried into the new log.
+    pub pending_carried: usize,
+    /// The signed attestation that starts the new log.
+    pub record: SignedRecord,
+}
+
 /// What can go wrong opening or using a keystore.
 #[derive(Debug, thiserror::Error)]
 pub enum KeystoreError {
+    /// The attested position differs from the keystore's applied position.
+    /// The re-anchor is refused before any writes.
+    #[error("the operator attested head {attested}, but the keystore has applied through {applied_through}")]
+    AttestationMismatch { attested: u64, applied_through: u64 },
+
+    /// The replica path already exists. The re-anchor is refused before any writes.
+    #[error("a destruction-log replica already exists at {path}; a re-anchor never replaces one")]
+    ReplicaPresent { path: PathBuf },
+
     #[error("existing generation custody state is missing")]
     GenerationStateMissing,
     #[error("fresh generation custody already has state")]
@@ -1036,7 +1076,9 @@ impl<R: WriteOnceReplica> Keystore<R> {
             return Err(KeystoreError::GenerationStateChanged);
         }
         let records = self.replica.read_from(1)?;
-        verify_chain(&records, 1, GENESIS, &self.verifier)?;
+        let (first_seq, prev) =
+            log_anchor(&records).map_or((1, GENESIS), |a| (a.record.seq, a.record.prev));
+        verify_chain(&records, first_seq, prev, &self.verifier)?;
         if records.last().map_or(0, |record| record.record.seq) != self.replica.head_seq()?
             || records.last().map_or(0, |record| record.record.seq) != self.state.applied_through
             || records.last().map_or(GENESIS, |record| record.hash()) != self.state.applied_head
@@ -1876,6 +1918,152 @@ pub fn replay_destructions(
     })
 }
 
+/// Publish a new log at an operator-attested keystore head, carrying any
+/// pending destructions. The next open applies the published records.
+/// The operation reads the keystore file once and never writes it.
+/// The signature records the operator's attestation without proving the head
+/// was the latest position in the lost log.
+///
+/// # Errors
+/// [`KeystoreError::ReplicaPresent`] when the replica path already exists at
+/// the initial check. [`KeystoreError::ReplicaUnavailable`] when the path
+/// cannot be inspected or the log cannot be published, including
+/// [`ReplicaError::WouldOverwrite`] if the path appears before publication.
+/// [`KeystoreError::State`] or [`KeystoreError::StateMalformed`] when the
+/// keystore cannot be read or decoded. [`KeystoreError::AttestationMismatch`]
+/// when `attest_head` differs from the keystore's applied position.
+/// [`KeystoreError::Chain`] when a pending destruction or the signed
+/// attestation fails verification.
+pub fn reanchor_destruction_log(
+    keystore: &Path,
+    replica_dir: &Path,
+    signer: &LogSigner,
+    verifier: &LogVerifier,
+    attest_head: u64,
+    now_unix_ms: u64,
+) -> Result<Reanchored, KeystoreError> {
+    match fs::symlink_metadata(replica_dir) {
+        Ok(_) => {
+            return Err(KeystoreError::ReplicaPresent {
+                path: replica_dir.to_path_buf(),
+            })
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(ReplicaError::Unavailable {
+                detail: format!("{}: {error}", replica_dir.display()),
+            }
+            .into());
+        }
+    }
+    let (state, _) = load_detected(keystore)?;
+    if attest_head != state.applied_through {
+        return Err(KeystoreError::AttestationMismatch {
+            attested: attest_head,
+            applied_through: state.applied_through,
+        });
+    }
+
+    let pending: Vec<_> = state.pending.values().copied().collect();
+    let first_seq = state.applied_through + 1;
+    let attested_hash = state.applied_head;
+    if !pending.is_empty() {
+        verify_chain(&pending, first_seq, attested_hash, verifier)?;
+    }
+
+    let record = signer.sign(&DestructionRecord {
+        seq: first_seq,
+        prev: attested_hash,
+        key_id: KeyId::reanchor_attestation(attest_head, &attested_hash),
+        recorded_at_unix_ms: now_unix_ms,
+    });
+    verifier.verify(&record)?;
+
+    let mut records = Vec::with_capacity(1 + pending.len());
+    records.push(record);
+    let mut prev = record.hash();
+    for original in &pending {
+        let carried = signer.sign(&DestructionRecord {
+            seq: original.record.seq + 1,
+            prev,
+            key_id: original.record.key_id,
+            recorded_at_unix_ms: original.record.recorded_at_unix_ms,
+        });
+        prev = carried.hash();
+        records.push(carried);
+    }
+    FileReplica::publish_log(replica_dir, &records)?;
+    Ok(Reanchored {
+        attested_head: attest_head,
+        attested_hash,
+        pending_carried: pending.len(),
+        record,
+    })
+}
+
+fn log_anchor(records: &[SignedRecord]) -> Option<SignedRecord> {
+    let first = *records.first()?;
+    let head_seq = first.record.seq.checked_sub(1)?;
+    (first.record.key_id == KeyId::reanchor_attestation(head_seq, &first.record.prev))
+        .then_some(first)
+}
+
+fn apply_attestation(state: &mut State, signed: &SignedRecord) {
+    state.applied_through = signed.record.seq;
+    state.applied_head = signed.hash();
+}
+
+fn apply_anchor(
+    path: &Path,
+    state: &mut State,
+    records: &[SignedRecord],
+    verifier: &LogVerifier,
+    format: CustodyFormat,
+) -> Result<usize, KeystoreError> {
+    let anchor = &records[0];
+    let first_seq = anchor.record.seq;
+    if state.applied_head != anchor.record.prev {
+        return Err(KeystoreError::Diverged {
+            seq: first_seq,
+            detail: "the re-anchor attestation names a head this keystore is not at",
+        });
+    }
+
+    let pending: Vec<_> = state.pending.values().copied().collect();
+    if let Some(first) = pending.first() {
+        if first.record.seq != first_seq {
+            return Err(KeystoreError::Diverged {
+                seq: first.record.seq,
+                detail: "a pending destruction does not continue this keystore's chain",
+            });
+        }
+        verify_chain(&pending, first_seq, state.applied_head, verifier)?;
+        for (index, original) in pending.iter().enumerate() {
+            let carried = records.get(1 + index).is_some_and(|record| {
+                record.record.seq == original.record.seq + 1
+                    && record.record.key_id == original.record.key_id
+            });
+            if !carried {
+                return Err(KeystoreError::Diverged {
+                    seq: original.record.seq,
+                    detail: "a pending destruction is not carried after the re-anchor attestation",
+                });
+            }
+        }
+    }
+
+    apply_attestation(state, anchor);
+    let mut destroyed = 0;
+    for record in &records[1..1 + pending.len()] {
+        if apply(state, record) {
+            destroyed += 1;
+        }
+    }
+    state.pending.clear();
+    save_format(path, state, format)?;
+    Ok(destroyed)
+}
+
 /// Bring `state` and the anchored log into agreement, returning how many live
 /// wrapped keys were destroyed in doing so.
 fn reconcile(
@@ -1887,10 +2075,24 @@ fn reconcile(
     format: CustodyFormat,
 ) -> Result<usize, KeystoreError> {
     let mut records = replica.read_from(1)?;
-    // From genesis: a record rewritten anywhere in the chain is what this
-    // detects, and verifying from a later checkpoint would inherit only that
-    // checkpoint's assurance.
-    verify_chain(&records, 1, GENESIS, verifier)?;
+    let anchor = log_anchor(&records);
+    let (first_seq, prev) = anchor.map_or((1, GENESIS), |a| (a.record.seq, a.record.prev));
+    // Verify from genesis or from a re-anchor attestation. Only the first
+    // record can re-base the chain, and its engine signature must verify.
+    verify_chain(&records, first_seq, prev, verifier)?;
+
+    let mut destroyed = 0;
+    if anchor.is_some() {
+        if state.applied_through < first_seq - 1 {
+            return Err(KeystoreError::Diverged {
+                seq: first_seq,
+                detail: "this keystore is older than the re-anchor attestation; a restored keystore is refused",
+            });
+        }
+        if state.applied_through == first_seq - 1 {
+            destroyed = apply_anchor(path, state, &records, verifier, format)?;
+        }
+    }
 
     if state.applied_through > 0 {
         let applied = records
@@ -1907,8 +2109,6 @@ fn reconcile(
             });
         }
     }
-
-    let mut destroyed = 0usize;
 
     if !state.pending.is_empty() {
         let pend: Vec<SignedRecord> = state.pending.values().copied().collect();
@@ -2111,18 +2311,39 @@ fn load_format(path: &Path, format: CustodyFormat) -> Result<State, KeystoreErro
         path: path.to_path_buf(),
         source,
     })?;
-    let persisted = rkyv::from_bytes::<Persisted, rkyv::rancor::Error>(&bytes).map_err(|e| {
+    decode_state(path, &bytes, Some(format)).map(|(state, _)| state)
+}
+
+fn load_detected(path: &Path) -> Result<(State, CustodyFormat), KeystoreError> {
+    let bytes = fs::read(path).map_err(|source| KeystoreError::State {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    decode_state(path, &bytes, None)
+}
+
+fn decode_state(
+    path: &Path,
+    bytes: &[u8],
+    expected: Option<CustodyFormat>,
+) -> Result<(State, CustodyFormat), KeystoreError> {
+    let persisted = rkyv::from_bytes::<Persisted, rkyv::rancor::Error>(bytes).map_err(|e| {
         KeystoreError::StateMalformed {
             path: path.to_path_buf(),
             reason: e.to_string(),
         }
     })?;
-    if persisted.format != format.version() {
-        return Err(KeystoreError::StateMalformed {
+    let format = match persisted.format {
+        STATE_FORMAT => Some(CustodyFormat::Current),
+        GENERATION_STATE_FORMAT => Some(CustodyFormat::Generation),
+        _ => None,
+    };
+    let format = format
+        .filter(|format| expected.is_none_or(|expected| expected == *format))
+        .ok_or_else(|| KeystoreError::StateMalformed {
             path: path.to_path_buf(),
             reason: format!("format {} is not readable by this build", persisted.format),
-        });
-    }
+        })?;
 
     let mut state = State {
         applied_through: persisted.applied_through,
@@ -2168,7 +2389,7 @@ fn load_format(path: &Path, format: CustodyFormat) -> Result<State, KeystoreErro
             })?;
         state.pending.insert(signed.record.seq, signed);
     }
-    Ok(state)
+    Ok((state, format))
 }
 
 #[cfg(test)]

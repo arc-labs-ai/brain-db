@@ -44,6 +44,11 @@ pub struct Confirmation {
 /// What can go wrong talking to the replica.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ReplicaError {
+    /// The replica directory does not exist when opened with
+    /// [`FileReplica::open_existing`].
+    #[error("the destruction log's write-once replica is missing at {path}")]
+    Missing { path: PathBuf },
+
     /// The replica could not be reached or could not be written. An erasure is
     /// refused and a cold keystore open is refused; spaces already open keep
     /// serving.
@@ -56,8 +61,9 @@ pub enum ReplicaError {
     #[error("destruction record {seq} already exists with different content")]
     WouldOverwrite { seq: u64 },
 
-    /// The append skips a position. The log is contiguous from 1, and a hole
-    /// would be indistinguishable from a removed record.
+    /// The append skips a position. The log is contiguous from its first
+    /// position (1 or the re-anchor attestation's position). A hole would be
+    /// indistinguishable from a removed record.
     #[error("destruction log append is out of order: expected seq {expected}, got {seq}")]
     OutOfOrder { expected: u64, seq: u64 },
 
@@ -75,7 +81,7 @@ pub enum ReplicaError {
 ///
 /// Implementations owe three things: a confirmed append is durable, an
 /// occupied position is never replaced by different content, and the records
-/// read back are contiguous from 1.
+/// read back are contiguous from the first published position.
 pub trait WriteOnceReplica {
     /// Append `record`, or confirm it if the identical record is already at
     /// its position.
@@ -256,18 +262,105 @@ impl FileReplica {
     /// The caller retains custody of the directory for this owner's lifetime.
     ///
     /// # Errors
-    /// [`ReplicaError::Unavailable`] when the path is absent, is not a
-    /// directory, or cannot be read.
+    /// [`ReplicaError::Missing`] when the directory is absent.
+    /// [`ReplicaError::Unavailable`] when the path is not a directory or
+    /// cannot be read.
     pub fn open_existing(dir: impl Into<PathBuf>) -> Result<Self, ReplicaError> {
         let dir = dir.into();
-        let metadata = fs::symlink_metadata(&dir).map_err(|error| unavailable(&dir, &error))?;
+        let open_error = |error: std::io::Error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                ReplicaError::Missing { path: dir.clone() }
+            } else {
+                unavailable(&dir, &error)
+            }
+        };
+        let metadata = fs::symlink_metadata(&dir).map_err(open_error)?;
         if !metadata.is_dir() {
             return Err(unavailable(
                 &dir,
                 &std::io::Error::other("replica path is not a directory"),
             ));
         }
-        fs::read_dir(&dir).map_err(|error| unavailable(&dir, &error))?;
+        fs::read_dir(&dir).map_err(open_error)?;
+        Ok(Self { dir })
+    }
+
+    /// Publish a complete re-anchored log at an absent replica path.
+    /// The caller serializes publication for the replica.
+    ///
+    /// # Errors
+    /// [`ReplicaError::Unavailable`] for an invalid record run or an I/O
+    /// failure. [`ReplicaError::WouldOverwrite`] if the replica path exists.
+    pub fn publish_log(
+        dir: impl Into<PathBuf>,
+        records: &[SignedRecord],
+    ) -> Result<Self, ReplicaError> {
+        let dir = dir.into();
+        let Some(first) = records.first() else {
+            return Err(unavailable(
+                &dir,
+                &std::io::Error::other("a published log must contain a record"),
+            ));
+        };
+        let seq = first.record.seq;
+        if records
+            .windows(2)
+            .any(|pair| pair[0].record.seq.checked_add(1) != Some(pair[1].record.seq))
+        {
+            return Err(unavailable(
+                &dir,
+                &std::io::Error::other("a published log must be contiguous"),
+            ));
+        }
+
+        let Some(name) = dir.file_name() else {
+            return Err(unavailable(
+                &dir,
+                &std::io::Error::other("replica path has no directory name"),
+            ));
+        };
+        let mut staging_name = name.to_os_string();
+        staging_name.push(".reanchor-staging");
+        let staging = Self {
+            dir: dir.with_file_name(staging_name),
+        };
+        match fs::remove_dir_all(&staging.dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(unavailable(&staging.dir, &error)),
+        }
+        fs::create_dir(&staging.dir).map_err(|e| unavailable(&staging.dir, &e))?;
+
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o400);
+        }
+        for record in records {
+            let path = staging.record_path(record.record.seq);
+            let mut file = opts.open(&path).map_err(|e| unavailable(&path, &e))?;
+            file.write_all(&record.to_bytes())
+                .map_err(|e| unavailable(&path, &e))?;
+            file.sync_all().map_err(|e| unavailable(&path, &e))?;
+        }
+        fs::File::open(&staging.dir)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|e| unavailable(&staging.dir, &e))?;
+        match fs::symlink_metadata(&dir) {
+            Ok(_) => return Err(ReplicaError::WouldOverwrite { seq }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(unavailable(&dir, &error)),
+        }
+        fs::rename(&staging.dir, &dir).map_err(|e| unavailable(&dir, &e))?;
+        let parent = dir
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|e| unavailable(parent, &e))?;
         Ok(Self { dir })
     }
 
@@ -346,15 +439,25 @@ impl WriteOnceReplica for FileReplica {
     }
 
     fn read_from(&self, first_seq: u64) -> Result<Vec<SignedRecord>, ReplicaError> {
-        let head = self.head_seq()?;
-        let mut out = Vec::new();
-        for seq in first_seq.max(1)..=head {
-            let path = self.record_path(seq);
-            // A gap reads as nothing, and the chain check reports the missing
-            // position rather than silently skipping it.
-            let Ok(bytes) = fs::read(&path) else {
-                continue;
-            };
+        let mut entries = Vec::new();
+        let first_seq = first_seq.max(1);
+        // Only `<seq>.rec` entries present on disk are returned, leaving gaps for the chain check to report.
+        for entry in fs::read_dir(&self.dir).map_err(|e| unavailable(&self.dir, &e))? {
+            let entry = entry.map_err(|e| unavailable(&self.dir, &e))?;
+            let name = entry.file_name();
+            if let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".rec")) {
+                if let Ok(seq) = stem.parse::<u64>() {
+                    if seq >= first_seq {
+                        entries.push((seq, entry.path()));
+                    }
+                }
+            }
+        }
+        entries.sort_unstable();
+
+        let mut out = Vec::with_capacity(entries.len());
+        for (seq, path) in entries {
+            let bytes = fs::read(&path).map_err(|e| unavailable(&path, &e))?;
             out.push(
                 SignedRecord::from_bytes(&bytes, seq)
                     .map_err(|source| ReplicaError::Malformed { seq, source })?,
