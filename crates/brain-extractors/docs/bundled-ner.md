@@ -1,10 +1,10 @@
 # Bundled GLiNER2.5 Multi
 
-The built-in `brain:gliner` extractor uses `fastino/gliner2.5-multi-v1` at
+The built-in `brain:classifier` extractor uses `fastino/gliner2.5-multi-v1` at
 revision `7b005274e82da37dcf1f5fd9d6a2ef413c6a004c`. The image installs it at
-`/opt/brain/models/gliner2.5-multi-v1`. Brain validates the bundle during
-startup and refuses readiness if it cannot load. The default acceptance
-threshold is 0.75. [Pinned Fastino checkpoint](https://huggingface.co/fastino/gliner2.5-multi-v1/tree/7b005274e82da37dcf1f5fd9d6a2ef413c6a004c)
+`/opt/brain/models/gliner2.5-multi-v1`. The extraction worker verifies the
+model files on the first batch. The acceptance threshold is 0.75.
+[Pinned Fastino checkpoint](https://huggingface.co/fastino/gliner2.5-multi-v1/tree/7b005274e82da37dcf1f5fd9d6a2ef413c6a004c)
 
 ## Install or verify the model
 
@@ -15,16 +15,14 @@ Run from the Brain DB repository root.
 ./.devcontainer/bootstrap-model.sh --only ner --verify
 ```
 
-The installer verifies SHA-256 for the downloaded assets. It packs the encoder
+For in-process model tests, the installer verifies SHA-256 for the downloaded assets. It packs the encoder
 weights as F16, preserves the F32 task heads and verifies the packed output
-hash before publishing. Packing uses the Python standard library. The
-classifier runs natively in the server process.
+hash before publishing. Packing uses the Python standard library.
 
 The default directory is `$XDG_DATA_HOME/brain/models/gliner2.5-multi-v1`,
 using `$HOME/.local/share` when `XDG_DATA_HOME` is unset. Set
-`BRAIN_NER_MODEL_PATH` to choose another installation directory. To use that
-directory at runtime, set `[extractors.classifier] model_path` or
-`BRAIN__EXTRACTORS__CLASSIFIER__MODEL_PATH`.
+`BRAIN_NER_MODEL_PATH` to choose another installation directory. The worker in the container
+uses the image bundle under `/opt/brain/models/<model>`.
 
 ```text
 gliner2.5-multi-v1/
@@ -38,8 +36,7 @@ gliner2.5-multi-v1/
 
 The packed `model.safetensors` is 594,387,300 bytes. The native loader requires
 the weights, both model config files and `tokenizer.json`. The installer
-retains the official `tokenizer_config.json` alongside them. The startup
-fingerprint is derived with BLAKE3 from the four files consumed by the
+retains the official `tokenizer_config.json` alongside them. The local model fingerprint is derived with BLAKE3 from the four files consumed by the
 classifier and logged with the loaded bundle path.
 
 ## Smoke test

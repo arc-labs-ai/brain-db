@@ -210,7 +210,7 @@ evidence.
 > to. The repo uses both; they are unrelated, and only context separates them.
 
 Entities, statements and relations are derived from memories by a three-tier
-extractor pipeline — pattern, then a GLiNER classifier, then an LLM, in that
+extractor pipeline — pattern, then a classifier, then an LLM, in that
 order, so the LLM tier sees the cheap tiers' output. A candidate persists only
 if its type is declared in an active schema; the seeded `brain:` system schema
 is always one of them, so extraction runs on every deployment with no mode to
@@ -575,7 +575,7 @@ crates/
 ├── brain-embed/        Embedding surface: dispatcher trait, cue cache, fingerprint
 ├── brain-rerank/       Cross-encoder reranker          (ships disabled, no weights)
 ├── brain-planner/      Plan tree + cost model + executor + RRF fusion
-├── brain-extractors/   Pattern → GLiNER classifier → LLM, and the resolver gauntlet
+├── brain-extractors/   Pattern → classifier → LLM, and the resolver gauntlet
 ├── brain-plugins/      Plugin surface                  (nothing depends on it yet)
 ├── brain-llm/          Provider clients, credential resolver, router, pricing, egress
 ├── brain-ops/          Every data-plane verb's handler; the one write model

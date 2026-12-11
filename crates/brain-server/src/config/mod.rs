@@ -835,12 +835,12 @@ fn default_llm_max_tokens() -> u32 {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExtractionConfig {
-    pub classifier: ClassifierWorkerConfig,
+    pub worker: ExtractionWorkerConfig,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum ClassifierMode {
+pub enum ExtractionWorkerMode {
     #[default]
     Worker,
     Disabled,
@@ -848,7 +848,7 @@ pub enum ClassifierMode {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum ClassifierWeights {
+pub enum ExtractionWorkerWeights {
     #[default]
     #[serde(rename = "q8_0")]
     Q8,
@@ -858,9 +858,10 @@ pub enum ClassifierWeights {
 /// Settings for the separately managed classification process.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
-pub struct ClassifierWorkerConfig {
-    pub mode: ClassifierMode,
-    pub weights: ClassifierWeights,
+pub struct ExtractionWorkerConfig {
+    pub mode: ExtractionWorkerMode,
+    pub model: String,
+    pub weights: ExtractionWorkerWeights,
     pub idle_timeout_sec: std::num::NonZeroU64,
     pub threads: usize,
     pub batch_max: std::num::NonZeroUsize,
@@ -868,11 +869,12 @@ pub struct ClassifierWorkerConfig {
     pub memory_limit_mb: std::num::NonZeroU64,
 }
 
-impl Default for ClassifierWorkerConfig {
+impl Default for ExtractionWorkerConfig {
     fn default() -> Self {
         Self {
-            mode: ClassifierMode::Worker,
-            weights: ClassifierWeights::Q8,
+            mode: ExtractionWorkerMode::Worker,
+            model: brain_extractors::NER_MODEL_DIR_NAME.into(),
+            weights: ExtractionWorkerWeights::Q8,
             idle_timeout_sec: 300.try_into().unwrap(),
             threads: 0,
             batch_max: 16.try_into().unwrap(),

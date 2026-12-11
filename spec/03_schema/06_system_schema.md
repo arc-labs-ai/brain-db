@@ -35,13 +35,13 @@ On a fresh database:
 | Entity types | `Person` 1, `Organization` 2, `Project` 3, `Event` 4, `Place` 5, `Concept` 6 |
 | Predicates | `brain:behavior_tone` 1, `brain:behavior_style` 2, `brain:behavior_avoids` 3, `brain:behavior_prefers` 4, `brain:behavior_constraint` 5 |
 | Relation types | `brain:related_to` 1, `brain:reports_to` 2, `brain:co_authored` 3, `brain:family_of` 4 |
-| Extractors | `brain:entity_mentions` 1, `brain:gliner` 2, `brain:llm_predicate` 3 |
+| Extractors | `brain:entity_mentions` 1, `brain:classifier` 2, `brain:llm_predicate` 3 |
 
 User entity types are allocated from id 7 upward.
 
 ### 2.1 Six entity types, and why the classifier tracks them
 
-The six built-in nouns are the GLiNER classifier's label set, supplied per
+The six built-in nouns are the classifier's label set, supplied per
 inference call rather than baked into the model, so the classifier follows the
 active schema's vocabulary with no per-schema retraining. The qname is **not**
 passed through unchanged: the namespace is stripped and camel case split before
@@ -88,8 +88,8 @@ The first three take `from: Any` / `to: Any`.
 ### 2.4 Three extractors
 
 `brain:entity_mentions` is a `pattern` tier carrying one regex — an initials
-form that requires a literal `X.` before the name. `brain:gliner` is a
-`classifier` tier over `gliner-small-v2.1` with `feature_extraction: builtin`,
+form that requires a literal `X.` before the name. `brain:classifier` is a
+`classifier` tier using the extraction model with `feature_extraction: builtin`,
 a 0.5 acceptance floor and `trigger: on encode`. `brain:llm_predicate` is an
 `llm` tier with a structured-output JSON schema and a 0.7 confidence threshold,
 whose prompt is templated with the declared entity types, the candidate

@@ -30,7 +30,7 @@ pub type ClassifiedOutcomeFuture =
 /// Runs [`ClassifierModel::predict_batch`] somewhere other than the calling
 /// thread.
 ///
-/// GLiNER inference is an uninterruptible CPU forward pass with no await
+/// Local classifier inference is an uninterruptible CPU forward pass with no await
 /// point in it: 3.82 s per micro-batch, 97% of one extraction cycle. The
 /// tier is driven from a worker that shares its shard's reactor thread with
 /// every request served by that shard, so running the pass on the calling

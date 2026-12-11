@@ -95,7 +95,7 @@ pub fn materialize_pattern_extractor(
 
 /// Materialise a classifier extractor from a persisted row.
 ///
-/// `model` carries the loaded GLiNER weights; `entity_type_qnames`
+/// `model` carries the loaded model weights; `entity_type_qnames`
 /// is the per-call label set passed to
 /// [`crate::classifier::ClassifierModel::predict`]. Missing either
 /// produces a degraded extractor whose dispatches skip with an
@@ -693,7 +693,7 @@ mod tests {
     /// Diagnostic: the seeded system-schema `entity_mentions` pattern
     /// extractor, materialised verbatim from the DB blob, must emit an
     /// EntityMention for a surface its patterns cover. This isolates the
-    /// pattern tier from GLiNER — if this passes, an `entities=0` ENCODE is
+    /// pattern tier from the classifier — if this passes, an `entities=0` ENCODE is
     /// a write-stage or label-snapshot problem, not a pattern-tier one.
     ///
     /// The surface is an initials form, because that is what the seed

@@ -150,7 +150,7 @@ pub struct ExtractorKnobs {
     /// memory (e.g., re-extraction backfill).
     pub skip_already_extracted: bool,
     /// Number of memories the pipeline batches into one classifier
-    /// forward pass. Single-input GLiNER inference is ~4s on CPU
+    /// forward pass. Single-input model inference is ~4s on CPU
     /// (DeBERTa-v3-small + BiLSTM + span head); a batched backbone
     /// pass over 8 rows completes in ~1-2x the single-input cost
     /// because the GEMMs saturate the CPU's vector units. Tunable via
@@ -2673,7 +2673,7 @@ fn clear_apply_failure(state: &mut HashMap<MemoryId, ApplyFailureState>, memory_
 /// per memory regardless of outcome.
 ///
 /// The classifier tier sees ALL non-skipped memories in one
-/// `run_batch` call (amortising the GLiNER forward pass). Pattern +
+/// `run_batch` call (amortising the model forward pass). Pattern +
 /// LLM tiers run per-memory because pattern is fast and LLM cost is
 /// accounted per memory.
 /// Row-derived facts about one queued memory, read once per micro-batch.
@@ -3076,7 +3076,7 @@ async fn drain_batch_in_store(
     // whoever happens to share the batch. The pipeline runs once per
     // namespace group so every LLM/classifier call carries only its own
     // tenant's vocabulary, and the same per-namespace label set feeds the
-    // classifier (GLiNER) tier, so a `SCHEMA_UPLOAD` that adds entity types
+    // classifier tier, so a `SCHEMA_UPLOAD` that adds entity types
     // reaches it on the next batch without a shard restart.
     let (entity_vocab, declared_kinds): (
         HashMap<String, NamespaceEntityVocab>,
@@ -8128,34 +8128,40 @@ mod object_normalize_tests {
         const CLASSIFIER: u8 = 1;
         const LLM: u8 = 2;
         let none = |_: &str| false;
-        let gliner = typed("brain:Person", 0.95); // "Playwright" as a Person
+        let classifier = typed("brain:Person", 0.95); // "Playwright" as a Person
         let llm = typed("brain:Concept", 0.7);
         let llm_schema = typed("brain:CloneEnv", 0.7);
         // A schema type from the LLM wins despite lower confidence.
         assert!(mention_is_better(
             &llm_schema,
             LLM,
-            &gliner,
+            &classifier,
             CLASSIFIER,
             &none
         ));
         assert!(!mention_is_better(
-            &gliner,
+            &classifier,
             CLASSIFIER,
             &llm_schema,
             LLM,
             &none
         ));
         // The LLM's generic Concept does not override a specific built-in type.
-        assert!(!mention_is_better(&llm, LLM, &gliner, CLASSIFIER, &none));
-        assert!(mention_is_better(&gliner, CLASSIFIER, &llm, LLM, &none));
+        assert!(!mention_is_better(
+            &llm,
+            LLM,
+            &classifier,
+            CLASSIFIER,
+            &none
+        ));
+        assert!(mention_is_better(&classifier, CLASSIFIER, &llm, LLM, &none));
         // ...but it does override the classifier's guess of a DECLARED type.
         let declared = |q: &str| q == "brain:Builder";
-        let gliner_builder = typed("brain:Builder", 0.9); // "Mirror" as a Builder
+        let classifier_builder = typed("brain:Builder", 0.9); // "Mirror" as a Builder
         assert!(mention_is_better(
             &llm,
             LLM,
-            &gliner_builder,
+            &classifier_builder,
             CLASSIFIER,
             &declared
         ));
@@ -10181,7 +10187,7 @@ mod tests {
         let model = Arc::new(BatchRecordingModel::default());
         let classifier = Arc::new(ClassifierExtractor::new(
             brain_core::ExtractorId::from(7),
-            "brain:gliner".into(),
+            "brain:classifier".into(),
             ExtractorTarget::Entity {
                 entity_type: "brain:Person".into(),
             },
@@ -10252,7 +10258,7 @@ mod tests {
         });
         let classifier = ClassifierExtractor::new(
             ExtractorId::from(7),
-            "brain:gliner".into(),
+            "brain:classifier".into(),
             ExtractorTarget::Entity {
                 entity_type: "brain:Person".into(),
             },
@@ -15096,7 +15102,7 @@ define kind audit_entry {
         let extractors: Vec<Arc<dyn Extractor>> = vec![Arc::new(RecordingLabels {
             id: TestExtractorId::from(4),
             kind: ExtractorKind::Classifier,
-            name: "brain:gliner".into(),
+            name: "brain:classifier".into(),
             seen: seen.clone(),
         })];
         let mems = vec![make_mem(30, "a")];
@@ -15183,7 +15189,7 @@ define kind audit_entry {
             Arc::new(Recording {
                 id: TestExtractorId::from(2),
                 kind: ExtractorKind::Classifier,
-                name: "brain:gliner".into(),
+                name: "brain:classifier".into(),
                 seen: cls_seen.clone(),
             }),
             Arc::new(Recording {

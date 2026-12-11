@@ -70,7 +70,7 @@ services:
       # development convenience, not separate custody: for that, bind this
       # path to storage the engine can only append to.
       - brain-destruction-log:/var/lib/brain/destruction-log
-      # The GLiNER classifier ships inside the image at /opt/brain/models and
+      # The extraction model ships inside the image at /opt/brain/models and
       # is never written at runtime, so it needs no volume. Embedding is a
       # network call to the endpoint `[embedder]` names and carries no weights
       # at all.

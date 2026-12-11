@@ -1,7 +1,7 @@
 //! Extractor lifecycle exit integration test.
 //!
 //! Exercises the extractor lifecycle end-to-end on a created space:
-//! - System schema seeds `brain.entity_mentions`, `brain.gliner`,
+//! - System schema seeds `brain.entity_mentions`, `brain.classifier`,
 //!   `brain.llm_predicate`.
 //! - ENCODE a memory whose text matches the pattern extractor's
 //!   initials regex (`A. Cooper`), the one form that tier still carries.

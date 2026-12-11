@@ -217,13 +217,10 @@ memory text + features and emit typed outputs. They are the
 
 ### 10. Surface
 
-The tier is **GLiNER zero-shot NER**, and it emits entity mentions only. Its
-modules are `config` (`ClassifierConfig`: model path, device, dtype,
-`max_seq_len`, warm-up iterations, threshold), `model` (the `ClassifierModel`
-trait, `GlinerClassifier`, `ClassifiedSpan`), `extractor`
-(`ClassifierExtractor`, the `Extractor` impl), `gliner` (BERT backbone, BiLSTM,
-span head, tokenizer, decoder) and `offload` (batched inference off the
-reactor).
+The tier runs zero-shot named-entity recognition and emits entity mentions.
+`ClassifierExtractor` calls the `ClassifierModel` port. The server implements
+that port through `ExtractionWorkerClient`. The worker's model implementation
+owns checkpoint loading, tokenization, inference, and span decoding.
 
 **Labels are passed per `predict()` call**, not loaded from a static file,
 which is what lets the tier track the active schema's entity-type vocabulary
@@ -240,10 +237,10 @@ The classifier MUST be bit-deterministic across runs of the same binary:
 
 | Source | Pinning |
 |---|---|
-| Model weights | The worker loads the selected checkpoint from the [model bundle](08_classifier_worker_ipc.md#image-artifacts). |
+| Model weights | The worker loads the selected checkpoint from the [model bundle](08_extraction_worker_ipc.md#image-artifacts). |
 | Tokeniser | Pinned — the same crate version and the `tokenizer.json` beside the weights. |
 | Math library | Pinned (candle, at the workspace version). |
-| Weight format | Q8_0 by default. F16 is selected through `[extraction.classifier] weights`. |
+| Weight format | Q8_0 by default. F16 is selected through `[extraction.worker] weights`. |
 
 Changing the model is an `extractor_version` bump, which is a component of the
 LLM cache key and is recorded on every audit row written after it — which is
@@ -254,12 +251,13 @@ what lets the stale-extraction detector find rows produced by an older version
 
 The server starts the worker on demand. The worker verifies and loads the
 model on the first batch and exits when idle. The
-[worker IPC spec](08_classifier_worker_ipc.md) defines the batch format and
+[worker IPC spec](08_extraction_worker_ipc.md) defines the batch format and
 image artifact paths.
 
 ```toml
-[extraction.classifier]
+[extraction.worker]
 mode = "worker"
+model = "gliner2.5-multi-v1"
 weights = "q8_0"
 idle_timeout_sec = 300
 threads = 0
@@ -277,14 +275,14 @@ Resolve the effective label set — the per-call
 at construction. An empty set is a skip with "no entity-type labels declared by
 the active schema": a zero-shot tagger with no labels can find nothing.
 
-Then map each qname to the label GLiNER will see (§15), run the forward pass,
+Then map each qname to the label the model will see (§15), run the forward pass,
 drop spans under the threshold, and map each surviving label back to its qname.
 
 **This tier emits `EntityMention` and nothing else.** It does not produce
 statements or relations: those come from the pattern tier's declared targets,
 the temporal extractor, and the LLM tier.
 
-Each accepted span becomes one `EntityMention`, and the label GLiNER returned
+Each accepted span becomes one `EntityMention`, and the label the model returned
 is mapped back to the schema qname it came from. The span's post-sigmoid score
 carries through to `ExtractedItem.confidence` verbatim — unlike the pattern
 tier, the classifier produces a variable per-match confidence, and the value
@@ -307,21 +305,21 @@ pipeline is on the ENCODE hot path.**
 ### 14.1 Batched inference
 
 `Extractor::run_batch` exists so the classifier can amortise one model forward
-pass across several memories. Single-input GLiNER inference is seconds on CPU,
+pass across several memories. Single-input inference is seconds on CPU,
 while a batched backbone pass over eight memories costs one to two times a
 single input's. The pattern and LLM tiers gain nothing from batching and fall
 through to the default implementation, which calls `run` per memory.
 
 Output is aligned to input order: `result[i]` is the result for `mems[i]`.
 
-### 15. The built-in classifier is GLiNER
+### 15. The built-in classifier uses zero-shot inference
 
-There is one, seeded as `brain:gliner`, and it is zero-shot: the label set is
+There is one, seeded as `brain:classifier`, and it is zero-shot: the label set is
 the active schema's entity-type qnames, passed per call. It has no fixed output
 vocabulary — no `PER` / `ORG` / `LOC` / `O` class list — and no bundled
 distilled-BERT weights compiled into the binary.
 
-The label a qname becomes is **not** the qname itself. `gliner_label` strips
+The label a qname becomes is **not** the qname itself. `classifier_label` strips
 the namespace and splits camel case, so `brain:Person` is presented as
 `Person` and a user type `acme:CloneEnv` as `Clone Env`; the returned label is
 mapped back to the qname afterwards. The split matters because a zero-shot
@@ -335,7 +333,7 @@ reverse mapping stays unambiguous.
 Spans below the threshold carried in the worker request are dropped.
 
 **There is no statement-kind head.** No classifier head emits
-`StatementKind`, no `GLiNERBackbone` type exists, and no second head shares the
+`StatementKind`, and no second head shares the
 encoder. Statement kinds come from a pattern extractor's declared `target`, the
 temporal extractor (Event), and the LLM tier.
 

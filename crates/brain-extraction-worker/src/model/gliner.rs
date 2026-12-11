@@ -27,6 +27,10 @@ const COMMON_FILES: [&str; 3] = [
     "tokenizer.json",
 ];
 
+use super::ExtractionModel;
+
+pub const NAME: &str = "gliner2.5-multi-v1";
+
 pub struct Model(BoundaryModel);
 
 impl Model {
@@ -57,8 +61,10 @@ impl Model {
         }?;
         Ok(Self(model))
     }
+}
 
-    pub fn extract(&self, request: Request, budget: &MemoryBudget) -> Result<Vec<Output>, Failure> {
+impl ExtractionModel for Model {
+    fn extract(&self, request: Request, budget: &MemoryBudget) -> Result<Vec<Output>, Failure> {
         let items = request
             .items
             .iter()
@@ -119,7 +125,9 @@ impl Model {
         }
         Ok(output.items)
     }
+}
 
+impl Model {
     fn prompt_width(&self, labels: &[&str]) -> Result<usize, Failure> {
         let mut width = 0;
         for count in 1..=labels.len() {

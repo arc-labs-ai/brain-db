@@ -1,7 +1,7 @@
 //! Where the classifier tier's forward pass actually runs.
 //!
 //! A shard answers every request routed to it on one reactor thread, and runs
-//! its extractor worker as a task on that same thread. GLiNER's forward pass
+//! its extractor worker as a task on that same thread. The classifier's forward pass
 //! is 3.82 s of uninterruptible CPU work per micro-batch with no await point
 //! inside it, so a pass that executes on the reactor thread holds every
 //! request on the shard for its full length: against a 1.80 ms median, two
@@ -35,7 +35,7 @@ use brain_protocol::schema::{
 use brain_workers::GlommioClassifierOffload;
 
 /// A classifier model that answers nothing and records the thread its batched
-/// forward pass ran on. Standing in for GLiNER is the point: what is under
+/// forward pass ran on. Standing in for the classifier is the point: what is under
 /// test is the thread, not the spans.
 #[derive(Default)]
 struct ThreadRecordingModel {

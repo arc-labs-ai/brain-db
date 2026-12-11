@@ -215,8 +215,8 @@ drain_per_cycle = 32
 # batch_size is the derivation fan-out: provider calls one micro-batch issues at
 # once. Left unset it is resolved from the shard's request lane, which is the
 # resource a wider fan-out was measured to saturate, and reported at
-# GET /v1/bounds. Set the classifier worker batch cap separately with
-# [extraction.classifier] batch_max.
+# GET /v1/bounds. Set the extraction worker batch cap separately with
+# [extraction.worker] batch_max.
 # Writer→worker queue depth. Overflow drops with a warn.
 channel_capacity = 1024
 # Skip memories that already have a pipeline audit row. Set to false
@@ -384,8 +384,9 @@ frame_ceiling = 64
 # [extractors.resolver]
 # embed_threshold = 0.78
 
-[extraction.classifier]
+[extraction.worker]
 mode = "worker"          # worker | disabled
+model = "gliner2.5-multi-v1"
 weights = "q8_0"         # q8_0 | f16
 idle_timeout_sec = 300
 threads = 0              # use the cores left after shards

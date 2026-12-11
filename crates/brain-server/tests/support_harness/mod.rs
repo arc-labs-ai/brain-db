@@ -283,7 +283,7 @@ pub async fn start(n_shards: usize) -> Server {
 /// inspect on-disk state after `Server::stop()` returns.
 pub async fn start_in(data_dir: &Path, n_shards: usize) -> Server {
     // ShardSpawnConfig::new defaults the model/key-dependent capabilities
-    // (classifier, llm, rerank) to OFF so a shard spawns without GLiNER /
+    // (classifier, llm, rerank) to OFF so a shard spawns without classifier /
     // cross-encoder models or an LLM key — see their Default impls. The tests
     // on this harness exercise the wire / dispatch / storage / recall paths,
     // not extraction quality, so the model-free pattern tier is enough.
@@ -573,9 +573,9 @@ pub async fn start_with_real_keystore_and_provider(
 }
 
 /// Boot a single shard with the FULL extraction pipeline live: a real
-/// embedding dispatcher plus the pattern + classifier (GLiNER) + LLM extractor
+/// embedding dispatcher plus the pattern + classifier + LLM extractor
 /// tiers enabled, with the OpenAI key ferried into the LLM tier. Rerank is left
-/// off (read-path only; skips loading the cross-encoder). The GLiNER model is
+/// off (read-path only; skips loading the cross-encoder). The classifier model is
 /// auto-discovered from the XDG model dir at shard spawn. Used by the
 /// write-extraction-accuracy corpus test, which needs every tier running to
 /// exercise real entity/statement/relation extraction.

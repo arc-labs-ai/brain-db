@@ -115,8 +115,7 @@ Estimates, except where noted:
 ```
 HNSW index: ~150 MB per million memories (384-dim vectors plus neighbour lists).
 Embedder + classifier models: two model directories, loaded once per process
-  and shared by every shard — BGE (bge-small-en-v1.5) and GLiNER
-  (gliner_small-v2.1). No cross-encoder is in the image.
+  and shared by every shard — BGE (bge-small-en-v1.5) and the extraction model. No cross-encoder is in the image.
 Arena mmap: 4096 + capacity_slots × 64 per shard, exact. Page-cache backed
   metadata for allocator bookkeeping and recovery, with no embedding region.
 Caches: 100 MB - 1 GB ([embedder] cache_size is the main knob).

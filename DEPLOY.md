@@ -176,23 +176,15 @@ the `GET_CAPABILITIES` wire op reports `rerank: false`. Retrieval fuses with RRF
 
 ### Local named-entity recognition
 
-The image includes GLiNER2.5 Multi at `/opt/brain/models/gliner2.5-multi-v1`.
-Its `model.safetensors` checkpoint stores the encoder in F16 and the task
-heads in F32. Brain loads the classifier once at startup and refuses readiness
-if the configured bundle is missing or invalid. The default acceptance threshold
-is 0.75.
+The image bundles the extraction worker and its default model under
+`/opt/brain/models/<model>`. The server starts the worker on demand at
+`<data_dir>/run/extraction.sock`. The worker verifies the bundle against
+`SHA256SUMS` when it loads the first batch.
 
-To use a verified GLiNER2.5 boundary bundle from another directory, mount it
-and set the classifier path.
-
-```bash
--v /path/to/my-gliner:/models/my-gliner \
--e BRAIN__EXTRACTORS__CLASSIFIER__MODEL_PATH=/models/my-gliner
-```
-
-The directory needs `model.safetensors`, `tokenizer.json`, `config.json`
-and `encoder_config/config.json`. Use the model bootstrap script to download
-and verify the pinned bundle. [Bundled NER setup](crates/brain-extractors/docs/bundled-ner.md)
+Configure the worker under `[extraction.worker]`. Set `weights = "f16"` to
+select the full-precision checkpoint or `mode = "disabled"` to disable the
+worker. The default `q8_0` format uses a quantized encoder.
+[Worker configuration](spec/11_extractors/01_extractor_tiers.md#12-classifier-startup-and-configuration)
 
 ## Recommended — `docker compose`
 

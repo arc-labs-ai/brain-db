@@ -259,7 +259,7 @@ Brain ships as a single executable:
 - One Rust binary, `brain-server`.
 - One configuration file, named by `--config <PATH>`.
 - One data directory.
-- Two model directories on disk — the BGE embedder and the GLiNER classifier.
+- Two model directories on disk — the BGE embedder and the classifier.
 
 No external services (no separate Postgres, no Redis, no Kafka), and no
 download path at any boot: the server refuses to start if either model is

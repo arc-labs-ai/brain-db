@@ -10,6 +10,7 @@ pub const VERSION: u8 = 1;
 pub struct Request {
     pub v: u8,
     pub batch_id: u64,
+    pub model: String,
     pub labels: Vec<String>,
     pub threshold: f32,
     pub items: Vec<Input>,
@@ -182,6 +183,7 @@ mod tests {
         let request = Request {
             v: VERSION,
             batch_id: u64::MAX,
+            model: crate::model::ModelSelection::default().name().into(),
             labels: vec!["organization".into()],
             threshold: 0.5,
             items: vec![Input {

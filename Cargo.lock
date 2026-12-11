@@ -319,7 +319,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "brain-classifier-worker"
+name = "brain-extraction-worker"
 version = "0.4.3"
 dependencies = [
  "anyhow",
@@ -408,7 +408,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "brain-gliner-convert"
+name = "brain-extraction-convert"
 version = "0.4.3"
 dependencies = [
  "candle-core",

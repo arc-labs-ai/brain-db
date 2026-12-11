@@ -15,7 +15,7 @@ use tracing::{Instrument, Span};
 use crate::config::Config;
 use crate::idle::Activity;
 use crate::ipc::{self, Failure, Frame, Request, Response};
-use crate::model::Model;
+use crate::model::ExtractionModel;
 use crate::rss::MemoryBudget;
 
 const MAX_CONNECTIONS: usize = 16;
@@ -34,12 +34,12 @@ impl Socket {
         match DirBuilder::new().mode(0o700).create(&run) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error).context("creating classifier socket directory"),
+            Err(error) => return Err(error).context("creating extraction socket directory"),
         }
         let directory = fs::symlink_metadata(&run)?;
         ensure!(
             directory.is_dir() && directory.permissions().mode() & 0o077 == 0,
-            "classifier socket directory must be private"
+            "extraction socket directory must be private"
         );
         let lock = OpenOptions::new()
             .read(true)
@@ -48,14 +48,14 @@ impl Socket {
             .truncate(false)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(run.join("classifier.lock"))?;
-        lock.try_lock().context("locking classifier socket")?;
-        let path = run.join("classifier.sock");
+            .open(run.join("extraction.lock"))?;
+        lock.try_lock().context("locking extraction socket")?;
+        let path = run.join("extraction.sock");
         match fs::symlink_metadata(&path) {
             Ok(metadata) => {
                 ensure!(
                     metadata.file_type().is_socket(),
-                    "invalid classifier socket path"
+                    "invalid extraction socket path"
                 );
                 fs::remove_file(&path)?;
             }
@@ -94,7 +94,7 @@ pub async fn serve(config: Config, boot_started: std::time::Instant) -> Result<(
     tracing::info!(
         boot_ms,
         threads = worker.config.threads,
-        "classifier worker ready"
+        "extraction worker ready"
     );
 
     let idle = worker.active.wait_until_idle(worker.config.idle_timeout);
@@ -104,14 +104,14 @@ pub async fn serve(config: Config, boot_started: std::time::Instant) -> Result<(
         tokio::select! {
             biased;
             () = &mut idle => {
-                tracing::info!("classifier worker idle exit");
+                tracing::info!("extraction worker idle exit");
                 return Ok(());
             }
             Some(result) = connections.join_next() => {
                 match result {
                     Ok(Ok(())) => {}
-                    Ok(Err(error)) => tracing::debug!(%error, "classifier connection closed"),
-                    Err(error) => tracing::warn!(%error, "classifier connection task failed"),
+                    Ok(Err(error)) => tracing::debug!(%error, "extraction worker connection closed"),
+                    Err(error) => tracing::warn!(%error, "extraction worker connection task failed"),
                 }
             }
             stream = socket.listener.accept(), if connections.len() < MAX_CONNECTIONS => {
@@ -126,7 +126,7 @@ struct Worker {
     config: Config,
     active: Activity,
     slots: Arc<Semaphore>,
-    model: Arc<Mutex<Option<Model>>>,
+    model: Arc<Mutex<Option<Box<dyn ExtractionModel>>>>,
     rss: MemoryBudget,
 }
 
@@ -218,13 +218,18 @@ impl Worker {
                     })
                 });
             }
-            .instrument(tracing::debug_span!("classifier batch", batch_id)),
+            .instrument(tracing::debug_span!("extraction worker batch", batch_id)),
         );
     }
 
     fn validate(&self, request: &Request) -> Result<(), Failure> {
         if request.v != ipc::VERSION {
             return Err(Failure::bad_request("unsupported protocol version"));
+        }
+        if request.model != self.config.model.name() {
+            return Err(Failure::bad_request(
+                "model does not match the configured extraction model",
+            ));
         }
         if request.items.is_empty() || request.items.len() > self.config.batch_max {
             return Err(Failure::bad_request("invalid batch size"));
@@ -245,13 +250,16 @@ impl Worker {
 
     fn run_batch(
         &self,
-        mut model: tokio::sync::OwnedMutexGuard<Option<Model>>,
+        mut model: tokio::sync::OwnedMutexGuard<Option<Box<dyn ExtractionModel>>>,
         request: Request,
     ) -> Result<Vec<ipc::Output>, Failure> {
         self.rss.check()?;
         if model.is_none() {
-            let loaded =
-                Model::load(&self.config.model_dir, self.config.weights).map_err(|error| {
+            let loaded = self
+                .config
+                .model
+                .load(&self.config.model_dir, self.config.weights)
+                .map_err(|error| {
                     tracing::warn!(error = %format_args!("{error:#}"), "worker model load failed");
                     Failure::internal()
                 })?;
@@ -267,6 +275,6 @@ impl Worker {
 
 fn reply(send: oneshot::Sender<Response>, response: Response) {
     if send.send(response).is_err() {
-        tracing::debug!("classifier client disconnected before response");
+        tracing::debug!("extraction worker client disconnected before response");
     }
 }

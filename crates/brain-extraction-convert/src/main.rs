@@ -53,7 +53,7 @@ fn convert_weights(source: &Path, destination: &Path) -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [source, destination] = args.as_slice() else {
-        candle_core::bail!("usage: brain-gliner-convert <source.safetensors> <output-dir>");
+        candle_core::bail!("usage: brain-extraction-convert <source.safetensors> <output-dir>");
     };
     let destination = Path::new(destination);
     fs::create_dir(destination)?;

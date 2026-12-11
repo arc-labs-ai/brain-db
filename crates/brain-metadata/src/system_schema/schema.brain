@@ -24,7 +24,7 @@
 #   RelationTypeId(3) = brain:co_authored
 #   RelationTypeId(4) = brain:family_of
 #   ExtractorId(1) = brain:entity_mentions
-#   ExtractorId(2) = brain:gliner
+#   ExtractorId(2) = brain:classifier
 #   ExtractorId(3) = brain:llm_predicate
 #
 # NOTE — predicates are an OPEN vocabulary. The seed declares ONLY the five
@@ -177,7 +177,7 @@ define relation_type family_of {
 # Extractor IDs are stable across reopens because intern allocates
 # `max(existing) + 1`; on a fresh DB:
 #   entity_mentions → ExtractorId(1)
-#   gliner          → ExtractorId(2)
+#   classifier      → ExtractorId(2)
 #   llm_predicate   → ExtractorId(3)
 #
 # Targets use `entity_or_statement` because each tier emits across
@@ -212,7 +212,7 @@ define extractor entity_mentions {
     confidence: 0.7
 }
 
-define extractor gliner {
+define extractor classifier {
     kind: classifier
     target: entity_or_statement
     model: "gliner2.5-multi-v1"

@@ -11,7 +11,7 @@
 pub mod admin;
 pub mod bootstrap;
 #[cfg(target_os = "linux")]
-mod classifier_client;
+mod extraction_worker_client;
 #[cfg(all(test, target_os = "linux"))]
 extern crate self as brain_server;
 #[cfg(all(test, target_os = "linux"))]
@@ -813,9 +813,10 @@ mod linux_main {
         );
 
         BootMemory::record("before_models");
-        let tuning = cfg.extraction.classifier.clone();
-        let classifier_metrics = Arc::new(crate::classifier_client::ClassifierMetrics::new());
-        let metrics = classifier_metrics.clone();
+        let tuning = cfg.extraction.worker.clone();
+        let extraction_worker_metrics =
+            Arc::new(crate::extraction_worker_client::ExtractionWorkerMetrics::new());
+        let metrics = extraction_worker_metrics.clone();
         let classifier_runtime = runtime.handle().clone();
         let classifier_data_dir = cfg.storage.data_dir.clone();
         let shards = cfg.storage.shards();
@@ -1031,7 +1032,8 @@ mod linux_main {
         let shards_for_drain = shards.clone();
 
         let request_metrics = Arc::new(
-            crate::metrics::request::RequestMetrics::new().with_classifier(classifier_metrics),
+            crate::metrics::request::RequestMetrics::new()
+                .with_extraction_worker(extraction_worker_metrics),
         );
 
         let topology = Topology {
@@ -1311,16 +1313,16 @@ mod linux_main {
     }
 
     fn build_classifier(
-        tuning: crate::config::ClassifierWorkerConfig,
+        tuning: crate::config::ExtractionWorkerConfig,
         data_dir: &std::path::Path,
         shards: usize,
-        metrics: Arc<crate::classifier_client::ClassifierMetrics>,
+        metrics: Arc<crate::extraction_worker_client::ExtractionWorkerMetrics>,
         runtime: &tokio::runtime::Handle,
     ) -> std::io::Result<crate::shard::ShardClassifier> {
-        if tuning.mode == crate::config::ClassifierMode::Disabled {
+        if tuning.mode == crate::config::ExtractionWorkerMode::Disabled {
             return Ok(crate::shard::ShardClassifier::default());
         }
-        let model = crate::classifier_client::ClassifierClient::new(
+        let model = crate::extraction_worker_client::ExtractionWorkerClient::new(
             tuning, data_dir, shards, metrics, runtime,
         )?;
         Ok(crate::shard::ShardClassifier::new(

@@ -47,7 +47,7 @@ Dispatch model — **all three tiers run asynchronously**. ENCODE never runs an 
 2. The per-shard **ExtractorWorker** drains the queue on its scheduler cadence and runs the tiers **in order — pattern → classifier → LLM —** over each drained memory. Pattern output is cheap (~µs) but it too is produced by the worker, so it becomes visible only after the worker processes the memory (typically within one worker cycle), not at ENCODE-ack.
 3. The LLM tier runs last in the same pass; its outputs land once each (possibly cached) call completes.
 
-Why fully async: it keeps ENCODE's latency independent of extraction cost — a design goal, since no ENCODE percentile has been measured. Pattern is microseconds, but the classifier forward pass (GLiNER, tens of ms to seconds on CPU) and the LLM round-trips vary by orders of magnitude — coupling any tier to the write path would make ENCODE latency hostage to model and inference cost. One queue gives one back-pressure / drop surface and one idempotency guard (the per-memory audit row); running the tiers together per memory lets later tiers supplement or replace earlier candidates and resolves `depends_on` in a single pass, and batching amortizes the GLiNER backbone GEMM across memories.
+Why fully async: it keeps ENCODE's latency independent of extraction cost — a design goal, since no ENCODE percentile has been measured. Pattern is microseconds, but the classifier forward pass (tens of ms to seconds on CPU) and the LLM round-trips vary by orders of magnitude — coupling any tier to the write path would make ENCODE latency hostage to model and inference cost. One queue gives one back-pressure / drop surface and one idempotency guard (the per-memory audit row); running the tiers together per memory lets later tiers supplement or replace earlier candidates and resolves `depends_on` in a single pass, and batching amortizes the model GEMM across memories.
 
 ### Queue shapes
 
@@ -65,7 +65,7 @@ The capacity is the one operator knob here, and it is also the ceiling on everyt
 
 The ExtractorWorker runs in the shard's `brain-workers` task queue — 250 shares against the request queue's 1 000 — like every other registered worker. It is never on the ENCODE path. All three tiers run inside one worker cycle; there is no per-tier lane and no per-worker allocation inside the queue.
 
-The cooperative-yield model applies between memories, so a cycle does not monopolise the worker lane. It does **not** apply inside a single unit of work, and one tier breaks that: the classifier's GLiNER forward pass is seconds of uninterruptible CPU with no await in it, so it is offloaded to Glommio's blocking pool rather than run on the reactor thread. Share accounting cannot preempt work that never yields, which is why that offload exists. See [11.01 Extractor tiers](../11_extractors/01_extractor_tiers.md).
+The cooperative-yield model applies between memories, so a cycle does not monopolise the worker lane. It does **not** apply inside a single unit of work, and one tier breaks that: the classifier's model forward pass is seconds of uninterruptible CPU with no await in it, so it is offloaded to Glommio's blocking pool rather than run on the reactor thread. Share accounting cannot preempt work that never yields, which is why that offload exists. See [11.01 Extractor tiers](../11_extractors/01_extractor_tiers.md).
 
 A cycle is bounded by `[workers.extractor] drain_per_cycle` (32 memories) and `max_runtime` (5 s), the latter capping how long one stuck provider call can hold the lane.
 

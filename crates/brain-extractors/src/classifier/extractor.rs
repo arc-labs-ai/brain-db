@@ -1,4 +1,4 @@
-//! ClassifierExtractor — `Extractor` impl for the GLiNER classifier tier.
+//! ClassifierExtractor — `Extractor` impl for the classifier tier.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -9,7 +9,7 @@ use brain_core::ExtractorId;
 use brain_core::{ExtractorKind, Memory};
 use brain_protocol::schema::ExtractorTarget;
 
-use super::gliner_label;
+use super::classifier_label;
 use super::model::{
     ClassifiedSpan, ClassifierModel, ClassifyBudget, ClassifyOutcome, ClassifyProgress,
 };
@@ -127,7 +127,7 @@ impl ClassifierExtractor {
     }
 
     /// Build the (`simple_labels`, `qname_by_simple`) pair the classifier
-    /// path uses to feed GLiNER plain labels and then remap them back
+    /// path uses to feed the model plain labels and then remap them back
     /// to qnames on the way out. Pulled out of `run` so the batched
     /// path can share it without copy-paste. `labels` is the effective
     /// label set for this dispatch — the per-cycle schema snapshot when the
@@ -136,7 +136,7 @@ impl ClassifierExtractor {
         let mut seen = std::collections::HashSet::new();
         let mut collision = false;
         for q in labels.iter() {
-            if !seen.insert(gliner_label(q.as_str())) {
+            if !seen.insert(classifier_label(q.as_str())) {
                 collision = true;
                 break;
             }
@@ -144,7 +144,7 @@ impl ClassifierExtractor {
         if collision {
             tracing::warn!(
                 target: "brain_extractors::classifier",
-                "simple-label collision across namespaces; passing underscore-encoded qnames to GLiNER — accuracy degraded"
+                "simple-label collision across namespaces; passing underscore-encoded qnames to the model — accuracy degraded"
             );
             let simples: Vec<String> = labels.iter().map(|q| q.replace(':', "_")).collect();
             let map: HashMap<String, String> = labels
@@ -154,10 +154,13 @@ impl ClassifierExtractor {
                 .collect();
             (simples, map)
         } else {
-            let simples: Vec<String> = labels.iter().map(|q| gliner_label(q.as_str())).collect();
+            let simples: Vec<String> = labels
+                .iter()
+                .map(|q| classifier_label(q.as_str()))
+                .collect();
             let map: HashMap<String, String> = labels
                 .iter()
-                .map(|q| (gliner_label(q.as_str()), q.clone()))
+                .map(|q| (classifier_label(q.as_str()), q.clone()))
                 .collect();
             (simples, map)
         }
@@ -168,7 +171,7 @@ impl ClassifierExtractor {
         ctx.entity_type_labels.unwrap_or(&self.target_labels)
     }
 
-    /// Project a vector of GLiNER spans for one memory into the
+    /// Project a vector of classifier spans for one memory into the
     /// extractor's `ExtractedItem` output, applying confidence
     /// threshold and the simple→qname remap. Shared between the
     /// single-input `run` and batched `run_batch` paths.
@@ -201,7 +204,7 @@ impl ClassifierExtractor {
                 continue;
             }
             // Drop a span that merely restates its own type. Labels are
-            // handed to GLiNER as natural language (`AgentPolicy` →
+            // handed to the model as natural language (`AgentPolicy` →
             // "Agent Policy"), so a sentence that names the type out loud —
             // "the agent policy CheckoutBot" — gets the type words tagged
             // alongside the instance. That produced an `AgentPolicy` entity
@@ -216,7 +219,7 @@ impl ClassifierExtractor {
             }
             if let Some(item) = self.project(span) {
                 match item {
-                    // GLiNER frequently tags conjoined names ("Alice and
+                    // The model frequently tags conjoined names ("Alice and
                     // Carol") as a single Person span, collapsing multiple
                     // people into one entity and killing relations between
                     // them. Split those into one mention per name. The split
@@ -382,7 +385,7 @@ impl ClassifierExtractor {
                         target: "brain_extractors::classifier",
                         error = %e,
                         batch_size = pass.len(),
-                        "gliner predict_batch failed"
+                        "classifier predict_batch failed"
                     );
                     let retryable = matches!(e, ExtractorError::ClassifierUnavailable { .. });
                     if retryable && budget.is_some() {
@@ -423,7 +426,7 @@ impl ClassifierExtractor {
                         score = s.confidence,
                         threshold = self.confidence_threshold,
                         accepted = s.confidence >= self.confidence_threshold,
-                        "gliner span"
+                        "classifier span"
                     );
                 }
                 let items = self.project_spans(spans, &qname_by_label);
@@ -455,7 +458,7 @@ fn is_non_referential_span(text: &str) -> bool {
 /// name. Conservative on purpose:
 ///
 /// - Person entities only — conjoined Org/Concept names ("Research and
-///   Development") must stay whole, and GLiNER tags those as non-Person,
+///   Development") must stay whole, and the model tags those as non-Person,
 ///   so scoping to Person avoids the false splits.
 /// - Only splits when ≥2 non-empty, alphabetic parts result; otherwise
 ///   the original mention is returned unchanged (the common single-name
@@ -561,7 +564,7 @@ impl Extractor for ClassifierExtractor {
                     tracing::error!(
                         target: "brain_extractors::classifier",
                         error = %e,
-                        "gliner predict failed"
+                        "classifier predict failed"
                     );
                     let reason = e.to_string();
                     if matches!(e, ExtractorError::ClassifierUnavailable { .. }) {
@@ -579,7 +582,7 @@ impl Extractor for ClassifierExtractor {
                     score = s.confidence,
                     threshold = self.confidence_threshold,
                     accepted = s.confidence >= self.confidence_threshold,
-                    "gliner span"
+                    "classifier span"
                 );
             }
 
@@ -696,7 +699,7 @@ mod projection_tests {
     fn project_emits_brain_qname_verbatim_from_span_label() {
         let ext = ClassifierExtractor::new(
             ExtractorId::from(1),
-            "brain:gliner".into(),
+            "brain:classifier".into(),
             ExtractorTarget::Entity {
                 entity_type: "brain:Person".into(),
             },
@@ -936,7 +939,7 @@ mod budget_tests {
     fn extractor(offload: Arc<TestOffload>) -> ClassifierExtractor {
         ClassifierExtractor::new(
             ExtractorId::from(1),
-            "brain:gliner".into(),
+            "brain:classifier".into(),
             ExtractorTarget::Entity {
                 entity_type: "brain:Person".into(),
             },

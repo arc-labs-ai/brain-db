@@ -442,7 +442,7 @@ mod classifier {
         ExtractedItem, ExtractionContext, ExtractionFuture, ExtractionResult, Extractor,
     };
 
-    /// Stands in for the GLiNER tier: one CPU-bound forward pass per batch,
+    /// Stands in for the classifier tier: one CPU-bound forward pass per batch,
     /// of a cost the caller sets. It spins rather than sleeps because a
     /// classifier occupies the lane it runs on, which is the property under
     /// test.
@@ -459,7 +459,7 @@ mod classifier {
             ExtractorKind::Classifier
         }
         fn name(&self) -> &str {
-            "brain:gliner"
+            "brain:classifier"
         }
         fn extractor_version(&self) -> u32 {
             1

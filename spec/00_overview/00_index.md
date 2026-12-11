@@ -29,7 +29,7 @@ Brain is a server, self-hosted. There is no embedded mode and no cluster mode: a
 | **08** | [Storage: Arena & WAL](../08_storage/00_purpose.md) | Mmap'd metadata arena (64-byte v1 slots); sealed vectors remain in redb. WAL-first slot reclamation with replayable teardown. Per-shard WAL (io_uring `write_at` + `fdatasync`, group commit). Recovery, retention. |
 | **09** | [Indexing (HNSW)](../09_indexing/00_purpose.md) | Five HNSW corpora per shard — memory, entity, statement, HyPE question, statement question. Parameters, operations, lifecycle. |
 | **10** | [Metadata + Graph Store](../10_metadata/00_purpose.md) | All per-shard durable state: redb tables, tantivy indexes, audit tables. |
-| **11** | [Extractors](../11_extractors/00_purpose.md) | Three-tier pipeline (pattern → GLiNER classifier → LLM). Triggers, resolver gauntlet, audit, materialize. |
+| **11** | [Extractors](../11_extractors/00_purpose.md) | Three-tier pipeline (pattern → classifier → LLM). Triggers, resolver gauntlet, audit, materialize. |
 | **12** | [Query Optimizer](../12_query_optimizer/00_purpose.md) | Planner (pure function: query+stats → plan). Cost estimation, executor, runtime concerns, VSA algebra. |
 | **13** | [Retrievers](../13_retrievers/00_purpose.md) | Semantic + lexical + graph retrievers — three, and only three. Weighted RRF rank fusion with an adaptive smoothing constant (15 / 30 / 60 by candidate-pool size), query router, post-processing (traversal + per-hit enrichment). |
 | **14** | [Concurrency + Publication Model](../14_concurrency/00_purpose.md) | Lock-free reads, generation publication via ArcSwap, write serialization per shard, Glommio scheduling. |

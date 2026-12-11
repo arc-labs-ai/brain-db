@@ -14,7 +14,7 @@
 
 ## What this spec defines
 
-The three-tier extractor pipeline that turns raw Memory text into typed Entities, Statements, and Relations: pattern matching (Tier 1) → GLiNER classifier (Tier 2) → LLM (Tier 3). Includes the resolver gauntlet (surface name → `EntityId`), per-extraction audit, idempotency cache, prompt-caching scaffolding, and the plugin surface (enricher + connector hooks).
+The three-tier extractor pipeline that turns raw Memory text into typed Entities, Statements, and Relations: pattern matching (Tier 1) → classifier (Tier 2) → LLM (Tier 3). Includes the resolver gauntlet (surface name → `EntityId`), per-extraction audit, idempotency cache, prompt-caching scaffolding, and the plugin surface (enricher + connector hooks).
 
 ### A design goal, not a measurement
 
@@ -44,7 +44,7 @@ populates the typed graph that reads fuse, so a write with extraction disabled w
 leave graph-backed reads silently incoherent; extraction is therefore architectural
 (always-on), like the embedder and write-time HyPE, not a deploy-time toggle.
 
-- A tier that fails to load at shard spawn (pattern regex compile error, classifier model file missing / weights corrupt) is a hard spawn failure: `ShardError::ExtractorInitFailed { tier, source }`. The shard refuses to start rather than running with a quietly-missing tier. The classifier's model (GLiNER) is a hard boot requirement, exactly like the embedder, and the shipped image bundles it for that reason.
+- A pattern initialization failure is a hard shard spawn failure. The extraction worker starts on demand, verifies the configured bundle on its first batch, and returns a retryable error on a load failure.
 - **The LLM tier's credential is not a boot-time concern.** It is resolved *per namespace*, from Brain's own credential store, at the moment a request names its namespace — so the serving credential is not knowable at startup and a keyless boot is the correct shape: no shard refuses to start over a missing tenant key. Two things do happen at startup — opening the credential store and loading its sealing key is fatal, because a server that came up unable to hold a credential would accept registrations it could not persist; and extractor materialization probes the system namespace so a deployment with no key at all still gets an operator diagnostic, registering the extractor degraded with a reason rather than failing per write. See §"The LLM tier's credential" below.
 - There is no `has_llm_extractor` planning input and no `[extractors.<tier>].enabled` config. `GET_CAPABILITIES` (§04/03) reports extraction as always-live.
 
@@ -203,18 +203,18 @@ define extractor reporting_lines {
 ```
 
 Classifier semantics:
-- A pinned, deterministic GLiNER model: a DeBERTa-v3-small backbone with a BiLSTM and a span head, plus its own tokenizer and decoder. The shipped image carries it, and the path is named explicitly rather than auto-discovered — XDG discovery resolves against the runtime user's home and lands where nothing is mounted, which silently drops the whole tier.
+- A pinned model bundle with its tokenizer and checkpoint. The shipped image installs it under `/opt/brain/models/<model>`.
 - Inputs: the memory text, plus the label set for this call — the entity-type names the active schema declares.
 - Output: scored spans above the acceptance floor, as entity mentions.
 - Determinism: pinned weights and pinned tokenizer → identical output across runs.
 
 Cost: bounded by model size and CPU. Typically 1-10 ms per memory on a CPU. It runs in the background extractor worker (after the pattern tier), never on the ENCODE path.
 
-**The tier emits entity mentions and nothing else.** There is no statement-kind head: no second head shares the GLiNER encoder, and no forward pass predicts Fact / Preference / Event. Statement kinds are decided by rule, not by a model. Nor does this tier gate anything "on the hot path" — the whole pipeline runs after the write is acknowledged, so no extractor decision is on a caller's path at all.
+**The tier emits entity mentions and nothing else.** There is no statement-kind head: no second head shares the extraction encoder, and no forward pass predicts Fact / Preference / Event. Statement kinds are decided by rule, not by a model. Nor does this tier gate anything "on the hot path" — the whole pipeline runs after the write is acknowledged, so no extractor decision is on a caller's path at all.
 
 Two conditions register the tier **degraded**: no model path configured or a load failure, and a model with an empty entity-type snapshot, which leaves nothing to classify against. Each dispatch then returns a skip that names which of the two it was. Not being configured is not a failure — no inference was attempted, so nothing was dropped.
 
-Limitations: the tier can only find entity types it is told to look for, so a type absent from every active schema is invisible to it. It needs no training data and Brain trains nothing — that is the point of a zero-shot model, and it is why adding an entity type takes a schema upload rather than a retrain. An operator pointing at a different GLiNER build supplies a directory holding `pytorch_model.bin`, `gliner_config.json`, `tokenizer.json` and `config.json`.
+Limitations: the tier can only find entity types it is told to look for, so a type absent from every active schema is invisible to it. It needs no training data and Brain trains nothing — that is the point of a zero-shot model, and it is why adding an entity type takes a schema upload rather than a retrain.
 
 ## LLM extractors
 

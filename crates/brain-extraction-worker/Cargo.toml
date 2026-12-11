@@ -1,5 +1,5 @@
 [package]
-name = "brain-classifier-worker"
+name = "brain-extraction-worker"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

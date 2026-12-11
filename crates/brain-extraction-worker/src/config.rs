@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
+use crate::model::ModelSelection;
+
 #[derive(Clone, Copy)]
 pub enum Weights {
     Q8,
@@ -12,6 +14,7 @@ pub enum Weights {
 
 pub struct Config {
     pub data_dir: PathBuf,
+    pub model: ModelSelection,
     pub model_dir: PathBuf,
     pub weights: Weights,
     pub idle_timeout: Duration,
@@ -25,7 +28,8 @@ impl Config {
     pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self> {
         let mut config = Self {
             data_dir: PathBuf::new(),
-            model_dir: PathBuf::from("/opt/brain/models/gliner2.5-multi-v1"),
+            model: ModelSelection::default(),
+            model_dir: PathBuf::new(),
             weights: Weights::Q8,
             idle_timeout: Duration::from_secs(300),
             threads: 0,
@@ -33,6 +37,7 @@ impl Config {
             max_inflight_batches: 2,
             memory_limit_mb: 512,
         };
+        let mut model_dir = None;
         let mut shards = 0;
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
@@ -49,7 +54,11 @@ impl Config {
             };
             match flag {
                 "--data-dir" => config.data_dir = value.into(),
-                "--model-dir" => config.model_dir = value.into(),
+                "--model" => {
+                    config.model =
+                        ModelSelection::parse(value.to_str().context("model is not UTF-8")?)?;
+                }
+                "--model-dir" => model_dir = Some(value.into()),
                 "--weights" => {
                     config.weights = match value.to_str() {
                         Some("q8_0") => Weights::Q8,
@@ -85,6 +94,8 @@ impl Config {
                 .saturating_sub(shards)
                 .max(1);
         }
+        config.model_dir = model_dir
+            .unwrap_or_else(|| PathBuf::from("/opt/brain/models").join(config.model.name()));
         Ok(config)
     }
 }

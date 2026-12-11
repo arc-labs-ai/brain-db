@@ -331,7 +331,7 @@ docker-serve:
 # `image-run` (the operator smoke test on Linux) in the ways Docker Desktop +
 # a dev laptop need:
 #   • --security-opt seccomp=unconfined  → io_uring works under Docker Desktop
-#   • the image carries the GLiNER classifier
+#   • the image carries the classifier
 #   • embedding is an API call requiring BRAIN_EMBED_OPENAI_KEY in .env
 #   • PORT is a parameter (8080 is often taken locally; use 18080 etc.)
 # ─────────────────────────────────────────────────────────────────────────────

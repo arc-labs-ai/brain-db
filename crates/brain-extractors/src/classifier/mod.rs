@@ -1,12 +1,12 @@
 //! Classifier extractor — Tier 2.
 //!
-//! GLiNER2.5-backed zero-shot NER. The tier emits entity mentions using
+//! Zero-shot named-entity recognition. The tier emits entity mentions using
 //! the active schema's entity types as the label set.
 //!
 //! ## Submodules
 //!
 //! - [`config`] — classifier settings and XDG model discovery.
-//! - [`model`] — `ClassifierModel` trait + `GlinerClassifier`
+//! - [`model`] — `ClassifierModel` trait + `LocalClassifier`
 //!   (forward pass) + `ClassifiedSpan` output type.
 //! - `extractor` — [`ClassifierExtractor`], the `Extractor` impl that
 //!   loads a model from config and runs NER on memory text.
@@ -31,15 +31,15 @@ mod tests;
 
 pub use config::{default_xdg_model_dir, ClassifierConfig};
 pub use extractor::ClassifierExtractor;
-pub use model::{ClassifiedSpan, ClassifierModel, GlinerClassifier};
+pub use model::{ClassifiedSpan, ClassifierModel, LocalClassifier};
 pub use offload::{ClassifiedBatch, ClassifiedBatchFuture, ClassifierOffload};
 
 // Shared constants used by config, extractor, and tests.
 
-/// GLiNER2.5 bundle installed under the model directory.
+/// Default model bundle installed under the model directory.
 pub const NER_MODEL_DIR_NAME: &str = "gliner2.5-multi-v1";
 
-/// Files required for native GLiNER2.5 model loading.
+/// Files required for local model loading.
 pub const NER_MODEL_REQUIRED_FILES: &[&str] = &[
     WEIGHTS_FILE,
     "tokenizer.json",
@@ -49,8 +49,8 @@ pub const NER_MODEL_REQUIRED_FILES: &[&str] = &[
 
 const WEIGHTS_FILE: &str = "model.safetensors";
 const DEFAULT_MAX_SEQ_LEN: usize = 384;
-/// Default post-sigmoid acceptance threshold for the GLiNER2.5 classifier.
-pub const DEFAULT_GLINER_THRESHOLD: f32 = 0.75;
+/// Default post-sigmoid acceptance threshold for the classifier.
+pub const DEFAULT_CLASSIFIER_THRESHOLD: f32 = 0.75;
 
 /// Strip the first namespace prefix from a schema qname. `"brain:Person"`
 /// becomes `"Person"`; an input without a `':'` is returned unchanged.
@@ -59,13 +59,13 @@ fn simple_label(qname: &str) -> &str {
     qname.split_once(':').map(|(_, rest)| rest).unwrap_or(qname)
 }
 
-/// The label text GLiNER sees for a type qname: the simple name with its
+/// The label text the classifier sees for a type qname: the simple name with its
 /// camel-case words split (`brain:CloneEnv` → `Clone Env`). A zero-shot
 /// tagger matches labels as natural language; `CloneEnv` / `EvalRun` are
 /// near-meaningless tokens to it, so custom schema types were never tagged.
 /// Single-word names (`Person`, `Organization`) come through unchanged, so
 /// the built-in labels — and their behaviour — are untouched.
-fn gliner_label(qname: &str) -> String {
+fn classifier_label(qname: &str) -> String {
     let simple = simple_label(qname);
     let mut out = String::with_capacity(simple.len() + 4);
     let mut prev: Option<char> = None;

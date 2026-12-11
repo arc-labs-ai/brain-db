@@ -1,7 +1,7 @@
 //! Where a shard runs the classifier tier's forward pass.
 //!
 //! A shard's workers are `glommio::spawn_local` tasks on the same reactor
-//! thread that serves every request routed to that shard. The GLiNER forward
+//! thread that serves every request routed to that shard. The model forward
 //! pass behind the classifier tier is 3.82 s of uninterruptible CPU work per
 //! micro-batch — 97% of one extraction cycle — with no await point inside it,
 //! so a pass run on that thread holds every request on the shard for its full

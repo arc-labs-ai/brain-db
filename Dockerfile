@@ -3,7 +3,7 @@
 # Brain — production container image.
 #
 # Multi-stage build:
-#   1. `builder` compiles brain-server and its classifier worker against
+#   1. `builder` compiles brain-server and its extraction worker against
 #      the Debian-bookworm Rust toolchain (Brain is Linux-only). Uses BuildKit cache
 #      mounts so repeated builds reuse the cargo registry + target dir.
 #   2. `runtime` is debian:bookworm-slim (glibc — candle's tensor
@@ -66,27 +66,27 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/build/target,sharing=locked \
     cargo clean --workspace --release \
- && cargo build --locked --release -p brain-classifier-worker \
+ && cargo build --locked --release -p brain-extraction-worker \
  && GIT_COMMIT="$GIT_COMMIT" cargo build --locked --release \
         -p brain-server \
         ${CARGO_FEATURES:+--features ${CARGO_FEATURES}} \
  && mkdir -p /out \
- && cp target/release/brain-server target/release/brain-classifier-worker /out/
+ && cp target/release/brain-server target/release/brain-extraction-worker /out/
 
 FROM rust-build AS converter
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/build/target,sharing=locked \
-    cargo build --locked --release -p brain-gliner-convert \
- && install -D target/release/brain-gliner-convert /out/brain-gliner-convert
+    cargo build --locked --release -p brain-extraction-convert \
+ && install -D target/release/brain-extraction-convert /out/brain-extraction-convert
 
 # ----------------------------------------------------------------------------
 # Classifier model bundle
 # ----------------------------------------------------------------------------
 # Embedding is a network call to the endpoint `[embedder]` names, so no
-# embedding weights are in this image. The classifier worker loads its
+# embedding weights are in this image. The extraction worker loads its
 # model bundle on the first batch.
-FROM scratch AS prepacked-gliner
+FROM scratch AS prepacked-extraction-model
 
 FROM debian:bookworm-slim AS model
 
@@ -96,26 +96,26 @@ RUN apt-get update \
 
 COPY .devcontainer/bootstrap-model.sh .devcontainer/pack-gliner-encoder-f16.py /usr/local/bin/
 ARG USE_PREPACKED_NER=0
-RUN --mount=type=bind,from=prepacked-gliner,target=/prepacked-gliner \
+RUN --mount=type=bind,from=prepacked-extraction-model,target=/prepacked-extraction-model \
     set -eu; \
     export BRAIN_NER_MODEL_PATH=/models/gliner2.5-multi-v1; \
     if [ "$USE_PREPACKED_NER" = 1 ]; then \
         mkdir -p "$BRAIN_NER_MODEL_PATH/encoder_config"; \
-        cp /prepacked-gliner/model.safetensors /prepacked-gliner/tokenizer.json \
-            /prepacked-gliner/tokenizer_config.json /prepacked-gliner/config.json "$BRAIN_NER_MODEL_PATH/"; \
-        cp /prepacked-gliner/encoder_config/config.json "$BRAIN_NER_MODEL_PATH/encoder_config/"; \
+        cp /prepacked-extraction-model/model.safetensors /prepacked-extraction-model/tokenizer.json \
+            /prepacked-extraction-model/tokenizer_config.json /prepacked-extraction-model/config.json "$BRAIN_NER_MODEL_PATH/"; \
+        cp /prepacked-extraction-model/encoder_config/config.json "$BRAIN_NER_MODEL_PATH/encoder_config/"; \
         /usr/local/bin/bootstrap-model.sh --only ner --verify; \
     else \
         /usr/local/bin/bootstrap-model.sh --only ner; \
     fi
 
 FROM model AS packed-model
-RUN --mount=type=bind,from=converter,source=/out/brain-gliner-convert,target=/usr/local/bin/brain-gliner-convert \
+RUN --mount=type=bind,from=converter,source=/out/brain-extraction-convert,target=/usr/local/bin/brain-extraction-convert \
     set -eu; \
     source=/models/gliner2.5-multi-v1; \
     bundle=/out/gliner2.5-multi-v1; \
     mkdir -p /out; \
-    brain-gliner-convert "$source/model.safetensors" "$bundle"; \
+    brain-extraction-convert "$source/model.safetensors" "$bundle"; \
     cp "$source/model.safetensors" "$bundle/model-f16.safetensors"; \
     cp "$source/config.json" "$source/tokenizer.json" "$source/tokenizer_config.json" "$bundle/"; \
     cp -r "$source/encoder_config" "$bundle/"; \
@@ -139,7 +139,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && mkdir -p /var/lib/brain/data /var/lib/brain/destruction-log /etc/brain \
     && chown -R brain:brain /var/lib/brain
 
-COPY --from=builder /out/brain-server /out/brain-classifier-worker /usr/local/bin/
+COPY --from=builder /out/brain-server /out/brain-extraction-worker /usr/local/bin/
 COPY config/docker.toml               /etc/brain/config.toml
 COPY --from=packed-model /out/gliner2.5-multi-v1 /opt/brain/models/gliner2.5-multi-v1
 

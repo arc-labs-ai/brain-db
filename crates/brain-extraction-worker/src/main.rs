@@ -20,7 +20,7 @@ fn main() -> ExitCode {
     match run(started) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            tracing::error!(error = %format_args!("{error:#}"), "classifier worker failed");
+            tracing::error!(error = %format_args!("{error:#}"), "extraction worker failed");
             ExitCode::FAILURE
         }
     }

@@ -143,7 +143,7 @@ pub trait Extractor: Send + Sync {
 
     /// Run this extractor over a batch of memories in one logical
     /// invocation. The classifier tier overrides this to amortise the
-    /// model forward pass across rows (single-input GLiNER inference
+    /// model forward pass across rows (single-input model inference
     /// is ~4s on CPU; a batched backbone pass over 8 memories
     /// completes in ~1-2x the single-input cost). Pattern + LLM
     /// extractors don't benefit from batching, so they fall through
@@ -249,7 +249,7 @@ pub struct ExtractionContext<'a> {
     /// `None`, or an absent memory id, resolves to [`SYSTEM_NAMESPACE`].
     pub memory_namespaces: Option<&'a HashMap<MemoryId, String>>,
     /// Items produced by earlier tiers in this cycle, keyed by
-    /// memory id. The classifier tier (GLiNER) populates this so
+    /// memory id. The classifier tier populates this so
     /// the LLM tier can reference canonical entity names in its
     /// prompt without re-extracting. `None` for the first tier in
     /// the pipeline (pattern) and for callers that don't run a
@@ -289,7 +289,7 @@ pub struct ExtractionContext<'a> {
     /// classifier tiers ignore it.
     pub declared_kinds: Option<&'a str>,
     /// The active schema's entity-type label set (`brain:<Name>`, id-order),
-    /// read fresh each drain cycle. The classifier (GLiNER) tier uses this as
+    /// read fresh each drain cycle. The classifier tier uses this as
     /// its zero-shot label set so a user's `SCHEMA_UPLOAD` adding entity types
     /// reaches the classifier on the next batch — no shard restart. `None`
     /// falls back to the labels baked in at construction; pattern + LLM tiers

@@ -307,7 +307,7 @@ impl EntityTypeQnames {
 }
 
 /// Snapshot the SHARD-WIDE active entity-type names as zero-shot classifier
-/// labels — `brain:<Name>` in stable id-order. The GLiNER tier reads this each
+/// labels — `brain:<Name>` in stable id-order. The classifier tier reads this each
 /// drain cycle so a user's `SCHEMA_UPLOAD` adding entity types reaches the
 /// classifier on the next batch without a shard restart.
 ///
@@ -316,7 +316,7 @@ impl EntityTypeQnames {
 /// (`resolve_entity_type`) — a user-uploaded type ("Drug") is labelled
 /// `brain:Drug` and resolves to its own scoped row.
 ///
-/// The uniformity is required: this is the format the GLiNER classifier was
+/// The uniformity is required: this is the format the classifier was
 /// tuned against, so changing it means re-measuring zero-shot recall. It is
 /// prompt vocabulary, not provenance — use [`EntityTypeQnames`] for anything
 /// a client reads. This snapshot spans every tenant on the shard and exists

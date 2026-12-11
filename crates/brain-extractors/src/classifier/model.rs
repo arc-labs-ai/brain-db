@@ -212,7 +212,7 @@ pub trait ClassifierModel: Send + Sync {
     ///
     /// The default impl falls back to per-row [`Self::predict`] for any
     /// model that doesn't override; downstream callers can still call
-    /// `predict_batch` unconditionally. Real impls (`GlinerClassifier`)
+    /// `predict_batch` unconditionally. Real impls (`LocalClassifier`)
     /// override to run bounded batched forward passes.
     fn predict_batch(
         &self,
@@ -330,19 +330,19 @@ pub struct ClassifiedSpan {
 }
 
 /// One process-shared GLiNER2.5 boundary classifier.
-pub struct GlinerClassifier {
+pub struct LocalClassifier {
     model: boundary::BoundaryClassifier,
 }
 
-impl std::fmt::Debug for GlinerClassifier {
+impl std::fmt::Debug for LocalClassifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GlinerClassifier")
+        f.debug_struct("LocalClassifier")
             .field("fingerprint", &self.version())
             .finish()
     }
 }
 
-impl GlinerClassifier {
+impl LocalClassifier {
     /// Load the configured native boundary checkpoint before publishing the classifier.
     pub fn load(config: &ClassifierConfig) -> Result<Self, ExtractorError> {
         Ok(Self {
@@ -351,7 +351,7 @@ impl GlinerClassifier {
     }
 }
 
-impl ClassifierModel for GlinerClassifier {
+impl ClassifierModel for LocalClassifier {
     fn predict(&self, text: &str, labels: &[&str]) -> Result<Vec<ClassifiedSpan>, ExtractorError> {
         Ok(self
             .model

@@ -411,7 +411,7 @@ async fn seeded_pattern_extractor_persists_entities_end_to_end() {
     // Build the fixture first so its DB is seeded with the system
     // schema; then read the seeded pattern extractor def back out and
     // materialise it into the worker's registry — exactly the shard
-    // path minus the live GLiNER model.
+    // path minus the live classifier model.
     let mut fixture = build_fixture_with_registry(ExtractorRegistry::new());
     let pattern_def = {
         let rtxn = fixture.metadata.read_txn().unwrap();
@@ -458,14 +458,14 @@ async fn seeded_pattern_extractor_persists_entities_end_to_end() {
 
 /// Gated shard-faithful reproduction: build the registry with ALL
 /// THREE tiers exactly as `brain-server` does — seeded defs + the
-/// real GLiNER model + an entity-type-qname snapshot read from the
+/// real classifier model + an entity-type-qname snapshot read from the
 /// seeded DB — then drive a full cycle. This is the closest a test
 /// can get to the live shard short of booting the server. If this
 /// yields `entities=0`, the bug lives in the cross-tier wiring.
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires BRAIN_NER_MODEL_PATH pointing at a GLiNER pickle directory"]
-async fn shard_registry_with_real_gliner_persists_entities() {
-    use brain_extractors::{ClassifierConfig, GlinerClassifier, MaterializeDeps};
+#[ignore = "requires BRAIN_NER_MODEL_PATH pointing at a local classifier checkpoint directory"]
+async fn shard_registry_with_real_classifier_persists_entities() {
+    use brain_extractors::{ClassifierConfig, LocalClassifier, MaterializeDeps};
     use redb::ReadableTable;
     use std::path::PathBuf;
 
@@ -499,8 +499,8 @@ async fn shard_registry_with_real_gliner_persists_entities() {
         "system schema must seed entity types for the classifier labels",
     );
 
-    let model = GlinerClassifier::load(&ClassifierConfig::with_model_path(model_path))
-        .expect("load gliner");
+    let model = LocalClassifier::load(&ClassifierConfig::with_model_path(model_path))
+        .expect("load classifier");
     let deps = MaterializeDeps {
         llm_max_tokens: None,
         classifier_model: Some(Arc::new(model)),

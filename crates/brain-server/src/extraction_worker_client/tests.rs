@@ -21,23 +21,24 @@ struct ReceivedInput {
     text: String,
 }
 
-fn fixture(batch_max: NonZeroUsize) -> (tempfile::TempDir, UnixListener, ClassifierClient) {
+fn fixture(batch_max: NonZeroUsize) -> (tempfile::TempDir, UnixListener, ExtractionWorkerClient) {
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("classifier.sock");
+    let socket = dir.path().join("extraction.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     let mut command = Command::new("/bin/sleep");
     command.arg("60");
-    let client = ClassifierClient {
+    let client = ExtractionWorkerClient {
         inner: Arc::new(Inner {
-            config: ClassifierWorkerConfig {
+            config: ExtractionWorkerConfig {
                 batch_max,
-                ..ClassifierWorkerConfig::default()
+                ..ExtractionWorkerConfig::default()
             },
+            version: "fixture".into(),
             command: Mutex::new(command),
             socket,
             process: Mutex::default(),
-            metrics: Arc::new(ClassifierMetrics::new()),
+            metrics: Arc::new(ExtractionWorkerMetrics::new()),
             active: AtomicUsize::new(0),
             next_batch: AtomicU64::new(1),
         }),
@@ -96,7 +97,7 @@ fn reply(mut stream: TimedStream, request: Received) {
     stream.write_all(&body).unwrap();
 }
 
-fn classify_one(client: &ClassifierClient) -> Result<Vec<ClassifiedSpan>, ExtractorError> {
+fn classify_one(client: &ExtractionWorkerClient) -> Result<Vec<ClassifiedSpan>, ExtractorError> {
     client
         .for_batch(vec![MemoryId::from_raw(1)], 0.75)
         .unwrap()
@@ -194,8 +195,8 @@ const PROBE_CORPUS: &[&str] = &[
 
 fn real_fixture(
     runtime: &tokio::runtime::Runtime,
-    weights: ClassifierWeights,
-) -> (tempfile::TempDir, ClassifierClient) {
+    weights: ExtractionWorkerWeights,
+) -> (tempfile::TempDir, ExtractionWorkerClient) {
     let dir = tempfile::tempdir().unwrap();
     let client = real_client(runtime.handle(), dir.path(), weights, 2);
     (dir, client)
@@ -204,45 +205,45 @@ fn real_fixture(
 fn real_client(
     runtime: &tokio::runtime::Handle,
     data_dir: &Path,
-    weights: ClassifierWeights,
+    weights: ExtractionWorkerWeights,
     idle_timeout_sec: u64,
-) -> ClassifierClient {
-    let config = ClassifierWorkerConfig {
+) -> ExtractionWorkerClient {
+    let config = ExtractionWorkerConfig {
         weights,
         idle_timeout_sec: idle_timeout_sec.try_into().unwrap(),
         threads: 2,
         batch_max: NonZeroUsize::MIN,
         memory_limit_mb: match weights {
-            ClassifierWeights::Q8 => 512,
-            ClassifierWeights::F16 => 1024,
+            ExtractionWorkerWeights::Q8 => 512,
+            ExtractionWorkerWeights::F16 => 1024,
         }
         .try_into()
         .unwrap(),
-        ..ClassifierWorkerConfig::default()
+        ..ExtractionWorkerConfig::default()
     };
-    let client = ClassifierClient::new(
+    let client = ExtractionWorkerClient::new(
         config,
         data_dir,
         1,
-        Arc::new(ClassifierMetrics::new()),
+        Arc::new(ExtractionWorkerMetrics::new()),
         runtime,
     )
     .unwrap();
     let mut command = client.inner.command.lock();
     let mut worker =
-        Command::new(std::env::var_os("BRAIN_TEST_CLASSIFIER_WORKER").expect("worker binary"));
+        Command::new(std::env::var_os("BRAIN_TEST_EXTRACTION_WORKER").expect("worker binary"));
     worker
         .env_clear()
         .stdin(Stdio::null())
         .args(command.get_args())
         .arg("--model-dir")
-        .arg(std::env::var_os("BRAIN_TEST_CLASSIFIER_MODEL").expect("packed model directory"));
+        .arg(std::env::var_os("BRAIN_TEST_EXTRACTION_MODEL").expect("packed model directory"));
     *command = worker;
     drop(command);
     client
 }
 
-fn probe_row(client: &ClassifierClient, index: usize) -> Vec<ClassifiedSpan> {
+fn probe_row(client: &ExtractionWorkerClient, index: usize) -> Vec<ClassifiedSpan> {
     client
         .for_batch(vec![MemoryId::from_raw(index as u128 + 1)], 0.75)
         .unwrap()
@@ -251,10 +252,10 @@ fn probe_row(client: &ClassifierClient, index: usize) -> Vec<ClassifiedSpan> {
 }
 
 #[test]
-#[ignore = "requires the Linux worker binary and packed GLiNER bundle"]
+#[ignore = "requires the Linux worker binary and packed extraction model bundle"]
 fn real_worker_concurrent_start_and_idle_reap() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let (_dir, client) = real_fixture(&runtime, ClassifierWeights::Q8);
+    let (_dir, client) = real_fixture(&runtime, ExtractionWorkerWeights::Q8);
     let start = Barrier::new(2);
     thread::scope(|scope| {
         for index in [0, 1] {
@@ -287,7 +288,7 @@ fn real_worker_concurrent_start_and_idle_reap() {
 }
 
 #[test]
-#[ignore = "requires the Linux worker binary and packed GLiNER bundle"]
+#[ignore = "requires the Linux worker binary and packed extraction model bundle"]
 fn real_worker_q8_matches_f16_on_probe_corpus() {
     use std::collections::BTreeSet;
 
@@ -304,8 +305,8 @@ fn real_worker_q8_matches_f16_on_probe_corpus() {
             })
             .collect::<BTreeSet<_>>()
     };
-    let q8 = predict(ClassifierWeights::Q8);
-    let f16 = predict(ClassifierWeights::F16);
+    let q8 = predict(ExtractionWorkerWeights::Q8);
+    let f16 = predict(ExtractionWorkerWeights::F16);
     let matched = q8.intersection(&f16).count();
     let total = q8.union(&f16).count();
     assert!(total > 0);
@@ -323,7 +324,7 @@ async fn wait_until(timeout: Duration, condition: impl Fn() -> bool) {
     .expect("classifier fixture condition did not become true");
 }
 
-fn pause_worker(client: &ClassifierClient) {
+fn pause_worker(client: &ExtractionWorkerClient) {
     let process = client.inner.process.lock();
     let pid = process.worker.as_ref().unwrap().child.id();
     // SAFETY: the process lock prevents reaping or replacing this child.
@@ -334,13 +335,13 @@ fn pause_worker(client: &ClassifierClient) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires the Linux worker binary and packed GLiNER bundle"]
+#[ignore = "requires the Linux worker binary and packed extraction model bundle"]
 async fn real_worker_batch_timeout_restarts() {
     let dir = tempfile::tempdir().unwrap();
     let client = real_client(
         &tokio::runtime::Handle::current(),
         dir.path(),
-        ClassifierWeights::Q8,
+        ExtractionWorkerWeights::Q8,
         30,
     );
     client.inner.start().unwrap();
@@ -350,6 +351,7 @@ async fn real_worker_batch_timeout_restarts() {
     tokio::task::block_in_place(|| {
         let request = Request {
             v: VERSION,
+            model: &client.inner.config.model,
             batch_id: 1,
             labels: PROBE_LABELS,
             threshold: 0.75,
@@ -405,7 +407,7 @@ fn server_rss_kib() -> u64 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires the Linux worker binary and packed GLiNER bundle"]
+#[ignore = "requires the Linux worker binary and packed extraction model bundle"]
 async fn real_worker_ack_backlog_recovery_and_space_fairness() {
     use crate::classifier_native_fixture::{
         generation_records, queued,
@@ -445,7 +447,7 @@ async fn real_worker_ack_backlog_recovery_and_space_fairness() {
     let worker = Arc::new(real_client(
         &tokio::runtime::Handle::current(),
         dir.path(),
-        ClassifierWeights::Q8,
+        ExtractionWorkerWeights::Q8,
         60,
     ));
     worker.inner.start().unwrap();

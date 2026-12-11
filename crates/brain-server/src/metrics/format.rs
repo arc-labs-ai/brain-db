@@ -87,7 +87,7 @@ pub async fn format(snap: &Snapshot<'_>) -> String {
     }
     emit_auto_edge_metrics(&mut s, snap.shards);
     emit_extractor_metrics(&mut s, snap.shards);
-    snap.request_metrics.expose_classifier(&mut s);
+    snap.request_metrics.expose_extraction_worker(&mut s);
     emit_temporal_edge_metrics(&mut s, snap.shards);
     emit_causal_edge_metrics(&mut s, snap.shards);
     emit_cue_cache_metrics(&mut s, snap.shards);

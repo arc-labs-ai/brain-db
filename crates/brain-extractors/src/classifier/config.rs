@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use candle_core::{DType, Device};
 
 use super::{
-    DEFAULT_GLINER_THRESHOLD, DEFAULT_MAX_SEQ_LEN, NER_MODEL_DIR_NAME, NER_MODEL_REQUIRED_FILES,
+    DEFAULT_CLASSIFIER_THRESHOLD, DEFAULT_MAX_SEQ_LEN, NER_MODEL_DIR_NAME, NER_MODEL_REQUIRED_FILES,
 };
 
 // Runtime fingerprint of the verified packed Multi bundle installed by bootstrap-model.sh.
@@ -41,7 +41,7 @@ impl ClassifierConfig {
             device: Device::Cpu,
             dtype: DType::F32,
             max_seq_len: DEFAULT_MAX_SEQ_LEN,
-            threshold: DEFAULT_GLINER_THRESHOLD,
+            threshold: DEFAULT_CLASSIFIER_THRESHOLD,
         }
     }
 

@@ -51,7 +51,7 @@ Every agent-memory system in production today fails at one of three things. Brai
 
 The standard "save the conversation to a vector DB" pattern stores hash duplicates, hallucinated user profiles, transient small-talk, and feedback-loop contamination alongside durable signal.
 
-Brain answers that with a three-tier extractor pipeline (pattern → GLiNER classifier → LLM with prompt cache) whose **design goal** is to reject the large majority of naive candidates before they touch storage — see [11. Extractors](../11_extractors/00_purpose.md) for the target and what has actually been measured. Conflicts are resolved at write time rather than query time: a statement kind that is single-valued and non-temporal supersedes the prior current row for its key, so a new address displaces the old one as part of the write.
+Brain answers that with a three-tier extractor pipeline (pattern → classifier → LLM with prompt cache) whose **design goal** is to reject the large majority of naive candidates before they touch storage — see [11. Extractors](../11_extractors/00_purpose.md) for the target and what has actually been measured. Conflicts are resolved at write time rather than query time: a statement kind that is single-valued and non-temporal supersedes the prior current row for its key, so a new address displaces the old one as part of the write.
 
 ### 2. Flat text loses temporal and relational signal
 

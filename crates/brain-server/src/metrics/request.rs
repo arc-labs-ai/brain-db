@@ -61,7 +61,7 @@ const N_OP_STATUS: usize = OP_LABELS.len() * STATUS_LABELS.len();
 /// instance per server, shared via `Arc` across the connection layer
 /// and the admin exposition path.
 pub struct RequestMetrics {
-    classifier: Option<std::sync::Arc<crate::classifier_client::ClassifierMetrics>>,
+    classifier: Option<std::sync::Arc<crate::extraction_worker_client::ExtractionWorkerMetrics>>,
     ingress_refusals: [Counter; 513],
     malformed_trace_contexts: Counter,
     scrape_timeouts: Counter,
@@ -99,15 +99,15 @@ impl RequestMetrics {
     }
 
     #[must_use]
-    pub fn with_classifier(
+    pub fn with_extraction_worker(
         mut self,
-        classifier: std::sync::Arc<crate::classifier_client::ClassifierMetrics>,
+        classifier: std::sync::Arc<crate::extraction_worker_client::ExtractionWorkerMetrics>,
     ) -> Self {
         self.classifier = Some(classifier);
         self
     }
 
-    pub fn expose_classifier(&self, out: &mut String) {
+    pub fn expose_extraction_worker(&self, out: &mut String) {
         if let Some(classifier) = &self.classifier {
             classifier.expose(out);
         }

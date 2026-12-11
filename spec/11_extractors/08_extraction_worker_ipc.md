@@ -1,7 +1,7 @@
-# Classifier worker IPC
+# Extraction worker IPC
 
-The server sends extraction batches to the classifier worker over a Unix-domain
-socket at `<data_dir>/run/classifier.sock`. The directory is private and the
+The server sends extraction batches to the extraction worker over a Unix-domain
+socket at `<data_dir>/run/extraction.sock`. The directory is private and the
 socket has mode `0600`. The worker receives memory text and identifiers. The IPC carries no keys. Extraction runs after the write acknowledgement. Durable
 derivation hints allow the server to retry a batch after a worker failure.
 
@@ -10,11 +10,12 @@ the following CBOR body. The body is a map with text keys. In version 1, the
 request has this shape.
 
 ```text
-{v: 1, batch_id: u64, labels: [str], threshold: f32,
+{v: 1, batch_id: u64, model: str, labels: [str], threshold: f32,
  items: [{memory_id: bytes16, text: str}]}
 ```
 
-`memory_id` is a CBOR byte string of exactly 16 bytes. A response echoes the
+The request model must equal the configured worker model. A mismatch returns
+`bad_request`. `memory_id` is a CBOR byte string of exactly 16 bytes. A response echoes the
 request's `batch_id` and contains exactly one of `ok` and `err`.
 
 ```text
@@ -32,8 +33,9 @@ retryable batch failure.
 
 ## Image artifacts
 
-The worker binary is installed at `/usr/local/bin/brain-classifier-worker`.
-The model bundle is under `/opt/brain/models/gliner2.5-multi-v1`.
+The worker binary is installed at `/usr/local/bin/brain-extraction-worker`.
+The model bundle is under `/opt/brain/models/<model>`. The image ships the
+default bundle, built with `brain-extraction-convert`.
 
 - `q8_0` uses `encoder.gguf` and `model.safetensors` for the quantized and dense
   tensors respectively.

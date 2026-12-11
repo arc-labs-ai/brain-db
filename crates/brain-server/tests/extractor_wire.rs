@@ -2,7 +2,7 @@
 //!
 //! Drives `EXTRACTOR_LIST` through the full data-plane stack and
 //! asserts it returns the built-in extractors registered by the
-//! system-schema bootstrap (`brain.entity_mentions`, `brain.gliner`,
+//! system-schema bootstrap (`brain.entity_mentions`, `brain.classifier`,
 //! `brain.llm_predicate`). Extraction is always-on — there is no
 //! runtime enable/disable: an ENCODE into a space is extracted, and the
 //! mentions it files resolve into that space's entities.
@@ -299,7 +299,7 @@ async fn extractor_list_returns_seeded_builtins() {
             assert_eq!(r.total, 3);
             let names: Vec<&str> = r.items.iter().map(|i| i.name.as_str()).collect();
             assert!(names.contains(&"entity_mentions"));
-            assert!(names.contains(&"gliner"));
+            assert!(names.contains(&"classifier"));
             assert!(names.contains(&"llm_predicate"));
             for item in &r.items {
                 assert_eq!(item.namespace, "brain");

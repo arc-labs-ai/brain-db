@@ -1,7 +1,6 @@
 //! Live full-pipeline corpus write→read — the end-to-end accuracy gate.
 //!
-//! Boots a REAL single-shard server (a real hosted embedder + pattern + GLiNER
-//! classifier + gpt-4o-mini LLM extractor tiers, **rerank OFF** on purpose:
+//! Boots a REAL single-shard server (a real hosted embedder + pattern + the classifier + gpt-4o-mini LLM extractor tiers, **rerank OFF** on purpose:
 //! grounded memory must be accurate without a cross-encoder), ENCODEs 10
 //! deliberately-hard memories over the wire, waits for the async extraction
 //! workers to drain, then — over the SAME space connection — issues a battery
@@ -47,7 +46,7 @@
 //!
 //! Gated: runs only when `BRAIN_LIVE_LLM_API_KEY` + `BRAIN_EMBED_OPENAI_KEY` are
 //! set (CI skips). `BRAIN_EMBED_BASE_URL` selects the embedding host and
-//! defaults to OpenAI's. The GLiNER model is auto-discovered from the XDG
+//! defaults to OpenAI's. The classifier model is auto-discovered from the XDG
 //! model dir. Run inside the devcontainer:
 //!
 //! ```text
@@ -377,7 +376,9 @@ async fn corpus_write_then_read_is_accurate() {
     let _ = std::fs::remove_dir_all(&data_dir);
     std::fs::create_dir_all(&data_dir).expect("create data dir");
 
-    println!("== booting real-tier server (hosted embeddings + GLiNER + gpt-4o-mini) ==");
+    println!(
+        "== booting real-tier server (hosted embeddings + the extraction model + gpt-4o-mini) =="
+    );
     let dispatcher = build_real_dispatcher(&embed_base_url, embed_key).await;
     // Registered the way a tenant would, for the namespace this test mints
     // its key under.

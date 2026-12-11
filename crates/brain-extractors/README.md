@@ -8,7 +8,7 @@ ultimately `brain-server`. Apache-2.0.
 
 ## What it does
 
-Runs the three-tier extractor pipeline (pattern → GLiNER classifier → LLM) that
+Runs the three-tier extractor pipeline (pattern → classifier → LLM) that
 turns memory text into typed-graph candidates: entity, statement, and relation
 mentions. Tier 1 is regex-driven, Tier 2 is zero-shot NER plus a statement-kind
 pattern matcher loaded via candle, and Tier 3 calls Anthropic/OpenAI through
@@ -22,7 +22,7 @@ bridge that builds an `ExtractorRegistry` from persisted schema definitions.
 - `framework` — the `Extractor` trait, registry, output items (`EntityMention` /
   `StatementMention` / `RelationMention`), run options, and tier gating.
 - `pattern` — Tier 1 regex extraction (`PatternExtractor`, `CompiledRegex`).
-- `classifier` — Tier 2 GLiNER NER + statement-kind pattern matcher.
+- `classifier` — Tier 2 zero-shot NER + statement-kind pattern matcher.
 - `llm` — Tier 3 LLM extraction with schema validation and retries.
 - `resolver` — the entity-resolution gauntlet, including the pluggable
   disambiguator tier that asks an LLM for a second opinion when the embedding

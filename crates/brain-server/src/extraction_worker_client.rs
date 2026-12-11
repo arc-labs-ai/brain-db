@@ -17,7 +17,7 @@ use tracing::Instrument;
 #[cfg(test)]
 mod tests;
 
-use crate::config::{ClassifierWeights, ClassifierWorkerConfig};
+use crate::config::{ExtractionWorkerConfig, ExtractionWorkerWeights};
 use crate::metrics::counter::Counter;
 use crate::metrics::exposition::{emit_header, emit_histogram, emit_scalar};
 use crate::metrics::histogram::Histogram;
@@ -32,6 +32,7 @@ const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(8);
 struct Request<'a> {
     v: u8,
     batch_id: u64,
+    model: &'a str,
     labels: &'a [&'a str],
     threshold: f32,
     items: Vec<Input<'a>>,
@@ -125,14 +126,14 @@ fn unavailable(code: &'static str, reason: impl Into<String>) -> ExtractorError 
     }
 }
 
-pub struct ClassifierMetrics {
+pub struct ExtractionWorkerMetrics {
     up: AtomicBool,
     starts: Counter,
     restarts: Counter,
     batches: Histogram,
 }
 
-impl ClassifierMetrics {
+impl ExtractionWorkerMetrics {
     pub fn new() -> Self {
         Self {
             up: AtomicBool::new(false),
@@ -145,19 +146,19 @@ impl ClassifierMetrics {
     pub fn expose(&self, out: &mut String) {
         for (name, help, kind, value) in [
             (
-                "brain_classifier_worker_up",
-                "Whether the classifier worker process is running.",
+                "brain_extraction_worker_up",
+                "Whether the extraction worker process is running.",
                 "gauge",
                 u64::from(self.up.load(Relaxed)),
             ),
             (
-                "brain_classifier_cold_starts_total",
+                "brain_extraction_worker_cold_starts_total",
                 "Classifier worker process starts.",
                 "counter",
                 self.starts.get(),
             ),
             (
-                "brain_classifier_restarts_total",
+                "brain_extraction_worker_restarts_total",
                 "Classifier worker process starts after a fault.",
                 "counter",
                 self.restarts.get(),
@@ -166,7 +167,7 @@ impl ClassifierMetrics {
             emit_header(out, name, help, kind);
             emit_scalar(out, name, value);
         }
-        let name = "brain_classifier_batch_ms";
+        let name = "brain_extraction_worker_batch_ms";
         emit_header(
             out,
             name,
@@ -206,7 +207,7 @@ impl Process {
         self.backoff = (self.backoff * 2).min(MAX_RESTART_BACKOFF);
     }
 
-    fn refresh(&mut self, metrics: &ClassifierMetrics) -> io::Result<()> {
+    fn refresh(&mut self, metrics: &ExtractionWorkerMetrics) -> io::Result<()> {
         let Some(worker) = self.worker.as_mut() else {
             return Ok(());
         };
@@ -215,7 +216,7 @@ impl Process {
             metrics.up.store(false, Relaxed);
             if !status.success() {
                 self.fault();
-                tracing::warn!(exit_code = status.code(), "classifier worker exited");
+                tracing::warn!(exit_code = status.code(), "extraction worker exited");
             }
         }
         Ok(())
@@ -224,18 +225,19 @@ impl Process {
     fn stop(&mut self) {
         if let Some(worker) = self.worker.as_mut() {
             if let Err(error) = worker.child.kill() {
-                tracing::debug!(%error, "classifier worker signal failed");
+                tracing::debug!(%error, "extraction worker signal failed");
             }
         }
     }
 }
 
 struct Inner {
-    config: ClassifierWorkerConfig,
+    config: ExtractionWorkerConfig,
+    version: String,
     command: Mutex<Command>,
     socket: PathBuf,
     process: Mutex<Process>,
-    metrics: Arc<ClassifierMetrics>,
+    metrics: Arc<ExtractionWorkerMetrics>,
     active: AtomicUsize,
     next_batch: AtomicU64,
 }
@@ -246,7 +248,7 @@ impl Drop for Inner {
         process.stop();
         if let Some(worker) = process.worker.as_mut() {
             if let Err(error) = worker.child.wait() {
-                tracing::warn!(%error, "classifier worker could not be reaped");
+                tracing::warn!(%error, "extraction worker could not be reaped");
             }
         }
         self.metrics.up.store(false, Relaxed);
@@ -336,7 +338,7 @@ impl Inner {
                 (active < self.config.max_inflight_batches.get()).then(|| active + 1)
             })
             .map(|_| Admission(&self.active))
-            .map_err(|_| unavailable("overloaded", "classifier client is busy"))?;
+            .map_err(|_| unavailable("overloaded", "extraction worker client is busy"))?;
         let started = Instant::now();
         let result = self.exchange_admitted(request, started + BATCH_TIMEOUT);
         self.metrics
@@ -378,7 +380,7 @@ impl Inner {
                 }
                 Err(error) => {
                     if let Err(refresh_error) = process.refresh(&self.metrics) {
-                        tracing::warn!(error = %refresh_error, "classifier worker status unavailable");
+                        tracing::warn!(error = %refresh_error, "extraction worker status unavailable");
                     }
                     if process.worker.is_some() && error.kind() != io::ErrorKind::BrokenPipe {
                         process.stop();
@@ -464,32 +466,35 @@ fn transact(
     Ok(response)
 }
 
-pub struct ClassifierClient {
+pub struct ExtractionWorkerClient {
     inner: Arc<Inner>,
     ids: Vec<MemoryId>,
     threshold: f32,
 }
 
-impl ClassifierClient {
+impl ExtractionWorkerClient {
     pub fn new(
-        config: ClassifierWorkerConfig,
+        config: ExtractionWorkerConfig,
         data_dir: &Path,
         shards: usize,
-        metrics: Arc<ClassifierMetrics>,
+        metrics: Arc<ExtractionWorkerMetrics>,
         runtime: &tokio::runtime::Handle,
     ) -> io::Result<Self> {
-        let binary = std::env::current_exe()?.with_file_name("brain-classifier-worker");
+        let binary = std::env::current_exe()?.with_file_name("brain-extraction-worker");
         let mut command = Command::new(binary);
+        let weights = match config.weights {
+            ExtractionWorkerWeights::Q8 => "q8_0",
+            ExtractionWorkerWeights::F16 => "f16",
+        };
         command
             .env_clear()
             .stdin(Stdio::null())
             .arg("--data-dir")
             .arg(data_dir)
+            .arg("--model")
+            .arg(&config.model)
             .arg("--weights")
-            .arg(match config.weights {
-                ClassifierWeights::Q8 => "q8_0",
-                ClassifierWeights::F16 => "f16",
-            })
+            .arg(weights)
             .arg("--idle-timeout-sec")
             .arg(config.idle_timeout_sec.to_string())
             .arg("--threads")
@@ -503,9 +508,10 @@ impl ClassifierClient {
             .arg("--memory-limit-mb")
             .arg(config.memory_limit_mb.to_string());
         let inner = Arc::new(Inner {
+            version: format!("{}-worker-{weights}", config.model),
             config,
             command: Mutex::new(command),
-            socket: data_dir.join("run/classifier.sock"),
+            socket: data_dir.join("run/extraction.sock"),
             process: Mutex::default(),
             metrics,
             active: AtomicUsize::new(0),
@@ -521,7 +527,7 @@ impl ClassifierClient {
                     };
                     if let Some(mut process) = inner.process.try_lock() {
                         if let Err(error) = process.refresh(&inner.metrics) {
-                            tracing::warn!(%error, "classifier worker status unavailable");
+                            tracing::warn!(%error, "extraction worker status unavailable");
                         }
                     };
                 }
@@ -531,7 +537,7 @@ impl ClassifierClient {
         Ok(Self {
             inner,
             ids: Vec::new(),
-            threshold: brain_extractors::classifier::DEFAULT_GLINER_THRESHOLD,
+            threshold: brain_extractors::classifier::DEFAULT_CLASSIFIER_THRESHOLD,
         })
     }
 
@@ -551,11 +557,17 @@ impl ClassifierClient {
             if budget.is_some_and(ClassifyBudget::is_spent) {
                 break;
             }
-            let count = frame_width(pending, labels, self.inner.config.batch_max.get())?;
+            let count = frame_width(
+                pending,
+                labels,
+                &self.inner.config.model,
+                self.inner.config.batch_max.get(),
+            )?;
             let (group, rest) = pending.split_at(count);
             let request = Request {
                 v: VERSION,
                 batch_id: self.inner.next_batch.fetch_add(1, Relaxed),
+                model: &self.inner.config.model,
                 labels,
                 threshold: self.threshold,
                 items: group
@@ -596,12 +608,15 @@ impl ClassifierClient {
 fn frame_width(
     inputs: &[(&str, &[&str])],
     labels: &[&str],
+    model: &str,
     limit: usize,
 ) -> Result<usize, ExtractorError> {
     // Reserve space for the CBOR envelope, string headers, and row IDs.
-    let mut bytes = labels.iter().fold(128_usize, |size, label| {
-        size.saturating_add(9).saturating_add(label.len())
-    });
+    let mut bytes = labels
+        .iter()
+        .fold(128_usize.saturating_add(model.len()), |size, label| {
+            size.saturating_add(9).saturating_add(label.len())
+        });
     let width = inputs
         .iter()
         .take(limit)
@@ -636,7 +651,7 @@ fn decode_span(span: Span, text: &str, labels: &[&str]) -> Result<ClassifiedSpan
     })
 }
 
-impl ClassifierModel for ClassifierClient {
+impl ClassifierModel for ExtractionWorkerClient {
     fn predict(&self, text: &str, labels: &[&str]) -> Result<Vec<ClassifiedSpan>, ExtractorError> {
         self.predict_batch(&[(text, labels)])
             .map(|mut rows| rows.remove(0))
@@ -686,9 +701,6 @@ impl ClassifierModel for ClassifierClient {
     }
 
     fn version(&self) -> &str {
-        match self.inner.config.weights {
-            ClassifierWeights::Q8 => "gliner2.5-multi-v1-worker-q8_0",
-            ClassifierWeights::F16 => "gliner2.5-multi-v1-worker-f16",
-        }
+        &self.inner.version
     }
 }

@@ -4717,7 +4717,7 @@ fn spawn_shard_with_bounds(
     // fuse, so a shard serving with extraction off would return incoherent
     // graph-backed reads. A materialiser init error surfaces as
     // `ShardError::ExtractorInitFailed` (hard spawn failure); a tier whose
-    // dep (GLiNER model / LLM client) is absent materialises degraded and
+    // dep (classifier model / LLM client) is absent materialises degraded and
     // emits `SkippedDisabled` audit rows rather than failing to spawn.
     // The extraction pipeline (worker + queue drain) is always provisioned:
     // extraction is a non-configurable always-on capability.
@@ -5041,7 +5041,7 @@ fn spawn_shard_with_bounds(
                 let defs =
                     brain_metadata::extractor_list(&rtxn).expect("extractor_list at shard startup");
                 // Snapshot the active schema's entity-type qnames.
-                // GLiNER is zero-shot: these are the per-call labels
+                // The classifier is zero-shot: these are the per-call labels
                 // we pass to every `predict()`. Reading once at
                 // startup matches every other registry-shaped state
                 // on the shard.

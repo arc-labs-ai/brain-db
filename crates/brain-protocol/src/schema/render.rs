@@ -593,7 +593,7 @@ mod tests {
             define extractor cls {
                 kind: classifier
                 target: entity_or_statement
-                model: "gliner"
+                model: "classifier"
                 feature_extraction: builtin
                 confidence_threshold: 0.5
                 trigger: on demand

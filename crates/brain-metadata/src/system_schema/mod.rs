@@ -138,7 +138,7 @@ pub fn seed_system_schema_in(
 /// The earlier reconcile path covered extractors only, which meant a
 /// DB seeded before the rich entity-type vocabulary landed never grew
 /// the new `brain:` entity types. The classifier reads those types as
-/// its GLiNER label set, so a stale snapshot produced zero labels and
+/// its classifier label set, so a stale snapshot produced zero labels and
 /// the extraction pipeline yielded zero entities. Re-applying the whole
 /// definition set closes that gap.
 fn reconcile_system_schema(
@@ -292,7 +292,7 @@ mod tests {
         assert_eq!(all.len(), 3);
         let names: Vec<&str> = all.iter().map(|e| e.name.as_str()).collect();
         assert!(names.contains(&"entity_mentions"));
-        assert!(names.contains(&"gliner"));
+        assert!(names.contains(&"classifier"));
         assert!(names.contains(&"llm_predicate"));
         for ext in &all {
             assert_eq!(ext.namespace, "brain");
@@ -314,13 +314,13 @@ mod tests {
         )
         .unwrap()
         .expect("entity_mentions registered");
-        let gliner = crate::extractor::ops::extractor_lookup_by_qname(
+        let classifier = crate::extractor::ops::extractor_lookup_by_qname(
             &rtxn,
             DeclScope::base("brain"),
-            "gliner",
+            "classifier",
         )
         .unwrap()
-        .expect("gliner registered");
+        .expect("classifier registered");
         let llm_predicate = crate::extractor::ops::extractor_lookup_by_qname(
             &rtxn,
             DeclScope::base("brain"),
@@ -329,7 +329,7 @@ mod tests {
         .unwrap()
         .expect("llm_predicate registered");
         assert_eq!(entity_mentions.id().raw(), 1);
-        assert_eq!(gliner.id().raw(), 2);
+        assert_eq!(classifier.id().raw(), 2);
         assert_eq!(llm_predicate.id().raw(), 3);
     }
 
@@ -482,7 +482,7 @@ mod tests {
             let db = Database::create(&path).unwrap();
             seed_system_schema(&db).unwrap();
 
-            // Manually drop the `gliner` row + its qname index
+            // Manually drop the `classifier` row + its qname index
             // entry to simulate a DB that pre-dates that extractor's
             // addition. The schema-active row stays as-is so the
             // reconcile branch (not the seed branch) fires on
@@ -490,7 +490,10 @@ mod tests {
             let wtxn = db.begin_write().unwrap();
             let removed_id = {
                 let mut idx = wtxn.open_table(EXTRACTORS_BY_SCOPE_TABLE).unwrap();
-                let guard = idx.remove(&(SPACE_BASE, "brain:gliner")).unwrap().unwrap();
+                let guard = idx
+                    .remove(&(SPACE_BASE, "brain:classifier"))
+                    .unwrap()
+                    .unwrap();
                 guard.value()
             };
             {
@@ -500,7 +503,7 @@ mod tests {
             wtxn.commit().unwrap();
         }
 
-        // Reopen — reconcile should re-intern `gliner`.
+        // Reopen — reconcile should re-intern `classifier`.
         let db = Database::open(&path).unwrap();
         seed_system_schema(&db).unwrap();
 
@@ -508,12 +511,12 @@ mod tests {
         let restored = crate::extractor::ops::extractor_lookup_by_qname(
             &rtxn,
             DeclScope::base("brain"),
-            "gliner",
+            "classifier",
         )
         .unwrap()
-        .expect("gliner restored by reconciliation");
+        .expect("classifier restored by reconciliation");
         assert_eq!(restored.namespace, "brain");
-        assert_eq!(restored.name, "gliner");
+        assert_eq!(restored.name, "classifier");
     }
 
     /// Reconciliation is a no-op when the table already matches
@@ -612,7 +615,7 @@ mod tests {
     /// Regression for the `entities=0` extraction bug: a DB seeded
     /// before the full entity-type vocabulary landed (simulated here
     /// by deleting the entity-type rows) must have those types
-    /// back-filled on reopen. The classifier reads them as its GLiNER
+    /// back-filled on reopen. The classifier reads them as its model
     /// label set — a stale, empty snapshot yielded zero spans and the
     /// pipeline persisted zero entities.
     #[test]

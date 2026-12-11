@@ -28,7 +28,7 @@ follow-up, never a v1.0 blocker. See
   recall@K, system scenarios and restart-recovery. It runs today; what is
   deferred is a quiet run on reference hardware (16-core x86_64, 64 GiB RAM,
   NVMe SSD) with the wall-time numbers captured.
-- **Classifier inference latency on reference hardware.** The GLiNER forward
+- **Classifier inference latency on reference hardware.** The model forward
   pass (DeBERTa-v3 backbone → projection → label MLP → BiLSTM → markerV0 span
   head → einsum scoring → sigmoid decode) is implemented, validated against
   real weights and dispatched live. On the dev box (aarch64, `opt-level=2`) it

@@ -3,8 +3,8 @@
 Brain uses `fastino/gliner2.5-multi-v1` for local zero-shot named-entity recognition.
 The classifier runs the DeBERTa-v3 multilingual boundary model on CPU through
 Candle and `gliner-rs`. The packaged checkpoint stores encoder weights in F16
-and task-head weights in F32. Brain loads one model before server readiness and
-shares it across shards. Worker batches run on the classifier offload pool.
+and task-head weights in F32. The extraction worker loads the configured model on the first batch and
+runs inference on its CPU pool.
 
 An entity prediction carries the input label, the exact source text, a
 half-open UTF-8 byte range and confidence. The extractor projects labels back
@@ -16,10 +16,10 @@ its updated labels on the next extraction cycle.
 ```rust
 use std::path::PathBuf;
 
-use brain_extractors::{ClassifierConfig, ClassifierModel, GlinerClassifier};
+use brain_extractors::{ClassifierConfig, ClassifierModel, LocalClassifier};
 
 let config = ClassifierConfig::with_model_path(PathBuf::from("/models/gliner2.5-multi-v1"));
-let model = GlinerClassifier::load(&config)?;
+let model = LocalClassifier::load(&config)?;
 let spans = model.predict(
     "Alice Wong works at Acme Corp.",
     &["Person", "Organization"],
@@ -46,3 +46,5 @@ order. `ClassifiedSpan.char_start` and `char_end` denote byte offsets.
 
 The installer, bundle layout and real-model smoke command are described in
 [Bundled NER setup](bundled-ner.md).
+
+[GLiNER paper](https://arxiv.org/abs/2311.08526)

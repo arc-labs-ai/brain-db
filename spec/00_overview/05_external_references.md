@@ -10,7 +10,7 @@ This file collects external sources (academic papers, RFC documents, library doc
 - **BM25** — Robertson, Zaragoza (2009). *The probabilistic relevance framework: BM25 and beyond*. Foundations and Trends in Information Retrieval, 3(4).
 - **RRF (Reciprocal Rank Fusion)** — Cormack, Clarke, Buettcher (2009). *Reciprocal Rank Fusion outperforms Condorcet and individual rank learning methods*. SIGIR.
 - **IVF + Product Quantization** — Jégou, Douze, Schmid (2010). *Product quantization for nearest neighbor search*. IEEE TPAMI.
-- **GLiNER (zero-shot NER)** — Zaratiana et al. (2024). *GLiNER: Generalist Model for Named Entity Recognition using Bidirectional Transformer*. https://arxiv.org/abs/2311.08526
+- [Zero-shot NER model reference](../../crates/brain-extractors/docs/gliner.md).
 - **BGE-small-en-v1.5** — BAAI (2023). Model card: https://huggingface.co/BAAI/bge-small-en-v1.5
 - **bge-reranker-base** — BAAI (2023). 110M parameters, MIT-licensed. Model card: https://huggingface.co/BAAI/bge-reranker-base — the cross-encoder a reranker would load. **No cross-encoder ships**: the image carries only the embedding model and the NER model, and enabling rerank without a model on disk is a fatal boot error.
 - **CRC32C** — Castagnoli et al. (1993). Used in Brain's frame headers and WAL records.

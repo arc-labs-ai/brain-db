@@ -262,8 +262,8 @@ drain_per_cycle = 32
 # batch_size is the derivation fan-out: provider calls one micro-batch issues at
 # once. Left unset it is resolved from the shard's request lane, which is the
 # resource a wider fan-out was measured to saturate, and reported at
-# GET /v1/bounds. Set the classifier worker batch cap separately with
-# [extraction.classifier] batch_max.
+# GET /v1/bounds. Set the extraction worker batch cap separately with
+# [extraction.worker] batch_max.
 channel_capacity = 1024
 skip_already_extracted = true
 # Re-extract a namespace's already-committed memories on a new schema upload.
@@ -395,9 +395,10 @@ enabled = false
 # or summarizer-ollama (a locally hosted model) and set this accordingly.
 backend = "disabled"
 
-# The classifier worker and model bundle ship in the image.
-[extraction.classifier]
+# The extraction worker and model bundle ship in the image.
+[extraction.worker]
 mode = "worker"          # worker | disabled
+model = "gliner2.5-multi-v1"
 weights = "q8_0"         # q8_0 | f16
 idle_timeout_sec = 300
 threads = 0              # use the cores left after shards

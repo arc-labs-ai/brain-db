@@ -41,7 +41,7 @@ const MODEL_DIR_NAME: &str = "bge-reranker-base";
 const ENV_VAR: &str = "BRAIN_RERANK_MODEL_DIR";
 
 /// Resolve the cross-encoder model directory using the discovery
-/// strategy `brain-extractors` uses for GLiNER:
+/// strategy `brain-extractors` uses for local classifier inference:
 /// explicit env var → `$XDG_DATA_HOME` →
 /// `$HOME/.local/share/brain/models/`.
 ///

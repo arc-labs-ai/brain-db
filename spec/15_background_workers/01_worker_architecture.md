@@ -80,7 +80,7 @@ the requests it competes with necessarily share one executor. Priority is the
 only lever that exists here.
 
 Share accounting cannot preempt work that never yields, so one worker needed a
-second mechanism: the classifier tier's GLiNER forward pass is ~3.8 s of
+second mechanism: the classifier tier's model forward pass is ~3.8 s of
 uninterruptible CPU per micro-batch with no await point inside it, and it runs
 on Glommio's blocking pool rather than the reactor thread. See
 [11. Extractor tiers](../11_extractors/01_extractor_tiers.md).
