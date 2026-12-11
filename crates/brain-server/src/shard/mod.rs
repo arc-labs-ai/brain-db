@@ -72,6 +72,7 @@ mod derived_sweep;
 pub mod keys;
 pub mod llm_bridge;
 pub mod llm_setup;
+pub mod quarantine;
 mod rebuild;
 pub mod restore;
 mod snapshot_bundle;
