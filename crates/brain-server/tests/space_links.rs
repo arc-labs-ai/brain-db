@@ -95,6 +95,7 @@ async fn wire_memory_edges(client: &mut Client, space: Space) -> Vec<([u8; 16], 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn link_stages_settle_in_their_space_and_edges_stay_there() {
+    support_harness::install_multi_namespace_bounds();
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let server =
         start_with_real_keystore_with_dispatcher(data_dir.path(), keyword_dispatcher()).await;
@@ -245,6 +246,7 @@ async fn link_stages_settle_in_their_space_and_edges_stay_there() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_disabled_link_stage_settles_empty() {
+    support_harness::install_multi_namespace_bounds();
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let server =
         start_with_real_keystore_from_config(data_dir.path(), keyword_dispatcher(), |cfg| {
@@ -342,6 +344,7 @@ fn boot_refuses_an_auto_edge_top_k_above_the_link_cap() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn derived_writes_sharing_one_background_seat_lose_no_work() {
     const MEMORIES: usize = 24;
+    support_harness::install_multi_namespace_bounds();
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let scratch = tempfile::tempdir().expect("scratch for store copies");
     let server =

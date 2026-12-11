@@ -223,7 +223,10 @@ impl Client {
     }
 }
 
+static TELEMETRY_FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn receipts() -> ([Receipt; 2], String) {
+    let _fixture = TELEMETRY_FIXTURE.lock().await;
     let data = tempfile::tempdir().expect("telemetry fixture");
     let server = support_harness::start_with_real_keystore(data.path()).await;
     let mut client = Client::connect(&server, &server.token).await;
@@ -325,6 +328,7 @@ async fn scrape(server: &support_harness::Server) -> String {
 
 #[tokio::test]
 async fn drops_are_counted() {
+    let _fixture = TELEMETRY_FIXTURE.lock().await;
     let data = tempfile::tempdir().expect("telemetry fixture");
     let server = support_harness::start_with_sampled_tracing(data.path()).await;
     let mut client = Client::connect(&server, &server.token).await;
@@ -406,6 +410,7 @@ fn identity_label(key: &str) -> bool {
 
 #[tokio::test]
 async fn no_tenant_labels() {
+    let _fixture = TELEMETRY_FIXTURE.lock().await;
     let catalog = metrics_catalog::Catalog::parse();
     let names = catalog.names();
     assert!(names.contains("brain_operation_duration_seconds"));
@@ -495,6 +500,7 @@ async fn median_space_list_p99(client: &mut Client) -> Duration {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stalled_collector_does_not_slow_requests() {
+    let _fixture = TELEMETRY_FIXTURE.lock().await;
     let data = tempfile::tempdir().expect("telemetry fixture");
     let server = support_harness::start_with_sampled_tracing(data.path()).await;
     let mut client = Client::connect(&server, &server.token).await;

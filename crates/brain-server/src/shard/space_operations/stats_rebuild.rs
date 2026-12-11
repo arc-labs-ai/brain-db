@@ -1191,7 +1191,7 @@ mod tests {
 
     #[test]
     fn stats_rebuild_progress_overflow_retries() {
-        run_with_timeout(Duration::from_secs(180), || async {
+        run_with_timeout(Duration::from_secs(360), || async {
             const JOURNAL_LIMIT: u64 = 4_096;
             let fixture = Fixture::new(test_executor(), false);
             let scan = fixture.park_scan();

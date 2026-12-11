@@ -1929,9 +1929,19 @@ impl brain_embed::Dispatcher for NativeFixtureEmbedder {
     }
 }
 
+fn spawn_two_namespace_shard(
+    config: super::super::ShardSpawnConfig,
+) -> (super::super::ShardHandle, super::super::ShardJoiner) {
+    let bounds = brain_core::bounds::MachineBounds {
+        open_namespace_stores_per_shard: 2,
+        ..*brain_core::bounds::active()
+    };
+    super::super::spawn_shard_with_bounds(0, config, &bounds).unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exact_space_refuses_namespace_writes_that_skip_its_generation() {
-    use super::super::{spawn_shard, DispatchError, ShardSpawnConfig};
+    use super::super::{DispatchError, ShardSpawnConfig};
     use brain_embed::Dispatcher;
     use brain_ops::DispatchOutcome;
     use brain_protocol::{RequestBody, ResponseBody};
@@ -1954,7 +1964,7 @@ async fn exact_space_refuses_namespace_writes_that_skip_its_generation() {
         .with_generation_custody(Some(keys))
         .with_fixture_extractor_drain_disabled();
     config.rerank.enabled = false;
-    let (handle, joiner) = spawn_shard(0, config).unwrap();
+    let (handle, joiner) = spawn_two_namespace_shard(config);
     let encode = EncodeRequest {
         text: TEXT.into(),
         session_id: 9,
@@ -5416,7 +5426,7 @@ fn metadata_session_rows(dir: &std::path::Path) -> u64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_reasoning_walk_is_scoped_and_excludes_erased_evidence() {
-    use super::super::{spawn_shard, ShardSpawnConfig};
+    use super::super::ShardSpawnConfig;
     use brain_metadata::api_keys::bits::{ENCODE, LINK, RECALL};
     use brain_ops::DispatchOutcome;
     use brain_protocol::envelope::request::{
@@ -5452,7 +5462,7 @@ async fn native_reasoning_walk_is_scoped_and_excludes_erased_evidence() {
         .with_fixture_key_sources()
         .with_generation_custody(Some(keys))
         .with_fixture_extractor_drain_disabled();
-    let (handle, joiner) = spawn_shard(0, config).unwrap();
+    let (handle, joiner) = spawn_two_namespace_shard(config);
     let send = |request, caller: &RequestCaller| {
         handle.dispatch_op(request, caller.clone(), tracing::Span::none())
     };

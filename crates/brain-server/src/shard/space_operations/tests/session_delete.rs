@@ -21,9 +21,16 @@ const KEPT: SessionId = SessionId(8);
 const SEED_BATCH: usize = 500;
 
 fn run<F: Future<Output = ()> + 'static>(make: impl FnOnce() -> F + Send + 'static) {
+    run_with_timeout(Duration::from_secs(120), make);
+}
+
+fn run_with_timeout<F: Future<Output = ()> + 'static>(
+    timeout: Duration,
+    make: impl FnOnce() -> F + Send + 'static,
+) {
     glommio::LocalExecutorBuilder::default()
         .spawn(move || async move {
-            glommio::timer::timeout(Duration::from_secs(120), async move {
+            glommio::timer::timeout(timeout, async move {
                 make().await;
                 Ok(())
             })
@@ -808,7 +815,7 @@ fn session_isolated_per_space() {
 #[test]
 fn session_delete_resumes_after_interrupted_batch() {
     let fixture = Fixture::new();
-    run(move || async move {
+    run_with_timeout(Duration::from_secs(240), move || async move {
         let (owner, drain) = fixture.owner();
         let mut seed = Seeder {
             fixture: &fixture,

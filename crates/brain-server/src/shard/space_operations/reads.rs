@@ -267,6 +267,7 @@ impl SpaceOperations {
         request: RecallRequest,
         ctx: &OpsContext,
         deadline_at: std::time::Instant,
+        clock: &brain_telemetry::StageClock,
     ) -> Result<RecallResponseFrame, OpError> {
         caller.require(brain_metadata::api_keys::bits::RECALL, "RECALL")?;
         require_scope(&caller)?;
@@ -305,7 +306,9 @@ impl SpaceOperations {
         .await
         .map_err(|_| {
             OpError::RecallInterrupted(brain_planner::executor::QueryInterrupted::Deadline)
-        })??;
+        })?;
+        clock.mark(brain_protocol::receipt::Stage::Embed);
+        let query = query?;
         deadline.check().map_err(OpError::RecallInterrupted)?;
         let key = self.slot_key(&caller).await?;
         let (published, reader) = if let Some(pinned) = pinned_reader {
@@ -323,16 +326,22 @@ impl SpaceOperations {
             (published, read.records().clone())
         };
         let span = tracing::Span::current();
-        glommio::executor()
+        let (result, stages) = glommio::executor()
             .spawn_blocking(move || {
                 span.in_scope(|| {
-                    deadline.check().map_err(OpError::RecallInterrupted)?;
+                    let mut stages = brain_ops::handlers::recall::ResidentRecallStages::default();
                     let keys = published.keys();
-                    let result = query.execute(&reader, deadline, txn_context, |subject| {
-                        #[cfg(feature = "wal-crash-test-hooks")]
-                        tracing::debug!("recall worker key lookup");
-                        keys.payload_key(subject).map(ReadPayloadKey)
-                    });
+                    let result = query.execute_recorded(
+                        &reader,
+                        deadline,
+                        txn_context,
+                        |subject| {
+                            #[cfg(feature = "wal-crash-test-hooks")]
+                            tracing::debug!("recall worker key lookup");
+                            keys.payload_key(subject).map(ReadPayloadKey)
+                        },
+                        &mut stages,
+                    );
                     #[cfg(feature = "wal-crash-test-hooks")]
                     tracing::debug!(
                         cancelled = matches!(
@@ -343,9 +352,13 @@ impl SpaceOperations {
                         ),
                         "recall worker finished"
                     );
-                    result
+                    (result, stages)
                 })
             })
-            .await
+            .await;
+        for (stage, end) in stages.ends() {
+            clock.mark_at(stage, end);
+        }
+        result
     }
 }

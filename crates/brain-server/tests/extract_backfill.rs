@@ -294,6 +294,7 @@ fn backfill_path(server: &Server, selector: &str) -> String {
 /// + that the handler walked all three rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backfill_all_enqueues_every_memory() {
+    support_harness::install_multi_namespace_bounds();
     let data_dir = TempDir::new().expect("tmp");
     let server = start_with_namespaces(data_dir.path(), &["test"]).await;
     let mut client = connect_active_space(&server, &server.token).await;
@@ -328,6 +329,7 @@ async fn backfill_all_enqueues_every_memory() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backfill_since_zero_matches_all_active() {
+    support_harness::install_multi_namespace_bounds();
     let data_dir = TempDir::new().expect("tmp");
     let server = start_with_namespaces(data_dir.path(), &["test"]).await;
     let mut client = connect_active_space(&server, &server.token).await;
@@ -355,6 +357,7 @@ async fn backfill_since_zero_matches_all_active() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backfill_memory_id_targets_one_row() {
+    support_harness::install_multi_namespace_bounds();
     let data_dir = TempDir::new().expect("tmp");
     let server = start_with_namespaces(data_dir.path(), &["test"]).await;
     let mut client = connect_active_space(&server, &server.token).await;
@@ -383,6 +386,7 @@ async fn backfill_memory_id_targets_one_row() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backfill_rejects_empty_selector_400() {
+    support_harness::install_multi_namespace_bounds();
     let data_dir = TempDir::new().expect("tmp");
     let server = start_in(data_dir.path(), 1).await;
 
@@ -399,6 +403,7 @@ async fn backfill_rejects_empty_selector_400() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backfill_rejects_conflicting_selectors_400() {
+    support_harness::install_multi_namespace_bounds();
     let data_dir = TempDir::new().expect("tmp");
     let server = start_in(data_dir.path(), 1).await;
 
@@ -421,6 +426,7 @@ async fn backfill_rejects_conflicting_selectors_400() {
 /// selector is `400`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backfill_is_scoped_to_one_space() {
+    support_harness::install_multi_namespace_bounds();
     let data_dir = TempDir::new().expect("tmp");
     let server = start_with_namespaces(data_dir.path(), &["test", "other"]).await;
 

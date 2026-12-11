@@ -316,6 +316,7 @@ const CUE: &str = "quarterly vault phrase";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wide_recall_refuses_and_single_space_recall_stays_isolated() {
+    support_harness::install_multi_namespace_bounds();
     let data_dir = TempDir::new().expect("data dir");
     let server = start_with_real_keystore(data_dir.path()).await;
     let addr = server.data_plane_addr;

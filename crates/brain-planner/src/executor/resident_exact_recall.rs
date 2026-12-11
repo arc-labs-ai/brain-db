@@ -59,6 +59,7 @@ pub struct ExactRecallInputs<'a> {
     limits: RecallLimits,
     read_at_unix_nanos: u64,
     salience_floor: f32,
+    retrieval_end: Option<&'a mut Option<Instant>>,
 }
 
 /// Limits resolved once per recall; a caller may only lower them.
@@ -115,7 +116,14 @@ impl<'a> ExactRecallInputs<'a> {
             limits: RecallLimits::default(),
             read_at_unix_nanos: 0,
             salience_floor: 0.0,
+            retrieval_end: None,
         }
+    }
+
+    /// Record when candidate retrieval hands off to fusion.
+    pub fn recording_retrieval_end(mut self, end: &'a mut Option<Instant>) -> Self {
+        self.retrieval_end = Some(end);
+        self
     }
 
     /// Reads salience as of `now_unix_nanos`. Without a read time, each hit's
@@ -1571,7 +1579,7 @@ impl ResidentSpaceUse {
         &self,
         plan: &ExactRecallPlan,
         deadline: QueryDeadline,
-        inputs: ExactRecallInputs<'_>,
+        mut inputs: ExactRecallInputs<'_>,
         accepts: impl Fn(&MemoryMetadata) -> bool,
         mut keys: impl FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
         capture_trace: bool,
@@ -1782,6 +1790,9 @@ impl ResidentSpaceUse {
                         }
                     }
 
+                    if let Some(end) = inputs.retrieval_end.as_deref_mut() {
+                        *end = Some(Instant::now());
+                    }
                     let fusion_start = metrics.is_some().then(Instant::now);
                     context.check()?;
                     let lanes = fusion_lanes(&pipeline, semantic, lexical);
@@ -1959,6 +1970,9 @@ impl ResidentSpaceUse {
             None => None,
         };
 
+        if let Some(end) = inputs.retrieval_end {
+            end.get_or_insert_with(Instant::now);
+        }
         if let (Some(metrics), Some(start)) = (&mut metrics, started) {
             metrics.elapsed = start.elapsed();
         }

@@ -7108,7 +7108,7 @@ async fn shard_main_loop(
                                     ))
                                 }
                                 brain_ops::OwnerRequest::Encode(request) => space_operations
-                                    .encode(caller, request, &ops, writer)
+                                    .encode(caller, request, &ops, writer, &clock)
                                     .await
                                     .map(|(response, written, version)| {
                                         memories_written = written;
@@ -7143,6 +7143,7 @@ async fn shard_main_loop(
                                         request,
                                         &authorized_ops,
                                         query_deadline_at.expect("RECALL has a dispatch deadline"),
+                                        &clock,
                                     )
                                     .await
                                     .map(|response| brain_ops::DispatchOutcome::single(

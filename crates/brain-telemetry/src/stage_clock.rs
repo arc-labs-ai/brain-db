@@ -24,6 +24,11 @@ impl StageClock {
     }
 
     pub fn mark(&self, stage: Stage) {
+        self.mark_at(stage, Instant::now());
+    }
+
+    /// Mark a stage at the time it ended on the worker serving the request.
+    pub fn mark_at(&self, stage: Stage, now: Instant) {
         let index = stage as usize;
         let bit = 1 << index;
         let marked = self.marked.get();
@@ -31,7 +36,6 @@ impl StageClock {
             self.twice.set(self.twice.get().saturating_add(1));
             return;
         }
-        let now = Instant::now();
         let previous = self.last.replace(now);
         let elapsed_us = now.duration_since(self.start).as_micros()
             - previous.duration_since(self.start).as_micros();

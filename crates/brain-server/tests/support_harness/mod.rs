@@ -330,6 +330,26 @@ pub async fn start_with_real_keystore_drain_disabled(data_dir: &Path) -> Server 
     .await
 }
 
+/// Budget two namespaces and three resident spaces at the default per-space size.
+pub fn install_multi_namespace_bounds() {
+    use brain_core::bounds::{install, space_registry_bounds, MachineBounds};
+
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let defaults = MachineBounds::default();
+        let slot = space_registry_bounds(&defaults, defaults.requests_per_shard);
+        let bounds = MachineBounds {
+            open_namespace_stores_per_shard: 2,
+            space_records_cache_share_bytes: 3 * slot.slot_charge_bytes(),
+            ..defaults
+        };
+        assert!(
+            install(bounds),
+            "install bounds before starting a fixture shard"
+        );
+    });
+}
+
 /// [`start_with_real_keystore`] embedding on `dispatcher`.
 pub async fn start_with_real_keystore_with_dispatcher(
     data_dir: &Path,
@@ -741,8 +761,9 @@ pub fn operation_response(payload: &[u8]) -> &[u8] {
     let (envelope, body) = brain_protocol::envelope::ResponseEnvelope::decode_prefix(payload)
         .expect("decode the response envelope");
     assert_eq!(
-        envelope.server_request_id,
-        envelope.receipt.server_request_id
+        envelope.server_request_id != envelope.receipt.server_request_id,
+        envelope.receipt.replayed,
+        "only a replay carries the original operation's receipt ID"
     );
     body
 }

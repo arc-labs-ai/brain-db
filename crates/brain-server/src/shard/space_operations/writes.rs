@@ -42,7 +42,7 @@ use super::derivation::{
 };
 use super::derived_index::{EntityVectorsWrite, LinkWrite, PendingEntityVectors, PendingLinks};
 use super::edit::{EditWrite, PendingEdit};
-use super::encode::{AppliedEncode, ContentHitWrite, EncodeWrite, PendingEncode};
+use super::encode::{ContentHitWrite, EncodeAnswer, EncodeStages, EncodeWrite, PendingEncode};
 use super::erasure::{PendingSubjectErase, SpaceSubjectErasure, SubjectEraseWrite};
 use super::errors::{owner_faulted, unavailable};
 use super::now_unix_nanos;
@@ -86,7 +86,7 @@ pub trait SlotJob: Send + 'static {
 /// Every write a space serialises, each with its caller's reply.
 pub enum SlotWrite {
     /// An ENCODE with ACK that inserts one memory.
-    Encode(EncodeWrite, LaneReply<AppliedEncode>),
+    Encode(EncodeWrite, LaneReply<EncodeAnswer>),
     /// An ENCODE probe: a prior receipt or a content hit, never a WAL record.
     ContentHit(ContentHitWrite, LaneReply<Option<SpaceEncodeReceipt>>),
     /// TXN_COMMIT of a scoped transaction.
@@ -128,7 +128,7 @@ pub enum SlotWrite {
 }
 
 impl SlotJob for EncodeWrite {
-    type Output = AppliedEncode;
+    type Output = EncodeAnswer;
 
     fn into_write(self, reply: LaneReply<Self::Output>) -> SlotWrite {
         SlotWrite::Encode(self, reply)
@@ -572,7 +572,7 @@ pub enum Effect {
 pub struct Answer(Reply);
 
 enum Reply {
-    Encode(LaneReply<AppliedEncode>, Result<AppliedEncode, OpError>),
+    Encode(LaneReply<EncodeAnswer>, Result<EncodeAnswer, OpError>),
     ContentHit(
         LaneReply<Option<SpaceEncodeReceipt>>,
         Result<Option<SpaceEncodeReceipt>, OpError>,
@@ -630,6 +630,12 @@ enum Reply {
 }
 
 impl Answer {
+    pub fn record_encode_stages(&mut self, stages: EncodeStages) {
+        if let Reply::Encode(_, Ok(answer)) = &mut self.0 {
+            answer.record_stages(stages);
+        }
+    }
+
     pub fn send(self) {
         match self.0 {
             Reply::Encode(reply, result) => reply.send(result),
@@ -671,7 +677,7 @@ pub enum Staged {
 
 /// A staged write waiting for its WAL record's disposition, with its reply.
 pub enum PendingWrite {
-    Encode(Box<PendingEncode>, LaneReply<AppliedEncode>),
+    Encode(Box<PendingEncode>, LaneReply<EncodeAnswer>),
     Transaction(Box<PendingTransaction>, LaneReply<TxnCommitResponse>),
     Single(Box<PendingTransaction>, LaneReply<ResponseBody>),
     Claim(Box<PendingClaim>, LaneReply<StatementCreateResponse>),
@@ -730,11 +736,14 @@ impl Finished {
 /// Decide `write` against the space. Blocking; never awaits.
 pub fn stage(ctx: &mut LaneCtx<'_>, write: SlotWrite) -> Staged {
     match write {
-        SlotWrite::Encode(job, reply) => {
-            attach(job.stage(ctx), reply, Reply::Encode, |pending, reply| {
-                PendingWrite::Encode(Box::new(pending), reply)
-            })
-        }
+        SlotWrite::Encode(job, reply) => attach(
+            job.stage(ctx),
+            reply,
+            |reply, result| {
+                Reply::Encode(reply, result.map(|applied| EncodeAnswer::new(Ok(applied))))
+            },
+            |pending, reply| PendingWrite::Encode(Box::new(pending), reply),
+        ),
         SlotWrite::ContentHit(job, reply) => attach(
             job.stage(ctx),
             reply,
@@ -856,7 +865,7 @@ pub fn finish(
             let (effect, result) = pending.finish(ctx, outcome);
             Finished {
                 effect,
-                answer: Answer(Reply::Encode(reply, result)),
+                answer: Answer(Reply::Encode(reply, Ok(EncodeAnswer::new(result)))),
             }
         }
         PendingWrite::Transaction(pending, reply) => {
@@ -996,11 +1005,11 @@ pub fn finish(
     finished
 }
 
-fn attach<T, P>(
+fn attach<T, P, O>(
     stage: Stage<T, P>,
-    reply: LaneReply<T>,
-    answer: impl FnOnce(LaneReply<T>, Result<T, OpError>) -> Reply,
-    pending: impl FnOnce(P, LaneReply<T>) -> PendingWrite,
+    reply: LaneReply<O>,
+    answer: impl FnOnce(LaneReply<O>, Result<T, OpError>) -> Reply,
+    pending: impl FnOnce(P, LaneReply<O>) -> PendingWrite,
 ) -> Staged {
     match stage {
         Stage::Answer(result) => Staged::Answered(Answer(answer(reply, result))),

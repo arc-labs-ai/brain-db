@@ -4,6 +4,7 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Instant;
 
 use brain_core::{NamespaceId, RequestId, SubjectId, TrustTier, VECTOR_DIM};
 use brain_metadata::{tables::memory::MemorySubject, GenerationRootKeys, SpaceEncodeReceipt};
@@ -16,12 +17,14 @@ use brain_ops::writer::{wal_map::space_encode_to_wal_payload, WalSinkError};
 use brain_ops::{OpError, OpsContext, RealWriterHandle, RequestCaller};
 use brain_planner::executor::ResidentSpaceRead;
 use brain_planner::executor::ResidentSpaceUse;
+use brain_protocol::receipt::Stage as ReceiptStage;
 use brain_protocol::{EncodeRequest, EncodeResponse, WaitMode};
 use brain_storage::wal::{
     payload::{SpaceEncodeEffects, SpaceEncodePayload},
     Lsn,
 };
 use brain_storage::SpaceIdentity;
+use brain_telemetry::StageClock;
 
 use super::custody::CustodyError;
 use super::errors::{custody_refusal, unavailable};
@@ -101,6 +104,71 @@ pub struct PendingEncode {
     request_id: RequestId,
     lexical: Vec<LexicalChange>,
     schema: EncodeSchema,
+}
+
+/// A terminal ENCODE result with the stage boundaries reached on its lane.
+pub struct EncodeAnswer {
+    result: Result<AppliedEncode, OpError>,
+    stages: Option<EncodeStages>,
+}
+
+impl EncodeAnswer {
+    pub fn new(result: Result<AppliedEncode, OpError>) -> Self {
+        Self {
+            result,
+            stages: None,
+        }
+    }
+
+    pub fn record_stages(&mut self, stages: EncodeStages) {
+        self.stages = Some(stages);
+    }
+
+    fn timed(self, clock: &StageClock) -> Result<AppliedEncode, OpError> {
+        if let Some(stages) = self.stages {
+            stages.record(clock);
+        }
+        self.result
+    }
+
+    #[cfg(test)]
+    fn into_receipt(self) -> Result<SpaceEncodeReceipt, OpError> {
+        self.result.map(AppliedEncode::into_receipt)
+    }
+}
+
+pub struct EncodeStages {
+    wal: Instant,
+    apply: Option<Instant>,
+    index: Option<Instant>,
+}
+
+impl EncodeStages {
+    pub fn wal_finished() -> Self {
+        Self {
+            wal: Instant::now(),
+            apply: None,
+            index: None,
+        }
+    }
+
+    pub fn apply_finished(&mut self) {
+        self.apply = Some(Instant::now());
+    }
+
+    pub fn index_finished(&mut self) {
+        self.index = Some(Instant::now());
+    }
+
+    fn record(self, clock: &StageClock) {
+        clock.mark_at(ReceiptStage::Wal, self.wal);
+        if let Some(apply) = self.apply {
+            clock.mark_at(ReceiptStage::Apply, apply);
+        }
+        if let Some(index) = self.index {
+            clock.mark_at(ReceiptStage::Index, index);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -215,6 +283,7 @@ impl SpaceOperations {
         request: EncodeRequest,
         ctx: &OpsContext,
         writer: Arc<RealWriterHandle>,
+        clock: &StageClock,
     ) -> Result<(EncodeResponse, Option<u64>, Option<u64>), OpError> {
         let (txn_id, wait) = (request.txn_id, request.wait);
         let validated = ValidatedNativeEncode::new(request, &caller, &ctx.planner_ctx)?;
@@ -228,7 +297,7 @@ impl SpaceOperations {
         let prepared = validated.select(ctx, key.namespace(), identity).await?;
         if let Some(txn_id) = txn_id {
             return self
-                .encode_in_transaction(caller, txn_id, prepared, ctx, writer)
+                .encode_in_transaction(caller, txn_id, prepared, ctx, writer, clock)
                 .await
                 .map(|response| (response, None, None));
         }
@@ -247,15 +316,16 @@ impl SpaceOperations {
                 "selected ENCODE embedding model does not match the shard's active model".into(),
             ));
         }
-        let vector = Box::new(prepared.embed().await?);
+        let vector = prepared.embed().await;
+        clock.mark(ReceiptStage::Embed);
         let write = EncodeWrite::Native {
             caller,
             prepared: Box::new(prepared),
-            vector,
+            vector: Box::new(vector?),
             writer,
         };
-        let applied = self.submit(key, write, JobClass::Foreground, None).await?;
-        Ok(applied.response())
+        let answer = self.submit(key, write, JobClass::Foreground, None).await?;
+        Ok(answer.timed(clock)?.response())
     }
 
     async fn encode_in_transaction(
@@ -265,6 +335,7 @@ impl SpaceOperations {
         prepared: PreparedNativeEncode,
         ctx: &OpsContext,
         writer: Arc<RealWriterHandle>,
+        clock: &StageClock,
     ) -> Result<EncodeResponse, OpError> {
         let authority = transaction_authority(
             prepared.identity(),
@@ -308,7 +379,9 @@ impl SpaceOperations {
             ));
         }
 
-        let vector = prepared.embed().await?;
+        let vector = prepared.embed().await;
+        clock.mark(ReceiptStage::Embed);
+        let vector = vector?;
         let authority_for_admission = authority.clone();
         let store = Arc::clone(&ctx.txn_store);
         let session_id = prepared.session_id().raw();
@@ -381,7 +454,7 @@ impl SpaceOperations {
             None,
         )
         .await
-        .map(AppliedEncode::into_receipt)
+        .and_then(EncodeAnswer::into_receipt)
     }
 
     /// A reader of the caller's generation, held across a transactional

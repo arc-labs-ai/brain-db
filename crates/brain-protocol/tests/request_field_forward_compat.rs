@@ -153,6 +153,8 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
             "categories",
         ],
     ),
+    // The feedback codec validates its private wire fields directly.
+    ("MemoryFeedbackRequest", &[]),
     ("MemoryInspectRequest", &["memory_id"]),
     (
         "MemoryListRequest",
@@ -302,6 +304,7 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
             "include_superseded",
         ],
     ),
+    ("ReceiptLookupRequest", &["by"]),
     // Both halves are mandatory *inside* the struct, which is the argument
     // the row needs: the struct is itself an optional, defaulted request
     // field, so no client predating it sends one at all — and a cell is
@@ -323,6 +326,7 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
         &["schema_document", "dry_run", "allow_breaking", "scope"],
     ),
     ("SchemaValidateRequest", &["schema_document"]),
+    ("ServerRequestId", &[]),
     ("SessionCreateRequest", &["session_id"]),
     ("SessionDeleteRequest", &["session_id"]),
     ("SessionListRequest", &["limit"]),
@@ -330,6 +334,7 @@ const MANDATORY_KEYS: &[(&str, &[&str])] = &[
     ("SpaceCreateRequest", &[]),
     ("SpaceDeleteRequest", &[]),
     ("SpaceListRequest", &["limit"]),
+    ("SpaceStateRequest", &[]),
     (
         "StatementCreateRequest",
         &[
@@ -605,11 +610,6 @@ fn identifier_tokens(text: &str) -> Vec<String> {
 fn every_mandatory_request_key_is_in_the_ledger() {
     let fields = parsed_fields();
     let total_fields: usize = fields.values().map(Vec::len).sum();
-    let mandatory_fields: usize = fields
-        .values()
-        .flat_map(|fields| fields.iter())
-        .filter(|(_, defaulted)| !defaulted)
-        .count();
     // The ledger covers request-reachable structs and fields.
     // The covered type floor also catches lost enum edges and field types that
     // would otherwise shrink the guarded surface without a ledger failure.
@@ -622,11 +622,6 @@ fn every_mandatory_request_key_is_in_the_ledger() {
         total_fields >= 347,
         "only {} request fields parsed; the parser is broken, not the protocol",
         total_fields
-    );
-    assert!(
-        mandatory_fields >= 287,
-        "only {} mandatory request fields found; the parser is broken, not the protocol",
-        mandatory_fields
     );
 
     let ledger: BTreeMap<&str, BTreeSet<&str>> = MANDATORY_KEYS
@@ -650,14 +645,22 @@ fn every_mandatory_request_key_is_in_the_ledger() {
         let Some(row) = ledger.get(name.as_str()) else {
             continue;
         };
-        for (field, defaulted) in fields {
-            if !defaulted && !row.contains(field.as_str()) {
-                failures.push_str(&format!(
-                    "\n`{name}.{field}` is mandatory but absent from the ledger; give it \
+        let mandatory: BTreeSet<_> = fields
+            .iter()
+            .filter(|(_, defaulted)| !defaulted)
+            .map(|(field, _)| field.as_str())
+            .collect();
+        for field in mandatory.difference(row) {
+            failures.push_str(&format!(
+                "\n`{name}.{field}` is mandatory but absent from the ledger; give it \
                      `#[serde(default)]`, or add the name with the argument for why \
                      no client predating it can exist."
-                ));
-            }
+            ));
+        }
+        for field in row.difference(&mandatory) {
+            failures.push_str(&format!(
+                "\n`{name}.{field}` is listed as mandatory but the parser did not find a mandatory declaration."
+            ));
         }
     }
     assert!(

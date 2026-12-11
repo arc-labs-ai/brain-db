@@ -99,8 +99,8 @@ async fn round_trip_receipted(
         brain_protocol::envelope::ResponseEnvelope::decode_prefix(&resp.payload)
             .expect("response envelope");
     assert_eq!(
-        envelope.server_request_id,
-        envelope.receipt.server_request_id
+        envelope.server_request_id != envelope.receipt.server_request_id,
+        envelope.receipt.replayed
     );
     let body = ResponseBody::decode(
         Opcode::from_u16(resp_opcode).expect("known opcode"),

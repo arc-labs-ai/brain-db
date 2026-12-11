@@ -73,6 +73,7 @@ fn embedded_any(dispatcher: &KeywordDispatcher, candidate: &str) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn entities_resolve_by_vector_only_in_their_own_space() {
+    support_harness::install_multi_namespace_bounds();
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let server =
         start_with_real_keystore_with_dispatcher(data_dir.path(), keyword_dispatcher()).await;
@@ -139,6 +140,7 @@ async fn entities_resolve_by_vector_only_in_their_own_space() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn another_models_vectors_answer_not_found() {
+    support_harness::install_multi_namespace_bounds();
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let dispatcher = keyword_dispatcher();
     let server =
@@ -173,6 +175,7 @@ async fn another_models_vectors_answer_not_found() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_space_without_entity_vectors_answers_not_found_without_embedding() {
+    support_harness::install_multi_namespace_bounds();
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let dispatcher = keyword_dispatcher();
     let server =
@@ -206,6 +209,7 @@ async fn a_space_without_entity_vectors_answers_not_found_without_embedding() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_index_over_capacity_answers_not_found() {
+    support_harness::install_multi_namespace_bounds();
     let capacity = brain_core::bounds::space_registry_bounds(brain_core::bounds::active(), 1)
         .slot_store()
         .warm_vector_rows()
@@ -265,6 +269,7 @@ async fn an_index_over_capacity_answers_not_found() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_entity_that_loses_its_name_settles_and_its_hint_clears() {
+    support_harness::install_multi_namespace_bounds();
     let data_dir = tempfile::tempdir().expect("isolated data directory");
     let scratch = tempfile::tempdir().expect("scratch for store copies");
     let dispatcher = keyword_dispatcher();

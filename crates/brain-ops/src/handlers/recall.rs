@@ -525,12 +525,38 @@ impl ResidentRecall {
         resident: &ResidentSpaceRead,
         deadline: QueryDeadline,
         txn_context: Option<RecallTxnContext>,
+        keys: impl FnMut(Option<brain_core::SubjectId>) -> Result<K, brain_metadata::GenerationKeyError>,
+    ) -> Result<RecallResponseFrame, OpError> {
+        self.execute_inner(resident, deadline, txn_context, keys, None)
+    }
+
+    pub fn execute_recorded<K: brain_metadata::SubjectDataKeys>(
+        self,
+        resident: &ResidentSpaceRead,
+        deadline: QueryDeadline,
+        txn_context: Option<RecallTxnContext>,
+        keys: impl FnMut(Option<brain_core::SubjectId>) -> Result<K, brain_metadata::GenerationKeyError>,
+        stages: &mut ResidentRecallStages,
+    ) -> Result<RecallResponseFrame, OpError> {
+        self.execute_inner(resident, deadline, txn_context, keys, Some(stages))
+    }
+
+    fn execute_inner<K: brain_metadata::SubjectDataKeys>(
+        self,
+        resident: &ResidentSpaceRead,
+        deadline: QueryDeadline,
+        txn_context: Option<RecallTxnContext>,
         mut keys: impl FnMut(
             Option<brain_core::SubjectId>,
         ) -> Result<K, brain_metadata::GenerationKeyError>,
+        mut stages: Option<&mut ResidentRecallStages>,
     ) -> Result<RecallResponseFrame, OpError> {
         deadline.check().map_err(OpError::RecallInterrupted)?;
-        let (limit, planned) = self.plan(resident, &deadline, &mut keys)?;
+        let planned = self.plan(resident, &deadline, &mut keys);
+        if let Some(stages) = stages.as_deref_mut() {
+            stages.plan_end = Some(Instant::now());
+        }
+        let (limit, planned) = planned?;
         let plan = planned.plan();
         let identity = plan.scope().identity();
         let req = self.request;
@@ -551,6 +577,9 @@ impl ResidentRecall {
                 txn.txn_id,
                 &mut inputs,
             )?;
+        }
+        if let Some(stages) = stages.as_deref_mut() {
+            inputs = inputs.recording_retrieval_end(&mut stages.retrieve_end);
         }
         let mut output = resident
             .execute_exact_recall(
@@ -676,8 +705,33 @@ impl ResidentRecall {
         if let Some(outcome) = &claim_outcome {
             attach_claim_evidence(&mut frame, outcome.reading());
         }
+        if let Some(stages) = stages {
+            stages.rank_end = Some(Instant::now());
+        }
         deadline.check().map_err(OpError::RecallInterrupted)?;
         Ok(frame)
+    }
+}
+
+/// Stage end times captured on the recall worker.
+#[derive(Default)]
+pub struct ResidentRecallStages {
+    plan_end: Option<Instant>,
+    retrieve_end: Option<Instant>,
+    rank_end: Option<Instant>,
+}
+
+impl ResidentRecallStages {
+    pub fn ends(&self) -> impl Iterator<Item = (brain_protocol::receipt::Stage, Instant)> {
+        use brain_protocol::receipt::Stage;
+
+        [
+            (Stage::Plan, self.plan_end),
+            (Stage::Retrieve, self.retrieve_end),
+            (Stage::Rank, self.rank_end),
+        ]
+        .into_iter()
+        .filter_map(|(stage, end)| end.map(|end| (stage, end)))
     }
 }
 

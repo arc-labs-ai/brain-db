@@ -205,11 +205,13 @@ async fn recall(
     request: RecallRequest,
     ctx: &brain_ops::OpsContext,
 ) -> Result<RecallResponseFrame, OpError> {
-    Box::pin(
-        owner
-            .clone()
-            .recall(caller, request, ctx, Instant::now() + ANSWER_WITHIN),
-    )
+    Box::pin(owner.clone().recall(
+        caller,
+        request,
+        ctx,
+        Instant::now() + ANSWER_WITHIN,
+        &brain_telemetry::StageClock::start(),
+    ))
     .await
 }
 
@@ -359,42 +361,10 @@ fn writes_of_one_space_apply_in_admission_order() {
     let fixture = Fixture::new();
     run_on_shard(move || async move {
         let (owner, drain) = owner_with(&fixture, bounds(GIB, 16));
+        owner.stats.set_executor(None);
         let a = fixture.first;
         encode_committed(&fixture, &owner, &drain, a, 1, 1).await;
         encode_committed(&fixture, &owner, &drain, a, 2, 2).await;
-
-        answers("A's stats rebuild", async {
-            let slot_key = key(&fixture, a);
-            while let Some(published) = owner.registry.resident(slot_key) {
-                let identity = published.identity();
-                if owner.stats.attempt(identity).is_none() {
-                    break;
-                }
-                let read = published.read().unwrap();
-                drop(published);
-                let span = tracing::Span::current();
-                let readiness = glommio::executor()
-                    .spawn_blocking(move || span.in_scope(|| read.records().stats_readiness()))
-                    .await
-                    .unwrap();
-                if readiness == brain_metadata::space_stats::StatsReconcile::Exact {
-                    break;
-                }
-                glommio::timer::sleep(Duration::from_millis(1)).await;
-            }
-            // A published index can still have readiness work on the lane.
-            // Require an empty lane across consecutive census samples.
-            loop {
-                lane_holds(&owner, 0).await;
-                let before = summary(&owner);
-                glommio::timer::sleep(Duration::from_millis(10)).await;
-                let after = summary(&owner);
-                if after["max_lane_depth"] == 0 && after["write_jobs"] == before["write_jobs"] {
-                    break;
-                }
-            }
-        })
-        .await;
 
         // Five LINKs, each admitted to A's lane before the next is submitted.
         let answered = Rc::new(RefCell::new(Vec::new()));

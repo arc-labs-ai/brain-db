@@ -748,22 +748,31 @@ impl SpaceOperations {
         let Some((held, record, pending)) = staged else {
             return;
         };
+        let is_encode = matches!(&pending, PendingWrite::Encode(..));
         let started = Instant::now();
         let outcome = self.wal.append(record).await;
         slot.lane().record_append(started.elapsed());
+        let mut stages = is_encode.then(encode::EncodeStages::wal_finished);
+        let appended = outcome.is_ok();
         self.hold_after_sync(&outcome).await;
         let operations = Arc::clone(&self);
-        let (held, effect, answer) = glommio::executor()
+        let (held, effect, mut answer) = glommio::executor()
             .spawn_blocking(move || operations.finish_write(key, held, pending, outcome))
             .await;
         let identity = held.published.identity();
         drop(held);
+        if let Some(stages) = stages.as_mut().filter(|_| appended) {
+            stages.apply_finished();
+        }
         match effect {
             Effect::Applied { lsn, lexical } => {
                 self.watermark.commit(lsn.raw(), lsn.raw());
                 slot.advance(|current| current.advanced(lsn));
                 self.stats.changed(identity);
                 self.lexical.publish_all(lexical, None).await;
+                if let Some(stages) = &mut stages {
+                    stages.index_finished();
+                }
             }
             Effect::Faulted { fault, applied } => {
                 if let Some(lsn) = applied {
@@ -772,6 +781,9 @@ impl SpaceOperations {
                 let fault = SlotFault::new(identity, fault.request_id(), fault.lsn());
                 self.registry.fault_slot(key, &slot, fault);
             }
+        }
+        if let Some(stages) = stages {
+            answer.record_encode_stages(stages);
         }
         answer.send();
     }
