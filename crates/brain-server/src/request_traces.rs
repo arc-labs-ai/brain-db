@@ -7,6 +7,9 @@ use brain_telemetry::SpanRecord;
 use serde_json::{json, Value};
 
 use crate::{config::TracingConfig, connection::ShutdownSignal, shard::ShardHandle};
+use brain_server::bootstrap::tracing::{
+    request_span_id, BRAIN_SERVICE_NAME, BRAIN_SERVICE_REVISION, BRAIN_SERVICE_VERSION,
+};
 
 const DRAIN_CAPACITY: usize = 256;
 const BATCH_WINDOW: Duration = Duration::from_millis(100);
@@ -35,10 +38,9 @@ pub async fn export(
     for shard in shards.iter().cloned() {
         let client = client.clone();
         let endpoint = endpoint.to_owned();
-        let service = config.service_name.clone();
         let shutdown = shutdown.clone();
         drains.spawn(tracing::Instrument::in_current_span(async move {
-            export_shard(shard, client, &endpoint, &service, shutdown).await;
+            export_shard(shard, client, &endpoint, shutdown).await;
         }));
     }
     while let Some(outcome) = drains.join_next().await {
@@ -52,7 +54,6 @@ async fn export_shard(
     shard: ShardHandle,
     client: reqwest::Client,
     endpoint: &str,
-    service: &str,
     mut shutdown: ShutdownSignal,
 ) {
     let mut buffer = Vec::with_capacity(DRAIN_CAPACITY);
@@ -99,7 +100,9 @@ async fn export_shard(
         let batch = json!({
             "resourceSpans": [{
                 "resource": {"attributes": [
-                    {"key": "service.name", "value": {"stringValue": service}},
+                    {"key": "service.name", "value": {"stringValue": BRAIN_SERVICE_NAME}},
+                    {"key": "service.version", "value": {"stringValue": BRAIN_SERVICE_VERSION}},
+                    {"key": "vcs.revision", "value": {"stringValue": BRAIN_SERVICE_REVISION}},
                 ]},
                 "scopeSpans": [{"scope": {"name": "brain.request"}, "spans": spans}],
             }],
@@ -121,7 +124,7 @@ async fn export_shard(
 
 fn wire_spans(record: SpanRecord) -> Vec<Value> {
     let trace_id = hex(&record.trace_id());
-    let root_span_id = hex(&record.span_id(None));
+    let root_span_id = request_span_id(record.server_request_id()).to_string();
     let operation = match brain_protocol::Opcode::from_u16(record.op()) {
         Ok(brain_protocol::Opcode::EncodeReq) => "encode".to_owned(),
         Ok(brain_protocol::Opcode::RecallReq) => "recall".to_owned(),

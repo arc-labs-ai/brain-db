@@ -7,38 +7,116 @@
 //! installed at all when `enabled = false` or the resolved sampler is
 //! `always_off`; the substrate then runs with spans unrecorded.
 //!
-//! ## Trace context propagation
-//!
-//! The wire protocol carries no `traceparent` header. Spans are
-//! server-side only; client-supplied trace context is not consumed.
-//!
-//! ## Glommio note
-//!
-//! `tracing_opentelemetry::OpenTelemetryLayer` records spans into
-//! thread-local context, and `tracing`'s current-span stack is
-//! thread-local too. Glommio's per-core executors keep their own
-//! thread-locals, so span context does *not* follow the Tokio→Glommio
-//! hop on its own. The connection layer (`network::dispatch`) opens the
-//! `client.request` span and carries the `tracing::Span` handle (which
-//! is `Send + Sync`) across the shard channel in
-//! `ShardRequest::DispatchOp`; the shard re-enters it via
-//! `.instrument()`, so the `brain.encode` span and its storage
-//! sub-spans (`brain.embed`, `brain.wal.append`, `brain.metadata.write`,
-//! `brain.hnsw.insert`) nest under the request span as one trace tree.
-//! Span *creation* and *close* are thread-agnostic — only the batched
-//! OTLP export needs the Tokio runtime, and that runs on its own task,
-//! so emitting spans from a Glommio thread is sound.
+//! Native request spans adopt the wire parent. The shard exporter owns
+//! receipt-backed request roots and their timing stages.
 
 #![cfg(target_os = "linux")]
 
-use opentelemetry::KeyValue;
+use brain_protocol::envelope::ServerRequestId;
+use opentelemetry::trace::{SpanContext, SpanId, SpanKind, TraceContextExt, TraceFlags, TraceId};
+use opentelemetry::{Context, KeyValue};
 use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_sdk::trace as sdk_trace;
 use opentelemetry_sdk::trace::{Sampler, TracerProvider};
 use opentelemetry_sdk::Resource;
-use tracing_opentelemetry::OpenTelemetryLayer;
+use opentelemetry_semantic_conventions::resource::{SERVICE_NAME, SERVICE_VERSION};
+use tracing_opentelemetry::{OpenTelemetryLayer, OtelData};
+use tracing_subscriber::registry::{LookupSpan, Registry};
 
 use crate::config::TracingConfig;
+
+pub const BRAIN_SERVICE_NAME: &str = "brain-server";
+pub const BRAIN_SERVICE_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const BRAIN_SERVICE_REVISION: &str = crate::GIT_COMMIT;
+
+pub fn request_span_id(request: ServerRequestId) -> SpanId {
+    let mut input = [0; 17];
+    input[..16].copy_from_slice(&request.0.to_be_bytes());
+    let bytes = *blake3::hash(&input)
+        .as_bytes()
+        .first_chunk::<8>()
+        .expect("hash is 32 bytes");
+    SpanId::from_bytes(if bytes == [0; 8] {
+        1u64.to_be_bytes()
+    } else {
+        bytes
+    })
+}
+
+pub struct RequestSpan {
+    trace_id: TraceId,
+    span_id: SpanId,
+    receipt_owned: bool,
+}
+
+impl RequestSpan {
+    pub fn ids(&self) -> (TraceId, SpanId) {
+        (self.trace_id, self.span_id)
+    }
+
+    pub fn receipt_owned(&self) -> bool {
+        self.receipt_owned
+    }
+}
+
+pub fn request_span(
+    request: ServerRequestId,
+    opcode: brain_protocol::Opcode,
+    wire_context: Option<&brain_protocol::envelope::TraceContext>,
+    receipt_owned: bool,
+) -> tracing::Span {
+    let parent = wire_context.and_then(|wire| {
+        let (trace_id, span_id, sampled) = wire.parent()?;
+        // Invalid optional vendor state does not invalidate the wire parent.
+        let state = wire
+            .tracestate
+            .as_deref()
+            .map_or_else(opentelemetry::trace::TraceState::default, |value| {
+                value.parse().unwrap_or_default()
+            });
+        Some(SpanContext::new(
+            TraceId::from_bytes(trace_id),
+            SpanId::from_bytes(span_id),
+            if sampled {
+                TraceFlags::SAMPLED
+            } else {
+                TraceFlags::NOT_SAMPLED
+            },
+            true,
+            state,
+        ))
+    });
+    let trace_id = parent.as_ref().map_or_else(
+        || TraceId::from_bytes(request.0.to_be_bytes()),
+        SpanContext::trace_id,
+    );
+    let span_id = request_span_id(request);
+    let span = tracing::info_span!("client.request", brain.operation = opcode.as_u16());
+    span.with_subscriber(|(id, dispatch)| {
+        let Some(span) = dispatch
+            .downcast_ref::<Registry>()
+            .and_then(|registry| registry.span(id))
+        else {
+            return;
+        };
+        let mut extensions = span.extensions_mut();
+        if let Some(otel) = extensions.get_mut::<OtelData>() {
+            otel.parent_cx = parent.map_or_else(Context::new, |parent| {
+                Context::new().with_remote_span_context(parent)
+            });
+            otel.builder.trace_id = Some(trace_id);
+            otel.builder.span_id = Some(span_id);
+            otel.builder.span_kind = Some(SpanKind::Server);
+            otel.builder.sampling_result = None;
+        }
+        extensions.insert(RequestSpan {
+            trace_id,
+            span_id,
+            receipt_owned,
+        });
+    });
+    span
+}
 
 /// Default OTLP/HTTP endpoint per OTel convention.
 pub const DEFAULT_OTLP_ENDPOINT: &str = "http://localhost:4318/v1/traces";
@@ -79,10 +157,11 @@ pub fn build(cfg: &TracingConfig) -> Result<Option<BuiltTracing>, String> {
         .http()
         .with_endpoint(endpoint);
 
-    let resource = Resource::new(vec![KeyValue::new(
-        opentelemetry_semantic_conventions::resource::SERVICE_NAME,
-        cfg.service_name.clone(),
-    )]);
+    let resource = Resource::new(vec![
+        KeyValue::new(SERVICE_NAME, BRAIN_SERVICE_NAME),
+        KeyValue::new(SERVICE_VERSION, BRAIN_SERVICE_VERSION),
+        KeyValue::new("vcs.revision", BRAIN_SERVICE_REVISION),
+    ]);
 
     let trace_config = sdk_trace::Config::default()
         .with_sampler(sampler)

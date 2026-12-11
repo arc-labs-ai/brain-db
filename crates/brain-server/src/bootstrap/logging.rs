@@ -154,6 +154,7 @@ where
         reload::Layer::new(build_filter(STARTUP_LEVEL).expect("startup log level is valid"));
     let selection = Arc::new(FormatSelection::default());
     let recent_errors = Arc::new(RecentErrors::default());
+    // Receipt-backed roots close in the formatter before the SDK exporter.
     let output: Vec<OutputLayer> = vec![
         Box::new(Formatter::new(selection.clone(), writer)),
         Box::new(otel_slot),

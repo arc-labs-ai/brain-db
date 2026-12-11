@@ -12,7 +12,7 @@ pub mod admin;
 pub mod bootstrap;
 #[cfg(target_os = "linux")]
 mod extraction_worker_client;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 extern crate self as brain_server;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/space_extraction.rs"]
