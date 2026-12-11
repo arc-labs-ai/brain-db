@@ -545,6 +545,7 @@ impl KeystoreKeySources {
     /// Explicitly provision generation custody for an admitted namespace.
     /// The first durable root mint persists its initially empty state file.
     /// Never use this operation to recover or reopen existing custody.
+    /// The caller has opened the namespace store, which refuses lost custody.
     pub fn initialize_generation_custody(
         &self,
         namespace: &NamespacePaths,
@@ -567,7 +568,6 @@ impl KeystoreKeySources {
                 })
             }
         }
-        self.check_custody(namespace)?;
         let dir = namespace.keystore_dir();
         std::fs::create_dir_all(&dir)
             .map_err(|source| NamespaceKeystoreError::Directory { path: dir, source })?;
@@ -587,11 +587,12 @@ impl KeystoreKeySources {
     /// Reopen only existing generation custody and its existing addressed log.
     /// No namespace, replica, keystore, KEK or signing seed is created here.
     /// The caller holds sole namespace acquisition and lifetime authority.
+    /// Custody loss is decided by `check_custody`;
+    /// here a missing replica is a `Replica` error, which `CustodyCache` re-checks.
     pub fn open_generation_custody_existing(
         &self,
         namespace: &NamespacePaths,
     ) -> Result<NamespaceGenerationCustody, NamespaceKeystoreError> {
-        self.check_custody(namespace)?;
         let replica_path = self
             .replica_root
             .join(namespace.uuid().to_string())
@@ -599,33 +600,9 @@ impl KeystoreKeySources {
         let path = namespace.spaces_keystore();
         let replica = FileReplica::open_existing(&replica_path)
             .map(Arc::new)
-            .map_err(|source| match source {
-                ReplicaError::Missing { path: replica_path } => {
-                    match std::fs::symlink_metadata(&path) {
-                        Ok(_) => NamespaceKeystoreError::ReplicaLost {
-                            namespace: namespace.uuid(),
-                            replica: CustodyReplica::Spaces,
-                            path: replica_path,
-                        },
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                            NamespaceKeystoreError::Replica {
-                                path: replica_path.clone(),
-                                source: ReplicaError::Missing { path: replica_path },
-                            }
-                        }
-                        Err(source) => NamespaceKeystoreError::Unopenable {
-                            path: path.clone(),
-                            source: KeystoreError::State {
-                                path: path.clone(),
-                                source,
-                            },
-                        },
-                    }
-                }
-                source => NamespaceKeystoreError::Replica {
-                    path: replica_path,
-                    source,
-                },
+            .map_err(|source| NamespaceKeystoreError::Replica {
+                path: replica_path,
+                source,
             })?;
         let keystore = GenerationKeystore::open_existing(&path, replica, self.verifier())
             .map_err(|source| NamespaceKeystoreError::Unopenable { path, source })?;
@@ -644,9 +621,11 @@ impl KeystoreKeySources {
         self.verifier
     }
 
-    /// Whether this namespace's custody is intact: `ReplicaLost` names the first
-    /// replica gone while its keystore exists. Reads metadata only and creates
-    /// nothing; boot assessment and every custody open call it first.
+    /// The one decision that this namespace's custody is lost: `ReplicaLost`
+    /// names the first replica gone while its keystore exists. Reads metadata
+    /// only and creates nothing. The store open (`open_namespace`), boot
+    /// assessment, the quarantine lift, and the generation reopen when its
+    /// replica is missing (`CustodyCache`) call it.
     pub fn check_custody(&self, namespace: &NamespacePaths) -> Result<(), NamespaceKeystoreError> {
         let address = namespace.uuid();
         let replica_dir = self.replica_root.join(address.to_string());
@@ -733,14 +712,9 @@ impl KeystoreKeySources {
                 })
             }
         };
-        opened.map(Arc::new).map_err(|source| match source {
-            ReplicaError::Missing { path } => NamespaceKeystoreError::ReplicaLost {
-                namespace,
-                replica,
-                path,
-            },
-            source => NamespaceKeystoreError::Replica { path, source },
-        })
+        opened
+            .map(Arc::new)
+            .map_err(|source| NamespaceKeystoreError::Replica { path, source })
     }
 
     /// Re-anchors are serialised process-wide. The keystore's next open applies the attestation.
@@ -900,22 +874,19 @@ impl NamespaceKeySources for KeystoreKeySources {
                 space: Arc::clone(&found.space),
             });
         }
-        let built = self.open_namespace(namespace).map_err(|e| {
-            // The caller caches the store keyless on an error, and the
-            // refusal a writer then sees is a missing-key error that carries
-            // none of this. So the cause is logged here, where it is known.
-            tracing::error!(
-                target: "brain_server::keys",
-                namespace = %address,
-                error = %e,
-                "this namespace's keystore could not be opened; its store refuses every entity \
-                 write and every space provisioning",
-            );
-            match e {
-                NamespaceKeystoreError::ReplicaLost { .. } => {
-                    NamespaceKeyError::custody_lost(&address.to_string(), e.to_string())
-                }
-                _ => NamespaceKeyError::new(&address.to_string(), e.to_string()),
+        let built = self.open_namespace(namespace).map_err(|e| match e {
+            NamespaceKeystoreError::ReplicaLost { .. } => {
+                NamespaceKeyError::custody_lost(&address.to_string(), e.to_string())
+            }
+            _ => {
+                tracing::error!(
+                    target: "brain_server::keys",
+                    namespace = %address,
+                    error = %e,
+                    "this namespace's keystore could not be opened; its store refuses every entity \
+                     write and every space provisioning",
+                );
+                NamespaceKeyError::new(&address.to_string(), e.to_string())
             }
         })?;
         let keys = NamespaceKeys {
@@ -1576,6 +1547,13 @@ mod tests {
         let before = generation_custody_tree(d.dir.path());
         assert!(matches!(
             sources.open_generation_custody_existing(&namespace),
+            Err(NamespaceKeystoreError::Replica {
+                source: ReplicaError::Missing { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            sources.check_custody(&namespace),
             Err(NamespaceKeystoreError::ReplicaLost {
                 replica: CustodyReplica::Spaces,
                 ..

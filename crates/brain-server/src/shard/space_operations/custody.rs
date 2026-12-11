@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 
 use brain_crypto::{
     FileReplica, GenerationBindingId, GenerationKeyNames, GenerationKeyReader, GenerationKeystore,
-    KeyPersistenceError, KeyRing, KeystoreError, NameTagMacKey,
+    KeyPersistenceError, KeyRing, KeystoreError, NameTagMacKey, ReplicaError,
 };
 use brain_metadata::{GenerationKeyError, GenerationReadKeys};
 use brain_ops::OpError;
@@ -98,6 +98,28 @@ impl From<CustodyOpenError> for OpError {
             error => unavailable(error),
         }
     }
+}
+
+/// A replica missing at the generation reopen is custody loss only when
+/// `check_custody` says so; otherwise it is a transient replica error.
+fn custody_lost_or(
+    sources: &KeystoreKeySources,
+    paths: &NamespacePaths,
+    error: NamespaceKeystoreError,
+) -> NamespaceKeystoreError {
+    if matches!(
+        error,
+        NamespaceKeystoreError::Replica {
+            source: ReplicaError::Missing { .. },
+            ..
+        }
+    ) {
+        if let Err(lost @ NamespaceKeystoreError::ReplicaLost { .. }) = sources.check_custody(paths)
+        {
+            return lost;
+        }
+    }
+    error
 }
 
 /// A shared handle onto one namespace's keystore and deployment ring.
@@ -226,7 +248,9 @@ impl CustodyCache {
     /// persisted keystore. Blocking pool only.
     pub fn existing(&self, paths: &NamespacePaths) -> Result<NamespaceCustody, CustodyOpenError> {
         self.resolve(paths, |sources| {
-            Ok(sources.open_generation_custody_existing(paths)?)
+            sources
+                .open_generation_custody_existing(paths)
+                .map_err(|error| CustodyOpenError::Keystore(custody_lost_or(sources, paths, error)))
         })
     }
 
@@ -258,6 +282,7 @@ impl CustodyCache {
             } else {
                 sources
                     .open_generation_custody_existing(paths)
+                    .map_err(|error| custody_lost_or(sources, paths, error))
                     .map_err(|e| OpError::from(CustodyOpenError::Keystore(e)))
             }
         })
