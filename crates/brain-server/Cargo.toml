@@ -37,6 +37,8 @@ flume.workspace = true
 # `getrlimit` for the open-files limit the descriptor budget is a share of.
 libc.workspace = true
 parking_lot.workspace = true
+ciborium.workspace = true
+serde_bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 reqwest = { workspace = true, optional = true }

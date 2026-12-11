@@ -144,8 +144,7 @@ pub fn materialize_classifier_extractor(
             ast.target,
             def.schema_version,
             threshold,
-            "classifier model not loaded — set [extractors.classifier] model_path \
-             (or BRAIN__EXTRACTORS__CLASSIFIER__MODEL_PATH)",
+            "no classifier configured",
         ),
     };
     Ok(ext)

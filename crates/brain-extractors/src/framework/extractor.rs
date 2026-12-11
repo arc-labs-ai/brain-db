@@ -511,6 +511,9 @@ pub enum ExtractorError {
     #[error("inference failed: {reason}")]
     InferenceFailed { reason: String },
 
+    #[error("classifier unavailable ({code}): {reason}")]
+    ClassifierUnavailable { code: &'static str, reason: String },
+
     #[error("output decode failed: {reason}")]
     OutputDecodeFailed { reason: String },
 

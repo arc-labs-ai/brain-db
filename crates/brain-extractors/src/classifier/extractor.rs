@@ -15,8 +15,8 @@ use super::model::{
 };
 use super::offload::ClassifierOffload;
 use crate::framework::extractor::{
-    BatchRowOutcome, ExtractionContext, ExtractionFuture, ExtractionResult, ExtractionStatus,
-    Extractor,
+    BatchRowOutcome, ExtractionContext, ExtractionFailureClass, ExtractionFuture, ExtractionResult,
+    ExtractionStatus, Extractor, ExtractorError,
 };
 use crate::framework::item::{EntityMention, ExtractedItem};
 
@@ -299,7 +299,10 @@ impl ClassifierExtractor {
 
         let (label_owned, qname_by_label) = self.resolve_labels(labels);
 
-        let pass_width = pass_width(brain_core::bounds::active());
+        let pass_width = model.batch_width().map_or_else(
+            || pass_width(brain_core::bounds::active()),
+            std::num::NonZeroUsize::get,
+        );
 
         let mut out = Vec::with_capacity(mems.len());
         for (pass_index, pass) in mems.chunks(pass_width).enumerate() {
@@ -327,6 +330,11 @@ impl ClassifierExtractor {
             // not wait on. With none attached — a test, a benchmark, an
             // offline tool, none of which has a reactor to protect — the pass
             // runs here, as the single-input path does.
+            let bound_model = model.for_batch(
+                pass.iter().map(|memory| memory.id).collect(),
+                self.confidence_threshold,
+            );
+            let model = bound_model.as_ref().unwrap_or(model);
             let outcome = match &self.offload {
                 Some(offload) => match budget {
                     Some(budget) => {
@@ -376,9 +384,19 @@ impl ClassifierExtractor {
                         batch_size = pass.len(),
                         "gliner predict_batch failed"
                     );
+                    let retryable = matches!(e, ExtractorError::ClassifierUnavailable { .. });
+                    if retryable && budget.is_some() {
+                        out.resize_with(mems.len(), || BatchRowOutcome::Deferred);
+                        break;
+                    }
                     let msg = e.to_string();
                     out.extend(pass.iter().map(|_| {
-                        BatchRowOutcome::Finished(ExtractionResult::failure(msg.clone(), at, at))
+                        let failure = ExtractionResult::failure(msg.clone(), at, at);
+                        BatchRowOutcome::Finished(if retryable {
+                            failure.with_failure_class(ExtractionFailureClass::Transient)
+                        } else {
+                            failure
+                        })
                     }));
                     continue;
                 }
@@ -528,7 +546,16 @@ impl Extractor for ClassifierExtractor {
 
             let (label_owned, qname_by_label) = self.resolve_labels(labels);
             let label_refs: Vec<&str> = label_owned.iter().map(String::as_str).collect();
-            let spans = match model.predict(text, &label_refs) {
+            let bound_model = model.for_batch(vec![mem.id], self.confidence_threshold);
+            let model = bound_model.as_ref().unwrap_or(model);
+            let predicted = match self.offload.as_ref().filter(|_| bound_model.is_some()) {
+                Some(offload) => offload
+                    .predict_batch(Arc::clone(model), vec![text.to_owned()], label_owned)
+                    .await
+                    .map(|mut batch| batch.pop().unwrap_or_default()),
+                None => model.predict(text, &label_refs),
+            };
+            let spans = match predicted {
                 Ok(s) => s,
                 Err(e) => {
                     tracing::error!(
@@ -536,7 +563,12 @@ impl Extractor for ClassifierExtractor {
                         error = %e,
                         "gliner predict failed"
                     );
-                    return ExtractionResult::failure(e.to_string(), at, at);
+                    let reason = e.to_string();
+                    if matches!(e, ExtractorError::ClassifierUnavailable { .. }) {
+                        return ExtractionResult::failure(reason, at, at)
+                            .with_failure_class(ExtractionFailureClass::Transient);
+                    }
+                    return ExtractionResult::failure(reason, at, at);
                 }
             };
 

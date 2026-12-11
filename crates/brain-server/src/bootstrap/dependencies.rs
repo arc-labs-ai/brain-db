@@ -160,16 +160,13 @@ mod tests {
     use std::error::Error as _;
     use std::future::ready;
     use std::io;
-    use std::path::PathBuf;
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use brain_extractors::ExtractorError;
     use tokio::sync::oneshot;
     use tokio::time::timeout;
 
     use super::*;
-    use crate::linux_main::ClassifierLoadError;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -190,7 +187,7 @@ mod tests {
         let pending = PendingDependencies::start(
             &Handle::current(),
             ready(Ok::<_, io::Error>(embedder)),
-            move || Ok::<_, ClassifierLoadError>(classifier),
+            move || Ok::<_, io::Error>(classifier),
         );
         let result = timeout(TEST_TIMEOUT, pending.resolve(signal))
             .await
@@ -214,17 +211,11 @@ mod tests {
         let (_trigger, signal) = ShutdownSignal::channel();
         let (started, observed_start) = oneshot::channel();
         let (alive, embedder_exit) = oneshot::channel();
-        let path = PathBuf::from("/models/classifier");
-        let source = ExtractorError::ModelIdentityMismatch {
-            path: path.clone(),
-            expected: "bundled-fingerprint",
-            actual: "changed-fingerprint".to_owned(),
-        };
-        let reported = source.clone();
+        let reason = "could not resolve the server executable";
         let pending = PendingDependencies::start(
             &Handle::current(),
             suspended_embedder(started, alive),
-            move || Err::<(), _>(ClassifierLoadError::Load { path, source }),
+            move || Err::<(), _>(io::Error::new(io::ErrorKind::NotFound, reason)),
         );
         timeout(TEST_TIMEOUT, observed_start)
             .await
@@ -239,21 +230,11 @@ mod tests {
         assert_eq!(
             error
                 .source()
-                .and_then(|error| error.source())
-                .and_then(|source| source.downcast_ref::<ExtractorError>()),
-            Some(&reported),
+                .and_then(|source| source.downcast_ref::<io::Error>())
+                .map(io::Error::kind),
+            Some(io::ErrorKind::NotFound),
         );
         assert!(timeout(TEST_TIMEOUT, embedder_exit).await.unwrap().is_err());
-    }
-
-    #[test]
-    fn missing_classifier_reports_location_and_install_command() {
-        let error = ClassifierLoadError::Undiscovered {
-            expected: "/models/classifier".to_owned(),
-        }
-        .to_string();
-        assert!(error.contains("classifier (NER) model not found at /models/classifier"));
-        assert!(error.contains(".devcontainer/bootstrap-model.sh --only ner"));
     }
 
     #[tokio::test]
@@ -269,7 +250,7 @@ mod tests {
                 started.send(()).unwrap();
                 let _ = wait_for_release.recv();
                 finished.send(()).unwrap();
-                Ok::<_, ClassifierLoadError>(())
+                Ok::<_, io::Error>(())
             },
         );
         timeout(TEST_TIMEOUT, observed_start)
@@ -299,7 +280,7 @@ mod tests {
         let pending = PendingDependencies::start(
             &Handle::current(),
             suspended_embedder(started, alive),
-            || Ok::<_, ClassifierLoadError>(()),
+            || Ok::<_, io::Error>(()),
         );
         timeout(TEST_TIMEOUT, observed_start)
             .await

@@ -380,15 +380,17 @@ frame_ceiling = 64
 #                           # cache file grow without bound
 # interval_secs = 3600      # 1 hour
 
-# Extractor pipeline tuning. Extraction is always-on and non-configurable —
-# there are no per-tier on/off gates; the knobs below tune resolution,
-# classification and the size of the LLM tier's calls.
 # [extractors.resolver]
-# embed_threshold = 0.78    # tier-3 entity-alias cosine floor
+# embed_threshold = 0.78
 
-# [extractors.classifier]
-# model_path = "/abs/path/to/gliner-model"   # override; default = XDG discovery
-# threshold = 0.5           # GLiNER post-sigmoid acceptance floor
+# [extraction.classifier]
+# mode = "worker"
+# weights = "q8_0"
+# idle_timeout_sec = 300
+# threads = 0
+# batch_max = 16
+# max_inflight_batches = 2
+# memory_limit_mb = 512
 
 # The LLM tier is always-on; this only sizes its calls.
 [extractors.llm]

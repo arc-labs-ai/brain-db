@@ -93,7 +93,6 @@ impl ClassifierConfig {
 
     /// Discover a complete GLiNER2.5 bundle in [`default_xdg_model_dir`].
     /// Returns an [`unloaded`](Self::unloaded) config when an asset is missing.
-    /// The server's `[extractors.classifier] model_path` takes precedence.
     #[must_use]
     pub fn auto_discover() -> Self {
         Self::auto_discover_with(&|k| std::env::var(k).ok(), &|p| p.is_file())
