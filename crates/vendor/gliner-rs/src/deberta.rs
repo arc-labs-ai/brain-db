@@ -1,19 +1,51 @@
 //! DeBERTa-v2 encoder (disentangled attention with log-bucketed relative
 //! positions), matching `transformers.models.deberta_v2` in eval mode.
 
+use candle_core::quantized::{QMatMul, QTensor};
 use candle_core::{DType, Device, Module, Result, Tensor};
 use candle_nn::{embedding, layer_norm, linear, Embedding, LayerNorm, Linear, VarBuilder};
 
 use crate::config::DebertaConfig;
+use crate::model::QuantizedTensorLoader;
+
+enum EncoderLinear {
+    Dense(Linear),
+    Quantized(QMatMul, Tensor),
+}
+
+impl Module for EncoderLinear {
+    fn forward(&self, input: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Dense(linear) => linear.forward(input),
+            Self::Quantized(weight, bias) => {
+                weight.forward(&input.contiguous()?)?.broadcast_add(bias)
+            }
+        }
+    }
+}
+
+enum EncoderEmbedding {
+    Dense(Embedding),
+    Quantized(QTensor),
+}
+
+impl Module for EncoderEmbedding {
+    fn forward(&self, input: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Dense(embedding) => embedding.forward(input),
+            Self::Quantized(embedding) => embedding.embedding(input)?.to_dtype(DType::F16),
+        }
+    }
+}
 
 struct Layer {
-    query_proj: Linear,
-    key_proj: Linear,
-    value_proj: Linear,
-    attn_dense: Linear,
+    query_proj: EncoderLinear,
+    key_proj: EncoderLinear,
+    value_proj: EncoderLinear,
+    attn_dense: EncoderLinear,
     attn_norm: LayerNorm,
-    intermediate: Linear,
-    output_dense: Linear,
+    intermediate: EncoderLinear,
+    output_dense: EncoderLinear,
     output_norm: LayerNorm,
     /// `share_att_key` positional projections of the (fixed) relative
     /// embeddings, `[1, num_heads, 2*att_span, head_dim]`. These don't depend
@@ -24,7 +56,7 @@ struct Layer {
 }
 
 pub struct DebertaV2 {
-    word_embeddings: Embedding,
+    word_embeddings: EncoderEmbedding,
     embeddings_norm: LayerNorm,
     layers: Vec<Layer>,
     num_heads: usize,
@@ -64,10 +96,22 @@ fn split_heads(x: &Tensor, num_heads: usize, head_dim: usize) -> Result<Tensor> 
 }
 
 impl DebertaV2 {
-    pub fn load(vb: VarBuilder, cfg: &DebertaConfig) -> Result<Self> {
+    pub fn load(
+        vb: VarBuilder,
+        cfg: &DebertaConfig,
+        quantized: Option<&QuantizedTensorLoader<'_>>,
+    ) -> Result<Self> {
         let h = cfg.hidden_size;
         let eps = cfg.layer_norm_eps;
-        let word_embeddings = embedding(cfg.vocab_size, h, vb.pp("embeddings.word_embeddings"))?;
+        let word_embeddings = if let Some(weights) = quantized {
+            EncoderEmbedding::Quantized(weights("encoder.embeddings.word_embeddings.weight")?)
+        } else {
+            EncoderEmbedding::Dense(embedding(
+                cfg.vocab_size,
+                h,
+                vb.pp("embeddings.word_embeddings"),
+            )?)
+        };
         let embeddings_norm = layer_norm(h, eps, vb.pp("embeddings.LayerNorm"))?;
         let enc = vb.pp("encoder");
         let att_span = cfg.pos_ebd_size();
@@ -81,8 +125,20 @@ impl DebertaV2 {
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
             let l = enc.pp(format!("layer.{i}"));
-            let query_proj = linear(h, h, l.pp("attention.self.query_proj"))?;
-            let key_proj = linear(h, h, l.pp("attention.self.key_proj"))?;
+            let projection = |input, output, name: &str| {
+                let params = l.pp(name);
+                if let Some(weights) = quantized {
+                    let weight = weights(&format!("encoder.encoder.layer.{i}.{name}.weight"))?;
+                    Ok::<_, candle_core::Error>(EncoderLinear::Quantized(
+                        QMatMul::from_qtensor(weight)?,
+                        params.get(output, "bias")?,
+                    ))
+                } else {
+                    Ok(EncoderLinear::Dense(linear(input, output, params)?))
+                }
+            };
+            let query_proj = projection(h, h, "attention.self.query_proj")?;
+            let key_proj = projection(h, h, "attention.self.key_proj")?;
             // share_att_key: positional projections reuse the content projections
             // and don't depend on the input, so they're fixed once the weights load.
             let pos_q = split_heads(&query_proj.forward(&rel)?, num_heads, head_dim)?;
@@ -90,11 +146,11 @@ impl DebertaV2 {
             layers.push(Layer {
                 query_proj,
                 key_proj,
-                value_proj: linear(h, h, l.pp("attention.self.value_proj"))?,
-                attn_dense: linear(h, h, l.pp("attention.output.dense"))?,
+                value_proj: projection(h, h, "attention.self.value_proj")?,
+                attn_dense: projection(h, h, "attention.output.dense")?,
                 attn_norm: layer_norm(h, eps, l.pp("attention.output.LayerNorm"))?,
-                intermediate: linear(h, cfg.intermediate_size, l.pp("intermediate.dense"))?,
-                output_dense: linear(cfg.intermediate_size, h, l.pp("output.dense"))?,
+                intermediate: projection(h, cfg.intermediate_size, "intermediate.dense")?,
+                output_dense: projection(cfg.intermediate_size, h, "output.dense")?,
                 output_norm: layer_norm(h, eps, l.pp("output.LayerNorm"))?,
                 pos_q,
                 pos_k,

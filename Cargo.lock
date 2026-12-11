@@ -319,6 +319,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "brain-classifier-worker"
+version = "0.4.3"
+dependencies = [
+ "anyhow",
+ "candle-core",
+ "ciborium",
+ "gliner-rs",
+ "half",
+ "libc",
+ "memmap2",
+ "rayon",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "brain-core"
 version = "0.4.3"
 dependencies = [

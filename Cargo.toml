@@ -16,6 +16,7 @@ members = [
     "crates/brain-rerank",
     "crates/brain-planner",
     "crates/brain-extractors",
+    "crates/brain-classifier-worker",
     "crates/brain-plugins",
     "crates/brain-llm",
     "crates/brain-ops",

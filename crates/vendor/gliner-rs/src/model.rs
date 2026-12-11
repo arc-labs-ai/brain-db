@@ -377,12 +377,22 @@ enum Encoder {
     ModernBert(ModernBert),
 }
 
+pub type QuantizedTensorLoader<'a> =
+    dyn Fn(&str) -> candle_core::Result<candle_core::quantized::QTensor> + 'a;
+
 impl Encoder {
-    fn load(vb: VarBuilder, cfg: &EncoderConfig) -> Result<Self> {
+    fn load(
+        vb: VarBuilder,
+        cfg: &EncoderConfig,
+        quantized: Option<&QuantizedTensorLoader<'_>>,
+    ) -> Result<Self> {
         match cfg {
             EncoderConfig::Deberta(c) => Ok(Encoder::Deberta(
-                DebertaV2::load(vb, c).context("loading DeBERTa-v2 encoder")?,
+                DebertaV2::load(vb, c, quantized).context("loading DeBERTa-v2 encoder")?,
             )),
+            EncoderConfig::ModernBert(_) if quantized.is_some() => {
+                anyhow::bail!("quantized weights require a DeBERTa encoder")
+            }
             EncoderConfig::ModernBert(c) => Ok(Encoder::ModernBert(
                 ModernBert::load(vb, c).context("loading ModernBERT encoder")?,
             )),
@@ -500,16 +510,35 @@ impl BoundaryModel {
     /// the heads always run in float32.
     pub fn load(model_dir: impl AsRef<Path>, device: &Device, dtype: DType) -> Result<Self> {
         let dir = model_dir.as_ref();
+        Self::load_checkpoint(dir, &dir.join("model.safetensors"), device, dtype, None)
+    }
+
+    /// Load dense tensors and optionally resolve DeBERTa projections and
+    /// word embeddings through the quantized tensor loader.
+    pub fn load_checkpoint(
+        dir: &Path,
+        weights: &Path,
+        device: &Device,
+        dtype: DType,
+        quantized: Option<&QuantizedTensorLoader<'_>>,
+    ) -> Result<Self> {
         let (config, encoder_config) = load_configs(dir)?;
         let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
             .map_err(|e| anyhow!("loading tokenizer.json: {e}"))?;
-        let weights = dir.join("model.safetensors");
         // SAFETY: the checkpoint file must not be modified while mapped.
-        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[&weights], dtype, device) }
+        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[weights], dtype, device) }
             .with_context(|| format!("mapping {}", weights.display()))?;
         let head_vb = vb.clone().set_dtype(DType::F32);
 
-        Self::from_parts(config, encoder_config, tokenizer, vb, head_vb, device)
+        Self::from_parts(
+            config,
+            encoder_config,
+            tokenizer,
+            vb,
+            head_vb,
+            device,
+            quantized,
+        )
     }
 
     /// Same as [`Self::load`] but from in-memory file contents (see
@@ -529,7 +558,7 @@ impl BoundaryModel {
             .context("loading model.safetensors")?;
         let vb = VarBuilder::from_tensors(tensors, dtype, device);
         let head_vb = vb.clone().set_dtype(DType::F32);
-        Self::from_parts(config, encoder_config, tokenizer, vb, head_vb, device)
+        Self::from_parts(config, encoder_config, tokenizer, vb, head_vb, device, None)
     }
 
     fn from_parts(
@@ -539,12 +568,13 @@ impl BoundaryModel {
         vb: VarBuilder,
         head_vb: VarBuilder,
         device: &Device,
+        quantized: Option<&QuantizedTensorLoader<'_>>,
     ) -> Result<Self> {
         let hidden = encoder_config.hidden_size();
         let cfg = &config.boundary_head;
 
-        let encoder =
-            Encoder::load(vb.pp("encoder"), &encoder_config).context("loading encoder")?;
+        let encoder = Encoder::load(vb.pp("encoder"), &encoder_config, quantized)
+            .context("loading encoder")?;
         let head = BoundaryHead::load(head_vb.pp("boundary_head"), hidden, cfg)
             .context("loading boundary head")?;
         let classifier =
@@ -1822,7 +1852,7 @@ impl SpanModel {
         let hidden = encoder_config.hidden_size();
 
         let encoder =
-            Encoder::load(vb.pp("encoder"), &encoder_config).context("loading encoder")?;
+            Encoder::load(vb.pp("encoder"), &encoder_config, None).context("loading encoder")?;
         let classifier = Classifier::load_span(head_vb.pp("classifier"), hidden)
             .context("loading classifier")?;
 
