@@ -222,6 +222,12 @@ enum ShardRequest {
         target: rebuild::RebuildTarget,
         reply_tx: Sender<Result<RebuildReport, String>>,
     },
+    /// Lift a namespace's custody quarantine after a re-anchor: replay its held WAL
+    /// records in order, rebuild its derived indexes, then admit operations.
+    LiftQuarantine {
+        namespace: brain_storage::NamespaceUuid,
+        reply_tx: Sender<Result<quarantine::LiftOutcome, String>>,
+    },
     /// Snapshot the HNSW index counts. Used by the admin `/metrics`
     /// path to emit `brain_hnsw_*` families.
     HnswSnapshot { reply_tx: Sender<HnswCounts> },
@@ -2537,6 +2543,21 @@ impl ShardHandle {
             .map_err(ShardError::Snapshot)
     }
 
+    /// Lift a namespace's quarantine. This blocks and must run on the blocking pool.
+    pub fn lift_quarantine(
+        &self,
+        namespace: brain_storage::NamespaceUuid,
+    ) -> Result<quarantine::LiftOutcome, String> {
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        self.tx
+            .send(ShardRequest::LiftQuarantine {
+                namespace,
+                reply_tx,
+            })
+            .map_err(|_| "shard is gone")?;
+        reply_rx.recv().map_err(|_| "shard dropped the lift")?
+    }
+
     /// Send a native request and its authenticated effective caller to the shard.
     pub async fn dispatch_op(
         &self,
@@ -2768,11 +2789,183 @@ impl ShardSpans {
     }
 }
 
+#[derive(Clone)]
 struct QuarantineLift {
     quarantine: Arc<quarantine::Quarantine>,
     custody: Option<Arc<keys::KeystoreKeySources>>,
     shard_uuid: [u8; 16],
     resident: NonZeroUsize,
+}
+
+struct QuarantineLiftJob {
+    lift: QuarantineLift,
+    stores: NamespaceStores,
+    shard_root: PathBuf,
+    entity_hnsw: Arc<parking_lot::RwLock<EntityHnswIndex>>,
+    lexical_indexes: Arc<brain_index::LexicalIndexes>,
+    embedder: Arc<dyn Dispatcher>,
+    hnsw_shared: SharedHnsw,
+}
+
+impl QuarantineLiftJob {
+    async fn run(
+        self,
+        address: brain_storage::NamespaceUuid,
+    ) -> Result<quarantine::LiftOutcome, String> {
+        use std::time::Duration;
+
+        use quarantine::{LiftOutcome, LiftRefusal};
+
+        const LIFT_RESEED_RETRY: Duration = Duration::from_millis(50);
+        const LIFT_RESEED_ATTEMPTS: usize = 20;
+
+        let QuarantineLift {
+            quarantine,
+            custody,
+            shard_uuid,
+            resident,
+        } = self.lift;
+        let Some(custody) = custody else {
+            return Ok(LiftOutcome::NotQuarantined);
+        };
+        let catalog = self.stores.catalog();
+        let Some(id) = catalog
+            .snapshot()
+            .iter()
+            .find_map(|(&id, entry)| (entry.uuid == address).then_some(id))
+        else {
+            return Ok(LiftOutcome::NotQuarantined);
+        };
+        let ticket = match quarantine.begin_lift(id) {
+            Ok(ticket) => ticket,
+            Err(LiftRefusal::NotQuarantined) => return Ok(LiftOutcome::NotQuarantined),
+            Err(LiftRefusal::InProgress | LiftRefusal::HoldUnreadable) => {
+                return Ok(LiftOutcome::Held);
+            }
+        };
+        let namespace = brain_storage::NamespacePaths::at(catalog.shard_root(), address);
+        let stores = self.stores.admitting(id);
+        let source: Arc<dyn RebuildSource<{ VECTOR_DIM }>> =
+            Arc::new(RedbRebuildSource::<{ VECTOR_DIM }>::new(
+                stores.clone(),
+                self.shard_root.clone(),
+            ));
+        let result: Result<Option<(u64, u64)>, String> = async {
+            let shard_root = self.shard_root.clone();
+            let entity_hnsw = self.entity_hnsw;
+            let embedder = self.embedder;
+            let lexical_indexes = self.lexical_indexes;
+            let span = tracing::Span::current();
+            let replayed = glommio::executor()
+                .spawn_blocking(move || {
+                    span.in_scope(|| {
+                        match custody.check_custody(&namespace) {
+                            Ok(()) => {}
+                            Err(keys::NamespaceKeystoreError::ReplicaLost { .. }) => {
+                                return Ok(None);
+                            }
+                            Err(error) => return Err(error.to_string()),
+                        }
+                        let held_replayed = space_recovery::replay_held_namespace(
+                            &stores,
+                            custody,
+                            &ShardPaths::at(&shard_root),
+                            shard_uuid,
+                            id,
+                            address,
+                            resident,
+                        )
+                        .map_err(|error| error.to_string())?;
+                        rebuild::rebuild_entity_hnsw(
+                            &entity_hnsw,
+                            &rebuild::NamespaceSweep::complete(&stores, &shard_root)?,
+                            embedder.as_ref(),
+                        )?;
+                        let store = stores.get(id).map_err(|error| error.to_string())?;
+                        let dirs = brain_ops::index::text_indexer::ShardLexicalDirs::from_catalog(
+                            stores.catalog().clone(),
+                        );
+                        let summary = tantivy_recovery::recover_tantivy_on_open(
+                            &lexical_indexes,
+                            &dirs,
+                            &[(id, store.as_ref())],
+                        )
+                        .map_err(|error| error.to_string())?;
+                        summary.log();
+                        quarantine::HeldRecords::remove(&namespace)
+                            .map_err(|error| error.to_string())?;
+                        Ok(Some(held_replayed))
+                    })
+                })
+                .await?;
+            let Some(held_replayed) = replayed else {
+                return Ok(None);
+            };
+
+            let published_epoch = match rebuild_memory_index(&self.hnsw_shared, source.clone())
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                RebuildOutcome::Published { report, .. } => report.new_epoch,
+                RebuildOutcome::Busy => {
+                    return Err("memory index rebuild already in progress".into())
+                }
+                RebuildOutcome::Stale => return Err("memory index changed during rebuild".into()),
+            };
+            Ok(Some((held_replayed, published_epoch)))
+        }
+        .await;
+        match result {
+            Ok(Some((count, published_epoch))) => {
+                let outcome = quarantine.finish_lift(ticket, count);
+                // Rebuilds that scan during a lift may omit the namespace. Re-seed
+                // unless the lift's publication still covers it.
+                let covered = match self.hnsw_shared.try_begin_publication() {
+                    Some(lease) => {
+                        let same = self.hnsw_shared.epoch() == published_epoch;
+                        drop(lease);
+                        same
+                    }
+                    None => false,
+                };
+                if covered {
+                    return Ok(outcome);
+                }
+
+                for attempts in 1..=LIFT_RESEED_ATTEMPTS {
+                    let error = match rebuild_memory_index(&self.hnsw_shared, source.clone()).await
+                    {
+                        Ok(RebuildOutcome::Published { .. }) => return Ok(outcome),
+                        Ok(RebuildOutcome::Busy | RebuildOutcome::Stale)
+                            if attempts < LIFT_RESEED_ATTEMPTS =>
+                        {
+                            glommio::timer::sleep(LIFT_RESEED_RETRY).await;
+                            continue;
+                        }
+                        Ok(RebuildOutcome::Busy | RebuildOutcome::Stale) => None,
+                        Err(error) => Some(error.to_string()),
+                    };
+                    tracing::warn!(
+                        target: "brain_server::shard",
+                        namespace = %address,
+                        attempts,
+                        error = error.as_deref(),
+                        "memory index re-seed after quarantine lift did not publish; vector recall for the namespace is incomplete until the next memory index rebuild"
+                    );
+                    break;
+                }
+                Ok(outcome)
+            }
+            Ok(None) => {
+                quarantine.abort_lift(ticket, "another custody replica is still lost");
+                Ok(LiftOutcome::Held)
+            }
+            Err(reason) => {
+                quarantine.abort_lift(ticket, &reason);
+                Err(reason)
+            }
+        }
+    }
 }
 
 struct Shard {
@@ -3002,6 +3195,18 @@ fn extraction_backlog(
 }
 
 impl Shard {
+    fn quarantine_lift_job(&self) -> QuarantineLiftJob {
+        QuarantineLiftJob {
+            lift: self.quarantine_lift.clone(),
+            stores: self.ops.executor.stores.clone(),
+            shard_root: self.shard_root.clone(),
+            entity_hnsw: self.entity_hnsw.clone(),
+            lexical_indexes: self.lexical_indexes.clone(),
+            embedder: self.ops.executor.embedder.clone(),
+            hnsw_shared: self.hnsw_shared.clone(),
+        }
+    }
+
     /// Read the memory's stored vector within the given namespace and space.
     /// Returns `None` when the memory is missing, inactive, in another space,
     /// or has no readable stored vector.
@@ -6882,6 +7087,22 @@ async fn shard_main_loop(
                 if reply_tx.send_async(result).await.is_err() {
                     debug!("RebuildIndex reply dropped (caller gone)");
                 }
+            }
+            ShardRequest::LiftQuarantine {
+                namespace,
+                reply_tx,
+            } => {
+                let job = shard.quarantine_lift_job();
+                glommio::spawn_local(
+                    async move {
+                        let result = job.run(namespace).await;
+                        if reply_tx.send_async(result).await.is_err() {
+                            debug!("LiftQuarantine reply dropped (caller gone)");
+                        }
+                    }
+                    .in_current_span(),
+                )
+                .detach();
             }
             ShardRequest::AbortOrphanedTxns {
                 connection_id,

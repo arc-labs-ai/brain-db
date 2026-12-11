@@ -2,6 +2,9 @@
 //! `{"replica": "spaces"|"registry-spaces"|"entity", "attest_head": <u64>}`.
 //! The operator attests the keystore's recorded head. The new log starts with
 //! a signed attestation record, and the 200 response says "attested, not proven".
+//! The response also reports `quarantine` (`lifted` | `held` | `none`) and
+//! `held_replayed`. A `held` result means another replica is still lost or the
+//! lift failed and was logged. The next boot lifts an intact hold.
 //!
 //! - 400 `custody.invalid_body` for an invalid request body.
 //! - 404 `custody.route_unknown`, `custody.namespace_unknown`, or `custody.keystore_absent`.
@@ -45,6 +48,8 @@ pub struct ReanchorOutcome {
     pub records_lost: u64,
     /// The number of pending destructions carried into the new log.
     pub pending_carried: u64,
+    /// Whether the namespace's quarantine lifted with this re-anchor.
+    pub quarantine: crate::shard::quarantine::LiftOutcome,
 }
 
 /// A refusal or fault from the custody re-anchor operation.
@@ -156,6 +161,8 @@ pub async fn reanchor_with(
             "first_seq": outcome.first_seq,
             "records_lost": outcome.records_lost,
             "pending_carried": outcome.pending_carried,
+            "quarantine": outcome.quarantine.as_str(),
+            "held_replayed": outcome.quarantine.held_replayed(),
             "assurance": "attested, not proven",
         })
         .to_string(),
