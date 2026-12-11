@@ -262,8 +262,8 @@ drain_per_cycle = 32
 # batch_size is the derivation fan-out: provider calls one micro-batch issues at
 # once. Left unset it is resolved from the shard's request lane, which is the
 # resource a wider fan-out was measured to saturate, and reported at
-# GET /v1/bounds. The classifier's forward-pass width is a separate resolved
-# bound (classifier_batch) and is not set here.
+# GET /v1/bounds. Set the classifier worker batch cap separately with
+# [extraction.classifier] batch_max.
 channel_capacity = 1024
 skip_already_extracted = true
 # Re-extract a namespace's already-committed memories on a new schema upload.
@@ -395,22 +395,15 @@ enabled = false
 # or summarizer-ollama (a locally hosted model) and set this accordingly.
 backend = "disabled"
 
-# Extractor pipeline — per-tier tuning. Extraction itself is always-on;
-# there is no per-tier on/off gate.
-[extractors.classifier]
-# The GLiNER NER model ships inside the image. Set explicitly rather than
-# left to XDG auto-discovery, which resolves against the runtime user's
-# home and lands on a path nothing mounts — the classifier tier then loads
-# nothing and extraction quietly drops a whole tier.
-#
-# GLiNER2.5 Multi uses model.safetensors with an F16 encoder and F32 heads,
-# alongside tokenizer.json, config.json, and encoder_config/config.json.
-model_path = "/opt/brain/models/gliner2.5-multi-v1"
-
-# GLiNER post-sigmoid acceptance floor for a candidate span. Lower admits
-# more spans and more noise; the LLM tier and the resolver gauntlet are what
-# a loose floor then has to be filtered by.
-# threshold = 0.75
+# The classifier worker and model bundle ship in the image.
+[extraction.classifier]
+mode = "worker"          # worker | disabled
+weights = "q8_0"         # q8_0 | f16
+idle_timeout_sec = 300
+threads = 0              # use the cores left after shards
+batch_max = 16
+max_inflight_batches = 2
+memory_limit_mb = 512
 
 # Entity-resolution gauntlet. Tier-3 cosine floor for matching a mention
 # against an existing entity's aliases: below it the mention opens a new

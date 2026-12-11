@@ -387,6 +387,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "brain-gliner-convert"
+version = "0.4.3"
+dependencies = [
+ "candle-core",
+]
+
+[[package]]
 name = "brain-http"
 version = "0.4.3"
 dependencies = [
