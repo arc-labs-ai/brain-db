@@ -237,10 +237,10 @@ The classifier MUST be bit-deterministic across runs of the same binary:
 
 | Source | Pinning |
 |---|---|
-| Model weights | The worker loads the selected checkpoint from the [model bundle](08_extraction_worker_ipc.md#image-artifacts). |
+| Model weights | The worker loads the Q8_0 checkpoint from the [model bundle](08_extraction_worker_ipc.md#image-artifacts). |
 | Tokeniser | Pinned — the same crate version and the `tokenizer.json` beside the weights. |
 | Math library | Pinned (candle, at the workspace version). |
-| Weight format | Q8_0 by default. F16 is selected through `[extraction.worker] weights`. |
+| Weight format | Q8_0. |
 
 Changing the model is an `extractor_version` bump, which is a component of the
 LLM cache key and is recorded on every audit row written after it — which is
@@ -258,7 +258,6 @@ image artifact paths.
 [extraction.worker]
 mode = "worker"
 model = "gliner2.5-multi-v1"
-weights = "q8_0"
 idle_timeout_sec = 300
 threads = 0
 batch_max = 16

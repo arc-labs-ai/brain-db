@@ -193,32 +193,21 @@ const PROBE_CORPUS: &[&str] = &[
     "When Jordan moved to Jordan, Jordan Lee stayed in Boston.",
 ];
 
-fn real_fixture(
-    runtime: &tokio::runtime::Runtime,
-    weights: ExtractionWorkerWeights,
-) -> (tempfile::TempDir, ExtractionWorkerClient) {
+fn real_fixture(runtime: &tokio::runtime::Runtime) -> (tempfile::TempDir, ExtractionWorkerClient) {
     let dir = tempfile::tempdir().unwrap();
-    let client = real_client(runtime.handle(), dir.path(), weights, 2);
+    let client = real_client(runtime.handle(), dir.path(), 2);
     (dir, client)
 }
 
 fn real_client(
     runtime: &tokio::runtime::Handle,
     data_dir: &Path,
-    weights: ExtractionWorkerWeights,
     idle_timeout_sec: u64,
 ) -> ExtractionWorkerClient {
     let config = ExtractionWorkerConfig {
-        weights,
         idle_timeout_sec: idle_timeout_sec.try_into().unwrap(),
         threads: 2,
         batch_max: NonZeroUsize::MIN,
-        memory_limit_mb: match weights {
-            ExtractionWorkerWeights::Q8 => 512,
-            ExtractionWorkerWeights::F16 => 1024,
-        }
-        .try_into()
-        .unwrap(),
         ..ExtractionWorkerConfig::default()
     };
     let client = ExtractionWorkerClient::new(
@@ -255,7 +244,7 @@ fn probe_row(client: &ExtractionWorkerClient, index: usize) -> Vec<ClassifiedSpa
 #[ignore = "requires the Linux worker binary and packed extraction model bundle"]
 fn real_worker_concurrent_start_and_idle_reap() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let (_dir, client) = real_fixture(&runtime, ExtractionWorkerWeights::Q8);
+    let (_dir, client) = real_fixture(&runtime);
     let start = Barrier::new(2);
     thread::scope(|scope| {
         for index in [0, 1] {
@@ -287,33 +276,6 @@ fn real_worker_concurrent_start_and_idle_reap() {
     assert_eq!(client.inner.metrics.restarts.get(), 0);
 }
 
-#[test]
-#[ignore = "requires the Linux worker binary and packed extraction model bundle"]
-fn real_worker_q8_matches_f16_on_probe_corpus() {
-    use std::collections::BTreeSet;
-
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let predict = |weights| {
-        let (_dir, client) = real_fixture(&runtime, weights);
-        PROBE_CORPUS
-            .iter()
-            .enumerate()
-            .flat_map(|(index, _)| {
-                probe_row(&client, index)
-                    .into_iter()
-                    .map(move |row| (index, row.char_start, row.char_end, row.label))
-            })
-            .collect::<BTreeSet<_>>()
-    };
-    let q8 = predict(ExtractionWorkerWeights::Q8);
-    let f16 = predict(ExtractionWorkerWeights::F16);
-    let matched = q8.intersection(&f16).count();
-    let total = q8.union(&f16).count();
-    assert!(total > 0);
-    println!("W5 span agreement {matched}/{total}");
-    assert!(matched * 100 >= total * 99);
-}
-
 async fn wait_until(timeout: Duration, condition: impl Fn() -> bool) {
     tokio::time::timeout(timeout, async {
         while !condition() {
@@ -338,12 +300,7 @@ fn pause_worker(client: &ExtractionWorkerClient) {
 #[ignore = "requires the Linux worker binary and packed extraction model bundle"]
 async fn real_worker_batch_timeout_restarts() {
     let dir = tempfile::tempdir().unwrap();
-    let client = real_client(
-        &tokio::runtime::Handle::current(),
-        dir.path(),
-        ExtractionWorkerWeights::Q8,
-        30,
-    );
+    let client = real_client(&tokio::runtime::Handle::current(), dir.path(), 30);
     client.inner.start().unwrap();
     wait_until(Duration::from_secs(5), || client.inner.socket.exists()).await;
     pause_worker(&client);
@@ -447,7 +404,6 @@ async fn real_worker_ack_backlog_recovery_and_space_fairness() {
     let worker = Arc::new(real_client(
         &tokio::runtime::Handle::current(),
         dir.path(),
-        ExtractionWorkerWeights::Q8,
         60,
     ));
     worker.inner.start().unwrap();

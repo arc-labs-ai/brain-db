@@ -1,9 +1,13 @@
+mod parity;
+
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::Path;
 
+use anyhow::{ensure, Result};
+use brain_extraction_worker::{DENSE_WEIGHTS, QUANTIZED_WEIGHTS};
 use candle_core::quantized::{gguf_file, GgmlDType, QTensor};
-use candle_core::{Device, Result};
+use candle_core::Device;
 
 const PROJECTIONS: &[&str] = &[
     "attention.self.query_proj",
@@ -38,24 +42,37 @@ fn convert_weights(source: &Path, destination: &Path) -> Result<()> {
         }
     }
     if quantized.len() != 73 {
-        candle_core::bail!("expected 73 quantized tensors, found {}", quantized.len());
+        anyhow::bail!("expected 73 quantized tensors, found {}", quantized.len());
     }
     quantized.sort_by(|a, b| a.0.cmp(&b.0));
     let references: Vec<_> = quantized
         .iter()
         .map(|(name, tensor)| (name.as_str(), tensor))
         .collect();
-    let mut file = File::create(destination.join("encoder.gguf"))?;
+    let mut file = File::create(destination.join(QUANTIZED_WEIGHTS))?;
     gguf_file::write(&mut file, &[], &references)?;
-    candle_core::safetensors::save(&dense, destination.join("model.safetensors"))
+    candle_core::safetensors::save(&dense, destination.join(DENSE_WEIGHTS))?;
+    Ok(())
 }
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [source, destination] = args.as_slice() else {
-        candle_core::bail!("usage: brain-extraction-convert <source.safetensors> <output-dir>");
+        anyhow::bail!("usage: brain-extraction-convert <source.safetensors> <output-dir>");
     };
     let destination = Path::new(destination);
-    fs::create_dir(destination)?;
-    convert_weights(Path::new(source), destination)
+    let source = Path::new(source);
+    let configs = parent_dir(source);
+    ensure!(!destination.exists(), "output directory already exists");
+    let staging = tempfile::tempdir_in(parent_dir(destination))?;
+    convert_weights(source, staging.path())?;
+    parity::verify(source, configs, staging.path())?;
+    fs::rename(staging.path(), destination)?;
+    Ok(())
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }

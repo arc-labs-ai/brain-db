@@ -846,22 +846,12 @@ pub enum ExtractionWorkerMode {
     Disabled,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ExtractionWorkerWeights {
-    #[default]
-    #[serde(rename = "q8_0")]
-    Q8,
-    F16,
-}
-
 /// Settings for the separately managed classification process.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExtractionWorkerConfig {
     pub mode: ExtractionWorkerMode,
     pub model: String,
-    pub weights: ExtractionWorkerWeights,
     pub idle_timeout_sec: std::num::NonZeroU64,
     pub threads: usize,
     pub batch_max: std::num::NonZeroUsize,
@@ -874,7 +864,6 @@ impl Default for ExtractionWorkerConfig {
         Self {
             mode: ExtractionWorkerMode::Worker,
             model: brain_extractors::NER_MODEL_DIR_NAME.into(),
-            weights: ExtractionWorkerWeights::Q8,
             idle_timeout_sec: 300.try_into().unwrap(),
             threads: 0,
             batch_max: 16.try_into().unwrap(),

@@ -387,7 +387,6 @@ frame_ceiling = 64
 [extraction.worker]
 mode = "worker"          # worker | disabled
 model = "gliner2.5-multi-v1"
-weights = "q8_0"         # q8_0 | f16
 idle_timeout_sec = 300
 threads = 0              # use the cores left after shards
 batch_max = 16

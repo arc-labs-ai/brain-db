@@ -4,9 +4,8 @@ use std::path::Path;
 
 use anyhow::{bail, Result};
 
-use crate::config::Weights;
-use crate::ipc::{Failure, Output, Request};
-use crate::rss::MemoryBudget;
+use crate::protocol::{Failure, Output, Request};
+use crate::runtime::MemoryBudget;
 
 pub trait ExtractionModel: Send {
     fn extract(&self, request: Request, budget: &MemoryBudget) -> Result<Vec<Output>, Failure>;
@@ -32,9 +31,9 @@ impl ModelSelection {
         }
     }
 
-    pub fn load(&self, dir: &Path, weights: Weights) -> Result<Box<dyn ExtractionModel>> {
+    pub fn load(&self, dir: &Path) -> Result<Box<dyn ExtractionModel>> {
         match self {
-            Self::Gliner => Ok(Box::new(gliner::Model::load(dir, weights)?)),
+            Self::Gliner => Ok(Box::new(gliner::Model::load(dir)?)),
         }
     }
 }

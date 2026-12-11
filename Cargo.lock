@@ -411,7 +411,13 @@ dependencies = [
 name = "brain-extraction-convert"
 version = "0.4.3"
 dependencies = [
+ "anyhow",
+ "brain-extraction-worker",
  "candle-core",
+ "gliner-rs",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

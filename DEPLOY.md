@@ -181,9 +181,8 @@ The image bundles the extraction worker and its default model under
 `<data_dir>/run/extraction.sock`. The worker verifies the bundle against
 `SHA256SUMS` when it loads the first batch.
 
-Configure the worker under `[extraction.worker]`. Set `weights = "f16"` to
-select the full-precision checkpoint or `mode = "disabled"` to disable the
-worker. The default `q8_0` format uses a quantized encoder.
+Configure the worker under `[extraction.worker]`. Set `mode = "disabled"` to
+disable the worker. The worker uses a Q8_0 encoder.
 [Worker configuration](spec/11_extractors/01_extractor_tiers.md#12-classifier-startup-and-configuration)
 
 ## Recommended — `docker compose`

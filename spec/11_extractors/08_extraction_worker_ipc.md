@@ -37,10 +37,11 @@ The worker binary is installed at `/usr/local/bin/brain-extraction-worker`.
 The model bundle is under `/opt/brain/models/<model>`. The image ships the
 default bundle, built with `brain-extraction-convert`.
 
-- `q8_0` uses `encoder.gguf` and `model.safetensors` for the quantized and dense
-  tensors respectively.
-- `f16` uses `model-f16.safetensors` for all tensors.
-- Both variants share the tokenizer and model configuration. `SHA256SUMS`
-  contains the SHA-256 digests of both checkpoint variants and their shared
-  files, with paths relative to the bundle directory. The worker verifies the
-  files it loads on the first batch.
+The bundle contains `encoder.gguf` for the Q8_0 encoder, `model.safetensors` for
+the remaining dense tensors, and the tokenizer and model configuration.
+`SHA256SUMS` lists the SHA-256 digests with paths relative to the bundle
+directory. The worker verifies the files it loads on the first batch.
+
+The converter compares labeled spans against the dense F16 reference on a
+fixed corpus. The image build requires at least 99% agreement. The reference
+checkpoint stays in the build stage.

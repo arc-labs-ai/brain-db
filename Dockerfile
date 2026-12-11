@@ -116,12 +116,12 @@ RUN --mount=type=bind,from=converter,source=/out/brain-extraction-convert,target
     bundle=/out/gliner2.5-multi-v1; \
     mkdir -p /out; \
     brain-extraction-convert "$source/model.safetensors" "$bundle"; \
-    cp "$source/model.safetensors" "$bundle/model-f16.safetensors"; \
     cp "$source/config.json" "$source/tokenizer.json" "$source/tokenizer_config.json" "$bundle/"; \
     cp -r "$source/encoder_config" "$bundle/"; \
+    chmod 0755 "$bundle"; \
     cd "$bundle"; \
     chmod 0644 model.safetensors; \
-    sha256sum encoder.gguf model.safetensors model-f16.safetensors config.json \
+    sha256sum encoder.gguf model.safetensors config.json \
         tokenizer.json tokenizer_config.json encoder_config/config.json > SHA256SUMS
 
 # Runtime

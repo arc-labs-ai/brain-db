@@ -1,6 +1,6 @@
 use std::io;
 
-use crate::ipc::Failure;
+use crate::protocol::Failure;
 
 pub struct MemoryBudget {
     limit: u64,
@@ -60,7 +60,7 @@ mod tests {
         let budget = MemoryBudget::new(1).expect("page size");
         assert!(budget.admit(1024 * 1024).is_ok());
         let error = budget.admit(1024 * 1024 + 1).expect_err("above RSS limit");
-        let response = crate::ipc::Response::new(42, Err(error));
+        let response = crate::protocol::Response::new(42, Err(error));
         let value = serde_json::to_value(response).expect("serialize response");
         assert_eq!(value["err"]["code"], "memory_limit");
         assert_eq!(value["err"]["retryable"], true);

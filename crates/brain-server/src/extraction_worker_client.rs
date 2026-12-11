@@ -17,7 +17,7 @@ use tracing::Instrument;
 #[cfg(test)]
 mod tests;
 
-use crate::config::{ExtractionWorkerConfig, ExtractionWorkerWeights};
+use crate::config::ExtractionWorkerConfig;
 use crate::metrics::counter::Counter;
 use crate::metrics::exposition::{emit_header, emit_histogram, emit_scalar};
 use crate::metrics::histogram::Histogram;
@@ -482,10 +482,6 @@ impl ExtractionWorkerClient {
     ) -> io::Result<Self> {
         let binary = std::env::current_exe()?.with_file_name("brain-extraction-worker");
         let mut command = Command::new(binary);
-        let weights = match config.weights {
-            ExtractionWorkerWeights::Q8 => "q8_0",
-            ExtractionWorkerWeights::F16 => "f16",
-        };
         command
             .env_clear()
             .stdin(Stdio::null())
@@ -493,8 +489,6 @@ impl ExtractionWorkerClient {
             .arg(data_dir)
             .arg("--model")
             .arg(&config.model)
-            .arg("--weights")
-            .arg(weights)
             .arg("--idle-timeout-sec")
             .arg(config.idle_timeout_sec.to_string())
             .arg("--threads")
@@ -508,7 +502,7 @@ impl ExtractionWorkerClient {
             .arg("--memory-limit-mb")
             .arg(config.memory_limit_mb.to_string());
         let inner = Arc::new(Inner {
-            version: format!("{}-worker-{weights}", config.model),
+            version: format!("{}-worker-q8_0", config.model),
             config,
             command: Mutex::new(command),
             socket: data_dir.join("run/extraction.sock"),

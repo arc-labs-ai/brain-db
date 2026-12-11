@@ -5,6 +5,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAX_FRAME: usize = 2 * 1024 * 1024;
 pub const VERSION: u8 = 1;
+const MAX_LABELS: usize = 256;
+const MAX_LABEL_BYTES: usize = 1024;
 
 #[derive(Deserialize, Serialize)]
 pub struct Request {
@@ -14,6 +16,34 @@ pub struct Request {
     pub labels: Vec<String>,
     pub threshold: f32,
     pub items: Vec<Input>,
+}
+
+impl Request {
+    pub fn validate_for(&self, model: &str, batch_max: usize) -> Result<(), Failure> {
+        if self.v != VERSION {
+            return Err(Failure::bad_request("unsupported protocol version"));
+        }
+        if self.model != model {
+            return Err(Failure::bad_request(
+                "model does not match the configured extraction model",
+            ));
+        }
+        if self.items.is_empty() || self.items.len() > batch_max {
+            return Err(Failure::bad_request("invalid batch size"));
+        }
+        if !(0.0..=1.0).contains(&self.threshold) {
+            return Err(Failure::bad_request("invalid threshold"));
+        }
+        if self.labels.len() > MAX_LABELS
+            || self
+                .labels
+                .iter()
+                .any(|label| label.trim().is_empty() || label.len() > MAX_LABEL_BYTES)
+        {
+            return Err(Failure::bad_request("invalid labels"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -26,8 +56,14 @@ pub struct Input {
 #[derive(Debug, Serialize)]
 pub struct Output {
     #[serde(with = "serde_bytes")]
-    pub memory_id: [u8; 16],
-    pub spans: Vec<Span>,
+    memory_id: [u8; 16],
+    spans: Vec<Span>,
+}
+
+impl Output {
+    pub fn new(memory_id: [u8; 16], spans: Vec<Span>) -> Self {
+        Self { memory_id, spans }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -40,7 +76,7 @@ pub struct Span {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Code {
+enum Code {
     Overloaded,
     MemoryLimit,
     BadRequest,

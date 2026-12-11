@@ -1,27 +1,20 @@
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
 use crate::model::ModelSelection;
 
-#[derive(Clone, Copy)]
-pub enum Weights {
-    Q8,
-    F16,
-}
-
 pub struct Config {
-    pub data_dir: PathBuf,
-    pub model: ModelSelection,
-    pub model_dir: PathBuf,
-    pub weights: Weights,
-    pub idle_timeout: Duration,
-    pub threads: usize,
-    pub batch_max: usize,
-    pub max_inflight_batches: usize,
-    pub memory_limit_mb: usize,
+    data_dir: PathBuf,
+    model: ModelSelection,
+    model_dir: PathBuf,
+    idle_timeout: Duration,
+    threads: usize,
+    batch_max: usize,
+    max_inflight_batches: usize,
+    memory_limit_mb: usize,
 }
 
 impl Config {
@@ -30,7 +23,6 @@ impl Config {
             data_dir: PathBuf::new(),
             model: ModelSelection::default(),
             model_dir: PathBuf::new(),
-            weights: Weights::Q8,
             idle_timeout: Duration::from_secs(300),
             threads: 0,
             batch_max: 16,
@@ -59,13 +51,6 @@ impl Config {
                         ModelSelection::parse(value.to_str().context("model is not UTF-8")?)?;
                 }
                 "--model-dir" => model_dir = Some(value.into()),
-                "--weights" => {
-                    config.weights = match value.to_str() {
-                        Some("q8_0") => Weights::Q8,
-                        Some("f16") => Weights::F16,
-                        _ => bail!("weights must be q8_0 or f16"),
-                    }
-                }
                 "--idle-timeout-sec" => config.idle_timeout = Duration::from_secs(number()? as u64),
                 "--threads" => config.threads = number()?,
                 "--shards" => shards = number()?,
@@ -97,5 +82,37 @@ impl Config {
         config.model_dir = model_dir
             .unwrap_or_else(|| PathBuf::from("/opt/brain/models").join(config.model.name()));
         Ok(config)
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn model(&self) -> &ModelSelection {
+        &self.model
+    }
+
+    pub fn model_dir(&self) -> &Path {
+        &self.model_dir
+    }
+
+    pub fn idle_timeout(&self) -> Duration {
+        self.idle_timeout
+    }
+
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
+    pub fn batch_max(&self) -> usize {
+        self.batch_max
+    }
+
+    pub fn max_inflight_batches(&self) -> usize {
+        self.max_inflight_batches
+    }
+
+    pub fn memory_limit_mb(&self) -> usize {
+        self.memory_limit_mb
     }
 }

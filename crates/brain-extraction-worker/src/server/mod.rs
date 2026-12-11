@@ -1,0 +1,53 @@
+mod connection;
+mod socket;
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use tokio::task::JoinSet;
+use tracing::Instrument;
+
+use crate::batching::Scheduler;
+use crate::config::Config;
+use crate::runtime::MemoryBudget;
+
+use connection::connection;
+use socket::Socket;
+
+const MAX_CONNECTIONS: usize = 16;
+
+pub async fn serve(config: Config, boot_started: std::time::Instant) -> Result<()> {
+    let rss = MemoryBudget::new(config.memory_limit_mb())?;
+    let socket = Socket::bind(config.data_dir())?;
+    let threads = config.threads();
+    let idle_timeout = config.idle_timeout();
+    let max_inflight_batches = config.max_inflight_batches();
+    let scheduler = Arc::new(Scheduler::new(config, rss));
+    let boot_ms = u64::try_from(boot_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    tracing::info!(boot_ms, threads, "extraction worker ready");
+
+    let idle = scheduler.wait_until_idle(idle_timeout);
+    tokio::pin!(idle);
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut idle => {
+                tracing::info!("extraction worker idle exit");
+                return Ok(());
+            }
+            Some(result) = connections.join_next() => {
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::debug!(%error, "extraction worker connection closed"),
+                    Err(error) => tracing::warn!(%error, "extraction worker connection task failed"),
+                }
+            }
+            stream = socket.accept(), if connections.len() < MAX_CONNECTIONS => {
+                connections.spawn(
+                    connection(stream?, Arc::clone(&scheduler), max_inflight_batches).in_current_span()
+                );
+            }
+        }
+    }
+}
