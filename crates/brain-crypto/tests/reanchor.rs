@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use brain_crypto::{
     reanchor_destruction_log, replay_destructions, verify_chain, ChainHash, Confirmation,
-    DestructionRecord, FileReplica, GenerationKeyNames, GenerationKeystore, KeyId, KeyRing,
-    Keystore, KeystoreError, LogSigner, Reanchored, ReplicaError, SignedRecord, WriteOnceReplica,
-    GENESIS,
+    DestructionEvidence, DestructionRecord, FileReplica, GenerationKeyNames, GenerationKeystore,
+    KeyId, KeyRing, Keystore, KeystoreError, LogSigner, Reanchored, ReplicaError, SignedRecord,
+    WriteOnceReplica, GENESIS,
 };
 use tempfile::TempDir;
 
@@ -141,6 +141,29 @@ impl WriteOnceReplica for RejectAppend {
     }
 }
 
+struct LosesRecord {
+    inner: FileReplica,
+    lost: u64,
+}
+
+impl WriteOnceReplica for LosesRecord {
+    fn append(&self, record: &SignedRecord) -> Result<Confirmation, ReplicaError> {
+        self.inner.append(record)
+    }
+
+    fn head_seq(&self) -> Result<u64, ReplicaError> {
+        self.inner.head_seq()
+    }
+
+    fn read_from(&self, first_seq: u64) -> Result<Vec<SignedRecord>, ReplicaError> {
+        let mut records = self.inner.read_from(first_seq)?;
+        if first_seq == self.lost && self.lost > 1 {
+            records.retain(|record| record.record.seq != self.lost);
+        }
+        Ok(records)
+    }
+}
+
 fn ring() -> KeyRing {
     KeyRing::new(1, &[8; 32]).unwrap()
 }
@@ -237,6 +260,112 @@ fn reanchor_after_destructions_preserves_earlier_receipts() {
             receipt.evidence.logged().unwrap().hash()
         );
     }
+}
+
+#[test]
+fn re_erasing_a_key_destroyed_before_the_reanchor_writes_nothing() {
+    let fixture = Fixture::new();
+    let mut store = fixture.initialize();
+    let alice = subject("alice");
+    let alice_destroyed = store.destroy_data_key(&fixture.signer, alice, 1).unwrap();
+    store
+        .destroy_space_key(&fixture.signer, "namespace", "space", 2)
+        .unwrap();
+    drop(store);
+    fixture.remove_replica();
+    let reanchored = fixture.reanchor(2).unwrap();
+    let mut store = fixture.open().unwrap();
+    let records = fixture.records();
+    assert_eq!(records, [reanchored.record]);
+    let replica_bytes = replica_tree(&fixture.replica);
+    let state_bytes = fixture.bytes();
+
+    let repeated = store.destroy_data_key(&fixture.signer, alice, 3).unwrap();
+    let expected = DestructionEvidence::BeforeReanchor { anchor_seq: 3 };
+    assert_eq!(repeated.evidence, expected);
+    assert!(!repeated.key_was_live);
+    assert_eq!(repeated.tombstone, alice_destroyed.tombstone);
+
+    let purged = store
+        .destroy_space_key(&fixture.signer, "namespace", "space", 4)
+        .unwrap();
+    assert_eq!(purged.space_key.evidence, expected);
+    assert_eq!(fixture.records(), records);
+    assert_eq!(replica_tree(&fixture.replica), replica_bytes);
+    assert_eq!(store.applied_through(), 3);
+    assert_eq!(fixture.bytes(), state_bytes);
+    fixture
+        .signer
+        .verifier()
+        .verify(&alice_destroyed.evidence.logged().unwrap())
+        .unwrap();
+}
+
+#[test]
+fn re_erasing_after_the_reanchor_point_cites_the_logged_record() {
+    let fixture = Fixture::new();
+    let mut store = fixture.initialize();
+    for name in ["alice", "bob"] {
+        store
+            .destroy_data_key(&fixture.signer, subject(name), 1)
+            .unwrap();
+    }
+    drop(store);
+    fixture.remove_replica();
+    fixture.reanchor(2).unwrap();
+    let mut store = fixture.open().unwrap();
+
+    let carol = subject("carol");
+    let destroyed = store.destroy_data_key(&fixture.signer, carol, 2).unwrap();
+    let records = fixture.records();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1].record.seq, 4);
+    let state_bytes = fixture.bytes();
+    let repeated = store.destroy_data_key(&fixture.signer, carol, 3).unwrap();
+    assert_eq!(repeated.evidence, DestructionEvidence::Logged(records[1]));
+    assert_eq!(repeated.evidence, destroyed.evidence);
+    assert_eq!(fixture.records(), records);
+    assert_eq!(store.applied_through(), 4);
+    assert_eq!(fixture.bytes(), state_bytes);
+}
+
+#[test]
+fn a_tombstone_missing_from_an_unanchored_log_is_diverged() {
+    let fixture = Fixture::new();
+    let mut store = fixture.initialize();
+    let alice = subject("alice");
+    store
+        .destroy_data_key(&fixture.signer, subject("bob"), 1)
+        .unwrap();
+    store.destroy_data_key(&fixture.signer, alice, 2).unwrap();
+    store
+        .destroy_data_key(&fixture.signer, subject("carol"), 3)
+        .unwrap();
+    drop(store);
+    let replica = LosesRecord {
+        inner: FileReplica::open_existing(&fixture.replica).unwrap(),
+        lost: 2,
+    };
+    let mut store = Keystore::open(&fixture.state, replica, fixture.signer.verifier()).unwrap();
+    let replica_bytes = replica_tree(&fixture.replica);
+    let state_bytes = fixture.bytes();
+
+    let error = store
+        .destroy_data_key(&fixture.signer, alice, 4)
+        .unwrap_err();
+    assert_eq!(replica_tree(&fixture.replica), replica_bytes);
+    assert_eq!(store.applied_through(), 3);
+    assert_eq!(fixture.bytes(), state_bytes);
+    assert!(
+        matches!(
+            error,
+            KeystoreError::Diverged {
+                seq: 2,
+                detail: "the anchored log no longer carries a destruction this keystore applied",
+            }
+        ),
+        "expected missing destruction evidence at sequence 2, got {error:?}"
+    );
 }
 
 #[test]
