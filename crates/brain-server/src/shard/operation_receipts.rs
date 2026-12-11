@@ -1,9 +1,11 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    future::poll_fn,
     rc::Rc,
     sync::Arc,
-    time::{Duration, SystemTime},
+    task::{Poll, Waker},
+    time::{Duration, Instant, SystemTime},
 };
 
 use brain_metadata::receipt_store::{CompletedReceipt, ReceiptStore};
@@ -14,6 +16,8 @@ use brain_protocol::{
     receipt::Receipt,
 };
 use tracing::Instrument;
+
+const FLUSH_WINDOW: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ReceiptScope {
@@ -35,6 +39,12 @@ enum Entry {
 pub struct OperationReceipts {
     store: Arc<ReceiptStore>,
     pending: RefCell<HashMap<Key, Entry>>,
+    flush_at: Cell<Option<Instant>>,
+    flush_waiter: Cell<Option<Waker>>,
+    #[cfg(test)]
+    timer_wakeups: Cell<u64>,
+    #[cfg(test)]
+    flushes: Cell<u64>,
     entries: Cell<u64>,
     evictions: Cell<u64>,
 }
@@ -57,6 +67,7 @@ impl Flight {
             .pending
             .borrow_mut()
             .insert(self.key, Entry::Complete(Box::new(receipt), unix_seconds()));
+        self.ledger.mark_dirty();
     }
 }
 
@@ -75,6 +86,12 @@ impl OperationReceipts {
             entries: Cell::new(store.entries_at_open()),
             store,
             pending: RefCell::new(HashMap::with_capacity(ReceiptStore::BATCH_LIMIT)),
+            flush_at: Cell::new(None),
+            flush_waiter: Cell::new(None),
+            #[cfg(test)]
+            timer_wakeups: Cell::new(0),
+            #[cfg(test)]
+            flushes: Cell::new(0),
             evictions: Cell::new(0),
         }
     }
@@ -165,12 +182,38 @@ impl OperationReceipts {
             .map_err(|error| OpError::Internal(format!("receipt lookup: {error}")))
     }
 
+    fn mark_dirty(&self) {
+        if self.flush_at.get().is_none() {
+            self.flush_at.set(Some(Instant::now() + FLUSH_WINDOW));
+            if let Some(waiter) = self.flush_waiter.take() {
+                waiter.wake();
+            }
+        }
+    }
+
+    async fn wait_for_flush(&self) {
+        let deadline = poll_fn(|cx| match self.flush_at.get() {
+            Some(deadline) => Poll::Ready(deadline),
+            None => {
+                self.flush_waiter.set(Some(cx.waker().clone()));
+                Poll::Pending
+            }
+        })
+        .await;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            glommio::timer::sleep(remaining).await;
+            #[cfg(test)]
+            self.timer_wakeups.set(self.timer_wakeups.get() + 1);
+        }
+    }
+
     pub fn start_flush(self: &Rc<Self>) -> glommio::Task<()> {
         let ledger = Rc::clone(self);
         glommio::spawn_local(
             async move {
                 loop {
-                    glommio::timer::sleep(Duration::from_millis(5)).await;
+                    ledger.wait_for_flush().await;
                     ledger.flush().await;
                 }
             }
@@ -187,6 +230,8 @@ impl OperationReceipts {
     }
 
     pub async fn flush(&self) {
+        self.flush_at.set(None);
+        drop(self.flush_waiter.take());
         let mut completed = Vec::new();
         let mut batch = Vec::new();
         for (&key, entry) in &*self.pending.borrow() {
@@ -204,6 +249,8 @@ impl OperationReceipts {
         if batch.is_empty() {
             return;
         }
+        #[cfg(test)]
+        self.flushes.set(self.flushes.get() + 1);
         let store = self.store.clone();
         let span = tracing::Span::current();
         let result = glommio::executor()
@@ -219,7 +266,10 @@ impl OperationReceipts {
                     pending.remove(&key);
                 }
             }
-            Err(error) => tracing::warn!(%error, "receipt batch commit failed"),
+            Err(error) => {
+                tracing::warn!(%error, "receipt batch commit failed");
+                self.mark_dirty();
+            }
         }
     }
 }
@@ -230,6 +280,124 @@ fn unix_seconds() -> u64 {
         Err(error) => {
             tracing::warn!(%error, "receipt clock precedes Unix epoch");
             0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use brain_protocol::receipt::ReceiptOutcome;
+    use glommio::{timer, LocalExecutorBuilder};
+
+    use super::*;
+
+    fn open_ledger(dir: &tempfile::TempDir) -> Rc<OperationReceipts> {
+        let store = ReceiptStore::open(
+            &dir.path().join("receipts.redb"),
+            NonZeroU64::new(16).unwrap(),
+            NonZeroU64::new(60).unwrap(),
+        )
+        .expect("open receipt store");
+        Rc::new(OperationReceipts::new(Arc::new(store)))
+    }
+
+    #[test]
+    fn idle_shard_does_not_wake_on_a_timer() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = open_ledger(&dir);
+
+        LocalExecutorBuilder::default()
+            .make()
+            .expect("create receipt executor")
+            .run(async move {
+                let task = ledger.start_flush();
+                timer::sleep(Duration::from_millis(200)).await;
+                task.cancel().await;
+                assert_eq!(ledger.flushes.get(), 0, "idle receipt flushes");
+                assert_eq!(ledger.timer_wakeups.get(), 0, "idle receipt timer wake-ups");
+            });
+    }
+
+    #[test]
+    fn receipt_flush_batches_within_the_window() {
+        const SCOPE: ReceiptScope = ReceiptScope {
+            namespace: [1; 16],
+            space: [2; 16],
+        };
+        const COUNT: u8 = 4;
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = open_ledger(&dir);
+
+        LocalExecutorBuilder::default()
+            .make()
+            .expect("create receipt executor")
+            .run(async move {
+                let task = ledger.start_flush();
+                let mut flights = Vec::new();
+                for index in 1..=COUNT {
+                    let id = ServerRequestId(u128::from(index));
+                    let Admission::New(flight) =
+                        ledger.admit(SCOPE, [index; 16], id).await.unwrap()
+                    else {
+                        panic!("expected a new receipt flight");
+                    };
+                    flights.push((flight, Receipt::new(1, id, ReceiptOutcome::Ok)));
+                }
+
+                let before = Instant::now();
+                let mut flights = flights.into_iter();
+                let (first, receipt) = flights.next().unwrap();
+                first.complete(receipt);
+                let deadline = ledger.flush_at.get().expect("first receipt arms a flush");
+                let after = Instant::now();
+                assert!(deadline >= before + Duration::from_millis(5));
+                assert!(deadline <= after + Duration::from_millis(5));
+                for (flight, receipt) in flights {
+                    flight.complete(receipt);
+                    assert_eq!(ledger.flush_at.get(), Some(deadline));
+                }
+                assert_eq!(ledger.flushes.get(), 0);
+
+                timer::timeout(Duration::from_secs(2), async {
+                    while ledger.entries() < u64::from(COUNT) {
+                        timer::sleep(Duration::from_millis(1)).await;
+                    }
+                    Ok(())
+                })
+                .await
+                .expect("receipt batch commits");
+                assert_eq!(ledger.flushes.get(), 1);
+                assert_eq!(ledger.flush_at.get(), None);
+                let timer_wakeups = ledger.timer_wakeups.get();
+
+                timer::sleep(Duration::from_millis(30)).await;
+                task.cancel().await;
+                assert_eq!(ledger.timer_wakeups.get(), timer_wakeups);
+                assert_eq!(ledger.flushes.get(), 1);
+            });
+
+        let reopened = open_ledger(&dir);
+        assert_eq!(reopened.entries(), u64::from(COUNT));
+        for index in 1..=COUNT {
+            let persisted = reopened
+                .store
+                .lookup(
+                    SCOPE.namespace,
+                    SCOPE.space,
+                    ReceiptLookupBy::IdempotencyKey([index; 16]),
+                    unix_seconds(),
+                )
+                .unwrap();
+            assert_eq!(
+                persisted,
+                Some(Receipt::new(
+                    1,
+                    ServerRequestId(u128::from(index)),
+                    ReceiptOutcome::Ok,
+                )),
+            );
         }
     }
 }
