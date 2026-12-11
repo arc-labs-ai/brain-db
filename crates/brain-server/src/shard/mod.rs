@@ -7047,7 +7047,12 @@ async fn shard_main_loop(
                                 ));
                             }
                         }
-                        if let Some(reservation) = flight {
+                        // Overload refusals release the key for another attempt.
+                        if let Some(reservation) = flight.filter(|_| {
+                            !result.as_ref().is_err_and(|error| {
+                                error.error_code() == brain_ops::ErrorCode::Overloaded
+                            })
+                        }) {
                             reservation.complete(receipt.clone());
                         }
                         let receipt = original.map_or(receipt, |receipt| receipt.into_replayed());
