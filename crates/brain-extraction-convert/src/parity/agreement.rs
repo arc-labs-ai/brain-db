@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use candle_core::{DType, Device};
 use gliner_rs::{model::BoundaryModel, ExtractOptions, Schema};
 use serde::Deserialize;
 
-use brain_extraction_worker::load_q8_model;
+use super::worker;
+
+const THRESHOLD: f32 = 0.75;
 
 const PROBE_LABELS: &[&str] = &["Person", "Organization", "Location", "Date"];
 const PROBE_CORPUS: &[&str] = &[
@@ -38,7 +40,7 @@ struct Span {
 fn spans(model: BoundaryModel) -> Result<BTreeSet<LabeledSpan>> {
     let schema = Schema::new().entities(PROBE_LABELS.iter().copied());
     let options = ExtractOptions {
-        threshold: 0.75,
+        threshold: THRESHOLD,
         include_spans: true,
         ..ExtractOptions::default()
     };
@@ -46,18 +48,32 @@ fn spans(model: BoundaryModel) -> Result<BTreeSet<LabeledSpan>> {
     for (index, text) in PROBE_CORPUS.iter().enumerate() {
         let prediction: Prediction =
             serde_json::from_value(model.extract(text, &schema, &options)?)?;
+        let offsets: Vec<_> = text
+            .char_indices()
+            .map(|(byte, _)| byte)
+            .chain([text.len()])
+            .collect();
         for (label, entities) in prediction.entities {
-            spans.extend(
-                entities
-                    .into_iter()
-                    .map(|span| (index, span.start, span.end, label.clone())),
-            );
+            for span in entities {
+                let start = *offsets
+                    .get(span.start)
+                    .context("invalid reference span start")?;
+                let end = *offsets
+                    .get(span.end)
+                    .context("invalid reference span end")?;
+                spans.insert((index, start, end, label.clone()));
+            }
         }
     }
     Ok(spans)
 }
 
-pub fn verify(source: &Path, configs: &Path, converted: &Path) -> Result<()> {
+pub fn verify(
+    source: &Path,
+    configs: &Path,
+    converted: &Path,
+    binary: &Path,
+) -> Result<(usize, usize)> {
     let reference = spans(BoundaryModel::load_checkpoint(
         configs,
         source,
@@ -65,19 +81,27 @@ pub fn verify(source: &Path, configs: &Path, converted: &Path) -> Result<()> {
         DType::F16,
         None,
     )?)?;
-    let quantized = spans(load_q8_model(configs, converted)?)?;
+    let quantized: BTreeSet<_> =
+        worker::probe(binary, converted, PROBE_LABELS, PROBE_CORPUS, THRESHOLD)?
+            .into_iter()
+            .enumerate()
+            .flat_map(|(index, item)| {
+                item.spans
+                    .into_iter()
+                    .map(move |span| (index, span.start, span.end, span.label))
+            })
+            .collect();
     let matched = reference.intersection(&quantized).count();
     let total = reference.union(&quantized).count();
-    println!("W5 span agreement {matched}/{total}");
     ensure!(
         total > 0 && matched * 100 >= total * 99,
-        "expected at least 99% span agreement"
+        "expected at least 99% span agreement, got {matched}/{total}"
     );
-    Ok(())
+    Ok((matched, total))
 }
 
 #[test]
-#[ignore = "requires the dense and converted extraction model checkpoints"]
+#[ignore = "requires the extraction worker binary and model checkpoints"]
 fn q8_matches_f16_on_probe_corpus() -> Result<()> {
     let bundle = std::path::PathBuf::from(
         std::env::var_os("BRAIN_TEST_EXTRACTION_MODEL").expect("packed model directory"),
@@ -85,5 +109,10 @@ fn q8_matches_f16_on_probe_corpus() -> Result<()> {
     let source = std::path::PathBuf::from(
         std::env::var_os("BRAIN_TEST_EXTRACTION_REFERENCE").expect("dense reference checkpoint"),
     );
-    verify(&source, &bundle, &bundle)
+    let binary = std::path::PathBuf::from(
+        std::env::var_os("BRAIN_TEST_EXTRACTION_WORKER").expect("extraction worker binary"),
+    );
+    let (matched, total) = verify(&source, &bundle, &bundle, &binary)?;
+    println!("W5 span agreement {matched}/{total}");
+    Ok(())
 }

@@ -8,9 +8,11 @@ publish.workspace = true
 
 [dependencies]
 anyhow = "1"
-brain-extraction-worker = { path = "../brain-extraction-worker" }
 candle-core.workspace = true
 gliner-rs = { version = "=0.3.1", default-features = false }
+ciborium.workspace = true
 serde.workspace = true
+serde_bytes.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 tempfile.workspace = true

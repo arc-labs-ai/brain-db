@@ -3,7 +3,7 @@
 # Brain — production container image.
 #
 # Multi-stage build:
-#   1. `builder` compiles brain-server and its extraction worker against
+#   1. `builder` compiles brain-server against
 #      the Debian-bookworm Rust toolchain (Brain is Linux-only). Uses BuildKit cache
 #      mounts so repeated builds reuse the cargo registry + target dir.
 #   2. `runtime` is debian:bookworm-slim (glibc — candle's tensor
@@ -66,19 +66,19 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/build/target,sharing=locked \
     cargo clean --workspace --release \
- && cargo build --locked --release -p brain-extraction-worker \
  && GIT_COMMIT="$GIT_COMMIT" cargo build --locked --release \
         -p brain-server \
         ${CARGO_FEATURES:+--features ${CARGO_FEATURES}} \
  && mkdir -p /out \
- && cp target/release/brain-server target/release/brain-extraction-worker /out/
+ && cp target/release/brain-server /out/
 
 FROM rust-build AS converter
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/build/target,sharing=locked \
-    cargo build --locked --release -p brain-extraction-convert \
- && install -D target/release/brain-extraction-convert /out/brain-extraction-convert
+    cargo build --locked --release -p brain-extraction-worker -p brain-extraction-convert \
+ && mkdir -p /out \
+ && cp target/release/brain-extraction-worker target/release/brain-extraction-convert /out/
 
 # ----------------------------------------------------------------------------
 # Classifier model bundle
@@ -110,19 +110,12 @@ RUN --mount=type=bind,from=prepacked-extraction-model,target=/prepacked-extracti
     fi
 
 FROM model AS packed-model
-RUN --mount=type=bind,from=converter,source=/out/brain-extraction-convert,target=/usr/local/bin/brain-extraction-convert \
+RUN --mount=type=bind,from=converter,source=/out,target=/tools \
     set -eu; \
     source=/models/gliner2.5-multi-v1; \
     bundle=/out/gliner2.5-multi-v1; \
     mkdir -p /out; \
-    brain-extraction-convert "$source/model.safetensors" "$bundle"; \
-    cp "$source/config.json" "$source/tokenizer.json" "$source/tokenizer_config.json" "$bundle/"; \
-    cp -r "$source/encoder_config" "$bundle/"; \
-    chmod 0755 "$bundle"; \
-    cd "$bundle"; \
-    chmod 0644 model.safetensors; \
-    sha256sum encoder.gguf model.safetensors config.json \
-        tokenizer.json tokenizer_config.json encoder_config/config.json > SHA256SUMS
+    /tools/brain-extraction-convert "$source/model.safetensors" "$bundle" /tools/brain-extraction-worker
 
 # Runtime
 # ----------------------------------------------------------------------------
@@ -139,7 +132,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && mkdir -p /var/lib/brain/data /var/lib/brain/destruction-log /etc/brain \
     && chown -R brain:brain /var/lib/brain
 
-COPY --from=builder /out/brain-server /out/brain-extraction-worker /usr/local/bin/
+COPY --from=builder /out/brain-server /usr/local/bin/
+COPY --from=converter /out/brain-extraction-worker /usr/local/bin/
 COPY config/docker.toml               /etc/brain/config.toml
 COPY --from=packed-model /out/gliner2.5-multi-v1 /opt/brain/models/gliner2.5-multi-v1
 
