@@ -567,7 +567,7 @@ impl KeystoreKeySources {
                 })
             }
         }
-        self.check_custody_replicas(namespace)?;
+        self.check_custody(namespace)?;
         let dir = namespace.keystore_dir();
         std::fs::create_dir_all(&dir)
             .map_err(|source| NamespaceKeystoreError::Directory { path: dir, source })?;
@@ -591,7 +591,7 @@ impl KeystoreKeySources {
         &self,
         namespace: &NamespacePaths,
     ) -> Result<NamespaceGenerationCustody, NamespaceKeystoreError> {
-        self.check_custody_replicas(namespace)?;
+        self.check_custody(namespace)?;
         let replica_path = self
             .replica_root
             .join(namespace.uuid().to_string())
@@ -644,11 +644,10 @@ impl KeystoreKeySources {
         self.verifier
     }
 
-    /// Before custody opens, refuses any existing keystore with a missing replica using only metadata reads.
-    fn check_custody_replicas(
-        &self,
-        namespace: &NamespacePaths,
-    ) -> Result<(), NamespaceKeystoreError> {
+    /// Whether this namespace's custody is intact: `ReplicaLost` names the first
+    /// replica gone while its keystore exists. Reads metadata only and creates
+    /// nothing; boot assessment and every custody open call it first.
+    pub fn check_custody(&self, namespace: &NamespacePaths) -> Result<(), NamespaceKeystoreError> {
         let address = namespace.uuid();
         let replica_dir = self.replica_root.join(address.to_string());
         for replica in CustodyReplica::ALL {
@@ -746,7 +745,8 @@ impl KeystoreKeySources {
 
     /// Re-anchors are serialised process-wide. The keystore's next open applies the attestation.
     ///
-    /// Returns `KeystoreAbsent` for a missing keystore and `ReplicaPresent` for an existing replica.
+    /// Returns `KeystoreAbsent` for a missing keystore.
+    /// `brain_crypto::reanchor_destruction_log` refuses an existing replica with `ReplicaPresent`.
     /// A mismatched `attest_head` returns `Unopenable` carrying `KeystoreError::AttestationMismatch`.
     /// The result attests to the recorded head without proving it.
     pub fn reanchor(
@@ -777,18 +777,6 @@ impl KeystoreKeySources {
             .replica_root
             .join(namespace.uuid().to_string())
             .join(replica.as_str());
-        match std::fs::symlink_metadata(&replica_path) {
-            Ok(_) => return Err(NamespaceKeystoreError::ReplicaPresent { path: replica_path }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(NamespaceKeystoreError::Replica {
-                    path: replica_path,
-                    source: ReplicaError::Unavailable {
-                        detail: error.to_string(),
-                    },
-                })
-            }
-        }
         let r = brain_crypto::reanchor_destruction_log(
             &keystore,
             &replica_path,
@@ -831,7 +819,7 @@ impl KeystoreKeySources {
         &self,
         namespace: &NamespacePaths,
     ) -> Result<OpenNamespace, NamespaceKeystoreError> {
-        self.check_custody_replicas(namespace)?;
+        self.check_custody(namespace)?;
         let address = namespace.uuid();
         let dir = namespace.keystore_dir();
         std::fs::create_dir_all(&dir).map_err(|source| NamespaceKeystoreError::Directory {
