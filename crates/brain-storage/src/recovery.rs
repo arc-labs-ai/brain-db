@@ -52,8 +52,17 @@
 //!    `TXN_BEGIN` and the matching `TXN_COMMIT` are queued; `COMMIT`
 //!    flushes them; `ABORT` or end-of-WAL with no commit discards them.
 //! 5. Resolves each applied record's destination, writes the slot's METADATA
-//!    to the arena, and calls `sink.apply`.
+//!    to the arena, and calls `sink.apply`. When routing or the sink returns `Held`,
+//!    the driver hands the quarantined namespace's record to [`RecoverySinks::hold`]
+//!    and counts it in [`RecoveryReport::records_held`]. The hold preserves the record
+//!    without applying it to the sink. The arena still reflects the record's effect as
+//!    in a full replay, and the tail advances as it does for an applied record.
 //! 6. Rebuilds the slot allocator from the post-replay arena.
+//!
+//! [`replay_held`] applies a namespace's held records when lifting quarantine, in
+//! strictly ascending LSN order through the same per-kind dispatch. It bypasses the
+//! durable-LSN check and leaves the arena untouched. It refuses out-of-order or duplicate
+//! LSNs, shard records, and records for a namespace that still returns `Held`.
 //!
 //! ## The arena holds no payload
 //!
@@ -127,6 +136,9 @@ pub trait MetadataSink {
 /// Why a record could not be routed to a store.
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum SinkRouteError {
+    #[error("namespace {0} is quarantined; its record is held")]
+    Held(crate::namespace_catalog::NamespaceUuid),
+
     /// No namespace with this id is registered on this shard. Refused rather
     /// than defaulted: the shard store would accept these rows and no tenant
     /// read would ever see them.
@@ -149,6 +161,18 @@ pub enum SinkRouteError {
 /// file, so a namespace's store must be opened exactly once per process and
 /// shared, never reopened per record.
 pub trait RecoverySinks {
+    /// Keep `record` for `namespace`, in its WAL encoding, until the namespace's
+    /// quarantine is lifted. Called in LSN order. Must be idempotent on the record's LSN.
+    fn hold(
+        &self,
+        _namespace: crate::namespace_catalog::NamespaceUuid,
+        _record: &WalRecord,
+    ) -> Result<(), MetadataSinkError> {
+        Err(MetadataSinkError::ScopeMismatch(
+            "this recovery holds no record".into(),
+        ))
+    }
+
     /// The LSN through which every store on this shard is durable. One number,
     /// not one per store: the checkpoint that publishes it is shard-level and
     /// its `durable_lsn` is the writer's redb-committed watermark across every
@@ -321,6 +345,11 @@ pub trait RecoverySinks {
 
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum MetadataSinkError {
+    /// The record belongs to a namespace whose custody is lost. Recovery hands
+    /// it to [`RecoverySinks::hold`] and continues.
+    #[error("held: namespace {0} is quarantined; its record is held, not applied")]
+    Held(crate::namespace_catalog::NamespaceUuid),
+
     #[error("transient: {0}")]
     Transient(String),
     #[error("corruption: {0}")]
@@ -725,6 +754,9 @@ pub enum RecoveryError {
         source: ArenaGrowError,
     },
 
+    #[error("held record at lsn {lsn} does not follow lsn {previous}")]
+    HeldOutOfOrder { previous: u64, lsn: u64 },
+
     #[error("metadata sink rejected record at LSN {lsn}: {source}")]
     SinkError {
         lsn: u64,
@@ -783,6 +815,9 @@ pub struct RecoveryReport {
     /// Number of records the driver applied (counts records inside a
     /// committed transaction as applied).
     pub records_replayed: u64,
+    /// Records of quarantined namespaces handed to [`RecoverySinks::hold`].
+    /// These count separately from replayed and skipped records.
+    pub records_held: u64,
     /// Records skipped because `lsn <= sink.durable_lsn()`.
     pub records_skipped: u64,
     /// Records discarded by `TXN_ABORT` or a partial transaction at EOL.
@@ -791,16 +826,13 @@ pub struct RecoveryReport {
     /// caller resumes appending starting here.
     ///
     /// This is `last_good_lsn + 1` where `last_good_lsn` is the LSN of the
-    /// last record in the durably-good, fully-applied prefix — it excludes
-    /// records that were discarded (a dangling transaction's begin +
-    /// members) or never fully decoded (a torn tail). Resuming here lets
-    /// new appends reuse the LSNs of the truncated-away bytes with no gap.
+    /// last record in the durable WAL prefix. The prefix includes held records
+    /// and excludes discarded transaction members and torn tail records.
+    /// New appends reuse the LSNs of the truncated bytes.
     pub next_lsn: u64,
-    /// Physical end of the durably-good, fully-applied prefix of the WAL: the
-    /// segment that holds the last such record and the byte position just past
-    /// it. Everything after this point is a never-committed transaction's
-    /// members or torn bytes a crash left behind, so the reopen path cuts the
-    /// WAL back to exactly here before any new append follows it.
+    /// Segment and byte position immediately after the durable WAL prefix.
+    /// Reopening truncates uncommitted transaction members or torn bytes
+    /// after this position before appending new records.
     /// `None` only when the WAL directory held no segments at all.
     pub tail: Option<WalTail>,
     /// Set when boot cuts the log back at a durability hole: a crash tears a
@@ -862,6 +894,7 @@ pub fn recover(
     }
 
     let mut records_replayed: u64 = 0;
+    let mut records_held: u64 = 0;
     let mut records_skipped: u64 = 0;
     let mut records_discarded: u64 = 0;
     let mut hole_discard: Option<(u64, u64, u64, Option<u64>, u64)> = None;
@@ -956,120 +989,13 @@ pub fn recover(
             continue;
         }
 
-        if record.kind == crate::wal::kinds::WalRecordKind::SpaceEncode {
-            use crate::wal::payload::SpaceEncodePayload;
-
-            if active_txn.is_some() || record.flags != 0 {
-                return Err(RecoveryError::InvalidSpaceEncodeEnvelope { lsn });
+        if let Some(settled) =
+            replay_exact_space(sinks, &record, active_txn.is_some(), HeldAnswer::Hold)?
+        {
+            match settled {
+                Settled::Applied => records_replayed += 1,
+                Settled::Held => records_held += 1,
             }
-            let payload = SpaceEncodePayload::decode(&record.payload)
-                .map_err(|source| RecoveryError::SpaceEncodeDecode { lsn, source })?;
-            if payload.space_id_lo64() != record.space_id_lo64 {
-                return Err(RecoveryError::InvalidSpaceEncodeEnvelope { lsn });
-            }
-            sinks
-                .apply_space_encode(record.lsn, &payload)
-                .map_err(|source| RecoveryError::SinkError { lsn, source })?;
-            records_replayed += 1;
-            advance_tail(
-                &reader,
-                lsn,
-                &mut last_good_lsn,
-                &mut good_tail_offset,
-                &mut good_tail_segment_seq,
-            );
-            continue;
-        }
-
-        if record.kind == crate::wal::kinds::WalRecordKind::SpaceTransaction {
-            use crate::wal::payload::SpaceTransactionPayload;
-
-            if active_txn.is_some() || record.flags != 0 {
-                return Err(RecoveryError::InvalidSpaceTransactionEnvelope { lsn });
-            }
-            let payload = SpaceTransactionPayload::decode(&record.payload)
-                .map_err(|source| RecoveryError::SpaceTransactionDecode { lsn, source })?;
-            if payload.identity().space().0.as_u128() as u64 != record.space_id_lo64 {
-                return Err(RecoveryError::InvalidSpaceTransactionEnvelope { lsn });
-            }
-            sinks
-                .apply_space_transaction(record.lsn, &payload)
-                .map_err(|source| RecoveryError::SinkError { lsn, source })?;
-            records_replayed += 1;
-            advance_tail(
-                &reader,
-                lsn,
-                &mut last_good_lsn,
-                &mut good_tail_offset,
-                &mut good_tail_segment_seq,
-            );
-            continue;
-        }
-
-        if record.kind == crate::wal::kinds::WalRecordKind::SpaceClaim {
-            use crate::wal::payload::SpaceClaimPayload;
-
-            if active_txn.is_some() || record.flags != 0 {
-                return Err(RecoveryError::InvalidSpaceClaimEnvelope { lsn });
-            }
-            let payload = SpaceClaimPayload::decode(&record.payload)
-                .map_err(|source| RecoveryError::SpaceClaimDecode { lsn, source })?;
-            if payload.identity().space().0.as_u128() as u64 != record.space_id_lo64 {
-                return Err(RecoveryError::InvalidSpaceClaimEnvelope { lsn });
-            }
-            sinks
-                .apply_space_claim(record.lsn, &payload)
-                .map_err(|source| RecoveryError::SinkError { lsn, source })?;
-            records_replayed += 1;
-            advance_tail(
-                &reader,
-                lsn,
-                &mut last_good_lsn,
-                &mut good_tail_offset,
-                &mut good_tail_segment_seq,
-            );
-            continue;
-        }
-
-        if record.kind == crate::wal::kinds::WalRecordKind::SpaceDerivation {
-            use crate::wal::payload::SpaceDerivationPayload;
-
-            if active_txn.is_some() || record.flags != 0 {
-                return Err(RecoveryError::InvalidSpaceDerivationEnvelope { lsn });
-            }
-            let payload = SpaceDerivationPayload::decode(&record.payload)
-                .map_err(|source| RecoveryError::SpaceDerivationDecode { lsn, source })?;
-            if payload.identity().space().0.as_u128() as u64 != record.space_id_lo64 {
-                return Err(RecoveryError::InvalidSpaceDerivationEnvelope { lsn });
-            }
-            sinks
-                .apply_space_derivation(record.lsn, &payload)
-                .map_err(|source| RecoveryError::SinkError { lsn, source })?;
-            records_replayed += 1;
-            advance_tail(
-                &reader,
-                lsn,
-                &mut last_good_lsn,
-                &mut good_tail_offset,
-                &mut good_tail_segment_seq,
-            );
-            continue;
-        }
-
-        if replay_space_request(sinks, &record, active_txn.is_some())? {
-            records_replayed += 1;
-            advance_tail(
-                &reader,
-                lsn,
-                &mut last_good_lsn,
-                &mut good_tail_offset,
-                &mut good_tail_segment_seq,
-            );
-            continue;
-        }
-
-        if replay_space_index(sinks, &record, active_txn.is_some())? {
-            records_replayed += 1;
             advance_tail(
                 &reader,
                 lsn,
@@ -1123,9 +1049,11 @@ pub fn recover(
                     active_txn = None;
                     active_txn_expected = 0;
                     for (b_record, b_payload) in &buffered {
-                        apply(arena, sinks, b_record, b_payload)?;
+                        match apply(arena, sinks, b_record, b_payload)? {
+                            Settled::Applied => records_replayed += 1,
+                            Settled::Held => records_held += 1,
+                        }
                     }
-                    records_replayed += buffered.len() as u64;
                     // Commit closes the txn: this is a clean boundary.
                     advance_tail(
                         &reader,
@@ -1189,8 +1117,10 @@ pub fn recover(
                     // until we see the matching commit.
                 }
                 _ => {
-                    apply(arena, sinks, &record, &payload)?;
-                    records_replayed += 1;
+                    match apply(arena, sinks, &record, &payload)? {
+                        Settled::Applied => records_replayed += 1,
+                        Settled::Held => records_held += 1,
+                    }
                     advance_tail(
                         &reader,
                         lsn,
@@ -1262,6 +1192,7 @@ pub fn recover(
     Ok((
         RecoveryReport {
             records_replayed,
+            records_held,
             records_skipped,
             records_discarded,
             next_lsn,
@@ -1272,15 +1203,173 @@ pub fn recover(
     ))
 }
 
+/// Held records replay in LSN order exactly as recovery would have applied them;
+/// their arena effect was applied when they were held. A rerun after an
+/// interrupted lift is safe because every sink apply is idempotent on its LSN.
+pub fn replay_held(sinks: &dyn RecoverySinks, records: &[WalRecord]) -> Result<u64, RecoveryError> {
+    let mut previous = None;
+    let mut applied = 0;
+    for record in records {
+        let lsn = record.lsn.raw();
+        if let Some(previous) = previous {
+            if lsn <= previous {
+                return Err(RecoveryError::HeldOutOfOrder { previous, lsn });
+            }
+        }
+        previous = Some(lsn);
+
+        let settled = match replay_exact_space(sinks, record, false, HeldAnswer::Refuse)? {
+            Some(settled) => settled,
+            None => {
+                let payload = record
+                    .typed_payload()
+                    .map_err(|source| RecoveryError::PayloadDecodeError { lsn, source })?;
+                if matches!(home_of(lsn, &payload)?, Home::Shard) {
+                    return Err(RecoveryError::SinkError {
+                        lsn,
+                        source: MetadataSinkError::ScopeMismatch(
+                            "a shard record is never held".into(),
+                        ),
+                    });
+                }
+                let sink = resolve_sink(sinks, lsn, &payload).map_err(|error| match error {
+                    RecoveryError::Routing {
+                        lsn,
+                        source: SinkRouteError::Held(namespace),
+                    } => RecoveryError::SinkError {
+                        lsn,
+                        source: MetadataSinkError::Held(namespace),
+                    },
+                    other => other,
+                })?;
+                settle(
+                    sinks,
+                    record,
+                    sink.apply(lsn, record.timestamp_ns, &payload),
+                    HeldAnswer::Refuse,
+                )?
+            }
+        };
+        if let Settled::Applied = settled {
+            applied += 1;
+        }
+    }
+    Ok(applied)
+}
+
+enum Settled {
+    Applied,
+    Held,
+}
+
+/// What settlement does with a sink's `Held` answer.
+#[derive(Clone, Copy)]
+enum HeldAnswer {
+    /// Boot recovery hands the record to [`RecoverySinks::hold`].
+    Hold,
+    /// Lifting a quarantine returns a sink error for a held answer.
+    Refuse,
+}
+
+fn settle(
+    sinks: &dyn RecoverySinks,
+    record: &WalRecord,
+    applied: Result<(), MetadataSinkError>,
+    held: HeldAnswer,
+) -> Result<Settled, RecoveryError> {
+    let lsn = record.lsn.raw();
+    match applied {
+        Ok(()) => Ok(Settled::Applied),
+        Err(MetadataSinkError::Held(namespace)) if matches!(held, HeldAnswer::Hold) => {
+            sinks
+                .hold(namespace, record)
+                .map_err(|source| RecoveryError::SinkError { lsn, source })?;
+            Ok(Settled::Held)
+        }
+        Err(source) => Err(RecoveryError::SinkError { lsn, source }),
+    }
+}
+
+fn replay_exact_space(
+    sinks: &dyn RecoverySinks,
+    record: &WalRecord,
+    in_legacy_txn: bool,
+    held: HeldAnswer,
+) -> Result<Option<Settled>, RecoveryError> {
+    let lsn = record.lsn.raw();
+    let applied = match record.kind {
+        WalRecordKind::SpaceEncode => {
+            use crate::wal::payload::SpaceEncodePayload;
+
+            if in_legacy_txn || record.flags != 0 {
+                return Err(RecoveryError::InvalidSpaceEncodeEnvelope { lsn });
+            }
+            let payload = SpaceEncodePayload::decode(&record.payload)
+                .map_err(|source| RecoveryError::SpaceEncodeDecode { lsn, source })?;
+            if payload.space_id_lo64() != record.space_id_lo64 {
+                return Err(RecoveryError::InvalidSpaceEncodeEnvelope { lsn });
+            }
+            sinks.apply_space_encode(record.lsn, &payload)
+        }
+        WalRecordKind::SpaceTransaction => {
+            use crate::wal::payload::SpaceTransactionPayload;
+
+            if in_legacy_txn || record.flags != 0 {
+                return Err(RecoveryError::InvalidSpaceTransactionEnvelope { lsn });
+            }
+            let payload = SpaceTransactionPayload::decode(&record.payload)
+                .map_err(|source| RecoveryError::SpaceTransactionDecode { lsn, source })?;
+            if payload.identity().space().0.as_u128() as u64 != record.space_id_lo64 {
+                return Err(RecoveryError::InvalidSpaceTransactionEnvelope { lsn });
+            }
+            sinks.apply_space_transaction(record.lsn, &payload)
+        }
+        WalRecordKind::SpaceClaim => {
+            use crate::wal::payload::SpaceClaimPayload;
+
+            if in_legacy_txn || record.flags != 0 {
+                return Err(RecoveryError::InvalidSpaceClaimEnvelope { lsn });
+            }
+            let payload = SpaceClaimPayload::decode(&record.payload)
+                .map_err(|source| RecoveryError::SpaceClaimDecode { lsn, source })?;
+            if payload.identity().space().0.as_u128() as u64 != record.space_id_lo64 {
+                return Err(RecoveryError::InvalidSpaceClaimEnvelope { lsn });
+            }
+            sinks.apply_space_claim(record.lsn, &payload)
+        }
+        WalRecordKind::SpaceDerivation => {
+            use crate::wal::payload::SpaceDerivationPayload;
+
+            if in_legacy_txn || record.flags != 0 {
+                return Err(RecoveryError::InvalidSpaceDerivationEnvelope { lsn });
+            }
+            let payload = SpaceDerivationPayload::decode(&record.payload)
+                .map_err(|source| RecoveryError::SpaceDerivationDecode { lsn, source })?;
+            if payload.identity().space().0.as_u128() as u64 != record.space_id_lo64 {
+                return Err(RecoveryError::InvalidSpaceDerivationEnvelope { lsn });
+            }
+            sinks.apply_space_derivation(record.lsn, &payload)
+        }
+        _ => {
+            if let Some(settled) = replay_space_request(sinks, record, in_legacy_txn, held)? {
+                return Ok(Some(settled));
+            }
+            return replay_space_index(sinks, record, in_legacy_txn, held);
+        }
+    };
+    settle(sinks, record, applied, held).map(Some)
+}
+
 /// Applies a space edit, schema, usage, consolidation, retirement or subject erasure record through
 /// its exact generation owner,
-/// and answers `false` for any other kind. A record inside a legacy transaction, a flagged record
+/// and returns `None` for any other kind. A record inside a legacy transaction, a flagged record
 /// and a frame whose space differs from its payload are refused before any sink is called.
 fn replay_space_request(
     sinks: &dyn RecoverySinks,
     record: &WalRecord,
     in_legacy_txn: bool,
-) -> Result<bool, RecoveryError> {
+    held: HeldAnswer,
+) -> Result<Option<Settled>, RecoveryError> {
     let applied = match record.kind {
         WalRecordKind::SpaceEdit => {
             sinks.apply_space_edit(record.lsn, &exact_space_request(record, in_legacy_txn)?)
@@ -1300,13 +1389,9 @@ fn replay_space_request(
             record.lsn,
             &exact_space_subject_erase(record, in_legacy_txn)?,
         ),
-        _ => return Ok(false),
+        _ => return Ok(None),
     };
-    applied.map_err(|source| RecoveryError::SinkError {
-        lsn: record.lsn.raw(),
-        source,
-    })?;
-    Ok(true)
+    settle(sinks, record, applied, held).map(Some)
 }
 
 fn exact_space_request<R: crate::wal::payload::SpaceRequestRecord>(
@@ -1367,13 +1452,14 @@ fn exact_space_subject_erase(
 }
 
 /// Applies a space link or space entity vectors record through its exact generation owner, and
-/// answers `false` for any other kind. A record inside a legacy transaction, a flagged record and
+/// returns `None` for any other kind. A record inside a legacy transaction, a flagged record and
 /// a frame whose space differs from its payload are refused before any sink is called.
 fn replay_space_index(
     sinks: &dyn RecoverySinks,
     record: &WalRecord,
     in_legacy_txn: bool,
-) -> Result<bool, RecoveryError> {
+    held: HeldAnswer,
+) -> Result<Option<Settled>, RecoveryError> {
     use crate::wal::payload::{
         SpaceEntityVectorsPayload, SpaceEntityVectorsPayloadError as V, SpaceLinkPayload,
         SpaceLinkPayloadError as L,
@@ -1413,10 +1499,9 @@ fn replay_space_index(
                 )?;
             sinks.apply_space_entity_vectors(record.lsn, &payload)
         }
-        _ => return Ok(false),
+        _ => return Ok(None),
     };
-    applied.map_err(|source| RecoveryError::SinkError { lsn, source })?;
-    Ok(true)
+    settle(sinks, record, applied, held).map(Some)
 }
 
 /// Advance the durably-good tail to the record the reader just yielded.
@@ -1443,14 +1528,34 @@ fn apply(
     sinks: &dyn RecoverySinks,
     record: &WalRecord,
     payload: &WalPayload,
-) -> Result<(), RecoveryError> {
+) -> Result<Settled, RecoveryError> {
     let lsn = record.lsn.raw();
-    // A record can change the arena only after its destination is acquired.
-    let sink = resolve_sink(sinks, lsn, payload)?;
+    // A record changes the arena only after routing acquires its destination or returns
+    // Held for its namespace. Recovery writes a held record's arena effect before
+    // holding it. All other routing failures leave the arena untouched.
+    let sink = match resolve_sink(sinks, lsn, payload) {
+        Ok(sink) => sink,
+        Err(RecoveryError::Routing {
+            source: SinkRouteError::Held(namespace),
+            ..
+        }) => {
+            apply_to_arena(arena, record, payload)?;
+            return settle(
+                sinks,
+                record,
+                Err(MetadataSinkError::Held(namespace)),
+                HeldAnswer::Hold,
+            );
+        }
+        Err(error) => return Err(error),
+    };
     apply_to_arena(arena, record, payload)?;
-    sink.apply(lsn, record.timestamp_ns, payload)
-        .map_err(|source| RecoveryError::SinkError { lsn, source })?;
-    Ok(())
+    settle(
+        sinks,
+        record,
+        sink.apply(lsn, record.timestamp_ns, payload),
+        HeldAnswer::Hold,
+    )
 }
 
 /// Where a record's rows belong, as the record itself states it.
