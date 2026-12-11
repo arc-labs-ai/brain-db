@@ -52,7 +52,7 @@ use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use super::cycle_deadline::CycleDeadline;
@@ -270,7 +270,7 @@ pub struct ExtractorWorker {
     /// the next attempt becomes due. The map is bounded by construction.
     apply_failures: Mutex<HashMap<MemoryId, ApplyFailureState>>,
     space_retries: Mutex<SpaceRetries>,
-    /// Classifier cursors for still-queued memories. Capacity follows the
+    /// Classifier cursors and results for still-queued memories. Capacity follows the
     /// configured wake queue; fresh work waits when every slot holds pending
     /// progress, so incomplete state is never evicted.
     classifier_progress: Mutex<ClassifierProgressState>,
@@ -291,7 +291,7 @@ pub struct ExtractorWorker {
     /// The exact-space owner. `None` leaves exact-space extraction queues
     /// undrained; production shards always wire it.
     space_derivation: Option<Rc<dyn SpaceDerivationPort>>,
-    /// Classifier cursors for still-queued exact-space memories, bounded like
+    /// Classifier cursors and results for still-queued exact-space memories, bounded like
     /// `classifier_progress` and kept apart from it because the namespace
     /// sweep prunes every cursor its own stores do not queue.
     space_classifier_progress: Mutex<ClassifierProgressState>,
@@ -337,10 +337,55 @@ struct ClassifierProgressKey {
     extractor_id: brain_core::ExtractorId,
 }
 
+#[derive(Clone)]
+struct CompletedClassification {
+    extractor: Weak<dyn Extractor>,
+    input: blake3::Hash,
+    result: Arc<ExtractionResult>,
+}
+
+impl CompletedClassification {
+    fn input_hash(memory: &CoreMemory, labels: Option<&[String]>) -> blake3::Hash {
+        let mut hash = blake3::Hasher::new();
+        for value in [memory.text.as_deref()]
+            .into_iter()
+            .flatten()
+            .chain(labels.into_iter().flatten().map(String::as_str))
+        {
+            hash.update(&(value.len() as u64).to_le_bytes());
+            hash.update(value.as_bytes());
+        }
+        hash.update(&[u8::from(memory.text.is_some()), u8::from(labels.is_some())]);
+        hash.finalize()
+    }
+
+    fn matches(
+        &self,
+        extractor: &Arc<dyn Extractor>,
+        memory: &CoreMemory,
+        labels: Option<&[String]>,
+    ) -> bool {
+        self.extractor.ptr_eq(&Arc::downgrade(extractor))
+            && self.input == Self::input_hash(memory, labels)
+    }
+}
+
+#[derive(Default)]
+struct ClassifierMemoryState {
+    cursors: HashMap<ExtractorId, ClassifyProgress>,
+    completed: HashMap<ExtractorId, CompletedClassification>,
+}
+
+#[derive(Default)]
+struct ClassifierBatchState {
+    cursors: HashMap<ClassifierProgressKey, ClassifyProgress>,
+    completed: HashMap<ClassifierProgressKey, CompletedClassification>,
+}
+
 #[derive(Default)]
 struct ClassifierProgressState {
     capacity: usize,
-    entries: HashMap<ClassifierProgressScope, HashMap<ExtractorId, ClassifyProgress>>,
+    entries: HashMap<ClassifierProgressScope, ClassifierMemoryState>,
     reserved: std::collections::HashSet<ClassifierProgressScope>,
 }
 
@@ -366,29 +411,30 @@ impl ClassifierProgressState {
         true
     }
 
-    fn reconcile(
-        &mut self,
-        scope: ClassifierProgressScope,
-        seen: &std::collections::HashSet<brain_core::ExtractorId>,
-        completed: &std::collections::HashSet<brain_core::ExtractorId>,
-        cursors: &HashMap<brain_core::ExtractorId, ClassifyProgress>,
-    ) {
+    fn reconcile(&mut self, scope: ClassifierProgressScope, outcome: &mut PipelineOutcome) {
         self.reserved.remove(&scope);
-        let remove_empty = if let Some(existing) = self.entries.get_mut(&scope) {
-            existing.retain(|extractor_id, _| {
-                seen.contains(extractor_id) && !completed.contains(extractor_id)
+        let cursors = std::mem::take(&mut outcome.classifier_progress);
+        let completed = std::mem::take(&mut outcome.classifier_results);
+        let keep_completed = outcome.llm == tier_status::FAILED
+            && outcome.llm_failure_class != ExtractionFailureClass::Permanent;
+        if self.entries.contains_key(&scope)
+            || !cursors.is_empty()
+            || (keep_completed && !completed.is_empty())
+        {
+            let entry = self.entries.entry(scope).or_default();
+            entry.cursors.retain(|extractor_id, _| {
+                outcome.classifier_seen.contains(extractor_id)
+                    && !outcome.classifier_completed.contains(extractor_id)
+                    && !completed.contains_key(extractor_id)
             });
-            existing.is_empty()
-        } else {
-            false
-        };
-        if remove_empty {
-            self.entries.remove(&scope);
-        }
-        if !cursors.is_empty() {
-            let rows = self.entries.entry(scope).or_default();
-            for (&extractor_id, progress) in cursors {
-                rows.insert(extractor_id, progress.clone());
+            entry.cursors.extend(cursors);
+            entry.completed = if keep_completed {
+                completed
+            } else {
+                HashMap::new()
+            };
+            if entry.cursors.is_empty() && entry.completed.is_empty() {
+                self.entries.remove(&scope);
             }
         }
     }
@@ -420,7 +466,7 @@ impl ClassifierProgressState {
         self.reserved.remove(&scope);
     }
 
-    /// Drops every cursor of one space, whose queue is drained or gone.
+    /// Drops classifier state for one space, whose queue is drained or gone.
     fn forget_space(&mut self, namespace_id: brain_core::NamespaceId, space_id: SpaceId) {
         let other = |scope: &ClassifierProgressScope| {
             scope.namespace_id != namespace_id || scope.space_id != space_id
@@ -432,23 +478,29 @@ impl ClassifierProgressState {
     fn snapshot(
         &self,
         scopes: impl Iterator<Item = ClassifierProgressScope>,
-    ) -> HashMap<ClassifierProgressKey, ClassifyProgress> {
-        let scopes: std::collections::HashSet<_> = scopes.collect();
-        self.entries
-            .iter()
-            .filter(|(scope, _)| scopes.contains(scope))
-            .flat_map(|(&scope, cursors)| {
-                cursors.iter().map(move |(&extractor_id, progress)| {
-                    (
-                        ClassifierProgressKey {
-                            scope,
-                            extractor_id,
-                        },
-                        progress.clone(),
-                    )
-                })
-            })
-            .collect()
+    ) -> ClassifierBatchState {
+        let mut batch = ClassifierBatchState::default();
+        for scope in scopes {
+            if let Some(entry) = self.entries.get(&scope) {
+                let key = |extractor_id| ClassifierProgressKey {
+                    scope,
+                    extractor_id,
+                };
+                batch.cursors.extend(
+                    entry
+                        .cursors
+                        .iter()
+                        .map(|(&id, progress)| (key(id), progress.clone())),
+                );
+                batch.completed.extend(
+                    entry
+                        .completed
+                        .iter()
+                        .map(|(&id, result)| (key(id), result.clone())),
+                );
+            }
+        }
+        batch
     }
 }
 
@@ -1174,6 +1226,14 @@ async fn drain_space(
         for id in ids {
             if !found.contains(&id) {
                 retries.remove(target, id);
+                worker
+                    .space_classifier_progress
+                    .lock()
+                    .complete(ClassifierProgressScope::new(
+                        target.namespace(),
+                        target.space(),
+                        id,
+                    ));
             }
         }
         let mut seen = HashSet::with_capacity(found.len());
@@ -1420,7 +1480,7 @@ async fn derive_space_chunk(
         .space_classifier_progress
         .lock()
         .snapshot(mems.iter().map(ClassifierProgressScope::for_memory));
-    let Some(outcomes) = ctx
+    let Some(mut outcomes) = ctx
         .until_shutdown(run_pipeline_per_namespace(
             extractors,
             &mems,
@@ -1438,17 +1498,6 @@ async fn derive_space_chunk(
         return verdicts;
     };
 
-    {
-        let mut progress = worker.space_classifier_progress.lock();
-        for (memory, outcome) in mems.iter().zip(&outcomes) {
-            progress.reconcile(
-                ClassifierProgressScope::for_memory(memory),
-                &outcome.classifier_seen,
-                &outcome.classifier_completed,
-                &outcome.classifier_progress,
-            );
-        }
-    }
     let mut spent_micro_usd: u64 = 0;
     for outcome in &outcomes {
         spent_micro_usd = spent_micro_usd.saturating_add(outcome.llm_cost_micro_usd);
@@ -1466,6 +1515,12 @@ async fn derive_space_chunk(
         worker.metrics.add_llm_micro_usd(spent_micro_usd);
     }
 
+    {
+        let mut progress = worker.space_classifier_progress.lock();
+        for (memory, outcome) in mems.iter().zip(&mut outcomes) {
+            progress.reconcile(ClassifierProgressScope::for_memory(memory), outcome);
+        }
+    }
     let now = now();
     for ((&index, input), outcome) in admitted.iter().zip(&live).zip(outcomes) {
         verdicts[index] = space_verdict(worker, target, input, vocabulary, outcome, now);
@@ -1504,6 +1559,14 @@ fn space_verdict(
         let reason = outcome
             .failure_reason
             .unwrap_or_else(|| "the LLM extraction tier failed".to_owned());
+        worker
+            .space_classifier_progress
+            .lock()
+            .complete(ClassifierProgressScope::new(
+                target.namespace(),
+                target.space(),
+                id,
+            ));
         return SpaceVerdict::Settle {
             settlement: retries.plan_abandonment(target, id, reason, now),
             dropped: 0,
@@ -3158,7 +3221,7 @@ async fn drain_batch_in_store(
         .lock()
         .snapshot(live_mems.iter().map(ClassifierProgressScope::for_memory));
     let extract_and_apply = async {
-        let Some(outcomes) = ctx
+        let Some(mut outcomes) = ctx
             .until_shutdown(crate::derivation_probe::timed(
                 crate::derivation_probe::Stage::Pipeline,
                 run_pipeline_per_namespace(
@@ -3182,22 +3245,6 @@ async fn drain_batch_in_store(
             return;
         };
 
-        {
-            let mut progress = worker.classifier_progress.lock();
-            for ((_, memory_id, _), (memory, outcome)) in
-                live.iter().zip(live_mems.iter().zip(&outcomes))
-            {
-                let scope = ClassifierProgressScope::for_memory(memory);
-                debug_assert_eq!(scope.memory_id, *memory_id);
-                progress.reconcile(
-                    scope,
-                    &outcome.classifier_seen,
-                    &outcome.classifier_completed,
-                    &outcome.classifier_progress,
-                );
-            }
-        }
-
         // Provider spend this batch incurred, plus per-tier-run metrics. The
         // sum is what the tenant is billed for the batch, so it is reported
         // whole even when a memory's own apply later fails.
@@ -3220,6 +3267,17 @@ async fn drain_batch_in_store(
         }
         if total_llm_micro > 0 {
             worker.metrics.add_llm_micro_usd(total_llm_micro);
+        }
+
+        {
+            let mut progress = worker.classifier_progress.lock();
+            for ((_, memory_id, _), (memory, outcome)) in
+                live.iter().zip(live_mems.iter().zip(&mut outcomes))
+            {
+                let scope = ClassifierProgressScope::for_memory(memory);
+                debug_assert_eq!(scope.memory_id, *memory_id);
+                progress.reconcile(scope, outcome);
+            }
         }
 
         // Apply each outcome and fold into the per-memory decision slot.
@@ -3438,7 +3496,14 @@ fn writeback_memory_kind(store: &MetadataStore, memory_id: MemoryId) {
 fn publish_tier_run_metrics(metrics: &ExtractorMetrics, outcome: &PipelineOutcome) {
     let pairs = [
         (MetricTierKind::Pattern, outcome.pattern),
-        (MetricTierKind::Classifier, outcome.classifier),
+        (
+            MetricTierKind::Classifier,
+            if outcome.classifier_seen.is_empty() && !outcome.classifier_results.is_empty() {
+                tier_status::ABSENT
+            } else {
+                outcome.classifier
+            },
+        ),
         (MetricTierKind::Llm, outcome.llm),
     ];
     for (tier, raw) in pairs {
@@ -3571,6 +3636,7 @@ struct PipelineOutcome {
     classifier_progress: HashMap<ExtractorId, ClassifyProgress>,
     classifier_seen: HashSet<ExtractorId>,
     classifier_completed: HashSet<ExtractorId>,
+    classifier_results: HashMap<ExtractorId, CompletedClassification>,
     items: Vec<ExtractedItem>,
     pattern: u8,
     classifier: u8,
@@ -3589,6 +3655,26 @@ struct PipelineOutcome {
     /// Actual LLM cost in dollar-micro-units for this pipeline run.
     /// Non-LLM tiers always contribute zero.
     llm_cost_micro_usd: u64,
+}
+
+fn empty_pipeline_outcome() -> PipelineOutcome {
+    PipelineOutcome {
+        classifier_deferred: false,
+        classifier_progress: HashMap::new(),
+        classifier_seen: HashSet::new(),
+        classifier_completed: HashSet::new(),
+        classifier_results: HashMap::new(),
+        items: Vec::new(),
+        pattern: tier_status::ABSENT,
+        classifier: tier_status::ABSENT,
+        llm: tier_status::ABSENT,
+        pattern_audit: None,
+        classifier_audit: None,
+        llm_audit: None,
+        failure_reason: None,
+        llm_failure_class: ExtractionFailureClass::Unclassified,
+        llm_cost_micro_usd: 0,
+    }
 }
 
 /// One namespace's entity-type vocabulary for extraction: the
@@ -3661,7 +3747,7 @@ async fn run_pipeline_per_namespace(
     candidate_predicate_map: Option<&HashMap<MemoryId, String>>,
     declared_kinds: &HashMap<String, String>,
     llm_cache: Option<&LlmCacheContext<'_>>,
-    classifier_progress: &HashMap<ClassifierProgressKey, ClassifyProgress>,
+    classifier_progress: &ClassifierBatchState,
     classifier_budget: &ClassifyBudget,
 ) -> Vec<PipelineOutcome> {
     const NO_LABELS: &[String] = &[];
@@ -3760,24 +3846,7 @@ async fn run_pipeline_per_namespace(
     // fallback is unreachable but keeps this panic-free.
     slots
         .into_iter()
-        .map(|o| {
-            o.unwrap_or_else(|| PipelineOutcome {
-                classifier_deferred: false,
-                classifier_progress: HashMap::new(),
-                classifier_seen: HashSet::new(),
-                classifier_completed: HashSet::new(),
-                items: Vec::new(),
-                pattern: tier_status::ABSENT,
-                classifier: tier_status::ABSENT,
-                llm: tier_status::ABSENT,
-                pattern_audit: None,
-                classifier_audit: None,
-                llm_audit: None,
-                failure_reason: None,
-                llm_failure_class: ExtractionFailureClass::Unclassified,
-                llm_cost_micro_usd: 0,
-            })
-        })
+        .map(|o| o.unwrap_or_else(empty_pipeline_outcome))
         .collect()
 }
 
@@ -3799,7 +3868,7 @@ async fn run_pipeline_batch(
     declared_kinds: Option<&str>,
     entity_type_labels: Option<&[String]>,
     llm_cache: Option<&LlmCacheContext<'_>>,
-    classifier_progress: &HashMap<ClassifierProgressKey, ClassifyProgress>,
+    classifier_progress: &ClassifierBatchState,
     classifier_budget: &ClassifyBudget,
 ) -> Vec<PipelineOutcome> {
     use brain_core::ExtractorKind;
@@ -3824,24 +3893,8 @@ async fn run_pipeline_batch(
         .map(|(m, ns)| (m.id, ns.clone()))
         .collect();
 
-    let mut outcomes: Vec<PipelineOutcome> = (0..mems.len())
-        .map(|_| PipelineOutcome {
-            classifier_deferred: false,
-            classifier_progress: HashMap::new(),
-            classifier_seen: HashSet::new(),
-            classifier_completed: HashSet::new(),
-            items: Vec::new(),
-            pattern: tier_status::ABSENT,
-            classifier: tier_status::ABSENT,
-            llm: tier_status::ABSENT,
-            pattern_audit: None,
-            classifier_audit: None,
-            llm_audit: None,
-            failure_reason: None,
-            llm_failure_class: ExtractionFailureClass::Unclassified,
-            llm_cost_micro_usd: 0,
-        })
-        .collect();
+    let mut outcomes: Vec<PipelineOutcome> =
+        (0..mems.len()).map(|_| empty_pipeline_outcome()).collect();
 
     // Bucket extractors by tier so we can run in pipeline order and
     // populate `prior_tier_items` between tiers.
@@ -4001,40 +4054,24 @@ async fn run_tier_into(
     outcomes: &mut [PipelineOutcome],
     tier_kind: brain_core::ExtractorKind,
     budget: Option<&ClassifyBudget>,
-    classifier_progress: Option<&HashMap<ClassifierProgressKey, ClassifyProgress>>,
+    classifier_progress: Option<&ClassifierBatchState>,
 ) {
     let mut runs = Vec::with_capacity(tier_exts.len());
     for extractor in tier_exts {
-        let extractor_id = extractor.id();
-        let progress_rows = classifier_progress.map(|progress| {
-            mems.iter()
-                .map(|memory| {
-                    progress
-                        .get(&ClassifierProgressKey {
-                            scope: ClassifierProgressScope::for_memory(memory),
-                            extractor_id,
-                        })
-                        .cloned()
-                })
-                .collect::<Vec<_>>()
-        });
         runs.push(async move {
-            match budget {
-                Some(budget) => match progress_rows.as_deref() {
-                    Some(progress) => {
-                        extractor
-                            .run_batch_with_progress(ctx, mems, budget, progress)
-                            .await
-                    }
-                    None => extractor.run_batch_within(ctx, mems, budget).await,
-                },
+            if let (Some(budget), Some(state)) = (budget, classifier_progress) {
+                return run_classifier_batch(extractor, ctx, mems, budget, state).await;
+            }
+            let rows = match budget {
+                Some(budget) => extractor.run_batch_within(ctx, mems, budget).await,
                 None => extractor
                     .run_batch(ctx, mems)
                     .await
                     .into_iter()
                     .map(BatchRowOutcome::Finished)
                     .collect(),
-            }
+            };
+            rows.into_iter().map(ClassifierTierRow::Fresh).collect()
         });
     }
     let batches = futures_util::future::join_all(runs).await;
@@ -4045,33 +4082,55 @@ async fn run_tier_into(
         debug_assert_eq!(results.len(), mems.len());
         for (i, row) in results.into_iter().enumerate() {
             let result = match row {
-                BatchRowOutcome::Finished(result) => {
-                    if tier_kind == brain_core::ExtractorKind::Classifier {
-                        outcomes[i].classifier_seen.insert(extractor.id());
-                        outcomes[i].classifier_completed.insert(extractor.id());
-                    }
+                ClassifierTierRow::Reused(cached) => {
+                    let result = (*cached.result).clone();
+                    outcomes[i]
+                        .classifier_results
+                        .insert(extractor.id(), cached);
                     result
                 }
-                BatchRowOutcome::Deferred => {
-                    outcomes[i].classifier_deferred = true;
-                    if tier_kind == brain_core::ExtractorKind::Classifier {
-                        outcomes[i].classifier_seen.insert(extractor.id());
+                ClassifierTierRow::Fresh(row) => match row {
+                    BatchRowOutcome::Finished(result) => {
+                        if tier_kind == brain_core::ExtractorKind::Classifier {
+                            outcomes[i].classifier_seen.insert(extractor.id());
+                            outcomes[i].classifier_completed.insert(extractor.id());
+                            if result.status == ExtractionStatus::Success {
+                                outcomes[i].classifier_results.insert(
+                                    extractor.id(),
+                                    CompletedClassification {
+                                        extractor: Arc::downgrade(extractor),
+                                        input: CompletedClassification::input_hash(
+                                            &mems[i],
+                                            ctx.entity_type_labels,
+                                        ),
+                                        result: Arc::new(result.clone()),
+                                    },
+                                );
+                            }
+                        }
+                        result
                     }
-                    continue;
-                }
-                BatchRowOutcome::DeferredWithProgress {
-                    extractor_id,
-                    progress,
-                } => {
-                    debug_assert_eq!(extractor_id, extractor.id());
-                    let extractor_id = extractor.id();
-                    outcomes[i].classifier_deferred = true;
-                    outcomes[i].classifier_seen.insert(extractor_id);
-                    outcomes[i]
-                        .classifier_progress
-                        .insert(extractor_id, progress);
-                    continue;
-                }
+                    BatchRowOutcome::Deferred => {
+                        outcomes[i].classifier_deferred = true;
+                        if tier_kind == brain_core::ExtractorKind::Classifier {
+                            outcomes[i].classifier_seen.insert(extractor.id());
+                        }
+                        continue;
+                    }
+                    BatchRowOutcome::DeferredWithProgress {
+                        extractor_id,
+                        progress,
+                    } => {
+                        debug_assert_eq!(extractor_id, extractor.id());
+                        let extractor_id = extractor.id();
+                        outcomes[i].classifier_deferred = true;
+                        outcomes[i].classifier_seen.insert(extractor_id);
+                        outcomes[i]
+                            .classifier_progress
+                            .insert(extractor_id, progress);
+                        continue;
+                    }
+                },
             };
             fold_tier_result(
                 &mut outcomes[i],
@@ -4083,6 +4142,67 @@ async fn run_tier_into(
             );
         }
     }
+}
+
+enum ClassifierTierRow {
+    Fresh(BatchRowOutcome),
+    Reused(CompletedClassification),
+}
+
+async fn run_classifier_batch(
+    extractor: &Arc<dyn Extractor>,
+    ctx: &ExtractionContext<'_>,
+    mems: &[CoreMemory],
+    budget: &ClassifyBudget,
+    state: &ClassifierBatchState,
+) -> Vec<ClassifierTierRow> {
+    let key = |memory| ClassifierProgressKey {
+        scope: ClassifierProgressScope::for_memory(memory),
+        extractor_id: extractor.id(),
+    };
+    let mut misses = Vec::new();
+    let cached: Vec<_> = mems
+        .iter()
+        .enumerate()
+        .map(|(index, memory)| {
+            let hit = state
+                .completed
+                .get(&key(memory))
+                .filter(|entry| entry.matches(extractor, memory, ctx.entity_type_labels));
+            if hit.is_none() {
+                misses.push(index);
+            }
+            hit
+        })
+        .collect();
+    let progress: Vec<_> = misses
+        .iter()
+        .map(|&index| state.cursors.get(&key(&mems[index])).cloned())
+        .collect();
+    let mut fresh = if misses.is_empty() {
+        Vec::new()
+    } else if misses.len() == mems.len() {
+        extractor
+            .run_batch_with_progress(ctx, mems, budget, &progress)
+            .await
+    } else {
+        let pending: Vec<_> = misses.iter().map(|&index| mems[index].clone()).collect();
+        extractor
+            .run_batch_with_progress(ctx, &pending, budget, &progress)
+            .await
+    }
+    .into_iter();
+    cached
+        .into_iter()
+        .map(|hit| match hit {
+            Some(entry) => ClassifierTierRow::Reused(entry.clone()),
+            None => ClassifierTierRow::Fresh(
+                fresh
+                    .next()
+                    .expect("classifier results align with batch inputs"),
+            ),
+        })
+        .collect()
 }
 
 /// Fold one extractor's per-memory [`ExtractionResult`] into the memory's
@@ -9694,6 +9814,7 @@ mod tests {
             classifier_progress: HashMap::new(),
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
+            classifier_results: HashMap::new(),
             items: Vec::new(),
             pattern,
             classifier,
@@ -10003,18 +10124,21 @@ mod tests {
         let mut first_cursors = HashMap::new();
         first_cursors.insert(classifier_a, cursor(1));
         first_cursors.insert(classifier_b, cursor(2));
-        state.reconcile(first_space, &seen, &HashSet::new(), &first_cursors);
+        let mut outcome = empty_pipeline_outcome();
+        outcome.classifier_seen = seen;
+        outcome.classifier_progress = first_cursors;
+        state.reconcile(first_space, &mut outcome);
 
         let mut sibling_cursor = HashMap::new();
         sibling_cursor.insert(classifier_a, cursor(7));
-        state.reconcile(
-            second_space,
-            &[classifier_a].into_iter().collect(),
-            &HashSet::new(),
-            &sibling_cursor,
-        );
+        let mut sibling = empty_pipeline_outcome();
+        sibling.classifier_seen.insert(classifier_a);
+        sibling.classifier_progress = sibling_cursor;
+        state.reconcile(second_space, &mut sibling);
 
-        let snapshot = state.snapshot([first_space, second_space].into_iter());
+        let snapshot = state
+            .snapshot([first_space, second_space].into_iter())
+            .cursors;
         assert_eq!(snapshot.len(), 3);
         assert_eq!(
             snapshot[&ClassifierProgressKey {
@@ -10041,13 +10165,11 @@ mod tests {
             7
         );
 
-        state.reconcile(
-            first_space,
-            &seen,
-            &[classifier_a].into_iter().collect(),
-            &HashMap::new(),
-        );
-        let snapshot = state.snapshot([first_space, second_space].into_iter());
+        outcome.classifier_completed.insert(classifier_a);
+        state.reconcile(first_space, &mut outcome);
+        let snapshot = state
+            .snapshot([first_space, second_space].into_iter())
+            .cursors;
         assert_eq!(snapshot.len(), 2);
         assert!(!snapshot.contains_key(&ClassifierProgressKey {
             scope: first_space,
@@ -10089,12 +10211,12 @@ mod tests {
         );
         for scope in [first_space, queued_owner] {
             assert!(state.admit(scope));
-            state.reconcile(
-                scope,
-                &[classifier].into_iter().collect(),
-                &HashSet::new(),
-                &[(classifier, cursor.clone())].into_iter().collect(),
-            );
+            let mut outcome = empty_pipeline_outcome();
+            outcome.classifier_seen.insert(classifier);
+            outcome
+                .classifier_progress
+                .insert(classifier, cursor.clone());
+            state.reconcile(scope, &mut outcome);
         }
 
         // This is the owner read from the queued memory's MEMORIES_TABLE row.
@@ -10104,7 +10226,9 @@ mod tests {
             Some(queued_owner),
         );
 
-        let snapshot = state.snapshot([first_space, queued_owner].into_iter());
+        let snapshot = state
+            .snapshot([first_space, queued_owner].into_iter())
+            .cursors;
         assert_eq!(snapshot.len(), 1);
         assert!(!snapshot.contains_key(&ClassifierProgressKey {
             scope: first_space,
@@ -10216,7 +10340,7 @@ mod tests {
             None,
             None,
             None,
-            &HashMap::new(),
+            &ClassifierBatchState::default(),
             &test_classifier_budget(),
         ));
         assert_eq!(outcomes.len(), mems.len());
@@ -10440,7 +10564,7 @@ mod tests {
             None,
             None,
             None,
-            &HashMap::new(),
+            &ClassifierBatchState::default(),
             &test_classifier_budget(),
         ));
 
@@ -10614,6 +10738,7 @@ mod tests {
                 classifier_progress: HashMap::new(),
                 classifier_seen: HashSet::new(),
                 classifier_completed: HashSet::new(),
+                classifier_results: HashMap::new(),
                 items: Vec::new(),
                 pattern: tier_status::ABSENT,
                 classifier: tier_status::ABSENT,
@@ -10703,6 +10828,7 @@ mod tests {
             classifier_progress: HashMap::new(),
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
+            classifier_results: HashMap::new(),
             items: vec![
                 mention(who),
                 mention(whom),
@@ -11112,6 +11238,7 @@ mod tests {
             classifier_progress: HashMap::new(),
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
+            classifier_results: HashMap::new(),
             items: vec![
                 mention("Priya", "brain:Person"),
                 mention("Dana", "brain:Person"),
@@ -11502,6 +11629,7 @@ mod tests {
             classifier_progress: HashMap::new(),
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
+            classifier_results: HashMap::new(),
             items: vec![
                 mention("李明", "brain:Person"),
                 // Non-ASCII, open-vocab predicate — must persist, must not abort
@@ -11776,6 +11904,7 @@ mod tests {
             classifier_progress: HashMap::new(),
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
+            classifier_results: HashMap::new(),
             items: vec![
                 mention("Alice"),
                 // Entity object (Tokyo) the LLM flags but that wasn't separately
@@ -12130,6 +12259,7 @@ mod tests {
             classifier_progress: HashMap::new(),
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
+            classifier_results: HashMap::new(),
             items,
             pattern: tier_status::RAN,
             classifier: tier_status::RAN,
@@ -12346,6 +12476,7 @@ mod tests {
             classifier_progress: HashMap::new(),
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
+            classifier_results: HashMap::new(),
             items,
             pattern: tier_status::RAN,
             classifier: tier_status::RAN,
@@ -12499,6 +12630,7 @@ mod tests {
             classifier_progress: HashMap::new(),
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
+            classifier_results: HashMap::new(),
             items: vec![
                 ExtractedItem::EntityMention(EntityMention {
                     entity_type_qname: "brain:Person".into(),
@@ -13066,6 +13198,7 @@ mod tests {
             classifier_progress: HashMap::new(),
             classifier_seen: HashSet::new(),
             classifier_completed: HashSet::new(),
+            classifier_results: HashMap::new(),
             items,
             pattern: tier_status::RAN,
             classifier: tier_status::ABSENT,
@@ -15117,7 +15250,7 @@ define kind audit_entry {
             None,
             &HashMap::new(),
             None,
-            &HashMap::new(),
+            &ClassifierBatchState::default(),
             &test_classifier_budget(),
         ));
         let recorded = seen.lock().unwrap();
@@ -15228,7 +15361,7 @@ define kind audit_entry {
             None,
             &HashMap::new(),
             None,
-            &HashMap::new(),
+            &ClassifierBatchState::default(),
             &test_classifier_budget(),
         ));
 
@@ -15460,7 +15593,7 @@ define kind audit_entry {
             None,
             None,
             None,
-            &HashMap::new(),
+            &ClassifierBatchState::default(),
             &test_classifier_budget(),
         ));
 
@@ -15514,7 +15647,7 @@ define kind audit_entry {
             None,
             &HashMap::new(),
             None,
-            &HashMap::new(),
+            &ClassifierBatchState::default(),
             &test_classifier_budget(),
         ));
 
@@ -16203,6 +16336,7 @@ define kind audit_entry {
             running: Arc<AtomicBool>,
             runs: Arc<AtomicUsize>,
             failure: Option<ExtractionFailureClass>,
+            fail_first: usize,
         }
 
         impl Extractor for NamingTier {
@@ -16225,10 +16359,10 @@ define kind audit_entry {
             ) -> brain_extractors::ExtractionFuture<'a> {
                 Box::pin(async move {
                     self.running.store(true, Ordering::SeqCst);
-                    self.runs.fetch_add(1, Ordering::SeqCst);
+                    let attempt = self.runs.fetch_add(1, Ordering::SeqCst);
                     futures_lite::future::yield_now().await;
                     self.running.store(false, Ordering::SeqCst);
-                    if let Some(class) = self.failure {
+                    if let Some(class) = self.failure.filter(|_| attempt < self.fail_first) {
                         return ExtractionResult::failure("provider said no", 0, 0)
                             .with_failure_class(class);
                     }
@@ -16260,6 +16394,14 @@ define kind audit_entry {
         }
 
         fn setup(kind: brain_core::ExtractorKind, failure: Option<ExtractionFailureClass>) -> Env {
+            setup_with_failures(kind, failure, usize::MAX)
+        }
+
+        fn setup_with_failures(
+            kind: brain_core::ExtractorKind,
+            failure: Option<ExtractionFailureClass>,
+            fail_first: usize,
+        ) -> Env {
             let (worker, ctx, _metadata) = super::__join_env();
             let running = Arc::new(AtomicBool::new(false));
             let runs = Arc::new(AtomicUsize::new(0));
@@ -16269,6 +16411,7 @@ define kind audit_entry {
                 running: running.clone(),
                 runs: runs.clone(),
                 failure,
+                fail_first,
             }) as Arc<dyn Extractor>);
             *ctx.ops.extractor_registry.write() = registry;
             Env {
@@ -16311,6 +16454,184 @@ define kind audit_entry {
                 now,
             )
             .await
+        }
+
+        struct RetryClassifierModel {
+            rows: AtomicUsize,
+            fail_first: usize,
+        }
+
+        impl super::ClassifierModel for RetryClassifierModel {
+            fn predict(
+                &self,
+                _text: &str,
+                _labels: &[&str],
+            ) -> Result<Vec<super::ClassifiedSpan>, super::TestExtractorError> {
+                let attempt = self.rows.fetch_add(1, Ordering::SeqCst);
+                if attempt < self.fail_first {
+                    return Err(super::TestExtractorError::ClassifierUnavailable {
+                        code: "test",
+                        reason: "classifier worker temporarily unavailable".into(),
+                    });
+                }
+                Ok(vec![super::ClassifiedSpan {
+                    label: "Person".into(),
+                    text: "Johnson".into(),
+                    char_start: 6,
+                    char_end: 13,
+                    confidence: 0.9,
+                }])
+            }
+
+            fn version(&self) -> &str {
+                "retry-test"
+            }
+        }
+
+        fn register_retry_classifier(env: &Env, fail_first: usize) -> Arc<RetryClassifierModel> {
+            let model = Arc::new(RetryClassifierModel {
+                rows: AtomicUsize::new(0),
+                fail_first,
+            });
+            env.ctx.ops.extractor_registry.write().register(Arc::new(
+                super::ClassifierExtractor::new(
+                    ExtractorId::from(7),
+                    "brain:classifier".into(),
+                    super::ExtractorTarget::Entity {
+                        entity_type: "brain:Person".into(),
+                    },
+                    1,
+                    0.5,
+                    model.clone(),
+                    Arc::new(vec!["brain:Person".into()]),
+                ),
+            ));
+            model
+        }
+
+        fn retry_env(llm_failures: usize) -> Env {
+            let mut env = setup_with_failures(
+                brain_core::ExtractorKind::Llm,
+                Some(ExtractionFailureClass::Transient),
+                llm_failures,
+            );
+            env.worker.retry_policy.max_apply_attempts_per_memory = 3;
+            env
+        }
+
+        fn retry_port(env: &Env, inputs: Vec<SpaceDerivationInput>) -> Rc<FakePort> {
+            let port = FakePort::new(env.running.clone(), vec![(target(), inputs)]);
+            *port.vocabulary.borrow_mut() =
+                SpaceVocabulary::new(vec!["brain:Person".into()], String::new(), None);
+            port
+        }
+
+        fn retry_due(env: &Env, id: MemoryId) -> u64 {
+            env.worker
+                .space_retries
+                .lock()
+                .get(target(), id)
+                .unwrap()
+                .due()
+        }
+
+        #[test]
+        fn classifier_reuse_runs_once_across_two_llm_failures() {
+            let env = retry_env(2);
+            let model = register_retry_classifier(&env, 0);
+            let id = input(1).memory_id();
+            let port = retry_port(&env, vec![input(1)]);
+            glommio::LocalExecutor::default().run(async {
+                let mut time = 0;
+                for _ in 0..2 {
+                    assert_eq!(run_phase(&env, &port, 32, 8, || time).await.backing_off, 1);
+                    assert!(port.commits().is_empty());
+                    time = retry_due(&env, id);
+                }
+                assert_eq!(run_phase(&env, &port, 32, 8, || time).await.settled, 1);
+                assert_eq!(port.commits(), vec![(id, None, 3)]);
+            });
+            assert_eq!(env.runs.load(Ordering::SeqCst), 3);
+            assert_eq!(model.rows.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn classifier_reuse_retries_classifier_failures() {
+            let env = retry_env(0);
+            let model = register_retry_classifier(&env, 2);
+            let port = retry_port(&env, vec![input(1)]);
+            glommio::LocalExecutor::default().run(async {
+                for attempt in 1..=2 {
+                    let report = run_phase(&env, &port, 32, 8, || 0).await;
+                    assert_eq!(report.deferred, 1);
+                    assert_eq!(model.rows.load(Ordering::SeqCst), attempt);
+                    assert_eq!(env.runs.load(Ordering::SeqCst), 0);
+                    assert!(port.commits().is_empty());
+                }
+                assert_eq!(run_phase(&env, &port, 32, 8, || 0).await.settled, 1);
+            });
+            assert_eq!(model.rows.load(Ordering::SeqCst), 3);
+            assert_eq!(env.runs.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn classifier_reuse_drops_entry_on_settle_or_abandon() {
+            for llm_failures in [1, usize::MAX] {
+                let mut env = retry_env(llm_failures);
+                env.worker.retry_policy.max_apply_attempts_per_memory = 2;
+                register_retry_classifier(&env, 0);
+                let id = input(1).memory_id();
+                let scope =
+                    ClassifierProgressScope::new(target().namespace(), target().space(), id);
+                let port = retry_port(&env, vec![input(1)]);
+                glommio::LocalExecutor::default().run(async {
+                    assert_eq!(run_phase(&env, &port, 32, 8, || 0).await.backing_off, 1);
+                    assert_eq!(
+                        env.worker.space_classifier_progress.lock().entries[&scope]
+                            .completed
+                            .len(),
+                        1
+                    );
+                    let time = retry_due(&env, id);
+                    run_phase(&env, &port, 32, 8, || time).await;
+                    let commits = port.commits();
+                    assert_eq!(commits.len(), 1);
+                    assert_eq!(commits[0].1.is_some(), llm_failures == usize::MAX);
+                    assert!(!env
+                        .worker
+                        .space_classifier_progress
+                        .lock()
+                        .entries
+                        .contains_key(&scope));
+                });
+            }
+        }
+
+        #[test]
+        fn classifier_reuse_bounds_entries_and_work_under_many_memories() {
+            const CAPACITY: usize = 4;
+            for queued in [16, 256] {
+                let mut env = retry_env(usize::MAX);
+                env.worker.space_classifier_progress =
+                    parking_lot::Mutex::new(super::super::ClassifierProgressState::new(CAPACITY));
+                let model = register_retry_classifier(&env, 0);
+                let port = retry_port(&env, (1..=queued).map(input).collect());
+                glommio::LocalExecutor::default().run(async {
+                    for _ in 0..2 {
+                        run_phase(&env, &port, 256, 8, || 0).await;
+                        let progress = env.worker.space_classifier_progress.lock();
+                        assert_eq!(progress.entries.len(), CAPACITY);
+                        assert!(progress.reserved.is_empty());
+                        assert!(progress
+                            .entries
+                            .values()
+                            .all(|entry| entry.completed.len() == 1));
+                        assert_eq!(model.rows.load(Ordering::SeqCst), CAPACITY);
+                        assert_eq!(env.runs.load(Ordering::SeqCst), CAPACITY);
+                        assert!(port.commits().is_empty());
+                    }
+                });
+            }
         }
 
         /// One cycle, through the worker's own entry point, commits every
