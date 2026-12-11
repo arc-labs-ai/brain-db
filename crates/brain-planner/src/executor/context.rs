@@ -135,6 +135,22 @@ pub trait NamespaceKeySources: Send + Sync {
     ) -> Result<NamespaceKeys, NamespaceKeyError>;
 }
 
+pub trait StoreGate: Send + Sync {
+    /// The refusal for an operation on `namespace`, or `None` to admit it.
+    /// Called on every resolution, so it is O(1) and takes no lock when nothing
+    /// is quarantined.
+    fn refusal(&self, namespace: brain_core::NamespaceId) -> Option<MetadataDbError>;
+
+    /// `namespace`'s key custody was found lost when its store opened; refuse
+    /// it from now on.
+    fn enter(
+        &self,
+        namespace: brain_core::NamespaceId,
+        address: brain_storage::NamespaceUuid,
+        detail: &str,
+    );
+}
+
 /// A prepared embedding for one exact query text.
 #[derive(Clone)]
 pub struct QueryCue {
@@ -348,6 +364,8 @@ pub struct NamespaceStores {
     /// store that was handed none — a name tag is only an index key for as long
     /// as every write in the space computes the same one.
     keys: Option<Arc<dyn NamespaceKeySources>>,
+    gate: Option<Arc<dyn StoreGate>>,
+    admitted: Option<brain_core::NamespaceId>,
 }
 
 /// Per-shard budget and limits for namespace metadata and aid caches.
@@ -632,6 +650,7 @@ impl std::fmt::Debug for NamespaceStores {
                 &self.registry.state.lock().published.len(),
             )
             .field("has_key_sources", &self.keys.is_some())
+            .field("quarantine_gate", &self.gate.is_some())
             .finish()
     }
 }
@@ -772,6 +791,8 @@ impl NamespaceStores {
             )),
             catalog,
             keys: None,
+            gate: None,
+            admitted: None,
         }
     }
 
@@ -823,6 +844,36 @@ impl NamespaceStores {
         self
     }
 
+    /// Attach the gate once at shard activation, before WAL recovery opens any store.
+    #[must_use]
+    pub fn with_gate(mut self, gate: Arc<dyn StoreGate>) -> Self {
+        self.gate = Some(gate);
+        self
+    }
+
+    /// Whether an operation may resolve `namespace`.
+    /// Every caller that opens a namespace's generation custody without
+    /// resolving its store first calls this.
+    pub fn admission(&self, namespace: brain_core::NamespaceId) -> Result<(), MetadataDbError> {
+        if self.admitted == Some(namespace) {
+            return Ok(());
+        }
+        match self.gate.as_deref().and_then(|g| g.refusal(namespace)) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// A resolver that admits `namespace` while it is quarantined.
+    /// Only the quarantine lift holds one. It shares this resolver's open stores.
+    #[must_use]
+    pub fn admitting(&self, namespace: brain_core::NamespaceId) -> Self {
+        Self {
+            admitted: Some(namespace),
+            ..self.clone()
+        }
+    }
+
     /// Whether a store this resolver opens can write. `false` means every
     /// entity write and every space provisioning in every namespace refuses.
     #[must_use]
@@ -842,6 +893,7 @@ impl NamespaceStores {
         &self,
         namespace: brain_core::NamespaceId,
     ) -> Result<SharedMetadataDb, brain_metadata::MetadataDbError> {
+        self.admission(namespace)?;
         let mut state = self.registry.state.lock();
         let mut evicted = false;
         let (opening, grants) = loop {
@@ -934,6 +986,7 @@ impl NamespaceStores {
         F: FnOnce(Box<dyn FnOnce() -> Result<SharedMetadataDb, MetadataDbError> + Send>) -> Fut,
         Fut: Future<Output = Result<SharedMetadataDb, MetadataDbError>>,
     {
+        self.admission(namespace)?;
         let opening = {
             let state = self.registry.state.lock();
             match state.slots.get(&namespace) {
@@ -972,6 +1025,9 @@ impl NamespaceStores {
                 Ok(keys) => Some(keys),
                 Err(error) if error.is_custody_lost() => {
                     tracing::warn!(namespace = %paths.uuid(), %error, "namespace store refused: its key custody is lost; an operator re-anchor is required");
+                    if let Some(gate) = self.gate.as_deref() {
+                        gate.enter(namespace, paths.uuid(), &error.reason);
+                    }
                     return Err(MetadataDbError::KeyCustodyLost {
                         namespace: error.namespace,
                         detail: error.reason,
