@@ -341,11 +341,7 @@ struct DispatchWork {
     reply_tx: oneshot::Sender<ShardReply>,
     metadata: brain_protocol::envelope::RequestEnvelope,
     clock: brain_telemetry::StageClock,
-    /// The connection-layer `client.request` span. `tracing::Span` is a
-    /// `Send + Sync` handle, so it rides the channel unchanged; the shard
-    /// re-enters it via `.instrument()` so the `brain.encode` span nests
-    /// under it even though span context is thread-local and does not
-    /// follow the Tokio→Glommio hop on its own.
+    /// The caller span supplies local context for the dispatched request.
     parent_span: tracing::Span,
 }
 
@@ -6725,15 +6721,6 @@ async fn shard_main_loop(
                 // records to the useful fsync-amortisation window. Redb
                 // writes still self-serialize because each write transaction
                 // contains no await and is therefore atomic on this executor.
-                //
-                // `.instrument(parent_span)` re-enters the connection-layer
-                // `client.request` span on this Glommio thread so the
-                // `brain.encode` span (and its storage sub-spans) nest under
-                // it. We instrument the future rather than holding an
-                // `enter()` guard because the dispatch yields at `.await`
-                // points; a guard held across `.await` would mis-attribute
-                // spans from interleaved work. The protocol correlates replies
-                // by `stream_id`, so the shard imposes no ordering here.
                 let ops = shard.ops.clone();
                 let space_operations = shard.space_operations.clone();
                 let publication_cache = shard.publication_cache.clone();
@@ -6775,6 +6762,14 @@ async fn shard_main_loop(
                 });
                 let caller = caller.with_operation_key(operation_key);
                 let space = caller.space_id;
+                let request_span = parent_span.in_scope(|| {
+                    crate::bootstrap::tracing::request_span(
+                        id,
+                        opcode,
+                        metadata.trace_context.as_ref(),
+                        trace_id.is_some(),
+                    )
+                });
                 clock.mark(Stage::Queue);
                 let cancellable = metadata.idempotency_key.is_none() && is_cancellable_read(&req);
                 admit_and_spawn(permit_rx.clone(), permit_tx.clone(), move || {
@@ -7137,7 +7132,7 @@ async fn shard_main_loop(
                         let receipt = original.map_or(receipt, |receipt| receipt.into_replayed());
                         ShardReply { server_request_id: id, result: result.map_err(DispatchError::Op), receipt, trace_id }
                     })
-                    .instrument(parent_span)
+                    .instrument(request_span)
                 })
                 .await;
             }
