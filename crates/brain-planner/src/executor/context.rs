@@ -142,7 +142,7 @@ pub trait StoreGate: Send + Sync {
     fn refusal(&self, namespace: brain_core::NamespaceId) -> Option<MetadataDbError>;
 
     /// `namespace`'s key custody was found lost when its store opened; refuse
-    /// it from now on.
+    /// it from now on; the gate reports the entry once.
     fn enter(
         &self,
         namespace: brain_core::NamespaceId,
@@ -851,10 +851,9 @@ impl NamespaceStores {
         self
     }
 
-    /// Whether an operation may resolve `namespace`.
-    /// Every caller that opens a namespace's generation custody without
-    /// resolving its store first calls this.
-    pub fn admission(&self, namespace: brain_core::NamespaceId) -> Result<(), MetadataDbError> {
+    /// Whether an operation may resolve `namespace`: the gate's refusal,
+    /// except for the lift's admitting view.
+    fn admission(&self, namespace: brain_core::NamespaceId) -> Result<(), MetadataDbError> {
         if self.admitted == Some(namespace) {
             return Ok(());
         }
@@ -1024,9 +1023,11 @@ impl NamespaceStores {
             Some(factory) => match factory.key_sources(&paths) {
                 Ok(keys) => Some(keys),
                 Err(error) if error.is_custody_lost() => {
-                    tracing::warn!(namespace = %paths.uuid(), %error, "namespace store refused: its key custody is lost; an operator re-anchor is required");
-                    if let Some(gate) = self.gate.as_deref() {
-                        gate.enter(namespace, paths.uuid(), &error.reason);
+                    match self.gate.as_deref() {
+                        Some(gate) => gate.enter(namespace, paths.uuid(), &error.reason),
+                        None => {
+                            tracing::warn!(namespace = %paths.uuid(), %error, "namespace store refused: its key custody is lost; an operator re-anchor is required")
+                        }
                     }
                     return Err(MetadataDbError::KeyCustodyLost {
                         namespace: error.namespace,

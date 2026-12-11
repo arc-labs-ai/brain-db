@@ -120,6 +120,8 @@ impl OpenedSlot {
 /// Open the active generation of `key`. `admit` charges the selected
 /// generation before its records open; its refusal ends the open with
 /// nothing opened. Blocking pool only.
+/// The namespace store opens first; a lost custody replica is refused there
+/// and quarantines the namespace.
 pub fn open_slot(
     source: &SlotSource,
     custody: &CustodyCache,
@@ -132,7 +134,6 @@ pub fn open_slot(
         .sources()
         .ok_or_else(|| unavailable("generation custody is unavailable"))?;
     let namespace = key.namespace();
-    source.stores.admission(namespace).map_err(OpError::from)?;
     let paths = source
         .stores
         .catalog()
@@ -144,6 +145,7 @@ pub fn open_slot(
     {
         return Err(unavailable("namespace has no existing control store").into());
     }
+    let control = source.stores.get(namespace).map_err(OpError::from)?;
     #[cfg(feature = "wal-crash-test-hooks")]
     let signer = custody
         .sources()
@@ -153,7 +155,6 @@ pub fn open_slot(
     let custody = custody.existing(&paths).map_err(OpError::from)?;
     #[cfg(feature = "wal-crash-test-hooks")]
     fixtures::retire_marked_root(source, &custody, &signer, key)?;
-    let control = source.stores.get(namespace).map_err(OpError::from)?;
     revert_unlogged_retirement(&control, paths.uuid(), key.space()).map_err(unavailable)?;
     let selected = select(source, &custody, key)?;
     let identity = selected.pin.identity();

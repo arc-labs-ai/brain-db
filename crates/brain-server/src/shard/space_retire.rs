@@ -341,11 +341,11 @@ impl<'a> GenerationRetirement<'a> {
     fn resolve(&self, order: &SpaceRetirePayload) -> Result<RetireTarget, RetireCause> {
         let identity = order.identity();
         let namespace = order.local_namespace();
-        self.stores.admission(namespace).map_err(OpError::from)?;
         let catalog = self.stores.catalog();
         let paths = catalog
             .lookup(namespace)
             .ok_or(RetireCause::UnknownNamespace(namespace.raw()))?;
+        let _control = self.stores.get(namespace).map_err(OpError::from)?;
         let files = SpaceGenerationPaths::new(catalog.shard_root(), &paths, identity)?;
         let custody = self.custody.existing(&paths).map_err(OpError::from)?;
         Ok(RetireTarget {

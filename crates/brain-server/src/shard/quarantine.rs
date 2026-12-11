@@ -458,13 +458,17 @@ impl StoreGate for Quarantine {
 
     fn enter(&self, namespace: NamespaceId, address: NamespaceUuid, detail: &str) {
         let mut entries = self.entries.write();
-        entries.entry(namespace).or_insert_with(|| Entry {
-            address,
-            cause: Cause::Lost(detail.to_owned()),
-            held: 0,
-            phase: Phase::Held,
-        });
-        self.any.store(true, Ordering::Release);
+        if let btree_map::Entry::Vacant(slot) = entries.entry(namespace) {
+            slot.insert(Entry {
+                address,
+                cause: Cause::Lost(detail.to_owned()),
+                held: 0,
+                phase: Phase::Held,
+            });
+            self.any.store(true, Ordering::Release);
+            drop(entries);
+            warn!(target: "brain_server::shard", namespace = %address, held_records = 0u64, cause = "custody_lost", reason = %detail, "namespace quarantined: key custody is lost; its operations are refused and its WAL records are held until an operator re-anchor");
+        }
     }
 }
 
