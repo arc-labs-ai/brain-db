@@ -21,7 +21,7 @@ use http::{Method, Request, Response};
 use hyper::body::Incoming;
 
 use crate::admin::handlers::{
-    api_keys, audit, backfill, bounds, config, diagnostics, erasure, extract,
+    api_keys, audit, backfill, bounds, config, custody, diagnostics, erasure, extract,
     health::{healthz, readyz},
     memory, metrics, rebuild, schema, shard, snapshot, worker,
 };
@@ -279,6 +279,14 @@ fn attach_v1_routes(r: Router<Incoming>, state: Arc<AdminState>) -> Router<Incom
         erasure::hold_release,
     );
 
+    let r = with_state_prefix(
+        r,
+        Method::POST,
+        "/v1/admin/namespaces/",
+        state.clone(),
+        reanchor_route,
+    );
+
     // ──────── /v1/diagnostics ──────────────────────────────────────────
     let r = with_state(
         r,
@@ -294,6 +302,13 @@ fn attach_v1_routes(r: Router<Incoming>, state: Arc<AdminState>) -> Router<Incom
         state,
         diagnostics::debug_snapshot,
     )
+}
+
+async fn reanchor_route(
+    req: Request<Incoming>,
+    state: Arc<AdminState>,
+) -> brain_http::Result<Response<ResponseBody>> {
+    custody::reanchor_with(req, state.custody_reanchor.clone()).await
 }
 
 /// Register an exact-match route bound to an `Arc<AdminState>`. Routes

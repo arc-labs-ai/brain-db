@@ -31,6 +31,7 @@
 
 #![cfg(target_os = "linux")]
 
+mod custody_reanchor;
 pub mod handlers;
 mod query;
 mod router;
@@ -96,6 +97,7 @@ pub struct AdminState {
     /// guarantee that cannot be honoured must not be offered, so nothing
     /// here degrades to a soft answer.
     pub subject_eraser: Option<Arc<dyn handlers::erasure::SubjectEraser>>,
+    pub custody_reanchor: Option<Arc<dyn handlers::custody::CustodyReanchor>>,
 }
 
 impl AdminState {
@@ -111,6 +113,12 @@ impl AdminState {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let custody_reanchor = keys.clone().map(|k| {
+            Arc::new(custody_reanchor::StoreCustodyReanchor::new(
+                shards.clone(),
+                k,
+            )) as Arc<dyn handlers::custody::CustodyReanchor>
+        });
         let eraser = Arc::new(subject_eraser::StoreSubjectEraser::new(
             shards.clone(),
             keys,
@@ -135,6 +143,7 @@ impl AdminState {
             request_metrics,
             auth_store,
             subject_eraser: None,
+            custody_reanchor,
         }
         .with_subject_eraser(eraser)
     }
