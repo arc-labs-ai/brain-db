@@ -12,6 +12,7 @@ use brain_protocol::receipt::ReceiptOutcome;
 use brain_protocol::{ErrorCodeWire, Opcode, SchemaScope, SchemaUploadRequest, WaitMode};
 
 use receipt_support::{call, connect, create_space, raw_call};
+use tracing::Instrument;
 
 const TEXT: &str = "receipt evidence about meeting preferences";
 
@@ -193,5 +194,82 @@ async fn one_unreplayed_receipt_per_operation() {
             .count(),
         1
     );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn distinct_idempotency_keys_survive_concurrent_encode_backpressure() {
+    const CONNECTIONS: u32 = 8;
+    const WRITES: u32 = 200;
+    const ATTEMPTS: u32 = 100;
+
+    let dir = tempfile::tempdir().expect("data dir");
+    let server = support_harness::start_with_real_keystore_from_config(
+        dir.path(),
+        support_harness::stub_dispatcher(),
+        |cfg| cfg.shard.wal_batch_bytes = Some(32 * 1024),
+    )
+    .await;
+    let mut setup = connect(&server).await;
+    create_space(&mut setup).await;
+
+    let gate = std::sync::Arc::new(tokio::sync::Barrier::new(CONNECTIONS as usize));
+    let mut lanes = tokio::task::JoinSet::new();
+    for lane in 0..CONNECTIONS {
+        let mut client = connect(&server).await;
+        let gate = gate.clone();
+        lanes.spawn(
+            async move {
+                let mut overloads = 0;
+                let mut stream_id = 1;
+                gate.wait().await;
+                for index in (lane..WRITES).step_by(CONNECTIONS as usize) {
+                    let mut key = [0xA7; 16];
+                    key[12..].copy_from_slice(&index.to_be_bytes());
+                    let metadata = RequestEnvelope {
+                        idempotency_key: Some(key),
+                        ..RequestEnvelope::default()
+                    };
+                    let request = format!("parallel receipt write {index}");
+                    for attempt in 1..=ATTEMPTS {
+                        let (envelope, body) =
+                            call(&mut client, stream_id, encode(&request), metadata.clone()).await;
+                        stream_id += 2;
+                        match body {
+                            ResponseBody::Encode(ack) => {
+                                assert!(!ack.was_deduplicated, "write {index}");
+                                assert!(!envelope.receipt.replayed, "write {index}");
+                                break;
+                            }
+                            ResponseBody::Error(error)
+                                if error.code == ErrorCodeWire::Overloaded as u16
+                                    && attempt < ATTEMPTS =>
+                            {
+                                overloads += 1;
+                                let delay = u64::from(error.retry_after_ms.expect("retry hint"));
+                                let stagger = u64::from(lane);
+                                tokio::time::sleep(std::time::Duration::from_millis(
+                                    delay + stagger,
+                                ))
+                                .await;
+                            }
+                            other => {
+                                panic!(
+                                    "write {index}, attempt {attempt}: expected ACK, got {other:?}"
+                                )
+                            }
+                        }
+                    }
+                }
+                overloads
+            }
+            .in_current_span(),
+        );
+    }
+    let mut overloads = 0;
+    while let Some(result) = lanes.join_next().await {
+        overloads += result.expect("every distinct key must ACK");
+    }
+    assert!(overloads > 0, "the burst must exercise overload retries");
     server.stop().await;
 }
