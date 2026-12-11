@@ -180,20 +180,28 @@ fn cycle_writes_link_phase_through_unified_path() {
 
         // Trigger the worker by enqueueing m1's vector. It will knn-search
         // and find m2 above threshold.
-        fix.sender.try_send((m1, v)).expect("enqueue");
-
         let worker = AutoEdgeWorker::new(fix.receiver.clone()).with_knobs(AutoEdgeKnobs {
             top_k: 5,
             similarity_threshold: 0.5,
             ef_search: Some(64),
         });
-        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let wctx = WorkerContext {
-            ops: fix.ctx.clone(),
-            shutdown,
-        };
-        let processed = worker.run_cycle(&wctx).await.unwrap();
-        assert!(processed > 0, "worker drained at least one enqueue");
+        let mut scheduler = brain_workers::WorkerScheduler::new();
+        let name = worker.name();
+        scheduler
+            .register(std::rc::Rc::new(worker), fix.ctx.clone())
+            .expect("register worker");
+        let metrics = scheduler.metrics(name).expect("worker metrics");
+        glommio::executor().yield_now().await;
+        fix.sender.try_send((m1, v)).expect("enqueue");
+        glommio::timer::timeout(std::time::Duration::from_millis(100), async {
+            while metrics.snapshot().processed_total == 0 {
+                glommio::timer::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            Ok(())
+        })
+        .await
+        .expect("worker drains its input within the cycle interval");
+        assert!(scheduler.shutdown().await.expect("stop worker"));
 
         // 1. WAL sink saw a Link record beyond the seed Encode records.
         let appended = fix.sink.appended();

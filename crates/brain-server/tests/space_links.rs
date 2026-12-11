@@ -125,7 +125,12 @@ async fn link_stages_settle_in_their_space_and_edges_stay_there() {
         .memory_id;
     let target_memories = [a, b, c, d];
 
-    let events = target_events.link_events(&target_memories).await;
+    let events = tokio::time::timeout(
+        Duration::from_millis(100),
+        target_events.link_events(&target_memories),
+    )
+    .await
+    .expect("link stages settle within the old cycle interval");
     assert_outcomes_match_counts(&events);
     assert!(
         events.iter().all(|e| target_memories.contains(&e.memory)),

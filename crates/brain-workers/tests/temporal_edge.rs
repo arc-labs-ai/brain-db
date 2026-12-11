@@ -178,23 +178,31 @@ fn cycle_writes_followed_by_link_through_unified_path() {
         // topical gate skips when no usable embedding signal is
         // present, so this fixture exercises the same logical path it
         // did before the gate was added.
-        fix.sender
-            .try_send((m1, space, session_id, t1, [0.0_f32; VECTOR_DIM]))
-            .expect("enqueue");
-
         let worker = TemporalEdgeWorker::new(fix.receiver.clone()).with_knobs(TemporalEdgeKnobs {
             window_seconds: 300,
             weight_min: 0.1,
             cross_session: false,
             topical_threshold: 0.4,
         });
-        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let wctx = WorkerContext {
-            ops: fix.ctx.clone(),
-            shutdown,
-        };
-        let processed = worker.run_cycle(&wctx).await.unwrap();
-        assert!(processed > 0, "worker drained the enqueue");
+        let mut scheduler = brain_workers::WorkerScheduler::new();
+        let name = worker.name();
+        scheduler
+            .register(std::rc::Rc::new(worker), fix.ctx.clone())
+            .expect("register worker");
+        let metrics = scheduler.metrics(name).expect("worker metrics");
+        glommio::executor().yield_now().await;
+        fix.sender
+            .try_send((m1, space, session_id, t1, [0.0_f32; VECTOR_DIM]))
+            .expect("enqueue");
+        glommio::timer::timeout(std::time::Duration::from_millis(100), async {
+            while metrics.snapshot().processed_total == 0 {
+                glommio::timer::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            Ok(())
+        })
+        .await
+        .expect("worker drains its input within the cycle interval");
+        assert!(scheduler.shutdown().await.expect("stop worker"));
 
         // 1. WAL sink saw at least one Link record (the derived FollowedBy).
         let appended = fix.sink.appended();

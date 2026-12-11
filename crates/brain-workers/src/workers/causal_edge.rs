@@ -19,7 +19,7 @@
 //!    pushes the `StatementId` onto a per-shard `flume::Sender`.
 //!    Non-blocking; full channel drops with a counter bump. The
 //!    extractor's own commit never depends on the worker.
-//! 2. This worker drains the receiver each `interval_ms`. Per
+//! 2. This worker drains the receiver when work arrives. Per
 //!    statement: fetch the row, walk the evidence (effect side),
 //!    walk `STATEMENTS_BY_SUBJECT` keyed on the object entity to find
 //!    cause-side statements, intersect their evidence (cause side),
@@ -77,8 +77,6 @@ use brain_metadata::tables::memory::MEMORIES_TABLE;
 use brain_ops::{
     CausalEdgeEnqueue, CausalEdgeMetrics, CausalSkipReason, Phase, RealWriterHandle, Write, WriteId,
 };
-use futures_lite::FutureExt;
-use glommio::timer::sleep;
 use tracing::{trace, warn};
 
 use super::Scope;
@@ -145,7 +143,7 @@ impl Default for CausalEdgeKnobs {
 pub struct CausalEdgeWorker {
     config: WorkerConfig,
     knobs: CausalEdgeKnobs,
-    queue: flume::Receiver<CausalEdgeEnqueue>,
+    queue: crate::worker::ReadyQueue<CausalEdgeEnqueue>,
     metrics: Arc<CausalEdgeMetrics>,
     /// Cached predicate-id set, resolved lazily on the first cycle.
     /// An empty resolved set is a valid steady state when no schema
@@ -160,7 +158,7 @@ impl CausalEdgeWorker {
         Self {
             config: WorkerConfig::defaults_for(WorkerKind::CausalEdge),
             knobs: CausalEdgeKnobs::default(),
-            queue,
+            queue: crate::worker::ReadyQueue::new(queue),
             metrics: Arc::new(CausalEdgeMetrics::new()),
             resolved: OnceLock::new(),
         }
@@ -255,6 +253,18 @@ impl Worker for CausalEdgeWorker {
     fn config(&self) -> WorkerConfig {
         self.config.clone()
     }
+    fn skip_first_tick(&self) -> bool {
+        true
+    }
+    fn safety_interval(&self) -> Option<std::time::Duration> {
+        Some(self.config.interval.max(std::time::Duration::from_secs(60)))
+    }
+    fn wait_for_work(&self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        if self.config.batch_size == 0 || self.config.max_runtime.is_zero() {
+            return Box::pin(std::future::pending());
+        }
+        Box::pin(self.queue.wait())
+    }
     fn run_cycle<'a>(
         &'a self,
         ctx: &'a WorkerContext,
@@ -302,27 +312,8 @@ async fn do_causal_edge_cycle(
         if ctx.is_shutdown() {
             break;
         }
-        // First iteration blocks on the queue (raced against the
-        // tick interval). The queue's wake fires when the
-        // ExtractorWorker fans out a causal statement, so the
-        // statement-commit→edge-derive path has no per-interval
-        // latency floor. Subsequent iterations drain without
-        // blocking so a burst batches into one cycle.
-        let statement_id = if processed == 0 {
-            let recv = async { worker.queue.recv_async().await.ok() };
-            let tick = async {
-                sleep(cfg.interval).await;
-                None
-            };
-            match recv.or(tick).await {
-                Some(item) => item,
-                None => break,
-            }
-        } else {
-            match worker.queue.try_recv() {
-                Ok(item) => item,
-                Err(_) => break,
-            }
+        let Some(statement_id) = worker.queue.pop() else {
+            break;
         };
         processed += 1;
         if whitelist.is_empty() {

@@ -231,6 +231,7 @@ struct LinkPassReport {
     spaces: usize,
     /// Sources committed, each with its two stage events published.
     settled: usize,
+    more_work: bool,
     /// Commit attempts that succeeded or returned an error.
     batches: usize,
     /// Warming answers and commit retries, and the index rows warmed.
@@ -327,6 +328,7 @@ async fn run_link_pass(
             return report;
         }
     };
+    report.more_work = targets.len() >= targets_limit.get();
     let mut pass = PassBudget {
         sources: budget,
         warm_steps: SPACE_LINK_WARM_STEPS_PER_CYCLE,
@@ -334,6 +336,7 @@ async fn run_link_pass(
     };
     for target in targets.into_iter().take(targets_limit.get()) {
         if stop() || pass.sources == 0 || pass.warm_steps == 0 {
+            report.more_work = true;
             break;
         }
         if !backoff.borrow().space_due(target, now) {
@@ -342,7 +345,11 @@ async fn run_link_pass(
         }
         report.spaces += 1;
         match drain_space(port, events, target, &mut pass, &mut report).await {
-            SpaceEnd::Drained | SpaceEnd::Paused => backoff.borrow_mut().forget(target),
+            SpaceEnd::Drained => backoff.borrow_mut().forget(target),
+            SpaceEnd::Paused => {
+                backoff.borrow_mut().forget(target);
+                report.more_work = true;
+            }
             SpaceEnd::Failed(SpaceDerivationPortError::SpaceGone) => {
                 backoff.borrow_mut().forget(target)
             }
@@ -453,13 +460,17 @@ pub struct SpaceLinkWorker {
     config: WorkerConfig,
     port: Rc<dyn SpaceLinkPort>,
     backoff: RefCell<SpaceBackoff>,
+    input: flume::Receiver<()>,
+    retry_at: std::cell::Cell<Option<Instant>>,
 }
 
 impl SpaceLinkWorker {
-    pub fn new(port: Rc<dyn SpaceLinkPort>) -> Self {
+    pub fn new(port: Rc<dyn SpaceLinkPort>, input: flume::Receiver<()>) -> Self {
         Self {
             config: WorkerConfig::defaults_for(WorkerKind::SpaceLink),
             port,
+            input,
+            retry_at: std::cell::Cell::new(None),
             backoff: RefCell::new(SpaceBackoff::default()),
         }
     }
@@ -484,6 +495,38 @@ impl Worker for SpaceLinkWorker {
         self.config.clone()
     }
 
+    fn skip_first_tick(&self) -> bool {
+        true
+    }
+
+    fn safety_interval(&self) -> Option<std::time::Duration> {
+        Some(std::time::Duration::from_secs(60))
+    }
+
+    fn wait_for_work(&self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        use futures_lite::FutureExt;
+
+        Box::pin(async move {
+            if self.config.batch_size == 0 {
+                return std::future::pending().await;
+            }
+            let signal = async {
+                if self.input.recv_async().await.is_err() {
+                    std::future::pending().await
+                }
+            };
+            let retry = async {
+                match self.retry_at.get() {
+                    Some(at) => {
+                        glommio::timer::sleep(at.saturating_duration_since(Instant::now())).await
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            signal.or(retry).await;
+        })
+    }
+
     fn run_cycle<'a>(
         &'a self,
         ctx: &'a WorkerContext,
@@ -501,6 +544,13 @@ impl Worker for SpaceLinkWorker {
                 &stop,
             )
             .await;
+            let pending = report.more_work
+                || report.backing_off > 0
+                || report.queue_full > 0
+                || report.faults > 0
+                || !self.backoff.borrow().phase_due(now_unix_nanos());
+            self.retry_at
+                .set(pending.then(|| Instant::now() + self.config.interval));
             report.log(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
             Ok(report.settled)
         })

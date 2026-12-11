@@ -46,6 +46,12 @@ impl SpanRing {
     #[inline(always)]
     pub fn push(&mut self, _record: SpanRecord) {}
 
+    #[cfg(feature = "telemetry")]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
     pub fn drain_into(&mut self, target: &mut Vec<SpanRecord>) {
         #[cfg(feature = "telemetry")]
         {

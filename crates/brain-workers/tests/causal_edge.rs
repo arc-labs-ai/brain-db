@@ -23,7 +23,7 @@ use brain_ops::writer::wal_sink::RecordingWalSink;
 use brain_ops::{EventBus, OpsContext, RealWriterHandle};
 use brain_planner::{SharedMetadataDb, WriterHandle};
 use brain_storage::wal::kinds::WalRecordKind;
-use brain_workers::{CausalEdgeKnobs, CausalEdgeWorker, Worker, WorkerContext};
+use brain_workers::{CausalEdgeKnobs, CausalEdgeWorker, Worker};
 use redb::ReadableTable;
 use smallvec::SmallVec;
 use uuid::Uuid;
@@ -252,8 +252,6 @@ fn cycle_writes_caused_link_through_unified_path() {
             .count();
 
         let sid = seed_causal_statement(&fix, effect_mem, cause_mem, 0.9);
-        fix.sender.try_send(sid).expect("enqueue");
-
         let worker = CausalEdgeWorker::new(fix.receiver.clone()).with_knobs(CausalEdgeKnobs {
             whitelist_qnames: vec![("brain".to_string(), "caused_by".to_string())],
             min_confidence: 0.5,
@@ -261,13 +259,23 @@ fn cycle_writes_caused_link_through_unified_path() {
             max_cause_memories_per_statement: 3,
             max_related_statements_per_entity: 5,
         });
-        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let wctx = WorkerContext {
-            ops: fix.ctx.clone(),
-            shutdown,
-        };
-        let processed = worker.run_cycle(&wctx).await.unwrap();
-        assert!(processed > 0, "worker drained the statement");
+        let mut scheduler = brain_workers::WorkerScheduler::new();
+        let name = worker.name();
+        scheduler
+            .register(std::rc::Rc::new(worker), fix.ctx.clone())
+            .expect("register worker");
+        let metrics = scheduler.metrics(name).expect("worker metrics");
+        glommio::executor().yield_now().await;
+        fix.sender.try_send(sid).expect("enqueue");
+        glommio::timer::timeout(std::time::Duration::from_millis(200), async {
+            while metrics.snapshot().processed_total == 0 {
+                glommio::timer::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            Ok(())
+        })
+        .await
+        .expect("worker drains its input within the cycle interval");
+        assert!(scheduler.shutdown().await.expect("stop worker"));
 
         // 1. WAL sink has one new Link record (the derived Caused edge
         //    cause_mem → effect_mem). Causal edges are asymmetric — no

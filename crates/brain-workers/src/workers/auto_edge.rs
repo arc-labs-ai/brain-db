@@ -18,8 +18,7 @@
 //!    insert. The push is non-blocking; a full channel drops the
 //!    enqueue with a tracing warn (encodes themselves never fail
 //!    because of auto-edge backpressure).
-//! 2. AutoEdgeWorker drains the receiver in bounded batches on its
-//!    cycle interval (default 100 ms). For each drained memory it
+//! 2. AutoEdgeWorker drains the receiver in bounded batches when work arrives. For each drained memory it
 //!    runs HNSW knn and collects `(source, neighbour, similarity)`
 //!    triples whose cosine similarity clears the configured threshold.
 //! 3. The worker batches the triples into a single
@@ -64,8 +63,6 @@ use brain_ops::{
 use brain_protocol::shared::enums::{
     EventType, StageAutoEdgePayload, StageKind, StageOutcome, StagePayload,
 };
-use futures_lite::FutureExt;
-use glommio::timer::sleep;
 use tracing::{trace, warn};
 use uuid::Uuid;
 
@@ -143,7 +140,7 @@ impl Default for AutoEdgeKnobs {
 pub struct AutoEdgeWorker {
     config: WorkerConfig,
     knobs: AutoEdgeKnobs,
-    queue: flume::Receiver<AutoEdgeEnqueue>,
+    queue: crate::worker::ReadyQueue<AutoEdgeEnqueue>,
     /// Shared with the writer's enqueue path; both sides bump the
     /// same atomics. Defaults to a fresh local instance when the
     /// scheduler doesn't wire one — keeps tests and fixtures with
@@ -160,7 +157,7 @@ impl AutoEdgeWorker {
         Self {
             config: WorkerConfig::defaults_for(WorkerKind::AutoEdge),
             knobs: AutoEdgeKnobs::default(),
-            queue,
+            queue: crate::worker::ReadyQueue::new(queue),
             metrics: Arc::new(AutoEdgeMetrics::new()),
         }
     }
@@ -182,7 +179,7 @@ impl AutoEdgeWorker {
     }
 
     /// Override the scheduler config (interval / batch_size /
-    /// max_runtime / enabled). Tests use this to shorten the cycle;
+    /// max_runtime / enabled). Tests use this to shape the cycle;
     /// operators wire it from `[workers.auto_edge]` TOML.
     #[must_use]
     pub fn with_config(mut self, config: WorkerConfig) -> Self {
@@ -216,6 +213,18 @@ impl Worker for AutoEdgeWorker {
     fn config(&self) -> WorkerConfig {
         self.config.clone()
     }
+    fn skip_first_tick(&self) -> bool {
+        true
+    }
+    fn safety_interval(&self) -> Option<std::time::Duration> {
+        Some(self.config.interval.max(std::time::Duration::from_secs(60)))
+    }
+    fn wait_for_work(&self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        if self.config.batch_size == 0 || self.config.max_runtime.is_zero() {
+            return Box::pin(std::future::pending());
+        }
+        Box::pin(self.queue.wait())
+    }
     fn run_cycle<'a>(
         &'a self,
         ctx: &'a WorkerContext,
@@ -245,8 +254,6 @@ async fn do_auto_edge_cycle(
 
     // Read phase: drain up to `batch_size` (or the per-cycle wall-clock
     // budget) from the channel, run knn for each, collect link tuples.
-    // We never `await` on the channel itself (try_recv only) — that
-    // would block the entire scheduler if the queue empties.
     //
     // `drained_sources` tracks every memory we pulled from the queue —
     // including ones whose stage produced no edges — so we can publish
@@ -275,26 +282,8 @@ async fn do_auto_edge_cycle(
         if ctx.is_shutdown() {
             break;
         }
-        // First iteration blocks on the queue (raced against the
-        // tick interval) so an enqueue from the writer wakes the
-        // cycle immediately — no per-interval latency floor.
-        // Subsequent iterations drain without blocking so a burst
-        // batches into one cycle.
-        let item = if processed == 0 {
-            let recv = async { worker.queue.recv_async().await.ok() };
-            let tick = async {
-                sleep(cfg.interval).await;
-                None
-            };
-            match recv.or(tick).await {
-                Some(item) => item,
-                None => break,
-            }
-        } else {
-            match worker.queue.try_recv() {
-                Ok(item) => item,
-                Err(_) => break,
-            }
+        let Some(item) = worker.queue.pop() else {
+            break;
         };
         let (source_id, vector) = item;
         processed += 1;

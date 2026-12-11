@@ -191,6 +191,8 @@ pub struct SpaceWorkHints {
     capacity: NonZeroUsize,
     derivation: KindHints,
     links: KindHints,
+    link_ready: flume::Sender<()>,
+    link_input: flume::Receiver<()>,
     entity_vectors: KindHints,
     consolidation: KindHints,
 }
@@ -201,12 +203,28 @@ impl SpaceWorkHints {
     }
 
     fn with_capacity(capacity: NonZeroUsize) -> Self {
+        let (link_ready, link_input) = flume::bounded(1);
         Self {
             capacity,
+            link_ready,
+            link_input,
             derivation: KindHints::new(),
             links: KindHints::new(),
             entity_vectors: KindHints::new(),
             consolidation: KindHints::new(),
+        }
+    }
+
+    pub fn link_input(&self) -> flume::Receiver<()> {
+        self.link_input.clone()
+    }
+
+    pub fn signal_links(&self) {
+        match self.link_ready.try_send(()) {
+            Ok(()) | Err(flume::TrySendError::Full(())) => {}
+            Err(flume::TrySendError::Disconnected(())) => {
+                unreachable!("work hints own a link receiver")
+            }
         }
     }
 

@@ -322,6 +322,7 @@ pub struct LaneCtx<'s> {
     custody: &'s NamespaceCustody,
     published: &'s PublishedRead,
     env: WriteEnv<'s>,
+    links_marked: bool,
 }
 
 impl<'s> LaneCtx<'s> {
@@ -340,6 +341,7 @@ impl<'s> LaneCtx<'s> {
             custody,
             published,
             env,
+            links_marked: false,
         }
     }
 
@@ -418,7 +420,13 @@ impl<'s> LaneCtx<'s> {
     /// Mark this space as holding memories awaiting links, durably, before
     /// the write that queues them reaches the WAL.
     pub fn mark_links(&mut self) -> Result<(), OpError> {
-        self.mark(SpaceWork::Links)
+        self.mark(SpaceWork::Links)?;
+        self.links_marked = true;
+        Ok(())
+    }
+
+    pub fn links_marked(&self) -> bool {
+        self.links_marked
     }
 
     /// Mark this space as holding entities awaiting a vector, durably, before

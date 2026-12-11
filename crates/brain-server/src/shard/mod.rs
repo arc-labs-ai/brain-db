@@ -390,6 +390,7 @@ pub struct TelemetrySnapshot {
     pub recording: brain_telemetry::RecorderSnapshot,
     pub spans_sampled: u64,
     pub spans_dropped: u64,
+    pub span_drain_cycles: u64,
     pub receipt_entries: u64,
     pub receipt_evictions: u64,
     #[cfg(feature = "telemetry")]
@@ -1688,6 +1689,8 @@ pub struct ShardHandle {
     hype_cleanup: Arc<brain_ops::handlers::HypeCleanup>,
     shard_id: ShardId,
     tx: Sender<ShardRequest>,
+    #[cfg(feature = "telemetry")]
+    span_ready: Receiver<std::time::Instant>,
     dispatch_permits: Receiver<()>,
     /// Cross-shard event-feed. The shard's
     /// `fanout_task` drains `OpsContext::events` (brain-ops's
@@ -1772,6 +1775,8 @@ impl ShardHandle {
             shard_id,
             tx,
             dispatch_permits: flume::bounded(0).1,
+            #[cfg(feature = "telemetry")]
+            span_ready: flume::bounded(1).1,
             events: events_rx,
             wal_dir: std::path::PathBuf::new(),
             shard_uuid: [0u8; 16],
@@ -2124,6 +2129,14 @@ impl ShardHandle {
             .await
             .map_err(|_| ShardError::ShardDisconnected)?;
         reply_rx
+            .recv_async()
+            .await
+            .map_err(|_| ShardError::ShardDisconnected)
+    }
+
+    #[cfg(feature = "telemetry")]
+    pub async fn wait_for_spans(&self) -> Result<std::time::Instant, ShardError> {
+        self.span_ready
             .recv_async()
             .await
             .map_err(|_| ShardError::ShardDisconnected)
@@ -2599,10 +2612,57 @@ mod operation_receipts;
 mod request_identity;
 pub use request_identity::BootNonce;
 
+#[cfg(feature = "telemetry")]
+struct ShardSpans {
+    ring: brain_telemetry::SpanRing,
+    ready: Sender<std::time::Instant>,
+    drain_cycles: u64,
+}
+
+#[cfg(feature = "telemetry")]
+impl ShardSpans {
+    fn new(ready: Sender<std::time::Instant>) -> Self {
+        Self {
+            ring: brain_telemetry::SpanRing::with_capacity(1024),
+            ready,
+            drain_cycles: 0,
+        }
+    }
+
+    fn signal(&self) {
+        match self.ready.try_send(std::time::Instant::now()) {
+            Ok(()) | Err(flume::TrySendError::Full(_)) => {}
+            Err(flume::TrySendError::Disconnected(_)) => {
+                debug!("trace drain receiver closed");
+            }
+        }
+    }
+
+    fn push(&mut self, span: brain_telemetry::SpanRecord) {
+        let was_empty = self.ring.is_empty();
+        self.ring.push(span);
+        if was_empty && !self.ring.is_empty() {
+            self.signal();
+        }
+    }
+
+    fn drain_into(&mut self, buffer: &mut Vec<brain_telemetry::SpanRecord>) {
+        self.drain_cycles = self.drain_cycles.saturating_add(1);
+        self.ring.drain_into(buffer);
+        if !self.ring.is_empty() {
+            self.signal();
+        }
+    }
+
+    fn counters(&self) -> (u64, u64, u64) {
+        (self.ring.sampled(), self.ring.dropped(), self.drain_cycles)
+    }
+}
+
 struct Shard {
     recorder: Rc<RefCell<brain_telemetry::Recorder>>,
     #[cfg(feature = "telemetry")]
-    span_ring: Rc<RefCell<brain_telemetry::SpanRing>>,
+    spans: Rc<RefCell<ShardSpans>>,
     #[cfg(feature = "telemetry")]
     metadata_io: Arc<brain_metadata::counting_backend::IoCounters>,
     telemetry_switches: Arc<brain_telemetry::TelemetrySwitches>,
@@ -4836,6 +4896,8 @@ fn spawn_shard_with_bounds(
     let derivation_backlog_for_closure = derivation_backlog.clone();
     // The executor reports WAL open errors and signals success when the shard is ready.
     let (shard_ready_tx, shard_ready_rx) = flume::bounded::<Result<(), ShardError>>(1);
+    #[cfg(feature = "telemetry")]
+    let (span_ready_for_shard, span_ready) = flume::bounded(1);
     let run_shard = move || {
         let run = async move {
             // Build per-shard HNSW; tombstones rebuilt by HnswMaintenanceWorker.
@@ -4947,8 +5009,8 @@ fn spawn_shard_with_bounds(
 
             // Per-shard AutoEdgeWorker channel. The sender
             // lives on the writer; the worker (registered below in
-            // register_phase8_workers) drains the receiver every
-            // `interval_ms`. We construct the channel here so the
+            // register_phase8_workers) drains the receiver when work arrives.
+            // We construct the channel here so the
             // writer can be stamped before being wrapped in
             // `Arc<dyn WriterHandle>` (the trait surface intentionally
             // doesn't expose the sender setter).
@@ -6038,10 +6100,13 @@ fn spawn_shard_with_bounds(
             // generation custody: every queued memory settles its similarity
             // and temporal stages, a disabled stage as `Empty`.
             if holds_generation_custody {
-                let worker = SpaceLinkWorker::new(Rc::new(space_adapters::SpaceLinkAdapter::new(
-                    Arc::clone(&space_operations),
-                    space_link_policy,
-                )));
+                let worker = SpaceLinkWorker::new(
+                    Rc::new(space_adapters::SpaceLinkAdapter::new(
+                        Arc::clone(&space_operations),
+                        space_link_policy,
+                    )),
+                    space_operations.link_input(),
+                );
                 scheduler
                     .register(Rc::new(worker), ops.clone())
                     .expect("register SpaceLinkWorker");
@@ -6229,7 +6294,7 @@ fn spawn_shard_with_bounds(
             );
             let shard = Shard {
                 #[cfg(feature = "telemetry")]
-                span_ring: Rc::new(RefCell::new(brain_telemetry::SpanRing::with_capacity(1024))),
+                spans: Rc::new(RefCell::new(ShardSpans::new(span_ready_for_shard))),
                 #[cfg(feature = "telemetry")]
                 metadata_io,
                 telemetry_switches: cfg.telemetry_switches,
@@ -6291,6 +6356,8 @@ fn spawn_shard_with_bounds(
         shard_id,
         tx,
         dispatch_permits,
+        #[cfg(feature = "telemetry")]
+        span_ready,
         events: events_rx,
         wal_dir: wal_dir.clone(),
         shard_uuid,
@@ -6569,7 +6636,7 @@ async fn shard_main_loop(
                 mut buffer,
                 reply_tx,
             } => {
-                shard.span_ring.borrow_mut().drain_into(&mut buffer);
+                shard.spans.borrow_mut().drain_into(&mut buffer);
                 if reply_tx.send(buffer).is_err() {
                     debug!("DrainSpans reply dropped (caller gone)");
                 }
@@ -6580,16 +6647,15 @@ async fn shard_main_loop(
             } => {
                 shard.recorder.borrow().snapshot_into(&mut buffer);
                 #[cfg(feature = "telemetry")]
-                let (spans_sampled, spans_dropped) = {
-                    let spans = shard.span_ring.borrow();
-                    (spans.sampled(), spans.dropped())
-                };
+                let (spans_sampled, spans_dropped, span_drain_cycles) =
+                    shard.spans.borrow().counters();
                 #[cfg(not(feature = "telemetry"))]
-                let (spans_sampled, spans_dropped) = (0, 0);
+                let (spans_sampled, spans_dropped, span_drain_cycles) = (0, 0, 0);
                 let snapshot = TelemetrySnapshot {
                     recording: buffer,
                     spans_sampled,
                     spans_dropped,
+                    span_drain_cycles,
                     receipt_entries: shard.receipts.entries(),
                     receipt_evictions: shard.receipts.evictions(),
                     #[cfg(feature = "telemetry")]
@@ -6856,7 +6922,7 @@ async fn shard_main_loop(
                 let recorder = Rc::clone(&shard.recorder);
                 let switches = Arc::clone(&shard.telemetry_switches);
                 #[cfg(feature = "telemetry")]
-                let span_ring = Rc::clone(&shard.span_ring);
+                let spans = Rc::clone(&shard.spans);
                 let receipts = Rc::clone(&shard.receipts);
                 let read_only = req.is_read_only();
                 let id = shard.request_ids.next();
@@ -7228,7 +7294,7 @@ async fn shard_main_loop(
                                         0
                                     }
                                 };
-                                span_ring.borrow_mut().push(brain_telemetry::SpanRecord::from_receipt(
+                                spans.borrow_mut().push(brain_telemetry::SpanRecord::from_receipt(
                                     &receipt,
                                     trace_id,
                                     parent.map(|(_, span, _)| span),

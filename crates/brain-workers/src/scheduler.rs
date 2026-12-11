@@ -679,9 +679,6 @@ impl OptionalTimer {
 /// retry after `NOTIFIED_RETRY_DELAY`. A queued signal and a pending retry
 /// count as one attempt. The loop checks shutdown before and after every wait.
 ///
-/// Queue-bearing workers (extractor, auto_edge, temporal_edge, causal_edge)
-/// also wait inside `run_cycle` on `recv_async().or(sleep(interval))`, so
-/// work enqueued during that wait can be drained immediately.
 async fn worker_loop(
     worker: Rc<dyn Worker>,
     ctx: WorkerContext,
@@ -695,7 +692,11 @@ async fn worker_loop(
     let notifications = worker.work_notification();
     let mut retry_at: Option<Instant> = None;
     let mut first_tick = !worker.skip_first_tick();
-    let mut optional_timer = OptionalTimer::new(cfg.interval, live_interval);
+    let safety_interval = worker.safety_interval();
+    let mut optional_timer = match safety_interval {
+        Some(interval) => OptionalTimer::new(interval, None),
+        None => OptionalTimer::new(cfg.interval, live_interval),
+    };
     loop {
         if ctx.is_shutdown() {
             break;
@@ -726,7 +727,17 @@ async fn worker_loop(
                 }
                 std::future::pending().await
             };
-            optional.or(notified).or(run_now).await
+            let input = async {
+                if safety_interval.is_some()
+                    && cfg.enabled
+                    && !controls.paused.load(Ordering::Relaxed)
+                {
+                    worker.wait_for_work().await;
+                    return CycleWake::Optional;
+                }
+                std::future::pending().await
+            };
+            optional.or(notified).or(run_now).or(input).await
         };
         if ctx.is_shutdown() {
             break;
@@ -845,6 +856,9 @@ async fn worker_loop(
         }
         if !mandatory {
             optional_timer.reset();
+            if safety_interval.is_some() {
+                glommio::executor().yield_if_needed().await;
+            }
         }
     }
     debug!(worker = name, "loop exiting");

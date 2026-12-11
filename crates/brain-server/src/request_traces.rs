@@ -9,11 +9,12 @@ use serde_json::{json, Value};
 use crate::{config::TracingConfig, connection::ShutdownSignal, shard::ShardHandle};
 
 const DRAIN_CAPACITY: usize = 256;
+const BATCH_WINDOW: Duration = Duration::from_millis(100);
 
 pub async fn export(
     shards: Arc<Vec<ShardHandle>>,
     config: TracingConfig,
-    mut shutdown: ShutdownSignal,
+    shutdown: ShutdownSignal,
 ) {
     let endpoint = if config.endpoint.is_empty() {
         "http://localhost:4318/v1/traces"
@@ -30,53 +31,90 @@ pub async fn export(
             return;
         }
     };
-    let mut interval = tokio::time::interval(Duration::from_millis(100));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut drains = tokio::task::JoinSet::new();
+    for shard in shards.iter().cloned() {
+        let client = client.clone();
+        let endpoint = endpoint.to_owned();
+        let service = config.service_name.clone();
+        let shutdown = shutdown.clone();
+        drains.spawn(tracing::Instrument::in_current_span(async move {
+            export_shard(shard, client, &endpoint, &service, shutdown).await;
+        }));
+    }
+    while let Some(outcome) = drains.join_next().await {
+        if let Err(error) = outcome {
+            tracing::error!(%error, "request trace drain failed");
+        }
+    }
+}
+
+async fn export_shard(
+    shard: ShardHandle,
+    client: reqwest::Client,
+    endpoint: &str,
+    service: &str,
+    mut shutdown: ShutdownSignal,
+) {
     let mut buffer = Vec::with_capacity(DRAIN_CAPACITY);
+    let mut retry = false;
     loop {
+        let deadline = if retry {
+            tokio::time::Instant::now() + BATCH_WINDOW
+        } else {
+            let first = tokio::select! {
+                _ = shutdown.recv() => return,
+                result = shard.wait_for_spans() => match result {
+                    Ok(first) => first,
+                    Err(_) => return,
+                },
+            };
+            tokio::time::Instant::from_std(first + BATCH_WINDOW)
+        };
         tokio::select! {
             _ = shutdown.recv() => return,
-            _ = interval.tick() => {}
+            _ = tokio::time::sleep_until(deadline) => {}
         }
-        for shard in shards.iter() {
-            buffer =
-                match tokio::time::timeout(Duration::from_millis(250), shard.drain_spans(buffer))
-                    .await
-                {
-                    Ok(Ok(buffer)) => buffer,
-                    Ok(Err(error)) => {
-                        tracing::debug!(%error, shard = shard.shard_id(), "span drain unavailable");
-                        Vec::with_capacity(DRAIN_CAPACITY)
-                    }
-                    Err(error) => {
-                        tracing::debug!(%error, shard = shard.shard_id(), "span drain timed out");
-                        Vec::with_capacity(DRAIN_CAPACITY)
-                    }
-                };
-            if buffer.is_empty() {
+        let drained = tokio::select! {
+            _ = shutdown.recv() => return,
+            result = tokio::time::timeout(Duration::from_millis(250), shard.drain_spans(buffer)) => result,
+        };
+        buffer = match drained {
+            Ok(Ok(buffer)) => buffer,
+            Ok(Err(error)) => {
+                tracing::debug!(%error, shard = shard.shard_id(), "span drain unavailable");
+                return;
+            }
+            Err(error) => {
+                tracing::debug!(%error, shard = shard.shard_id(), "span drain timed out");
+                buffer = Vec::with_capacity(DRAIN_CAPACITY);
+                retry = true;
                 continue;
             }
-            let spans: Vec<_> = buffer.drain(..).flat_map(wire_spans).collect();
-            let batch = json!({
-                "resourceSpans": [{
-                    "resource": {"attributes": [
-                        {"key": "service.name", "value": {"stringValue": config.service_name}},
-                    ]},
-                    "scopeSpans": [{"scope": {"name": "brain.request"}, "spans": spans}],
-                }],
-            });
-            let result = client
-                .post(endpoint)
-                .json(&batch)
-                .send()
-                .await
-                .and_then(reqwest::Response::error_for_status);
-            if let Err(error) = result {
-                let metrics = crate::metrics::otel::global();
-                metrics.export_errors.inc();
-                metrics.spans_dropped.add(spans.len() as u64);
-                tracing::warn!(%error, dropped = spans.len(), "request trace export failed");
-            }
+        };
+        retry = false;
+        if buffer.is_empty() {
+            continue;
+        }
+        let spans: Vec<_> = buffer.drain(..).flat_map(wire_spans).collect();
+        let batch = json!({
+            "resourceSpans": [{
+                "resource": {"attributes": [
+                    {"key": "service.name", "value": {"stringValue": service}},
+                ]},
+                "scopeSpans": [{"scope": {"name": "brain.request"}, "spans": spans}],
+            }],
+        });
+        let result = client
+            .post(endpoint)
+            .json(&batch)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status);
+        if let Err(error) = result {
+            let metrics = crate::metrics::otel::global();
+            metrics.export_errors.inc();
+            metrics.spans_dropped.add(spans.len() as u64);
+            tracing::warn!(%error, dropped = spans.len(), "request trace export failed");
         }
     }
 }

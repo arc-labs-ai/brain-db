@@ -15,8 +15,7 @@
 //!    `(memory_id, space_id, session_id, created_at_unix_nanos)`
 //!    into a per-shard `flume::Sender` after redb commit. Non-blocking;
 //!    full channel drops with a counter bump.
-//! 2. The worker drains the receiver in bounded batches every
-//!    `interval_ms`. For each enqueue it walks
+//! 2. The worker drains the receiver in bounded batches when work arrives. For each enqueue it walks
 //!    `MEMORIES_BY_SPACE_TIMELINE_TABLE` backwards from the new
 //!    memory's timestamp to find the predecessor in the same space +
 //!    context, computes a linear-decay weight from the gap, and writes
@@ -59,8 +58,6 @@ use brain_ops::{
 use brain_protocol::shared::enums::{
     EventType, StageKind, StageOutcome, StagePayload, StageTemporalEdgePayload,
 };
-use futures_lite::FutureExt;
-use glommio::timer::sleep;
 use tracing::{trace, warn};
 
 use super::{load_memory_scope, Scope};
@@ -154,7 +151,7 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> Option<f32> {
 pub struct TemporalEdgeWorker {
     config: WorkerConfig,
     knobs: TemporalEdgeKnobs,
-    queue: flume::Receiver<TemporalEdgeEnqueue>,
+    queue: crate::worker::ReadyQueue<TemporalEdgeEnqueue>,
     metrics: Arc<TemporalEdgeMetrics>,
 }
 
@@ -164,7 +161,7 @@ impl TemporalEdgeWorker {
         Self {
             config: WorkerConfig::defaults_for(WorkerKind::TemporalEdge),
             knobs: TemporalEdgeKnobs::default(),
-            queue,
+            queue: crate::worker::ReadyQueue::new(queue),
             metrics: Arc::new(TemporalEdgeMetrics::new()),
         }
     }
@@ -208,6 +205,18 @@ impl Worker for TemporalEdgeWorker {
     fn config(&self) -> WorkerConfig {
         self.config.clone()
     }
+    fn skip_first_tick(&self) -> bool {
+        true
+    }
+    fn safety_interval(&self) -> Option<std::time::Duration> {
+        Some(self.config.interval.max(std::time::Duration::from_secs(60)))
+    }
+    fn wait_for_work(&self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        if self.config.batch_size == 0 || self.config.max_runtime.is_zero() {
+            return Box::pin(std::future::pending());
+        }
+        Box::pin(self.queue.wait())
+    }
     fn run_cycle<'a>(
         &'a self,
         ctx: &'a WorkerContext,
@@ -250,26 +259,8 @@ async fn do_temporal_edge_cycle(
         if ctx.is_shutdown() {
             break;
         }
-        // First iteration blocks on the queue (raced against the
-        // tick interval). The queue's wake fires on every writer
-        // enqueue, so the encode→edge derivation path has no
-        // per-interval latency floor. Subsequent iterations drain
-        // without blocking so a burst batches into one cycle.
-        let item = if processed == 0 {
-            let recv = async { worker.queue.recv_async().await.ok() };
-            let tick = async {
-                sleep(cfg.interval).await;
-                None
-            };
-            match recv.or(tick).await {
-                Some(item) => item,
-                None => break,
-            }
-        } else {
-            match worker.queue.try_recv() {
-                Ok(item) => item,
-                Err(_) => break,
-            }
+        let Some(item) = worker.queue.pop() else {
+            break;
         };
         let (new_memory_id, space_id, session_id, new_ts, new_vector) = item;
         processed += 1;

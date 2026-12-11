@@ -4,7 +4,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::{WorkerConfig, WorkerKind};
 use crate::context::WorkerContext;
@@ -51,6 +51,16 @@ pub trait Worker: 'static {
     /// surprise recovery tooling and tests.
     fn skip_first_tick(&self) -> bool {
         false
+    }
+
+    /// Wait for optional input without running a cycle.
+    fn wait_for_work(&self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        Box::pin(std::future::pending())
+    }
+
+    /// Override the periodic scheduler interval for input-driven workers.
+    fn safety_interval(&self) -> Option<Duration> {
+        None
     }
 
     /// Return the coalescing receiver for mandatory work, if this worker has one.
@@ -125,4 +135,37 @@ where
         }
     }
     Ok(processed)
+}
+
+/// Holds the first item received while the scheduler is waiting for input.
+pub struct ReadyQueue<T> {
+    receiver: flume::Receiver<T>,
+    first: std::cell::RefCell<Option<T>>,
+}
+
+impl<T> ReadyQueue<T> {
+    pub fn new(receiver: flume::Receiver<T>) -> Self {
+        Self {
+            receiver,
+            first: std::cell::RefCell::new(None),
+        }
+    }
+
+    pub async fn wait(&self) {
+        if self.first.borrow().is_some() {
+            return;
+        }
+        match self.receiver.recv_async().await {
+            Ok(item) => {
+                self.first.replace(Some(item));
+            }
+            Err(flume::RecvError::Disconnected) => std::future::pending().await,
+        }
+    }
+
+    pub fn pop(&self) -> Option<T> {
+        self.first
+            .take()
+            .or_else(|| self.receiver.try_iter().next())
+    }
 }

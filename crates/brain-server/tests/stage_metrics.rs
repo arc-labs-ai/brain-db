@@ -15,7 +15,7 @@ use brain_protocol::{
     Frame, Opcode, RequestBody,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpSocket, TcpStream},
 };
 
@@ -591,4 +591,117 @@ async fn stalled_collector_does_not_slow_requests() {
         during <= limit,
         "baseline={baseline:?}, limit={limit:?}, stalled={during:?}"
     );
+}
+
+#[tokio::test]
+async fn idle_process_has_no_short_timer_wakeups() {
+    let _fixture = telemetry_fixture().await;
+    let data = tempfile::tempdir().expect("idle shard fixture");
+    let server = support_harness::start_with_sampled_tracing(data.path()).await;
+    let (trigger, shutdown) = connection::ShutdownSignal::channel();
+    let exporter = tokio::spawn(
+        request_traces::export(
+            std::sync::Arc::new(server.handles.clone()),
+            config::TracingConfig::default(),
+            shutdown,
+        )
+        .in_current_span(),
+    );
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let shard = &server.handles[0];
+    let span_cycles = shard
+        .telemetry_snapshot(brain_telemetry::RecorderSnapshot::new())
+        .await
+        .expect("shard telemetry")
+        .span_drain_cycles;
+    let cycles = shard.scheduler_snapshot().await.expect("worker metrics");
+    let edge_cycles: Vec<_> = cycles
+        .into_iter()
+        .filter(|(name, _, _)| {
+            matches!(
+                *name,
+                "auto_edge" | "temporal_edge" | "causal_edge" | "space_link"
+            )
+        })
+        .map(|(name, _, snapshot)| (name, snapshot.cycles_total))
+        .collect();
+
+    trigger.signal();
+    exporter.await.expect("trace exporter stops");
+    server.stop().await;
+
+    assert_eq!(span_cycles, 0, "trace drain cycles without traffic");
+    assert_eq!(edge_cycles.len(), 4, "every edge worker is registered");
+    assert!(
+        edge_cycles.iter().all(|(_, cycles)| *cycles == 0),
+        "edge cycles without traffic: {edge_cycles:?}"
+    );
+}
+
+#[tokio::test]
+async fn sampled_request_wakes_the_trace_exporter() {
+    let _fixture = telemetry_fixture().await;
+    let data = tempfile::tempdir().expect("trace fixture");
+    let server = support_harness::start_with_sampled_tracing(data.path()).await;
+    let collector = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind collector");
+    let addr = collector.local_addr().expect("collector address");
+    let (trigger, shutdown) = connection::ShutdownSignal::channel();
+    let exporter = tokio::spawn(
+        request_traces::export(
+            std::sync::Arc::new(server.handles.clone()),
+            config::TracingConfig {
+                enabled: true,
+                endpoint: format!("http://{addr}/v1/traces"),
+                ..Default::default()
+            },
+            shutdown,
+        )
+        .in_current_span(),
+    );
+    let mut client = Client::connect(&server, &server.token).await;
+    client.create_space().await;
+    tokio::time::timeout(Duration::from_millis(150), async {
+        let (stream, _) = collector.accept().await.expect("accept trace export");
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        stream
+            .read_line(&mut line)
+            .await
+            .expect("trace request line");
+        assert_eq!(line, "POST /v1/traces HTTP/1.1\r\n");
+        let mut length = None;
+        loop {
+            line.clear();
+            assert!(stream.read_line(&mut line).await.expect("trace header") > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("content-length:") {
+                length = Some(value.trim().parse::<usize>().expect("body length"));
+            }
+        }
+        let mut body = vec![0; length.expect("trace content-length")];
+        stream
+            .read_exact(&mut body)
+            .await
+            .expect("read trace payload");
+        let batch: serde_json::Value = serde_json::from_slice(&body).expect("OTLP JSON");
+        let spans = batch["resourceSpans"][0]["scopeSpans"][0]["spans"]
+            .as_array()
+            .expect("OTLP spans");
+        assert!(!spans.is_empty(), "export contains a sampled request span");
+        stream
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .expect("acknowledge export");
+    })
+    .await
+    .expect("export after the 100 ms batching window");
+    trigger.signal();
+    exporter.await.expect("trace exporter stops");
+    server.stop().await;
 }

@@ -151,6 +151,10 @@ pub struct ContentHitQueryInput {
 }
 
 impl SpaceOperations {
+    pub fn link_input(&self) -> flume::Receiver<()> {
+        self.hints.link_input()
+    }
+
     /// The shard's space operations, its registry sized for one shard that
     /// dispatches the deployment's requests per shard.
     #[cfg(test)]
@@ -745,7 +749,7 @@ impl SpaceOperations {
                 operations.stage_write(key, &staging, published, custody, write)
             })
             .await;
-        let Some((held, record, pending)) = staged else {
+        let Some((held, record, pending, links_marked)) = staged else {
             return;
         };
         let is_encode = matches!(&pending, PendingWrite::Encode(..));
@@ -769,6 +773,9 @@ impl SpaceOperations {
                 self.watermark.commit(lsn.raw(), lsn.raw());
                 slot.advance(|current| current.advanced(lsn));
                 self.stats.changed(identity);
+                if links_marked {
+                    self.hints.signal_links();
+                }
                 self.lexical.publish_all(lexical, None).await;
                 if let Some(stages) = &mut stages {
                     stages.index_finished();
@@ -799,7 +806,7 @@ impl SpaceOperations {
         published: Arc<PublishedRead>,
         custody: custody::NamespaceCustody,
         write: SlotWrite,
-    ) -> Option<(LaneHold, brain_storage::wal::WalRecord, PendingWrite)> {
+    ) -> Option<(LaneHold, brain_storage::wal::WalRecord, PendingWrite, bool)> {
         let held = match LaneHold::take(published, custody) {
             Ok(held) => held,
             Err(refusal) => {
@@ -807,9 +814,10 @@ impl SpaceOperations {
                 return None;
             }
         };
-        let staged = {
+        let (staged, links_marked) = {
             let mut ctx = held.ctx(key, self.write_env());
-            writes::stage(&mut ctx, write)
+            let staged = writes::stage(&mut ctx, write);
+            (staged, ctx.links_marked())
         };
         match staged {
             Staged::Answered(answer) => {
@@ -825,7 +833,7 @@ impl SpaceOperations {
                 answer.send();
                 None
             }
-            Staged::Append { record, pending } => Some((held, record, pending)),
+            Staged::Append { record, pending } => Some((held, record, pending, links_marked)),
         }
     }
 
