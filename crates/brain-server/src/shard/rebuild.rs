@@ -98,10 +98,14 @@ fn holds_namespace_directory(ns_root: &std::path::Path) -> bool {
 /// not: the index it publishes replaces the live one, so a set missing one
 /// tenant publishes that tenant's entities as absent. This is the one caller
 /// for which partial coverage is worse than no rebuild at all.
+/// A quarantined namespace (its key custody is lost) is the one exception:
+/// it is left out and named in `quarantined()`, because it refuses every read
+/// until its quarantine lifts and the lift rebuilds over a sweep that admits it.
 #[derive(Debug)]
 pub struct NamespaceSweep {
     namespaces: Vec<brain_core::NamespaceId>,
     stores: Vec<SharedMetadataDb>,
+    quarantined: Vec<brain_core::NamespaceId>,
 }
 
 impl NamespaceSweep {
@@ -152,21 +156,34 @@ impl NamespaceSweep {
         ids.sort_unstable();
         let mut namespaces = Vec::with_capacity(ids.len());
         let mut stores_opened = Vec::with_capacity(ids.len());
+        let mut quarantined = Vec::new();
         for id in ids {
             let namespace = brain_core::NamespaceId::from(id);
-            let store = stores.get(namespace).map_err(|error| {
-                format!(
-                    "namespace {id}'s store will not open: {error}; refusing to publish a \
+            match stores.get(namespace) {
+                Ok(store) => {
+                    namespaces.push(namespace);
+                    stores_opened.push(store);
+                }
+                Err(brain_metadata::MetadataDbError::KeyCustodyLost { .. }) => {
+                    quarantined.push(namespace);
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "namespace {id}'s store will not open: {error}; refusing to publish a \
                      derived index that would report its rows as absent"
-                )
-            })?;
-            namespaces.push(namespace);
-            stores_opened.push(store);
+                    ))
+                }
+            }
         }
         Ok(Self {
             namespaces,
             stores: stores_opened,
+            quarantined,
         })
+    }
+
+    pub fn quarantined(&self) -> &[brain_core::NamespaceId] {
+        &self.quarantined
     }
 
     /// Each namespace with the store its rows live in, in ascending namespace

@@ -168,6 +168,8 @@ impl<const D: usize> RebuildSource<D> for RedbRebuildSource<D> {
         // A rebuild replaces the live graph, so a store set missing one
         // namespace would publish that tenant's memories as unsearchable.
         // Refuse instead and leave the graph as it is.
+        // A quarantined namespace is the one exception: it is left out because
+        // it refuses every read until its quarantine lifts.
         let stores =
             crate::shard::rebuild::NamespaceSweep::complete(&self.stores, &self.shard_root)
                 .map_err(RebuildSourceError::Failed)?;
@@ -970,16 +972,24 @@ impl SnapshotSource for ShardSnapshotSource {
             // The derived snapshots are caches over rows this bundle already
             // captured, so a sweep that cannot be completed costs the bundle
             // nothing but the snapshots: the restore rebuilds them from rows.
+            // Omit those caches when a namespace is quarantined so the bundle
+            // never records its rows as absent.
             match crate::shard::rebuild::NamespaceSweep::complete(
                 &self.tenant_stores,
                 &self.shard_root,
             ) {
-                Ok(stores) => crate::shard::rebuild::save_derived_snapshots(
-                    dir,
-                    self.shard_uuid,
-                    durable_lsn_for_hnsw,
-                    &stores,
-                    &self.derived,
+                Ok(stores) if stores.quarantined().is_empty() => {
+                    crate::shard::rebuild::save_derived_snapshots(
+                        dir,
+                        self.shard_uuid,
+                        durable_lsn_for_hnsw,
+                        &stores,
+                        &self.derived,
+                    )
+                }
+                Ok(stores) => tracing::debug!(
+                    quarantined = stores.quarantined().len(),
+                    "derived HNSW snapshots skipped: a namespace is quarantined",
                 ),
                 Err(reason) => tracing::debug!(
                     %reason,
