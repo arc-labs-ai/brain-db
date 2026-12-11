@@ -54,7 +54,8 @@ byte spans keyed by memory ID or a typed error. [IPC contract](../../spec/11_ext
 The worker loads and verifies the model on its first admitted batch and exits
 after the configured idle interval. Later work starts it again. The server
 treats crashes and IPC timeouts as retryable and starts a replacement on demand
-after fault backoff. Worker RSS checks can refuse a batch with a retryable
+after fault backoff. A load failure returns `model_unavailable` on each
+admitted batch for the lifetime of that worker. Worker RSS checks can refuse a batch with a retryable
 `memory_limit` response. [Server supervision](../brain-server/src/extraction_worker_client.rs) · [Admission](src/batching/mod.rs)
 
 ## Model bundle
@@ -69,10 +70,12 @@ agreement with the F16 reference. The recorded result was 33/33.
 
 ## Metrics
 
-The server exposes `brain_extraction_worker_up` (running gauge),
+The server exposes `brain_extraction_worker_up` (model loaded and serving gauge),
 `brain_extraction_worker_cold_starts_total` (process starts),
-`brain_extraction_worker_restarts_total` (starts after faults), and
-`brain_extraction_worker_batch_ms` (batch latency histogram).
+`brain_extraction_worker_restarts_total` (starts after faults),
+`brain_extraction_worker_model_load_failures_total` (batches rejected for
+model load failure), and `brain_extraction_worker_batch_ms` (batch latency
+histogram).
 [Metric definitions](../brain-server/src/extraction_worker_client.rs)
 
 ## Tests
