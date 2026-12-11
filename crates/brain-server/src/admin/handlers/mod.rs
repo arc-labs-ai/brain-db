@@ -13,6 +13,7 @@ pub mod audit;
 pub mod backfill;
 pub mod bounds;
 pub mod config;
+pub mod custody;
 pub mod diagnostics;
 pub mod erasure;
 pub mod extract;
