@@ -107,10 +107,9 @@ impl NamespaceKeyError {
 /// `namespaces.catalog` — is unique across the deployment and does not move
 /// when the tenant is renamed, so it is what key material hangs under.
 ///
-/// One call per namespace per process: [`NamespaceStores::get`] attaches the
-/// result to the store it opens and caches the store, so an implementation may
-/// do real work (unwrapping a keystore, verifying a log) without a hot path
-/// paying for it.
+/// One call per open of the namespace's store: [`NamespaceStores::get`] attaches
+/// the result to the store it opens. The store is cached until it is released,
+/// and [`NamespaceKeySources::release`] tells the source so.
 ///
 /// Both sources are bound to a `(namespace, space)` in production, and the
 /// space dimension lives in the key id rather than in the handle: [`SpaceKeys`]
@@ -133,6 +132,11 @@ pub trait NamespaceKeySources: Send + Sync {
         &self,
         namespace: &brain_storage::NamespacePaths,
     ) -> Result<NamespaceKeys, NamespaceKeyError>;
+
+    /// Drop any key material this source holds open for `namespace`; its next
+    /// `key_sources` opens it again and re-decides custody. Called when the
+    /// namespace's store is released. A source that caches nothing has nothing to drop.
+    fn release(&self, _namespace: brain_storage::NamespaceUuid) {}
 }
 
 pub trait StoreGate: Send + Sync {
@@ -940,6 +944,10 @@ impl NamespaceStores {
             };
             evicted = true;
             drop(state);
+            let address = victim.paths.uuid();
+            if let Some(keys) = self.keys.as_deref() {
+                keys.release(address);
+            }
             drop(victim);
             state = self.registry.state.lock();
         };

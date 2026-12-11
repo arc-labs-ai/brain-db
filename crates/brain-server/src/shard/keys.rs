@@ -318,10 +318,11 @@ impl KekSource {
 
 /// This deployment's key material, as a namespace store asks for it.
 ///
-/// Opened once at startup. [`NamespaceKeySources::key_sources`] is called
-/// once per namespace per process and the result is cached here as well as by
-/// the caller, because two `Keystore` values over one state file would
-/// clobber each other's saves.
+/// Opened once at startup. Both this source and the namespace's store cache
+/// the result of [`NamespaceKeySources::key_sources`] while the store is open.
+/// Each state file has at most one open `Keystore`. [`NamespaceKeySources::release`]
+/// drops the cache entry when the store is released, and the next store open
+/// re-runs `check_custody`.
 ///
 /// One of these serves every shard in the process, so the cache is keyed on
 /// the namespace's storage ADDRESS: a space key is one answer per
@@ -623,9 +624,9 @@ impl KeystoreKeySources {
 
     /// The one decision that this namespace's custody is lost: `ReplicaLost`
     /// names the first replica gone while its keystore exists. Reads metadata
-    /// only and creates nothing. The store open (`open_namespace`), boot
-    /// assessment, the quarantine lift, and the generation reopen when its
-    /// replica is missing (`CustodyCache`) call it.
+    /// only and creates nothing. The store open (`open_namespace`) calls it on
+    /// every reopen after a release. Boot assessment, the quarantine lift, and
+    /// the generation reopen when its replica is missing (`CustodyCache`) also call it.
     pub fn check_custody(&self, namespace: &NamespacePaths) -> Result<(), NamespaceKeystoreError> {
         let address = namespace.uuid();
         let replica_dir = self.replica_root.join(address.to_string());
@@ -895,6 +896,11 @@ impl NamespaceKeySources for KeystoreKeySources {
         };
         opened.insert(address, built);
         Ok(keys)
+    }
+
+    /// The namespace's next store open re-runs `check_custody`.
+    fn release(&self, namespace: NamespaceUuid) {
+        self.opened.lock().remove(&namespace);
     }
 }
 
