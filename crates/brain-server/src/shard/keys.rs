@@ -117,6 +117,45 @@ const SPACES_REPLICA_DIR: &str = "spaces";
 const REGISTRY_SPACES_REPLICA_DIR: &str = "registry-spaces";
 /// Replica subdirectory for one namespace's entity-key destruction log.
 const ENTITY_REPLICA_DIR: &str = "entity";
+
+/// One of a namespace's three destruction-log replicas, named by its subdirectory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CustodyReplica {
+    Spaces,
+    RegistrySpaces,
+    Entity,
+}
+
+impl CustodyReplica {
+    /// All three destruction-log replicas in a namespace.
+    pub const ALL: [Self; 3] = [Self::Spaces, Self::RegistrySpaces, Self::Entity];
+
+    /// Returns the replica subdirectory name, also used on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Spaces => SPACES_REPLICA_DIR,
+            Self::RegistrySpaces => REGISTRY_SPACES_REPLICA_DIR,
+            Self::Entity => ENTITY_REPLICA_DIR,
+        }
+    }
+
+    /// Parses a name returned by `as_str` and returns `None` for any other name.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|replica| replica.as_str() == name)
+    }
+
+    /// Returns the path to the keystore whose destruction log this replica holds.
+    pub fn keystore(self, namespace: &NamespacePaths) -> PathBuf {
+        match self {
+            Self::Spaces => namespace.spaces_keystore(),
+            Self::RegistrySpaces => namespace.registry_spaces_keystore(),
+            Self::Entity => namespace.entity_keystore(),
+        }
+    }
+}
+
 /// Replica subdirectory used only to prove the replica root is usable at
 /// startup. Reserved, and no namespace can collide with it: a namespace's
 /// replica directory is named by its storage address, which is 36 characters
@@ -226,6 +265,22 @@ pub enum NamespaceKeystoreError {
         source: ReplicaError,
     },
 
+    /// Opens refuse a missing replica for an existing keystore until an operator re-anchors it.
+    #[error("keystore.replica_lost: namespace {namespace}: the {} destruction-log replica at {path} is gone while its keystore exists; an operator re-anchor is required", replica.as_str())]
+    ReplicaLost {
+        namespace: NamespaceUuid,
+        replica: CustodyReplica,
+        path: PathBuf,
+    },
+
+    /// A re-anchor refuses to replace an existing replica.
+    #[error("keystore.replica_present: {path}")]
+    ReplicaPresent { path: PathBuf },
+
+    /// There is no keystore to re-anchor.
+    #[error("keystore.absent: {path}")]
+    KeystoreAbsent { path: PathBuf },
+
     #[error("keystore.kek: {0}")]
     Kek(#[from] brain_crypto::KekFileError),
 
@@ -283,6 +338,8 @@ pub struct KeystoreKeySources {
     verifier: LogVerifier,
     replica_root: PathBuf,
     opened: Mutex<BTreeMap<NamespaceUuid, OpenNamespace>>,
+    /// Re-anchors are serialised process-wide. The keystore's next open applies the attestation.
+    reanchors: Mutex<()>,
 }
 
 /// One namespace's generation custody and deployment ring. The admitted
@@ -408,6 +465,7 @@ pub fn open(
         verifier,
         replica_root: replica_dir,
         opened: Mutex::new(BTreeMap::new()),
+        reanchors: Mutex::new(()),
     })
 }
 
@@ -509,12 +567,13 @@ impl KeystoreKeySources {
                 })
             }
         }
+        self.check_custody_replicas(namespace)?;
         let dir = namespace.keystore_dir();
         std::fs::create_dir_all(&dir)
             .map_err(|source| NamespaceKeystoreError::Directory { path: dir, source })?;
         let keystore = GenerationKeystore::create(
             &path,
-            self.replica_for(namespace.uuid(), SPACES_REPLICA_DIR)?,
+            self.replica_for(namespace.uuid(), CustodyReplica::Spaces, &path)?,
             self.verifier(),
         )
         .map_err(|source| NamespaceKeystoreError::Unopenable { path, source })?;
@@ -532,17 +591,42 @@ impl KeystoreKeySources {
         &self,
         namespace: &NamespacePaths,
     ) -> Result<NamespaceGenerationCustody, NamespaceKeystoreError> {
+        self.check_custody_replicas(namespace)?;
         let replica_path = self
             .replica_root
             .join(namespace.uuid().to_string())
             .join(SPACES_REPLICA_DIR);
+        let path = namespace.spaces_keystore();
         let replica = FileReplica::open_existing(&replica_path)
             .map(Arc::new)
-            .map_err(|source| NamespaceKeystoreError::Replica {
-                path: replica_path,
-                source,
+            .map_err(|source| match source {
+                ReplicaError::Missing { path: replica_path } => {
+                    match std::fs::symlink_metadata(&path) {
+                        Ok(_) => NamespaceKeystoreError::ReplicaLost {
+                            namespace: namespace.uuid(),
+                            replica: CustodyReplica::Spaces,
+                            path: replica_path,
+                        },
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            NamespaceKeystoreError::Replica {
+                                path: replica_path.clone(),
+                                source: ReplicaError::Missing { path: replica_path },
+                            }
+                        }
+                        Err(source) => NamespaceKeystoreError::Unopenable {
+                            path: path.clone(),
+                            source: KeystoreError::State {
+                                path: path.clone(),
+                                source,
+                            },
+                        },
+                    }
+                }
+                source => NamespaceKeystoreError::Replica {
+                    path: replica_path,
+                    source,
+                },
             })?;
-        let path = namespace.spaces_keystore();
         let keystore = GenerationKeystore::open_existing(&path, replica, self.verifier())
             .map_err(|source| NamespaceKeystoreError::Unopenable { path, source })?;
         Ok(NamespaceGenerationCustody {
@@ -558,6 +642,53 @@ impl KeystoreKeySources {
     #[must_use]
     pub fn verifier(&self) -> LogVerifier {
         self.verifier
+    }
+
+    /// Before custody opens, refuses any existing keystore with a missing replica using only metadata reads.
+    fn check_custody_replicas(
+        &self,
+        namespace: &NamespacePaths,
+    ) -> Result<(), NamespaceKeystoreError> {
+        let address = namespace.uuid();
+        let replica_dir = self.replica_root.join(address.to_string());
+        for replica in CustodyReplica::ALL {
+            let keystore = replica.keystore(namespace);
+            let keystore_exists = match std::fs::symlink_metadata(&keystore) {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(source) => {
+                    return Err(NamespaceKeystoreError::Unopenable {
+                        path: keystore.clone(),
+                        source: KeystoreError::State {
+                            path: keystore,
+                            source,
+                        },
+                    })
+                }
+            };
+            let path = replica_dir.join(replica.as_str());
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if keystore_exists {
+                        return Err(NamespaceKeystoreError::ReplicaLost {
+                            namespace: address,
+                            replica,
+                            path,
+                        });
+                    }
+                }
+                Err(error) => {
+                    return Err(NamespaceKeystoreError::Replica {
+                        path,
+                        source: ReplicaError::Unavailable {
+                            detail: error.to_string(),
+                        },
+                    })
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The write-once replica one keystore's destruction log is replicated to.
@@ -583,12 +714,110 @@ impl KeystoreKeySources {
     fn replica_for(
         &self,
         namespace: NamespaceUuid,
-        which: &str,
+        replica: CustodyReplica,
+        keystore: &Path,
     ) -> Result<Arc<FileReplica>, NamespaceKeystoreError> {
-        let path = self.replica_root.join(namespace.to_string()).join(which);
-        FileReplica::new(&path)
-            .map(Arc::new)
-            .map_err(|source| NamespaceKeystoreError::Replica { path, source })
+        let path = self
+            .replica_root
+            .join(namespace.to_string())
+            .join(replica.as_str());
+        let opened = match std::fs::symlink_metadata(keystore) {
+            Ok(_) => FileReplica::open_existing(&path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => FileReplica::new(&path),
+            Err(source) => {
+                return Err(NamespaceKeystoreError::Unopenable {
+                    path: keystore.to_path_buf(),
+                    source: KeystoreError::State {
+                        path: keystore.to_path_buf(),
+                        source,
+                    },
+                })
+            }
+        };
+        opened.map(Arc::new).map_err(|source| match source {
+            ReplicaError::Missing { path } => NamespaceKeystoreError::ReplicaLost {
+                namespace,
+                replica,
+                path,
+            },
+            source => NamespaceKeystoreError::Replica { path, source },
+        })
+    }
+
+    /// Re-anchors are serialised process-wide. The keystore's next open applies the attestation.
+    ///
+    /// Returns `KeystoreAbsent` for a missing keystore and `ReplicaPresent` for an existing replica.
+    /// A mismatched `attest_head` returns `Unopenable` carrying `KeystoreError::AttestationMismatch`.
+    /// The result attests to the recorded head without proving it.
+    pub fn reanchor(
+        &self,
+        namespace: &NamespacePaths,
+        replica: CustodyReplica,
+        attest_head: u64,
+        now_unix_ms: u64,
+    ) -> Result<brain_crypto::Reanchored, NamespaceKeystoreError> {
+        let _guard = self.reanchors.lock();
+        let keystore = replica.keystore(namespace);
+        match std::fs::symlink_metadata(&keystore) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(NamespaceKeystoreError::KeystoreAbsent { path: keystore })
+            }
+            Err(source) => {
+                return Err(NamespaceKeystoreError::Unopenable {
+                    path: keystore.clone(),
+                    source: KeystoreError::State {
+                        path: keystore,
+                        source,
+                    },
+                })
+            }
+        }
+        let replica_path = self
+            .replica_root
+            .join(namespace.uuid().to_string())
+            .join(replica.as_str());
+        match std::fs::symlink_metadata(&replica_path) {
+            Ok(_) => return Err(NamespaceKeystoreError::ReplicaPresent { path: replica_path }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(NamespaceKeystoreError::Replica {
+                    path: replica_path,
+                    source: ReplicaError::Unavailable {
+                        detail: error.to_string(),
+                    },
+                })
+            }
+        }
+        let r = brain_crypto::reanchor_destruction_log(
+            &keystore,
+            &replica_path,
+            &self.signer()?,
+            &self.verifier,
+            attest_head,
+            now_unix_ms,
+        )
+        .map_err(|source| match source {
+            KeystoreError::ReplicaPresent { path } => {
+                NamespaceKeystoreError::ReplicaPresent { path }
+            }
+            source => NamespaceKeystoreError::Unopenable {
+                path: keystore,
+                source,
+            },
+        })?;
+        tracing::info!(
+            target: "brain_server::keys",
+            namespace = %namespace.uuid(),
+            replica = replica.as_str(),
+            attested_head = r.attested_head,
+            first_seq = r.record.record.seq,
+            records_lost = r.attested_head,
+            pending_carried = r.pending_carried as u64,
+            assurance = "attested_not_proven",
+            "custody replica re-anchored by operator attestation",
+        );
+        Ok(r)
     }
 
     /// Open the namespace registry and entity key trees for this storage address.
@@ -602,6 +831,7 @@ impl KeystoreKeySources {
         &self,
         namespace: &NamespacePaths,
     ) -> Result<OpenNamespace, NamespaceKeystoreError> {
+        self.check_custody_replicas(namespace)?;
         let address = namespace.uuid();
         let dir = namespace.keystore_dir();
         std::fs::create_dir_all(&dir).map_err(|source| NamespaceKeystoreError::Directory {
@@ -613,7 +843,7 @@ impl KeystoreKeySources {
         let spaces_path = namespace.registry_spaces_keystore();
         let spaces = Keystore::open(
             &spaces_path,
-            self.replica_for(address, REGISTRY_SPACES_REPLICA_DIR)?,
+            self.replica_for(address, CustodyReplica::RegistrySpaces, &spaces_path)?,
             self.verifier(),
         )
         .map_err(|source| NamespaceKeystoreError::Unopenable {
@@ -630,7 +860,7 @@ impl KeystoreKeySources {
         let entity_path = namespace.entity_keystore();
         let entity_store = Keystore::open(
             &entity_path,
-            self.replica_for(address, ENTITY_REPLICA_DIR)?,
+            self.replica_for(address, CustodyReplica::Entity, &entity_path)?,
             self.verifier(),
         )
         .map_err(|source| NamespaceKeystoreError::Unopenable {
@@ -693,7 +923,12 @@ impl NamespaceKeySources for KeystoreKeySources {
                 "this namespace's keystore could not be opened; its store refuses every entity \
                  write and every space provisioning",
             );
-            NamespaceKeyError::new(&address.to_string(), e.to_string())
+            match e {
+                NamespaceKeystoreError::ReplicaLost { .. } => {
+                    NamespaceKeyError::custody_lost(&address.to_string(), e.to_string())
+                }
+                _ => NamespaceKeyError::new(&address.to_string(), e.to_string()),
+            }
         })?;
         let keys = NamespaceKeys {
             entity: Arc::clone(&built.entity),
@@ -1292,7 +1527,7 @@ mod tests {
         assert!(matches!(
             sources.open_generation_custody_existing(&missing),
             Err(NamespaceKeystoreError::Replica {
-                source: ReplicaError::Unavailable { .. },
+                source: ReplicaError::Missing { .. },
                 ..
             })
         ));
@@ -1353,8 +1588,8 @@ mod tests {
         let before = generation_custody_tree(d.dir.path());
         assert!(matches!(
             sources.open_generation_custody_existing(&namespace),
-            Err(NamespaceKeystoreError::Replica {
-                source: ReplicaError::Unavailable { .. },
+            Err(NamespaceKeystoreError::ReplicaLost {
+                replica: CustodyReplica::Spaces,
                 ..
             })
         ));
@@ -1435,12 +1670,14 @@ mod tests {
                 .unwrap(),
             0
         );
-        for path in [&regular, &missing] {
-            assert!(matches!(
-                FileReplica::open_existing(path),
-                Err(ReplicaError::Unavailable { .. })
-            ));
-        }
+        assert!(matches!(
+            FileReplica::open_existing(&regular),
+            Err(ReplicaError::Unavailable { .. })
+        ));
+        assert!(matches!(
+            FileReplica::open_existing(&missing),
+            Err(ReplicaError::Missing { .. })
+        ));
         assert_eq!(generation_custody_tree(d.dir.path()), before);
         #[cfg(unix)]
         {

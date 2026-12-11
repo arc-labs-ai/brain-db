@@ -88,7 +88,15 @@ pub enum CustodyOpenError {
 
 impl From<CustodyOpenError> for OpError {
     fn from(error: CustodyOpenError) -> Self {
-        unavailable(error)
+        match error {
+            CustodyOpenError::Keystore(
+                e @ NamespaceKeystoreError::ReplicaLost { namespace, .. },
+            ) => OpError::NamespaceCustodyLost {
+                namespace: namespace.to_string(),
+                detail: e.to_string(),
+            },
+            error => unavailable(error),
+        }
     }
 }
 
@@ -246,11 +254,11 @@ impl CustodyCache {
             if initialize {
                 sources
                     .initialize_generation_custody(paths)
-                    .map_err(unavailable)
+                    .map_err(|e| OpError::from(CustodyOpenError::Keystore(e)))
             } else {
                 sources
                     .open_generation_custody_existing(paths)
-                    .map_err(unavailable)
+                    .map_err(|e| OpError::from(CustodyOpenError::Keystore(e)))
             }
         })
     }
