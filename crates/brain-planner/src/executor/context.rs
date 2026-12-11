@@ -62,6 +62,7 @@ pub struct NamespaceKeyError {
     /// addressed.
     pub namespace: String,
     pub reason: String,
+    custody_lost: bool,
 }
 
 impl NamespaceKeyError {
@@ -70,7 +71,22 @@ impl NamespaceKeyError {
         Self {
             namespace: namespace.to_string(),
             reason: reason.into(),
+            custody_lost: false,
         }
+    }
+
+    #[must_use]
+    pub fn custody_lost(namespace: &str, reason: impl Into<String>) -> Self {
+        Self {
+            namespace: namespace.to_string(),
+            reason: reason.into(),
+            custody_lost: true,
+        }
+    }
+
+    #[must_use]
+    pub fn is_custody_lost(&self) -> bool {
+        self.custody_lost
     }
 }
 
@@ -431,6 +447,12 @@ fn shared_open_error(error: Arc<MetadataDbError>) -> MetadataDbError {
             ) => brain_storage::NamespaceCatalogError::UnknownNamespace(*id).into(),
             MetadataDbError::NamespaceAddress(_) => {
                 brain_storage::NamespaceCatalogError::Io(std::io::Error::other(shared)).into()
+            }
+            MetadataDbError::KeyCustodyLost { namespace, detail } => {
+                MetadataDbError::KeyCustodyLost {
+                    namespace: namespace.clone(),
+                    detail: detail.clone(),
+                }
             }
             _ => {
                 redb::DatabaseError::Storage(redb::StorageError::Io(std::io::Error::other(shared)))
@@ -945,6 +967,35 @@ impl NamespaceStores {
         let paths = self.catalog.resolve(namespace)?;
         brain_storage::ensure_namespace_dirs_at(&paths)
             .map_err(brain_storage::NamespaceCatalogError::from)?;
+        let keys: Option<NamespaceKeys> = match self.keys.as_deref() {
+            Some(factory) => match factory.key_sources(&paths) {
+                Ok(keys) => Some(keys),
+                Err(error) if error.is_custody_lost() => {
+                    tracing::warn!(namespace = %paths.uuid(), %error, "namespace store refused: its key custody is lost; an operator re-anchor is required");
+                    return Err(MetadataDbError::KeyCustodyLost {
+                        namespace: error.namespace,
+                        detail: error.reason,
+                    });
+                }
+                Err(error) => {
+                    tracing::error!(
+                        namespace = %paths.uuid(),
+                        %error,
+                        "namespace store opened with no key sources; every entity write and \
+                         every space provisioning in it will refuse",
+                    );
+                    None
+                }
+            },
+            None => {
+                tracing::warn!(
+                    namespace = namespace.raw(),
+                    "no key-source factory is attached to this resolver; the namespace store \
+                     refuses every entity write and every space provisioning",
+                );
+                None
+            }
+        };
         let metadata = lifecycle();
         let mut db = MetadataDb::open_budgeted(
             paths.metadata_db(),
@@ -968,32 +1019,9 @@ impl NamespaceStores {
                 None
             }
         };
-        // The store is keyed here, at the one place a namespace's database comes
-        // into existence, so no write path has to remember to do it. A store
-        // that cannot be keyed is left keyless and refuses every write; it is
-        // never given another namespace's sources and never given invented
-        // ones.
-        if let Some(factory) = self.keys.as_deref() {
-            match factory.key_sources(&paths) {
-                Ok(keys) => {
-                    db.set_entity_keys(keys.entity);
-                    db.set_space_keys(keys.space);
-                }
-                Err(error) => {
-                    tracing::error!(
-                        namespace = %paths.uuid(),
-                        %error,
-                        "namespace store opened with no key sources; every entity write and \
-                         every space provisioning in it will refuse",
-                    );
-                }
-            }
-        } else {
-            tracing::warn!(
-                namespace = namespace.raw(),
-                "no key-source factory is attached to this resolver; the namespace store \
-                 refuses every entity write and every space provisioning",
-            );
+        if let Some(keys) = keys {
+            db.set_entity_keys(keys.entity);
+            db.set_space_keys(keys.space);
         }
         Ok(OpenNamespaceStore {
             store: Arc::new(db),

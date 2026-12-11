@@ -141,6 +141,13 @@ pub enum OpError {
     #[error("storage for this namespace is temporarily unavailable; retry")]
     NamespaceStorageUnavailable { detail: String },
 
+    /// The namespace's key custody log requires an operator re-anchor.
+    /// The storage address is public. Diagnostic detail stays in server logs.
+    #[error(
+        "namespace {namespace}: its key custody log is lost; every operation in it is refused until an operator re-anchors it with POST /v1/admin/namespaces/{namespace}/custody/re-anchor; retrying will not help"
+    )]
+    NamespaceCustodyLost { namespace: String, detail: String },
+
     #[error("{0}")]
     RecallInterrupted(#[source] QueryInterrupted),
 
@@ -476,6 +483,7 @@ impl OpError {
             Self::Conflict(_) => ErrorCode::Conflict,
             Self::LlmCredentialMissing { .. } => ErrorCode::LlmCredentialMissing,
             Self::ShardStorageFaulted { .. } => ErrorCode::ShardStorageFaulted,
+            Self::NamespaceCustodyLost { .. } => ErrorCode::PermanentFault,
             // One namespace's store, not the shard's log: retryable, so it
             // takes the `Internal` category rather than the terminal
             // operator-intervention code above.
@@ -560,6 +568,7 @@ impl OpError {
             Self::ShardStorageFaulted { detail } | Self::NamespaceStorageUnavailable { detail } => {
                 Some(detail.clone())
             }
+            Self::NamespaceCustodyLost { detail, .. } => Some(detail.clone()),
             Self::RecallRecords(source) => Some(source.to_string()),
             Self::SpaceWriteBackpressure {
                 cause,
@@ -1345,6 +1354,9 @@ impl From<brain_metadata::MetadataDbError> for OpError {
         match error {
             admission @ brain_metadata::MetadataDbError::Admission(_) => {
                 Self::from(ExecError::from(admission))
+            }
+            brain_metadata::MetadataDbError::KeyCustodyLost { namespace, detail } => {
+                Self::NamespaceCustodyLost { namespace, detail }
             }
             other => Self::NamespaceStorageUnavailable {
                 detail: other.to_string(),

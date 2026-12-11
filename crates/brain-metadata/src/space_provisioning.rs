@@ -263,7 +263,7 @@ impl<'a, R: WriteOnceReplica> SpacePublicationContinuation<'a, R> {
         .map_err(|_| SpacePublicationError::StalePlacement)?;
         let evidence = match current.state() {
             PlacementState::Reserved => {
-                return Err(SpacePublicationError::InitializationNotAttested)
+                return Err(SpacePublicationError::InitializationNotAttested);
             }
             PlacementState::Initializing(evidence) | PlacementState::Prepared(evidence) => evidence,
             PlacementState::Active(_) | PlacementState::Retiring { .. } => {

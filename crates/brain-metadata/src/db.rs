@@ -486,6 +486,11 @@ pub enum MetadataDbError {
     #[error("namespace storage address: {0}")]
     NamespaceAddress(#[from] brain_storage::NamespaceCatalogError),
 
+    /// The namespace's keystore exists and one of its destruction-log replicas
+    /// is gone. The store stays closed until an operator re-anchors the replica.
+    #[error("namespace {namespace}: key custody is lost: {detail}")]
+    KeyCustodyLost { namespace: String, detail: String },
+
     /// Reclaiming the store's free pages failed. The store is unchanged.
     #[error("redb compaction error: {0}")]
     Compaction(#[from] redb::CompactionError),
