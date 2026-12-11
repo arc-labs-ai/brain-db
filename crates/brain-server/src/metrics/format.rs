@@ -1992,7 +1992,18 @@ async fn emit_shard_telemetry(
     request_metrics: &RequestMetrics,
 ) {
     use brain_protocol::receipt::Stage;
-    use brain_telemetry::RecorderSnapshot;
+    use brain_telemetry::{RecorderSnapshot, ResourceMetrics, ResourceShard, Structure, Work};
+
+    ResourceMetrics::write_headers(out).expect("writing to a String succeeds");
+    if let Some(shard) = shards.first() {
+        ResourceMetrics::write_memory(
+            out,
+            ResourceShard::Global,
+            Structure::Caches,
+            shard.cue_cache().resident_row_bytes(),
+        )
+        .expect("writing to a String succeeds");
+    }
 
     emit_header(
         out,
@@ -2099,6 +2110,39 @@ async fn emit_shard_telemetry(
                 ] {
                     let _result = writeln!(out, "brain_storage_io_bytes_total{{shard=\"{shard_id}\",store=\"metadata\",direction=\"{direction}\"}} {bytes}");
                 }
+                let resource_shard = ResourceShard::Shard(usize::from(shard_id));
+                ResourceMetrics::write_busy(
+                    out,
+                    resource_shard,
+                    Work::Foreground,
+                    snapshot.resources.foreground,
+                )
+                .expect("writing to a String succeeds");
+                if let Some(worker) = snapshot.resources.worker {
+                    ResourceMetrics::write_busy(out, resource_shard, Work::Worker, worker)
+                        .expect("writing to a String succeeds");
+                }
+                ResourceMetrics::write_memory(
+                    out,
+                    resource_shard,
+                    Structure::Reserved,
+                    snapshot.resources.reserved,
+                )
+                .expect("writing to a String succeeds");
+                ResourceMetrics::write_memory(
+                    out,
+                    resource_shard,
+                    Structure::Receipts,
+                    snapshot.resources.pending_receipts,
+                )
+                .expect("writing to a String succeeds");
+                ResourceMetrics::write_memory(
+                    out,
+                    resource_shard,
+                    Structure::WalBuffers,
+                    snapshot.resources.wal_buffers,
+                )
+                .expect("writing to a String succeeds");
                 snapshot.recording
             }
             Ok(Err(error)) => {

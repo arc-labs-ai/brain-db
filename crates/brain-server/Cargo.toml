@@ -15,7 +15,7 @@ path = "src/main.rs"
 [features]
 rerank = ["dep:brain-rerank", "brain-ops/rerank"]
 default = ["telemetry"]
-telemetry = ["brain-telemetry/telemetry", "dep:reqwest"]
+telemetry = ["brain-telemetry/telemetry", "brain-storage/telemetry", "dep:reqwest"]
 # Feature-gated LLM summarizers. Both pull `reqwest` (with rustls-tls,
 # reusing the connection layer's vendored stack). Default off: the
 # substrate works without consolidation.

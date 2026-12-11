@@ -21,6 +21,8 @@
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(feature = "telemetry")]
+use std::{cell::Cell, rc::Rc};
 
 use glommio::io::{BufferedFile, OpenOptions};
 
@@ -163,12 +165,54 @@ pub struct WalSegment {
     shard_uuid: [u8; 16],
     /// Records appended but not yet flushed to the file.
     write_buf: Vec<u8>,
+    #[cfg(feature = "telemetry")]
+    buffer_meter: Option<SegmentBufferMeter>,
     /// Bytes already written to the file *excluding the 4 KB header*.
     /// `size_bytes() = WAL_SEGMENT_HEADER_LEN + bytes_on_disk + write_buf.len()`.
     bytes_on_disk: usize,
 }
 
+#[cfg(feature = "telemetry")]
+#[derive(Clone, Default)]
+pub struct WalBufferFootprint(Rc<Cell<usize>>);
+
+#[cfg(feature = "telemetry")]
+impl WalBufferFootprint {
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.0.get() as u64
+    }
+}
+
+#[cfg(feature = "telemetry")]
+struct SegmentBufferMeter {
+    footprint: WalBufferFootprint,
+}
+
+#[cfg(feature = "telemetry")]
+impl SegmentBufferMeter {
+    fn set(&self, bytes: usize) {
+        self.footprint.0.set(bytes);
+    }
+}
+
+#[cfg(feature = "telemetry")]
+impl Drop for SegmentBufferMeter {
+    fn drop(&mut self) {
+        self.set(0);
+    }
+}
+
 impl WalSegment {
+    #[cfg(feature = "telemetry")]
+    pub fn with_buffer_meter(mut self, footprint: WalBufferFootprint) -> Self {
+        self.buffer_meter = None;
+        let meter = SegmentBufferMeter { footprint };
+        meter.set(self.write_buf.len());
+        self.buffer_meter = Some(meter);
+        self
+    }
+
     /// Create a new segment file at `path` with a fresh 4 KB header.
     ///
     /// Refuses to clobber if the file exists (returns `io::ErrorKind::AlreadyExists`).
@@ -237,6 +281,8 @@ impl WalSegment {
             starting_lsn,
             shard_uuid,
             write_buf: Vec::new(),
+            #[cfg(feature = "telemetry")]
+            buffer_meter: None,
             bytes_on_disk: 0,
         })
     }
@@ -280,6 +326,10 @@ impl WalSegment {
     pub fn append_record(&mut self, record: &WalRecord) -> Result<usize, WalSegmentError> {
         let before = self.write_buf.len();
         record.encode_into(&mut self.write_buf);
+        #[cfg(feature = "telemetry")]
+        if let Some(meter) = &self.buffer_meter {
+            meter.set(self.write_buf.len());
+        }
         Ok(self.write_buf.len() - before)
     }
 
@@ -292,6 +342,10 @@ impl WalSegment {
         }
         let offset = (WAL_SEGMENT_HEADER_LEN + self.bytes_on_disk) as u64;
         let buf = std::mem::take(&mut self.write_buf);
+        #[cfg(feature = "telemetry")]
+        if let Some(meter) = &self.buffer_meter {
+            meter.set(0);
+        }
         let wanted = buf.len();
         let got = self.file.write_at(buf, offset).await?;
         if got != wanted {
@@ -325,6 +379,10 @@ impl WalSegment {
 
         let offset = (WAL_SEGMENT_HEADER_LEN + self.bytes_on_disk) as u64;
         let buf = std::mem::take(&mut self.write_buf);
+        #[cfg(feature = "telemetry")]
+        if let Some(meter) = &self.buffer_meter {
+            meter.set(0);
+        }
         let wanted = buf.len();
         let got = self.file.write_at(buf, offset).await?;
         if got != wanted {
@@ -389,6 +447,8 @@ impl WalSegment {
             starting_lsn,
             shard_uuid,
             write_buf: Vec::new(),
+            #[cfg(feature = "telemetry")]
+            buffer_meter: None,
             bytes_on_disk,
         })
     }

@@ -752,6 +752,12 @@ impl CueCache {
         stats
     }
 
+    /// Bytes in resident cue keys and rows, shared by the process.
+    #[must_use]
+    pub fn resident_row_bytes(&self) -> u64 {
+        self.stats().entries() * std::mem::size_of::<(CueKey, CueRow)>() as u64
+    }
+
     /// Scoped providers held now, every stripe together; zero when disabled.
     #[must_use]
     pub fn scoped_providers(&self) -> usize {
