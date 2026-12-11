@@ -170,9 +170,16 @@ enum Cause {
 impl Cause {
     fn as_str(&self) -> &'static str {
         match self {
-            Self::Lost(_detail) => "custody_lost",
+            Self::Lost(_) => "custody_lost",
             Self::HoldOnly => "hold_pending",
-            Self::HoldUnreadable(_reason) => "hold_unreadable",
+            Self::HoldUnreadable(_) => "hold_unreadable",
+        }
+    }
+
+    fn reason(&self) -> &str {
+        match self {
+            Self::Lost(detail) | Self::HoldUnreadable(detail) => detail,
+            Self::HoldOnly => "",
         }
     }
 }
@@ -197,12 +204,9 @@ pub struct Quarantine {
 }
 
 impl Quarantine {
-    pub fn assess(
-        catalog: &NamespaceCatalog,
-        custody: Option<&KeystoreKeySources>,
-    ) -> Result<Self, QuarantineError> {
+    pub fn assess(catalog: &NamespaceCatalog, custody: Option<&KeystoreKeySources>) -> Self {
         let Some(custody) = custody else {
-            return Ok(Self::empty());
+            return Self::empty();
         };
         let mut entries = BTreeMap::new();
         for (&id, entry) in catalog.snapshot().iter() {
@@ -223,10 +227,7 @@ impl Quarantine {
                     (lost.or(Some(Cause::HoldOnly)), records.len() as u64)
                 }
                 Ok(_) => (lost, 0),
-                Err(QuarantineError::Unreadable { reason, .. }) => {
-                    (Some(Cause::HoldUnreadable(reason)), 0)
-                }
-                Err(error) => return Err(error),
+                Err(error) => (Some(Cause::HoldUnreadable(error.to_string())), 0),
             };
             if let Some(cause) = cause {
                 entries.insert(
@@ -240,11 +241,11 @@ impl Quarantine {
                 );
             }
         }
-        Ok(Self {
+        Self {
             any: AtomicBool::new(!entries.is_empty()),
             entries: RwLock::new(entries),
             pending: Mutex::new(BTreeMap::new()),
-        })
+        }
     }
 
     pub fn empty() -> Self {
@@ -375,7 +376,14 @@ impl Quarantine {
                 .entries
                 .read()
                 .values()
-                .map(|entry| (entry.address, entry.held, entry.cause.as_str()))
+                .map(|entry| {
+                    (
+                        entry.address,
+                        entry.held,
+                        entry.cause.as_str(),
+                        entry.cause.reason().to_owned(),
+                    )
+                })
                 .collect(),
         }
     }
@@ -461,13 +469,13 @@ impl StoreGate for Quarantine {
 }
 
 pub struct QuarantineReport {
-    namespaces: Vec<(NamespaceUuid, u64, &'static str)>,
+    namespaces: Vec<(NamespaceUuid, u64, &'static str, String)>,
 }
 
 impl QuarantineReport {
     pub fn log(&self) {
-        for &(address, held_records, cause) in &self.namespaces {
-            warn!(target: "brain_server::shard", namespace = %address, held_records, cause, "namespace quarantined: key custody is lost; its operations are refused and its WAL records are held until an operator re-anchor");
+        for (address, held_records, cause, reason) in &self.namespaces {
+            warn!(target: "brain_server::shard", namespace = %address, held_records, cause, reason = %reason, "namespace quarantined: key custody is lost; its operations are refused and its WAL records are held until an operator re-anchor");
         }
     }
 }

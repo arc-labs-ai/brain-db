@@ -97,6 +97,7 @@ pub use space_operations::{
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -2767,7 +2768,15 @@ impl ShardSpans {
     }
 }
 
+struct QuarantineLift {
+    quarantine: Arc<quarantine::Quarantine>,
+    custody: Option<Arc<keys::KeystoreKeySources>>,
+    shard_uuid: [u8; 16],
+    resident: NonZeroUsize,
+}
+
 struct Shard {
+    quarantine_lift: QuarantineLift,
     #[cfg(feature = "telemetry")]
     runtime_memory: ShardRuntimeMemory,
     recorder: Rc<RefCell<brain_telemetry::Recorder>>,
@@ -4728,14 +4737,14 @@ fn spawn_shard_with_bounds(
     // store it opens refuses every entity write and every space provisioning.
     // That is the state to be in, named at boot rather than discovered on a
     // first write.
-    let stores = {
+    let (stores, quarantine) = {
         let resolver = activate_namespace_stores(
             shard_id,
             &dir,
             metadata.clone(),
             runtime_memory.namespace_store_partition(bounds),
         )?;
-        match cfg.key_sources.clone() {
+        let resolver = match cfg.key_sources.clone() {
             Some(sources) => resolver.with_key_sources(sources),
             None => {
                 tracing::error!(
@@ -4746,7 +4755,15 @@ fn spawn_shard_with_bounds(
                 );
                 resolver
             }
-        }
+        };
+        let quarantine = Arc::new(quarantine::Quarantine::assess(
+            resolver.catalog(),
+            cfg.generation_custody.as_deref(),
+        ));
+        let stores = resolver.with_gate(
+            Arc::clone(&quarantine) as Arc<dyn brain_planner::executor::context::StoreGate>
+        );
+        (stores, quarantine)
     };
 
     // The LLM extractor cache (`llm_cache.redb`) is opened exactly
@@ -4759,21 +4776,22 @@ fn spawn_shard_with_bounds(
     // `ensure_dirs` above already created wal_dir; this assertion documents
     // the precondition for the segment scan below.
     debug_assert!(wal_dir.is_dir(), "ensure_dirs must have created wal/");
+    let resident = NonZeroUsize::new(
+        brain_core::bounds::space_registry_bounds(
+            brain_core::bounds::active(),
+            requests_in_flight_for(&cfg),
+        )
+        .max_resident(),
+    )
+    .unwrap_or(NonZeroUsize::MIN);
     let (report, allocator, reconciled_wal) = space_recovery::ReconciledSpaceWal::reconcile(
         &mut arena,
         paths.clone(),
         shard_uuid,
         &stores,
         cfg.generation_custody.clone(),
-        &Arc::new(quarantine::Quarantine::empty()),
-        std::num::NonZeroUsize::new(
-            brain_core::bounds::space_registry_bounds(
-                brain_core::bounds::active(),
-                requests_in_flight_for(&cfg),
-            )
-            .max_resident(),
-        )
-        .unwrap_or(std::num::NonZeroUsize::MIN),
+        &quarantine,
+        resident,
     )?;
     let segments_present = report.is_some();
     let next_lsn_after_recovery = report.as_ref().map_or(1, |report| report.next_lsn);
@@ -4787,6 +4805,7 @@ fn spawn_shard_with_bounds(
             records_replayed = report.records_replayed,
             records_skipped = report.records_skipped,
             records_discarded = report.records_discarded,
+            records_held = report.records_held,
             next_lsn = report.next_lsn,
             tail_segment_seq = report.tail.map(|tail| tail.segment_seq),
             tail_offset = report.tail.map(|tail| tail.offset),
@@ -4795,6 +4814,38 @@ fn spawn_shard_with_bounds(
     }
     summary.record_wal(report.as_ref(), next_lsn_after_recovery);
     summary.record_arena(&arena, &allocator);
+
+    if let Some(custody) = cfg.generation_custody.clone() {
+        for (id, address) in quarantine.intact_holds() {
+            let Ok(ticket) = quarantine.begin_lift(id) else {
+                continue;
+            };
+            let replayed = space_recovery::replay_held_namespace(
+                &stores,
+                Arc::clone(&custody),
+                &paths,
+                shard_uuid,
+                id,
+                address,
+                resident,
+            )
+            .and_then(|count| {
+                let namespace = stores
+                    .catalog()
+                    .lookup(id)
+                    .ok_or_else(|| ShardError::QuarantinedNamespaceMissing(address.to_string()))?;
+                quarantine::HeldRecords::remove(&namespace)?;
+                Ok(count)
+            });
+            match replayed {
+                Ok(count) => {
+                    quarantine.finish_lift(ticket, count);
+                }
+                Err(error) => quarantine.abort_lift(ticket, &error.to_string()),
+            }
+        }
+    }
+    quarantine.report().log();
 
     // ---- 4b. Lexical registry + recovery (must succeed at spawn) ---------
     //
@@ -5027,6 +5078,12 @@ fn spawn_shard_with_bounds(
     // Registry + shard dir, captured for the shard's hot per-namespace
     // rebuild (`do_rebuild_tantivy`).
     let lexical_indexes_for_shard = lexical_indexes.clone();
+    let quarantine_lift = QuarantineLift {
+        quarantine: Arc::clone(&quarantine),
+        custody: cfg.generation_custody.clone(),
+        shard_uuid,
+        resident,
+    };
     let shard_root_for_closure = dir.clone();
     let stores_for_closure = stores.clone();
     let generation_custody = cfg.generation_custody.clone();
@@ -6257,6 +6314,7 @@ fn spawn_shard_with_bounds(
             debug!(worker_names = %scheduler.roster().join(","), "per-shard scheduler online");
             summary.record_runtime(hnsw_shared.len(), scheduler.len());
             let shard = Shard {
+                quarantine_lift,
                 #[cfg(feature = "telemetry")]
                 runtime_memory,
                 #[cfg(feature = "telemetry")]
