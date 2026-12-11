@@ -2797,6 +2797,42 @@ struct QuarantineLift {
     resident: NonZeroUsize,
 }
 
+/// Crash-test pause point inside a quarantine lift: a request file in the namespace
+/// root holds the lift after its memory-index publish and before the quarantine
+/// lifts, until a resume file appears.
+#[cfg(feature = "wal-crash-test-hooks")]
+pub mod lift_pause {
+    use std::time::Duration;
+
+    pub const REQUEST: &str = "lift-pause-request";
+    pub const PAUSED: &str = "lift-paused";
+    pub const RESUME: &str = "lift-resume";
+
+    pub async fn pause_if_requested(root: &std::path::Path) {
+        let request = root.join(REQUEST);
+        match std::fs::metadata(&request) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => panic!("read quarantine lift pause request: {error}"),
+        }
+        std::fs::remove_file(&request).expect("consume quarantine lift pause request");
+        std::fs::write(root.join(PAUSED), b"").expect("record quarantine lift pause");
+
+        let resume = root.join(RESUME);
+        for _ in 0..3000 {
+            if resume.try_exists().expect("read quarantine lift resume") {
+                std::fs::remove_file(&resume).expect("consume quarantine lift resume");
+                return;
+            }
+            glommio::timer::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "quarantine lift pause at {} was never resumed",
+            root.display()
+        );
+    }
+}
+
 struct QuarantineLiftJob {
     lift: QuarantineLift,
     stores: NamespaceStores,
@@ -2844,6 +2880,8 @@ impl QuarantineLiftJob {
             }
         };
         let namespace = brain_storage::NamespacePaths::at(catalog.shard_root(), address);
+        #[cfg(feature = "wal-crash-test-hooks")]
+        let pause_root = namespace.root().to_path_buf();
         let stores = self.stores.admitting(id);
         let source: Arc<dyn RebuildSource<{ VECTOR_DIM }>> =
             Arc::new(RedbRebuildSource::<{ VECTOR_DIM }>::new(
@@ -2917,6 +2955,8 @@ impl QuarantineLiftJob {
         .await;
         match result {
             Ok(Some((count, published_epoch))) => {
+                #[cfg(feature = "wal-crash-test-hooks")]
+                lift_pause::pause_if_requested(&pause_root).await;
                 let outcome = quarantine.finish_lift(ticket, count);
                 // Rebuilds that scan during a lift may omit the namespace. Re-seed
                 // unless the lift's publication still covers it.
