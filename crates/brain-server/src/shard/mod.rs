@@ -103,9 +103,6 @@ use std::sync::Arc;
 use brain_core::{BackfillId, BackfillProgress, BackfillRequest, MemoryId, ShardId, SlotVersion};
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::entity_hnsw::{EntityHnswIndex, EntityHnswParams};
-use brain_index::hype_hnsw::HypeHnswIndex;
-use brain_index::statement_hnsw::{StatementHnswIndex, StatementHnswParams};
-use brain_index::statement_question_hnsw::StatementQuestionHnswIndex;
 use brain_index::{HnswError, HnswIndex, IndexParams, PendingCapacity, SharedHnsw};
 use brain_metadata::tables::shard_model::{
     decide_bind, persist_binding, read_binding, BoundModel, NO_MODEL, SHARD_MODEL_TABLE,
@@ -136,12 +133,12 @@ use brain_workers::wal_retention::WalRetentionSource;
 use brain_workers::workers::frame_reclaim::FrameReclaimKnobs;
 use brain_workers::{rebuild_memory_index, RebuildOutcome, RebuildSource};
 use brain_workers::{
-    AccessBoostWorker, AutoEdgeKnobs, AutoEdgeWorker, CacheEvictionWorker, ConsolidationWorker,
-    CounterReconcileWorker, DecayWorker, DisabledCacheEvictionSource, DisabledSummarizer,
-    EdgeScrubWorker, ExtractorKnobs, ExtractorWorker, GlommioClassifierOffload,
-    HnswMaintenanceWorker, IdempotencyCleanupWorker, LiveWorkerIntervalPublisher, LlmCacheSweeper,
-    MetricsSnapshot, SlotReclamationWorker, SnapshotWorker, SpaceGraphWarmWorker, SpaceLinkWorker,
-    Summarizer, WalRetentionWorker, Worker, WorkerConfig, WorkerKind, WorkerScheduler,
+    AccessBoostWorker, AutoEdgeKnobs, AutoEdgeWorker, CacheEvictionWorker, CounterReconcileWorker,
+    DecayWorker, DisabledCacheEvictionSource, EdgeScrubWorker, ExtractorKnobs, ExtractorWorker,
+    GlommioClassifierOffload, HnswMaintenanceWorker, IdempotencyCleanupWorker,
+    LiveWorkerIntervalPublisher, LlmCacheSweeper, MetricsSnapshot, SlotReclamationWorker,
+    SnapshotWorker, SpaceGraphWarmWorker, SpaceLinkWorker, WalRetentionWorker, Worker,
+    WorkerConfig, WorkerKind, WorkerScheduler,
 };
 
 use self::adapters::{
@@ -651,12 +648,9 @@ pub struct ShardSpawnConfig {
     pending_capacity: PendingCapacity,
     /// Startup maintenance cadences from `[workers]`, resolved against the
     /// built-in table and paired with the kind each one governs.
-    maintenance_worker_configs: [(WorkerKind, WorkerConfig); 11],
+    maintenance_worker_configs: [(WorkerKind, WorkerConfig); 10],
     /// Process-wide updates to supported maintenance cadences.
     live_worker_intervals: Option<LiveWorkerIntervalPublisher>,
-    /// Defaults to [`DisabledSummarizer`], which makes consolidation a no-op.
-    /// [`Self::from_config`] takes the process-wide summarizer from [`ShardDeps`].
-    summarizer: Arc<dyn Summarizer>,
     /// Per-shard auto-edge worker knobs. Defaults registered
     /// every shard with a 100 ms tick, top_k=5, threshold=0.85,
     /// channel cap 1024. Set `enabled=false` to skip registration
@@ -688,7 +682,7 @@ pub struct ShardSpawnConfig {
     /// LLM extractor response-cache TTL sweep cadence.
     llm_cache_sweep: LlmCacheSweepSpawnConfig,
     classifier: ShardClassifier,
-    /// Extractor pipeline tuning (resolver / HyPE).
+    /// Extractor pipeline tuning for entity resolution.
     extractor_tuning: ExtractorTuningSpawnConfig,
     /// Index-pipeline tuning (tantivy commit cadence).
     index: IndexSpawnConfig,
@@ -1048,20 +1042,17 @@ impl ShardClassifier {
     }
 }
 
-/// Knobs for entity resolution and HyPE generation.
+/// Knobs for entity resolution.
 #[derive(Clone, Debug)]
 pub struct ExtractorTuningSpawnConfig {
     /// Tier-3 entity-resolution cosine floor.
     pub resolver_embed_threshold: f32,
-    /// Hypothetical questions generated per memory at write time.
-    pub hype_num_questions: usize,
 }
 
 impl Default for ExtractorTuningSpawnConfig {
     fn default() -> Self {
         Self {
             resolver_embed_threshold: brain_extractors::resolver::EMBED_RESOLVE_THRESHOLD,
-            hype_num_questions: 6,
         }
     }
 }
@@ -1087,7 +1078,6 @@ impl Default for IndexSpawnConfig {
 pub struct ShardDeps {
     dispatcher: Arc<dyn Dispatcher>,
     cue_cache: Arc<brain_embed::CueCache>,
-    summarizer: Arc<dyn Summarizer>,
     embedding_identity: Option<brain_llm::embedding::VectorSpaceIdentity>,
     credentials: Option<Arc<credential_resolver::ShardCredentials>>,
     key_sources: Option<Arc<dyn brain_planner::executor::context::NamespaceKeySources>>,
@@ -1100,7 +1090,6 @@ impl ShardDeps {
     pub fn new(
         dispatcher: Arc<dyn Dispatcher>,
         cue_cache: Arc<brain_embed::CueCache>,
-        summarizer: Arc<dyn Summarizer>,
         embedding_identity: Option<brain_llm::embedding::VectorSpaceIdentity>,
         credentials: Option<Arc<credential_resolver::ShardCredentials>>,
         key_sources: Option<Arc<dyn brain_planner::executor::context::NamespaceKeySources>>,
@@ -1109,7 +1098,6 @@ impl ShardDeps {
         Self {
             dispatcher,
             cue_cache,
-            summarizer,
             embedding_identity,
             credentials,
             key_sources,
@@ -1186,7 +1174,6 @@ impl ShardSpawnConfig {
             maintenance_worker_configs: crate::config::WorkersConfig::default()
                 .maintenance_worker_configs(),
             live_worker_intervals: None,
-            summarizer: Arc::new(DisabledSummarizer),
             auto_edge: AutoEdgeSpawnConfig::default(),
             extractor: ExtractorSpawnConfig::default(),
             temporal_edge: TemporalEdgeSpawnConfig::default(),
@@ -1265,7 +1252,6 @@ impl ShardSpawnConfig {
             pending_capacity,
             maintenance_worker_configs: cfg.workers.maintenance_worker_configs(),
             live_worker_intervals: None,
-            summarizer: deps.summarizer,
             auto_edge: AutoEdgeSpawnConfig {
                 enabled: cfg.workers.auto_edge.enabled,
                 interval_ms: cfg.workers.auto_edge.interval_ms,
@@ -1367,7 +1353,6 @@ impl ShardSpawnConfig {
             classifier: deps.classifier,
             extractor_tuning: ExtractorTuningSpawnConfig {
                 resolver_embed_threshold: cfg.extractors.resolver.embed_threshold,
-                hype_num_questions: cfg.extractors.hype.num_questions,
             },
             index: IndexSpawnConfig {
                 tantivy_commit_n: cfg.index.tantivy_commit_n,
@@ -1630,7 +1615,7 @@ pub enum ShardError {
         source: crate::shard::tantivy_recovery::RecoveryError,
     },
 
-    /// Operator left `rerank.enabled = true` (the default) but the
+    /// The operator enabled rerank but the
     /// cross-encoder model failed to load. We refuse to spawn rather
     /// than silently degrade — an opt-in rerank request against a
     /// silently-degraded shard would produce wrong results.
@@ -1724,9 +1709,6 @@ pub struct ShardHandle {
     /// not running. `None` only on a test-constructed handle, which has no
     /// worker behind it.
     llm_cache_sweep_metrics: Option<Arc<brain_ops::LlmCacheSweepMetrics>>,
-    /// StatementEmbedWorker metrics. Always wired — the worker is
-    /// unconditional. `/metrics` exposition reads this directly.
-    statement_embed_metrics: Arc<brain_ops::StatementEmbedMetrics>,
     /// ConfidenceSweepWorker metrics. Wired on every spawned shard. The worker
     /// is registered unless `[workers.confidence_sweep] enabled = false`, so a
     /// family standing at zero is a sweep that found no drift or an operator
@@ -1780,7 +1762,6 @@ impl ShardHandle {
             temporal_edge_metrics: None,
             causal_edge_metrics: None,
             llm_cache_sweep_metrics: None,
-            statement_embed_metrics: Arc::new(brain_ops::StatementEmbedMetrics::new()),
             confidence_sweep_metrics: Arc::new(brain_ops::ConfidenceSweepMetrics::new()),
             retriever_metrics: Arc::new(brain_ops::RetrieverMetrics::new()),
             query_metrics: Arc::new(brain_ops::QueryMetrics::new()),
@@ -1876,14 +1857,6 @@ impl ShardHandle {
     #[must_use]
     pub fn cue_cache(&self) -> &brain_embed::CueCache {
         &self.cue_cache
-    }
-
-    /// Read-only handle to the StatementEmbedWorker's metric state.
-    /// Always wired — the worker is unconditional. `/metrics`
-    /// exposition reads this directly.
-    #[must_use]
-    pub fn statement_embed_metrics(&self) -> Arc<brain_ops::StatementEmbedMetrics> {
-        self.statement_embed_metrics.clone()
     }
 
     /// Read-only handle to the ConfidenceSweepWorker's metric state. Wired on
@@ -2644,11 +2617,6 @@ struct Shard {
     /// hold, so an on-demand `RebuildIndex { EntityHnsw }` reinserts in
     /// place and is immediately visible on the resolve path.
     entity_hnsw: Arc<parking_lot::RwLock<EntityHnswIndex>>,
-    /// HyPE question pool. Same `Arc` the semantic retriever probes.
-    hype_hnsw: Arc<parking_lot::RwLock<HypeHnswIndex>>,
-    /// Per-statement question-bridge pool. Same `Arc` the retriever
-    /// probes on slot / temporal reads.
-    statement_question_hnsw: Arc<parking_lot::RwLock<StatementQuestionHnswIndex>>,
     /// The per-shard event-fanout task. Held (not detached) so the
     /// drain path can cancel it: it captures its own broadcast
     /// `EventBus` sender clone, so its `recv()` never observes
@@ -3178,27 +3146,6 @@ impl Shard {
                     elapsed_ms: start.elapsed().as_millis() as u64,
                 })
             }
-            T::HypeHnsw => {
-                let start = std::time::Instant::now();
-                let stores = self.tenant_stores()?;
-                let entries = rebuild::rebuild_hype_hnsw(&self.hype_hnsw, &stores)?;
-                Ok(RebuildReport {
-                    entries,
-                    elapsed_ms: start.elapsed().as_millis() as u64,
-                })
-            }
-            T::StatementQuestionHnsw => {
-                let start = std::time::Instant::now();
-                let stores = self.tenant_stores()?;
-                let entries = rebuild::rebuild_statement_question_hnsw(
-                    &self.statement_question_hnsw,
-                    &stores,
-                )?;
-                Ok(RebuildReport {
-                    entries,
-                    elapsed_ms: start.elapsed().as_millis() as u64,
-                })
-            }
             T::All => {
                 let start = std::time::Instant::now();
                 let mut entries = 0usize;
@@ -3208,11 +3155,6 @@ impl Shard {
                 entries += self.do_rebuild_memory().await?.entries;
                 let stores = self.tenant_stores()?;
                 entries += rebuild::rebuild_entity_hnsw(&self.entity_hnsw, &stores, embedder)?;
-                entries += rebuild::rebuild_hype_hnsw(&self.hype_hnsw, &stores)?;
-                entries += rebuild::rebuild_statement_question_hnsw(
-                    &self.statement_question_hnsw,
-                    &stores,
-                )?;
                 Ok(RebuildReport {
                     entries,
                     elapsed_ms: start.elapsed().as_millis() as u64,
@@ -3482,28 +3424,24 @@ async fn await_ack(ack_rx: &flume::Receiver<()>, label: &str, phase: &str) -> Re
     }
 }
 
-/// Register the twelve maintenance workers against `scheduler`,
+/// Register the eleven maintenance workers against `scheduler`,
 /// plugging in real adapters for `RebuildSource`, `WalRetentionSource`
 /// and `SnapshotSource`. `CacheEvictionSource` is always the disabled
-/// one. Eleven of the twelve take their cadence from `[workers]`;
+/// one. Ten of the eleven take their cadence from `[workers]`;
 /// `access_boost` has no cadence key and keeps its built-in tick.
 ///
 /// The shard's other workers — backfill, the extractor, statement
 /// embedding, the edge workers and the reclaim / sweep family — are
 /// registered at the spawn site, each on its own section's gate.
-/// `Summarizer` is injected by the caller: `ResolvedSummarizer` or
-/// `OllamaSummarizer` when `[summarizer] backend` names one,
-/// `DisabledSummarizer` otherwise.
 #[allow(clippy::too_many_arguments)]
 fn register_phase8_workers(
     scheduler: &mut WorkerScheduler,
     ops: Rc<OpsContext>,
-    maintenance_worker_configs: &[(WorkerKind, WorkerConfig); 11],
+    maintenance_worker_configs: &[(WorkerKind, WorkerConfig); 10],
     rebuild_source: Arc<dyn RebuildSource<{ VECTOR_DIM }>>,
     wal_retention_source: Arc<dyn WalRetentionSource>,
     snapshot_source: Rc<dyn SnapshotSource>,
     cache_eviction_source: Arc<dyn CacheEvictionSource>,
-    summarizer: Arc<dyn Summarizer>,
 ) -> Result<(), brain_workers::WorkerError> {
     // Register a worker on the cadence `[workers]` declares for the kind the
     // worker itself reports. Reading the kind off the instance is what keeps a
@@ -3527,7 +3465,6 @@ fn register_phase8_workers(
 
     register_tuned!(AccessBoostWorker::new());
     register_tuned!(DecayWorker::new());
-    register_tuned!(ConsolidationWorker::new(summarizer));
     let hnsw_worker =
         HnswMaintenanceWorker::new(rebuild_source).with_pending_count(&ops.executor.index);
     register_tuned!(hnsw_worker);
@@ -4176,9 +4113,6 @@ struct ShardBootSummary {
     arena_used: u64,
     memory_hnsw: usize,
     entity_hnsw: usize,
-    hype_hnsw: usize,
-    statement_hnsw: usize,
-    question_bridge: usize,
     lexical_indexes: usize,
     lexical_initialised: usize,
     lexical_rebuilt: usize,
@@ -4192,8 +4126,6 @@ struct ShardBootSummary {
 
 enum BootIndex {
     Entity,
-    Hype,
-    QuestionBridge,
 }
 
 impl ShardBootSummary {
@@ -4221,9 +4153,8 @@ impl ShardBootSummary {
         self.lexical_rebuilt = recovery.rebuilt_count();
     }
 
-    fn record_runtime(&mut self, memory_hnsw: usize, statement_hnsw: usize, workers: usize) {
+    fn record_runtime(&mut self, memory_hnsw: usize, workers: usize) {
         self.memory_hnsw = memory_hnsw;
-        self.statement_hnsw = statement_hnsw;
         self.workers = workers;
     }
 
@@ -4234,8 +4165,6 @@ impl ShardBootSummary {
     fn record_index(&mut self, index: BootIndex, result: Result<usize, String>) {
         let (name, count) = match index {
             BootIndex::Entity => ("entity HNSW", &mut self.entity_hnsw),
-            BootIndex::Hype => ("HyPE HNSW", &mut self.hype_hnsw),
-            BootIndex::QuestionBridge => ("statement question-bridge", &mut self.question_bridge),
         };
         match result {
             Ok(indexed) => *count = indexed,
@@ -4259,9 +4188,6 @@ impl ShardBootSummary {
             arena_used = self.arena_used,
             memory_hnsw = self.memory_hnsw,
             entity_hnsw = self.entity_hnsw,
-            hype_hnsw = self.hype_hnsw,
-            statement_hnsw = self.statement_hnsw,
-            question_bridge = self.question_bridge,
             lexical_indexes = self.lexical_indexes,
             lexical_initialised = self.lexical_initialised,
             lexical_rebuilt = self.lexical_rebuilt,
@@ -4415,7 +4341,7 @@ fn spawn_shard_with_bounds(
     // `ensure_dirs` mkdir-p's the shard root, `wal/`, and
     // the opaque-body tantivy directories. It's idempotent over
     // existing substrate shards (no-op when present) and bootstraps fresh
-    // ones. typed-graph *files* (entity.hnsw, statement.hnsw,
+    // ones. Typed-graph files (entity snapshots,
     // llm_cache.redb) are created lazily by their owning modules.
     let dir = cfg.data_dir.join(shard_id.to_string());
     brain_storage::ensure_dirs(&dir).map_err(|e| ShardError::dir_create(dir.clone(), e))?;
@@ -4650,7 +4576,6 @@ fn spawn_shard_with_bounds(
     );
     let dispatch_permits = permit_rx.clone();
     let wal_config = cfg.wal_config;
-    let summarizer = cfg.summarizer;
     let total_shards_for_ops = cfg.total_shards;
     let auto_edge_spawn_cfg_for_closure = cfg.auto_edge.clone();
     let extractor_spawn_cfg_for_closure = cfg.extractor.clone();
@@ -4679,6 +4604,7 @@ fn spawn_shard_with_bounds(
     // turns rerank off in config, the slot is `Disabled` and recall orders
     // by RRF alone — `GET_CAPABILITIES` carries `rerank: false`, which is
     // how a client learns whether the results it holds were reranked.
+    #[cfg(feature = "rerank")]
     let cross_encoder_slot: brain_ops::CrossEncoderSlot = if cfg.rerank.enabled {
         match brain_rerank::try_load() {
             Ok(Some(encoder)) => {
@@ -4715,13 +4641,21 @@ fn spawn_shard_with_bounds(
     } else {
         brain_ops::CrossEncoderSlot::Disabled
     };
-    let cross_encoder_for_closure = cross_encoder_slot.clone();
+    #[cfg(not(feature = "rerank"))]
+    let cross_encoder_for_closure = if cfg.rerank.enabled {
+        return Err(ShardError::CrossEncoderInitFailed(
+            "rerank.enabled requires a build with the rerank feature".into(),
+        ));
+    } else {
+        brain_ops::CrossEncoderSlot::Disabled
+    };
+    #[cfg(feature = "rerank")]
+    let cross_encoder_for_closure = cross_encoder_slot;
 
     // Extraction is always-on. All three tiers materialise
     // unconditionally — extraction populates the typed graph that reads
     // fuse, so a shard serving with extraction off would return incoherent
-    // graph-backed reads. There is no per-tier config gate (like the
-    // embedder and HyPE). A materialiser init error surfaces as
+    // graph-backed reads. A materialiser init error surfaces as
     // `ShardError::ExtractorInitFailed` (hard spawn failure); a tier whose
     // dep (GLiNER model / LLM client) is absent materialises degraded and
     // emits `SkippedDisabled` audit rows rather than failing to spawn.
@@ -4772,18 +4706,7 @@ fn spawn_shard_with_bounds(
     let llm_cache_sweep_metrics_for_handle: Arc<brain_ops::LlmCacheSweepMetrics> =
         Arc::new(brain_ops::LlmCacheSweepMetrics::new());
     let llm_cache_sweep_metrics_for_closure = llm_cache_sweep_metrics_for_handle.clone();
-    // StatementEmbed metrics are unconditionally constructed: the
-    // worker itself is unconditional (drains an empty queue with
-    // negligible cost on no-schema shards), and `/metrics` should
-    // surface zeroed counters rather than miss the family.
-    let statement_embed_metrics_for_handle: Arc<brain_ops::StatementEmbedMetrics> =
-        Arc::new(brain_ops::StatementEmbedMetrics::new());
-    let statement_embed_metrics_for_closure = statement_embed_metrics_for_handle.clone();
-    // ConfidenceSweep metrics are unconditionally constructed for the
-    // same reason as StatementEmbed: a substrate-only shard registers
-    // the worker, finds an empty STATEMENTS_TABLE every hour, and
-    // returns 0 — `/metrics` surfaces zeroed counters rather than
-    // skipping the family.
+    // Confidence sweep metrics are exposed for every shard.
     let confidence_sweep_metrics_for_handle: Arc<brain_ops::ConfidenceSweepMetrics> =
         Arc::new(brain_ops::ConfidenceSweepMetrics::new());
     let confidence_sweep_metrics_for_closure = confidence_sweep_metrics_for_handle.clone();
@@ -4845,18 +4768,6 @@ fn spawn_shard_with_bounds(
             )
             .expect("SharedHnsw::new_with_pending_capacity");
             let dispatcher: Arc<dyn Dispatcher> = dispatcher_for_closure;
-            // Per-shard StatementHnswIndex. Populated by the
-            // StatementEmbedWorker draining `STATEMENT_EMBED_QUEUE_TABLE`
-            // (registered below) and read by the SemanticRetriever in
-            // its statement-corpus mode. In-memory only — on restart
-            // the queue replays the still-pending rows; rows already
-            // embedded fall through the worker's idempotent
-            // `contains`-check no-op.
-            let statement_hnsw_for_shard: Arc<parking_lot::RwLock<StatementHnswIndex>> =
-                Arc::new(parking_lot::RwLock::new(
-                    StatementHnswIndex::new(StatementHnswParams::default_v1())
-                        .expect("StatementHnswIndex::new"),
-                ));
             // Per-shard EntityHnswIndex. Read by the extractor's
             // resolver Tier 3b (embedding tie-break) and written by
             // the resolver itself on every new entity create. In-
@@ -4868,50 +4779,14 @@ fn spawn_shard_with_bounds(
                     EntityHnswIndex::new(EntityHnswParams::default_v1())
                         .expect("EntityHnswIndex::new"),
                 ));
-            // Per-shard HyPE pool (hypothetical-question embeddings).
-            // Written by the extractor worker's HyPE generator when
-            // generation is enabled; probed by the semantic retriever on
-            // every memory search. In-memory only — rebuilt below from the
-            // durable `hype_question_vectors` rows. Always constructed: a
-            // read probe of an empty pool is a cheap no-op, so reads can
-            // probe unconditionally even on a shard that isn't generating.
-            let hype_hnsw_for_shard: Arc<parking_lot::RwLock<HypeHnswIndex>> =
-                Arc::new(parking_lot::RwLock::new(
-                    HypeHnswIndex::new(brain_index::hype_default_params())
-                        .expect("HypeHnswIndex::new"),
-                ));
-            // Per-shard per-statement question-bridge pool. Always
-            // constructed: the bridge is load-bearing for slot / temporal
-            // reads exactly like HyPE — a write step that populates it and a
-            // read step that probes it must always agree, so there is no
-            // provisioning gate. Rebuilt below from the durable
-            // `statement_question_vectors` rows; probing an empty pool is a
-            // cheap no-op on a shard that hasn't generated any yet.
-            let statement_question_hnsw_for_shard: Arc<
-                parking_lot::RwLock<StatementQuestionHnswIndex>,
-            > = Arc::new(parking_lot::RwLock::new(
-                StatementQuestionHnswIndex::new(
-                    brain_index::statement_question_hnsw::statement_question_default_params(),
-                )
-                .expect("StatementQuestionHnswIndex::new"),
-            ));
-            // Per-shard semantic retriever. Reuses the executor's
-            // embedder + the shared memory HNSW reader. The statement
-            // HNSW handle lets the retriever fan out to the statement
-            // corpus when `SemanticScope::Statement` or
-            // `SemanticScope::Both` is requested. It is handed the namespace
-            // store set rather than one store: every read resolves its store
-            // from the request's namespace, so no read answers out of a
-            // tenant it was not scoped to.
+            // The semantic retriever shares the shard memory graph.
             let semantic_retriever_concrete =
                 brain_ops::index::semantic_retriever::BrainSemanticRetriever::new(
                     dispatcher.clone(),
                     hnsw_shared.clone(),
-                    Some(statement_hnsw_for_shard.clone()),
+                    None,
                     stores_for_closure.clone(),
-                )
-                .with_hype_index(hype_hnsw_for_shard.clone())
-                .with_statement_question_index(statement_question_hnsw_for_shard.clone());
+                );
             // A cue embedded by any model other than the redb binding
             // is refused before any index is read.
             let semantic_retriever_concrete = match embedding_model_fp_active {
@@ -5055,13 +4930,13 @@ fn spawn_shard_with_bounds(
             if llm_deps.resolver.is_none() {
                 tracing::warn!(
                     target: "brain_server::shard",
-                    "no LLM credential store wired; extraction, HyPE, entity \
+                    "no LLM credential store wired; LLM extraction, entity \
                      disambiguation and space consolidation are off. Writes still \
                      land and the non-model derivation stages still run",
                 );
             }
             let llm_cache_for_ops = llm_deps.cache.clone();
-            // Same resolver the extractor tier and HyPE use, handed to the ops
+            // Same resolver the LLM extractor tier uses, handed to the ops
             // layer so ENCODE can reject a namespace with no provider key at
             // the door instead of acking a write it cannot ground.
             let llm_resolver_for_ops = llm_deps.resolver.clone();
@@ -5070,19 +4945,6 @@ fn spawn_shard_with_bounds(
             // wires it directly into the resolver path so ambiguous-
             // band partial matches get a second opinion.
             let entity_disambiguator_for_worker = llm_deps.disambiguator.clone();
-            // Snapshot the primary LLM client + model for the HyPE
-            // generator, before `llm_deps` is consumed below. `None` when
-            // no provider key resolved — HyPE generation then stays off.
-            // HyPE resolves its credential per namespace, like the LLM
-            // extractor tier: it is mandatory and runs on every write, so it
-            // is the largest LLM cost on the write path and the one most
-            // visibly mis-billed if it used a single shard-wide client.
-            let hype_resolver_for_worker = llm_deps.resolver.clone();
-
-            // Dedicated cache handle for the HyPE generator: `llm_cache_for_ops`
-            // is moved into OpsContext below, so snapshot the Arc now.
-            let hype_cache_for_worker = llm_deps.cache.clone();
-
             // Tantivy is opened (and any post-recovery rebuilds run)
             // before the executor closure spawns — see "Tantivy open
             // + recovery" above. We just consume the pre-built handle
@@ -5366,11 +5228,6 @@ fn spawn_shard_with_bounds(
                 real_writer.set_temporal_edge_metrics(m);
             }
             real_writer.set_lexical_updates(lexical_updates.clone());
-            // The question-bridge pool is shared, not owned: the retriever,
-            // the StatementEmbedWorker and the rebuild path hold the same
-            // handle, so a committed statement tombstone retires the
-            // statement's probe slots everywhere at once.
-            real_writer.set_statement_question_index(statement_question_hnsw_for_shard.clone());
             // Always wired: the FORGET cascade is correctness, not an
             // optional feature. Both ends share one metrics Arc so the
             // writer's drop counter and the worker's per-cascade counts
@@ -5440,7 +5297,6 @@ fn spawn_shard_with_bounds(
                         as Arc<dyn brain_ops::embed_credential::TenantEmbedderResolver>
                 });
 
-            let lexical_updates_for_hype = lexical_updates.clone();
             let ops = Rc::new(
                 OpsContext::new_with_hype_cleanup(
                     executor_ctx,
@@ -5636,38 +5492,6 @@ fn spawn_shard_with_bounds(
                     derived_snap_dir.as_deref(),
                 ),
             );
-            summary.record_index(
-                BootIndex::Hype,
-                self::rebuild::load_or_rebuild_hype_hnsw(
-                    &hype_hnsw_for_shard,
-                    &tenant_stores,
-                    shard_uuid,
-                    derived_snap_dir.as_deref(),
-                ),
-            );
-            summary.record_index(
-                BootIndex::QuestionBridge,
-                self::rebuild::load_or_rebuild_statement_question_hnsw(
-                    &statement_question_hnsw_for_shard,
-                    &tenant_stores,
-                    shard_uuid,
-                    derived_snap_dir.as_deref(),
-                ),
-            );
-
-            // Seed the embed queue when no current statement snapshot
-            // restored the index; the worker then rebuilds statement
-            // vectors from the live authoritative statements. The queue
-            // is per store, so each namespace seeds its own.
-            if let Err(reason) = self::rebuild::load_statement_hnsw(
-                &statement_hnsw_for_shard,
-                &tenant_stores,
-                shard_uuid,
-                dispatcher.fingerprint(),
-                derived_snap_dir.as_deref(),
-            ) {
-                tenant_stores.seed_statement_embed_queues(&reason);
-            }
             drop(tenant_stores);
 
             let wal_retention_source: Arc<dyn WalRetentionSource> =
@@ -5689,10 +5513,6 @@ fn spawn_shard_with_bounds(
                 redb_committed_watermark.clone(),
                 self::rebuild::DerivedIndexes {
                     entity: entity_hnsw_for_shard.clone(),
-                    hype: hype_hnsw_for_shard.clone(),
-                    statement: statement_hnsw_for_shard.clone(),
-                    statement_question: statement_question_hnsw_for_shard.clone(),
-                    embedding_model_fp: dispatcher.fingerprint(),
                 },
             ));
             // The log forces this checkpoint once its retained bytes outgrow the
@@ -5724,7 +5544,6 @@ fn spawn_shard_with_bounds(
                 wal_retention_source,
                 snapshot_source.clone(),
                 cache_eviction_source,
-                summarizer,
             )
             .expect("register Phase-8 workers");
 
@@ -5744,29 +5563,6 @@ fn spawn_shard_with_bounds(
                 scheduler
                     .register(Rc::new(sweeper), ops.clone())
                     .expect("register LlmCacheSweeper");
-            }
-
-            // StatementEmbedWorker — drains the redb embed queue, runs
-            // each pending statement on its owning space's credential, and
-            // populates the per-shard StatementHnswIndex. Without this
-            // worker the retrieval path's statement-corpus semantic
-            // retriever returns zero hits and recall degenerates to
-            // BM25 + graph only.
-            //
-            // Registered unconditionally: on a substrate-only shard
-            // the queue stays empty (nothing produces statement
-            // create / supersede events) and the worker is a 1 s
-            // ticking no-op.
-            {
-                let worker = brain_workers::StatementEmbedWorker::new(
-                    stores.clone(),
-                    statement_hnsw_for_shard.clone(),
-                )
-                .with_metrics(statement_embed_metrics_for_closure.clone())
-                .with_question_bridge(statement_question_hnsw_for_shard.clone());
-                scheduler
-                    .register(Rc::new(worker), ops.clone())
-                    .expect("register StatementEmbedWorker");
             }
 
             // ConfidenceSweepWorker — periodically re-aggregates the
@@ -5930,8 +5726,7 @@ fn spawn_shard_with_bounds(
                 let worker = brain_workers::workers::forget_cascade::ForgetCascadeWorker::new(
                     forget_cascade_receiver,
                 )
-                .with_metrics(forget_cascade_metrics.clone())
-                .with_question_bridge(statement_question_hnsw_for_shard.clone());
+                .with_metrics(forget_cascade_metrics.clone());
                 scheduler
                     .register(Rc::new(worker), ops.clone())
                     .expect("register ForgetCascadeWorker");
@@ -6089,7 +5884,6 @@ fn spawn_shard_with_bounds(
                     drain_per_cycle: extractor_spawn_cfg.drain_per_cycle,
                     skip_already_extracted: extractor_spawn_cfg.skip_already_extracted,
                     batch_size: extractor_spawn_cfg.batch_size,
-                    hype_refresh_per_cycle: brain_workers::DEFAULT_EXTRACTOR_HYPE_REFRESH_PER_CYCLE,
                 };
                 let mut extractor_worker = ExtractorWorker::new(rx)
                     .with_config(worker_cfg)
@@ -6099,8 +5893,7 @@ fn spawn_shard_with_bounds(
                         hnsw: entity_hnsw_for_shard.clone(),
                         embedder: dispatcher.clone(),
                         embed_threshold: extractor_tuning_spawn_cfg.resolver_embed_threshold,
-                    })
-                    .with_question_bridge(statement_question_hnsw_for_shard.clone());
+                    });
                 // Exact-space memories drain through the shard's space owner.
                 extractor_worker = extractor_worker
                     .with_space_derivation(Rc::new(space_operations::SpaceDerivationAdapter::new(
@@ -6140,47 +5933,6 @@ fn spawn_shard_with_bounds(
                         whitelist_qnames: whitelist,
                     };
                     extractor_worker = extractor_worker.with_causal_edge_feed(feed);
-                }
-                // Wire the write-time HyPE generator. HyPE is MANDATORY and
-                // always-on — there is no flag to disable it. Hypothetical-
-                // question embeddings are the cheap-read bridge that lets a
-                // user's phrasing match a memory it doesn't lexically
-                // resemble, and the write path depends on them. The LLM HyPE
-                // credential HyPE needs is resolved per namespace from
-                // Brain's own credential store. The only tunable is the
-                // number of questions per memory
-                // (`[extractors.hype] num_questions`, default 6).
-                //
-                // The `(resolver, cache)` slots are `Some` whenever the
-                // production entry point wired a credential store and a
-                // cache. They are `None` when `spawn_shard` is reached
-                // directly without them, in which case HyPE is inoperative
-                // and we skip wiring it rather than panic the executor
-                // thread.
-                match (
-                    hype_resolver_for_worker.clone(),
-                    hype_cache_for_worker.clone(),
-                ) {
-                    (Some(resolver), Some(cache)) => {
-                        let num_questions = extractor_tuning_spawn_cfg.hype_num_questions.max(1);
-                        let generator = brain_workers::HypeGenerator::new(
-                            resolver,
-                            dispatcher.clone(),
-                            hype_hnsw_for_shard.clone(),
-                            stores.clone(),
-                            lexical_updates_for_hype,
-                            cache,
-                            num_questions,
-                        )
-                        .with_hype_cleanup(Arc::clone(&hype_cleanup_for_shard));
-                        extractor_worker = extractor_worker.with_hype(generator);
-                    }
-                    _ => tracing::warn!(
-                        target: "brain_server::shard",
-                        "HyPE (mandatory) is inoperative: no credential resolver or cache. \
-                         The server entry point wires both; reaching here means spawn_shard \
-                         was used directly without them",
-                    ),
                 }
                 scheduler
                     .register(Rc::new(extractor_worker), ops.clone())
@@ -6222,11 +5974,7 @@ fn spawn_shard_with_bounds(
             }
 
             debug!(worker_names = %scheduler.roster().join(","), "per-shard scheduler online");
-            summary.record_runtime(
-                hnsw_shared.len(),
-                statement_hnsw_for_shard.read().len(),
-                scheduler.len(),
-            );
+            summary.record_runtime(hnsw_shared.len(), scheduler.len());
             let shard = Shard {
                 #[cfg(feature = "telemetry")]
                 span_ring: Rc::new(RefCell::new(brain_telemetry::SpanRing::with_capacity(1024))),
@@ -6249,8 +5997,6 @@ fn spawn_shard_with_bounds(
                 rebuild_source: rebuild_source_for_shard,
                 hnsw_shared,
                 entity_hnsw: entity_hnsw_for_shard.clone(),
-                hype_hnsw: hype_hnsw_for_shard.clone(),
-                statement_question_hnsw: statement_question_hnsw_for_shard.clone(),
                 fanout_task: __fanout_task,
                 wal_drain_task: Some(__wal_drain_task),
                 memory_text_task: __memory_text_task,
@@ -6299,7 +6045,6 @@ fn spawn_shard_with_bounds(
         temporal_edge_metrics: temporal_edge_metrics_for_handle,
         causal_edge_metrics: causal_edge_metrics_for_handle,
         llm_cache_sweep_metrics: Some(llm_cache_sweep_metrics_for_handle),
-        statement_embed_metrics: statement_embed_metrics_for_handle,
         confidence_sweep_metrics: confidence_sweep_metrics_for_handle,
         retriever_metrics: retriever_metrics_for_handle,
         query_metrics: query_metrics_for_handle,
@@ -8500,7 +8245,6 @@ mod tests {
         ShardDeps::new(
             stub_dispatcher(),
             Arc::new(brain_embed::CueCache::disabled()),
-            Arc::new(DisabledSummarizer),
             None,
             None,
             None,
@@ -9074,7 +8818,6 @@ mod tests {
                     Arc::new(brain_workers::DisabledWalRetentionSource),
                     Rc::new(brain_workers::DisabledSnapshotSource),
                     Arc::new(DisabledCacheEvictionSource),
-                    Arc::new(DisabledSummarizer),
                 )
                 .expect("registration");
                 let names: Vec<String> =
@@ -9120,14 +8863,14 @@ mod tests {
             "arena_used",
             "memory_hnsw",
             "entity_hnsw",
-            "hype_hnsw",
-            "statement_hnsw",
-            "question_bridge",
             "lexical_indexes",
             "lexical_initialised",
             "lexical_rebuilt",
         ] {
             assert_eq!(event["fields"][index], 0, "{index}");
+        }
+        for index in ["hype_hnsw", "statement_hnsw", "question_bridge"] {
+            assert!(event["fields"].get(index).is_none(), "{index}");
         }
         assert_eq!(event["fields"]["next_lsn"], 1);
     }
@@ -9744,6 +9487,22 @@ mod tests {
         assert_eq!(handle.shard_id(), 0);
         drop(handle);
         joiner.join().expect("shard should join cleanly");
+    }
+
+    #[test]
+    fn boot_constructs_only_reachable_components() {
+        let dir = TempDir::new().unwrap();
+        let (handle, joiner) = spawn_shard(0, stub_spawn_config(dir.path())).expect("spawn");
+        let workers = futures_lite::future::block_on(handle.registered_worker_names())
+            .expect("read worker roster");
+        drop(handle);
+        joiner.join().expect("shard should join cleanly");
+
+        for retired in ["consolidation", "statement_embed"] {
+            assert!(!workers.contains(&retired), "{retired} registered");
+        }
+        assert!(workers.contains(&"extractor"));
+        assert!(workers.contains(&"wal_retention"));
     }
 
     /// A shard booted on a fresh directory holds no namespace: `ns/` is empty

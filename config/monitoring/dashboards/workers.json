@@ -79,16 +79,6 @@
       "targets": [
         { "expr": "histogram_quantile(0.99, sum by (le) (rate(brain_auto_edge_cycle_duration_seconds_bucket[5m])))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
       ]
-    },
-    {
-      "id": 8,
-      "title": "Statement Embed Rows Embedded Rate",
-      "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "targets": [
-        { "expr": "sum(rate(brain_statement_embed_rows_embedded_total[5m]))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
-      ]
     }
   ]
 }

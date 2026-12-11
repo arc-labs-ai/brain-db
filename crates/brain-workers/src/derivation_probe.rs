@@ -33,8 +33,6 @@ pub enum Stage {
     LoadPending,
     /// Every micro-batch chunk, from first launch to last completion.
     Chunks,
-    /// The post-extraction graph-aware HyPE refresh sweep.
-    HypeRefresh,
     /// Resolving queued ids to their stored text.
     TextLoad,
     /// One micro-batch end to end.
@@ -53,14 +51,10 @@ pub enum Stage {
     Vocabulary,
     /// Embedding each memory and ranking candidate predicates for its prompt.
     CandidatePredicates,
-    /// The concurrent extraction-plus-HyPE pair.
-    ExtractAndHype,
     /// The tiered extraction pipeline alone.
     Pipeline,
     /// Writing every memory's outcome into the graph.
     Apply,
-    /// Write-time HyPE generation for the batch.
-    HypePass,
     /// Tier 1.
     PatternTier,
     /// Tier 2.
@@ -70,12 +64,11 @@ pub enum Stage {
 }
 
 impl Stage {
-    const ALL: [Stage; 21] = [
+    const ALL: [Stage; 18] = [
         Stage::CycleTotal,
         Stage::CycleWait,
         Stage::LoadPending,
         Stage::Chunks,
-        Stage::HypeRefresh,
         Stage::TextLoad,
         Stage::DrainBatch,
         Stage::GateProbe,
@@ -85,10 +78,8 @@ impl Stage {
         Stage::ContextFetch,
         Stage::Vocabulary,
         Stage::CandidatePredicates,
-        Stage::ExtractAndHype,
         Stage::Pipeline,
         Stage::Apply,
-        Stage::HypePass,
         Stage::PatternTier,
         Stage::ClassifierTier,
         Stage::LlmTier,
@@ -106,7 +97,6 @@ impl Stage {
             Stage::CycleWait => "cycle_wait",
             Stage::LoadPending => "load_pending",
             Stage::Chunks => "chunks",
-            Stage::HypeRefresh => "hype_refresh_sweep",
             Stage::TextLoad => "text_load",
             Stage::DrainBatch => "drain_batch",
             Stage::GateProbe => "gate_probe",
@@ -116,10 +106,8 @@ impl Stage {
             Stage::ContextFetch => "context_fetch",
             Stage::Vocabulary => "vocabulary",
             Stage::CandidatePredicates => "candidate_predicates",
-            Stage::ExtractAndHype => "extract_and_hype",
             Stage::Pipeline => "pipeline",
             Stage::Apply => "apply",
-            Stage::HypePass => "hype_pass",
             Stage::PatternTier => "tier_pattern",
             Stage::ClassifierTier => "tier_classifier",
             Stage::LlmTier => "tier_llm",

@@ -79,11 +79,6 @@ pub enum ExtractorItemKind {
     Statement = 1,
     Relation = 2,
     Mention = 3,
-    /// Hypothetical-question vectors written by the HyPE generator. Folded
-    /// into `items_written_total` so the eval's extraction-drain barrier
-    /// (which waits for that counter to plateau) also waits for HyPE
-    /// generation to finish before querying.
-    HyPe = 4,
 }
 
 impl ExtractorItemKind {
@@ -139,8 +134,6 @@ impl TierStatus {
 pub struct ExtractorMetrics {
     drops_total: AtomicU64,
     hints_sent_total: AtomicU64,
-    hype_deadline_deferrals_total: AtomicU64,
-    hype_deadline_timeouts_total: AtomicU64,
     /// Real extracted items the apply pass could not persist, keyed by a
     /// low-cardinality `reason` (e.g. `subject_unresolved`,
     /// `predicate_invalid`, `create_rejected`). A memory database must never
@@ -191,8 +184,6 @@ impl ExtractorMetrics {
         Self {
             drops_total: AtomicU64::new(0),
             hints_sent_total: AtomicU64::new(0),
-            hype_deadline_deferrals_total: AtomicU64::new(0),
-            hype_deadline_timeouts_total: AtomicU64::new(0),
             apply_dropped_total: parking_lot::Mutex::new(std::collections::HashMap::new()),
             predicate_consolidated_total: AtomicU64::new(0),
             items_written_total,
@@ -216,18 +207,6 @@ impl ExtractorMetrics {
     /// Counts wakeup hints accepted by the extractor channel after commit.
     pub fn inc_hint_sent(&self) {
         self.hints_sent_total.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Counts HyPE calls deferred because the remaining cycle budget is below the floor.
-    pub fn inc_hype_deadline_deferral(&self) {
-        self.hype_deadline_deferrals_total
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Counts HyPE calls that exhausted their cycle deadline.
-    pub fn inc_hype_deadline_timeout(&self) {
-        self.hype_deadline_timeouts_total
-            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Bumped by the apply pass when a genuine extracted item (entity,
@@ -326,10 +305,6 @@ impl ExtractorMetrics {
         ExtractorMetricsSnapshot {
             drops_total: self.drops_total.load(Ordering::Relaxed),
             hints_sent_total: self.hints_sent_total.load(Ordering::Relaxed),
-            hype_deadline_deferrals_total: self
-                .hype_deadline_deferrals_total
-                .load(Ordering::Relaxed),
-            hype_deadline_timeouts_total: self.hype_deadline_timeouts_total.load(Ordering::Relaxed),
             apply_dropped_total,
             predicate_consolidated_total: self.predicate_consolidated_total.load(Ordering::Relaxed),
             items_written_total,
@@ -355,8 +330,6 @@ impl Default for ExtractorMetrics {
 pub struct ExtractorMetricsSnapshot {
     pub drops_total: u64,
     pub hints_sent_total: u64,
-    pub hype_deadline_deferrals_total: u64,
-    pub hype_deadline_timeouts_total: u64,
     /// Apply-pass signal loss keyed by `reason`. Any nonzero entry is a real
     /// extracted item that did not persist.
     pub apply_dropped_total: std::collections::HashMap<String, u64>,

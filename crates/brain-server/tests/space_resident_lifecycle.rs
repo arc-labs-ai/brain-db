@@ -7524,7 +7524,6 @@ mod native_encode_owner {
             let deps = ShardDeps::new(
                 operator.clone(),
                 Arc::new(brain_embed::CueCache::disabled()),
-                Arc::new(brain_workers::DisabledSummarizer),
                 Some(identity),
                 Some(credentials.clone()),
                 Some(custody.clone()),

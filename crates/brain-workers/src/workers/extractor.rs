@@ -56,9 +56,6 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use super::cycle_deadline::CycleDeadline;
-use super::hype_refresh::{
-    RefreshBudget, RefreshCycle, RefreshSchedule, RefreshTurn, TurnEnd, TurnReport,
-};
 use super::space_backoff::{SpaceBackoff, FAULT_BACKOFF_BASE_MS, NO_CREDENTIAL_RETRY_MS};
 use super::space_derivation::{
     plan_space_graph, resolve_planned_entities, DerivationMemberOutcome, SpaceDerivationCommitted,
@@ -66,7 +63,6 @@ use super::space_derivation::{
     SpaceVocabulary, SPACE_TARGETS_PER_CYCLE,
 };
 use super::space_entity_index::{SpaceEntityIndexPort, SpaceEntityPhase};
-use crate::workers::hype::{HypeCallBudget, HypeGenerator, HypeInterruption};
 use brain_core::{
     AuditId, EntityId, ExtractorId, Memory as CoreMemory, MemoryId, MemoryKind, Salience,
     SessionId, SpaceId,
@@ -102,8 +98,8 @@ use brain_metadata::tables::extractor_audit::{
 use brain_metadata::tables::predicate::{PREDICATES_TABLE, PREDICATE_EMBEDDINGS_TABLE};
 use brain_metadata::tables::relation::RELATION_TYPE_EMBEDDINGS_TABLE;
 use brain_metadata::{
-    entity_get_inside_wtxn, hype_has_vectors, pipeline_has_extracted, resolution_audit_write,
-    retraction_matches, MAX_DERIVATIONS_PER_RECORD,
+    entity_get_inside_wtxn, pipeline_has_extracted, resolution_audit_write, retraction_matches,
+    MAX_DERIVATIONS_PER_RECORD,
 };
 use brain_metadata::{llm_spend_add, tables::llm_spend::llm_spend_stage};
 use brain_ops::apply::encode_helpers::{
@@ -161,23 +157,10 @@ pub struct ExtractorKnobs {
     /// `[workers.extractor] batch_size` in the server config for ops
     /// who need to balance throughput against per-encode tail latency.
     pub batch_size: usize,
-    /// Memories examined per cycle by the graph-aware HyPE refresh sweep —
-    /// the Phase-3 path that regenerates a memory's hypothetical questions
-    /// once its typed-graph neighborhood has grown (so multi-hop bridge
-    /// questions become writable after the connecting facts land). Each
-    /// examined memory is a cheap neighborhood-hash check; only the ones
-    /// whose neighborhood actually changed cost an LLM call. `0` disables
-    /// the sweep. Each namespace keeps a bookmark across cycles.
-    pub hype_refresh_per_cycle: usize,
 }
 
 pub const DEFAULT_EXTRACTOR_DRAIN_PER_CYCLE: usize = 32;
 pub const DEFAULT_EXTRACTOR_SKIP_AUDITED: bool = true;
-/// Memories examined per cycle by the HyPE refresh sweep. Small: the sweep
-/// is a steady background trickle, and each changed neighborhood costs an
-/// LLM call.
-pub const DEFAULT_EXTRACTOR_HYPE_REFRESH_PER_CYCLE: usize = 8;
-
 /// How many rows `load_pending_batch` over-drains per `want`: it scans up
 /// to `want * FACTOR` front rows (bounded by [`EXTRACTION_QUEUE_MAX_SCAN`])
 /// to page past a front window stuck in transient-failure backoff, so a
@@ -216,7 +199,6 @@ impl Default for ExtractorKnobs {
             drain_per_cycle: DEFAULT_EXTRACTOR_DRAIN_PER_CYCLE,
             skip_already_extracted: DEFAULT_EXTRACTOR_SKIP_AUDITED,
             batch_size: brain_core::bounds::active().llm_fanout,
-            hype_refresh_per_cycle: DEFAULT_EXTRACTOR_HYPE_REFRESH_PER_CYCLE,
         }
     }
 }
@@ -284,15 +266,6 @@ pub struct ExtractorWorker {
     /// credential the memory's namespace registered is
     /// present at startup.
     entity_disambiguator: Option<Arc<EntityDisambiguator>>,
-    /// Optional write-time HyPE generator. `None` (the default) skips
-    /// hypothetical-question generation entirely — substrate-only
-    /// deployments, tests, and any shard without the LLM tier leave it
-    /// unset. Production shards stamp it when the LLM tier is provisioned
-    /// and `[extractors.hype]` is enabled.
-    hype: Option<HypeGenerator>,
-    /// HyPE refresh rotation and per-namespace resume bookmarks kept across cycles.
-    /// Locked only between turns, never across an `.await`.
-    refresh: Mutex<RefreshSchedule>,
     /// Consecutive apply/gate infra failures per memory, with the instant
     /// the next attempt becomes due. The map is bounded by construction.
     apply_failures: Mutex<HashMap<MemoryId, ApplyFailureState>>,
@@ -526,8 +499,6 @@ impl ExtractorWorker {
             question_bridge: None,
             embed_deps: None,
             entity_disambiguator: None,
-            hype: None,
-            refresh: Mutex::new(RefreshSchedule::default()),
             apply_failures: Mutex::new(HashMap::new()),
             space_retries: Mutex::new(SpaceRetries::default()),
             classifier_progress: Mutex::new(ClassifierProgressState::new(progress_capacity)),
@@ -574,16 +545,6 @@ impl ExtractorWorker {
     #[must_use]
     pub fn with_registry_rebuild_deps(mut self, deps: MaterializeDeps) -> Self {
         self.rebuild_deps = Some(RegistryRebuildDeps { deps });
-        self
-    }
-
-    /// Wire the write-time HyPE generator. Without this call the worker
-    /// generates no hypothetical-question embeddings. Production shards
-    /// set it when the LLM tier is provisioned and `[extractors.hype]` is
-    /// enabled; tests and substrate-only deployments leave it unset.
-    #[must_use]
-    pub fn with_hype(mut self, hype: HypeGenerator) -> Self {
-        self.hype = Some(hype);
         self
     }
 
@@ -777,7 +738,7 @@ async fn do_extractor_cycle_inner(
     // micro-batches.
     //
     // This is what makes overlapping micro-batches safe. A queue row is
-    // removed only after both stages settle, so a read taken while other
+    // removed only after extraction settles, so a read taken while other
     // batches are still in flight would hand back the very
     // ids those batches are working on — two batches extracting the same
     // memory. One read, partitioned into disjoint chunks, makes that
@@ -804,17 +765,6 @@ async fn do_extractor_cycle_inner(
         .into_iter()
         .map(|(namespace, _)| namespace)
         .collect();
-    let mut refresh = worker
-        .hype
-        .as_ref()
-        .zip(RefreshBudget::new(worker.knobs.hype_refresh_per_cycle))
-        .map(|(hype, budget)| {
-            let cycle = worker
-                .refresh
-                .lock()
-                .begin(&namespaces, budget, |namespace| *namespace);
-            (hype, cycle)
-        });
     for namespace in namespaces {
         if stop_launching() || remaining == 0 {
             break;
@@ -854,9 +804,6 @@ async fn do_extractor_cycle_inner(
         )
         .await;
         drop(store);
-        if let Some((hype, cycle)) = refresh.as_mut() {
-            run_next_refresh_turn(worker, ctx, hype, cycle, deadline, stop_launching).await;
-        }
     }
 
     if let Some(port) = worker.space_derivation.as_deref() {
@@ -880,10 +827,6 @@ async fn do_extractor_cycle_inner(
         let phase_started = Instant::now();
         let entities = entity_phase.run(ctx, &stop_launching).await;
         entities.log(phase_started.elapsed().as_millis() as u64);
-    }
-
-    if let Some((hype, cycle)) = refresh.as_mut() {
-        while run_next_refresh_turn(worker, ctx, hype, cycle, deadline, stop_launching).await {}
     }
 
     let elapsed = started.elapsed();
@@ -1922,19 +1865,12 @@ async fn process_chunk(
     }
 
     // Each stage reports one outcome per memory in input order.
-    let (decisions, hype_settlements) = crate::derivation_probe::timed(
+    let decisions = crate::derivation_probe::timed(
         crate::derivation_probe::Stage::DrainBatch,
         drain_batch_in_store(worker, ctx, store, &micro, deadline),
     )
     .await;
-    for (((memory_id, _), decision), hype_settlement) in
-        micro.iter().zip(decisions).zip(hype_settlements)
-    {
-        let hype_settled = match hype_settlement {
-            HypeSettlement::Settled => true,
-            HypeSettlement::Abandoned => true,
-            HypeSettlement::Deferred | HypeSettlement::TimedOut => false,
-        };
+    for ((memory_id, _), decision) in micro.iter().zip(decisions) {
         if matches!(decision, StageDecision::ClassifierDeferred) {
             report.deferred += 1;
             continue;
@@ -1945,7 +1881,6 @@ async fn process_chunk(
         report.drained += 1;
         // GateFailed, AppliedFailed, and Applied with a pending retry stay queued
         // within the bounded extraction retry budget, using the worker's backoff ladder.
-        // HyPE keeps the row queued until it settles or exhausts the attempt budget.
         let extraction_retry_pending = matches!(
             decision,
             StageDecision::GateFailed { .. }
@@ -1986,11 +1921,7 @@ async fn process_chunk(
         if !extraction_retry_pending && produced_statements {
             writeback_memory_kind(store, *memory_id);
         }
-        // A terminal HyPE timeout retires the queue row even if extraction is backing off.
-        // The graph audit still records the outcome of extraction.
-        if hype_settlement == HypeSettlement::Abandoned
-            || (!extraction_retry_pending && hype_settled)
-        {
+        if !extraction_retry_pending {
             if let Err(e) = remove_queue_row(store, *memory_id) {
                 warn!(memory_id = ?memory_id, error = %e, "queue row remove failed");
             }
@@ -2387,7 +2318,7 @@ enum StageDecision {
 /// they are policy with documented defaults rather than constants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExtractorRetryPolicy {
-    /// Total apply/gate failures or HyPE cycle timeouts a memory gets before extraction
+    /// Total apply/gate failures a memory gets before extraction
     /// is abandoned. The shard keeps making progress on the rest of the queue
     /// while one memory that cannot be applied stops consuming a cycle's worth
     /// of pipeline work — and, on the LLM-bearing path, a provider round-trip —
@@ -2779,7 +2710,7 @@ struct RowFacts {
 /// every tenant on the shard.
 ///
 /// The one place a derivation learns which tenant a memory belongs to. The
-/// extraction pass, the HyPE pass and the apply all take their name from here
+/// extraction pass and the apply all take their name from here
 /// and from nowhere else: each bills the owning tenant's credential under BYOK
 /// and attributes vocabulary, audit rows and the cost ledger to that name, so
 /// a second answer anywhere would bill two tenants for one write.
@@ -2884,13 +2815,8 @@ async fn drain_batch_in_store(
     store: &MetadataStore,
     items: &[ExtractorEnqueue],
     deadline: CycleDeadline,
-) -> (Vec<StageDecision>, Vec<HypeSettlement>) {
-    let defer_batch = || {
-        (
-            (0..items.len()).map(|_| StageDecision::Deferred).collect(),
-            vec![HypeSettlement::Deferred; items.len()],
-        )
-    };
+) -> Vec<StageDecision> {
+    let defer_batch = || (0..items.len()).map(|_| StageDecision::Deferred).collect();
     // Pre-allocate the output with a placeholder; we overwrite as
     // each row resolves. The placeholder names itself: a slot still
     // holding it at publish time means no path claimed that memory —
@@ -2954,13 +2880,10 @@ async fn drain_batch_in_store(
         gate_started.elapsed().as_nanos() as u64,
     );
 
-    // HyPE and extraction run concurrently and settle independently.
-    // HyPE runs for every input, including memories the extraction audit
     // gate skips, and uses the graph facts available when it builds its prompt.
     if live.is_empty() {
-        let mut hype = run_hype_pass(worker, ctx, store, items, deadline).await;
-        classify_apply_failures(worker, ctx, items, &mut decisions, &mut hype);
-        return (decisions, hype);
+        classify_apply_failures(worker, ctx, items, &mut decisions);
+        return decisions;
     }
 
     // Snapshot the registry under a read lock — tier execution
@@ -3075,9 +2998,8 @@ async fn drain_batch_in_store(
     }
     let live = named_live;
     if live.is_empty() {
-        let mut hype = run_hype_pass(worker, ctx, store, items, deadline).await;
-        classify_apply_failures(worker, ctx, items, &mut decisions, &mut hype);
-        return (decisions, hype);
+        classify_apply_failures(worker, ctx, items, &mut decisions);
+        return decisions;
     }
     let live_mems: Vec<CoreMemory> = build_extraction_core_memories(&live, &row_facts);
 
@@ -3217,17 +3139,6 @@ async fn drain_batch_in_store(
         candidate_predicates_started.elapsed().as_nanos() as u64,
     );
 
-    // Extraction and HyPE are independent, unordered async stages.
-    // `build_neighborhood` resolves the entities a memory mentions
-    // against the *persisted* registry, not this batch's just-written graph,
-    // so HyPE needs only the memory text — it does not depend on extraction's
-    // output. Run the two LLM round-trips CONCURRENTLY instead of
-    // extraction-then-HyPE: on this single glommio task they interleave only
-    // at await points, so the network round-trips overlap while every redb /
-    // HNSW write stays serialized (single-writer preserved). This roughly
-    // halves the full write-path latency. The only thing given up is a
-    // memory's own just-extracted facts feeding its own bridge questions;
-    // prior-graph bridging is unaffected.
     // The LLM tier caches a provider response sealed under the memory's own
     // subject key, so it needs each memory's keying off its row and the key
     // source of the store those rows live in. A store with no key source
@@ -3376,407 +3287,16 @@ async fn drain_batch_in_store(
         );
     };
 
-    let ((), mut hype) = crate::derivation_probe::timed(
-        crate::derivation_probe::Stage::ExtractAndHype,
-        futures_lite::future::zip(
-            extract_and_apply,
-            crate::derivation_probe::timed(
-                crate::derivation_probe::Stage::HypePass,
-                run_hype_pass(worker, ctx, store, items, deadline),
-            ),
-        ),
-    )
-    .await;
+    extract_and_apply.await;
 
     // Everything the reservation priced is out of scope past this point.
     drop(prep_reservation);
 
-    classify_apply_failures(worker, ctx, items, &mut decisions, &mut hype);
-    (decisions, hype)
+    classify_apply_failures(worker, ctx, items, &mut decisions);
+    decisions
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HypeSettlement {
-    Settled,
-    Deferred,
-    TimedOut,
-    Abandoned,
-}
-
-const HYPE_TIMEOUT_REASON: &str = "HyPE cycle deadline expired";
-
-/// Keep the per-memory futures concurrent and the settlements in input order.
-async fn settle_hype_items(
-    items: impl ExactSizeIterator<Item = impl Future<Output = HypeSettlement>>,
-) -> Vec<HypeSettlement> {
-    use futures_util::stream::{FuturesUnordered, StreamExt};
-
-    let mut settlements = vec![None; items.len()];
-    let mut completions: FuturesUnordered<_> = items
-        .enumerate()
-        .map(|(index, item)| async move { (index, item.await) })
-        .collect();
-
-    while let Some((index, settlement)) = completions.next().await {
-        settlements[index] = Some(settlement);
-        // A succession of ready futures can each commit and index on the
-        // shard. Yield from the drain itself so foreground tasks get a turn.
-        futures_lite::future::yield_now().await;
-    }
-
-    settlements
-        .into_iter()
-        .map(|settlement| settlement.expect("every HyPE future settles once"))
-        .collect()
-}
-
-/// Write-time HyPE generation over a whole batch. HyPE is a core,
-/// always-on recall feature, INDEPENDENT of typed-graph extraction: it
-/// needs only the memory text, so it runs for every memory regardless of
-/// whether the extraction-audit gate skipped it (a re-ingest of an
-/// already-extracted memory still needs its question vectors).
-///
-/// Idempotent on the memory's OWN question-vector presence — never on the
-/// extraction audit row — so a re-run skips memories that already have
-/// vectors rather than double-inserting them into the live index. A no-op
-/// when HyPE has no provider (substrate deployment) — `worker.hype` is then
-/// `None`.
-async fn run_hype_pass(
-    worker: &ExtractorWorker,
-    ctx: &WorkerContext,
-    store: &MetadataStore,
-    items: &[ExtractorEnqueue],
-    deadline: CycleDeadline,
-) -> Vec<HypeSettlement> {
-    let Some(hype) = worker.hype.as_ref() else {
-        return vec![HypeSettlement::Settled; items.len()];
-    };
-
-    // Owning namespace per memory, resolved once for the whole pass. HyPE is
-    // mandatory and runs on every write, so under BYOK it is the largest LLM
-    // cost on the write path — it must be billed to the memory's own tenant,
-    // not to whichever credential the shard happens to hold.
-    let hype_live: Vec<(usize, MemoryId, Arc<str>)> = items
-        .iter()
-        .enumerate()
-        .map(|(i, (mid, text))| (i, *mid, Arc::clone(text)))
-        .collect();
-    let hype_row_facts = load_row_facts_in_store(store, &hype_live);
-    let hype_namespaces = resolve_namespace_names(
-        &ctx.ops.executor.stores,
-        items.iter().map(|(mid, _)| *mid),
-        &hype_row_facts,
-    );
-
-    // Network waits overlap while redb and HNSW work still runs on the
-    // shard. Consume one completion at a time to keep the shard responsive.
-    let futs =
-        items
-            .iter()
-            .zip(hype_namespaces.iter())
-            .map(|((memory_id, text), namespace)| async move {
-                if ctx.is_shutdown() {
-                    return HypeSettlement::Deferred;
-                }
-                let scope = memory_scope_and_session(store, *memory_id).0;
-                // Skip memories that already own question vectors — HyPE generates
-                // once per memory, idempotent across re-ingest, and a second insert
-                // would duplicate vectors in the live HNSW index.
-                // The gate reads the AID CACHE, where the vectors are. A cold
-                // cache reports "none", which reopens generation rather than
-                // skipping it — the safe direction for a cache.
-                let already = match store.aids().map(brain_metadata::AidsCache::read_txn) {
-                    Some(Ok(rtxn)) => hype_has_vectors(&rtxn, *memory_id).unwrap_or(false),
-                    Some(Err(_)) | None => false,
-                };
-                if already {
-                    return HypeSettlement::Settled;
-                }
-                // HyPE runs under the memory's own namespace and bills that
-                // tenant's provider credential. A memory whose owning namespace
-                // carries no registry row is refused: generating under the
-                // system namespace would spend the system credential on a
-                // tenant's text.
-                let Some(namespace) = namespace.as_deref() else {
-                    tracing::warn!(
-                        target: "brain_workers::hype",
-                        memory_id = ?memory_id,
-                        "memory's owning namespace carries no registry row; HyPE refused",
-                    );
-                    return HypeSettlement::Settled;
-                };
-                // Render the typed-graph facts already known about the entities this
-                // memory mentions, so HyPE can write multi-hop bridge questions that
-                // span more than this one memory (read-side multi-hop then resolves to
-                // a single cheap ANN probe — no read LLM). Empty for the first memory
-                // about a subject; fills in as the graph grows (and on re-ingest).
-                let neighborhood = build_neighborhood(store, scope, text.as_ref());
-                let outcome = match hype
-                    .generate_for(
-                        namespace,
-                        *memory_id,
-                        text.as_ref(),
-                        &neighborhood,
-                        HypeCallBudget::new(deadline, &worker.metrics, Some(ctx)),
-                    )
-                    .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(HypeInterruption::TimedOut) => return HypeSettlement::TimedOut,
-                    Err(HypeInterruption::Deferred | HypeInterruption::Shutdown) => {
-                        return HypeSettlement::Deferred;
-                    }
-                };
-                // Stage journal (S4 HyPE). Journalling the per-memory question
-                // count, rather than leaving success to a metric, is what lets
-                // the eval probe tell an empty HyPE pass (0 questions) apart
-                // from a skipped one.
-                tracing::debug!(
-                    target: "brain_debug::stage",
-                    stage = "S4_hype",
-                    memory_id = memory_id.raw(),
-                    questions_written = outcome.questions_written,
-                    cost_micro_usd = outcome.cost_micro_usd,
-                    "write stage: HyPE hypothetical questions generated",
-                );
-                if outcome.cost_micro_usd > 0 {
-                    worker.metrics.add_llm_micro_usd(outcome.cost_micro_usd);
-                }
-                if outcome.questions_written > 0 {
-                    // Fold into items_written so the eval drain barrier waits for
-                    // HyPE, not just entity/statement extraction.
-                    worker.metrics.add_items_written(
-                        ExtractorItemKind::HyPe,
-                        outcome.questions_written as u64,
-                    );
-                }
-                HypeSettlement::Settled
-            });
-    settle_hype_items(futs).await
-}
-
-/// One memory's text for the HyPE refresh sweep, opened under the row's own
-/// subject data key.
-///
-/// `Ok(None)` is a memory with no text row. An `Err` is a text that exists and
-/// does not open, which stops the namespace turn.
-fn open_sweep_text(
-    rtxn: &redb::ReadTransaction,
-    keys: Option<&dyn brain_metadata::SubjectDataKeys>,
-    row: &brain_metadata::tables::memory::MemoryMetadata,
-) -> Result<Option<String>, brain_metadata::MemoryPayloadError> {
-    brain_metadata::TextReader::open(
-        rtxn,
-        keys,
-        brain_metadata::RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
-    )?
-    .get_string_of_row(row)
-}
-
-/// Runs the cycle's next refresh turn, if one is due and the cycle may still launch work.
-/// Returns whether a turn ran.
-async fn run_next_refresh_turn(
-    worker: &ExtractorWorker,
-    ctx: &WorkerContext,
-    hype: &HypeGenerator,
-    cycle: &mut RefreshCycle,
-    deadline: CycleDeadline,
-    stop_launching: impl Fn() -> bool,
-) -> bool {
-    let turn = cycle.next_turn(&worker.refresh.lock(), &stop_launching);
-    let Some(turn) = turn else { return false };
-    let namespace = turn.namespace();
-    let report = if let Some((_, store, _)) = ctx
-        .ops
-        .executor
-        .stores
-        .next_open_namespace(Included(namespace), namespace)
-    {
-        crate::derivation_probe::timed(
-            crate::derivation_probe::Stage::HypeRefresh,
-            run_refresh_turn(worker, ctx, &store, hype, &turn, deadline, stop_launching),
-        )
-        .await
-    } else {
-        TurnReport::new(0, TurnEnd::Stopped(None))
-    };
-    cycle.finish(&mut worker.refresh.lock(), turn, report);
-    true
-}
-
-/// Revisits one namespace's memories strictly after its bookmark.
-/// Regeneration uses the current graph neighborhood and bills the owning tenant.
-async fn run_refresh_turn(
-    worker: &ExtractorWorker,
-    ctx: &WorkerContext,
-    store: &MetadataStore,
-    hype: &HypeGenerator,
-    turn: &RefreshTurn,
-    deadline: CycleDeadline,
-    stop_launching: impl Fn() -> bool,
-) -> TurnReport {
-    use brain_metadata::tables::memory::MEMORIES_TABLE;
-
-    // Own the text batch so the read transaction ends before any refresh awaits.
-    let mut batch = Vec::with_capacity(turn.grant());
-    let mut scanned = 0;
-    let mut last_scanned = None;
-    let namespace = turn.namespace();
-    let read = (|| -> Result<bool, redb::Error> {
-        let rtxn = store.read_txn()?;
-        // The memory row identifies the subject key needed to open its text.
-        let table = rtxn.open_table(MEMORIES_TABLE)?;
-        let keys = store.subject_keys();
-        let lower = turn
-            .after()
-            .map_or(Unbounded, |id| Excluded(id.to_be_bytes()));
-        let rows = table.range((lower, Unbounded))?;
-        for entry in rows.take(turn.grant()) {
-            scanned += 1;
-            let (key, value) = entry?;
-            let id = MemoryId::from_be_bytes(key.value());
-            if id.namespace() != namespace {
-                warn!(
-                    target: "brain_workers::extractor",
-                    namespace = %format_args!("{:08x}", namespace.raw()),
-                    memory_id = %format_args!("{:032x}", id.raw()),
-                    "hype refresh turn stopped: memory row belongs to another namespace",
-                );
-                return Ok(false);
-            }
-            match open_sweep_text(&rtxn, keys, &value.value()) {
-                Ok(None) => {}
-                Ok(Some(text)) => batch.push((id, text)),
-                Err(e) => {
-                    warn!(
-                        target: "brain_workers::extractor",
-                        namespace = %format_args!("{:08x}", namespace.raw()),
-                        memory_id = %format_args!("{:032x}", id.raw()),
-                        error = %e,
-                        "hype refresh turn stopped: memory text did not open",
-                    );
-                    return Ok(false);
-                }
-            }
-            last_scanned = Some(id);
-        }
-        Ok(true)
-    })();
-    let faulted = match read {
-        Ok(complete) => !complete,
-        Err(e) => {
-            warn!(
-                target: "brain_workers::extractor",
-                namespace = %format_args!("{:08x}", namespace.raw()),
-                error = %e,
-                "hype refresh turn stopped: memory scan failed",
-            );
-            true
-        }
-    };
-
-    let end = if faulted {
-        TurnEnd::Stopped(last_scanned)
-    } else if scanned == turn.grant() {
-        TurnEnd::Paused(last_scanned.expect("a full refresh grant has a last row"))
-    } else {
-        TurnEnd::ReachedEnd
-    };
-    if batch.is_empty() {
-        return TurnReport::new(scanned, end);
-    }
-
-    // Same billing rule as the generate pass: a refresh re-calls the LLM, so
-    // it is paid for by the memory's own tenant.
-    let refresh_live: Vec<(usize, MemoryId, Arc<str>)> = batch
-        .iter()
-        .enumerate()
-        .map(|(i, (mid, text))| (i, *mid, Arc::<str>::from(text.as_str())))
-        .collect();
-    let refresh_row_facts = load_row_facts_in_store(store, &refresh_live);
-    let refresh_namespaces = resolve_namespace_names(
-        &ctx.ops.executor.stores,
-        batch.iter().map(|(mid, _)| *mid),
-        &refresh_row_facts,
-    );
-
-    let mut last_examined = None;
-    for ((memory_id, text), namespace) in batch.iter().zip(refresh_namespaces.iter()) {
-        if stop_launching() {
-            return TurnReport::new(scanned, TurnEnd::Stopped(last_examined));
-        }
-        // A refresh re-calls the provider under the memory's own namespace. A
-        // memory whose owning namespace carries no registry row is passed over,
-        // never refreshed under the system namespace.
-        let Some(namespace) = namespace.as_deref() else {
-            warn!(
-                target: "brain_workers::extractor",
-                memory_id = %format_args!("{:032x}", memory_id.raw()),
-                "memory's owning namespace carries no registry row; HyPE refresh refused",
-            );
-            last_examined = Some(*memory_id);
-            continue;
-        };
-        let neighborhood = build_neighborhood(
-            store,
-            memory_scope_and_session(store, *memory_id).0,
-            text.as_str(),
-        );
-        if neighborhood.is_empty() {
-            last_examined = Some(*memory_id);
-            continue;
-        }
-        let outcome = match hype
-            .refresh_for(
-                namespace,
-                *memory_id,
-                text.as_str(),
-                &neighborhood,
-                HypeCallBudget::new(deadline, &worker.metrics, Some(ctx)),
-            )
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(HypeInterruption::TimedOut) => {
-                return TurnReport::new(scanned, TurnEnd::Stopped(Some(*memory_id)));
-            }
-            Err(HypeInterruption::Deferred | HypeInterruption::Shutdown) => {
-                return TurnReport::new(scanned, TurnEnd::Stopped(last_examined));
-            }
-        };
-        if outcome.cost_micro_usd > 0 {
-            worker.metrics.add_llm_micro_usd(outcome.cost_micro_usd);
-        }
-        if outcome.questions_written > 0 {
-            worker
-                .metrics
-                .add_items_written(ExtractorItemKind::HyPe, outcome.questions_written as u64);
-        }
-        last_examined = Some(*memory_id);
-    }
-
-    TurnReport::new(scanned, end)
-}
-
-/// Render a terse, bounded view of the typed-graph facts already stored about
-/// the entities this memory's text mentions — the "neighborhood" fed to HyPE so
-/// it can write multi-hop bridge questions.
-///
-/// Discovery mirrors the read-side graph anchor: mine candidate surfaces from
-/// the text (capitalized runs + individual tokens) and resolve each against the
-/// canonical-name index. A surface that names no entity simply fails to resolve
-/// and is harmless; there is no hardcoded vocabulary. For every resolved entity
-/// we render its current statements (predicate-keyed value/entity facts) and
-/// its current relation edges (both directions) as one fact per line.
-///
-/// Best-effort and strictly bounded: any error yields an empty string (the
-/// pre-graph-aware behavior), and the entity / line / character caps keep the
-/// HyPE prompt from ballooning on a densely-connected hub.
-/// Read a memory's `(namespace, space)` scope AND its `session_id` from
-/// `MEMORIES_TABLE`. Falls back to the system scope + default session
-/// when the row is absent — the neighborhood enrichment it feeds is
-/// best-effort prompt context, so a miss simply yields an empty
-/// (system-scoped) neighborhood rather than crossing tenants.
+/// Scope and session carried by the memory row.
 fn memory_scope_and_session(
     store: &MetadataStore,
     memory_id: MemoryId,
@@ -3911,236 +3431,6 @@ fn writeback_memory_kind(store: &MetadataStore, memory_id: MemoryId) {
         return;
     }
     let _ = wtxn.commit();
-}
-
-fn build_neighborhood(
-    store: &MetadataStore,
-    scope: brain_metadata::RowScope,
-    text: &str,
-) -> String {
-    use brain_metadata::{
-        entity_resolve_canonical_all_types, predicate_get, relation_list_from, relation_list_to,
-        relation_type_get, statement_list, RelationListFilter, StatementListFilter,
-    };
-
-    const MAX_ENTITIES: usize = 6;
-    const MAX_LINES: usize = 12;
-    const MAX_CHARS: usize = 800;
-
-    // The prompt names entities, and an entity's name lives on a per-subject
-    // mention. A space with no key source renders no neighborhood rather than
-    // a list of unnamed ids.
-    let Ok(keys) = store.entity_keys() else {
-        return String::new();
-    };
-    let Ok(rtxn) = store.read_txn() else {
-        return String::new();
-    };
-
-    // Candidate surfaces: capitalized multi-word runs (Latin proper nouns) plus
-    // every whitespace token of length >= 2 (catches single-token / lowercase
-    // names). Deduped via the resolve loop's `seen` set on the entity side.
-    let mut surfaces: Vec<String> = capitalized_runs(text);
-    surfaces.extend(
-        text.split_whitespace()
-            .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric()))
-            .filter(|t| t.chars().count() >= 2)
-            .map(str::to_string),
-    );
-
-    let mut entities: Vec<EntityId> = Vec::new();
-    let mut seen: std::collections::HashSet<EntityId> = std::collections::HashSet::new();
-    for s in surfaces {
-        if entities.len() >= MAX_ENTITIES {
-            break;
-        }
-        let Ok(ids) = entity_resolve_canonical_all_types(&rtxn, keys, scope, &s) else {
-            continue;
-        };
-        for id in ids {
-            if seen.insert(id) {
-                entities.push(id);
-                if entities.len() >= MAX_ENTITIES {
-                    break;
-                }
-            }
-        }
-    }
-    if entities.is_empty() {
-        return String::new();
-    }
-
-    let mut lines: Vec<String> = Vec::new();
-    'entities: for eid in entities {
-        let Some(subj) = prompt_surface_name(&rtxn, keys, eid) else {
-            continue;
-        };
-
-        // Predicate-keyed statements (value or entity objects).
-        if let Ok(stmts) = statement_list(
-            &rtxn,
-            scope,
-            &StatementListFilter {
-                subject: Some(eid),
-                predicate: None,
-                kind: None,
-                current_only: true,
-                min_confidence: None,
-                limit: 0,
-            },
-        ) {
-            for st in stmts {
-                if lines.len() >= MAX_LINES {
-                    break 'entities;
-                }
-                let pred = predicate_get(&rtxn, st.predicate)
-                    .ok()
-                    .flatten()
-                    .map(|p| humanize_qname(&p.canonical()))
-                    .unwrap_or_default();
-                let obj = render_object(&rtxn, keys, &st.object);
-                if pred.is_empty() || obj.is_empty() {
-                    continue;
-                }
-                lines.push(format!("{subj} {pred} {obj}"));
-            }
-        }
-
-        // Relation edges (entity<->entity), both directions: the surfaced fact
-        // is always subject -> other for outgoing, other -> subject for
-        // incoming, so a bridge question can chain either way.
-        let rfilter = RelationListFilter {
-            relation_type: None,
-            current_only: true,
-            limit: 0,
-        };
-        if let Ok(out) = relation_list_from(&rtxn, scope, eid, &rfilter) {
-            for r in out {
-                if lines.len() >= MAX_LINES {
-                    break 'entities;
-                }
-                let rt = relation_type_get(&rtxn, r.relation_type)
-                    .ok()
-                    .flatten()
-                    .map(|t| humanize_qname(&t.canonical()))
-                    .unwrap_or_default();
-                let Some(other) = prompt_surface_name(&rtxn, keys, r.to_entity) else {
-                    continue;
-                };
-                if rt.is_empty() {
-                    continue;
-                }
-                lines.push(format!("{subj} {rt} {other}"));
-            }
-        }
-        if let Ok(inc) = relation_list_to(&rtxn, scope, eid, &rfilter) {
-            for r in inc {
-                if lines.len() >= MAX_LINES {
-                    break 'entities;
-                }
-                let rt = relation_type_get(&rtxn, r.relation_type)
-                    .ok()
-                    .flatten()
-                    .map(|t| humanize_qname(&t.canonical()))
-                    .unwrap_or_default();
-                let Some(other) = prompt_surface_name(&rtxn, keys, r.from_entity) else {
-                    continue;
-                };
-                if rt.is_empty() {
-                    continue;
-                }
-                lines.push(format!("{other} {rt} {subj}"));
-            }
-        }
-    }
-
-    // Dedup adjacent repeats (e.g. a symmetric edge surfaced from both ends),
-    // then assemble under the character cap.
-    lines.dedup();
-    let mut out = String::new();
-    for l in lines {
-        if out.len() + l.len() + 1 > MAX_CHARS {
-            break;
-        }
-        out.push_str(&l);
-        out.push('\n');
-    }
-    out.trim_end().to_string()
-}
-
-/// Strip the namespace and turn a `namespace:snake_case` qname into a plain
-/// phrase ("brain:works_at" -> "works at") so the HyPE prompt reads naturally.
-/// This is prompt rendering only — not a matching heuristic.
-fn humanize_qname(qname: &str) -> String {
-    // First-colon split (`namespace:rest`), consistent with every other qname
-    // parse site — a qname is `namespace:name` where `name` is a colon-free
-    // identifier, so this equals last-segment for well-formed input and is
-    // consistent (not divergent) for anything malformed.
-    let name = qname.split_once(':').map_or(qname, |(_, n)| n);
-    name.replace('_', " ")
-}
-
-/// An entity's name as a surface for the neighborhood prompt: `None` when the
-/// entity is gone, unnamed, or named only with whitespace — the line it would
-/// head says nothing, so the caller drops it.
-fn prompt_surface_name(
-    rtxn: &redb::ReadTransaction,
-    keys: &dyn brain_metadata::tables::entity_mention::EntityKeys,
-    id: brain_core::EntityId,
-) -> Option<String> {
-    brain_metadata::entity_get(rtxn, keys, id)
-        .ok()
-        .flatten()
-        .and_then(|e| e.canonical_name)
-        .filter(|name| !name.trim().is_empty())
-}
-
-/// Render a statement object as a short surface for the neighborhood prompt: an
-/// entity object resolves to its canonical name, a text/number/bool value
-/// renders directly, and a blank or non-surfaceable object — an unnamed entity
-/// among them — yields the empty string (the caller drops the line).
-fn render_object(
-    rtxn: &redb::ReadTransaction,
-    keys: &dyn brain_metadata::tables::entity_mention::EntityKeys,
-    obj: &StatementObject,
-) -> String {
-    match obj {
-        StatementObject::Entity(id) => prompt_surface_name(rtxn, keys, *id).unwrap_or_default(),
-        StatementObject::Value(v) => match v {
-            StatementValue::Text(t) => t.trim().to_string(),
-            StatementValue::Integer(n) => n.to_string(),
-            StatementValue::Float(f) => f.to_string(),
-            StatementValue::Bool(b) => b.to_string(),
-            StatementValue::UnixNanos(n) => n.to_string(),
-            StatementValue::Blob(_) => String::new(),
-        },
-        // Meta-objects (memory / statement refs) carry no readable surface.
-        StatementObject::Memory(_) | StatementObject::Statement(_) => String::new(),
-    }
-}
-
-/// Extract capitalized whitespace-delimited runs from `text` — Latin
-/// proper-noun surfaces like "Niraj Georgian" or "Web Summit". A run is a
-/// maximal sequence of tokens whose first character is uppercase. Mirrors the
-/// read-side anchor's surface mining so write- and read-time entity discovery
-/// agree.
-fn capitalized_runs(text: &str) -> Vec<String> {
-    let mut runs: Vec<String> = Vec::new();
-    let mut current: Vec<&str> = Vec::new();
-    for raw in text.split_whitespace() {
-        let tok = raw.trim_matches(|c: char| !c.is_alphanumeric());
-        let starts_upper = tok.chars().next().is_some_and(char::is_uppercase);
-        if starts_upper {
-            current.push(tok);
-        } else if !current.is_empty() {
-            runs.push(current.join(" "));
-            current.clear();
-        }
-    }
-    if !current.is_empty() {
-        runs.push(current.join(" "));
-    }
-    runs
 }
 
 /// Map the pipeline's per-tier outcome bytes onto the metric atomics.
@@ -9408,11 +8698,10 @@ fn classify_apply_failures(
     ctx: &WorkerContext,
     items: &[ExtractorEnqueue],
     decisions: &mut [StageDecision],
-    hype: &mut [HypeSettlement],
 ) {
     let now = now_unix_nanos();
     let mut state = worker.apply_failures.lock();
-    for (((memory_id, _), decision), hype) in items.iter().zip(decisions).zip(hype) {
+    for ((memory_id, _), decision) in items.iter().zip(decisions) {
         let memory_id = *memory_id;
         let (label, deterministic, reason) = match &*decision {
             StageDecision::AppliedFailed {
@@ -9429,12 +8718,7 @@ fn classify_apply_failures(
             ),
             StageDecision::GateFailed { reason } => ("gate_abandoned", false, reason.as_str()),
             StageDecision::ClassifierDeferred => continue,
-            _ if *hype == HypeSettlement::TimedOut => {
-                ("apply_abandoned_exhausted", false, HYPE_TIMEOUT_REASON)
-            }
-            StageDecision::Applied { .. } | StageDecision::AlreadyExtracted
-                if *hype == HypeSettlement::Settled =>
-            {
+            StageDecision::Applied { .. } | StageDecision::AlreadyExtracted => {
                 clear_apply_failure(&mut state, memory_id);
                 continue;
             }
@@ -9468,9 +8752,6 @@ fn classify_apply_failures(
                     reason,
                     "extractor work abandoned; backfill is the recovery path",
                 );
-                if *hype == HypeSettlement::TimedOut {
-                    *hype = HypeSettlement::Abandoned;
-                }
                 if matches!(
                     &*decision,
                     StageDecision::AppliedFailed { .. }
@@ -10195,7 +9476,6 @@ mod tests {
             CycleDeadline::new(Instant::now(), worker.config.max_runtime),
         )
         .await
-        .0
     }
 
     /// Resolves the memory's owning namespace exactly as the derivation pass
@@ -10400,32 +9680,6 @@ mod tests {
         ];
         let names = select_candidate_predicates(&query, &cands, 20);
         assert_eq!(names, vec!["real"]);
-    }
-
-    #[test]
-    fn humanize_qname_strips_namespace_and_underscores() {
-        assert_eq!(humanize_qname("brain:works_at"), "works at");
-        assert_eq!(humanize_qname("brain:reports_to"), "reports to");
-        // No namespace prefix: pass through with underscores spaced.
-        assert_eq!(humanize_qname("favorite_color"), "favorite color");
-        // No underscores, no namespace: unchanged.
-        assert_eq!(humanize_qname("knows"), "knows");
-    }
-
-    #[test]
-    fn capitalized_runs_groups_proper_nouns() {
-        // Multi-word run joins; lowercase tokens break the run.
-        assert_eq!(
-            capitalized_runs("Niraj Georgian works at Infosys today"),
-            vec!["Niraj Georgian".to_string(), "Infosys".to_string()]
-        );
-        // Trailing punctuation is trimmed before grouping.
-        assert_eq!(
-            capitalized_runs("met Meera, then Priya."),
-            vec!["Meera".to_string(), "Priya".to_string()]
-        );
-        // No capitalized tokens → empty.
-        assert!(capitalized_runs("all lowercase here").is_empty());
     }
 
     fn outcome(pattern: u8, classifier: u8, llm: u8) -> PipelineOutcome {
@@ -16370,723 +15624,6 @@ define kind audit_entry {
         );
     }
 
-    #[derive(Default)]
-    struct InterruptibleHypeClient {
-        block: std::sync::atomic::AtomicBool,
-        pending: std::sync::atomic::AtomicBool,
-        timeout_nanos: AtomicU64,
-        calls: AtomicU64,
-    }
-
-    impl brain_llm::LlmClient for InterruptibleHypeClient {
-        fn complete(&self, request: brain_llm::LlmRequest) -> brain_llm::client::LlmFuture<'_> {
-            Box::pin(async move {
-                self.calls.fetch_add(1, Ordering::Relaxed);
-                self.timeout_nanos
-                    .store(request.timeout.as_nanos() as u64, Ordering::Relaxed);
-                let target = request.messages[0].content.contains("Alice likes coffee");
-                let sibling = request.messages[0].content.contains("A sibling memory");
-                if target && self.block.load(Ordering::Relaxed) {
-                    self.pending.store(true, Ordering::Relaxed);
-                    let (sender, receiver) = tokio::sync::oneshot::channel();
-                    let timeout = request.timeout;
-                    std::thread::spawn(move || {
-                        std::thread::sleep(timeout);
-                        let _ = sender.send(());
-                    });
-                    let _ = receiver.await;
-                    return Err(brain_llm::LlmError::Timeout);
-                }
-                Ok(brain_llm::LlmResponse {
-                    content: if target {
-                        "What does Alice like?".into()
-                    } else if sibling {
-                        "What is the sibling about?".into()
-                    } else {
-                        String::new()
-                    },
-                    tokens_in: 0,
-                    tokens_out: 0,
-                    cache_creation_input_tokens: 0,
-                    cache_read_input_tokens: 0,
-                    cost_micro_usd: 0,
-                    model_version: self.model().into(),
-                    truncated: false,
-                })
-            })
-        }
-
-        fn model(&self) -> &str {
-            "extractor-test-hype"
-        }
-
-        fn model_id_hash(&self) -> u64 {
-            brain_llm::client::model_id_hash(self.model())
-        }
-    }
-
-    fn test_hype(
-        ctx: &WorkerContext,
-        cache_dir: &std::path::Path,
-        client: Arc<InterruptibleHypeClient>,
-        dispatcher: brain_ops::index::text_indexer::MemoryTextDispatcher,
-    ) -> HypeGenerator {
-        HypeGenerator::new(
-            Arc::new(brain_llm::FixedResolver::new(client)),
-            ctx.ops.executor.embedder.clone(),
-            Arc::new(parking_lot::RwLock::new(
-                brain_index::HypeHnswIndex::new(brain_index::hype_default_params()).unwrap(),
-            )),
-            ctx.ops.executor.stores.clone(),
-            brain_ops::index::text_indexer::LexicalUpdates::new(Some(Arc::new(dispatcher)), None),
-            Arc::new(parking_lot::Mutex::new(
-                brain_metadata::llm_cache::LlmCacheDb::open(cache_dir.join("llm_cache.redb"))
-                    .unwrap(),
-            )),
-            1,
-        )
-    }
-
-    struct CoffeeFactExtractor;
-
-    impl Extractor for CoffeeFactExtractor {
-        fn id(&self) -> ExtractorId {
-            ExtractorId::from(91)
-        }
-
-        fn kind(&self) -> brain_core::ExtractorKind {
-            brain_core::ExtractorKind::Pattern
-        }
-
-        fn name(&self) -> &str {
-            "brain:coffee_fact"
-        }
-
-        fn extractor_version(&self) -> u32 {
-            1
-        }
-
-        fn run<'a>(
-            &'a self,
-            _ctx: &'a ExtractionContext<'a>,
-            mem: &'a CoreMemory,
-        ) -> brain_extractors::ExtractionFuture<'a> {
-            Box::pin(async move {
-                let items = if mem.text.as_deref() == Some("Alice likes coffee") {
-                    vec![
-                        __alice(),
-                        __entity_stmt("brain:likes", "coffee", false, StatementKind::Fact, None),
-                    ]
-                } else {
-                    Vec::new()
-                };
-                ExtractionResult::success(items, 0, 0)
-            })
-        }
-    }
-
-    #[test]
-    fn committed_extraction_settles_when_hype_is_interrupted() {
-        use brain_metadata::tables::memory::MEMORIES_TABLE;
-        use std::time::Duration;
-
-        let (mut worker, ctx, metadata) = __join_env();
-        let cache_dir = tempfile::tempdir().unwrap();
-        let client = Arc::new(InterruptibleHypeClient::default());
-        client.block.store(true, Ordering::Relaxed);
-        let (dispatcher, _text_receiver) =
-            brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
-        worker = worker.with_hype(test_hype(
-            &ctx,
-            cache_dir.path(),
-            client.clone(),
-            dispatcher,
-        ));
-        worker.knobs.skip_already_extracted = true;
-        worker.knobs.hype_refresh_per_cycle = 0;
-        let (hint_tx, hint_rx) = flume::bounded(1);
-        worker.queue = hint_rx;
-        ctx.ops
-            .extractor_registry
-            .write()
-            .register(Arc::new(CoffeeFactExtractor));
-
-        let target = MemoryId::pack(__ts().namespace().raw(), 1, 1);
-        let sibling = MemoryId::pack(__ts().namespace().raw(), 2, 1);
-        for (id, text) in [
-            (target, "Alice likes coffee"),
-            (sibling, "A sibling memory"),
-        ] {
-            __seed_memory_row(&metadata, id, __ts());
-            let wtxn = metadata.write_txn().unwrap();
-            brain_metadata::tables::memory_payload::put_text_self_scoped(
-                &wtxn,
-                metadata.subject_keys(),
-                id,
-                text.as_bytes(),
-            )
-            .unwrap();
-            brain_metadata::extraction_queue_enqueue(&wtxn, id, now_unix_nanos()).unwrap();
-            wtxn.commit().unwrap();
-        }
-
-        let audit = |id| {
-            let rtxn = metadata.read_txn().unwrap();
-            brain_metadata::pipeline_audit_entry(&rtxn, id).unwrap()
-        };
-        let has_questions = |id| {
-            let rtxn = metadata.aids().unwrap().read_txn().unwrap();
-            hype_has_vectors(&rtxn, id).unwrap()
-        };
-        let mut events = ctx.ops.events.receiver();
-        glommio::LocalExecutor::default().run(async {
-            let trigger_shutdown = async {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                loop {
-                    if client.pending.load(Ordering::Relaxed)
-                        && has_questions(sibling)
-                        && audit(target).is_some()
-                        && audit(sibling).is_some()
-                    {
-                        break;
-                    }
-                    assert!(Instant::now() < deadline, "chunk did not reach both stages");
-                    sleep(Duration::from_millis(1)).await;
-                }
-                ctx.shutdown.store(true, Ordering::Relaxed);
-            };
-            let (processed, ()) = futures_lite::future::zip(
-                process_chunk(
-                    &worker,
-                    &ctx,
-                    &metadata,
-                    &[target, sibling],
-                    CycleDeadline::new(Instant::now(), Duration::from_secs(10)),
-                ),
-                trigger_shutdown,
-            )
-            .await;
-            assert_eq!(processed.drained, 2);
-
-            let payload = std::iter::from_fn(|| events.try_recv().ok())
-                .filter(|event| event.memory_id == target)
-                .find_map(|event| match event.stage_payload {
-                    Some(StagePayload::Extractor(payload)) => Some(payload),
-                    _ => None,
-                })
-                .expect("committed extraction must publish despite interrupted HyPE");
-            assert_eq!(payload.audit_status, StageAuditStatus::Succeeded);
-            assert_eq!(payload.statement_count, 1);
-            assert_eq!(payload.entity_count, 1);
-            let rtxn = metadata.read_txn().unwrap();
-            let memories = rtxn.open_table(MEMORIES_TABLE).unwrap();
-            let row = memories.get(&target.to_be_bytes()).unwrap().unwrap();
-            assert_eq!(row.value().kind().unwrap(), MemoryKind::Semantic);
-            assert_eq!(load_pending_batch(&worker, &ctx, 2).unwrap(), vec![target]);
-            assert!(!has_questions(target));
-            let committed = audit(target).unwrap();
-            assert_eq!(committed.attempts, 1);
-            assert!(worker.apply_failures.lock().is_empty());
-            let audit_count = brain_metadata::audit_by_memory(&rtxn, target, 16)
-                .unwrap()
-                .len();
-            drop(row);
-            drop(memories);
-            drop(rtxn);
-
-            client.block.store(false, Ordering::Relaxed);
-            ctx.shutdown.store(false, Ordering::Relaxed);
-            hint_tx
-                .send((target, Arc::from("Alice likes coffee")))
-                .unwrap();
-            assert_eq!(do_extractor_cycle_inner(&worker, &ctx).await.unwrap(), 1);
-            assert!(load_pending_batch(&worker, &ctx, 2).unwrap().is_empty());
-            assert!(has_questions(target));
-            let replayed = audit(target).unwrap();
-            assert_eq!(
-                replayed.extracted_at_unix_nanos,
-                committed.extracted_at_unix_nanos,
-            );
-            assert_eq!(replayed.attempts, committed.attempts);
-            let rtxn = metadata.read_txn().unwrap();
-            assert_eq!(
-                brain_metadata::audit_by_memory(&rtxn, target, 16)
-                    .unwrap()
-                    .len(),
-                audit_count,
-            );
-        });
-    }
-
-    #[test]
-    fn extractor_hype_deadline_caps_retries_and_advances_refresh_on_timeout() {
-        use std::time::Duration;
-
-        let (mut worker, ctx, metadata) = __join_env();
-        let cache_dir = tempfile::tempdir().unwrap();
-        let client = Arc::new(InterruptibleHypeClient::default());
-        client.block.store(true, Ordering::Relaxed);
-        let (dispatcher, _text_receiver) =
-            brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
-        worker = worker.with_hype(test_hype(
-            &ctx,
-            cache_dir.path(),
-            client.clone(),
-            dispatcher,
-        ));
-        worker.retry_policy.max_apply_attempts_per_memory = 2;
-        worker.knobs.skip_already_extracted = true;
-        worker.knobs.hype_refresh_per_cycle = 0;
-        let (hint_tx, hint_rx) = flume::bounded(1);
-        worker.queue = hint_rx;
-        ctx.ops
-            .extractor_registry
-            .write()
-            .register(Arc::new(CoffeeFactExtractor));
-
-        let target = MemoryId::pack(__ts().namespace().raw(), 1, 1);
-        let text = "Alice likes coffee";
-        __seed_memory_row(&metadata, target, __ts());
-        let wtxn = metadata.write_txn().unwrap();
-        brain_metadata::tables::memory_payload::put_text_self_scoped(
-            &wtxn,
-            metadata.subject_keys(),
-            target,
-            text.as_bytes(),
-        )
-        .unwrap();
-        brain_metadata::extraction_queue_enqueue(&wtxn, target, now_unix_nanos()).unwrap();
-        wtxn.commit().unwrap();
-
-        glommio::LocalExecutor::default().run(async {
-            let margin = Duration::from_millis(500);
-            worker.config.max_runtime = Duration::from_millis(200);
-            hint_tx.send((target, Arc::from(text))).unwrap();
-            let started = Instant::now();
-            assert_eq!(do_extractor_cycle_inner(&worker, &ctx).await.unwrap(), 1);
-            assert!(started.elapsed() < worker.config.max_runtime + margin);
-            assert_eq!(client.timeout_nanos.load(Ordering::Relaxed), 0);
-            let metrics = worker.metrics.snapshot();
-            assert_eq!(metrics.hype_deadline_deferrals_total, 1);
-            assert_eq!(metrics.hype_deadline_timeouts_total, 0);
-            assert!(worker.apply_failures.lock().is_empty());
-            assert_eq!(client.calls.load(Ordering::Relaxed), 0);
-            assert_eq!(load_pending_batch(&worker, &ctx, 2).unwrap(), vec![target]);
-
-            let budget = Duration::from_secs(2);
-            let limit = worker.retry_policy.max_apply_attempts_per_memory;
-            let queued = || {
-                let rtxn = metadata.read_txn().unwrap();
-                brain_metadata::extraction_queue_drain(&rtxn, 2)
-                    .unwrap()
-                    .iter()
-                    .any(|(id, _)| *id == target)
-            };
-            for attempt in 1..=limit {
-                worker.config.max_runtime = budget;
-                hint_tx.send((target, Arc::from(text))).unwrap();
-                let started = Instant::now();
-                assert_eq!(do_extractor_cycle_inner(&worker, &ctx).await.unwrap(), 1);
-                assert!(started.elapsed() < budget + margin);
-                let timeout = Duration::from_nanos(client.timeout_nanos.load(Ordering::Relaxed));
-                assert!(!timeout.is_zero() && timeout <= budget);
-                let metrics = worker.metrics.snapshot();
-                assert_eq!(metrics.hype_deadline_timeouts_total, u64::from(attempt));
-                assert_eq!(client.calls.load(Ordering::Relaxed), u64::from(attempt));
-                assert_eq!(queued(), attempt < limit);
-                assert!(load_pending_batch(&worker, &ctx, 2).unwrap().is_empty());
-                if attempt < limit {
-                    {
-                        let mut state = worker.apply_failures.lock();
-                        let failure = state.get_mut(&target).unwrap();
-                        assert_eq!(failure.attempts, attempt);
-                        failure.next_due_unix_nanos = 0;
-                    }
-
-                    worker.config.max_runtime = Duration::from_millis(200);
-                    hint_tx.send((target, Arc::from(text))).unwrap();
-                    assert_eq!(do_extractor_cycle_inner(&worker, &ctx).await.unwrap(), 1);
-                    assert_eq!(worker.apply_failures.lock()[&target].attempts, attempt);
-                    assert_eq!(client.calls.load(Ordering::Relaxed), u64::from(attempt));
-                    assert!(queued());
-                } else {
-                    assert!(worker.apply_failures.lock().is_empty());
-                    assert_eq!(metrics.apply_dropped_total["apply_abandoned_exhausted"], 1);
-                }
-            }
-
-            hint_tx.send((target, Arc::from(text))).unwrap();
-            assert_eq!(do_extractor_cycle_inner(&worker, &ctx).await.unwrap(), 0);
-            assert_eq!(client.calls.load(Ordering::Relaxed), u64::from(limit));
-
-            let namespace = target.namespace();
-            let bookmark = worker.refresh.lock().resume_after(namespace);
-            for (refresh_budget, expected_bookmark) in [
-                (Duration::from_millis(200), bookmark),
-                (budget, Some(target)),
-            ] {
-                let mut cycle = worker.refresh.lock().begin(
-                    &[namespace],
-                    RefreshBudget::new(1).unwrap(),
-                    |ns| *ns,
-                );
-                let turn = cycle.next_turn(&worker.refresh.lock(), || false).unwrap();
-                let started = Instant::now();
-                let deadline = CycleDeadline::new(started, refresh_budget);
-                let report = run_refresh_turn(
-                    &worker,
-                    &ctx,
-                    &metadata,
-                    worker.hype.as_ref().unwrap(),
-                    &turn,
-                    deadline,
-                    || deadline.expired(),
-                )
-                .await;
-                cycle.finish(&mut worker.refresh.lock(), turn, report);
-                assert!(started.elapsed() < refresh_budget + margin);
-                assert_eq!(
-                    worker.refresh.lock().resume_after(namespace),
-                    expected_bookmark,
-                );
-            }
-            let metrics = worker.metrics.snapshot();
-            assert_eq!(metrics.hype_deadline_deferrals_total, 3);
-            assert_eq!(metrics.hype_deadline_timeouts_total, u64::from(limit) + 1);
-            assert_eq!(client.calls.load(Ordering::Relaxed), u64::from(limit) + 1);
-        });
-    }
-
-    #[test]
-    fn hype_fairness_yields_between_ready_items_and_preserves_input_order() {
-        use std::cell::RefCell;
-
-        let expected = [
-            HypeSettlement::Settled,
-            HypeSettlement::TimedOut,
-            HypeSettlement::Deferred,
-        ];
-        let progress = RefCell::new(Vec::new());
-        let (allow_first, first_ready) = flume::bounded(1);
-        let items = expected.into_iter().enumerate().map(|(index, settlement)| {
-            let progress = &progress;
-            let first_ready = &first_ready;
-            async move {
-                if index == 0 {
-                    first_ready.recv_async().await.unwrap();
-                }
-                progress.borrow_mut().push(index);
-                settlement
-            }
-        });
-
-        let actual = block_on(async {
-            let mut background = std::pin::pin!(settle_hype_items(items));
-            assert!(futures_lite::future::poll_once(background.as_mut())
-                .await
-                .is_none());
-            // One ready item has finished while the first input is still
-            // blocked. The other ready item must give this foreground poll a turn.
-            assert_eq!(progress.borrow().len(), 1);
-            assert_ne!(progress.borrow()[0], 0);
-            let foreground = async {
-                progress.borrow_mut().push(3);
-                allow_first.try_send(()).unwrap();
-            };
-            foreground.await;
-            background.await
-        });
-        assert_eq!(actual, expected);
-        assert_eq!(progress.borrow()[1], 3);
-        assert_eq!(progress.borrow().len(), 4);
-    }
-
-    #[test]
-    fn hype_refresh_serves_every_namespace() {
-        let (mut worker, ctx, _) = __join_env();
-        worker.config.max_runtime = std::time::Duration::from_secs(30);
-        let cache_dir = tempfile::tempdir().unwrap();
-        let (dispatcher, _text_receiver) =
-            brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
-        worker = worker.with_hype(test_hype(
-            &ctx,
-            cache_dir.path(),
-            Arc::new(InterruptibleHypeClient::default()),
-            dispatcher,
-        ));
-        worker.knobs.hype_refresh_per_cycle = 6;
-        let stores = &ctx.ops.executor.stores;
-        for name in ["refresh_a", "refresh_b"] {
-            stores.get(__registry_id(&ctx, name)).unwrap();
-        }
-        let targets = stores.sweep_namespaces();
-        assert_eq!(targets.len(), 3);
-        for (namespace, store) in &targets {
-            let scope = brain_metadata::RowScope::from_bytes(namespace.raw(), [0xA1; 16]);
-            for slot in 1..=20 {
-                __seed_memory_row(store, MemoryId::pack(namespace.raw(), slot, 1), scope);
-            }
-        }
-
-        let (hint_tx, hint_rx) = flume::bounded(1);
-        worker.queue = hint_rx;
-        let hint = MemoryId::pack(targets[0].0.raw(), 1, 1);
-        glommio::LocalExecutor::default().run(async {
-            for slot in (2..=20).step_by(2) {
-                hint_tx.send((hint, Arc::from(""))).unwrap();
-                assert_eq!(do_extractor_cycle_inner(&worker, &ctx).await.unwrap(), 0);
-                let schedule = worker.refresh.lock();
-                for (namespace, _) in &targets {
-                    assert_eq!(
-                        schedule.resume_after(*namespace),
-                        Some(MemoryId::pack(namespace.raw(), slot, 1)),
-                    );
-                }
-            }
-
-            hint_tx.send((hint, Arc::from(""))).unwrap();
-            assert_eq!(do_extractor_cycle_inner(&worker, &ctx).await.unwrap(), 0);
-            let schedule = worker.refresh.lock();
-            for (namespace, _) in &targets {
-                assert_eq!(schedule.resume_after(*namespace), None);
-            }
-        });
-    }
-
-    #[test]
-    fn hype_refresh_reaches_idle_namespace_before_a_busy_one_expires_the_deadline() {
-        use std::time::Duration;
-
-        struct SlowExtractor(Duration);
-
-        impl Extractor for SlowExtractor {
-            fn id(&self) -> ExtractorId {
-                ExtractorId::from(92)
-            }
-
-            fn kind(&self) -> brain_core::ExtractorKind {
-                brain_core::ExtractorKind::Pattern
-            }
-
-            fn name(&self) -> &str {
-                "brain:slow"
-            }
-
-            fn extractor_version(&self) -> u32 {
-                1
-            }
-
-            fn run<'a>(
-                &'a self,
-                _ctx: &'a ExtractionContext<'a>,
-                _mem: &'a CoreMemory,
-            ) -> brain_extractors::ExtractionFuture<'a> {
-                std::thread::sleep(self.0);
-                Box::pin(async move { ExtractionResult::success(Vec::new(), 0, 0) })
-            }
-        }
-
-        let (mut worker, ctx, metadata) = __join_env();
-        let cache_dir = tempfile::tempdir().unwrap();
-        let (dispatcher, _text_receiver) =
-            brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
-        worker = worker.with_hype(test_hype(
-            &ctx,
-            cache_dir.path(),
-            Arc::new(InterruptibleHypeClient::default()),
-            dispatcher,
-        ));
-        worker.knobs.skip_already_extracted = true;
-        worker.knobs.hype_refresh_per_cycle = 6;
-        worker.config.max_runtime = Duration::from_millis(200);
-        ctx.ops
-            .extractor_registry
-            .write()
-            .register(Arc::new(SlowExtractor(Duration::from_millis(400))));
-
-        let idle = __ts().namespace();
-        for slot in 1..=5 {
-            __seed_memory_row(&metadata, MemoryId::pack(idle.raw(), slot, 1), __ts());
-        }
-        let busy = __registry_id(&ctx, "refresh_busy");
-        assert!(idle < busy);
-        let busy_store = ctx.ops.executor.stores.get(busy).unwrap();
-        let busy_scope = brain_metadata::RowScope::from_bytes(busy.raw(), [0xA1; 16]);
-        let queued = MemoryId::pack(busy.raw(), 1, 1);
-        let text = "Alice likes coffee";
-        __seed_memory_row(&busy_store, queued, busy_scope);
-        let wtxn = busy_store.write_txn().unwrap();
-        brain_metadata::tables::memory_payload::put_text_self_scoped(
-            &wtxn,
-            busy_store.subject_keys(),
-            queued,
-            text.as_bytes(),
-        )
-        .unwrap();
-        brain_metadata::extraction_queue_enqueue(&wtxn, queued, now_unix_nanos()).unwrap();
-        wtxn.commit().unwrap();
-
-        let (hint_tx, hint_rx) = flume::bounded(1);
-        worker.queue = hint_rx;
-        glommio::LocalExecutor::default().run(async {
-            hint_tx.send((queued, Arc::from(text))).unwrap();
-            do_extractor_cycle_inner(&worker, &ctx).await.unwrap();
-            assert_eq!(
-                worker.refresh.lock().resume_after(idle),
-                Some(MemoryId::pack(idle.raw(), 3, 1)),
-            );
-        });
-    }
-
-    #[test]
-    fn hype_refresh_turn_resumes_strictly_after_bookmark() {
-        let (worker, ctx, metadata) = __join_env();
-        let cache_dir = tempfile::tempdir().unwrap();
-        let (dispatcher, _text_receiver) =
-            brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
-        let hype = test_hype(
-            &ctx,
-            cache_dir.path(),
-            Arc::new(InterruptibleHypeClient::default()),
-            dispatcher,
-        );
-        let scope = __ts();
-        let namespace = scope.namespace();
-        let rows = [1, 3, 9].map(|slot| MemoryId::pack(namespace.raw(), slot, 1));
-        for id in rows {
-            __seed_memory_row(&metadata, id, scope);
-        }
-
-        glommio::LocalExecutor::default().run(async {
-            let deadline = CycleDeadline::new(Instant::now(), std::time::Duration::from_secs(30));
-            let mut schedule = RefreshSchedule::default();
-            for expected in rows {
-                let mut cycle =
-                    schedule.begin(&[namespace], RefreshBudget::new(1).unwrap(), |ns| *ns);
-                let turn = cycle.next_turn(&schedule, || false).unwrap();
-                let report =
-                    run_refresh_turn(&worker, &ctx, &metadata, &hype, &turn, deadline, || {
-                        deadline.expired()
-                    })
-                    .await;
-                cycle.finish(&mut schedule, turn, report);
-                assert_eq!(schedule.resume_after(namespace), Some(expected));
-            }
-        });
-    }
-
-    #[test]
-    fn hype_refresh_storage_fault_warns_once_and_keeps_bookmark() {
-        use brain_metadata::tables::memory::MEMORIES_TABLE;
-
-        assert_hype_refresh_fault_keeps_bookmark(&["namespace", "error"], |metadata| {
-            let wtxn = metadata.write_txn().unwrap();
-            assert!(wtxn.delete_table(MEMORIES_TABLE).unwrap());
-            wtxn.commit().unwrap();
-        });
-    }
-
-    #[test]
-    fn hype_refresh_foreign_namespace_warns_once_and_keeps_bookmark() {
-        assert_hype_refresh_fault_keeps_bookmark(&["namespace", "memory_id"], |metadata| {
-            let foreign_scope = brain_metadata::RowScope::from_bytes(1, [0xA1; 16]);
-            let foreign_id = MemoryId::pack(foreign_scope.namespace().raw(), 1, 1);
-            __seed_memory_row(metadata, foreign_id, foreign_scope);
-        });
-    }
-
-    fn assert_hype_refresh_fault_keeps_bookmark(
-        expected_fields: &'static [&'static str],
-        inject_fault: impl FnOnce(&brain_metadata::MetadataDb),
-    ) {
-        use std::sync::atomic::AtomicUsize;
-        use tracing::span::{Attributes, Id, Record};
-        use tracing::{Event, Level, Metadata, Subscriber};
-
-        struct RefreshWarnings(Arc<AtomicUsize>, &'static [&'static str]);
-
-        impl Subscriber for RefreshWarnings {
-            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-                metadata.is_event()
-                    && metadata.target() == "brain_workers::extractor"
-                    && *metadata.level() == Level::WARN
-            }
-
-            fn event(&self, event: &Event<'_>) {
-                if self.enabled(event.metadata()) {
-                    let fields = event
-                        .metadata()
-                        .fields()
-                        .iter()
-                        .map(|field| field.name())
-                        .filter(|name| *name != "message");
-                    assert!(fields.eq(self.1.iter().copied()));
-                    self.0.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-
-            fn new_span(&self, _: &Attributes<'_>) -> Id {
-                Id::from_u64(1)
-            }
-            fn record(&self, _: &Id, _: &Record<'_>) {}
-            fn record_follows_from(&self, _: &Id, _: &Id) {}
-            fn enter(&self, _: &Id) {}
-            fn exit(&self, _: &Id) {}
-        }
-
-        let (worker, ctx, metadata) = __join_env();
-        let cache_dir = tempfile::tempdir().unwrap();
-        let (dispatcher, _text_receiver) =
-            brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
-        let hype = test_hype(
-            &ctx,
-            cache_dir.path(),
-            Arc::new(InterruptibleHypeClient::default()),
-            dispatcher,
-        );
-        let scope = __ts();
-        let namespace = scope.namespace();
-        let bookmark = MemoryId::pack(namespace.raw(), 1, 1);
-        __seed_memory_row(&metadata, bookmark, scope);
-        let deadline = CycleDeadline::new(Instant::now(), std::time::Duration::from_secs(30));
-        let mut schedule = RefreshSchedule::default();
-        let mut cycle = schedule.begin(&[namespace], RefreshBudget::new(1).unwrap(), |ns| *ns);
-        let turn = cycle.next_turn(&schedule, || false).unwrap();
-        let report = futures_lite::future::block_on(run_refresh_turn(
-            &worker,
-            &ctx,
-            &metadata,
-            &hype,
-            &turn,
-            deadline,
-            || false,
-        ));
-        cycle.finish(&mut schedule, turn, report);
-        assert_eq!(schedule.resume_after(namespace), Some(bookmark));
-
-        inject_fault(&metadata);
-
-        let mut cycle = schedule.begin(&[namespace], RefreshBudget::new(1).unwrap(), |ns| *ns);
-        let turn = cycle.next_turn(&schedule, || false).unwrap();
-        let warnings = Arc::new(AtomicUsize::new(0));
-        let subscriber = RefreshWarnings(warnings.clone(), expected_fields);
-        let report = tracing::subscriber::with_default(subscriber, || {
-            futures_lite::future::block_on(run_refresh_turn(
-                &worker,
-                &ctx,
-                &metadata,
-                &hype,
-                &turn,
-                deadline,
-                || false,
-            ))
-        });
-        cycle.finish(&mut schedule, turn, report);
-        assert_eq!(warnings.load(Ordering::Relaxed), 1);
-        assert_eq!(schedule.resume_after(namespace), Some(bookmark));
-        assert!(cycle.next_turn(&schedule, || false).is_none());
-    }
-
     #[test]
     fn extractor_shutdown_interrupts_idle_cycle_wait() {
         use std::time::Duration;
@@ -17831,16 +16368,6 @@ define kind audit_entry {
                 .get(target().namespace())
                 .unwrap();
             let aids = store.aids().expect("the owning namespace has an aid cache");
-            let cache_dir = tempfile::tempdir().unwrap();
-            let client = Arc::new(super::InterruptibleHypeClient::default());
-            let (dispatcher, _rx) =
-                brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
-            env.worker = env.worker.with_hype(super::test_hype(
-                &env.ctx,
-                cache_dir.path(),
-                client.clone(),
-                dispatcher,
-            ));
             let port = FakePort::new(
                 env.running.clone(),
                 vec![(target(), vec![input(1), input(2), input(3)])],
@@ -17850,11 +16377,6 @@ define kind audit_entry {
                 .run(async { env.worker.run_cycle(&env.ctx).await.unwrap() });
             assert_eq!(drained, 3, "all three exact-space memories were derived");
             assert_eq!(port.commits().len(), 3);
-            assert_eq!(
-                client.calls.load(Ordering::Relaxed),
-                0,
-                "the HyPE provider was asked for an exact-space memory",
-            );
             let rtxn = aids.read_txn().unwrap();
             for slot in 1..=3 {
                 assert!(!brain_metadata::hype_has_vectors(&rtxn, input(slot).memory_id()).unwrap());

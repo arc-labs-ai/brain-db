@@ -1,11 +1,5 @@
 //! The concrete workers. Each is a peer module here; the crate root
 //! re-exports the public surface.
-//!
-//! There are more modules here than there are [`WorkerKind`] variants:
-//! `hype` is not independently scheduled. The extractor worker owns it
-//! and spawns it per shard.
-//!
-//! [`WorkerKind`]: crate::config::WorkerKind
 
 use brain_core::MemoryId;
 use brain_metadata::tables::memory::MEMORIES_TABLE;
@@ -21,7 +15,6 @@ pub mod backfill;
 pub mod cache_evict;
 pub mod causal_edge;
 pub mod confidence_sweep;
-pub mod consolidation;
 pub mod counter_reconcile;
 mod cycle_deadline;
 pub mod decay;
@@ -32,8 +25,6 @@ pub mod extractor;
 pub mod forget_cascade;
 pub mod frame_reclaim;
 pub mod hnsw_maint;
-mod hype;
-mod hype_refresh;
 pub mod idempotency_cleanup;
 pub mod llm_cache_sweeper;
 pub mod predicate_gc;
@@ -49,13 +40,11 @@ pub mod space_entity_index;
 pub mod space_graph_warm;
 pub mod space_link;
 pub mod stale_extraction_detector;
-pub mod statement_embed;
 pub mod statement_reclaim;
 pub mod supersession_sweeper;
 pub mod temporal_edge;
 pub mod wal_retention;
 
-pub use hype::{HypeGenOutcome, HypeGenerator};
 pub use residency::{
     DisabledResidencySource, ResidencyPass, ResidencyPassError, ResidencyPassFuture,
     ResidencySource, ResidencyWorker,

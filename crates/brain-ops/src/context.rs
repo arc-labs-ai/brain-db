@@ -22,6 +22,7 @@ use brain_llm::LlmCredentialResolver;
 use brain_metadata::LlmCacheDb;
 use brain_planner::executor::ResidentSpaceRead;
 use brain_planner::{ExecutorContext, PlannerContext};
+#[cfg(feature = "rerank")]
 use brain_rerank::RerankService;
 use parking_lot::{Mutex, RwLock};
 
@@ -73,6 +74,7 @@ pub enum CrossEncoderSlot {
     /// inner handle is the off-core rerank service: every concurrent
     /// rerank call on this shard funnels through its worker thread,
     /// so the forward pass never blocks the shard core.
+    #[cfg(feature = "rerank")]
     Enabled(Arc<RerankService>),
     /// Operator set `rerank.enabled = false` in config. Recall runs
     /// RRF-only — no rerank stage, no error.
@@ -83,13 +85,18 @@ impl CrossEncoderSlot {
     /// True iff the operator enabled rerank and the model loaded.
     #[must_use]
     pub fn is_enabled(&self) -> bool {
-        matches!(self, Self::Enabled(_))
+        match self {
+            #[cfg(feature = "rerank")]
+            Self::Enabled(_) => true,
+            Self::Disabled => false,
+        }
     }
 
     /// Borrow the underlying rerank service. `None` when the slot is
     /// `Disabled` — the executor's always-on rerank stage skips and
     /// returns RRF-only ordering.
     #[must_use]
+    #[cfg(feature = "rerank")]
     pub fn as_arc(&self) -> Option<&Arc<RerankService>> {
         match self {
             Self::Enabled(e) => Some(e),

@@ -42,6 +42,7 @@ use brain_index::{
     SemanticRetrieverConfig, SemanticScope, SpaceVectorSource,
 };
 use brain_metadata::MetadataDb;
+#[cfg(feature = "rerank")]
 use brain_rerank::RerankService;
 use futures_lite::future::poll_fn;
 
@@ -52,7 +53,9 @@ use crate::retrieval::planner::{
     PreFilterSet, PushdownTarget, QueryPlan, RetrieverConfig, LIST_MAX_TOP_N, MAX_TOP_N,
 };
 use crate::retrieval::recency::apply_recency_boost;
-use crate::retrieval::rerank::{rerank_top_n, RerankCandidate, RERANK_TOP_N};
+use crate::retrieval::rerank::RerankCandidate;
+#[cfg(feature = "rerank")]
+use crate::retrieval::rerank::{rerank_top_n, RERANK_TOP_N};
 use crate::retrieval::router::{GraphAnchorMode, QueryRequest, Retriever};
 
 // ---------------------------------------------------------------------------
@@ -100,6 +103,7 @@ pub struct RetrievalExecutorContext {
     /// blocks on it. When `None` (the operator set
     /// `config.rerank.enabled = false`, or no model is on disk) the
     /// rerank stage is skipped and RRF order wins. No error either way.
+    #[cfg(feature = "rerank")]
     pub cross_encoder: Option<Arc<RerankService>>,
     /// Per-shard by-slot vector source (the arena), threaded from the
     /// shard's `ExecutorContext`. `Some` on the live read path; `None` in
@@ -815,6 +819,7 @@ async fn execute_once(
     // cross-encoder loaded, regardless of any request field. When
     // the operator disabled the load (`cross_encoder` is `None`),
     // the result is RRF-only with no error.
+    #[cfg(feature = "rerank")]
     let (reranked, rerank_outcome) = if ctx.cross_encoder.is_some() {
         rerank_stage(filtered, request, ctx).await
     } else {
@@ -826,6 +831,8 @@ async fn execute_once(
     // single-answer query is never re-ordered. Spreads near-duplicate
     // members across the head before the caller's `top_k` cut, so a list
     // result is distinct items rather than paraphrases of the top one.
+    #[cfg(not(feature = "rerank"))]
+    let (reranked, rerank_outcome) = (filtered, None);
     let mut items = reranked;
     if plan.routing.list_intent {
         apply_diversity(&mut items, ctx);
@@ -906,6 +913,7 @@ async fn execute_once(
 /// runs), then delegates the re-sort to `rerank::rerank_top_n`.
 /// Returns the (possibly re-ordered) fused list plus an outcome tag
 /// for `QueryMetadata`.
+#[cfg(feature = "rerank")]
 async fn rerank_stage(
     fused: Vec<FusedItem>,
     request: &QueryRequest,

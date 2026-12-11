@@ -33,7 +33,6 @@ pub mod query;
 pub mod read_degrade;
 pub mod retriever;
 pub mod schema_migration;
-pub mod statement_embed;
 pub mod temporal_edge;
 pub mod write_stage;
 pub mod writer;
@@ -66,7 +65,6 @@ pub use retriever::{
     RETRIEVER_LATENCY_MS_BUCKETS,
 };
 pub use schema_migration::{SchemaMigrationMetrics, SchemaMigrationMetricsSnapshot};
-pub use statement_embed::{StatementEmbedMetrics, StatementEmbedMetricsSnapshot};
 pub use temporal_edge::{TemporalEdgeMetrics, TemporalEdgeMetricsSnapshot, TemporalSkipReason};
 pub use write_stage::{
     WriteStage, WriteStageMetrics, WriteStageMetricsSnapshot, HNSW_INSERT_MS_BUCKETS,

@@ -233,7 +233,6 @@ service_name = "brain-server"
 # rebuild is due, so a workload sitting in that band reclaims nothing however
 # often it is checked.
 decay_interval_sec = 3600
-consolidation_interval_sec = 300
 hnsw_maintenance_interval_sec = 300
 idempotency_cleanup_interval_sec = 3600
 slot_reclamation_interval_sec = 600
@@ -430,10 +429,3 @@ model_path = "/opt/brain/models/gliner2.5-multi-v1"
 # appears in the extractor log, and raise it further on a reasoning model, whose
 # thinking tokens come out of this same budget.
 max_tokens = 4096
-
-# Write-time hypothetical-question generation. Mandatory and always-on —
-# there is no enable/disable flag, and the credential resolves per namespace
-# from the credential store like the LLM tier. num_questions sizes each
-# call's output and the per-memory question vectors it adds to the index.
-# [extractors.hype]
-# num_questions = 6

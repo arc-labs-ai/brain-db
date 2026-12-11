@@ -145,6 +145,7 @@ fn build_fixture(
         caller_namespace: brain_core::NamespaceId::SYSTEM.raw(),
         caller_space: brain_core::SpaceId::default(),
         scope_mode: brain_metadata::ScopeMode::Space,
+        #[cfg(feature = "rerank")]
         cross_encoder: None,
         space_vectors: None,
         semantic_query: Some(brain_index::SemanticQuery::Text("bench query".into())),

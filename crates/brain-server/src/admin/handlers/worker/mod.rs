@@ -8,9 +8,9 @@
 //!   without restarting the shard. `start` resumes a paused worker
 //!   (and kicks the wake channel so the next cycle runs without
 //!   waiting out the current sleep). `run-now` triggers a single
-//!   immediate cycle. All three refuse the four always-on C0 workers —
-//!   `extractor`, `forget_cascade`, `schema_migration` and
-//!   `statement_embed` — with `403`, and an unregistered name with `400`.
+//!   immediate cycle. All three refuse the always-on C0 workers —
+//!   `extractor`, `forget_cascade` and `schema_migration` — with `403`,
+//!   and an unregistered name with `400`.
 
 mod control;
 mod list;
@@ -30,12 +30,7 @@ pub use list::list;
 /// derived from the scheduler's live registration snapshot, so no
 /// C2 worker is uncontrollable merely because a hand-list went stale,
 /// and no C0 worker becomes pausable by being added to a hand-list.
-const C0_WORKERS: &[&str] = &[
-    "extractor",
-    "forget_cascade",
-    "schema_migration",
-    "statement_embed",
-];
+const C0_WORKERS: &[&str] = &["extractor", "forget_cascade", "schema_migration"];
 
 /// Outcome of validating a worker-control request against the C0 guard
 /// and the live registration snapshot.
@@ -91,7 +86,7 @@ mod tests {
     fn c0_worker_is_rejected() {
         // Every C0 worker is rejected, even when it is registered (the
         // common case) — the C0 guard takes precedence.
-        let registered = ["extractor", "forget_cascade", "statement_embed", "decay"];
+        let registered = ["extractor", "forget_cascade", "schema_migration", "decay"];
         for name in C0_WORKERS {
             assert_eq!(
                 classify_control(name, &registered),
@@ -113,7 +108,7 @@ mod tests {
 
     #[test]
     fn unregistered_name_is_unknown() {
-        let registered = ["decay", "consolidation"];
+        let registered = ["decay", "hnsw_maintenance"];
         assert_eq!(
             classify_control("nonesuch", &registered),
             ControlDecision::Unknown

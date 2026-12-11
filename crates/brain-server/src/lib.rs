@@ -152,11 +152,7 @@ pub fn run() -> ExitCode {
         "configuration loaded"
     );
 
-    tracing::info!(
-        rerank = cfg.rerank.enabled,
-        hype_questions = cfg.extractors.hype.num_questions.max(1),
-        "retrieval configured"
-    );
+    tracing::info!(rerank = cfg.rerank.enabled, "retrieval configured");
 
     // Install the process-wide retrieval tuning from the parsed `[retrieval]`
     // section before any shard or read path runs. This replaces the former
@@ -881,26 +877,6 @@ mod linux_main {
             }
         };
 
-        // Build the configured Summarizer (default `DisabledSummarizer`).
-        // Construction happens once and the resulting `Arc<dyn Summarizer>`
-        // is cloned into each shard's `ShardSpawnConfig`. The LLM backend
-        // takes the same per-namespace resolver every other model-backed
-        // stage uses, so a consolidation run is paid for by the tenant whose
-        // memories it consolidates.
-        let summarizer_resolver: Option<Arc<dyn brain_llm::LlmCredentialResolver>> =
-            Some(Arc::new(
-                crate::shard::credential_resolver::StoreCredentialResolver::new(
-                    credentials.clone(),
-                ),
-            ));
-        let summarizer = match crate::llm::factory::build_summarizer(&cfg, summarizer_resolver) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!(error = %e, "summarizer construction failed");
-                return ExitCode::FAILURE;
-            }
-        };
-
         // This deployment's key material, shared by every shard. Opened
         // before any shard spawns for the same reason the credential store
         // is: a keystore that is configured and will not open means a
@@ -927,7 +903,6 @@ mod linux_main {
         let deps = ShardDeps::new(
             embedder.dispatcher.clone(),
             cue_cache,
-            summarizer.clone(),
             Some(embedder.identity().clone()),
             Some(credentials.clone()),
             key_sources.clone().map(|sources| {

@@ -8,7 +8,7 @@
 //!   `{"index":"<target>","entries":N,"elapsed_ms":N,"shard":N}` —
 //!   rebuild any derived index from authoritative redb state. Unknown
 //!   `index` → 400. All targets rebuild live: the HNSW targets
-//!   `memory_hnsw`, `entity_hnsw`, `hype_hnsw`, `statement_question_hnsw`,
+//!   `memory_hnsw`, `entity_hnsw`,
 //!   `all`, and the tantivy (lexical) targets `tantivy_memory` /
 //!   `tantivy_statement`, which rebuild via the shard's quiesce → rebuild
 //!   → swap dance (both lexical indexes are reconstructed to keep the
@@ -83,10 +83,6 @@ fn target_from_query(s: &str) -> Option<RebuildTarget> {
     match s {
         "memory_hnsw" | "memory" | "ann" => Some(RebuildTarget::MemoryHnsw),
         "entity_hnsw" | "entity" => Some(RebuildTarget::EntityHnsw),
-        "hype_hnsw" | "hype" => Some(RebuildTarget::HypeHnsw),
-        "statement_question_hnsw" | "statement_question" | "question_bridge" => {
-            Some(RebuildTarget::StatementQuestionHnsw)
-        }
         "all" => Some(RebuildTarget::All),
         "tantivy_memory" | "memory_text" | "lexical_memory" => Some(RebuildTarget::TantivyMemory),
         "tantivy_statement" | "statement_text" | "lexical_statement" => {
@@ -113,7 +109,7 @@ pub async fn handle_index(
         return Ok(error_response(
             StatusCode::BAD_REQUEST,
             "unknown index: expected one of memory_hnsw, entity_hnsw, \
-             hype_hnsw, statement_question_hnsw, all, tantivy_memory, \
+             all, tantivy_memory, \
              tantivy_statement\n",
         ));
     };
@@ -161,14 +157,8 @@ mod tests {
             target_from_query("entity_hnsw"),
             Some(RebuildTarget::EntityHnsw)
         );
-        assert_eq!(
-            target_from_query("hype_hnsw"),
-            Some(RebuildTarget::HypeHnsw)
-        );
-        assert_eq!(
-            target_from_query("statement_question_hnsw"),
-            Some(RebuildTarget::StatementQuestionHnsw)
-        );
+        assert_eq!(target_from_query("hype_hnsw"), None);
+        assert_eq!(target_from_query("statement_question_hnsw"), None);
         assert_eq!(target_from_query("all"), Some(RebuildTarget::All));
         assert_eq!(
             target_from_query("tantivy_memory"),

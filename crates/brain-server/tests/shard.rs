@@ -126,8 +126,6 @@ async fn rebuild_index_dispatches_each_target() {
     for target in [
         RebuildTarget::MemoryHnsw,
         RebuildTarget::EntityHnsw,
-        RebuildTarget::HypeHnsw,
-        RebuildTarget::StatementQuestionHnsw,
         RebuildTarget::All,
     ] {
         let report = handle

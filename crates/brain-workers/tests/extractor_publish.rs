@@ -21,9 +21,6 @@ use brain_extractors::{
     ExtractedItem, ExtractionContext, ExtractionFuture, ExtractionResult, Extractor,
     ExtractorRegistry,
 };
-use brain_llm::client::{model_id_hash, LlmFuture};
-use brain_llm::{LlmClient, LlmRequest, LlmResponse};
-use brain_metadata::llm_cache::LlmCacheDb;
 use brain_metadata::tables::extractor_audit::{
     pipeline_status, record_extracted, tier_status, ExtractorItemCounts,
     ExtractorPipelineAuditEntry,
@@ -33,8 +30,7 @@ use brain_planner::SharedMetadataDb;
 use brain_protocol::shared::enums::{
     EventType, StageAuditStatus, StageKind, StageOutcome, StagePayload,
 };
-use brain_workers::{ExtractorWorker, HypeGenerator, Worker, WorkerContext};
-use parking_lot::{Mutex as PLMutex, RwLock as PLRwLock};
+use brain_workers::{ExtractorWorker, Worker, WorkerContext};
 use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -109,30 +105,7 @@ impl Fixture {
     }
 }
 
-/// Builds a [`HypeGenerator`] over a store and a shard root the fixture owns.
-type HypeFactory<'a> = &'a dyn Fn(
-    brain_planner::executor::context::NamespaceStores,
-    &tempfile::TempDir,
-) -> HypeGenerator;
-
 fn build_fixture_with_registry(registry: ExtractorRegistry) -> Fixture {
-    build_fixture_with_registry_and_hype(registry, None)
-}
-
-/// Same as [`build_fixture_with_registry`], plus optionally wires a
-/// [`HypeGenerator`] onto the worker so `run_cycle`'s trailing
-/// `run_hype_pass` actually generates (rather than silently no-op'ing
-/// with `worker.hype = None`).
-///
-/// The generator is built from a closure rather than handed in ready-made: it
-/// has to be rooted in **this** fixture's resolver, the one the worker's own
-/// lookups reach. A generator over a resolver of its own writes its questions
-/// where nothing reads them, and resolves a memory's owning space from a
-/// table that has no row for it.
-fn build_fixture_with_registry_and_hype(
-    registry: ExtractorRegistry,
-    hype: Option<HypeFactory<'_>>,
-) -> Fixture {
     let tempdir = tempfile::tempdir().unwrap();
     let fx = brain_workers::test_support::shard_fixture(
         tempdir.path(),
@@ -145,10 +118,7 @@ fn build_fixture_with_registry_and_hype(
     let ops = Rc::new(ops);
 
     let (tx, rx) = flume::bounded::<brain_ops::ExtractorEnqueue>(64);
-    let mut worker = ExtractorWorker::new(rx);
-    if let Some(build_hype) = hype {
-        worker = worker.with_hype(build_hype(ops.executor.stores.clone(), &tempdir));
-    }
+    let worker = ExtractorWorker::new(rx);
 
     let ctx = WorkerContext {
         ops: ops.clone(),
@@ -181,7 +151,7 @@ fn now_unix_nanos() -> u64 {
 /// Seed a `MEMORIES_TABLE` row for `memory_id` owned by `space_id`, so the
 /// worker's `memory_scope` / `memory_space_id` lookups resolve the real
 /// owner instead of falling back to the system-scope default. Real ENCODE
-/// always writes this row before enqueueing extraction/HyPE work; a
+/// always writes this row before enqueueing extraction work; a
 /// synthetic test id needs it planted explicitly.
 fn seed_memory_row(metadata: &SharedMetadataDb, memory_id: MemoryId, space_id: SpaceId) {
     use brain_core::{MemoryKind, NamespaceId, SessionId};
@@ -778,108 +748,4 @@ async fn already_audited_memory_removes_stale_queue_row_without_reextracting() {
         "stale queue row must be removed via the audit-gate cleanup path",
     );
     assert_eq!(queue_len(&fixture.metadata), 0);
-}
-
-// ---------------------------------------------------------------------------
-// HyPE publish.
-// ---------------------------------------------------------------------------
-
-/// Fake LLM client that always replies with a fixed newline-delimited
-/// question list at a fixed cost, regardless of the request. Enough to
-/// drive [`HypeGenerator::generate_for`] through its real generate →
-/// embed → persist → index path without a network call.
-struct FakeHypeLlmClient {
-    reply: String,
-    cost_micro_usd: u64,
-}
-
-impl LlmClient for FakeHypeLlmClient {
-    fn complete<'a>(&'a self, _request: LlmRequest) -> LlmFuture<'a> {
-        let content = self.reply.clone();
-        let cost_micro_usd = self.cost_micro_usd;
-        Box::pin(async move {
-            Ok(LlmResponse {
-                truncated: false,
-                content,
-                tokens_in: 10,
-                tokens_out: 20,
-                cache_creation_input_tokens: 0,
-                cache_read_input_tokens: 0,
-                cost_micro_usd,
-                model_version: "fake-hype-model-v1".to_string(),
-            })
-        })
-    }
-
-    fn model(&self) -> &str {
-        "fake-hype-model"
-    }
-
-    fn model_id_hash(&self) -> u64 {
-        model_id_hash("fake-hype-model")
-    }
-}
-
-fn build_hype_generator(
-    stores: brain_planner::executor::context::NamespaceStores,
-    tempdir: &tempfile::TempDir,
-    reply: &str,
-    cost_micro_usd: u64,
-) -> HypeGenerator {
-    let cache_path = tempdir.path().join("llm_cache.redb");
-    let cache = LlmCacheDb::open(&cache_path).expect("open llm cache");
-    let index = Arc::new(PLRwLock::new(
-        brain_index::HypeHnswIndex::new(brain_index::hype_default_params())
-            .expect("HypeHnswIndex::new"),
-    ));
-    let client: Arc<dyn LlmClient> = Arc::new(FakeHypeLlmClient {
-        reply: reply.to_string(),
-        cost_micro_usd,
-    });
-    let (text_dispatcher, text_receiver) =
-        brain_ops::index::text_indexer::MemoryTextDispatcher::default_channel();
-    let _ = &text_receiver;
-    HypeGenerator::new(
-        Arc::new(brain_llm::FixedResolver::new(client)),
-        Arc::new(NopDispatcher) as Arc<dyn Dispatcher>,
-        index,
-        stores,
-        brain_ops::index::text_indexer::LexicalUpdates::new(Some(Arc::new(text_dispatcher)), None),
-        Arc::new(PLMutex::new(cache)),
-        6,
-    )
-}
-
-/// A cycle whose worker has HyPE wired publishes exactly one stage
-/// completion per drained memory, the extractor's: HyPE is not a derivation
-/// stage, so a `--wait` caller's checklist never names it.
-#[tokio::test(flavor = "current_thread")]
-async fn a_hype_wired_cycle_publishes_only_the_extractor_stage() {
-    let registry = ExtractorRegistry::new();
-    let fixture = build_fixture_with_registry_and_hype(
-        registry,
-        Some(&|stores, tempdir| {
-            build_hype_generator(
-                stores,
-                tempdir,
-                "Where does Priya work?\nWhat city is Priya based in?\nWhat is Priya's title?",
-                777,
-            )
-        }),
-    );
-    let mut rx = fixture.ops.events.receiver();
-
-    let memory_id = make_memory_id(200);
-    fixture.enqueue(memory_id, "Priya Sharma works at Stripe in San Francisco");
-
-    let drained = run_cycle(&fixture).await;
-    assert_eq!(drained, 1);
-    tokio::time::sleep(Duration::from_millis(0)).await;
-
-    let stages: Vec<_> = drain_bus(&mut rx)
-        .into_iter()
-        .filter(|e| e.event_type == EventType::StageCompleted && e.memory_id == memory_id)
-        .map(|e| e.stage_kind)
-        .collect();
-    assert_eq!(stages, vec![Some(StageKind::Extractor)]);
 }
