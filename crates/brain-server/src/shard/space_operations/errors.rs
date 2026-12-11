@@ -7,7 +7,7 @@ use brain_ops::OpError;
 use brain_planner::executor::ResidentSpaceRecordsError;
 use brain_workers::workers::SpaceDerivationPortError;
 
-use super::custody::CustodyError;
+use super::custody::{CustodyError, CustodyOpenError};
 
 /// How a refused custody access answers its caller. A latched custody fault
 /// refuses every write in the namespace until custody is reopened.
@@ -16,6 +16,7 @@ pub fn custody_refusal(error: CustodyError) -> OpError {
         CustodyError::Faulted(detail) => OpError::PermanentFault(format!(
             "namespace key custody requires reconciliation: {detail}"
         )),
+        CustodyError::Lost(lost) => CustodyOpenError::Keystore(lost).into(),
         CustodyError::Uncertain(error) | CustodyError::Key(error) => unavailable(error),
     }
 }

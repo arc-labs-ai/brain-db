@@ -173,7 +173,7 @@ impl SpaceOperations {
             .map_err(unavailable)?;
         placements.initialize().map_err(unavailable)?;
 
-        let custody = custody_cache.open_or_initialize(&paths, || {
+        let custody = custody_cache.open_or_initialize(namespace, &paths, || {
             let (existing, _) = placements
                 .placement_page(None, NonZeroUsize::MIN)
                 .map_err(unavailable)?

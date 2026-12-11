@@ -71,6 +71,9 @@ pub enum CustodyError {
     /// This write left custody uncertain and latched the fault.
     #[error("namespace key custody publication is uncertain: {0}")]
     Uncertain(GenerationKeyError),
+    /// A destruction needed a replica that check_custody found lost; the namespace is quarantined.
+    #[error(transparent)]
+    Lost(NamespaceKeystoreError),
     /// The write was refused and custody is unchanged.
     #[error(transparent)]
     Key(GenerationKeyError),
@@ -124,6 +127,36 @@ fn custody_lost_or(
     error
 }
 
+struct LossProbe {
+    sources: Arc<KeystoreKeySources>,
+    gate: Option<Arc<dyn StoreGate>>,
+    namespace: NamespaceId,
+    paths: NamespacePaths,
+}
+
+impl LossProbe {
+    fn confirm(&self) -> Option<NamespaceKeystoreError> {
+        match self.sources.check_custody(&self.paths) {
+            Err(lost @ NamespaceKeystoreError::ReplicaLost { .. }) => {
+                enter_lost(self.gate.as_ref(), self.namespace, &self.paths, &lost);
+                Some(lost)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn enter_lost(
+    gate: Option<&Arc<dyn StoreGate>>,
+    namespace: NamespaceId,
+    paths: &NamespacePaths,
+    lost: &NamespaceKeystoreError,
+) {
+    if let Some(gate) = gate {
+        gate.enter(namespace, paths.uuid(), &lost.to_string());
+    }
+}
+
 /// A shared handle onto one namespace's keystore and deployment ring.
 #[derive(Clone)]
 pub struct NamespaceCustody {
@@ -131,10 +164,11 @@ pub struct NamespaceCustody {
     namespace: NamespaceUuid,
     shared: Arc<SharedKeystore>,
     ring: Arc<KeyRing>,
+    loss: Arc<LossProbe>,
 }
 
 impl NamespaceCustody {
-    fn new(custody: NamespaceGenerationCustody) -> Self {
+    fn new(custody: NamespaceGenerationCustody, loss: Arc<LossProbe>) -> Self {
         let (namespace, keystore, ring) = custody.into_parts();
         Self {
             namespace,
@@ -143,6 +177,7 @@ impl NamespaceCustody {
                 uncertain: OnceLock::new(),
             }),
             ring,
+            loss,
         }
     }
 
@@ -166,8 +201,9 @@ impl NamespaceCustody {
     }
 
     /// Mutating custody access for the duration of `f` only. An uncertain
-    /// outcome latches: this and every later write answer
-    /// [`CustodyError::Faulted`] without running.
+    /// outcome latches so later writes answer [`CustodyError::Faulted`] without running.
+    /// A failed replica append that `check_custody` confirms as lost answers
+    /// `Lost`, quarantines the namespace and latches like an uncertain outcome.
     pub fn write<T>(
         &self,
         f: impl FnOnce(&mut Keystore, &KeyRing) -> Result<T, GenerationKeyError>,
@@ -190,6 +226,14 @@ impl NamespaceCustody {
                 let _ = self.shared.uncertain.set(error.to_string());
                 Err(CustodyError::Uncertain(error))
             }
+            Err(error) if replica_failed(&error) => match self.loss.confirm() {
+                Some(lost) => {
+                    // The first latched cause is kept.
+                    let _ = self.shared.uncertain.set(lost.to_string());
+                    Err(CustodyError::Lost(lost))
+                }
+                None => Err(CustodyError::Key(error)),
+            },
             Err(error) => Err(CustodyError::Key(error)),
         }
     }
@@ -213,6 +257,13 @@ fn custody_uncertain(error: &GenerationKeyError) -> bool {
                         | KeyPersistenceError::ReopenRequired
                 ),
         ),
+    )
+}
+
+fn replica_failed(error: &GenerationKeyError) -> bool {
+    matches!(
+        error,
+        GenerationKeyError::Custody(KeystoreError::ReplicaUnavailable(_))
     )
 }
 
@@ -264,15 +315,13 @@ impl CustodyCache {
         namespace: NamespaceId,
         paths: &NamespacePaths,
     ) -> Result<NamespaceCustody, CustodyOpenError> {
-        self.resolve(paths, |sources| {
+        self.resolve(namespace, paths, |sources| {
             sources
                 .open_generation_custody_existing(paths)
                 .map_err(|error| {
                     let error = custody_lost_or(sources, paths, error);
-                    if let (NamespaceKeystoreError::ReplicaLost { .. }, Some(gate)) =
-                        (&error, &self.gate)
-                    {
-                        gate.enter(namespace, paths.uuid(), &error.to_string());
+                    if matches!(error, NamespaceKeystoreError::ReplicaLost { .. }) {
+                        enter_lost(self.gate.as_ref(), namespace, paths, &error);
                     }
                     CustodyOpenError::Keystore(error)
                 })
@@ -285,10 +334,11 @@ impl CustodyCache {
     /// no keystore is refused by the existing-only open. Blocking pool only.
     pub fn open_or_initialize(
         &self,
+        namespace: NamespaceId,
         paths: &NamespacePaths,
         has_placements: impl FnOnce() -> Result<bool, OpError>,
     ) -> Result<NamespaceCustody, OpError> {
-        self.resolve(paths, |sources| {
+        self.resolve(namespace, paths, |sources| {
             let custody_path = paths.spaces_keystore();
             let initialize = match std::fs::symlink_metadata(&custody_path) {
                 Ok(_) => false,
@@ -339,19 +389,26 @@ impl CustodyCache {
 
     fn resolve<E: From<CustodyOpenError>>(
         &self,
+        namespace: NamespaceId,
         paths: &NamespacePaths,
         open: impl FnOnce(&KeystoreKeySources) -> Result<NamespaceGenerationCustody, E>,
     ) -> Result<NamespaceCustody, E> {
         let sources = self
             .sources
-            .as_deref()
+            .as_ref()
             .ok_or(CustodyOpenError::NoKeyMaterial)?;
         let cell = Arc::clone(self.cells.lock().entry(paths.uuid()).or_default());
         let mut slot = cell.custody.lock();
         if let Some(custody) = slot.as_ref() {
             return Ok(custody.clone());
         }
-        let custody = NamespaceCustody::new(open(sources)?);
+        let loss = Arc::new(LossProbe {
+            sources: Arc::clone(sources),
+            gate: self.gate.clone(),
+            namespace,
+            paths: paths.clone(),
+        });
+        let custody = NamespaceCustody::new(open(sources)?, loss);
         self.opens.fetch_add(1, Ordering::Relaxed);
         *slot = Some(custody.clone());
         Ok(custody)
@@ -413,7 +470,7 @@ mod tests {
         fn minted(&self) -> (NamespaceCustody, GenerationBindingId) {
             let custody = self
                 .cache
-                .open_or_initialize(&self.paths, || Ok(false))
+                .open_or_initialize(NamespaceId::from(1), &self.paths, || Ok(false))
                 .unwrap();
             let binding = custody
                 .write(|keystore, ring| {

@@ -549,7 +549,9 @@ mod tests {
                 .initialize()
                 .unwrap();
             let custody = CustodyCache::new(Some(keys));
-            custody.open_or_initialize(&paths, || Ok(false)).unwrap();
+            custody
+                .open_or_initialize(namespace, &paths, || Ok(false))
+                .unwrap();
             let target = publish(&stores, &custody, namespace, 1);
             let sibling = publish(&stores, &custody, namespace, 2);
             let fixture = Self {

@@ -38,7 +38,7 @@ use brain_storage::wal::Lsn;
 use brain_storage::SpaceIdentity;
 use redb::ReadableTable;
 
-use super::custody::{CustodyError, NamespaceCustody};
+use super::custody::{CustodyError, CustodyOpenError, NamespaceCustody};
 use super::registry::{JobClass, SlotKey};
 use super::writes::{
     apply_failed, unresolved, Effect, LaneCtx, LaneReply, SlotJob, SlotWrite, Stage, StageError,
@@ -328,7 +328,14 @@ impl PendingSubjectErase {
             }
             Err(cause) => {
                 tracing::warn!(wal_lsn = lsn.raw(), step = cause.step(), error = %cause, "synced space subject erasure needs replay");
-                apply_failed(request_id, lsn)
+                match cause {
+                    SubjectEraseError::Destroy(CustodyError::Lost(lost))
+                    | SubjectEraseError::Sweep(CustodyError::Lost(lost)) => {
+                        let (effect, _) = apply_failed::<SpaceSubjectErasure>(request_id, lsn);
+                        (effect, Err(CustodyOpenError::Keystore(lost).into()))
+                    }
+                    _ => apply_failed(request_id, lsn),
+                }
             }
         }
     }

@@ -1938,6 +1938,7 @@ fn erase_refusal(lsn: Lsn, error: SubjectEraseError) -> MetadataSinkError {
 fn custody_refusal(error: CustodyError) -> MetadataSinkError {
     match error {
         CustodyError::Key(error) => scope(error),
+        CustodyError::Lost(lost) => MetadataSinkError::CustodyUnavailable(lost.to_string()),
         CustodyError::Faulted(_) | CustodyError::Uncertain(_) => unavailable(error),
     }
 }

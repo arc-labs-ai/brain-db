@@ -116,7 +116,7 @@ impl Fixture {
         // Provisioning uses its own custody, closed before any registry opens
         // the namespace's keystore.
         let custody = CustodyCache::new(Some(Arc::clone(keys)))
-            .open_or_initialize(&paths, || Ok(false))
+            .open_or_initialize(namespace, &paths, || Ok(false))
             .unwrap();
         custody
             .write(|keystore, ring| {
