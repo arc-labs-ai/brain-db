@@ -100,7 +100,9 @@ impl Fixture {
         let prior = store
             .destroy_data_key(&self.signer, subject("prior"), 1)
             .unwrap()
-            .record;
+            .evidence
+            .logged()
+            .unwrap();
         drop(store);
         let replica = FileReplica::open_existing(&self.replica).unwrap();
         let mut store =
@@ -217,7 +219,7 @@ fn reanchor_after_destructions_preserves_earlier_receipts() {
     drop(store);
     fixture.remove_replica();
 
-    let prev = receipts[1].record.hash();
+    let prev = receipts[1].evidence.logged().unwrap().hash();
     let result = fixture.reanchor(2).unwrap();
     assert_eq!(result.record, fixture.attestation(2, prev));
     assert_eq!(fixture.records(), [result.record]);
@@ -226,9 +228,14 @@ fn reanchor_after_destructions_preserves_earlier_receipts() {
     let store = fixture.open().unwrap();
     assert_eq!(store.applied_through(), 3);
     for receipt in receipts {
-        verifier.verify(&receipt.record).unwrap();
+        verifier
+            .verify(&receipt.evidence.logged().unwrap())
+            .unwrap();
         let tombstone = store.tombstone(receipt.key_id).unwrap();
-        assert_eq!(tombstone.record_hash, receipt.record.hash());
+        assert_eq!(
+            tombstone.record_hash,
+            receipt.evidence.logged().unwrap().hash()
+        );
     }
 }
 
@@ -316,7 +323,7 @@ fn attestation_for_another_head_diverges() {
     drop(store);
     fixture.remove_replica();
     let other_head = [42; 32];
-    assert_ne!(prior.record.hash(), other_head);
+    assert_ne!(prior.evidence.logged().unwrap().hash(), other_head);
     FileReplica::publish_log(&fixture.replica, &[fixture.attestation(1, other_head)]).unwrap();
     let before = fixture.bytes();
     let tree = replica_tree(&fixture.replica);
@@ -337,7 +344,9 @@ fn older_keystore_than_attestation_diverges() {
     let prior = store
         .destroy_data_key(&fixture.signer, subject("prior"), 1)
         .unwrap()
-        .record;
+        .evidence
+        .logged()
+        .unwrap();
     drop(store);
     fixture.remove_replica();
     let published = fixture.reanchor(1).unwrap();
@@ -449,7 +458,9 @@ fn crash_after_publish_is_completed_by_next_open() {
     let prior = store
         .destroy_data_key(&fixture.signer, subject("prior"), 1)
         .unwrap()
-        .record;
+        .evidence
+        .logged()
+        .unwrap();
     drop(store);
     let before = fixture.bytes();
     fixture.remove_replica();

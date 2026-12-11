@@ -334,14 +334,39 @@ pub struct Tombstone {
 pub struct Destroyed {
     /// The key the destruction names.
     pub key_id: KeyId,
-    /// The replicated, signed record. The proof; the receipt is the report.
-    pub record: SignedRecord,
+    /// What proves the destruction: its signed record, or the re-anchor that covers it.
+    pub evidence: DestructionEvidence,
     /// The keystore's durable tombstone.
     pub tombstone: Tombstone,
     /// Whether a wrapped key was present to destroy. False when the
     /// destruction was already applied, or when a replay reached a key a
     /// backup never carried — both of which record the destruction anyway.
     pub key_was_live: bool,
+}
+
+/// Evidence for a key destruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestructionEvidence {
+    /// The signed record in the anchored log.
+    Logged(SignedRecord),
+    /// Destroyed at a position the re-anchored log no longer carries.
+    /// The operator attestation covers it, and the tombstone is the
+    /// keystore's remaining evidence.
+    BeforeReanchor {
+        /// The sequence of the operator attestation.
+        anchor_seq: u64,
+    },
+}
+
+impl DestructionEvidence {
+    /// Returns the signed record when the anchored log carries it.
+    #[must_use]
+    pub const fn logged(&self) -> Option<SignedRecord> {
+        match self {
+            Self::Logged(record) => Some(*record),
+            Self::BeforeReanchor { .. } => None,
+        }
+    }
 }
 
 /// What a space-key rotation did. No payload is in it, because a rotation
@@ -1768,6 +1793,9 @@ impl<R: WriteOnceReplica> Keystore<R> {
     ///
     /// Already destroyed is success: the existing record and tombstone come
     /// back and no second record is appended.
+    /// Already destroyed before a re-anchor's loss boundary is success too:
+    /// the evidence is `BeforeReanchor`, and nothing is read from or written
+    /// to positions the log no longer holds.
     ///
     /// The unit is one key at any level of the tree. A space key's
     /// destruction is a purge and has its own door,
@@ -1798,7 +1826,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
         if let Some(tombstone) = self.state.tombstones.get(&key_id).copied() {
             return Ok(Destroyed {
                 key_id,
-                record: self.record_at(tombstone.seq)?,
+                evidence: self.evidence_at(tombstone.seq)?,
                 tombstone,
                 key_was_live: false,
             });
@@ -1830,7 +1858,7 @@ impl<R: WriteOnceReplica> Keystore<R> {
 
         Ok(Destroyed {
             key_id,
-            record: signed,
+            evidence: DestructionEvidence::Logged(signed),
             tombstone: self.state.tombstones[&key_id],
             key_was_live,
         })
@@ -1866,15 +1894,20 @@ impl<R: WriteOnceReplica> Keystore<R> {
         &self.replica
     }
 
-    fn record_at(&self, seq: u64) -> Result<SignedRecord, KeystoreError> {
-        self.replica
-            .read_from(seq)?
-            .into_iter()
-            .find(|r| r.record.seq == seq)
-            .ok_or(KeystoreError::Diverged {
-                seq,
-                detail: "the anchored log no longer carries a destruction this keystore applied",
-            })
+    fn evidence_at(&self, seq: u64) -> Result<DestructionEvidence, KeystoreError> {
+        let records = self.replica.read_from(seq)?;
+        if let Some(record) = records.iter().find(|r| r.record.seq == seq) {
+            return Ok(DestructionEvidence::Logged(*record));
+        }
+        if let Some(anchor) = log_anchor(&records).filter(|anchor| anchor.record.seq > seq) {
+            return Ok(DestructionEvidence::BeforeReanchor {
+                anchor_seq: anchor.record.seq,
+            });
+        }
+        Err(KeystoreError::Diverged {
+            seq,
+            detail: "the anchored log no longer carries a destruction this keystore applied",
+        })
     }
 }
 
@@ -3219,14 +3252,17 @@ mod tests {
 
         let destroyed = ks.destroy_data_key(&f.signer, id, T0).unwrap();
         assert!(destroyed.key_was_live);
-        assert_eq!(destroyed.record.record.key_id, id);
-        assert_eq!(destroyed.record.record.prev, GENESIS);
+        assert_eq!(destroyed.evidence.logged().unwrap().record.key_id, id);
+        assert_eq!(destroyed.evidence.logged().unwrap().record.prev, GENESIS);
         assert_eq!(destroyed.tombstone.seq, 1);
-        assert_eq!(destroyed.tombstone.record_hash, destroyed.record.hash());
+        assert_eq!(
+            destroyed.tombstone.record_hash,
+            destroyed.evidence.logged().unwrap().hash()
+        );
 
         // The evidence is in the replica, signed, not merely in the keystore.
         let replicated = f.replica.read_from(1).unwrap();
-        assert_eq!(replicated, vec![destroyed.record]);
+        assert_eq!(replicated, vec![destroyed.evidence.logged().unwrap()]);
         f.verifier().verify(&replicated[0]).unwrap();
 
         assert!(matches!(
@@ -3509,7 +3545,10 @@ mod tests {
         let first = ks.destroy_data_key(&f.signer, id, T0).unwrap();
         let again = ks.destroy_data_key(&f.signer, id, T0 + 5_000).unwrap();
 
-        assert_eq!(first.record, again.record);
+        assert_eq!(
+            first.evidence.logged().unwrap(),
+            again.evidence.logged().unwrap()
+        );
         assert_eq!(first.tombstone, again.tombstone);
         assert!(first.key_was_live);
         assert!(!again.key_was_live);
@@ -3719,7 +3758,7 @@ mod tests {
         .unwrap();
         for (i, id) in ids.iter().enumerate() {
             let d = ks.destroy_data_key(&f.signer, *id, T0 + i as u64).unwrap();
-            assert_eq!(d.record.record.seq, i as u64 + 1);
+            assert_eq!(d.evidence.logged().unwrap().record.seq, i as u64 + 1);
         }
         assert_eq!(ks.wrapped_count(), 0);
         assert_eq!(ks.destroyed_count(), 3);
@@ -3986,7 +4025,10 @@ mod tests {
 
         // Recorded and replicated before the key died, like any destruction.
         let replicated = f.replica.read_from(1).unwrap();
-        assert_eq!(replicated, vec![purged.space_key.record]);
+        assert_eq!(
+            replicated,
+            vec![purged.space_key.evidence.logged().unwrap()]
+        );
         f.verifier().verify(&replicated[0]).unwrap();
 
         for dead in [id, other, wrapping] {
@@ -4295,7 +4337,7 @@ mod tests {
         ));
 
         let purged = ks.destroy_space_key(&f.signer, NS, SPACE, T0).unwrap();
-        let seq = purged.space_key.record.record.seq;
+        let seq = purged.space_key.evidence.logged().unwrap().record.seq;
         let dead = [dk_id, other_dk, wrapping];
 
         // Refused: the slots stay, and so does the citation.
@@ -4345,10 +4387,13 @@ mod tests {
         // is still refused.
         let tombstone = *ks.tombstone(space_key).expect("the tombstone survives");
         assert_eq!(tombstone.seq, seq);
-        assert_eq!(tombstone.record_hash, purged.space_key.record.hash());
+        assert_eq!(
+            tombstone.record_hash,
+            purged.space_key.evidence.logged().unwrap().hash()
+        );
         assert_eq!(
             f.replica.read_from(1).unwrap(),
-            vec![purged.space_key.record]
+            vec![purged.space_key.evidence.logged().unwrap()]
         );
         assert!(matches!(
             ks.mint_space_key(&f.ring, NS, SPACE),
@@ -4408,7 +4453,10 @@ mod tests {
             .collect_purged_space(NS, SPACE, &SpaceStorageReleased)
             .unwrap();
         assert_eq!(second.slots_collected, 0);
-        assert_eq!(second.destroyed_by_seq, purged.space_key.record.record.seq);
+        assert_eq!(
+            second.destroyed_by_seq,
+            purged.space_key.evidence.logged().unwrap().record.seq
+        );
         assert_eq!(second.space_key, first.space_key);
     }
 

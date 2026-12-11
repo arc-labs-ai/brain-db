@@ -70,7 +70,7 @@ impl KeyDestruction {
     fn of(destroyed: &Destroyed) -> Self {
         Self {
             key_id: *destroyed.key_id.as_bytes(),
-            seq: destroyed.record.record.seq,
+            seq: destroyed.tombstone.seq,
         }
     }
 

@@ -463,11 +463,18 @@ fn the_destruction_is_recorded_and_replicated_before_the_key_is_destroyed() {
     assert!(destroyed.data_key.key_was_live, "a live key was destroyed");
     assert_eq!(
         destroyed.data_key.tombstone.record_hash,
-        destroyed.data_key.record.hash(),
+        destroyed.data_key.evidence.logged().unwrap().hash(),
         "the keystore's tombstone cites the replicated record",
     );
     assert_eq!(
-        destroyed.data_key.record.record.recorded_at_unix_ms, AT_MS,
+        destroyed
+            .data_key
+            .evidence
+            .logged()
+            .unwrap()
+            .record
+            .recorded_at_unix_ms,
+        AT_MS,
         "the record carries the instant the receipt quotes",
     );
     assert_eq!(keys.subject_key_state(alice()), SubjectKeyState::Erased);

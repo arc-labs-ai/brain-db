@@ -50,9 +50,9 @@ pub use generation::{
 pub use kek_file::{from_supplied, from_supplied_hex, load_or_create, KekFileError, KEK_FILE_NAME};
 pub use keystore::{
     generate_data_key, reanchor_destruction_log, replay_destructions, Collected, Destroyed,
-    GenerationRootProof, KeyId, KeyPersistenceError, Keystore, KeystoreError, PurgeIncomplete,
-    PurgeReleased, Purged, Reanchored, RefuseCollection, Replayed, Rotated, SpaceStorageReleased,
-    Tombstone, DATA_KEY_LEN,
+    DestructionEvidence, GenerationRootProof, KeyId, KeyPersistenceError, Keystore, KeystoreError,
+    PurgeIncomplete, PurgeReleased, Purged, Reanchored, RefuseCollection, Replayed, Rotated,
+    SpaceStorageReleased, Tombstone, DATA_KEY_LEN,
 };
 pub use sealed::{
     fingerprint, generate_kek, Binding, CryptoError, KekId, KeyRing, SealedSecret, BINDING_FORMAT,
