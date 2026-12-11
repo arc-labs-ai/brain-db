@@ -22,10 +22,10 @@
           "uid": "prometheus"
         },
         "query": {
-          "query": "label_values(process_cpu_seconds_total, instance)",
+          "query": "label_values(brain_up, instance)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
-        "definition": "label_values(process_cpu_seconds_total, instance)",
+        "definition": "label_values(brain_up, instance)",
         "refresh": 1,
         "includeAll": true,
         "multi": true,
@@ -234,7 +234,7 @@
       ],
       "targets": [
         {
-          "expr": "process_memory_resident_bytes{instance=~\"$instance\"}",
+          "expr": "process_memory_resident_bytes{job=\"brain-server\",instance=~\"$instance\"}",
           "legendFormat": "{{instance}}",
           "refId": "A",
           "datasource": {
@@ -272,7 +272,7 @@
       ],
       "targets": [
         {
-          "expr": "sum by (instance) (rate(process_cpu_seconds_total{instance=~\"$instance\"}[5m]))",
+          "expr": "sum by (instance) (rate(process_cpu_seconds_total{job=\"brain-server\",instance=~\"$instance\"}[5m]))",
           "legendFormat": "{{instance}}",
           "refId": "A",
           "datasource": {
@@ -400,7 +400,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "suffix: s/s"
+          "unit": "suffix: runs/s"
         },
         "overrides": []
       },
@@ -497,9 +497,102 @@
           }
         },
         {
-          "expr": "sum(process_memory_resident_bytes{instance=~\"$instance\"})",
+          "expr": "sum(process_memory_resident_bytes{job=\"brain-server\",instance=~\"$instance\"})",
           "legendFormat": "Unattributed",
           "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "title": "Space Census by State",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 35,
+        "w": 24,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (instance, state) (brain_space_slots{instance=~\"$instance\"})",
+          "legendFormat": "{{instance}} · {{state}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "title": "Receipt Store Entries by Shard",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 43,
+        "w": 24,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        }
+      },
+      "targets": [
+        {
+          "expr": "brain_receipt_store_entries{instance=~\"$instance\"}",
+          "legendFormat": "{{instance}} · shard {{shard}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 17,
+      "title": "Receipt Evictions by Shard",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 51,
+        "w": 24,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: evictions/s"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (instance, shard) (rate(brain_receipt_store_evicted_total{instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{instance}} · shard {{shard}}",
+          "refId": "A",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"

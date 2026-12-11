@@ -4,7 +4,7 @@ groups:
     rules:
       # Resident memory outside tracked Brain structures, in bytes per instance.
       - record: brain:memory_unattributed_bytes
-        expr: sum by (instance) (process_memory_resident_bytes) - sum by (instance) (brain_memory_bytes)
+        expr: sum by (instance) (process_memory_resident_bytes{job="brain-server"}) - sum by (instance) (brain_memory_bytes)
       # One-hour trend in tracked memory, in bytes per second per structure.
       - record: brain:memory_bytes:deriv1h
         expr: deriv(brain_memory_bytes[1h])

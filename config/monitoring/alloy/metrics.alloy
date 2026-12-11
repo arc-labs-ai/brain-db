@@ -160,6 +160,7 @@ prometheus.scrape "brain_process_metrics" {
 
 prometheus.remote_write "monitoring_metrics" {
 	endpoint {
-		url = "http://prometheus:9090/api/v1/write"
+		url            = "http://prometheus:9090/api/v1/write"
+		send_exemplars = true
 	}
 }

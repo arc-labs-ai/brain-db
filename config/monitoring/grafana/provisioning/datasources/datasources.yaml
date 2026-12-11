@@ -8,6 +8,10 @@ datasources:
     url: http://prometheus:9090
     isDefault: true
     editable: false
+    jsonData:
+      exemplarTraceIdDestinations:
+        - name: traceID
+          datasourceUid: tempo
 
   - name: Tempo
     uid: tempo
@@ -28,8 +32,31 @@ datasources:
         datasourceUid: loki
         spanStartTimeShift: '-30s'
         spanEndTimeShift: '30s'
+        tags:
+          - key: service.name
+            value: service_name
         customQuery: true
-        query: '{container=~"brain|arc-gateway"} | trace_id="$${__trace.traceId}"'
+        query: '{$${__tags}} | trace_id="$${__trace.traceId}"'
+      tracesToMetrics:
+        datasourceUid: prometheus
+        spanStartTimeShift: '-5m'
+        spanEndTimeShift: '5m'
+        tags:
+          - key: service.name
+            value: service
+        queries:
+          - name: Spans per second
+            query: 'sum(rate(traces_spanmetrics_calls_total{$$__tags}[5m]))'
+          - name: Span p99 latency
+            query: 'histogram_quantile(0.99, sum by (le) (rate(traces_spanmetrics_latency_bucket{$$__tags}[5m])))'
+      tracesToProfiles:
+        datasourceUid: pyroscope
+        spanStartTimeShift: '-30s'
+        spanEndTimeShift: '30s'
+        tags:
+          - key: service.name
+            value: service_name
+        profileTypeId: 'process_cpu:cpu:nanoseconds:cpu:nanoseconds'
       serviceMap:
         datasourceUid: prometheus
 

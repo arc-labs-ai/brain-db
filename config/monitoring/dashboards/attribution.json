@@ -138,8 +138,8 @@
       },
       "targets": [
         {
-          "expr": "sum by (instance, shard) (rate(brain_executor_busy_seconds_total{instance=~\"$instance\"}[5m]))",
-          "legendFormat": "{{instance}} · shard {{shard}} · executor",
+          "expr": "sum by (instance, shard) (rate(brain_busy_seconds_total{instance=~\"$instance\",shard!=\"global\"}[5m]))",
+          "legendFormat": "{{instance}} · shard {{shard}}",
           "refId": "A",
           "datasource": {
             "type": "prometheus",
@@ -150,7 +150,7 @@
     },
     {
       "id": 4,
-      "title": "Scheduler Runs by Shard",
+      "title": "Worker Cycles by Shard",
       "type": "timeseries",
       "gridPos": {
         "x": 16,
@@ -170,7 +170,7 @@
       },
       "targets": [
         {
-          "expr": "sum by (instance, shard) (rate(brain_executor_scheduler_runs_total{instance=~\"$instance\"}[5m]))",
+          "expr": "sum by (instance, shard) (rate(brain_worker_cycles_total{instance=~\"$instance\"}[5m]))",
           "legendFormat": "{{instance}} · shard {{shard}}",
           "refId": "A",
           "datasource": {
@@ -195,7 +195,7 @@
     },
     {
       "id": 6,
-      "title": "Disk Throughput by File Class and Direction",
+      "title": "Metadata I/O by Store and Direction",
       "type": "timeseries",
       "gridPos": {
         "x": 0,
@@ -215,8 +215,8 @@
       },
       "targets": [
         {
-          "expr": "sum by (class, dir) (rate(brain_disk_bytes_total{instance=~\"$instance\"}[5m]))",
-          "legendFormat": "{{class}} · {{dir}}",
+          "expr": "sum by (instance, store, direction) (rate(brain_storage_io_bytes_total{instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{instance}} · {{store}} · {{direction}}",
           "refId": "A",
           "datasource": {
             "type": "prometheus",
@@ -227,7 +227,7 @@
     },
     {
       "id": 7,
-      "title": "Fsync Rate by File Class",
+      "title": "WAL Segments by Shard",
       "type": "timeseries",
       "gridPos": {
         "x": 8,
@@ -241,14 +241,14 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "ops"
+          "unit": "short"
         },
         "overrides": []
       },
       "targets": [
         {
-          "expr": "sum by (class) (rate(brain_fsync_total{instance=~\"$instance\"}[5m]))",
-          "legendFormat": "{{class}}",
+          "expr": "brain_wal_segments{instance=~\"$instance\"}",
+          "legendFormat": "{{instance}} · shard {{shard}}",
           "refId": "A",
           "datasource": {
             "type": "prometheus",
@@ -259,7 +259,7 @@
     },
     {
       "id": 8,
-      "title": "Fsync p99 by File Class",
+      "title": "Space Write Append p99",
       "type": "timeseries",
       "gridPos": {
         "x": 16,
@@ -279,8 +279,8 @@
       },
       "targets": [
         {
-          "expr": "histogram_quantile(0.99, sum by (le, class) (rate(brain_fsync_duration_ms_bucket{instance=~\"$instance\"}[5m])))",
-          "legendFormat": "p99 · {{class}}",
+          "expr": "histogram_quantile(0.99, sum by (instance, shard, le) (rate(brain_space_write_append_seconds_bucket{instance=~\"$instance\"}[5m]))) * 1000",
+          "legendFormat": "{{instance}} · shard {{shard}} · p99",
           "refId": "A",
           "datasource": {
             "type": "prometheus",
@@ -304,7 +304,7 @@
     },
     {
       "id": 10,
-      "title": "Resident Memory by Structure",
+      "title": "Brain RSS, Accounted Memory and Residual",
       "type": "timeseries",
       "gridPos": {
         "x": 0,
@@ -318,45 +318,14 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "bytes",
-          "custom": {
-            "fillOpacity": 25,
-            "stacking": {
-              "mode": "normal",
-              "group": "A"
-            }
-          }
+          "unit": "bytes"
         },
-        "overrides": [
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "Process RSS"
-            },
-            "properties": [
-              {
-                "id": "custom.stacking",
-                "value": {
-                  "mode": "none",
-                  "group": "A"
-                }
-              },
-              {
-                "id": "custom.fillOpacity",
-                "value": 0
-              },
-              {
-                "id": "custom.lineWidth",
-                "value": 2
-              }
-            ]
-          }
-        ]
+        "overrides": []
       },
       "targets": [
         {
-          "expr": "sum by (structure) (brain_memory_bytes{instance=~\"$instance\"})",
-          "legendFormat": "{{structure}}",
+          "expr": "sum by (instance, structure) (brain_memory_bytes{instance=~\"$instance\"})",
+          "legendFormat": "{{instance}} · {{structure}}",
           "refId": "A",
           "datasource": {
             "type": "prometheus",
@@ -364,8 +333,8 @@
           }
         },
         {
-          "expr": "sum(brain:memory_unattributed_bytes{instance=~\"$instance\"})",
-          "legendFormat": "Unattributed",
+          "expr": "brain:memory_unattributed_bytes{instance=~\"$instance\"}",
+          "legendFormat": "{{instance}} · RSS residual",
           "refId": "B",
           "datasource": {
             "type": "prometheus",
@@ -373,19 +342,20 @@
           }
         },
         {
-          "expr": "sum(process_memory_resident_bytes{instance=~\"$instance\"})",
-          "legendFormat": "Process RSS",
+          "expr": "process_memory_resident_bytes{job=\"brain-server\",instance=~\"$instance\"}",
+          "legendFormat": "{{instance}} · process RSS",
           "refId": "C",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
           }
         }
-      ]
+      ],
+      "description": "Accounted memory includes the budget ledger reservation (reserved). Residual is process RSS minus all accounted structures."
     },
     {
       "id": 11,
-      "title": "Providers",
+      "title": "Derivation",
       "type": "row",
       "collapsed": false,
       "gridPos": {
@@ -398,7 +368,7 @@
     },
     {
       "id": 12,
-      "title": "Provider Calls by Kind, Provider and Outcome",
+      "title": "LLM Calls in Flight",
       "type": "timeseries",
       "gridPos": {
         "x": 0,
@@ -412,14 +382,14 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "suffix: calls/s"
+          "unit": "short"
         },
         "overrides": []
       },
       "targets": [
         {
-          "expr": "sum by (kind, provider, outcome) (rate(brain_provider_calls_total{instance=~\"$instance\"}[5m]))",
-          "legendFormat": "{{kind}} · {{provider}} · {{outcome}}",
+          "expr": "brain_llm_calls_in_flight{instance=~\"$instance\"}",
+          "legendFormat": "{{instance}}",
           "refId": "A",
           "datasource": {
             "type": "prometheus",
@@ -430,7 +400,7 @@
     },
     {
       "id": 13,
-      "title": "Provider Call p99 by Kind and Provider",
+      "title": "LLM Bytes in Flight",
       "type": "timeseries",
       "gridPos": {
         "x": 8,
@@ -444,14 +414,14 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "ms"
+          "unit": "bytes"
         },
         "overrides": []
       },
       "targets": [
         {
-          "expr": "histogram_quantile(0.99, sum by (le, kind, provider) (rate(brain_provider_call_duration_ms_bucket{instance=~\"$instance\"}[5m])))",
-          "legendFormat": "p99 · {{kind}} · {{provider}}",
+          "expr": "brain_llm_bytes_in_flight{instance=~\"$instance\"}",
+          "legendFormat": "{{instance}}",
           "refId": "A",
           "datasource": {
             "type": "prometheus",
@@ -462,7 +432,7 @@
     },
     {
       "id": 14,
-      "title": "Provider Tokens by Kind and Direction",
+      "title": "Extractor LLM Spend Rate",
       "type": "timeseries",
       "gridPos": {
         "x": 16,
@@ -476,14 +446,14 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "suffix: tokens/s"
+          "unit": "suffix: µUSD/s"
         },
         "overrides": []
       },
       "targets": [
         {
-          "expr": "sum by (kind, dir) (rate(brain_provider_tokens_total{instance=~\"$instance\"}[5m]))",
-          "legendFormat": "{{kind}} · {{dir}}",
+          "expr": "sum by (instance) (rate(brain_extractor_llm_micro_usd_spent_total{instance=~\"$instance\"}[5m]))",
+          "legendFormat": "{{instance}}",
           "refId": "A",
           "datasource": {
             "type": "prometheus",
