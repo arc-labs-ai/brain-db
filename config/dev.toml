@@ -215,8 +215,8 @@ drain_per_cycle = 32
 # batch_size is the derivation fan-out: provider calls one micro-batch issues at
 # once. Left unset it is resolved from the shard's request lane, which is the
 # resource a wider fan-out was measured to saturate, and reported at
-# GET /v1/bounds. The classifier's forward-pass width is a separate resolved
-# bound (classifier_batch) and is not set here.
+# GET /v1/bounds. Set the classifier worker batch cap separately with
+# [extraction.classifier] batch_max.
 # Writer→worker queue depth. Overflow drops with a warn.
 channel_capacity = 1024
 # Skip memories that already have a pipeline audit row. Set to false
@@ -380,17 +380,18 @@ frame_ceiling = 64
 #                           # cache file grow without bound
 # interval_secs = 3600      # 1 hour
 
+# Entity-resolution tuning.
 # [extractors.resolver]
 # embed_threshold = 0.78
 
-# [extraction.classifier]
-# mode = "worker"
-# weights = "q8_0"
-# idle_timeout_sec = 300
-# threads = 0
-# batch_max = 16
-# max_inflight_batches = 2
-# memory_limit_mb = 512
+[extraction.classifier]
+mode = "worker"          # worker | disabled
+weights = "q8_0"         # q8_0 | f16
+idle_timeout_sec = 300
+threads = 0              # use the cores left after shards
+batch_max = 16
+max_inflight_batches = 2
+memory_limit_mb = 512
 
 # The LLM tier is always-on; this only sizes its calls.
 [extractors.llm]

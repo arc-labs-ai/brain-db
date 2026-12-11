@@ -3,8 +3,8 @@
 # Brain — production container image.
 #
 # Multi-stage build:
-#   1. `builder` compiles brain-server against the Debian-bookworm
-#      Rust toolchain (Brain is Linux-only). Uses BuildKit cache
+#   1. `builder` compiles brain-server and its classifier worker against
+#      the Debian-bookworm Rust toolchain (Brain is Linux-only). Uses BuildKit cache
 #      mounts so repeated builds reuse the cargo registry + target dir.
 #   2. `runtime` is debian:bookworm-slim (glibc — candle's tensor
 #      kernels and io_uring's helper libs both expect it). Adds
@@ -31,9 +31,7 @@
 # Builder
 # ----------------------------------------------------------------------------
 # The builder runs the exact Rust version rust-toolchain.toml pins.
-FROM rust:1.100.1-bookworm AS builder
-
-ARG CARGO_FEATURES=""
+FROM rust:1.100.1-bookworm AS rust-build
 
 WORKDIR /build
 
@@ -55,6 +53,8 @@ ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-feature=+fp16"
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
 
+FROM rust-build AS builder
+ARG CARGO_FEATURES=""
 ARG GIT_COMMIT
 
 # BuildKit cache mounts keep ~/.cargo and target/ across image rebuilds.
@@ -66,18 +66,26 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/build/target,sharing=locked \
     cargo clean --workspace --release \
+ && cargo build --locked --release -p brain-classifier-worker \
  && GIT_COMMIT="$GIT_COMMIT" cargo build --locked --release \
         -p brain-server \
         ${CARGO_FEATURES:+--features ${CARGO_FEATURES}} \
  && mkdir -p /out \
- && cp target/release/brain-server /out/
+ && cp target/release/brain-server target/release/brain-classifier-worker /out/
+
+FROM rust-build AS converter
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,target=/build/target,sharing=locked \
+    cargo build --locked --release -p brain-gliner-convert \
+ && install -D target/release/brain-gliner-convert /out/brain-gliner-convert
 
 # ----------------------------------------------------------------------------
-# In-process models
+# Classifier model bundle
 # ----------------------------------------------------------------------------
 # Embedding is a network call to the endpoint `[embedder]` names, so no
-# embedding weights are in this image. The classifier runs in process and the
-# server cannot start without it, so its weights are downloaded here.
+# embedding weights are in this image. The classifier worker loads its
+# model bundle on the first batch.
 FROM scratch AS prepacked-gliner
 
 FROM debian:bookworm-slim AS model
@@ -101,6 +109,21 @@ RUN --mount=type=bind,from=prepacked-gliner,target=/prepacked-gliner \
         /usr/local/bin/bootstrap-model.sh --only ner; \
     fi
 
+FROM model AS packed-model
+RUN --mount=type=bind,from=converter,source=/out/brain-gliner-convert,target=/usr/local/bin/brain-gliner-convert \
+    set -eu; \
+    source=/models/gliner2.5-multi-v1; \
+    bundle=/out/gliner2.5-multi-v1; \
+    mkdir -p /out; \
+    brain-gliner-convert "$source/model.safetensors" "$bundle"; \
+    cp "$source/model.safetensors" "$bundle/model-f16.safetensors"; \
+    cp "$source/config.json" "$source/tokenizer.json" "$source/tokenizer_config.json" "$bundle/"; \
+    cp -r "$source/encoder_config" "$bundle/"; \
+    cd "$bundle"; \
+    chmod 0644 model.safetensors; \
+    sha256sum encoder.gguf model.safetensors model-f16.safetensors config.json \
+        tokenizer.json tokenizer_config.json encoder_config/config.json > SHA256SUMS
+
 # Runtime
 # ----------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
@@ -116,9 +139,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && mkdir -p /var/lib/brain/data /var/lib/brain/destruction-log /etc/brain \
     && chown -R brain:brain /var/lib/brain
 
-COPY --from=builder /out/brain-server /usr/local/bin/brain-server
+COPY --from=builder /out/brain-server /out/brain-classifier-worker /usr/local/bin/
 COPY config/docker.toml               /etc/brain/config.toml
-COPY --from=model --chown=brain:brain /models/gliner2.5-multi-v1 /opt/brain/models/gliner2.5-multi-v1
+COPY --from=packed-model /out/gliner2.5-multi-v1 /opt/brain/models/gliner2.5-multi-v1
 
 USER brain
 WORKDIR /var/lib/brain

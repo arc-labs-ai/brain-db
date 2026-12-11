@@ -12,6 +12,11 @@ pub mod admin;
 pub mod bootstrap;
 #[cfg(target_os = "linux")]
 mod classifier_client;
+#[cfg(all(test, target_os = "linux"))]
+extern crate self as brain_server;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../tests/space_extraction.rs"]
+mod classifier_native_fixture;
 pub mod config;
 #[cfg(target_os = "linux")]
 mod consolidation_prompt;

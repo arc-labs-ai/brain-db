@@ -177,3 +177,369 @@ fn batching_preserves_memory_ids_and_input_order() {
         }
     });
 }
+
+const PROBE_LABELS: &[&str] = &["Person", "Organization", "Location", "Date"];
+const PROBE_CORPUS: &[&str] = &[
+    "In April 2024, Maya Patel joined Northstar Labs in Toronto.",
+    "On Monday, Luis Ortega visited the University of Lisbon.",
+    "Angela Merkel met Emmanuel Macron in Paris.",
+    "María García trabaja en Cruz Roja en Madrid desde 2021.",
+    "Léa Martin a rencontré Paul Leroy à Lyon le 12 juin.",
+    "张伟于2023年在北京加入清华大学。",
+    "زار أحمد القاهرة في يناير 2024.",
+    "At 09:30 the team moved the notebook to a different shelf.",
+    "Acme Robotics and Redwood Systems opened offices in Dublin and Berlin.",
+    "When Jordan moved to Jordan, Jordan Lee stayed in Boston.",
+];
+
+fn real_fixture(
+    runtime: &tokio::runtime::Runtime,
+    weights: ClassifierWeights,
+) -> (tempfile::TempDir, ClassifierClient) {
+    let dir = tempfile::tempdir().unwrap();
+    let client = real_client(runtime.handle(), dir.path(), weights, 2);
+    (dir, client)
+}
+
+fn real_client(
+    runtime: &tokio::runtime::Handle,
+    data_dir: &Path,
+    weights: ClassifierWeights,
+    idle_timeout_sec: u64,
+) -> ClassifierClient {
+    let config = ClassifierWorkerConfig {
+        weights,
+        idle_timeout_sec: idle_timeout_sec.try_into().unwrap(),
+        threads: 2,
+        batch_max: NonZeroUsize::MIN,
+        memory_limit_mb: match weights {
+            ClassifierWeights::Q8 => 512,
+            ClassifierWeights::F16 => 1024,
+        }
+        .try_into()
+        .unwrap(),
+        ..ClassifierWorkerConfig::default()
+    };
+    let client = ClassifierClient::new(
+        config,
+        data_dir,
+        1,
+        Arc::new(ClassifierMetrics::new()),
+        runtime,
+    )
+    .unwrap();
+    let mut command = client.inner.command.lock();
+    let mut worker =
+        Command::new(std::env::var_os("BRAIN_TEST_CLASSIFIER_WORKER").expect("worker binary"));
+    worker
+        .env_clear()
+        .stdin(Stdio::null())
+        .args(command.get_args())
+        .arg("--model-dir")
+        .arg(std::env::var_os("BRAIN_TEST_CLASSIFIER_MODEL").expect("packed model directory"));
+    *command = worker;
+    drop(command);
+    client
+}
+
+fn probe_row(client: &ClassifierClient, index: usize) -> Vec<ClassifiedSpan> {
+    client
+        .for_batch(vec![MemoryId::from_raw(index as u128 + 1)], 0.75)
+        .unwrap()
+        .predict(PROBE_CORPUS[index], PROBE_LABELS)
+        .unwrap()
+}
+
+#[test]
+#[ignore = "requires the Linux worker binary and packed GLiNER bundle"]
+fn real_worker_concurrent_start_and_idle_reap() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (_dir, client) = real_fixture(&runtime, ClassifierWeights::Q8);
+    let start = Barrier::new(2);
+    thread::scope(|scope| {
+        for index in [0, 1] {
+            let start = &start;
+            let client = &client;
+            scope.spawn(move || {
+                start.wait();
+                assert!(!probe_row(client, index).is_empty());
+            });
+        }
+    });
+    assert_eq!(client.inner.metrics.starts.get(), 1, "W7");
+    let pid = client
+        .inner
+        .process
+        .lock()
+        .worker
+        .as_ref()
+        .unwrap()
+        .child
+        .id();
+    assert!(Path::new(&format!("/proc/{pid}")).exists());
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while client.inner.metrics.up.load(Relaxed) {
+        remaining(deadline).expect("W3: idle worker was not reaped");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!Path::new(&format!("/proc/{pid}")).exists(), "W3");
+    assert_eq!(client.inner.metrics.restarts.get(), 0);
+}
+
+#[test]
+#[ignore = "requires the Linux worker binary and packed GLiNER bundle"]
+fn real_worker_q8_matches_f16_on_probe_corpus() {
+    use std::collections::BTreeSet;
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let predict = |weights| {
+        let (_dir, client) = real_fixture(&runtime, weights);
+        PROBE_CORPUS
+            .iter()
+            .enumerate()
+            .flat_map(|(index, _)| {
+                probe_row(&client, index)
+                    .into_iter()
+                    .map(move |row| (index, row.char_start, row.char_end, row.label))
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    let q8 = predict(ClassifierWeights::Q8);
+    let f16 = predict(ClassifierWeights::F16);
+    let matched = q8.intersection(&f16).count();
+    let total = q8.union(&f16).count();
+    assert!(total > 0);
+    println!("W5 span agreement {matched}/{total}");
+    assert!(matched * 100 >= total * 99);
+}
+
+async fn wait_until(timeout: Duration, condition: impl Fn() -> bool) {
+    tokio::time::timeout(timeout, async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("classifier fixture condition did not become true");
+}
+
+fn pause_worker(client: &ClassifierClient) {
+    let process = client.inner.process.lock();
+    let pid = process.worker.as_ref().unwrap().child.id();
+    // SAFETY: the process lock prevents reaping or replacing this child.
+    assert_eq!(
+        unsafe { libc::kill(i32::try_from(pid).unwrap(), libc::SIGSTOP) },
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the Linux worker binary and packed GLiNER bundle"]
+async fn real_worker_batch_timeout_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = real_client(
+        &tokio::runtime::Handle::current(),
+        dir.path(),
+        ClassifierWeights::Q8,
+        30,
+    );
+    client.inner.start().unwrap();
+    wait_until(Duration::from_secs(5), || client.inner.socket.exists()).await;
+    pause_worker(&client);
+
+    tokio::task::block_in_place(|| {
+        let request = Request {
+            v: VERSION,
+            batch_id: 1,
+            labels: PROBE_LABELS,
+            threshold: 0.75,
+            items: vec![Input {
+                memory_id: 1_u128.to_be_bytes(),
+                text: PROBE_CORPUS[0],
+            }],
+        };
+        assert!(matches!(
+            client
+                .inner
+                .exchange_admitted(&request, Instant::now() + Duration::from_millis(200)),
+            Err(ExtractorError::ClassifierUnavailable { .. })
+        ));
+    });
+    wait_until(Duration::from_secs(5), || {
+        !client.inner.metrics.up.load(Relaxed)
+    })
+    .await;
+    tokio::time::sleep(RESTART_BACKOFF).await;
+    assert!(!tokio::task::block_in_place(|| probe_row(&client, 0)).is_empty());
+    assert_eq!(client.inner.metrics.restarts.get(), 1);
+}
+
+async fn backlog_depth(addr: std::net::SocketAddr) -> u64 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+    socket
+        .write_all(b"GET /metrics HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).await.unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 "));
+    response
+        .lines()
+        .find_map(|line| line.strip_prefix("brain_extraction_queue_depth{shard=\"0\"} "))
+        .expect("extraction backlog gauge")
+        .parse()
+        .unwrap()
+}
+
+fn server_rss_kib() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|rss| rss.split_whitespace().next())
+        .expect("server resident memory")
+        .parse()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the Linux worker binary and packed GLiNER bundle"]
+async fn real_worker_ack_backlog_recovery_and_space_fairness() {
+    use crate::classifier_native_fixture::{
+        generation_records, queued,
+        support_harness::{
+            start_with_real_keystore_and_classifier, start_with_real_keystore_drain_disabled,
+            stub_dispatcher,
+        },
+        wal_extractions, Client, SIBLING, TARGET,
+    };
+
+    async fn writes(client: &mut Client, start: usize, count: usize) -> (Vec<u128>, Duration) {
+        let mut ids = Vec::new();
+        let mut latencies = Vec::new();
+        for index in start..start + count {
+            let text = format!("A. Johnson met B. Smith on 2024-03-01. Field note {index}.");
+            let started = Instant::now();
+            let response =
+                tokio::time::timeout(Duration::from_secs(2), client.encode(TARGET, &text))
+                    .await
+                    .expect("W1: ENCODE ack waited for classification");
+            latencies.push(started.elapsed());
+            ids.push(response.memory_id);
+        }
+        latencies.sort_unstable();
+        (ids, latencies[(count * 99).div_ceil(100) - 1])
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_real_keystore_drain_disabled(dir.path()).await;
+    let mut native = Client::connect(&server).await;
+    native.create_space(TARGET).await;
+    native.create_space(SIBLING).await;
+    let (mut ids, stopped_p99) = writes(&mut native, 0, 16).await;
+    drop(native);
+    server.stop().await;
+
+    let worker = Arc::new(real_client(
+        &tokio::runtime::Handle::current(),
+        dir.path(),
+        ClassifierWeights::Q8,
+        60,
+    ));
+    worker.inner.start().unwrap();
+    wait_until(Duration::from_secs(5), || worker.inner.socket.exists()).await;
+    pause_worker(&worker);
+
+    let server = start_with_real_keystore_and_classifier(
+        dir.path(),
+        stub_dispatcher(),
+        |config| {
+            config.workers.extractor.interval_ms = 20;
+            config.workers.extractor.batch_size = Some(1);
+            config.workers.extractor.drain_per_cycle = 2;
+            config.workers.extractor.channel_capacity = 2;
+        },
+        crate::shard::ShardClassifier::new(
+            brain_extractors::ClassifierConfig::default(),
+            worker.clone(),
+        ),
+    )
+    .await;
+    let mut native = Client::connect(&server).await;
+    wait_until(Duration::from_secs(10), || {
+        worker.inner.active.load(Relaxed) > 0
+    })
+    .await;
+
+    let expected_before = ids.len() as u64;
+    assert_eq!(backlog_depth(server.admin_addr).await, expected_before);
+    let (small, small_p99) = writes(&mut native, ids.len(), 4).await;
+    ids.extend(small);
+    assert_eq!(worker.inner.active.load(Relaxed), 1);
+    let rss_small = server_rss_kib();
+    let (large, stalled_p99) = writes(&mut native, ids.len(), 16).await;
+    ids.extend(large);
+    assert_eq!(worker.inner.active.load(Relaxed), 1);
+    let rss_large = server_rss_kib();
+    let depth = backlog_depth(server.admin_addr).await;
+    assert_eq!(depth, ids.len() as u64, "W4: excess work is durable");
+    println!(
+        "W4 queue depth {expected_before} → {depth}, server RSS {rss_small} → {rss_large} KiB"
+    );
+    assert!(rss_large.saturating_sub(rss_small) <= 32 * 1024, "W4");
+    println!("W1 stopped p99={stopped_p99:?}, stalled p99={small_p99:?}/{stalled_p99:?}");
+    assert!(stalled_p99 <= stopped_p99 + Duration::from_millis(100));
+    let sibling_id = native
+        .encode(SIBLING, "C. Brown met D. White on 2024-04-01.")
+        .await
+        .memory_id;
+    ids.push(sibling_id);
+
+    worker
+        .inner
+        .process
+        .lock()
+        .worker
+        .as_mut()
+        .unwrap()
+        .child
+        .kill()
+        .unwrap();
+    native.wait_for_entities(SIBLING).await;
+    let backlog = server.handles[0]
+        .extraction_backlog()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        backlog.depth > 0,
+        "W6: sibling settled ahead of the busy backlog"
+    );
+    assert_eq!(worker.inner.metrics.restarts.get(), 1, "W2");
+
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while server.handles[0]
+            .extraction_backlog()
+            .await
+            .unwrap()
+            .unwrap()
+            .depth
+            != 0
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("W2: every durable hint settles after restart");
+    drop(native);
+    server.stop().await;
+    assert_eq!(queued(&generation_records(dir.path(), TARGET)), 0);
+    assert_eq!(queued(&generation_records(dir.path(), SIBLING)), 0);
+    assert_eq!(
+        wal_extractions(dir.path()),
+        ids.into_iter().map(|id| (id, 1)).collect(),
+        "W2: one durable derivation per acknowledged memory"
+    );
+}

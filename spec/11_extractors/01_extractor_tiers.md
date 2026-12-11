@@ -240,41 +240,35 @@ The classifier MUST be bit-deterministic across runs of the same binary:
 
 | Source | Pinning |
 |---|---|
-| Model weights | Loaded from a directory on disk, not embedded in the binary. The image ships `/opt/brain/models/gliner-small-v2.1`. |
+| Model weights | The worker loads the selected checkpoint from the [model bundle](08_classifier_worker_ipc.md#image-artifacts). |
 | Tokeniser | Pinned — the same crate version and the `tokenizer.json` beside the weights. |
 | Math library | Pinned (candle, at the workspace version). |
-| Float ops | F32 by default; no opt-in fast-math. |
-
-The model directory is required to contain `pytorch_model.bin`,
-`tokenizer.json`, `config.json` and `gliner_config.json`
-(`NER_MODEL_REQUIRED_FILES`); a tokenizer companion such as `spm.model` is
-optional from the loader's view.
+| Weight format | Q8_0 by default. F16 is selected through `[extraction.classifier] weights`. |
 
 Changing the model is an `extractor_version` bump, which is a component of the
 LLM cache key and is recorded on every audit row written after it — which is
 what lets the stale-extraction detector find rows produced by an older version
 (see [`../10_metadata/00_purpose.md`](../10_metadata/00_purpose.md)).
 
-### 12. The model path, and why it must be explicit
+### 12. Classifier startup and configuration
 
-`[extractors.classifier] model_path` is an **explicit override**, and the
-shipped image sets it. Left unset, the shard falls back to XDG-cascade
-auto-discovery, which resolves against the runtime user's home — a path nothing
-mounts in a container. The classifier then loads nothing and **extraction
-quietly drops a whole tier**, which is why the image spells the path out:
+The server starts the worker on demand. The worker verifies and loads the
+model on the first batch and exits when idle. The
+[worker IPC spec](08_classifier_worker_ipc.md) defines the batch format and
+image artifact paths.
 
 ```toml
-[extractors.classifier]
-model_path = "/opt/brain/models/gliner-small-v2.1"
-# threshold = 0.5
+[extraction.classifier]
+mode = "worker"
+weights = "q8_0"
+idle_timeout_sec = 300
+threads = 0
+batch_max = 16
+max_inflight_batches = 2
+memory_limit_mb = 512
 ```
 
-When `model_path` is `None` and discovery finds nothing, or the load fails, the
-extractor registers in a **degraded** state: every dispatch returns
-`SkippedDisabled` with "classifier model not loaded". "Not configured" is not a
-failure — no inference was attempted, so nothing was dropped silently.
-
-Point the key at another directory to use a different GLiNER build.
+Set `mode = "disabled"` to turn off classification.
 
 ### 13. Execution
 
@@ -338,7 +332,7 @@ nouns behave exactly as before. If two qnames collapse onto the same label, the
 whole set falls back to a colon-substituted spelling (`brain_Person`) so the
 reverse mapping stays unambiguous.
 
-Spans below `[extractors.classifier] threshold` (default 0.5) are dropped.
+Spans below the threshold carried in the worker request are dropped.
 
 **There is no statement-kind head.** No classifier head emits
 `StatementKind`, no `GLiNERBackbone` type exists, and no second head shares the

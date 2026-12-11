@@ -29,7 +29,7 @@ use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_protocol::connection::handshake::{AuthMethod, ServerCapabilities};
 use tempfile::TempDir;
 
-use crate::config;
+use super::config;
 use brain_server::admin::{AdminServer, AdminState};
 use brain_server::network::connection::{
     ConnectionLimits, ConnectionListener, ConnectionMetrics, ShutdownSignal, ShutdownTrigger,
@@ -381,6 +381,21 @@ pub async fn start_with_real_keystore_from_config(
     dispatcher: Arc<dyn Dispatcher>,
     configure: impl Fn(&mut config::Config),
 ) -> Server {
+    start_with_real_keystore_and_classifier(
+        data_dir,
+        dispatcher,
+        configure,
+        brain_server::shard::ShardClassifier::default(),
+    )
+    .await
+}
+
+pub async fn start_with_real_keystore_and_classifier(
+    data_dir: &Path,
+    dispatcher: Arc<dyn Dispatcher>,
+    configure: impl Fn(&mut config::Config),
+    classifier: brain_server::shard::ShardClassifier,
+) -> Server {
     let sources = real_key_sources(data_dir);
     let mut cfg = config::Config::for_tests();
     cfg.storage.data_dir = data_dir.to_path_buf();
@@ -393,7 +408,7 @@ pub async fn start_with_real_keystore_from_config(
             None,
             None,
             Some(sources.clone() as Arc<dyn brain_planner::executor::context::NamespaceKeySources>),
-            brain_server::shard::ShardClassifier::default(),
+            classifier.clone(),
         );
         ShardSpawnConfig::from_config(&cfg, deps)
             .expect("the configuration resolves a shard")

@@ -38,15 +38,15 @@ use tokio::net::TcpStream;
 
 use brain_server::config;
 
-mod support_harness;
+pub mod support_harness;
 
 use support_harness::{start_with_real_keystore, start_with_real_keystore_drain_disabled};
 
 const FLAG_EOS: u8 = 1 << 7;
 const NAMESPACE: &str = "tenant_space_extraction";
 const SUBJECT: &str = "end-user-1";
-const TARGET: &str = "space-target";
-const SIBLING: &str = "space-sibling";
+pub const TARGET: &str = "space-target";
+pub const SIBLING: &str = "space-sibling";
 const TEXT: &str = "A. Johnson met B. Smith at Acme Corporation on 2024-03-01.";
 const PERSON: u32 = 1;
 const POLL_DEADLINE: Duration = Duration::from_secs(30);
@@ -137,20 +137,20 @@ fn memory_bytes(memory: u128) -> [u8; 16] {
 
 /// One entity as ENTITY_LIST reports it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct ListedEntity {
+pub struct ListedEntity {
     name: String,
     id: [u8; 16],
     type_id: u32,
 }
 
 /// A service-principal connection that numbers its own streams.
-struct Client {
+pub struct Client {
     stream: TcpStream,
     next_stream: u32,
 }
 
 impl Client {
-    async fn connect(server: &support_harness::Server) -> Self {
+    pub async fn connect(server: &support_harness::Server) -> Self {
         let token = server.mint_with_may_act(
             "svc",
             *uuid::Uuid::now_v7().as_bytes(),
@@ -205,7 +205,7 @@ impl Client {
         (resp_opcode, body)
     }
 
-    async fn create_space(&mut self, space: &str) {
+    pub async fn create_space(&mut self, space: &str) {
         let request = RequestBody::SpaceCreate(SpaceCreateRequest {
             metadata: None,
             act_as: act_as(space),
@@ -218,7 +218,7 @@ impl Client {
         }
     }
 
-    async fn encode(&mut self, space: &str, text: &str) -> EncodeResponse {
+    pub async fn encode(&mut self, space: &str, text: &str) -> EncodeResponse {
         let request = RequestBody::Encode(EncodeRequest {
             text: text.into(),
             session_id: 0,
@@ -342,7 +342,7 @@ impl Client {
     }
 
     /// Poll until the space lists at least one entity.
-    async fn wait_for_entities(&mut self, space: &str) -> Vec<ListedEntity> {
+    pub async fn wait_for_entities(&mut self, space: &str) -> Vec<ListedEntity> {
         let started = Instant::now();
         loop {
             let listed = self.entities(space).await;
@@ -383,7 +383,7 @@ fn namespace_paths(data_dir: &Path) -> brain_storage::NamespacePaths {
 }
 
 /// The records file of the space's active generation.
-fn generation_records(data_dir: &Path, space: &str) -> PathBuf {
+pub fn generation_records(data_dir: &Path, space: &str) -> PathBuf {
     let paths = namespace_paths(data_dir);
     let control =
         brain_metadata::MetadataDb::open(paths.metadata_db()).expect("open placement store");
@@ -413,7 +413,7 @@ fn generation_records(data_dir: &Path, space: &str) -> PathBuf {
 }
 
 /// Rows still queued for extraction in a generation.
-fn queued(records: &Path) -> u64 {
+pub fn queued(records: &Path) -> u64 {
     let db = brain_metadata::MetadataDb::open(records).expect("open generation records");
     let txn = db.read_txn().expect("read generation records");
     match txn.open_table(brain_metadata::tables::extraction_queue::EXTRACTION_QUEUE_TABLE) {
@@ -424,7 +424,7 @@ fn queued(records: &Path) -> u64 {
 }
 
 /// Extraction-origin derivation records in the shard's WAL, by memory.
-fn wal_extractions(data_dir: &Path) -> BTreeMap<u128, usize> {
+pub fn wal_extractions(data_dir: &Path) -> BTreeMap<u128, usize> {
     let shard = data_dir.join("0");
     let shard_uuid = std::fs::read(shard.join("shard.uuid"))
         .expect("read shard identity")
