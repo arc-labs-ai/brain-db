@@ -20,7 +20,7 @@ use brain_ops::handlers::txn::TxnAuthority;
 use brain_ops::index::text_indexer::LexicalUpdates;
 use brain_ops::writer::{ChannelWalSink, WalSink, WalSinkError};
 use brain_ops::{OpError, RedbCommittedWatermark, RequestCaller};
-use brain_planner::executor::context::NamespaceStores;
+use brain_planner::executor::context::{NamespaceStores, StoreGate};
 use brain_planner::executor::ResidentSpaceRead;
 use brain_protocol::envelope::response::{SpaceView, TxnAbortResponse};
 use brain_protocol::{
@@ -173,12 +173,14 @@ impl SpaceOperations {
             RegistryBounds::for_shard(machine, machine.requests_per_shard),
             None,
             None,
+            None,
         )
     }
 
     /// The shard's space operations, its registry sized by `bounds`. With a
     /// reconciliation proof, every generation is checked against, and
     /// repaired up to, the WAL prefix it reconciled before it serves.
+    #[expect(clippy::too_many_arguments)]
     pub fn with_bounds(
         stores: NamespaceStores,
         custody: Option<Arc<KeystoreKeySources>>,
@@ -187,6 +189,7 @@ impl SpaceOperations {
         bounds: RegistryBounds,
         reconciled: Option<ReconciledSpaceWal>,
         stats_scans: Arc<StatsScanExecutor>,
+        gate: Option<Arc<dyn StoreGate>>,
     ) -> Result<Self, OpError> {
         Self::build(
             stores,
@@ -196,9 +199,11 @@ impl SpaceOperations {
             bounds,
             reconciled,
             Some(stats_scans),
+            gate,
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn build(
         stores: NamespaceStores,
         custody: Option<Arc<KeystoreKeySources>>,
@@ -207,6 +212,7 @@ impl SpaceOperations {
         bounds: RegistryBounds,
         reconciled: Option<ReconciledSpaceWal>,
         stats_scans: Option<Arc<StatsScanExecutor>>,
+        gate: Option<Arc<dyn StoreGate>>,
     ) -> Result<Self, OpError> {
         let source = SlotSource::new(stores.clone(), watermark.clone());
         let source = match reconciled {
@@ -215,9 +221,14 @@ impl SpaceOperations {
         };
         let hooks = Arc::new(stats_rebuild::StatsRebuildSlots::new(bounds.max_resident()));
         hooks.set_executor(stats_scans);
+        let cache = CustodyCache::new(custody);
+        let cache = match gate {
+            Some(gate) => cache.with_gate(gate),
+            None => cache,
+        };
         let registry = SpaceRegistry::new(
             source,
-            CustodyCache::new(custody),
+            cache,
             bounds,
             Arc::new(stats_rebuild::StatsGenerationHooks::new(hooks.clone())),
         )?;

@@ -12,12 +12,14 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use brain_core::NamespaceId;
 use brain_crypto::{
     FileReplica, GenerationBindingId, GenerationKeyNames, GenerationKeyReader, GenerationKeystore,
     KeyPersistenceError, KeyRing, KeystoreError, NameTagMacKey, ReplicaError,
 };
 use brain_metadata::{GenerationKeyError, GenerationReadKeys};
 use brain_ops::OpError;
+use brain_planner::executor::context::StoreGate;
 use brain_storage::{NamespacePaths, NamespaceUuid, SpaceIdentity};
 use parking_lot::{Mutex, RwLock};
 
@@ -217,6 +219,7 @@ fn custody_uncertain(error: &GenerationKeyError) -> bool {
 /// The namespace custody this shard holds open, at most one per namespace.
 pub struct CustodyCache {
     sources: Option<Arc<KeystoreKeySources>>,
+    gate: Option<Arc<dyn StoreGate>>,
     cells: Mutex<HashMap<NamespaceUuid, Arc<CustodyCell>>>,
     opens: AtomicU64,
 }
@@ -233,9 +236,16 @@ impl CustodyCache {
     pub fn new(sources: Option<Arc<KeystoreKeySources>>) -> Self {
         Self {
             sources,
+            gate: None,
             cells: Mutex::new(HashMap::new()),
             opens: AtomicU64::new(0),
         }
+    }
+
+    #[must_use]
+    pub fn with_gate(mut self, gate: Arc<dyn StoreGate>) -> Self {
+        self.gate = Some(gate);
+        self
     }
 
     /// This deployment's key material, when it holds any.
@@ -246,11 +256,26 @@ impl CustodyCache {
 
     /// The namespace's existing custody. Refused when the namespace has no
     /// persisted keystore. Blocking pool only.
-    pub fn existing(&self, paths: &NamespacePaths) -> Result<NamespaceCustody, CustodyOpenError> {
+    ///
+    /// A custody loss confirmed at this reopen enters the namespace into the
+    /// shard's quarantine gate, when the cache has one.
+    pub fn existing(
+        &self,
+        namespace: NamespaceId,
+        paths: &NamespacePaths,
+    ) -> Result<NamespaceCustody, CustodyOpenError> {
         self.resolve(paths, |sources| {
             sources
                 .open_generation_custody_existing(paths)
-                .map_err(|error| CustodyOpenError::Keystore(custody_lost_or(sources, paths, error)))
+                .map_err(|error| {
+                    let error = custody_lost_or(sources, paths, error);
+                    if let (NamespaceKeystoreError::ReplicaLost { .. }, Some(gate)) =
+                        (&error, &self.gate)
+                    {
+                        gate.enter(namespace, paths.uuid(), &error.to_string());
+                    }
+                    CustodyOpenError::Keystore(error)
+                })
         })
     }
 
@@ -428,7 +453,10 @@ mod tests {
                 .map(|_| {
                     scope.spawn(|| {
                         start.wait();
-                        fixture.cache.existing(&fixture.paths).unwrap()
+                        fixture
+                            .cache
+                            .existing(NamespaceId::from(1), &fixture.paths)
+                            .unwrap()
                     })
                 })
                 .collect();
@@ -517,7 +545,10 @@ mod tests {
         drop(custody);
 
         fixture.cache.release_idle();
-        let held = fixture.cache.existing(&fixture.paths).unwrap();
+        let held = fixture
+            .cache
+            .existing(NamespaceId::from(1), &fixture.paths)
+            .unwrap();
         assert_eq!(fixture.cache.opens(), 1, "read keys keep the cell");
 
         drop(held);
@@ -532,7 +563,10 @@ mod tests {
         fixture.cache.release_idle();
         assert!(fixture.cache.cells.lock().is_empty());
 
-        let reopened = fixture.cache.existing(&fixture.paths).unwrap();
+        let reopened = fixture
+            .cache
+            .existing(NamespaceId::from(1), &fixture.paths)
+            .unwrap();
         assert_eq!(fixture.cache.opens(), 2);
         assert!(reopened
             .read_keys(fixture.identity, binding, READ_CACHE)

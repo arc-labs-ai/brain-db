@@ -54,6 +54,7 @@ fn owner_with(
         bounds,
         None,
         super::super::stats_rebuild::test_executor(),
+        None,
     )
     .unwrap();
     (Arc::new(owner), drain)

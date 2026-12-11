@@ -5736,6 +5736,9 @@ fn spawn_shard_with_bounds(
                 space_registry_bounds,
                 Some(reconciled_wal),
                 stats_scans.clone(),
+                Some(
+                    Arc::clone(&quarantine) as Arc<dyn brain_planner::executor::context::StoreGate>
+                ),
             );
             let space_operations = match space_operations {
                 Ok(space_operations) => space_operations,

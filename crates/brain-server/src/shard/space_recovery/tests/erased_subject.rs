@@ -156,7 +156,7 @@ fn destroy_subject_keys(fixture: &Fixture, identity: SpaceIdentity, binding: Gen
     let cache = CustodyCache::new(Some(fixture.custody.clone()));
     let signer = cache.sources().unwrap().signer().unwrap();
     cache
-        .existing(&fixture.paths)
+        .existing(fixture.namespace, &fixture.paths)
         .unwrap()
         .write(|keystore, ring| {
             GenerationRootKeys::new(identity, keystore, ring)?

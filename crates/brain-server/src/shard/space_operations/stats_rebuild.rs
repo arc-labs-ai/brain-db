@@ -769,6 +769,7 @@ mod tests {
                 RegistryBounds::for_shard(machine, machine.requests_per_shard),
                 None,
                 executor,
+                None,
             )
             .unwrap();
             Self {

@@ -738,7 +738,10 @@ impl SpaceRecovery {
         {
             return Err(scope("namespace control is not an existing file"));
         }
-        let custody = self.custody.existing(&paths).map_err(custody_unavailable)?;
+        let custody = self
+            .custody
+            .existing(namespace, &paths)
+            .map_err(custody_unavailable)?;
         let root = custody
             .write(|keystore, ring| {
                 GenerationRootKeys::new(identity, keystore, ring)?.lookup_existing()
@@ -3999,6 +4002,7 @@ mod tests {
                             RegistryBounds::for_shard(&bounds, bounds.requests_per_shard),
                             Some(proof),
                             scans,
+                            None,
                         )
                         .unwrap(),
                     );
@@ -7425,7 +7429,7 @@ mod tests {
 
         fn root_state(fixture: &Fixture, identity: SpaceIdentity) -> &'static str {
             let custody = CustodyCache::new(Some(fixture.custody.clone()))
-                .existing(&fixture.paths)
+                .existing(fixture.namespace, &fixture.paths)
                 .unwrap();
             let state = custody
                 .write(|keystore, ring| {
@@ -7460,7 +7464,7 @@ mod tests {
             let signer = cache.sources().unwrap().signer().unwrap();
             let names = GenerationKeyScope::new(identity).unwrap();
             cache
-                .existing(&fixture.paths)
+                .existing(fixture.namespace, &fixture.paths)
                 .unwrap()
                 .write(|keystore, _ring| {
                     keystore
@@ -7730,7 +7734,7 @@ mod tests {
             let cache = CustodyCache::new(Some(fixture.custody.clone()));
             let signer = cache.sources().unwrap().signer().unwrap();
             cache
-                .existing(&fixture.paths)
+                .existing(fixture.namespace, &fixture.paths)
                 .unwrap()
                 .write(|keystore, ring| {
                     GenerationRootKeys::new(identity, keystore, ring)?
@@ -7868,7 +7872,7 @@ mod tests {
             let signer = cache.sources().unwrap().signer().unwrap();
             let names = GenerationKeyScope::new(identity).unwrap();
             cache
-                .existing(&fixture.paths)
+                .existing(fixture.namespace, &fixture.paths)
                 .unwrap()
                 .write(|keystore, _ring| {
                     keystore

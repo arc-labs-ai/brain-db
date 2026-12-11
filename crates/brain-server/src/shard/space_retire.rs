@@ -347,7 +347,10 @@ impl<'a> GenerationRetirement<'a> {
             .ok_or(RetireCause::UnknownNamespace(namespace.raw()))?;
         let _control = self.stores.get(namespace).map_err(OpError::from)?;
         let files = SpaceGenerationPaths::new(catalog.shard_root(), &paths, identity)?;
-        let custody = self.custody.existing(&paths).map_err(OpError::from)?;
+        let custody = self
+            .custody
+            .existing(namespace, &paths)
+            .map_err(OpError::from)?;
         Ok(RetireTarget {
             identity,
             namespace,
@@ -587,7 +590,7 @@ mod tests {
             };
             let paths = self.stores.catalog().lookup(self.namespace).unwrap();
             self.custody
-                .existing(&paths)
+                .existing(self.namespace, &paths)
                 .unwrap()
                 .write(|keystore, ring| {
                     GenerationRootKeys::new(identity, keystore, ring)?
@@ -651,7 +654,7 @@ mod tests {
             let paths = self.stores.catalog().lookup(self.namespace).unwrap();
             let state = self
                 .custody
-                .existing(&paths)
+                .existing(self.namespace, &paths)
                 .unwrap()
                 .write(|keystore, ring| {
                     GenerationRootKeys::new(identity, keystore, ring)?.lookup_existing()
@@ -749,7 +752,7 @@ mod tests {
         let paths = stores.catalog().lookup(namespace).unwrap();
         let control = stores.get(namespace).unwrap();
         custody
-            .existing(&paths)
+            .existing(namespace, &paths)
             .unwrap()
             .write(|keystore, ring| {
                 let mut publish = SpacePublicationContinuation::new(
