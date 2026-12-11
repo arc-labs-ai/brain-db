@@ -2835,6 +2835,7 @@ pub mod lift_pause {
 
 struct QuarantineLiftJob {
     lift: QuarantineLift,
+    space_operations: Arc<space_operations::SpaceOperations>,
     stores: NamespaceStores,
     shard_root: PathBuf,
     entity_hnsw: Arc<parking_lot::RwLock<EntityHnswIndex>>,
@@ -2957,6 +2958,7 @@ impl QuarantineLiftJob {
             Ok(Some((count, published_epoch))) => {
                 #[cfg(feature = "wal-crash-test-hooks")]
                 lift_pause::pause_if_requested(&pause_root).await;
+                self.space_operations.forget_custody(address);
                 let outcome = quarantine.finish_lift(ticket, count);
                 // Rebuilds that scan during a lift may omit the namespace. Re-seed
                 // unless the lift's publication still covers it.
@@ -3238,6 +3240,7 @@ impl Shard {
     fn quarantine_lift_job(&self) -> QuarantineLiftJob {
         QuarantineLiftJob {
             lift: self.quarantine_lift.clone(),
+            space_operations: self.space_operations.clone(),
             stores: self.ops.executor.stores.clone(),
             shard_root: self.shard_root.clone(),
             entity_hnsw: self.entity_hnsw.clone(),

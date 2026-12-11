@@ -310,6 +310,10 @@ impl SpaceOperations {
         brain_ops::handlers::txn::begin_scoped(request, authority, store)
     }
 
+    pub fn forget_custody(&self, namespace: brain_storage::NamespaceUuid) {
+        self.registry.custody().forget(namespace);
+    }
+
     /// The identity a TXN_COMMIT or TXN_ABORT runs as. Neither request names
     /// an identity, so on the connection that began a delegated transaction
     /// it runs as the delegated space and subject pinned at TXN_BEGIN; only

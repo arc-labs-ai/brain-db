@@ -363,6 +363,12 @@ impl CustodyCache {
         })
     }
 
+    /// Reopen the namespace's custody on its next access.
+    pub fn forget(&self, namespace: NamespaceUuid) {
+        let removed = self.cells.lock().remove(&namespace);
+        drop(removed);
+    }
+
     /// Drop every cell whose keystore no handle still references. A later
     /// open reads the persisted keystore, so nothing admitted is lost.
     pub fn release_idle(&self) {
@@ -590,6 +596,22 @@ mod tests {
         assert!(matches!(refused, Err(CustodyError::Key(_))));
         assert!(custody.faulted().is_none());
         assert!(custody.write(|_, _| Ok(())).is_ok());
+    }
+
+    #[test]
+    fn forget_reopens_namespace_custody_while_a_handle_is_held() {
+        let fixture = Fixture::new();
+        let (custody, _) = fixture.minted();
+        assert_eq!(fixture.cache.opens(), 1);
+
+        fixture.cache.forget(fixture.paths.uuid());
+        let _reopened = fixture
+            .cache
+            .existing(NamespaceId::from(1), &fixture.paths)
+            .unwrap();
+
+        assert_eq!(fixture.cache.opens(), 2);
+        drop(custody);
     }
 
     #[test]
