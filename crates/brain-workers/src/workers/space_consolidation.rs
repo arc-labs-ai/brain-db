@@ -41,7 +41,7 @@
 
 use std::cell::RefCell;
 use std::collections::btree_map::Entry;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
@@ -57,10 +57,10 @@ use brain_metadata::tables::scope::RowScope;
 use brain_metadata::{CONSOLIDATION_SIMILARITY_MIN, MAX_SIMILAR_TO_DEGREE};
 use brain_storage::SpaceIdentity;
 use redb::{ReadOnlyTable, ReadTransaction, ReadableTable};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::cycle_deadline::CycleDeadline;
-use super::space_backoff::{SpaceBackoff, NO_CREDENTIAL_RETRY_MS};
+use super::space_backoff::{SpaceBackoff, NO_CREDENTIAL_RETRY_MS, SPACE_BACKOFF_CAPACITY};
 use super::space_derivation::{PortFuture, SpaceDerivationPortError, SpaceDerivationTarget};
 use crate::config::{WorkerConfig, WorkerKind};
 use crate::context::WorkerContext;
@@ -594,6 +594,50 @@ pub trait SpaceConsolidationPort {
     fn clear_pending(&self, target: SpaceDerivationTarget) -> PortFuture<'_, bool>;
 }
 
+/// Changes in the health of individual spaces reached by a pass.
+#[derive(Debug, PartialEq, Eq)]
+enum SpaceHealth {
+    Fault { retry_after_ms: u32 },
+    Recovered,
+    Removed,
+}
+
+#[derive(Default)]
+struct FailingSpaces {
+    targets: HashSet<SpaceDerivationTarget>,
+}
+
+impl FailingSpaces {
+    fn observe(&mut self, target: SpaceDerivationTarget, health: SpaceHealth) {
+        match health {
+            SpaceHealth::Fault { retry_after_ms } => {
+                if self.targets.len() < SPACE_BACKOFF_CAPACITY && self.targets.insert(target) {
+                    warn!(
+                        target: "brain_workers::space_consolidation",
+                        namespace = target.namespace().raw(),
+                        space = %target.space().0,
+                        retry_after_ms,
+                        "space consolidation step failed; the queue and its hint are kept",
+                    );
+                }
+            }
+            SpaceHealth::Recovered => {
+                if self.targets.remove(&target) {
+                    info!(
+                        target: "brain_workers::space_consolidation",
+                        namespace = target.namespace().raw(),
+                        space = %target.space().0,
+                        "space consolidation recovered",
+                    );
+                }
+            }
+            SpaceHealth::Removed => {
+                self.targets.remove(&target);
+            }
+        }
+    }
+}
+
 /// What one pass did.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ConsolidationPassReport {
@@ -618,6 +662,7 @@ struct ConsolidationPassReport {
     faults: usize,
     /// Spaces whose namespace has no LLM credential.
     no_credential: usize,
+    health: Vec<(SpaceDerivationTarget, SpaceHealth)>,
 }
 
 impl ConsolidationPassReport {
@@ -720,10 +765,21 @@ async fn run_consolidation_pass(
             continue;
         }
         report.spaces += 1;
+        let examined = report.examined;
         match drain_space(port, target, &mut pass, &mut report).await {
-            SpaceEnd::Drained | SpaceEnd::Paused => retry.borrow_mut().forget(target),
+            SpaceEnd::Drained => {
+                retry.borrow_mut().forget(target);
+                report.health.push((target, SpaceHealth::Recovered));
+            }
+            SpaceEnd::Paused => {
+                if report.examined > examined {
+                    retry.borrow_mut().forget(target);
+                    report.health.push((target, SpaceHealth::Recovered));
+                }
+            }
             SpaceEnd::Failed(SpaceDerivationPortError::SpaceGone) => {
-                retry.borrow_mut().forget(target)
+                retry.borrow_mut().forget(target);
+                report.health.push((target, SpaceHealth::Removed));
             }
             SpaceEnd::Failed(SpaceDerivationPortError::QueueFull { retry_after_ms }) => {
                 retry.borrow_mut().queue_full(target, now, retry_after_ms);
@@ -742,17 +798,17 @@ async fn run_consolidation_pass(
                     "space consolidation waits for an LLM credential; the queue and its hint are kept",
                 );
             }
-            SpaceEnd::Failed(error) => {
+            SpaceEnd::Failed(
+                SpaceDerivationPortError::Refused(_) | SpaceDerivationPortError::Unavailable(_),
+            ) => {
                 let delay_ms = retry.borrow_mut().fault(target, now);
                 report.faults += 1;
-                warn!(
-                    target: "brain_workers::space_consolidation",
-                    namespace = target.namespace().raw(),
-                    space = %target.space().0,
-                    %error,
-                    retry_after_ms = delay_ms,
-                    "space consolidation step failed; the queue and its hint are kept",
-                );
+                report.health.push((
+                    target,
+                    SpaceHealth::Fault {
+                        retry_after_ms: delay_ms,
+                    },
+                ));
             }
         }
     }
@@ -823,6 +879,7 @@ pub struct SpaceConsolidationWorker {
     config: WorkerConfig,
     port: Rc<dyn SpaceConsolidationPort>,
     retry: RefCell<SpaceBackoff>,
+    failing: RefCell<FailingSpaces>,
 }
 
 impl SpaceConsolidationWorker {
@@ -831,6 +888,7 @@ impl SpaceConsolidationWorker {
             config: WorkerConfig::defaults_for(WorkerKind::SpaceConsolidation),
             port,
             retry: RefCell::new(SpaceBackoff::default()),
+            failing: RefCell::new(FailingSpaces::default()),
         }
     }
 
@@ -871,6 +929,10 @@ impl Worker for SpaceConsolidationWorker {
             )
             .await;
             report.log(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            let mut failing = self.failing.borrow_mut();
+            for (target, health) in report.health {
+                failing.observe(target, health);
+            }
             Ok(report.examined)
         })
     }
