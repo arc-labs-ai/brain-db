@@ -85,6 +85,7 @@ enum Code {
     MemoryLimit,
     BadRequest,
     Internal,
+    ModelUnavailable,
 }
 
 impl Code {
@@ -94,6 +95,7 @@ impl Code {
             Self::MemoryLimit => "memory_limit",
             Self::BadRequest => "bad_request",
             Self::Internal => "internal",
+            Self::ModelUnavailable => "model_unavailable",
         }
     }
 }
@@ -111,7 +113,7 @@ impl Failure {
     fn into_error(self) -> ExtractorError {
         // Classifier messages cross a process boundary and may contain input text.
         let reason = format!("worker rejected batch ({})", self.code.as_str());
-        if self.retryable {
+        if self.retryable && !matches!(self.code, Code::ModelUnavailable) {
             unavailable(self.code.as_str(), reason)
         } else {
             ExtractorError::InferenceFailed { reason }
@@ -130,6 +132,7 @@ pub struct ExtractionWorkerMetrics {
     up: AtomicBool,
     starts: Counter,
     restarts: Counter,
+    model_load_failures: Counter,
     batches: Histogram,
 }
 
@@ -139,6 +142,7 @@ impl ExtractionWorkerMetrics {
             up: AtomicBool::new(false),
             starts: Counter::new(),
             restarts: Counter::new(),
+            model_load_failures: Counter::new(),
             batches: Histogram::new_default_ms(),
         }
     }
@@ -147,7 +151,7 @@ impl ExtractionWorkerMetrics {
         for (name, help, kind, value) in [
             (
                 "brain_extraction_worker_up",
-                "Whether the extraction worker process is running.",
+                "Whether the extraction worker has loaded its model and is serving.",
                 "gauge",
                 u64::from(self.up.load(Relaxed)),
             ),
@@ -162,6 +166,12 @@ impl ExtractionWorkerMetrics {
                 "Classifier worker process starts after a fault.",
                 "counter",
                 self.restarts.get(),
+            ),
+            (
+                "brain_extraction_worker_model_load_failures_total",
+                "Classifier batches rejected because the worker model could not load.",
+                "counter",
+                self.model_load_failures.get(),
             ),
         ] {
             emit_header(out, name, help, kind);
@@ -285,7 +295,6 @@ impl Inner {
                 if restarting {
                     self.metrics.restarts.inc();
                 }
-                self.metrics.up.store(true, Relaxed);
                 Ok(generation)
             }
             Err(error) => {
@@ -374,7 +383,17 @@ impl Inner {
             .is_some_and(|w| w.generation == generation)
         {
             match &response {
-                Ok(_) => {
+                Ok(response) => {
+                    if response.ok.is_some() && response.err.is_none() {
+                        self.metrics.up.store(true, Relaxed);
+                    } else if response.ok.is_none()
+                        && response
+                            .err
+                            .as_ref()
+                            .is_some_and(|failure| matches!(failure.code, Code::ModelUnavailable))
+                    {
+                        self.metrics.up.store(false, Relaxed);
+                    }
                     process.backoff = RESTART_BACKOFF;
                     process.retry_at = None;
                 }
@@ -383,6 +402,7 @@ impl Inner {
                         tracing::warn!(error = %refresh_error, "extraction worker status unavailable");
                     }
                     if process.worker.is_some() && error.kind() != io::ErrorKind::BrokenPipe {
+                        self.metrics.up.store(false, Relaxed);
                         process.stop();
                     }
                 }
@@ -391,7 +411,12 @@ impl Inner {
         let response = response.map_err(|e| unavailable("internal", e.to_string()))?;
         match (response.ok, response.err) {
             (Some(ok), None) => Ok(ok),
-            (None, Some(error)) => Err(error.into_error()),
+            (None, Some(error)) => {
+                if matches!(error.code, Code::ModelUnavailable) {
+                    self.metrics.model_load_failures.inc();
+                }
+                Err(error.into_error())
+            }
             _ => Err(unavailable(
                 "internal",
                 "invalid classifier response envelope",

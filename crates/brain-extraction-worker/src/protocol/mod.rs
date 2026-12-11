@@ -1,4 +1,5 @@
 use std::io::{self, Cursor};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -81,6 +82,13 @@ enum Code {
     MemoryLimit,
     BadRequest,
     Internal,
+    ModelUnavailable,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ModelLoadCause {
+    pub path: String,
+    pub errno: Option<i32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -88,14 +96,36 @@ pub struct Failure {
     code: Code,
     retryable: bool,
     message: &'static str,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_cause"
+    )]
+    cause: Option<Arc<ModelLoadCause>>,
+}
+
+fn serialize_cause<S: serde::Serializer>(
+    cause: &Option<Arc<ModelLoadCause>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    cause.as_deref().serialize(serializer)
 }
 
 impl Failure {
+    pub fn model_unavailable(cause: Arc<ModelLoadCause>) -> Self {
+        Self {
+            code: Code::ModelUnavailable,
+            retryable: false,
+            message: "worker model load failed",
+            cause: Some(cause),
+        }
+    }
+
     pub fn overloaded() -> Self {
         Self {
             code: Code::Overloaded,
             retryable: true,
             message: "worker is busy",
+            cause: None,
         }
     }
 
@@ -104,6 +134,7 @@ impl Failure {
             code: Code::MemoryLimit,
             retryable: true,
             message: "worker RSS exceeds its budget",
+            cause: None,
         }
     }
 
@@ -112,6 +143,7 @@ impl Failure {
             code: Code::BadRequest,
             retryable: false,
             message,
+            cause: None,
         }
     }
 
@@ -120,6 +152,7 @@ impl Failure {
             code: Code::Internal,
             retryable: true,
             message: "classifier failed",
+            cause: None,
         }
     }
 }

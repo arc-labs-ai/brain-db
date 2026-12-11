@@ -6,14 +6,20 @@ use tracing::{Instrument, Span};
 
 use crate::config::Config;
 use crate::model::ExtractionModel;
-use crate::protocol::{self, Failure, Request, Response};
+use crate::protocol::{self, Failure, ModelLoadCause, Request, Response};
 use crate::runtime::{Activity, MemoryBudget};
+
+enum ModelState {
+    Unloaded,
+    Loaded(Box<dyn ExtractionModel>),
+    Unavailable(Arc<ModelLoadCause>),
+}
 
 pub struct Scheduler {
     config: Config,
     active: Activity,
     slots: Arc<Semaphore>,
-    model: Arc<Mutex<Option<Box<dyn ExtractionModel>>>>,
+    model: Arc<Mutex<ModelState>>,
     rss: MemoryBudget,
 }
 
@@ -22,7 +28,7 @@ impl Scheduler {
         Self {
             slots: Arc::new(Semaphore::new(config.max_inflight_batches())),
             active: Activity::new(),
-            model: Arc::new(Mutex::new(None)),
+            model: Arc::new(Mutex::new(ModelState::Unloaded)),
             config,
             rss,
         }
@@ -67,26 +73,37 @@ impl Scheduler {
 
     fn run_batch(
         &self,
-        mut model: tokio::sync::OwnedMutexGuard<Option<Box<dyn ExtractionModel>>>,
+        mut model: tokio::sync::OwnedMutexGuard<ModelState>,
         request: Request,
     ) -> Result<Vec<protocol::Output>, Failure> {
-        self.rss.check()?;
-        if model.is_none() {
-            let loaded = self
-                .config
-                .model()
-                .load(self.config.model_dir())
-                .map_err(|error| {
-                    tracing::warn!(error = %format_args!("{error:#}"), "worker model load failed");
-                    Failure::internal()
-                })?;
-            self.rss.check()?;
-            *model = Some(loaded);
+        if let ModelState::Unavailable(cause) = &*model {
+            return Err(Failure::model_unavailable(Arc::clone(cause)));
         }
-        model
-            .as_ref()
-            .expect("worker loaded model")
-            .extract(request, &self.rss)
+        self.rss.check()?;
+        if matches!(*model, ModelState::Unloaded) {
+            let dir = self.config.model_dir();
+            match self.config.model().load(dir) {
+                Ok(loaded) => {
+                    self.rss.check()?;
+                    *model = ModelState::Loaded(loaded);
+                }
+                Err(error) => {
+                    let cause = Arc::new(ModelLoadCause {
+                        path: dir.display().to_string(),
+                        errno: error
+                            .downcast_ref::<std::io::Error>()
+                            .and_then(std::io::Error::raw_os_error),
+                    });
+                    tracing::warn!(path = %cause.path, errno = cause.errno, "worker model load failed");
+                    *model = ModelState::Unavailable(Arc::clone(&cause));
+                    return Err(Failure::model_unavailable(cause));
+                }
+            }
+        }
+        match &*model {
+            ModelState::Loaded(model) => model.extract(request, &self.rss),
+            _ => unreachable!("worker loaded model"),
+        }
     }
 }
 

@@ -115,7 +115,9 @@ RUN --mount=type=bind,from=converter,source=/out,target=/tools \
     source=/models/gliner2.5-multi-v1; \
     bundle=/out/gliner2.5-multi-v1; \
     mkdir -p /out; \
-    /tools/brain-extraction-convert "$source/model.safetensors" "$bundle" /tools/brain-extraction-worker
+    /tools/brain-extraction-convert "$source/model.safetensors" "$bundle" /tools/brain-extraction-worker; \
+    find "$bundle" -type d -exec chmod 0755 {} +; \
+    find "$bundle" -type f -exec chmod 0444 {} +
 
 # Runtime
 # ----------------------------------------------------------------------------
@@ -138,6 +140,8 @@ COPY config/docker.toml               /etc/brain/config.toml
 COPY --from=packed-model /out/gliner2.5-multi-v1 /opt/brain/models/gliner2.5-multi-v1
 
 USER brain
+RUN find /opt/brain/models -type d -exec sh -ec 'for path do test -r "$path" && test -x "$path" || exit 1; done' sh {} + \
+    && find /opt/brain/models -type f -exec sh -ec 'for path do test -r "$path" || exit 1; done' sh {} +
 WORKDIR /var/lib/brain
 
 # Two glibc malloc arenas: memory freed by any thread is reused, so RSS stays bounded.
