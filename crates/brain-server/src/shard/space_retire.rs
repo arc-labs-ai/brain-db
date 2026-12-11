@@ -341,6 +341,7 @@ impl<'a> GenerationRetirement<'a> {
     fn resolve(&self, order: &SpaceRetirePayload) -> Result<RetireTarget, RetireCause> {
         let identity = order.identity();
         let namespace = order.local_namespace();
+        self.stores.admission(namespace).map_err(OpError::from)?;
         let catalog = self.stores.catalog();
         let paths = catalog
             .lookup(namespace)

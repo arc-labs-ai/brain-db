@@ -132,6 +132,7 @@ pub fn open_slot(
         .sources()
         .ok_or_else(|| unavailable("generation custody is unavailable"))?;
     let namespace = key.namespace();
+    source.stores.admission(namespace).map_err(OpError::from)?;
     let paths = source
         .stores
         .catalog()
