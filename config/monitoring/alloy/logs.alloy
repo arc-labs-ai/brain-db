@@ -12,8 +12,21 @@ discovery.relabel "docker_logs" {
 	}
 
 	rule {
+		source_labels = ["__meta_docker_container_name"]
+		regex         = "/(.+)"
+		target_label  = "service_name"
+	}
+
+	rule {
 		source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
 		target_label  = "compose_service"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+		regex         = "brain"
+		target_label  = "service_name"
+		replacement   = "brain-server"
 	}
 }
 
@@ -21,14 +34,14 @@ loki.source.docker "docker_logs" {
 	host          = "unix:///var/run/docker.sock"
 	targets       = discovery.docker.docker_logs.targets
 	relabel_rules = discovery.relabel.docker_logs.rules
-	forward_to    = [loki.process.docker_logs.receiver]
+	forward_to    = [loki.process.application_logs.receiver]
 }
 
-loki.process "docker_logs" {
+loki.process "application_logs" {
 	forward_to = [loki.write.docker_logs.receiver]
 
 	stage.match {
-		selector = `{container="brain"}`
+		selector = `{service_name="brain-server"}`
 
 		stage.replace {
 			expression = `(?i)(?:^|[^\\])"(?:(?:q|\\u00(?:71|51))(?:u|\\u00(?:75|55))(?:e|\\u00(?:65|45))(?:r|\\u00(?:72|52))(?:y|\\u00(?:79|59))|(?:t|\\u00(?:74|54))(?:e|\\u00(?:65|45))(?:x|\\u00(?:78|58))(?:t|\\u00(?:74|54))|(?:c|\\u00(?:63|43))(?:o|\\u00(?:6f|4f))(?:n|\\u00(?:6e|4e))(?:t|\\u00(?:74|54))(?:e|\\u00(?:65|45))(?:n|\\u00(?:6e|4e))(?:t|\\u00(?:74|54))|(?:c|\\u00(?:63|43))(?:u|\\u00(?:75|55))(?:e|\\u00(?:65|45))|(?:p|\\u00(?:70|50))(?:r|\\u00(?:72|52))(?:o|\\u00(?:6f|4f))(?:m|\\u00(?:6d|4d))(?:p|\\u00(?:70|50))(?:t|\\u00(?:74|54)))"[ \t\r\n]*:[ \t\r\n]*((?:"(?:[^"\\\x00-\x1f]|\\(?:"|\\|[/bfnrt]|u[0-9a-fA-F]{4}))*"|true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|[\[{](?:"(?:[^"\\\x00-\x1f]|\\(?:"|\\|[/bfnrt]|u[0-9a-fA-F]{4}))*"|[^"\\\[\]{}]|[\[{](?:"(?:[^"\\\x00-\x1f]|\\(?:"|\\|[/bfnrt]|u[0-9a-fA-F]{4}))*"|[^"\\\[\]{}]|[\[{](?:"(?:[^"\\\x00-\x1f]|\\(?:"|\\|[/bfnrt]|u[0-9a-fA-F]{4}))*"|[^"\\\[\]{}]|[\[{](?:"(?:[^"\\\x00-\x1f]|\\(?:"|\\|[/bfnrt]|u[0-9a-fA-F]{4}))*"|[^"\\\[\]{}]|[\[{](?:"(?:[^"\\\x00-\x1f]|\\(?:"|\\|[/bfnrt]|u[0-9a-fA-F]{4}))*"|[^"\\\[\]{}]|[\[{](?:"(?:[^"\\\x00-\x1f]|\\(?:"|\\|[/bfnrt]|u[0-9a-fA-F]{4}))*"|[^"\\\[\]{}]|[\[{](?:"(?:[^"\\\x00-\x1f]|\\(?:"|\\|[/bfnrt]|u[0-9a-fA-F]{4}))*"|[^"\\\[\]{}]|[\[{](?:"(?:[^"\\\x00-\x1f]|\\(?:"|\\|[/bfnrt]|u[0-9a-fA-F]{4}))*"|[^"\\\[\]{}])*[\]}])*[\]}])*[\]}])*[\]}])*[\]}])*[\]}])*[\]}])*[\]}]))`
@@ -37,7 +50,7 @@ loki.process "docker_logs" {
 	}
 
 	stage.match {
-		selector = `{container=~".*"} |= "\\\""`
+		selector = `{service_name=~".+"} |= "\\\""`
 
 		stage.replace {
 			expression = `(?i)\\"(?:[^"\\\x00-\x1f]|\\\\(?:\\"|\\\\|[/bfnrt]|u[0-9a-fA-F]{4}))*(?:(?:k|\\\\u00(?:6b|4b))(?:e|\\\\u00(?:65|45))(?:y|\\\\u00(?:79|59))|(?:t|\\\\u00(?:74|54))(?:o|\\\\u00(?:6f|4f))(?:k|\\\\u00(?:6b|4b))(?:e|\\\\u00(?:65|45))(?:n|\\\\u00(?:6e|4e))|(?:s|\\\\u00(?:73|53))(?:e|\\\\u00(?:65|45))(?:c|\\\\u00(?:63|43))(?:r|\\\\u00(?:72|52))(?:e|\\\\u00(?:65|45))(?:t|\\\\u00(?:74|54))|(?:p|\\\\u00(?:70|50))(?:a|\\\\u00(?:61|41))(?:s|\\\\u00(?:73|53))(?:s|\\\\u00(?:73|53))(?:w|\\\\u00(?:77|57))(?:o|\\\\u00(?:6f|4f))(?:r|\\\\u00(?:72|52))(?:d|\\\\u00(?:64|44))|(?:a|\\\\u00(?:61|41))(?:u|\\\\u00(?:75|55))(?:t|\\\\u00(?:74|54))(?:h|\\\\u00(?:68|48))(?:o|\\\\u00(?:6f|4f))(?:r|\\\\u00(?:72|52))(?:i|\\\\u00(?:69|49))(?:z|\\\\u00(?:7a|5a))(?:a|\\\\u00(?:61|41))(?:t|\\\\u00(?:74|54))(?:i|\\\\u00(?:69|49))(?:o|\\\\u00(?:6f|4f))(?:n|\\\\u00(?:6e|4e))|(?:p|\\\\u00(?:70|50))(?:a|\\\\u00(?:61|41))(?:s|\\\\u00(?:73|53))(?:s|\\\\u00(?:73|53))(?:w|\\\\u00(?:77|57))(?:d|\\\\u00(?:64|44)))(?:[^"\\\x00-\x1f]|\\\\(?:\\"|\\\\|[/bfnrt]|u[0-9a-fA-F]{4}))*\\"(?:[ \t]|\\[tnr])*:(?:[ \t]|\\[tnr])*([\[{](?:\\"(?:[^"\\\x00-\x1f]|\\\\(?:\\"|\\\\|[/bfnrt]|u[0-9a-fA-F]{4}))*\\"|[^"\\\[\]{}]|\\[tnr]|[\[{](?:\\"(?:[^"\\\x00-\x1f]|\\\\(?:\\"|\\\\|[/bfnrt]|u[0-9a-fA-F]{4}))*\\"|[^"\\\[\]{}]|\\[tnr]|[\[{](?:\\"(?:[^"\\\x00-\x1f]|\\\\(?:\\"|\\\\|[/bfnrt]|u[0-9a-fA-F]{4}))*\\"|[^"\\\[\]{}]|\\[tnr]|[\[{](?:\\"(?:[^"\\\x00-\x1f]|\\\\(?:\\"|\\\\|[/bfnrt]|u[0-9a-fA-F]{4}))*\\"|[^"\\\[\]{}]|\\[tnr]|[\[{](?:\\"(?:[^"\\\x00-\x1f]|\\\\(?:\\"|\\\\|[/bfnrt]|u[0-9a-fA-F]{4}))*\\"|[^"\\\[\]{}]|\\[tnr]|[\[{](?:\\"(?:[^"\\\x00-\x1f]|\\\\(?:\\"|\\\\|[/bfnrt]|u[0-9a-fA-F]{4}))*\\"|[^"\\\[\]{}]|\\[tnr]|[\[{](?:\\"(?:[^"\\\x00-\x1f]|\\\\(?:\\"|\\\\|[/bfnrt]|u[0-9a-fA-F]{4}))*\\"|[^"\\\[\]{}]|\\[tnr]|[\[{](?:\\"(?:[^"\\\x00-\x1f]|\\\\(?:\\"|\\\\|[/bfnrt]|u[0-9a-fA-F]{4}))*\\"|[^"\\\[\]{}]|\\[tnr])*[\]}])*[\]}])*[\]}])*[\]}])*[\]}])*[\]}])*[\]}])*[\]}])`
@@ -61,7 +74,7 @@ loki.process "docker_logs" {
 	}
 
 	stage.match {
-		selector = `{container=~".*"} |= "\\u"`
+		selector = `{service_name=~".+"} |= "\\u"`
 
 		stage.replace {
 			expression = `("(?:[ \t]|\\[tnr]|\\u00(?:20|09|0a|0A|0d|0D))*(?:\{|\\u007[bB])(?:[^"\\\x00-\x1f]|\\(?:"|\\|[/bfnrt]|u[0-9a-fA-F]{4}))*")[ \t\r\n]*(?:[,}\]]|$)|"(?:[^"\\\x00-\x1f]|\\(?:"|\\|[/bfnrt]|u[0-9a-fA-F]{4}))*"`
@@ -75,7 +88,7 @@ loki.process "docker_logs" {
 	}
 
 	stage.match {
-		selector = `{container=~".*"} |~ "(?i)(?:^|[^\\w.-])[\\w.-]*(?:key|token|secret|password|authorization|passwd)[\\w.-]*[ \\t]*[=:][ \\t]*[\\[{]"`
+		selector = `{service_name=~".+"} |~ "(?i)(?:^|[^\\w.-])[\\w.-]*(?:key|token|secret|password|authorization|passwd)[\\w.-]*[ \\t]*[=:][ \\t]*[\\[{]"`
 
 		// Structured assignments retain adjacent fields through 8 levels of nesting.
 		stage.replace {
@@ -101,7 +114,7 @@ loki.process "docker_logs" {
 	}
 
 	stage.match {
-		selector = `{container="brain"}`
+		selector = `{service_name="brain-server"}`
 
 		stage.replace {
 			expression = `(?is)^(.*?(?:^|[^\\])"(?:(?:q|\\u00(?:71|51))(?:u|\\u00(?:75|55))(?:e|\\u00(?:65|45))(?:r|\\u00(?:72|52))(?:y|\\u00(?:79|59))|(?:t|\\u00(?:74|54))(?:e|\\u00(?:65|45))(?:x|\\u00(?:78|58))(?:t|\\u00(?:74|54))|(?:c|\\u00(?:63|43))(?:o|\\u00(?:6f|4f))(?:n|\\u00(?:6e|4e))(?:t|\\u00(?:74|54))(?:e|\\u00(?:65|45))(?:n|\\u00(?:6e|4e))(?:t|\\u00(?:74|54))|(?:c|\\u00(?:63|43))(?:u|\\u00(?:75|55))(?:e|\\u00(?:65|45))|(?:p|\\u00(?:70|50))(?:r|\\u00(?:72|52))(?:o|\\u00(?:6f|4f))(?:m|\\u00(?:6d|4d))(?:p|\\u00(?:70|50))(?:t|\\u00(?:74|54)))"[ \t\r\n]*:[ \t\r\n]*(?:$|[^" \t\r\n]|"(?:$|[^<]|<(?:$|[^r]|r(?:$|[^e]|e(?:$|[^d]|d(?:$|[^a]|a(?:$|[^c]|c(?:$|[^t]|t(?:$|[^e]|e(?:$|[^d]|d(?:$|[^>]|>(?:$|[^"]|"[ \t\r\n]*[^ \t\r\n,}\]])))))))))))).*)$`
@@ -115,45 +128,34 @@ loki.process "docker_logs" {
 		replace    = `{"level":"WARN","fields":{"message":"log line withheld: unparseable sensitive field"}}`
 	}
 
-	stage.match {
-		selector = `{container="brain"}`
-
-		stage.json {
-			drop_malformed = false
-			expressions    = {
-				level    = "level",
-				message  = "fields.message",
-				target   = "target",
-				trace_id = `trace_id || traceId || traceID || "trace.id" || fields.trace_id || fields.traceId || fields.traceID || fields."trace.id" || span.trace_id || span.traceId || span.traceID || span."trace.id" || (spans[].trace_id | [-1]) || (spans[].traceId | [-1]) || (spans[].traceID | [-1]) || (spans[]."trace.id" | [-1])`,
-			}
-		}
-
-		stage.labels {
-			values = {level = ""}
-		}
-
-		stage.structured_metadata {
-			values = {
-				target   = "",
-				trace_id = "",
-			}
+	stage.json {
+		expressions = {
+			level    = "level",
+			target   = "target",
+			trace_id = "trace_id",
+			span_id  = "span_id",
 		}
 	}
 
-	// Gateway lines inside a traced request carry trace_id metadata. Other gateway lines pass through this stage unchanged.
-	stage.match {
-		selector = `{container="arc-gateway"}`
+	stage.regex {
+		source     = "level"
+		expression = "^(?P<log_level>TRACE|DEBUG|INFO|WARN|ERROR|trace|debug|info|warn|error)$"
+	}
 
-		stage.json {
-			drop_malformed = false
-			expressions    = {
-				trace_id = "(spans[].trace_id | [-1]) || span.trace_id",
-			}
-		}
+	stage.labels {
+		values = {level = "log_level"}
+	}
 
-		stage.structured_metadata {
-			values = {trace_id = ""}
+	stage.structured_metadata {
+		values = {
+			target   = "",
+			trace_id = "",
+			span_id  = "",
 		}
+	}
+
+	stage.label_drop {
+		values = ["filename"]
 	}
 }
 

@@ -18,6 +18,18 @@ distributor:
         grpc:
           endpoint: "0.0.0.0:4317"
 
+metrics_generator:
+  storage:
+    path: /var/tempo/generator/wal
+    remote_write:
+      - url: http://prometheus:9090/api/v1/write
+        send_exemplars: true
+
+overrides:
+  defaults:
+    metrics_generator:
+      processors: [span-metrics, service-graphs]
+
 storage:
   trace:
     backend: local

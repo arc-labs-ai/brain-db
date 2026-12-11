@@ -15,7 +15,7 @@
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum by (op) (rate(brain_requests_total{outcome=\"failed\"}[5m]))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        { "expr": "sum by (op) (rate(brain_requests_total{outcome=\"failed\"}[5m]))", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
       ]
     },
     {
@@ -25,7 +25,7 @@
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum by (op) (rate(brain_requests_total{outcome=\"refused\"}[5m]))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        { "expr": "sum by (op) (rate(brain_requests_total{outcome=\"refused\"}[5m]))", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
       ]
     },
     {
@@ -35,19 +35,19 @@
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum by (worker) (rate(brain_worker_errors_total[5m]))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        { "expr": "sum by (worker) (rate(brain_worker_errors_total[5m]))", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
       ]
     },
     {
       "id": 5,
-      "title": "Edge Drops Rate (auto / temporal)",
+      "title": "Edge Drops Rate (auto / temporal / causal)",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum(rate(brain_auto_edge_drops_total[5m]))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } },
-        { "expr": "sum(rate(brain_temporal_edge_drops_total[5m]))", "refId": "B", "datasource": { "type": "prometheus", "uid": "prometheus" } },
-        { "expr": "sum(rate(brain_causal_edge_drops_total[5m]))", "refId": "C", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        { "expr": "sum(rate(brain_auto_edge_drops_total[5m]))", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} },
+        { "expr": "sum(rate(brain_temporal_edge_drops_total[5m]))", "refId": "B", "datasource": {"type": "prometheus", "uid": "prometheus"} },
+        { "expr": "sum(rate(brain_causal_edge_drops_total[5m]))", "refId": "C", "datasource": {"type": "prometheus", "uid": "prometheus"} }
       ]
     },
     {
@@ -57,7 +57,7 @@
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum(rate(brain_extractor_drops_total[5m]))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        { "expr": "sum(rate(brain_extractor_drops_total[5m]))", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
       ]
     },
     {
@@ -67,7 +67,7 @@
       "gridPos": { "h": 8, "w": 24, "x": 0, "y": 24 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum(rate(brain_connections_rejected_total[5m]))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        { "expr": "sum(rate(brain_connections_rejected_total[5m]))", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
       ]
     }
   ]

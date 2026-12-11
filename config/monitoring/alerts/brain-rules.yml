@@ -14,14 +14,14 @@ groups:
   - name: brain-critical
     rules:
       - alert: BrainSubstrateDown
-        expr: up{job="brain-server"} == 0
+        expr: up{job="brain-server"} == 0 or absent(up{job="brain-server"})
         for: 1m
         labels:
           severity: critical
         annotations:
           summary: "Brain server is unreachable"
           description: >-
-            No successful scrape of {{ $labels.instance }} for 1m — the server
+            No successful scrape of the Brain target for 1m — the server
             is down, wedged, or fail-stopped. Brain halts the process on a
             fail-stop invariant violation (CRC mismatch, WAL fsync failure),
             so a hard halt surfaces here as a scrape failure.
@@ -91,6 +91,23 @@ groups:
         annotations:
           summary: "Brain p99 request latency above 50ms"
           description: "p99 request latency has exceeded the 50ms target for 10m."
+
+      - alert: BrainExtractionWorkerModelLoadFailures
+        expr: increase(brain_extraction_worker_model_load_failures_total[10m]) > 0
+        for: 5m
+        labels:
+          severity: high
+        annotations:
+          summary: "Extraction worker model load failed"
+          description: "The extraction worker reported model-load failures on {{ $labels.instance }}."
+
+      - alert: BrainExtractionWorkerRestarting
+        expr: increase(brain_extraction_worker_restarts_total[15m]) >= 3
+        labels:
+          severity: high
+        annotations:
+          summary: "Extraction worker is restarting repeatedly"
+          description: "The extraction worker restarted at least three times in 15m on {{ $labels.instance }}."
 
       - alert: BrainWorkerStuck
         expr: sum(rate(brain_worker_cycles_total[15m])) == 0

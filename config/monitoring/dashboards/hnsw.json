@@ -15,7 +15,7 @@
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum by (shard) (brain_hnsw_node_count)", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        { "expr": "sum by (shard) (brain_hnsw_node_count)", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
       ]
     },
     {
@@ -25,7 +25,7 @@
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum(brain_hnsw_node_count)", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        { "expr": "sum(brain_hnsw_node_count)", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
       ]
     },
     {
@@ -35,7 +35,7 @@
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum by (shard) (brain_hnsw_tombstone_count)", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        { "expr": "sum by (shard) (brain_hnsw_tombstone_count)", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
       ]
     },
     {
@@ -45,8 +45,9 @@
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "max by (shard) (brain_hnsw_tombstone_ratio)", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
-      ]
+        { "expr": "max by (shard) (brain_hnsw_tombstone_ratio)", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
+      ],
+      "fieldConfig": { "defaults": { "unit": "percentunit" } }
     },
     {
       "id": 5,
@@ -55,7 +56,7 @@
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum by (shard) (delta(brain_hnsw_node_count[1h]))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        { "expr": "sum by (shard) (delta(brain_hnsw_node_count[1h]))", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
       ]
     },
     {
@@ -65,7 +66,7 @@
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum by (shard) (delta(brain_hnsw_tombstone_count[1h]))", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        { "expr": "sum by (shard) (delta(brain_hnsw_tombstone_count[1h]))", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
       ]
     }
   ]

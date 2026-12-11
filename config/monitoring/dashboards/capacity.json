@@ -15,71 +15,76 @@
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum(brain_hnsw_node_count)", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } },
-        { "expr": "predict_linear(sum(brain_hnsw_node_count)[6h:], 86400)", "refId": "B", "datasource": { "type": "prometheus", "uid": "prometheus" } }
+        { "expr": "sum(brain_hnsw_node_count)", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} },
+        { "expr": "predict_linear(sum(brain_hnsw_node_count)[6h:], 86400)", "refId": "B", "datasource": {"type": "prometheus", "uid": "prometheus"} }
       ]
     },
     {
       "id": 2,
-      "title": "Resident Memory — 24h Projection",
+      "title": "Brain RSS — 24h Projection",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "process_memory_resident_bytes", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } },
-        { "expr": "predict_linear(process_memory_resident_bytes[6h:], 86400)", "refId": "B", "datasource": { "type": "prometheus", "uid": "prometheus" } }
-      ]
+        { "expr": "process_memory_resident_bytes{job=\"brain-server\"}", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} },
+        { "expr": "predict_linear(process_memory_resident_bytes{job=\"brain-server\"}[6h:], 86400)", "refId": "B", "datasource": {"type": "prometheus", "uid": "prometheus"} }
+      ],
+      "fieldConfig": { "defaults": { "unit": "bytes" } }
     },
     {
       "id": 3,
-      "title": "Virtual Memory",
+      "title": "Brain Virtual Memory",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "process_memory_virtual_bytes", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
-      ]
+        { "expr": "process_memory_virtual_bytes{job=\"brain-server\"}", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
+      ],
+      "fieldConfig": { "defaults": { "unit": "bytes" } }
     },
     {
       "id": 4,
-      "title": "CPU Utilisation",
+      "title": "Brain CPU Cores Used",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "rate(process_cpu_seconds_total[5m])", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
-      ]
+        { "expr": "rate(process_cpu_seconds_total{job=\"brain-server\"}[5m])", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
+      ],
+      "fieldConfig": { "defaults": { "unit": "suffix: cores" } }
     },
     {
       "id": 5,
-      "title": "Active Connections vs Shards",
+      "title": "Active Connections per Brain Instance",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum(brain_connections_active)", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } },
-        { "expr": "brain_shards_total", "refId": "B", "datasource": { "type": "prometheus", "uid": "prometheus" } }
-      ]
+        { "expr": "brain_connections_active", "legendFormat": "{{instance}}", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short" } }
     },
     {
       "id": 6,
-      "title": "LLM Spend (micro USD)",
+      "title": "Extractor LLM Spend Since Startup",
       "type": "stat",
       "gridPos": { "h": 8, "w": 6, "x": 12, "y": 16 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "sum(brain_extractor_llm_micro_usd_spent_total)", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
-      ]
+        { "expr": "sum(brain_extractor_llm_micro_usd_spent_total)", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
+      ],
+      "fieldConfig": { "defaults": { "unit": "suffix: µUSD" } }
     },
     {
       "id": 7,
-      "title": "Open File Descriptors",
+      "title": "Brain Open File Descriptors",
       "type": "stat",
       "gridPos": { "h": 8, "w": 6, "x": 18, "y": 16 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
-        { "expr": "max(process_open_fds)", "refId": "A", "datasource": { "type": "prometheus", "uid": "prometheus" } }
-      ]
+        { "expr": "max(process_open_fds{job=\"brain-server\"})", "refId": "A", "datasource": {"type": "prometheus", "uid": "prometheus"} }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short" } }
     }
   ]
 }

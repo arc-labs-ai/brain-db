@@ -14,12 +14,14 @@ discovery.relabel "brain_profiles" {
 	rule {
 		action        = "keep"
 		source_labels = ["__meta_process_exe"]
-		regex         = "(.*/)?brain-server"
+		regex         = "(.*/)?(brain-server|brain-extraction-worker)"
 	}
 
 	rule {
-		target_label = "service_name"
-		replacement  = "brain-server"
+		source_labels = ["__meta_process_exe"]
+		regex         = "(.*/)?(brain-server|brain-extraction-worker)"
+		target_label  = "service_name"
+		replacement   = "$2"
 	}
 }
 
