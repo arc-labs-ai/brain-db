@@ -10,6 +10,8 @@
 #[cfg(target_os = "linux")]
 pub mod admin;
 pub mod bootstrap;
+#[cfg(target_os = "linux")]
+mod classifier_client;
 pub mod config;
 #[cfg(target_os = "linux")]
 mod consolidation_prompt;
@@ -806,13 +808,26 @@ mod linux_main {
         );
 
         BootMemory::record("before_models");
-        let tuning = cfg.extractors.classifier.clone();
+        let tuning = cfg.extraction.classifier.clone();
+        let classifier_metrics = Arc::new(crate::classifier_client::ClassifierMetrics::new());
+        let metrics = classifier_metrics.clone();
+        let classifier_runtime = runtime.handle().clone();
+        let classifier_data_dir = cfg.storage.data_dir.clone();
+        let shards = cfg.storage.shards();
         let embedder_config = cfg.embedder.clone();
         let data_dir = cfg.storage.data_dir.clone();
         let pending = PendingDependencies::start(
             runtime.handle(),
             async move { build_dispatcher(&embedder_config, &data_dir).await },
-            move || load_classifier(&tuning),
+            move || {
+                build_classifier(
+                    tuning,
+                    &classifier_data_dir,
+                    shards,
+                    metrics,
+                    &classifier_runtime,
+                )
+            },
         );
         let tls = match build_tls(&cfg) {
             Ok(config) => config,
@@ -1010,7 +1025,9 @@ mod linux_main {
         // after the connection + admin servers have exited.
         let shards_for_drain = shards.clone();
 
-        let request_metrics = Arc::new(crate::metrics::request::RequestMetrics::new());
+        let request_metrics = Arc::new(
+            crate::metrics::request::RequestMetrics::new().with_classifier(classifier_metrics),
+        );
 
         let topology = Topology {
             boot_nonce,
@@ -1288,52 +1305,23 @@ mod linux_main {
         }
     }
 
-    #[derive(Debug, thiserror::Error)]
-    pub enum ClassifierLoadError {
-        #[error(
-            "classifier (NER) model not found at {expected}. Brain requires a GLiNER2.5 bundle \
-             with {required}. Set [extractors.classifier] model_path or install the bundle \
-             with .devcontainer/bootstrap-model.sh --only ner. The container ships the model at \
-             /opt/brain/models/{bundle}.",
-            required = brain_extractors::NER_MODEL_REQUIRED_FILES.join(", "),
-            bundle = brain_extractors::NER_MODEL_DIR_NAME,
-        )]
-        Undiscovered { expected: String },
-        #[error("classifier model load failed at {path}: {source}")]
-        Load {
-            path: std::path::PathBuf,
-            #[source]
-            source: brain_extractors::ExtractorError,
-        },
-    }
-
-    fn load_classifier(
-        tuning: &crate::config::ClassifierExtractorConfig,
-    ) -> Result<crate::shard::ShardClassifier, ClassifierLoadError> {
-        let mut config = match tuning.model_path.as_deref() {
-            Some(path) if !path.is_empty() => {
-                brain_extractors::ClassifierConfig::with_model_path(std::path::PathBuf::from(path))
-            }
-            _ => brain_extractors::ClassifierConfig::auto_discover(),
-        };
-        config.threshold = tuning.threshold;
-
-        if !config.has_path() {
-            let expected = brain_extractors::default_xdg_model_dir()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "<unknown: set HOME or XDG_DATA_HOME>".to_string());
-            return Err(ClassifierLoadError::Undiscovered { expected });
+    fn build_classifier(
+        tuning: crate::config::ClassifierWorkerConfig,
+        data_dir: &std::path::Path,
+        shards: usize,
+        metrics: Arc<crate::classifier_client::ClassifierMetrics>,
+        runtime: &tokio::runtime::Handle,
+    ) -> std::io::Result<crate::shard::ShardClassifier> {
+        if tuning.mode == crate::config::ClassifierMode::Disabled {
+            return Ok(crate::shard::ShardClassifier::default());
         }
-
-        BootMemory::record("before_classifier_model");
-        let model = brain_extractors::GlinerClassifier::load(&config).map_err(|source| {
-            ClassifierLoadError::Load {
-                path: config.model_path().to_path_buf(),
-                source,
-            }
-        })?;
-        BootMemory::record("classifier_model_ready");
-        Ok(crate::shard::ShardClassifier::new(config, Arc::new(model)))
+        let model = crate::classifier_client::ClassifierClient::new(
+            tuning, data_dir, shards, metrics, runtime,
+        )?;
+        Ok(crate::shard::ShardClassifier::new(
+            brain_extractors::ClassifierConfig::default(),
+            Arc::new(model),
+        ))
     }
 
     fn spawn_shards(

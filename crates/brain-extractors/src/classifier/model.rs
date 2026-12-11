@@ -293,8 +293,21 @@ pub trait ClassifierModel: Send + Sync {
         ))
     }
 
-    /// Pinned model identifier — BLAKE3 fingerprint hex truncated to
-    /// 16 bytes. Bumps when a consumed checkpoint artifact changes.
+    /// Use the model's preferred pass width when it owns batch admission.
+    fn batch_width(&self) -> Option<std::num::NonZeroUsize> {
+        None
+    }
+
+    /// Bind row identity and the acceptance floor for models that need them.
+    fn for_batch(
+        &self,
+        _memory_ids: Vec<brain_core::MemoryId>,
+        _threshold: f32,
+    ) -> Option<Arc<dyn ClassifierModel>> {
+        None
+    }
+
+    /// Identifier for the inference implementation and model.
     fn version(&self) -> &str;
 }
 

@@ -395,22 +395,14 @@ enabled = false
 # or summarizer-ollama (a locally hosted model) and set this accordingly.
 backend = "disabled"
 
-# Extractor pipeline — per-tier tuning. Extraction itself is always-on;
-# there is no per-tier on/off gate.
-[extractors.classifier]
-# The GLiNER NER model ships inside the image. Set explicitly rather than
-# left to XDG auto-discovery, which resolves against the runtime user's
-# home and lands on a path nothing mounts — the classifier tier then loads
-# nothing and extraction quietly drops a whole tier.
-#
-# GLiNER2.5 Multi uses model.safetensors with an F16 encoder and F32 heads,
-# alongside tokenizer.json, config.json, and encoder_config/config.json.
-model_path = "/opt/brain/models/gliner2.5-multi-v1"
-
-# GLiNER post-sigmoid acceptance floor for a candidate span. Lower admits
-# more spans and more noise; the LLM tier and the resolver gauntlet are what
-# a loose floor then has to be filtered by.
-# threshold = 0.75
+[extraction.classifier]
+mode = "worker"
+weights = "q8_0"
+idle_timeout_sec = 300
+threads = 0
+batch_max = 16
+max_inflight_batches = 2
+memory_limit_mb = 512
 
 # Entity-resolution gauntlet. Tier-3 cosine floor for matching a mention
 # against an existing entity's aliases: below it the mention opens a new

@@ -37,7 +37,6 @@ mod worker_defaults {
     pub const FRAME_RECLAIM_ENABLED: bool = true;
     pub const FRAME_RECLAIM_PERIOD_SECONDS: u64 = 86_400;
     pub const FRAME_RECLAIM_BATCH_SIZE: usize = 16;
-    pub use brain_extractors::classifier::DEFAULT_GLINER_THRESHOLD as GLINER_THRESHOLD;
     pub use brain_extractors::resolver::EMBED_RESOLVE_THRESHOLD;
     use brain_metadata::tables::extractor_audit::TransientRetryBudget;
     pub use brain_ops::index::text_indexer::DEFAULT_COMMIT_MS as TEXT_INDEX_COMMIT_MS;
@@ -80,7 +79,6 @@ mod worker_defaults {
     pub const FRAME_RECLAIM_ENABLED: bool = true;
     pub const FRAME_RECLAIM_PERIOD_SECONDS: u64 = 86_400;
     pub const FRAME_RECLAIM_BATCH_SIZE: usize = 16;
-    pub const GLINER_THRESHOLD: f32 = 0.75;
     pub const EMBED_RESOLVE_THRESHOLD: f32 = 0.78;
     pub const TEXT_INDEX_COMMIT_MS: u64 = 1000;
     pub const TEXT_INDEX_COMMIT_N: usize = 256;
@@ -143,13 +141,11 @@ pub struct Config {
     /// cross-encoder model. Otherwise shard startup refuses the configuration.
     #[serde(default)]
     pub rerank: RerankConfig,
-    /// Extractor-pipeline tuning. Extraction itself is always-on and
-    /// non-configurable — the three tiers (pattern, classifier, LLM)
-    /// populate the typed graph that reads fuse, so there is no per-tier
-    /// on/off gate. This section only carries per-tier tuning (classifier
-    /// model path / threshold and resolver threshold).
+    /// Extractor pipeline tuning.
     #[serde(default)]
     pub extractors: ExtractorsConfig,
+    #[serde(default)]
+    pub extraction: ExtractionConfig,
     #[serde(default)]
     pub workers: WorkersConfig,
     /// Index-pipeline tuning (tantivy commit cadence). Section may be
@@ -790,13 +786,10 @@ fn default_rerank_enabled() -> bool {
 }
 
 /// `[extractors]` TOML section. Per-tier tuning for the extractor
-/// pipeline. Extraction is always-on and non-configurable — there is no
-/// per-tier on/off gate; the pattern / classifier / LLM tiers always run.
+/// pipeline.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ExtractorsConfig {
-    #[serde(default)]
-    pub classifier: ClassifierExtractorConfig,
     /// Entity-resolution embedding tier tuning.
     #[serde(default)]
     pub resolver: ResolverExtractorConfig,
@@ -838,33 +831,55 @@ fn default_llm_max_tokens() -> u32 {
     4096
 }
 
-/// `[extractors.classifier]` TOML sub-section. The classifier tier's
-/// tuning: an explicit NER model override and confidence threshold. The
-/// tier is always-on (no gate); the model path defaults to XDG
-/// auto-discovery at shard spawn — the field is an explicit override only.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct ClassifierExtractorConfig {
-    /// Explicit NER model directory. `None` (default) falls back to the
-    /// XDG-cascade auto-discovery the bootstrap script writes to.
-    #[serde(default)]
-    pub model_path: Option<String>,
-    /// Post-sigmoid acceptance threshold. Defaults to 0.75.
-    #[serde(default = "default_classifier_threshold")]
-    pub threshold: f32,
+/// `[extraction]` settings.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExtractionConfig {
+    pub classifier: ClassifierWorkerConfig,
 }
 
-impl Default for ClassifierExtractorConfig {
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassifierMode {
+    #[default]
+    Worker,
+    Disabled,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassifierWeights {
+    #[default]
+    #[serde(rename = "q8_0")]
+    Q8,
+    F16,
+}
+
+/// Settings for the separately managed classification process.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClassifierWorkerConfig {
+    pub mode: ClassifierMode,
+    pub weights: ClassifierWeights,
+    pub idle_timeout_sec: std::num::NonZeroU64,
+    pub threads: usize,
+    pub batch_max: std::num::NonZeroUsize,
+    pub max_inflight_batches: std::num::NonZeroUsize,
+    pub memory_limit_mb: std::num::NonZeroU64,
+}
+
+impl Default for ClassifierWorkerConfig {
     fn default() -> Self {
         Self {
-            model_path: None,
-            threshold: default_classifier_threshold(),
+            mode: ClassifierMode::Worker,
+            weights: ClassifierWeights::Q8,
+            idle_timeout_sec: 300.try_into().unwrap(),
+            threads: 0,
+            batch_max: 16.try_into().unwrap(),
+            max_inflight_batches: 2.try_into().unwrap(),
+            memory_limit_mb: 512.try_into().unwrap(),
         }
     }
-}
-
-fn default_classifier_threshold() -> f32 {
-    worker_defaults::GLINER_THRESHOLD
 }
 
 /// `[extractors.resolver]` TOML sub-section. Entity-resolution
@@ -2172,7 +2187,6 @@ fn coercion_reference() -> toml::Value {
     let mut cfg = Config::for_tests();
     cfg.llm.model = Some(String::new());
     cfg.llm.credentials.kek = Some(String::new());
-    cfg.extractors.classifier.model_path = Some(String::new());
     cfg.server.tls.cert = Some(PathBuf::new());
     cfg.server.tls.key = Some(PathBuf::new());
     cfg.keystore.dir = Some(PathBuf::new());
@@ -2409,6 +2423,7 @@ impl Config {
             }),
             rerank: RerankConfig::default(),
             extractors: ExtractorsConfig::default(),
+            extraction: ExtractionConfig::default(),
             workers: WorkersConfig::default(),
             index: IndexConfig::default(),
             retrieval: RetrievalConfig::default(),
