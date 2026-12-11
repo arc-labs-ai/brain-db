@@ -191,30 +191,83 @@ impl ExtractionWorkerMetrics {
 struct Worker {
     child: Child,
     generation: u64,
+    retiring: Option<RestartCause>,
 }
 
-struct Process {
-    worker: Option<Worker>,
-    generation: u64,
-    retry_at: Option<Instant>,
-    backoff: Duration,
+#[derive(Clone, Copy)]
+enum RestartCause {
+    ProcessFault,
+    ModelUnavailable,
 }
 
-impl Default for Process {
+struct RestartPolicy {
+    retry: Option<(Instant, RestartCause)>,
+    process_delay: Duration,
+    model_delay: Duration,
+}
+
+impl Default for RestartPolicy {
     fn default() -> Self {
         Self {
-            worker: None,
-            generation: 0,
-            retry_at: None,
-            backoff: RESTART_BACKOFF,
+            retry: None,
+            process_delay: Duration::ZERO,
+            model_delay: RESTART_BACKOFF,
         }
     }
 }
 
+impl RestartPolicy {
+    fn failed(&mut self, now: Instant, cause: RestartCause) {
+        let delay = match cause {
+            RestartCause::ProcessFault => &mut self.process_delay,
+            RestartCause::ModelUnavailable => &mut self.model_delay,
+        };
+        self.retry = Some((now + *delay, cause));
+        *delay = (*delay * 2).clamp(RESTART_BACKOFF, MAX_RESTART_BACKOFF);
+    }
+
+    fn check(&self, now: Instant) -> Result<(), ExtractorError> {
+        match self.retry {
+            Some((at, RestartCause::ProcessFault)) if now < at => {
+                Err(unavailable("internal", "classifier restart backoff"))
+            }
+            Some((at, RestartCause::ModelUnavailable)) if now < at => {
+                Err(ExtractorError::InferenceFailed {
+                    reason: "worker model unavailable during restart backoff".into(),
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn restarting(&self) -> bool {
+        self.retry.is_some()
+    }
+
+    fn succeeded(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[derive(Default)]
+struct Process {
+    worker: Option<Worker>,
+    generation: u64,
+    restart: RestartPolicy,
+}
+
 impl Process {
-    fn fault(&mut self) {
-        self.retry_at = Some(Instant::now() + self.backoff);
-        self.backoff = (self.backoff * 2).min(MAX_RESTART_BACKOFF);
+    fn record_failure(&mut self, cause: RestartCause) {
+        self.restart.failed(Instant::now(), cause);
+    }
+
+    fn retire(&mut self, cause: RestartCause) -> io::Result<()> {
+        let worker = self.worker.as_mut().expect("current worker generation");
+        if worker.retiring.is_none() {
+            worker.child.kill()?;
+            worker.retiring = Some(cause);
+        }
+        Ok(())
     }
 
     fn refresh(&mut self, metrics: &ExtractionWorkerMetrics) -> io::Result<()> {
@@ -222,10 +275,13 @@ impl Process {
             return Ok(());
         };
         if let Some(status) = worker.child.try_wait()? {
+            let retirement = worker.retiring;
             self.worker = None;
             metrics.up.store(false, Relaxed);
-            if !status.success() {
-                self.fault();
+            if let Some(cause) = retirement {
+                self.record_failure(cause);
+            } else if !status.success() {
+                self.record_failure(RestartCause::ProcessFault);
                 tracing::warn!(exit_code = status.code(), "extraction worker exited");
             }
         }
@@ -274,23 +330,36 @@ impl Drop for Admission<'_> {
 }
 
 impl Inner {
-    fn start(&self) -> Result<u64, ExtractorError> {
-        let mut process = self.process.lock();
-        process
-            .refresh(&self.metrics)
-            .map_err(|e| unavailable("internal", e.to_string()))?;
-        if let Some(worker) = &process.worker {
-            return Ok(worker.generation);
-        }
-        if process.retry_at.is_some_and(|at| at > Instant::now()) {
-            return Err(unavailable("internal", "classifier restart backoff"));
-        }
-        let restarting = process.retry_at.is_some();
+    fn start(&self, deadline: Instant) -> Result<u64, ExtractorError> {
+        let internal = |error: io::Error| unavailable("internal", error.to_string());
+        let mut process = loop {
+            remaining(deadline).map_err(internal)?;
+            let mut process = self.process.lock();
+            process.refresh(&self.metrics).map_err(internal)?;
+            match &process.worker {
+                Some(worker) if worker.retiring.is_none() => return Ok(worker.generation),
+                Some(_) => {
+                    drop(process);
+                    std::thread::sleep(
+                        remaining(deadline)
+                            .map_err(internal)?
+                            .min(Duration::from_millis(1)),
+                    );
+                }
+                None => break process,
+            }
+        };
+        process.restart.check(Instant::now())?;
+        let restarting = process.restart.restarting();
         match self.command.lock().spawn() {
             Ok(child) => {
                 process.generation = process.generation.wrapping_add(1);
                 let generation = process.generation;
-                process.worker = Some(Worker { child, generation });
+                process.worker = Some(Worker {
+                    child,
+                    generation,
+                    retiring: None,
+                });
                 self.metrics.starts.inc();
                 if restarting {
                     self.metrics.restarts.inc();
@@ -298,7 +367,7 @@ impl Inner {
                 Ok(generation)
             }
             Err(error) => {
-                process.fault();
+                process.record_failure(RestartCause::ProcessFault);
                 Err(unavailable("internal", error.to_string()))
             }
         }
@@ -372,7 +441,7 @@ impl Inner {
                 reason: "classifier request exceeds frame limit".into(),
             });
         }
-        let generation = self.start()?;
+        let generation = self.start(deadline)?;
         let response = self
             .connect(generation, deadline)
             .and_then(|stream| transact(stream, &frame, deadline, request.batch_id));
@@ -380,30 +449,41 @@ impl Inner {
         if process
             .worker
             .as_ref()
-            .is_some_and(|w| w.generation == generation)
+            .is_some_and(|w| w.generation == generation && w.retiring.is_none())
         {
             match &response {
-                Ok(response) => {
-                    if response.ok.is_some() && response.err.is_none() {
-                        self.metrics.up.store(true, Relaxed);
-                    } else if response.ok.is_none()
-                        && response
-                            .err
-                            .as_ref()
-                            .is_some_and(|failure| matches!(failure.code, Code::ModelUnavailable))
-                    {
-                        self.metrics.up.store(false, Relaxed);
-                    }
-                    process.backoff = RESTART_BACKOFF;
-                    process.retry_at = None;
+                Ok(Response {
+                    ok: Some(_),
+                    err: None,
+                    ..
+                }) => {
+                    self.metrics.up.store(true, Relaxed);
+                    process.restart.succeeded();
                 }
+                Ok(Response {
+                    ok: None,
+                    err:
+                        Some(Failure {
+                            code: Code::ModelUnavailable,
+                            ..
+                        }),
+                    ..
+                }) => {
+                    self.metrics.up.store(false, Relaxed);
+                    if let Err(error) = process.retire(RestartCause::ModelUnavailable) {
+                        tracing::warn!(%error, "extraction worker retirement failed");
+                    }
+                }
+                Ok(_) => {}
                 Err(error) => {
                     if let Err(refresh_error) = process.refresh(&self.metrics) {
                         tracing::warn!(error = %refresh_error, "extraction worker status unavailable");
                     }
                     if process.worker.is_some() && error.kind() != io::ErrorKind::BrokenPipe {
                         self.metrics.up.store(false, Relaxed);
-                        process.stop();
+                        if let Err(error) = process.retire(RestartCause::ProcessFault) {
+                            tracing::warn!(%error, "extraction worker retirement failed");
+                        }
                     }
                 }
             }

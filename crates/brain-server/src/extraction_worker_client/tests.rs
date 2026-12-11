@@ -68,7 +68,7 @@ fn receive(listener: &UnixListener) -> (TimedStream, Vec<u8>) {
     (stream, body)
 }
 
-fn reply(mut stream: TimedStream, request: Received) {
+fn reply(stream: TimedStream, request: Received) {
     let response = Response {
         v: request.v,
         batch_id: request.batch_id,
@@ -90,8 +90,12 @@ fn reply(mut stream: TimedStream, request: Received) {
         }),
         err: None,
     };
+    send_response(stream, &response);
+}
+
+fn send_response(mut stream: TimedStream, response: &Response) {
     let mut body = Vec::new();
-    ciborium::into_writer(&response, &mut body).unwrap();
+    ciborium::into_writer(response, &mut body).unwrap();
     let length = u32::try_from(body.len()).unwrap();
     stream.write_all(&length.to_be_bytes()).unwrap();
     stream.write_all(&body).unwrap();
@@ -301,7 +305,10 @@ fn pause_worker(client: &ExtractionWorkerClient) {
 async fn real_worker_batch_timeout_restarts() {
     let dir = tempfile::tempdir().unwrap();
     let client = real_client(&tokio::runtime::Handle::current(), dir.path(), 30);
-    client.inner.start().unwrap();
+    client
+        .inner
+        .start(Instant::now() + Duration::from_secs(5))
+        .unwrap();
     wait_until(Duration::from_secs(5), || client.inner.socket.exists()).await;
     pause_worker(&client);
 
@@ -324,11 +331,6 @@ async fn real_worker_batch_timeout_restarts() {
             Err(ExtractorError::ClassifierUnavailable { .. })
         ));
     });
-    wait_until(Duration::from_secs(5), || {
-        !client.inner.metrics.up.load(Relaxed)
-    })
-    .await;
-    tokio::time::sleep(RESTART_BACKOFF).await;
     assert!(!tokio::task::block_in_place(|| probe_row(&client, 0)).is_empty());
     assert_eq!(client.inner.metrics.restarts.get(), 1);
 }
@@ -406,7 +408,10 @@ async fn real_worker_ack_backlog_recovery_and_space_fairness() {
         dir.path(),
         60,
     ));
-    worker.inner.start().unwrap();
+    worker
+        .inner
+        .start(Instant::now() + Duration::from_secs(5))
+        .unwrap();
     wait_until(Duration::from_secs(5), || worker.inner.socket.exists()).await;
     pause_worker(&worker);
 
@@ -499,5 +504,136 @@ async fn real_worker_ack_backlog_recovery_and_space_fairness() {
         wal_extractions(dir.path()),
         ids.into_iter().map(|id| (id, 1)).collect(),
         "W2: one durable derivation per acknowledged memory"
+    );
+}
+
+#[test]
+fn restart_policy_process_fault_is_immediate_then_bounded_until_success() {
+    let mut policy = RestartPolicy::default();
+    let mut now = Instant::now();
+    assert!(!policy.restarting());
+    policy.failed(now, RestartCause::ProcessFault);
+    assert!(policy.restarting());
+    assert!(policy.check(now).is_ok());
+    for millis in [250, 500, 1000, 2000, 4000, 8000, 8000] {
+        policy.failed(now, RestartCause::ProcessFault);
+        let retry = now + Duration::from_millis(millis);
+        assert!(matches!(
+            policy.check(retry - Duration::from_millis(1)),
+            Err(ExtractorError::ClassifierUnavailable { .. })
+        ));
+        assert!(policy.check(retry).is_ok());
+        now = retry;
+    }
+    policy.succeeded();
+    assert!(!policy.restarting());
+    policy.failed(now, RestartCause::ProcessFault);
+    assert!(policy.check(now).is_ok());
+}
+
+#[test]
+fn restart_policy_model_unavailable_has_separate_bounded_backoff() {
+    let mut policy = RestartPolicy::default();
+    let mut now = Instant::now();
+    for millis in [250, 500, 1000, 2000, 4000, 8000, 8000] {
+        policy.failed(now, RestartCause::ModelUnavailable);
+        let retry = now + Duration::from_millis(millis);
+        assert!(matches!(
+            policy.check(retry - Duration::from_millis(1)),
+            Err(ExtractorError::InferenceFailed { .. })
+        ));
+        assert!(policy.check(retry).is_ok());
+        now = retry;
+    }
+
+    policy.failed(now, RestartCause::ProcessFault);
+    assert!(policy.check(now).is_ok());
+    policy.succeeded();
+    policy.failed(now, RestartCause::ModelUnavailable);
+    assert!(policy.check(now + RESTART_BACKOFF).is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn model_unavailable_counts_failures_and_settles_queue() {
+    use crate::classifier_native_fixture::{
+        generation_records, queued,
+        support_harness::{start_with_real_keystore_and_classifier, stub_dispatcher},
+        wal_extractions, Client, TARGET,
+    };
+
+    let (_socket_dir, listener, client) = fixture(NonZeroUsize::MIN);
+    let worker = Arc::new(client);
+    let dir = tempfile::tempdir().unwrap();
+    let server = start_with_real_keystore_and_classifier(
+        dir.path(),
+        stub_dispatcher(),
+        |config| {
+            config.workers.extractor.interval_ms = 20;
+            config.workers.extractor.batch_size = Some(1);
+            config.workers.extractor.max_apply_attempts_per_memory = 1;
+        },
+        crate::shard::ShardClassifier::new(
+            brain_extractors::ClassifierConfig::default(),
+            worker.clone(),
+        ),
+    )
+    .await;
+    let mut native = Client::connect(&server).await;
+    native.create_space(TARGET).await;
+    let mut ids = Vec::new();
+
+    for expected in 1..=2 {
+        wait_until(Duration::from_secs(5), || {
+            let mut process = worker.inner.process.lock();
+            process.refresh(&worker.inner.metrics).unwrap();
+            process.worker.is_none() && process.restart.check(Instant::now()).is_ok()
+        })
+        .await;
+        ids.push(
+            native
+                .encode(
+                    TARGET,
+                    &format!("Ada met Grace in London. Note {expected}."),
+                )
+                .await
+                .memory_id,
+        );
+        tokio::task::block_in_place(|| {
+            let (stream, bytes) = receive(&listener);
+            let request: Received = ciborium::from_reader(bytes.as_slice()).unwrap();
+            send_response(
+                stream,
+                &Response {
+                    v: VERSION,
+                    batch_id: request.batch_id,
+                    ok: None,
+                    err: Some(Failure {
+                        code: Code::ModelUnavailable,
+                        retryable: false,
+                        _message: "bundle unreadable".into(),
+                    }),
+                },
+            );
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while worker.inner.metrics.model_load_failures.get() != expected
+                || backlog_depth(server.admin_addr).await != 0
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("model failures must settle within the single-attempt budget");
+        let mut metrics = String::new();
+        worker.inner.metrics.expose(&mut metrics);
+        let sample = format!("brain_extraction_worker_model_load_failures_total {expected}");
+        assert!(metrics.lines().any(|line| line == sample));
+    }
+    drop(native);
+    server.stop().await;
+    assert_eq!(queued(&generation_records(dir.path(), TARGET)), 0);
+    assert_eq!(
+        wal_extractions(dir.path()),
+        ids.into_iter().map(|id| (id, 1)).collect()
     );
 }

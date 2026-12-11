@@ -53,9 +53,12 @@ byte spans keyed by memory ID or a typed error. [IPC contract](../../spec/11_ext
 
 The worker loads and verifies the model on its first admitted batch and exits
 after the configured idle interval. Later work starts it again. The server
-treats crashes and IPC timeouts as retryable and starts a replacement on demand
-after fault backoff. A load failure returns `model_unavailable` on each
-admitted batch for the lifetime of that worker. Worker RSS checks can refuse a batch with a retryable
+treats crashes and IPC timeouts as retryable. The first replacement starts on
+demand without delay. Consecutive faults delay later replacements, and a
+successful batch resets the delay. The worker caches a model-load failure for
+its lifetime and returns `model_unavailable`. The server retires that worker,
+settles affected classifier batches and uses a separate bounded cooldown before
+starting a replacement. Worker RSS checks can refuse a batch with a retryable
 `memory_limit` response. [Server supervision](../brain-server/src/extraction_worker_client.rs) · [Admission](src/batching/mod.rs)
 
 ## Model bundle

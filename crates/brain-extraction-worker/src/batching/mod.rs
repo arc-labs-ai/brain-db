@@ -112,3 +112,55 @@ pub fn reply(send: oneshot::Sender<Response>, response: Response) {
         tracing::debug!("extraction worker client disconnected before response");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn model_unavailable_reports_unreadable_bundle_path_and_errno() {
+        let path = "/dev/null";
+        let config = Config::parse(
+            [
+                "--data-dir",
+                "/unused",
+                "--model-dir",
+                path,
+                "--threads",
+                "1",
+            ]
+            .map(Into::into),
+        )
+        .unwrap();
+        let model = config.model().name().to_owned();
+        let scheduler = Arc::new(Scheduler::new(config, MemoryBudget::new(512).unwrap()));
+
+        for batch_id in [1, 2] {
+            let (send, receive) = oneshot::channel();
+            scheduler.submit(
+                Request {
+                    v: protocol::VERSION,
+                    batch_id,
+                    model: model.clone(),
+                    labels: vec!["Person".into()],
+                    threshold: 0.75,
+                    items: vec![protocol::Input {
+                        memory_id: [0; 16],
+                        text: "Ada".into(),
+                    }],
+                },
+                send,
+            );
+            let response = tokio::time::timeout(Duration::from_secs(5), receive)
+                .await
+                .unwrap()
+                .unwrap();
+            let value = serde_json::to_value(response).unwrap();
+            assert_eq!(value["batch_id"], batch_id);
+            assert_eq!(value["err"]["code"], "model_unavailable");
+            assert_eq!(value["err"]["retryable"], false);
+            assert_eq!(value["err"]["cause"]["path"], path);
+            assert_eq!(value["err"]["cause"]["errno"], libc::ENOTDIR);
+        }
+    }
+}
