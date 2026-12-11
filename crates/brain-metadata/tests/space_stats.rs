@@ -1,10 +1,15 @@
 use brain_core::{MemoryId, MemoryKind, NamespaceId, SessionId, SpaceId, TrustTier};
 use brain_metadata::space_stats::{
-    record_transition, RedbSpaceStats, SpaceStatsError, SpaceStatsHeader, StatsAnswer, StatsBudget,
-    StatsDimension, StatsImage, StatsProvider, StatsWork, SPACE_STATS_TABLE,
+    purge_space_stats, read_space_state, record_transition, RedbSpaceStats, SpaceStatsError,
+    SpaceStatsHeader, StatsAnswer, StatsBudget, StatsDimension, StatsImage, StatsProvider,
+    StatsWork, SPACE_STATS_TABLE,
 };
 use brain_metadata::tables::memory::{flags, MemoryMetadata, MEMORIES_TABLE};
-use brain_metadata::{MetadataDb, RowScope};
+use brain_metadata::{
+    memory_vector_pointer_put, memory_vector_pointer_remove, MetadataDb, RowScope, SealedUnder,
+    VectorPointer,
+};
+use brain_protocol::ops::space_state::{Known, UnknownReason};
 use brain_storage::recovery::MetadataSink;
 use brain_storage::wal::payload::{UpdateKindPayload, WalPayload};
 use proptest::prelude::*;
@@ -230,6 +235,59 @@ fn assert_replayed_endpoints(db: &MetadataDb) {
     }
 }
 
+#[test]
+fn space_state_vector_bytes_follow_committed_placements() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = MetadataDb::open(dir.path().join("records.redb")).unwrap();
+    let memory = row(
+        1,
+        &Facets {
+            kind: 0,
+            session: 0,
+            day: 0,
+            active: true,
+        },
+    );
+    let id = MemoryId::pack(NAMESPACE, 1, 1);
+    let txn = db.write_txn().unwrap();
+    seed_ready(&txn);
+    write_row(&txn, id, Some(&memory)).unwrap();
+    txn.commit().unwrap();
+
+    let check = |expected| {
+        let state = read_space_state(&db.read_txn().unwrap(), scope()).unwrap();
+        assert!(matches!(state.counts, Known::Exact { value } if value.memories == 1));
+        assert!(matches!(state.stored_bytes, Known::Exact { value } if value.vectors == expected));
+    };
+    check(0);
+    for offset in [0, 8192] {
+        let txn = db.write_txn().unwrap();
+        let pointer = VectorPointer::new(1, offset, 0, SealedUnder::Space).unwrap();
+        memory_vector_pointer_put(&txn, id, pointer).unwrap();
+        txn.commit().unwrap();
+        check(brain_storage::frames::VECTOR_BYTES as u64);
+    }
+    let txn = db.write_txn().unwrap();
+    memory_vector_pointer_remove(&txn, id).unwrap();
+    txn.abort().unwrap();
+    check(brain_storage::frames::VECTOR_BYTES as u64);
+    let txn = db.write_txn().unwrap();
+    memory_vector_pointer_remove(&txn, id).unwrap();
+    txn.commit().unwrap();
+    check(0);
+
+    let txn = db.write_txn().unwrap();
+    purge_space_stats(&txn, scope()).unwrap();
+    txn.commit().unwrap();
+    let state = read_space_state(&db.read_txn().unwrap(), scope()).unwrap();
+    assert_eq!(
+        state.counts,
+        Known::Unknown {
+            reason: UnknownReason::Unavailable,
+        }
+    );
+}
+
 mod write_cost {
     use super::*;
 
@@ -284,5 +342,101 @@ mod write_cost {
         let large = point_update_cost(100_000);
         assert_eq!(small, large);
         assert_eq!(small, [(6, 6), (8, 8), (2, 2)]);
+    }
+}
+
+#[test]
+fn space_state_read_work_is_constant() {
+    use brain_core::{EntityId, EntityTypeId};
+    use brain_metadata::space_stats::GraphRowTable;
+    use brain_metadata::tables::entity::{EntityMetadata, ENTITIES_TABLE};
+    use redb::{BackendError, StorageBackend};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct CountedBackend {
+        storage: redb::backends::InMemoryBackend,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl StorageBackend for CountedBackend {
+        fn len(&self) -> Result<u64, BackendError> {
+            self.storage.len()
+        }
+
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.storage.read(offset, out)
+        }
+
+        fn set_len(&self, len: u64) -> Result<(), BackendError> {
+            self.storage.set_len(len)
+        }
+
+        fn sync_data(&self) -> Result<(), BackendError> {
+            self.storage.sync_data()
+        }
+
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
+            self.storage.write(offset, data)
+        }
+    }
+
+    fn read_work(population: u64) -> (usize, usize) {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let db = Database::builder()
+            .set_cache_size(0)
+            .create_with_backend(CountedBackend {
+                storage: redb::backends::InMemoryBackend::new(),
+                reads: reads.clone(),
+            })
+            .unwrap();
+        let txn = db.begin_write().unwrap();
+        seed_ready(&txn);
+        let live = Facets {
+            kind: 0,
+            session: 0,
+            day: 0,
+            active: true,
+        };
+        let mut entities = txn.open_table(ENTITIES_TABLE).unwrap();
+        for slot in 0..population {
+            write_row(
+                &txn,
+                MemoryId::pack(NAMESPACE, slot, 1),
+                Some(&row(slot, &live)),
+            )
+            .unwrap();
+            let id = EntityId::from(u128::from(slot).to_be_bytes());
+            let entity = EntityMetadata::new_identity(id, scope(), EntityTypeId::from(1), [0; 32]);
+            entities
+                .put_graph_row(&txn, &id.to_bytes(), &entity)
+                .unwrap();
+        }
+        drop(entities);
+        txn.commit().unwrap();
+
+        let read = db.begin_read().unwrap();
+        let before = reads.load(Ordering::Relaxed);
+        SpaceStatsHeader::read_scoped(&read, scope())
+            .unwrap()
+            .unwrap();
+        let after_header = reads.load(Ordering::Relaxed);
+        let state = read_space_state(&read, scope()).unwrap();
+        let after_state = reads.load(Ordering::Relaxed);
+        assert!(
+            matches!(state.counts, Known::Exact { value } if value.memories == population && value.entities == population)
+        );
+        (after_header - before, after_state - after_header)
+    }
+
+    for population in [100, 10_000] {
+        let (header_reads, state_reads) = read_work(population);
+        assert!(header_reads > 0, "reads must reach the counted backend");
+        assert_eq!(
+            state_reads, header_reads,
+            "one header lookup at {population} rows"
+        );
     }
 }

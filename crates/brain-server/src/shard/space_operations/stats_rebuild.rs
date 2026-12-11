@@ -1172,12 +1172,32 @@ mod tests {
 
     #[test]
     fn stats_rebuild_progress_paused_scan() {
+        use brain_protocol::ops::space_state::{Known, UnknownReason};
+
         run(|| async {
             let fixture = Fixture::new(test_executor(), false);
             let scan = fixture.park_scan();
             let reader = Arc::new(fixture.reader().await);
             scan.paused.recv_async().await.unwrap();
             fixture.encode(1).await;
+            let building = fixture
+                .owner
+                .clone()
+                .space_state(fixture.caller.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                building.counts,
+                Known::Unknown {
+                    reason: UnknownReason::Rebuilding
+                }
+            );
+            assert_eq!(
+                building.stored_bytes,
+                Known::Unknown {
+                    reason: UnknownReason::Rebuilding
+                }
+            );
             assert_eq!(
                 Fixture::read_cardinality(reader).await,
                 (StatsAnswer::Unindexed, 1)
@@ -1185,6 +1205,17 @@ mod tests {
             scan.resume.send_async(()).await.unwrap();
             assert!(!scan.rejected.recv_async().await.unwrap());
             fixture.wait_exact().await;
+            let ready = fixture
+                .owner
+                .clone()
+                .space_state(fixture.caller.clone())
+                .await
+                .unwrap();
+            assert_eq!(ready.stats_epoch, building.stats_epoch);
+            assert!(matches!(ready.counts, Known::Exact { value } if value.memories == 1));
+            assert!(
+                matches!(ready.stored_bytes, Known::Exact { value } if value.vectors == brain_storage::frames::VECTOR_BYTES as u64)
+            );
             fixture.close_and_recount(1).await;
         });
     }

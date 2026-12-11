@@ -3,6 +3,7 @@
 //! Handles per-op index write paths plus evidence handling: the inline
 //! cap, overflow spill, and reverse-index population.
 
+use crate::space_stats::GraphRowTable;
 use brain_core::{
     EntityId, EntityTypeId, EvidenceOverflowId, PredicateId, StatementId, StatementKind,
 };
@@ -352,7 +353,7 @@ pub fn write_statement_rows(
     // 1. Primary row.
     {
         let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
-        t.insert(&m.statement_id_bytes, &m)?;
+        t.put_graph_row(wtxn, &m.statement_id_bytes, &m)?;
     }
 
     // 2. by_subject — for resolved-entity AND memory subjects (skip only

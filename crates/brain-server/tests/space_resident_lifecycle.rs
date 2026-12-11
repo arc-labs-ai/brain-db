@@ -7090,11 +7090,13 @@ mod stats_crash {
         start_with_real_keystore_with_dispatcher_paused_after_sync, stub_dispatcher, Server,
     };
     use brain_metadata::space_stats::{
-        purge_space_stats, RedbSpaceStats, StatsAnswer, StatsDimension, StatsProvider,
+        purge_space_stats, read_space_state, RedbSpaceStats, StatsAnswer, StatsDimension,
+        StatsProvider,
     };
     use brain_metadata::{read_space_encode_receipt, RowScope};
     use brain_ops::{DispatchOutcome, RequestCaller};
     use brain_protocol::envelope::{request::RequestBody, response::ResponseBody};
+    use brain_protocol::ops::space_state::{Known, SpaceStateResponse};
     use brain_protocol::{EncodeRequest, EncodeResponse, WaitMode};
     use brain_server::shard::ShardSpawnConfig;
     use brain_storage::wal::{WalReader, WalRecordKind};
@@ -7285,12 +7287,22 @@ mod stats_crash {
     /// Exact stats must equal a recount: cardinality, members and live count.
     fn indexed_rows(read: &redb::ReadTransaction, scope: RowScope) -> Option<Vec<MemoryId>> {
         let stats = RedbSpaceStats::new(read, scope);
+        let state = read_space_state(read, scope).expect("read SPACE_STATE snapshot");
         let cardinality = stats.cardinality(KIND).expect("read stats cardinality");
         let members = stats.members(KIND).expect("read stats members");
         match (cardinality, members) {
-            (StatsAnswer::Unindexed, StatsAnswer::Unindexed) => None,
+            (StatsAnswer::Unindexed, StatsAnswer::Unindexed) => {
+                assert!(matches!(state.counts, Known::Unknown { .. }));
+                assert!(matches!(state.stored_bytes, Known::Unknown { .. }));
+                None
+            }
             (StatsAnswer::Exact(count), StatsAnswer::Exact(members)) => {
                 let rows = recount(read, scope);
+                assert!(
+                    matches!(state.counts, Known::Exact { value } if value.memories == rows.len() as u64)
+                );
+                assert!(matches!(state.stored_bytes, Known::Exact { value }
+                        if value.vectors == rows.len() as u64 * brain_storage::frames::VECTOR_BYTES as u64));
                 assert_eq!(count, rows.len() as u64, "cardinality equals the recount");
                 assert!(
                     members.iter().eq(rows.iter().map(|id| id.slot())),
@@ -7331,7 +7343,12 @@ mod stats_crash {
     /// Waits until byte copies of `records` read exact stats, then asserts
     /// they index exactly `expected`. `Unindexed` stats are refused unless
     /// `rebuilding`.
-    async fn wait_exact(records: &Path, expected: &[MemoryId], rebuilding: bool, what: &str) {
+    async fn wait_exact(
+        records: &Path,
+        expected: &[MemoryId],
+        rebuilding: bool,
+        what: &str,
+    ) -> SpaceStateResponse {
         tokio::time::timeout(DEADLINE, async {
             loop {
                 let scratch = TempDir::new().expect("isolated store snapshot");
@@ -7341,7 +7358,7 @@ mod stats_crash {
                         match indexed_rows(&read, scope) {
                             Some(rows) => {
                                 assert_eq!(rows, expected, "{what}");
-                                return;
+                                return read_space_state(&read, scope).expect("read exact state");
                             }
                             None => assert!(rebuilding, "{what}: stats became unindexed"),
                         }
@@ -7351,10 +7368,10 @@ mod stats_crash {
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("{what}: stats never became exact"));
+        .unwrap_or_else(|_| panic!("{what}: stats never became exact"))
     }
 
-    async fn recover(window: Window, image: Image) {
+    async fn recover(window: Window, image: Image) -> SpaceStateResponse {
         let what = format!("{window:?}/{image:?}");
         let data = TempDir::new().expect("isolated deployment");
         let server = start_with_real_keystore_drain_disabled(data.path()).await;
@@ -7408,7 +7425,7 @@ mod stats_crash {
         assert_eq!(retry.memory_id, memory.raw(), "{what}");
         assert_eq!(retry.lsn, lsn.raw(), "{what}");
         let rebuilding = matches!(image, Image::StatsLost);
-        wait_exact(
+        let recovered = wait_exact(
             &records,
             &[memory],
             rebuilding,
@@ -7417,14 +7434,23 @@ mod stats_crash {
         .await;
         server.stop().await;
         assert_eq!(encode_record(data.path(), identity), (lsn, memory));
+        recovered
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stats_recover_identically_after_crash() {
-        for window in [Window::Synced, Window::Committed] {
-            for image in [Image::AsCrashed, Image::StatsLost] {
-                recover(window, image).await;
-            }
+        let baseline = recover(Window::Committed, Image::AsCrashed).await;
+        for (window, image) in [
+            (Window::Synced, Image::AsCrashed),
+            (Window::Synced, Image::StatsLost),
+            (Window::Committed, Image::StatsLost),
+        ] {
+            let replayed = recover(window, image).await;
+            assert_eq!(replayed.counts, baseline.counts, "{window:?}/{image:?}");
+            assert_eq!(
+                replayed.stored_bytes, baseline.stored_bytes,
+                "{window:?}/{image:?}"
+            );
         }
     }
 }

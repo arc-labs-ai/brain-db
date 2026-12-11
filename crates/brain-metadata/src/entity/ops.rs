@@ -46,6 +46,7 @@
 //!
 //! Callers must call `wtxn.commit()` themselves.
 
+use crate::space_stats::GraphRowTable;
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Bound;
 
@@ -2184,7 +2185,7 @@ pub fn entity_put(
     let row = EntityMetadata::new_identity(entity_id, scope, entity_type, tag);
     {
         let mut t = wtxn.open_table(ENTITIES_TABLE)?;
-        t.insert(&row.entity_id_bytes, &row)?;
+        t.put_graph_row(wtxn, &row.entity_id_bytes, &row)?;
     }
     {
         let mut t = wtxn.open_table(ENTITY_BY_NAME_TAG_TABLE)?;
@@ -2375,7 +2376,7 @@ pub fn entity_retype(
     next.name_tag = new_tag;
     {
         let mut t = wtxn.open_table(ENTITIES_TABLE)?;
-        t.insert(&next.entity_id_bytes, &next)?;
+        t.put_graph_row(wtxn, &next.entity_id_bytes, &next)?;
     }
     // Re-index every surviving spelling under the new type.
     for m in &mentions {
@@ -2472,7 +2473,7 @@ pub fn entity_rename(
 
     {
         let mut t = wtxn.open_table(ENTITIES_TABLE)?;
-        t.insert(&next.entity_id_bytes, &next)?;
+        t.put_graph_row(wtxn, &next.entity_id_bytes, &next)?;
     }
     Ok(())
 }
@@ -2491,7 +2492,7 @@ pub fn entity_set_kb_ref(
     let mut row = read_entity_inside_wtxn(wtxn, id)?.ok_or(EntityOpError::NotFound(id))?;
     row.kb_ref_bytes = kb_ref.map(EntityId::to_bytes);
     let mut t = wtxn.open_table(ENTITIES_TABLE)?;
-    t.insert(&row.entity_id_bytes, &row)?;
+    t.put_graph_row(wtxn, &row.entity_id_bytes, &row)?;
     Ok(())
 }
 
@@ -2529,7 +2530,7 @@ pub fn entity_tombstone(
     let mut next = current;
     next.flags |= flags::TOMBSTONED;
     let mut t = wtxn.open_table(ENTITIES_TABLE)?;
-    t.insert(&next.entity_id_bytes, &next)?;
+    t.put_graph_row(wtxn, &next.entity_id_bytes, &next)?;
     Ok(proposals_removed)
 }
 

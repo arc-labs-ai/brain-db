@@ -35,8 +35,9 @@ pub mod keys;
 
 use std::num::NonZeroU64;
 
+use crate::space_stats::{record_resident_cardinality, ResidentCardinality};
 use brain_core::NamespaceId;
-use redb::{ReadTransaction, ReadableTable, WriteTransaction};
+use redb::{ReadTransaction, ReadableTable, ReadableTableMetadata, WriteTransaction};
 
 use crate::llm_credential::LlmCredentialDb;
 use crate::namespace::{namespace_name_wtxn, NamespaceOpError};
@@ -232,6 +233,11 @@ fn touch_session_row(
     let mut m = SessionMetadata::new(at, None);
     m.memory_count = u32::from(memory_is_new);
     sessions.insert(&key, &m)?;
+    record_resident_cardinality(
+        wtxn,
+        RowScope::from_bytes(namespace_id, space_id),
+        ResidentCardinality::Sessions(sessions.len()?),
+    )?;
     scope.insert(
         &session_scope_key(namespace_id, space_id, at, session_id),
         &(),
@@ -549,6 +555,7 @@ pub fn create_generation_session(
     }
     let row = SessionMetadata::new(at, title);
     sessions.insert(&key, &row)?;
+    record_resident_cardinality(txn, scope, ResidentCardinality::Sessions(sessions.len()?))?;
     txn.open_table(SESSION_BY_SCOPE_TABLE)?
         .insert(&session_scope_key(namespace, space, at, session_id), &())?;
     bump_space_counts(txn, namespace, space, true, false)?;
@@ -651,6 +658,11 @@ fn remove_session_row(
     {
         let mut sessions = wtxn.open_table(SESSIONS_TABLE)?;
         sessions.remove(&key)?;
+        record_resident_cardinality(
+            wtxn,
+            RowScope::from_bytes(namespace_id, space_id),
+            ResidentCardinality::Sessions(sessions.len()?),
+        )?;
         let mut scope = wtxn.open_table(SESSION_BY_SCOPE_TABLE)?;
         scope.remove(&session_scope_key(
             namespace_id,

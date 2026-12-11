@@ -1,11 +1,15 @@
-//! What one memory row contributes to its space's statistics.
+//! What a records row contributes to its space's statistics.
+
+use redb::Value;
 
 use super::header::{
     checked_payload, row_checksum, SpaceStatsError, StatsBank, StatsKey, CHECKSUM_LEN,
 };
 use super::store::{CARDINALITY, HEADER, JOURNAL};
-use crate::tables::memory::MemoryMetadata;
-use crate::tables::scope::RowScope;
+use crate::tables::{
+    entity::EntityMetadata, memory::MemoryMetadata, relation::RelationMetadata, scope::RowScope,
+    statement::StatementMetadata,
+};
 
 pub const MAX_PACKED_SLOT: u64 = 0x0000_ffff_ffff_ffff;
 
@@ -117,6 +121,114 @@ impl StatsFacet {
     }
 }
 
+/// Logical totals contributed by active memory rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemoryCensus {
+    pub rows: u64,
+    pub records: u64,
+    pub lexical: u64,
+}
+
+impl MemoryCensus {
+    pub fn replace(self, before: Self, after: Self) -> Result<Self, SpaceStatsError> {
+        Ok(Self {
+            rows: replace_total(self.rows, before.rows, after.rows)?,
+            records: replace_total(self.records, before.records, after.records)?,
+            lexical: replace_total(self.lexical, before.lexical, after.lexical)?,
+        })
+    }
+}
+
+/// Counts and logical row bytes contributed by live graph metadata.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GraphCensus {
+    entities: u64,
+    relations: u64,
+    statements: u64,
+    bytes: u64,
+}
+
+impl GraphCensus {
+    pub fn entity(row: &EntityMetadata) -> Self {
+        if row.is_tombstoned() || row.is_orphaned() || row.merged_into().is_some() {
+            return Self::default();
+        }
+        Self {
+            entities: 1,
+            bytes: EntityMetadata::as_bytes(row).len() as u64,
+            ..Self::default()
+        }
+    }
+
+    pub fn relation(row: &RelationMetadata) -> Self {
+        if !row.is_current() || row.is_tombstoned() {
+            return Self::default();
+        }
+        Self {
+            relations: 1,
+            bytes: RelationMetadata::as_bytes(row).len() as u64,
+            ..Self::default()
+        }
+    }
+
+    pub fn statement(row: &StatementMetadata) -> Self {
+        if !row.is_current() || !row.is_readable() {
+            return Self::default();
+        }
+        Self {
+            statements: 1,
+            bytes: StatementMetadata::as_bytes(row).len() as u64,
+            ..Self::default()
+        }
+    }
+
+    pub const fn entities(self) -> u64 {
+        self.entities
+    }
+    pub const fn relations(self) -> u64 {
+        self.relations
+    }
+    pub const fn statements(self) -> u64 {
+        self.statements
+    }
+    pub const fn bytes(self) -> u64 {
+        self.bytes
+    }
+
+    pub fn replace(self, before: Self, after: Self) -> Result<Self, SpaceStatsError> {
+        Ok(Self {
+            entities: replace_total(self.entities, before.entities, after.entities)?,
+            relations: replace_total(self.relations, before.relations, after.relations)?,
+            statements: replace_total(self.statements, before.statements, after.statements)?,
+            bytes: replace_total(self.bytes, before.bytes, after.bytes)?,
+        })
+    }
+
+    pub fn encode(self) -> [u8; 32] {
+        let mut bytes = [0; 32];
+        bytes[..8].copy_from_slice(&self.entities.to_be_bytes());
+        bytes[8..16].copy_from_slice(&self.relations.to_be_bytes());
+        bytes[16..24].copy_from_slice(&self.statements.to_be_bytes());
+        bytes[24..].copy_from_slice(&self.bytes.to_be_bytes());
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8; 32]) -> Self {
+        Self {
+            entities: u64::from_be_bytes(bytes[..8].try_into().unwrap()),
+            relations: u64::from_be_bytes(bytes[8..16].try_into().unwrap()),
+            statements: u64::from_be_bytes(bytes[16..24].try_into().unwrap()),
+            bytes: u64::from_be_bytes(bytes[24..].try_into().unwrap()),
+        }
+    }
+}
+
+fn replace_total(old: u64, before: u64, after: u64) -> Result<u64, SpaceStatsError> {
+    old.checked_sub(before)
+        .and_then(|remaining| remaining.checked_add(after))
+        .ok_or(SpaceStatsError::CorruptHeader)
+}
+
 /// The entries one memory row holds in its space's index: a slot and at most
 /// three dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +236,7 @@ pub struct StatsImage {
     scope: RowScope,
     slot: u64,
     entries: Entries,
+    census: MemoryCensus,
 }
 
 /// At most three dimensions, inline.
@@ -186,6 +299,14 @@ pub struct StatsDelta {
     pub scope: RowScope,
     pub removed: Option<(u64, Entries)>,
     pub added: Option<(u64, Entries)>,
+    before: MemoryCensus,
+    after: MemoryCensus,
+}
+
+impl StatsDelta {
+    pub fn apply_census(&self, census: MemoryCensus) -> Result<MemoryCensus, SpaceStatsError> {
+        census.replace(self.before, self.after)
+    }
 }
 
 /// A row change that would move a memory between spaces or slots: rows keep
@@ -211,6 +332,15 @@ impl StatsImage {
             scope: RowScope::from_bytes(row.namespace_id, row.space_id_bytes),
             slot: row.slot_id,
             entries,
+            census: if row.is_active() {
+                MemoryCensus {
+                    rows: 1,
+                    records: MemoryMetadata::as_bytes(row).len() as u64,
+                    lexical: u64::from(row.text_size),
+                }
+            } else {
+                MemoryCensus::default()
+            },
         }
     }
 
@@ -241,11 +371,15 @@ impl StatsImage {
                 scope: gone.scope,
                 removed: Some((gone.slot, gone.entries)),
                 added: None,
+                before: gone.census,
+                after: MemoryCensus::default(),
             })),
             (None, Some(new)) => Ok(Some(StatsDelta {
                 scope: new.scope,
                 removed: None,
                 added: Some((new.slot, new.entries)),
+                before: MemoryCensus::default(),
+                after: new.census,
             })),
             (Some(old), Some(new)) => {
                 if old.scope != new.scope || old.slot != new.slot {
@@ -253,13 +387,15 @@ impl StatsImage {
                 }
                 let removed = old.entries.without(&new.entries);
                 let added = new.entries.without(&old.entries);
-                if removed.is_empty() && added.is_empty() {
+                if removed.is_empty() && added.is_empty() && old.census == new.census {
                     return Ok(None);
                 }
                 Ok(Some(StatsDelta {
                     scope: new.scope,
                     removed: (!removed.is_empty()).then_some((old.slot, removed)),
                     added: (!added.is_empty()).then_some((new.slot, added)),
+                    before: old.census,
+                    after: new.census,
                 }))
             }
         }
@@ -302,12 +438,11 @@ impl JournalEntry {
         (self.before, self.after)
     }
 
-    const MAX_ENCODED_BYTES: usize = 2 * (1 + 8 + 1 + 3 * 9) + CHECKSUM_LEN;
+    const MAX_ENCODED_BYTES: usize = 2 * (1 + 8 + 1 + 3 * 9 + 16) + CHECKSUM_LEN;
 
     pub fn encode(&self, key: &StatsKey) -> Result<Vec<u8>, SpaceStatsError> {
         let scope = Self::scope_for_key(key)?;
-        // Presence, packed slot in an eight-byte field, facet count, and up
-        // to three (tag, key) pairs per image.
+        // Each present image carries its slot, facet entries and byte totals.
         let mut bytes = Vec::with_capacity(Self::MAX_ENCODED_BYTES);
         for image in [self.before, self.after] {
             match image {
@@ -324,6 +459,8 @@ impl JournalEntry {
                         bytes.push(tag);
                         bytes.extend_from_slice(&key.to_be_bytes());
                     }
+                    bytes.extend_from_slice(&image.census.records.to_be_bytes());
+                    bytes.extend_from_slice(&image.census.lexical.to_be_bytes());
                 }
             }
         }
@@ -391,10 +528,24 @@ impl JournalEntry {
         if len == 1 {
             entries = Entries::one(StatsDimension::Tombstoned);
         }
+        let (records, tail) = bytes.split_first_chunk::<8>()?;
+        let (lexical, tail) = tail.split_first_chunk::<8>()?;
+        let records = u64::from_be_bytes(*records);
+        let lexical = u64::from_be_bytes(*lexical);
+        let rows = u64::from(len == 3);
+        if (rows == 0 && (records != 0 || lexical != 0)) || (rows == 1 && records == 0) {
+            return None;
+        }
+        *bytes = tail;
         Some(Some(StatsImage {
             scope,
             slot,
             entries,
+            census: MemoryCensus {
+                rows,
+                records,
+                lexical,
+            },
         }))
     }
 }

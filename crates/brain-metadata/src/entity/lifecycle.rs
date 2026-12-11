@@ -42,6 +42,7 @@
 //! A knowledge-base entity has no contributing subject and no lifecycle
 //! here: it is curated, and no erasure reaches it.
 
+use crate::space_stats::GraphRowTable;
 use std::num::NonZeroUsize;
 
 use brain_core::{EntityId, MemoryId, RelationId};
@@ -158,7 +159,7 @@ fn set_relation_archived(
     } else {
         m.flags &= !relation_flags::ARCHIVED;
     }
-    t.insert(&relation_id.to_bytes(), &m)?;
+    t.put_graph_row(wtxn, &relation_id.to_bytes(), &m)?;
     Ok(true)
 }
 
@@ -227,7 +228,7 @@ fn remove_relation(
     }
     {
         let mut t = wtxn.open_table(RELATION_METADATA_TABLE)?;
-        t.remove(&relation_id.to_bytes())?;
+        t.remove_graph_row(wtxn, &relation_id.to_bytes())?;
     }
     Ok(true)
 }
@@ -888,7 +889,7 @@ fn collect(
     }
     {
         let mut t = wtxn.open_table(ENTITIES_TABLE)?;
-        t.remove(&row.entity_id_bytes)?;
+        t.remove_graph_row(wtxn, &row.entity_id_bytes)?;
     }
     Ok(())
 }

@@ -2,6 +2,7 @@
 //!
 //! Physical reclamation lives in [`crate::extractor::sweep`].
 
+use crate::space_stats::GraphRowTable;
 use brain_core::Currency;
 use brain_core::StatementId;
 use brain_core::TombstoneReason;
@@ -97,7 +98,7 @@ pub fn statement_tombstone(
 
     {
         let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
-        t.insert(&row.statement_id_bytes, &row)?;
+        t.put_graph_row(wtxn, &row.statement_id_bytes, &row)?;
     }
     if was_current {
         super::row_write::flip_by_subject_to_noncurrent(

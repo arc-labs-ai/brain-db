@@ -4,6 +4,7 @@
 //! Individual sweepers live in `brain-workers::workers::*` and
 //! call into this module for the metadata-side scan-and-delete.
 
+use crate::space_stats::GraphRowTable;
 use redb::{ReadableTable, WriteTransaction};
 
 use brain_core::{StatementId, StatementKind, StatementObject, TombstoneReason};
@@ -362,7 +363,7 @@ fn reclaim_one(wtxn: &WriteTransaction, row: &StatementMetadata) -> Result<(), S
     // 1. Primary row.
     {
         let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
-        t.remove(&id_bytes)?;
+        t.remove_graph_row(wtxn, &id_bytes)?;
     }
 
     // 2. by_subject — only for resolved-entity subjects. Tombstoning

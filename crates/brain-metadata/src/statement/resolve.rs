@@ -32,6 +32,7 @@
 //! [`contest_resolve`] — so nothing here re-decides a contest by re-reading
 //! the rows.
 
+use crate::space_stats::GraphRowTable;
 use brain_core::{
     CellMember, ContestScope, Currency, EntityId, EvidenceEntry, NoHierarchy, Outcome, Polarity,
     Predicate, PredicateFacts, Refinement, Side, Standing, Statement, StatementId, StatementKind,
@@ -453,7 +454,7 @@ pub fn cell_resettle_revert(
         m.record_invalidated_at_unix_nanos = c.record_invalidated_at_before;
         {
             let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
-            t.insert(&m.statement_id_bytes, &m)?;
+            t.put_graph_row(wtxn, &m.statement_id_bytes, &m)?;
         }
         super::crud::flip_by_subject_to_current(
             wtxn,
@@ -1114,7 +1115,7 @@ fn restore_current(
         (m.subject_entity_bytes, m.kind, m.predicate_id, m.confidence);
     {
         let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
-        t.insert(&m.statement_id_bytes, &m)?;
+        t.put_graph_row(wtxn, &m.statement_id_bytes, &m)?;
     }
     super::crud::flip_by_subject_to_current(
         wtxn,

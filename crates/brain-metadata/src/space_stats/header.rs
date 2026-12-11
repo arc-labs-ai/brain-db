@@ -2,12 +2,12 @@
 
 use std::num::{NonZeroU32, NonZeroU64};
 
-use super::image::StatsFacet;
+use super::image::{GraphCensus, MemoryCensus, StatsDelta, StatsFacet};
 
 /// Bytes of an encoded [`SpaceStatsHeader`].
-pub const HEADER_LEN: usize = 40;
+pub const HEADER_LEN: usize = 120;
 
-const HEADER_VERSION: u8 = 2;
+const HEADER_VERSION: u8 = 6;
 pub const CHECKSUM_LEN: usize = 8;
 const CHECKSUM_DOMAIN: &[u8] = b"brain.space_stats.row.v2";
 pub const JOURNAL_MAX_ENTRIES: u32 = 4_096;
@@ -154,6 +154,11 @@ pub struct SpaceStatsHeader {
     saturated: u8,
     session_keys: u32,
     bitmap_bytes: u64,
+    census: MemoryCensus,
+    graph: GraphCensus,
+    sessions: u64,
+    memory_vectors: u64,
+    entity_vectors: u64,
 }
 
 impl SpaceStatsHeader {
@@ -163,6 +168,44 @@ impl SpaceStatsHeader {
             bank,
             ..Self::default()
         }
+    }
+
+    pub const fn memory_census(&self) -> MemoryCensus {
+        self.census
+    }
+
+    pub fn apply_memory_transition(&mut self, delta: &StatsDelta) -> Result<(), SpaceStatsError> {
+        self.census = delta.apply_census(self.census)?;
+        Ok(())
+    }
+
+    pub const fn graph_census(&self) -> GraphCensus {
+        self.graph
+    }
+
+    pub fn set_cardinality(&mut self, cardinality: super::ResidentCardinality) {
+        match cardinality {
+            super::ResidentCardinality::Sessions(count) => self.sessions = count,
+            super::ResidentCardinality::MemoryVectors(count) => self.memory_vectors = count,
+            super::ResidentCardinality::EntityVectors(count) => self.entity_vectors = count,
+        }
+    }
+
+    pub const fn sessions(&self) -> u64 {
+        self.sessions
+    }
+
+    pub const fn vector_bytes(&self) -> u64 {
+        (self.memory_vectors + self.entity_vectors) * brain_storage::frames::VECTOR_BYTES as u64
+    }
+
+    pub fn apply_graph_transition(
+        &mut self,
+        before: GraphCensus,
+        after: GraphCensus,
+    ) -> Result<(), SpaceStatsError> {
+        self.graph = self.graph.replace(before, after)?;
+        Ok(())
     }
 
     /// Apply a control state to this bank's accounting.
@@ -293,6 +336,13 @@ impl SpaceStatsHeader {
         out[19] = self.saturated;
         out[20..24].copy_from_slice(&self.session_keys.to_be_bytes());
         out[24..32].copy_from_slice(&self.bitmap_bytes.to_be_bytes());
+        out[32..40].copy_from_slice(&self.census.rows.to_be_bytes());
+        out[40..48].copy_from_slice(&self.census.records.to_be_bytes());
+        out[48..56].copy_from_slice(&self.census.lexical.to_be_bytes());
+        out[56..88].copy_from_slice(&self.graph.encode());
+        out[88..96].copy_from_slice(&self.sessions.to_be_bytes());
+        out[96..104].copy_from_slice(&self.memory_vectors.to_be_bytes());
+        out[104..112].copy_from_slice(&self.entity_vectors.to_be_bytes());
         let (payload, digest) = out.split_at_mut(HEADER_LEN - CHECKSUM_LEN);
         digest.copy_from_slice(&row_checksum(key, payload));
         out
@@ -331,6 +381,15 @@ impl SpaceStatsHeader {
             saturated,
             session_keys,
             bitmap_bytes,
+            census: MemoryCensus {
+                rows: u64::from_be_bytes(body[32..40].try_into().unwrap()),
+                records: u64::from_be_bytes(body[40..48].try_into().unwrap()),
+                lexical: u64::from_be_bytes(body[48..56].try_into().unwrap()),
+            },
+            graph: GraphCensus::decode(body[56..88].try_into().unwrap()),
+            sessions: u64::from_be_bytes(body[88..96].try_into().unwrap()),
+            memory_vectors: u64::from_be_bytes(body[96..104].try_into().unwrap()),
+            entity_vectors: u64::from_be_bytes(body[104..112].try_into().unwrap()),
             ..Self::default()
         }
         .with_control(bank, state)

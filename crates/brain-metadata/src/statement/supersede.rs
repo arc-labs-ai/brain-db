@@ -8,6 +8,7 @@
 //! decision itself is made by [`crate::statement::statement_create`] (see
 //! `crud.rs`); this module only supplies the primitive + the surfaces.
 
+use crate::space_stats::GraphRowTable;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -167,7 +168,7 @@ pub fn statement_supersede(
 
     {
         let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
-        t.insert(&old.statement_id_bytes, &old)?;
+        t.put_graph_row(wtxn, &old.statement_id_bytes, &old)?;
     }
 
     // Flip the by-subject index for old: current -> non-current.

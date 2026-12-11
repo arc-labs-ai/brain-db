@@ -20,6 +20,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::marker::PhantomData;
 
+use crate::space_stats::{record_resident_cardinality, ResidentCardinality};
 use brain_core::{EntityId, EntityTypeId, NamespaceId, SubjectId, VECTOR_DIM};
 use brain_crypto::SealedSecret;
 use brain_storage::frames::pipeline::{open_frame, FrameAppender, PipelineError};
@@ -79,6 +80,14 @@ const ENTRY_UNNAMED: u8 = 1;
 const SEALED_SUBJECT: u8 = 0;
 const SEALED_SPACE: u8 = 1;
 const VECTOR_BYTES: usize = VECTOR_DIM * 4;
+
+/// Count the stored entity vectors in the generation's transaction.
+pub fn stored_entity_vector_count(
+    txn: &WriteTransaction,
+) -> Result<u64, crate::space_stats::SpaceStatsError> {
+    Ok(txn.open_table(POINTERS)?.len()?)
+}
+
 /// The entity type no declared type uses; it separates the embedded-spelling
 /// tag from every entity name tag under the same tag key.
 const SPELLING_TAG_TYPE: EntityTypeId = EntityTypeId(0);
@@ -924,6 +933,11 @@ fn drop_pointer(
         return Ok(false);
     };
     pointers.remove(key)?;
+    record_resident_cardinality(
+        txn,
+        scope,
+        ResidentCardinality::EntityVectors(pointers.len()?),
+    )?;
     drop(pointers);
     unplace(txn, scope, entity, row.pointer)?;
     Ok(true)
@@ -1039,6 +1053,11 @@ fn apply(
                         .map(|row| EntityVectorPointer::decode(row.value()))
                         .transpose()?;
                     if let Some(old) = old {
+                        record_resident_cardinality(
+                            txn,
+                            scope,
+                            ResidentCardinality::EntityVectors(pointers.len()?),
+                        )?;
                         unplace(txn, scope, *entity, old.pointer)?;
                         mark_reclaim_identity_changed(txn, scope)?;
                     }
@@ -1181,6 +1200,11 @@ fn store_vectors(
         }
         place(txn, scope, entry.entity, pointer)?;
     }
+    record_resident_cardinality(
+        txn,
+        scope,
+        ResidentCardinality::EntityVectors(pointers.len()?),
+    )?;
     Ok(())
 }
 

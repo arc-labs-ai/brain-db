@@ -21,6 +21,7 @@
 //! record twice indistinguishable from replaying it once — the reverts in
 //! particular must never run a second time.
 
+use crate::space_stats::GraphRowTable;
 use brain_core::{StatementId, TrustTier};
 use redb::{ReadableTable, WriteTransaction};
 
@@ -217,7 +218,7 @@ fn load_in_scope(
 
 fn put_row(wtxn: &WriteTransaction, row: &StatementMetadata) -> Result<(), StatementOpError> {
     let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
-    t.insert(&row.statement_id_bytes, row)?;
+    t.put_graph_row(wtxn, &row.statement_id_bytes, row)?;
     Ok(())
 }
 

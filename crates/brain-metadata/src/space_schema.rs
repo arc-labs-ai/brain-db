@@ -28,6 +28,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
+use crate::space_stats::GraphRowTable;
 use std::collections::{BTreeMap, BTreeSet};
 
 use brain_core::{NamespaceId, Predicate, PredicateId, RequestId, StatementKind};
@@ -505,7 +506,7 @@ fn flag_statements_outside(
                     } else {
                         statement.clear_flag(statement_flags::OUTSIDE_ACTIVE_SCHEMA);
                     }
-                    statements.insert(&id, &statement)?;
+                    statements.put_graph_row(txn, &id, &statement)?;
                 }
             }
         }

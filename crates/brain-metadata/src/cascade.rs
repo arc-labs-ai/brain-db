@@ -32,6 +32,7 @@
 //! record of what it did is the mutated statement/relation rows
 //! themselves and, for a soft FORGET, the undo log.
 
+use crate::space_stats::GraphRowTable;
 use brain_core::{
     aggregate_confidence, ConfidenceConfig, EvidenceEntry, EvidenceOverflowId, StatementKind,
     INLINE_EVIDENCE_CAP,
@@ -366,7 +367,7 @@ fn cascade_affected_statements(
             if remaining.is_empty() {
                 row.evidence_inline.clear();
                 row.evidence_overflow_id_bytes = None;
-                table.insert(&row.statement_id_bytes, &row)?;
+                table.put_graph_row(wtxn, &row.statement_id_bytes, &row)?;
                 if let Some(oid) = prior_overflow_id {
                     overflow_reclaim.push((scope, oid));
                 }
@@ -407,7 +408,7 @@ fn cascade_affected_statements(
                 row.evidence_overflow_id_bytes = Some(oid.to_bytes());
             }
 
-            table.insert(&row.statement_id_bytes, &row)?;
+            table.put_graph_row(wtxn, &row.statement_id_bytes, &row)?;
             write_statement_undo(
                 wtxn,
                 undo,
@@ -744,7 +745,7 @@ pub fn cascade_forget_to_relations(
                     outcome: undo_outcome::TOMBSTONED,
                 });
             } else if shrank {
-                sidecar.insert(&rel_bytes, &meta)?;
+                sidecar.put_graph_row(wtxn, &rel_bytes, &meta)?;
                 summary.relations_evidence_dropped += 1;
                 relation_undo.push(RelationUndo {
                     rel_bytes,
@@ -1049,7 +1050,7 @@ fn revert_statement(
 
     {
         let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
-        t.insert(&dep_bytes, &row)?;
+        t.put_graph_row(wtxn, &dep_bytes, &row)?;
     }
 
     if untomb {
@@ -1154,7 +1155,7 @@ fn revert_relation(
 
     {
         let mut t = wtxn.open_table(RELATION_METADATA_TABLE)?;
-        t.insert(&dep_bytes, &meta)?;
+        t.put_graph_row(wtxn, &dep_bytes, &meta)?;
     }
 
     summary.relations_reverted += 1;

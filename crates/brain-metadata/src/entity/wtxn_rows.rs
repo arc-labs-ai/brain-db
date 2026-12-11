@@ -2,6 +2,7 @@
 //! erasure paths share: a memory's mention citations, and the orphaning of
 //! an entity whose name can no longer be recovered.
 
+use crate::space_stats::GraphRowTable;
 use brain_core::{EntityId, MemoryId};
 use redb::{ReadableTable, WriteTransaction};
 
@@ -86,6 +87,6 @@ pub fn mark_orphaned(
     next.flags |= flags::ORPHANED;
     next.name_tag = NO_NAME_TAG;
     let mut t = wtxn.open_table(ENTITIES_TABLE)?;
-    t.insert(&next.entity_id_bytes, &next)?;
+    t.put_graph_row(wtxn, &next.entity_id_bytes, &next)?;
     Ok(())
 }
