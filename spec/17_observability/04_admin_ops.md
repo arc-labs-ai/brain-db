@@ -289,14 +289,14 @@ out the current sleep.
 interval is longer than an incident — the snapshot worker's hour, the daily
 sweepers — `run-now` is the remedy, not a config change.
 
-#### The C0 guard — four workers that cannot be paused
+#### The C0 guard — three workers that cannot be paused
 
 ```bash
 $ curl -s -X POST http://127.0.0.1:9092/v1/workers/extractor/stop
 worker `extractor` is C0 always-on and cannot be paused, resumed, or run on demand
 ```
 
-`extractor`, `forget_cascade`, `schema_migration` and `statement_embed` are
+`extractor`, `forget_cascade` and `schema_migration` are
 refused with `403` for every one of the three actions
 (`crates/brain-server/src/admin/handlers/worker/mod.rs:31-36`). They are the
 write/read-coherence set: extraction populates the typed graph that
@@ -307,7 +307,10 @@ Every other registered worker is controllable, and the controllable set is
 derived from the scheduler's **live registration snapshot** rather than a
 hand-maintained list — so a newly added maintenance worker is controllable the
 day it lands, and no C0 worker becomes pausable by being left off a list. An
-unregistered name is a `400`, distinct from the C0 `403`.
+unregistered name, including `consolidation` and `statement_embed`, returns
+HTTP 400 with an `application/problem+json` response whose detail is
+`` unknown worker `<name>` `` (see
+`crates/brain-server/src/admin/handlers/worker/control.rs:52-70`).
 
 ## 7. Configuration operations
 
@@ -552,18 +555,27 @@ curl -s http://127.0.0.1:9092/v1/schema/review
 curl -s -X POST 'http://127.0.0.1:9092/v1/rebuild?index=tantivy_memory&shard=3'
 ```
 
-Both parameters are query parameters. `index` is required — omitting it answers
-`400` — and takes one of exactly seven values
-(`crates/brain-server/src/admin/handlers/rebuild.rs:89-95`):
+Both parameters are query parameters. Missing or empty `index` returns HTTP
+400 with detail `missing required ?index= parameter`. The canonical targets
+and accepted aliases are listed below
+(`crates/brain-server/src/admin/handlers/rebuild.rs:66-116`).
 
-```
-memory_hnsw, entity_hnsw, hype_hnsw, statement_question_hnsw,
-all, tantivy_memory, tantivy_statement
-```
+| Target | Aliases |
+| --- | --- |
+| `memory_hnsw` | `memory`, `ann` |
+| `entity_hnsw` | `entity` |
+| `all` | |
+| `tantivy_memory` | `memory_text`, `lexical_memory` |
+| `tantivy_statement` | `statement_text`, `lexical_statement` |
 
-An unrecognised name answers `400` with that list, so a typo is caught; a
-missing `shard=` is not, and rebuilds shard 0. The response reports what was
-done: `{"index":"tantivy_memory","entries":N,"elapsed_ms":M,"shard":3}`.
+`all` rebuilds the memory and entity HNSW indexes. Either Tantivy target
+rebuilds both lexical indexes (`crates/brain-server/src/shard/mod.rs:3208-3245`).
+
+Unknown targets return HTTP 400 with an `application/problem+json` response
+whose detail is `unknown index: expected one of memory_hnsw, entity_hnsw, all, tantivy_memory, tantivy_statement`.
+Omitting `shard` selects shard 0. The HTTP 201 response echoes the requested
+target and reports the shard, entry count and elapsed milliseconds, for example
+`{"index":"tantivy_memory","entries":N,"elapsed_ms":M,"shard":3}`.
 
 ## 11. Shard operations
 

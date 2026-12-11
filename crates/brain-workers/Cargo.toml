@@ -49,6 +49,5 @@ smallvec.workspace = true
 tempfile.workspace = true
 uuid.workspace = true
 tokio = { version = "1", features = ["sync", "time", "rt", "rt-multi-thread", "macros"] }
-proptest.workspace = true
 flume.workspace = true
 serde_json.workspace = true

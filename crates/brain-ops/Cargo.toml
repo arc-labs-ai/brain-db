@@ -32,7 +32,6 @@ redb.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true
-arc-swap.workspace = true
 blake3.workspace = true
 # SIMD cosine (f32x8) for the single-space brute-force retrieval lane.
 wide.workspace = true

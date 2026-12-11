@@ -5,8 +5,7 @@ How to size a Brain deployment and plan for growth.
 > **Three constraints shape every number below, and all three are structural.**
 >
 > 1. **There is no eviction.** Nothing in the engine drops a memory under
->    pressure — no `evict` symbol anywhere in `crates/`, the consolidation
->    worker never tombstones, and salience decay clamps at
+>    pressure. Salience decay clamps at
 >    `SALIENCE_FLOOR = 0.05` and erases nothing. Removal is always an explicit
 >    `forget` → tombstone → slot retirement after the grace window, and
 >    **retired slot ids are not recycled**. A capacity model must therefore be
@@ -204,7 +203,7 @@ Validate by comparing the actual rate against the forecast.
 Don't run at 100% capacity. Headroom is needed for:
 
 - Spikes (handles unexpected load).
-- Background work (rebuilds, consolidation).
+- Background work such as rebuilds.
 - Maintenance.
 
 Recommended headroom:
@@ -343,8 +342,7 @@ Illustrative, for a 16-shard deployment:
   not exist** — with block-level or filesystem replication of the whole
   `data/` directory and a standby process pointed at it. Roughly double.
 
-Plus operational cost (engineering time), and the LLM spend that extraction and
-HyPE bill to each tenant's own registered credential —
+Plus operational cost (engineering time), and the LLM spend that extraction bills to each tenant's own registered credential —
 `brain_extractor_llm_micro_usd_spent_total` is the only cost figure Brain emits
 directly.
 

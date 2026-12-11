@@ -172,7 +172,7 @@ The three label vocabularies on this family are fixed sets
 |---|---|---|
 | `tier` | `tier_runs_total` | `pattern`, `classifier`, `llm` |
 | `status` | `tier_runs_total` | `ran`, `skipped`, `failed` |
-| `item_kind` | `items_written_total` | `entity`, `statement`, `relation`, `mention`, `hype` |
+| `item_kind` | `items_written_total` | `entity`, `statement`, `relation`, `mention` |
 | `tier` | `resolver_outcome_total` | `exact`, `alias`, `fuzzy`, `embedding`, `disambiguated`, `create` |
 
 Note that `tier` means two different things across the two families it appears
@@ -204,12 +204,6 @@ brain_causal_edge_skipped_total{shard=, reason=}
 brain_causal_edge_predicate_whitelist_resolved{shard=}   # causal predicates resolved against the active schema
 brain_causal_edge_cycle_duration_seconds{shard=}
 brain_causal_edge_drops_total{shard=}
-
-brain_statement_embed_cycles_total{shard=}
-brain_statement_embed_rows_embedded_total{shard=}        # statements inserted into the statement HNSW
-brain_statement_embed_rows_skipped_total{shard=}         # dropped without embedding (tombstoned, superseded)
-brain_statement_embed_errors_total{shard=}               # embedder batch failures
-brain_statement_embed_batch_duration_seconds{shard=}
 ```
 
 Each derivation worker exposes the same four shapes — written, skipped, cycle
@@ -336,14 +330,14 @@ brain_worker_pending_work{shard=, worker=}      # last-observed estimate of outs
 
 The `worker` label is the worker's registry name, a fixed snake_case set
 declared by `WorkerKind::name` in `crates/brain-workers/src/config.rs`
-— `decay`, `access_boost`, `consolidation`, `hnsw_maintenance`,
+— `decay`, `access_boost`, `hnsw_maintenance`,
 `idempotency_cleanup`, `slot_reclamation`, `wal_retention`, `edge_scrub`,
 `counter_reconcile`, `embedder_cache_evict`, `snapshot`, `backfill`,
 `forget_cascade`, `schema_migration`, `supersession_sweeper`,
 `statement_reclaim`, `frame_reclaim`, `predicate_gc`, `audit_log_sweeper`,
 `llm_cache_sweeper`, `stale_extraction_detector`, `entity_gc`,
 `entity_collect`, `auto_edge`, `extractor`, `temporal_edge`, `causal_edge`,
-`statement_embed`, `confidence_sweep`, `ambiguity_resolver`,
+`confidence_sweep`, `ambiguity_resolver`,
 `space_graph_warm`, `residency`. The name is the full word: `hnsw_maintenance`, not an
 abbreviation of it.
 

@@ -75,7 +75,7 @@ Specified in this section and **not built**:
 | `ADMIN_CONTEXT_RENAME` | Nothing renames a session or a space, on either plane |
 | `ADMIN_AGENT_QUOTA_SET` | No quota surface on the admin plane |
 | `ADMIN_FLUSH_CACHES` | No route; caches are dropped by restarting |
-| `ADMIN_PROMOTE_TO_CONSOLIDATED` | No route; consolidation is the worker's business only |
+| `ADMIN_PROMOTE_TO_CONSOLIDATED` | No route or opcode |
 | `ADMIN_HEALTH_CHECK`'s detailed report | `/healthz` and `/readyz` answer yes/no; the per-check report below does not exist |
 | Per-space statistics and space routes | The admin plane registers no `/v1/spaces` route; `GET` and `DELETE` answer 404. Spaces are managed on the data plane (§9) |
 | Moving memories, reclassifying memories, and listing tombstones | No operator routes. The closest live paths are `POST /v1/extract/backfill` for re-extraction, and `MEMORY_LIST`, whose `include_tombstoned` flag is honoured at the row level while the timeline index holds no tombstoned rows to surface |
@@ -172,6 +172,13 @@ reaches the same machinery. `/v1/rebuild-ann` is exactly
 count and the elapsed milliseconds. There is no rebuild id and nothing to
 poll: a caller that returns from this route is a caller whose rebuild has
 finished.
+
+Both routes default to shard 0 when `shard` is omitted. Named rebuilds take
+`memory_hnsw`, `entity_hnsw`, `all`, `tantivy_memory` or `tantivy_statement`.
+Unknown targets, including `hype_hnsw` and `statement_question_hnsw`, return
+HTTP 400 with an `application/problem+json` response whose detail is
+`unknown index: expected one of memory_hnsw, entity_hnsw, all, tantivy_memory, tantivy_statement`
+(`crates/brain-server/src/admin/handlers/rebuild.rs:81-120`).
 
 Use cases:
 - After bulk deletions, when tombstone ratio is high.
@@ -331,10 +338,7 @@ forget.
 
 ## 15. Promotion to Consolidated — not an operation
 
-**Not built.** Nothing on either plane sets `kind: Consolidated` by hand; the
-consolidation worker is the only writer of that kind. An operator who wants a
-memory to stand as a summary of others writes it as an ordinary memory and
-links it.
+To summarize existing memories, write an ordinary memory and link it to them.
 
 ## 16. Auth model
 

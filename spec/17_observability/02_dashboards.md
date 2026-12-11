@@ -162,7 +162,7 @@ Panels, all labelled `(shard, worker)`:
   `brain_extractor_items_written_total`.
 
 The `worker` label values are full snake_case names —
-`hnsw_maintenance`, `statement_embed`, `wal_retention` — and a worker disabled
+`hnsw_maintenance`, `extractor`, `wal_retention` — and a worker disabled
 in a deployment contributes no rows at all, so a panel filtered to it renders
 empty rather than flat-zero.
 

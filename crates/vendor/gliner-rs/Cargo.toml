@@ -97,7 +97,7 @@ version = "1"
 features = ["preserve_order"]
 
 [dependencies.tokenizers]
-version = "0.22"
+version = "0.23"
 features = ["fancy-regex"]
 default-features = false
 

@@ -53,7 +53,6 @@ tempfile.workspace = true
 # Hosts the async WAL writer in integration tests.
 glommio.workspace = true
 # block_on for tiered supersession decider tests (judge is async).
-futures-lite.workspace = true
 
 [[bench]]
 name = "entity_resolve"

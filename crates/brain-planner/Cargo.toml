@@ -36,7 +36,6 @@ redb = { workspace = true }
 # Content hash for opt-in dedup. The hash is
 # computed in `execute_encode` so the writer hot path stays
 # pure-redb under the metadata lock.
-blake3 = { workspace = true }
 # HRR (Vector Symbolic Architecture) bind/unbind are circular
 # convolutions. The `vsa` module routes them through rustfft's
 # split-radix planner so bind on D=512 stays well under 100 µs.

@@ -57,7 +57,6 @@ base64 = { workspace = true, optional = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util", "net", "time", "sync"] }
 tokio-stream = { workspace = true }
-anyhow = { workspace = true }
 http-body-util = { workspace = true }
 # WebSocket tests: client driven via `futures` traits.
 tokio-tungstenite = { workspace = true }

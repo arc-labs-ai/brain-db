@@ -191,8 +191,7 @@ stage. Use receipt `total_us` for whole-request latency evidence.
   summary: "Brain background workers have stalled"
 ```
 
-No worker cycle completed anywhere — decay, consolidation, extraction and
-statement-embed may all be wedged behind one scheduler.
+No worker cycle completed anywhere. The scheduler may be stalled.
 
 The aggregate form is deliberate: `brain_worker_last_run_unixtime` is emitted
 per `(shard, worker)` across the full worker set
@@ -201,7 +200,7 @@ pages once per worker per shard the first time any infrequent worker's interval
 exceeds the window. Narrow to a named worker when one matters on its own:
 
 ```yaml
-  expr: time() - brain_worker_last_run_unixtime{worker="statement_embed"} > 7200
+  expr: time() - brain_worker_last_run_unixtime{worker="decay"} > 7200
 ```
 
 ### high_memory_pressure
