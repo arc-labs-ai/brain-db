@@ -27,6 +27,7 @@
 //! shape readable with empty properties. Shape reads, listings and
 //! traversal leave properties sealed.
 
+use crate::space_stats::GraphRowTable;
 use brain_core::{canonical_pair, Relation};
 use brain_core::{
     Cardinality, EdgeKindRef, EntityId, EntityTypeId, MemoryId, NodeRef, RelationId, RelationTypeId,
@@ -866,7 +867,7 @@ fn supersede_relation(
 
     {
         let mut t = wtxn.open_table(RELATION_METADATA_TABLE)?;
-        t.insert(&old_id.to_bytes(), &old)?;
+        t.put_graph_row(wtxn, &old_id.to_bytes(), &old)?;
     }
 
     insert_new_relation(
@@ -900,7 +901,7 @@ pub fn relation_tombstone(
     row.is_current = 0;
     {
         let mut t = wtxn.open_table(RELATION_METADATA_TABLE)?;
-        t.insert(&id.to_bytes(), &row)?;
+        t.put_graph_row(wtxn, &id.to_bytes(), &row)?;
     }
     Ok(())
 }
@@ -1307,7 +1308,7 @@ fn insert_new_relation(
     m.session_id = session.raw();
     {
         let mut t = wtxn.open_table(RELATION_METADATA_TABLE)?;
-        t.insert(&r.id.to_bytes(), &m)?;
+        t.put_graph_row(wtxn, &r.id.to_bytes(), &m)?;
     }
 
     // Erasure enumeration — present only when the write named a subject.

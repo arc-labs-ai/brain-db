@@ -175,6 +175,7 @@
 //! outside every key in the tree, and the receipt
 //! ([`crate::erasure_receipt`]) is where that limit travels.
 
+use crate::space_stats::GraphRowTable;
 use std::num::NonZeroUsize;
 
 use brain_crypto::{LogSigner, WriteOnceReplica};
@@ -640,7 +641,7 @@ fn unname_surviving_relation(
     let properties = row.sealed_properties.take().is_some();
     row.asserted_by_bytes = None;
     let mut t = wtxn.open_table(RELATION_METADATA_TABLE)?;
-    t.insert(&relation.to_bytes(), &row)?;
+    t.put_graph_row(wtxn, &relation.to_bytes(), &row)?;
     Ok((true, properties))
 }
 
@@ -775,7 +776,7 @@ fn unname_subject_statements(
     let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
     for (id, mut row) in doomed {
         row.asserted_by_bytes = None;
-        t.insert(&id, &row)?;
+        t.put_graph_row(wtxn, &id, &row)?;
         unnamed += 1;
     }
     Ok(Bounded {

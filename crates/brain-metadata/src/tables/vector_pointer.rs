@@ -15,9 +15,12 @@
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 
+use crate::space_stats::{record_resident_cardinality, ResidentCardinality};
 use brain_core::MemoryId;
 use brain_storage::frames::FRAME_MAX_ROWS;
-use redb::{ReadOnlyTable, ReadTransaction, ReadableTable, WriteTransaction};
+use redb::{
+    ReadOnlyTable, ReadTransaction, ReadableTable, ReadableTableMetadata, WriteTransaction,
+};
 
 use super::memory::{MemoryMetadata, MEMORIES_TABLE};
 use super::scope::RowScope;
@@ -269,6 +272,13 @@ pub fn memory_vector_pointer_put(
             .into());
         }
         pointers.insert(id, pointer.to_bytes())?;
+        if old.is_none() {
+            record_resident_cardinality(
+                wtxn,
+                scope,
+                ResidentCardinality::MemoryVectors(pointers.len()?),
+            )?;
+        }
         old
     };
     mark_reclaim_endpoints(wtxn, scope, old.into_iter().chain(std::iter::once(pointer)))
@@ -314,6 +324,11 @@ pub fn memory_vector_pointer_remove(
         let mut placements = wtxn.open_table(MEMORY_VECTOR_PLACEMENTS_TABLE)?;
         remove_placement(&mut placements, pointer_key(scope, id, old))?;
         pointers.remove(id)?;
+        record_resident_cardinality(
+            wtxn,
+            scope,
+            ResidentCardinality::MemoryVectors(pointers.len()?),
+        )?;
         (scope, old)
     };
     mark_reclaim_endpoints(wtxn, scope, std::iter::once(old))

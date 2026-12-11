@@ -41,6 +41,7 @@
 //! Callers MUST call `wtxn.commit()` after `merge_entity` /
 //! `unmerge_entity` returns `Ok(_)`.
 
+use crate::space_stats::GraphRowTable;
 use std::collections::BTreeMap;
 
 use brain_core::{
@@ -371,8 +372,8 @@ pub fn merge_entity(
     // 7. Write both rows back.
     {
         let mut t = wtxn.open_table(ENTITIES_TABLE)?;
-        t.insert(&survivor_next.entity_id_bytes, &survivor_next)?;
-        t.insert(&merged_next.entity_id_bytes, &merged_next)?;
+        t.put_graph_row(wtxn, &survivor_next.entity_id_bytes, &survivor_next)?;
+        t.put_graph_row(wtxn, &merged_next.entity_id_bytes, &merged_next)?;
     }
     {
         let mut t = wtxn.open_table(ENTITY_MERGED_FROM_TABLE)?;
@@ -484,8 +485,8 @@ pub fn unmerge_entity(
     // 6. Write both rows back.
     {
         let mut t = wtxn.open_table(ENTITIES_TABLE)?;
-        t.insert(&survivor_next.entity_id_bytes, &survivor_next)?;
-        t.insert(&merged_next.entity_id_bytes, &merged_next)?;
+        t.put_graph_row(wtxn, &survivor_next.entity_id_bytes, &survivor_next)?;
+        t.put_graph_row(wtxn, &merged_next.entity_id_bytes, &merged_next)?;
     }
     {
         let mut t = wtxn.open_table(ENTITY_MERGED_FROM_TABLE)?;
@@ -712,7 +713,7 @@ fn reroute_statements(
             m.version = new_version;
         }
 
-        st.insert(&m.statement_id_bytes, &m)?;
+        st.put_graph_row(wtxn, &m.statement_id_bytes, &m)?;
         records.push(StatementReroute {
             statement_id_bytes: m.statement_id_bytes,
             subject_changed: u8::from(subj),
@@ -925,7 +926,7 @@ fn reverse_statement_reroutes(
             m.version = r.old_version;
         }
 
-        st.insert(&m.statement_id_bytes, &m)?;
+        st.put_graph_row(wtxn, &m.statement_id_bytes, &m)?;
     }
     Ok(())
 }
@@ -1035,7 +1036,7 @@ fn reroute_relations(
         let mut nm = m.clone();
         nm.from_bytes = new_from;
         nm.to_bytes = new_to;
-        sidecar.insert(&rel_id.to_bytes(), &nm)?;
+        sidecar.put_graph_row(wtxn, &rel_id.to_bytes(), &nm)?;
 
         // A reroute can collide with an existing current relation of the
         // same (from, type, to). Edge rows never clash (the disambiguator
@@ -1102,7 +1103,7 @@ fn reverse_relation_reroutes(
         let mut nm = m.clone();
         nm.from_bytes = r.old_from_bytes;
         nm.to_bytes = r.old_to_bytes;
-        sidecar.insert(&r.relation_id_bytes, &nm)?;
+        sidecar.put_graph_row(wtxn, &r.relation_id_bytes, &nm)?;
     }
     Ok(())
 }

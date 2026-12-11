@@ -5,6 +5,7 @@
 //! An open dispute in a single-valued cell takes precedence over the ladder.
 //! The cell read for a write is narrowed to the incoming claim's kind.
 
+use crate::space_stats::GraphRowTable;
 use brain_core::{
     Cardinality, Claim, ContestScope, Currency, EntityId, EvidenceEntry, NoHierarchy, Outcome,
     Predicate, PredicateFacts, Refinement, Rung, Side, Statement, StatementId, StatementKind,
@@ -489,7 +490,7 @@ pub fn retire(
         (m.subject_entity_bytes, m.kind, m.predicate_id, m.confidence);
     {
         let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
-        t.insert(&m.statement_id_bytes, &m)?;
+        t.put_graph_row(wtxn, &m.statement_id_bytes, &m)?;
     }
     if was_current {
         flip_by_subject_to_noncurrent(
@@ -615,7 +616,7 @@ pub fn store_confidence(
     m.confidence = confidence;
     {
         let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
-        t.insert(&m.statement_id_bytes, &*m)?;
+        t.put_graph_row(wtxn, &m.statement_id_bytes, &*m)?;
     }
     if m.is_current() && (old_confidence - m.confidence).abs() > f32::EPSILON {
         super::crud::rekey_predicate_index(

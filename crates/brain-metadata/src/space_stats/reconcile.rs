@@ -8,17 +8,25 @@ use std::sync::Arc;
 
 use brain_core::{CacheGrant, NamespaceId};
 use brain_storage::recovery::MetadataSinkError;
-use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
+use redb::{
+    Database, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
+    WriteTransaction,
+};
 
 use super::header::{ControlState, SpaceStatsError, SpaceStatsHeader, StatsBank, StatsBudget};
-use super::image::StatsImage;
+use super::image::{GraphCensus, StatsImage};
 use super::store::{
     apply_candidate_transition, journal_key, load_control, replay_journal, write_control, StatsKey,
     CONTAINER_KEY_BYTES, SPACE_STATS_TABLE,
 };
 use crate::db::MetadataDb;
-use crate::tables::memory::{MEMORIES_BY_SCOPE_TABLE, MEMORIES_TABLE};
-use crate::tables::scope::RowScope;
+use crate::tables::{
+    entity::ENTITIES_TABLE,
+    memory::{MEMORIES_BY_SCOPE_TABLE, MEMORIES_TABLE},
+    relation::RELATION_METADATA_TABLE,
+    scope::RowScope,
+    statement::STATEMENTS_TABLE,
+};
 use crate::PublishedSpaceRecords;
 
 const BATCH_ROWS: usize = 128;
@@ -348,6 +356,29 @@ impl StatsRebuildWriter {
             next..end,
         )?;
         if end == frontier {
+            use super::ResidentCardinality;
+            use crate::tables::{
+                session::SESSIONS_TABLE, vector_pointer::MEMORY_VECTOR_POINTERS_TABLE,
+            };
+
+            let mut header = header;
+            header.set_cardinality(ResidentCardinality::Sessions(
+                write
+                    .open_table(SESSIONS_TABLE)
+                    .map_err(SpaceStatsError::from)?
+                    .len()
+                    .map_err(SpaceStatsError::from)?,
+            ));
+            header.set_cardinality(ResidentCardinality::MemoryVectors(
+                write
+                    .open_table(MEMORY_VECTOR_POINTERS_TABLE)
+                    .map_err(SpaceStatsError::from)?
+                    .len()
+                    .map_err(SpaceStatsError::from)?,
+            ));
+            header.set_cardinality(ResidentCardinality::EntityVectors(
+                crate::space_entity_vectors::stored_entity_vector_count(&write)?,
+            ));
             let header = header.with_control(
                 self.attempt.inactive(),
                 ControlState::Ready {
@@ -435,6 +466,15 @@ impl StatsRebuildScan {
             .map_err(SpaceStatsError::from)?
             .peekable();
         let mut header = SpaceStatsHeader::ready(self.attempt.inactive());
+        self.scan_graph(snapshot, ENTITIES_TABLE, &mut header, |row| {
+            (row.scope(), GraphCensus::entity(&row))
+        })?;
+        self.scan_graph(snapshot, RELATION_METADATA_TABLE, &mut header, |row| {
+            (row.scope(), GraphCensus::relation(&row))
+        })?;
+        self.scan_graph(snapshot, STATEMENTS_TABLE, &mut header, |row| {
+            (row.scope(), GraphCensus::statement(&row))
+        })?;
         loop {
             if self.cancelled.load(Ordering::Relaxed) {
                 return Err(StatsRebuildError::Disconnected);
@@ -469,6 +509,29 @@ impl StatsRebuildScan {
                 return Ok(header);
             }
         }
+    }
+
+    fn scan_graph<V: redb::Value + 'static>(
+        &self,
+        snapshot: &ReadTransaction,
+        definition: redb::TableDefinition<'_, [u8; 16], V>,
+        header: &mut SpaceStatsHeader,
+        project: impl for<'a> Fn(V::SelfType<'a>) -> (RowScope, GraphCensus),
+    ) -> Result<(), StatsRebuildError> {
+        let table = snapshot
+            .open_table(definition)
+            .map_err(SpaceStatsError::from)?;
+        for entry in table.iter().map_err(SpaceStatsError::from)? {
+            if self.cancelled.load(Ordering::Relaxed) {
+                return Err(StatsRebuildError::Disconnected);
+            }
+            let (_, row) = entry.map_err(SpaceStatsError::from)?;
+            let (scope, contribution) = project(row.value());
+            if scope == self.attempt.scope {
+                header.apply_graph_transition(GraphCensus::default(), contribution)?;
+            }
+        }
+        Ok(())
     }
 
     fn stream(&self, scratch: &Database) -> Result<(), StatsRebuildError> {

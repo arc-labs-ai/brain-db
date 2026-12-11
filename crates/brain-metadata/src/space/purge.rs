@@ -43,6 +43,7 @@
 //! process's in-memory index keeps the space's nodes until its next rebuild,
 //! and a read drops a node whose row is gone.
 
+use crate::space_stats::GraphRowTable;
 use std::collections::BTreeSet;
 
 use brain_core::{EntityId, MemoryId, NamespaceId, NodeRef, StatementId};
@@ -680,7 +681,8 @@ fn purge_statements(
         if row.space_id_bytes != space_id {
             continue;
         }
-        wtxn.open_table(STATEMENTS_TABLE)?.remove(id)?;
+        wtxn.open_table(STATEMENTS_TABLE)?
+            .remove_graph_row(wtxn, id)?;
         erased += 1;
     }
     Ok(erased)
@@ -706,7 +708,8 @@ fn purge_relations(
         if !owned {
             continue;
         }
-        wtxn.open_table(RELATION_METADATA_TABLE)?.remove(id)?;
+        wtxn.open_table(RELATION_METADATA_TABLE)?
+            .remove_graph_row(wtxn, id)?;
         erased += 1;
     }
     Ok(erased)
@@ -732,7 +735,8 @@ fn purge_entities(
         if !owned {
             continue;
         }
-        wtxn.open_table(ENTITIES_TABLE)?.remove(id)?;
+        wtxn.open_table(ENTITIES_TABLE)?
+            .remove_graph_row(wtxn, id)?;
         wtxn.open_table(ENTITY_VECTORS_TABLE)?.remove(id)?;
         let entity = EntityId::from_bytes(*id);
         purge_node_edges(wtxn, NodeRef::Entity(entity))?;

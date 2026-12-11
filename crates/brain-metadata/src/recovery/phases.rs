@@ -15,6 +15,7 @@
 //! is not naturally re-runnable, the apply method guards on current
 //! state (see `apply_entity_create`).
 
+use crate::space_stats::GraphRowTable;
 use brain_core::{EntityId, StatementId, TombstoneReason};
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::payload::PhaseBodyRecord;
@@ -1195,7 +1196,7 @@ fn stamp_implicit_predicate(
     if let Some(mut row) = existing {
         if row.set_flag(statement_flags::IMPLICIT_PREDICATE) {
             let mut t = wtxn.open_table(STATEMENTS_TABLE).map_err(transient)?;
-            t.insert(&key, &row).map_err(transient)?;
+            t.put_graph_row(wtxn, &key, &row).map_err(transient)?;
         }
     }
     Ok(())

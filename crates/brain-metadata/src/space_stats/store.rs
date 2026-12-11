@@ -13,7 +13,7 @@ use super::header::{
     StatsBudget, CHECKSUM_LEN, HEADER_LEN, JOURNAL_MAX_BYTES, JOURNAL_MAX_ENTRIES,
 };
 use super::image::{
-    JournalEntry, StatsDelta, StatsDimension, StatsFacet, StatsImage, MAX_PACKED_SLOT,
+    GraphCensus, JournalEntry, StatsDelta, StatsDimension, StatsFacet, StatsImage, MAX_PACKED_SLOT,
 };
 use crate::tables::scope::RowScope;
 
@@ -217,15 +217,83 @@ pub fn record_transition(
         return Ok(work);
     };
     validate_slots(&delta)?;
-    let mut table = wtxn.open_table(SPACE_STATS_TABLE)?;
-    let control = load_control(&table, delta.scope);
-    let result = match control {
-        Ok(Some(header)) => match header.control() {
-            (bank, ControlState::Ready { .. }) => {
-                maintain_index(&mut table, budget, &delta, header, bank, &mut work)
+    record_change(
+        wtxn,
+        delta.scope,
+        |table, header, bank| maintain_index(table, budget, &delta, header, bank, &mut work),
+        |key| JournalEntry::new(before, after)?.encode(key),
+    )?;
+    Ok(work)
+}
+
+/// Account for a graph row replacement in the same transaction as the row.
+/// A missing or excluded row contributes the default census.
+pub fn record_graph_transition(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    before: GraphCensus,
+    after: GraphCensus,
+) -> Result<(), SpaceStatsError> {
+    if before == after {
+        return Ok(());
+    }
+    record_change(
+        wtxn,
+        scope,
+        |table, mut header, _| {
+            header.apply_graph_transition(before, after)?;
+            write_control(table, scope, header)
+        },
+        |key| Ok(encode_graph_transition(key, before, after)),
+    )
+}
+
+/// Committed table cardinalities in one resident generation.
+pub enum ResidentCardinality {
+    Sessions(u64),
+    MemoryVectors(u64),
+    EntityVectors(u64),
+}
+
+/// Refresh an exact table count in the transaction that changes its cardinality.
+pub fn record_resident_cardinality(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    cardinality: ResidentCardinality,
+) -> Result<(), redb::StorageError> {
+    let update = || -> Result<(), SpaceStatsError> {
+        let mut table = txn.open_table(SPACE_STATS_TABLE)?;
+        match load_control(&table, scope) {
+            Ok(Some(mut header)) if matches!(header.control().1, ControlState::Ready { .. }) => {
+                header.set_cardinality(cardinality);
+                write_control(&mut table, scope, header)
             }
+            Ok(_) => Ok(()),
+            Err(error) if error.is_corrupt_index() => {
+                write_control(&mut table, scope, SpaceStatsHeader::default())
+            }
+            Err(error) => Err(error),
+        }
+    };
+    update().map_err(super::graph_rows::stats_storage_error)
+}
+
+fn record_change<Encoded: AsRef<[u8]>>(
+    wtxn: &WriteTransaction,
+    scope: RowScope,
+    apply: impl FnOnce(
+        &mut Table<'_, StatsKey, &'static [u8]>,
+        SpaceStatsHeader,
+        StatsBank,
+    ) -> Result<(), SpaceStatsError>,
+    encode: impl FnOnce(&StatsKey) -> Result<Encoded, SpaceStatsError>,
+) -> Result<(), SpaceStatsError> {
+    let mut table = wtxn.open_table(SPACE_STATS_TABLE)?;
+    let result = match load_control(&table, scope) {
+        Ok(Some(header)) => match header.control() {
+            (bank, ControlState::Ready { .. }) => apply(&mut table, header, bank),
             (_, ControlState::Rebuilding { .. }) => {
-                append_journal(&mut table, delta.scope, header, before, after)
+                append_journal(&mut table, scope, header, encode)
             }
             (_, ControlState::Unavailable) => Ok(()),
         },
@@ -236,9 +304,9 @@ pub fn record_transition(
         if !error.is_corrupt_index() {
             return Err(error);
         }
-        write_control(&mut table, delta.scope, SpaceStatsHeader::default())?;
+        write_control(&mut table, scope, SpaceStatsHeader::default())?;
     }
-    Ok(work)
+    Ok(())
 }
 
 fn validate_slots(delta: &StatsDelta) -> Result<(), SpaceStatsError> {
@@ -294,12 +362,11 @@ std::thread_local! {
     static FAIL_CONTROL_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn append_journal(
+fn append_journal<Encoded: AsRef<[u8]>>(
     table: &mut Table<'_, StatsKey, &'static [u8]>,
     scope: RowScope,
     header: SpaceStatsHeader,
-    before: Option<StatsImage>,
-    after: Option<StatsImage>,
+    encode: impl FnOnce(&StatsKey) -> Result<Encoded, SpaceStatsError>,
 ) -> Result<(), SpaceStatsError> {
     let (
         bank,
@@ -316,7 +383,8 @@ fn append_journal(
         return write_control(table, scope, SpaceStatsHeader::default());
     }
     let key = journal_key(scope, attempt, next);
-    let value = JournalEntry::new(before, after)?.encode(&key)?;
+    let encoded = encode(&key)?;
+    let value = encoded.as_ref();
     let bytes = bytes + value.len() as u32;
     if bytes > JOURNAL_MAX_BYTES {
         return write_control(table, scope, SpaceStatsHeader::default());
@@ -330,7 +398,7 @@ fn append_journal(
             bytes,
         },
     )?;
-    table.insert(key, value.as_slice())?;
+    table.insert(key, value)?;
     write_control(table, scope, header)
 }
 
@@ -371,6 +439,24 @@ pub fn apply_candidate_transition(
     )
 }
 
+// Memory journal entries start with an image-presence byte (0 or 1).
+const GRAPH_TRANSITION: u8 = 2;
+const GRAPH_JOURNAL_PAYLOAD: usize = 1 + 2 * 32;
+
+fn encode_graph_transition(
+    key: &StatsKey,
+    before: GraphCensus,
+    after: GraphCensus,
+) -> [u8; GRAPH_JOURNAL_PAYLOAD + CHECKSUM_LEN] {
+    let mut bytes = [0; GRAPH_JOURNAL_PAYLOAD + CHECKSUM_LEN];
+    let (payload, checksum) = bytes.split_at_mut(GRAPH_JOURNAL_PAYLOAD);
+    payload[0] = GRAPH_TRANSITION;
+    payload[1..33].copy_from_slice(&before.encode());
+    payload[33..].copy_from_slice(&after.encode());
+    checksum.copy_from_slice(&row_checksum(key, payload));
+    bytes
+}
+
 pub fn replay_journal(
     table: &mut Table<'_, StatsKey, &'static [u8]>,
     budget: &StatsBudget,
@@ -381,12 +467,28 @@ pub fn replay_journal(
 ) -> Result<SpaceStatsHeader, SpaceStatsError> {
     for seq in entries {
         let key = journal_key(scope, attempt, seq);
-        let (before, after) = {
+        let images = {
             let row = table.get(key)?.ok_or(SpaceStatsError::CorruptJournal)?;
-            JournalEntry::decode(&key, row.value())?.images()
+            let bytes = row.value();
+            if bytes.first() == Some(&GRAPH_TRANSITION) {
+                let payload = checked_payload(&key, bytes)
+                    .filter(|payload| payload.len() == GRAPH_JOURNAL_PAYLOAD)
+                    .ok_or(SpaceStatsError::CorruptJournal)?;
+                header.apply_graph_transition(
+                    GraphCensus::decode(payload[1..33].try_into().unwrap()),
+                    GraphCensus::decode(payload[33..].try_into().unwrap()),
+                )?;
+                continue;
+            }
+            JournalEntry::decode(&key, bytes)?.images()
         };
-        header =
-            apply_candidate_transition(table, budget, header, before.as_ref(), after.as_ref())?;
+        header = apply_candidate_transition(
+            table,
+            budget,
+            header,
+            images.0.as_ref(),
+            images.1.as_ref(),
+        )?;
     }
     Ok(header)
 }
@@ -399,6 +501,11 @@ fn update_index(
     bank: StatsBank,
     work: &mut StatsWork,
 ) -> Result<SpaceStatsHeader, SpaceStatsError> {
+    let mut header = header;
+    header.apply_memory_transition(delta)?;
+    if delta.removed.is_none() && delta.added.is_none() {
+        return Ok(header);
+    }
     let mut store = StatsStore {
         scope: delta.scope,
         bank,
@@ -723,12 +830,14 @@ mod tests {
         let budget = StatsBudget::PER_SPACE;
         let gone = row(5, 1, 9, DAY, false);
         apply(&db, &budget, Some(&gone), None);
-        apply(&db, &budget, Some(&row(5, 1, 9, DAY, true)), Some(&gone));
+        let live = row(5, 1, 9, DAY, true);
+        apply(&db, &budget, None, Some(&live));
+        apply(&db, &budget, Some(&live), Some(&gone));
         assert_eq!(members(&db, scope(), StatsDimension::Tombstoned), 1);
         assert_eq!(members(&db, scope(), StatsDimension::Kind(1)), 0);
         let live = row(6, 1, 9, DAY, true);
         apply(&db, &budget, None, Some(&live));
-        apply(&db, &budget, None, Some(&live));
+        apply(&db, &budget, Some(&live), Some(&live));
         assert_eq!(members(&db, scope(), StatsDimension::Kind(1)), 1);
     }
 

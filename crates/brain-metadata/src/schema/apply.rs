@@ -5,6 +5,7 @@
 //! schema-version row is written. The single code path used both
 //! by the system-schema bootstrap and by every user `SCHEMA_UPLOAD`.
 
+use crate::space_stats::GraphRowTable;
 use std::collections::HashSet;
 
 use brain_core::StatementKind;
@@ -369,7 +370,7 @@ pub fn flag_statements_outside_schema(
     {
         let mut t = wtxn.open_table(STATEMENTS_TABLE)?;
         for (k, row) in updates {
-            t.insert(&k, &row)?;
+            t.put_graph_row(wtxn, &k, &row)?;
             changed += 1;
         }
     }

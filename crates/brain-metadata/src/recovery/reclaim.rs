@@ -1,6 +1,7 @@
 //! Slot reclamation removes a memory's metadata, payloads, indexes, and pointer.
 //! Sealed frame bytes remain until compaction. Erasure relies on key destruction.
 
+use crate::space_stats::GraphRowTable;
 use brain_core::{EdgeKindRef, MemoryId, NodeRef};
 use brain_storage::recovery::MetadataSinkError;
 use brain_storage::wal::payload::ReclaimPayload;
@@ -209,7 +210,9 @@ fn strip_evidence_rows(
                         at_unix_nanos,
                         DEFAULT_CASCADE_CONFIDENCE_THRESHOLD,
                     ));
-                    statements.insert(statement_id, &row).map_err(transient)?;
+                    statements
+                        .put_graph_row(wtxn, statement_id, &row)
+                        .map_err(transient)?;
                 }
             }
             evidence_to_remove.push(*statement_id);

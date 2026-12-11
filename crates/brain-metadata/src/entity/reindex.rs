@@ -42,6 +42,7 @@
 //! the index and the keystore to share one transaction, and they are
 //! different stores.
 
+use crate::space_stats::GraphRowTable;
 use brain_crypto::{NameTagMacKey, ReindexRefused, SealedSecret, TagReindex};
 use redb::{ReadableTable, WriteTransaction};
 
@@ -205,7 +206,7 @@ impl<'a> EntityTagReindex<'a> {
                 let mut next = row.clone();
                 next.name_tag = new_tag;
                 let mut t = wtxn.open_table(ENTITIES_TABLE)?;
-                t.insert(&next.entity_id_bytes, &next)?;
+                t.put_graph_row(wtxn, &next.entity_id_bytes, &next)?;
             }
 
             if resolving {
