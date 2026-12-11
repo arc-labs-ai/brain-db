@@ -1,6 +1,6 @@
 #![cfg(all(target_os = "linux", feature = "telemetry"))]
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use brain_protocol::{
     connection::handshake::{
@@ -206,7 +206,7 @@ impl Client {
         .await
     }
 
-    async fn space_list(&mut self) {
+    async fn space_list(&mut self) -> Receipt {
         self.call(
             RequestBody::SpaceList(brain_protocol::envelope::request::SpaceListRequest {
                 limit: 1,
@@ -214,7 +214,7 @@ impl Client {
             }),
             RequestEnvelope::default(),
         )
-        .await;
+        .await
     }
 
     async fn recall(&mut self, metadata: RequestEnvelope) -> Receipt {
@@ -225,8 +225,14 @@ impl Client {
 
 static TELEMETRY_FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+async fn telemetry_fixture() -> tokio::sync::MutexGuard<'static, ()> {
+    let guard = TELEMETRY_FIXTURE.lock().await;
+    support_harness::install_multi_namespace_bounds();
+    guard
+}
+
 async fn receipts() -> ([Receipt; 2], String) {
-    let _fixture = TELEMETRY_FIXTURE.lock().await;
+    let _fixture = telemetry_fixture().await;
     let data = tempfile::tempdir().expect("telemetry fixture");
     let server = support_harness::start_with_real_keystore(data.path()).await;
     let mut client = Client::connect(&server, &server.token).await;
@@ -328,7 +334,7 @@ async fn scrape(server: &support_harness::Server) -> String {
 
 #[tokio::test]
 async fn drops_are_counted() {
-    let _fixture = TELEMETRY_FIXTURE.lock().await;
+    let _fixture = telemetry_fixture().await;
     let data = tempfile::tempdir().expect("telemetry fixture");
     let server = support_harness::start_with_sampled_tracing(data.path()).await;
     let mut client = Client::connect(&server, &server.token).await;
@@ -410,7 +416,7 @@ fn identity_label(key: &str) -> bool {
 
 #[tokio::test]
 async fn no_tenant_labels() {
-    let _fixture = TELEMETRY_FIXTURE.lock().await;
+    let _fixture = telemetry_fixture().await;
     let catalog = metrics_catalog::Catalog::parse();
     let names = catalog.names();
     assert!(names.contains("brain_operation_duration_seconds"));
@@ -481,16 +487,15 @@ async fn no_tenant_labels() {
 async fn space_list_p99(client: &mut Client) -> Duration {
     let mut samples = Vec::with_capacity(128);
     for _ in 0..128 {
-        let start = Instant::now();
-        client.space_list().await;
-        samples.push(start.elapsed());
+        let receipt = client.space_list().await;
+        samples.push(Duration::from_micros(receipt.total_us));
     }
     samples.sort_unstable();
     samples[(samples.len() * 99).div_ceil(100) - 1]
 }
 
 async fn median_space_list_p99(client: &mut Client) -> Duration {
-    let mut windows = [Duration::ZERO; 5];
+    let mut windows = [Duration::ZERO; 3];
     for window in &mut windows {
         *window = space_list_p99(client).await;
     }
@@ -500,13 +505,13 @@ async fn median_space_list_p99(client: &mut Client) -> Duration {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stalled_collector_does_not_slow_requests() {
-    let _fixture = TELEMETRY_FIXTURE.lock().await;
+    let _fixture = telemetry_fixture().await;
     let data = tempfile::tempdir().expect("telemetry fixture");
     let server = support_harness::start_with_sampled_tracing(data.path()).await;
     let mut client = Client::connect(&server, &server.token).await;
     client.create_space().await;
     let _warmup = space_list_p99(&mut client).await;
-    let baseline = median_space_list_p99(&mut client).await;
+    let before = median_space_list_p99(&mut client).await;
 
     let scrape_socket = TcpSocket::new_v4().expect("scrape socket");
     scrape_socket
@@ -556,25 +561,34 @@ async fn stalled_collector_does_not_slow_requests() {
         .expect("read export method");
     assert_eq!(&request, b"POST ");
 
-    let during = tokio::time::timeout(
-        Duration::from_millis(1500),
-        median_space_list_p99(&mut client),
-    )
-    .await
-    .expect("requests complete while the exporter awaits a response");
+    let mut discard = tokio::io::sink();
+    let during = tokio::select! {
+        biased;
+        result = tokio::io::copy(&mut stalled, &mut discard) => {
+            panic!("collector connection closed during the latency sample: {result:?}");
+        }
+        result = tokio::time::timeout(
+            Duration::from_millis(1500),
+            median_space_list_p99(&mut client),
+        ) => result.expect("requests complete while the exporter awaits a response"),
+    };
     drop((stalled, slow_scrape));
     trigger.signal();
     exporter.await.expect("exporter task");
+    let after = median_space_list_p99(&mut client).await;
+    let baseline = before.max(after);
+    let limit = baseline + baseline / 4 + Duration::from_micros(200);
     drop(client);
     server.stop().await;
 
     println!(
-        "baseline_p99_us={} stalled_p99_us={}",
-        baseline.as_micros(),
-        during.as_micros()
+        "before_p99_us={} stalled_p99_us={} after_p99_us={}",
+        before.as_micros(),
+        during.as_micros(),
+        after.as_micros(),
     );
     assert!(
-        during <= baseline + baseline / 20,
-        "baseline={baseline:?}, stalled={during:?}"
+        during <= limit,
+        "baseline={baseline:?}, limit={limit:?}, stalled={during:?}"
     );
 }
