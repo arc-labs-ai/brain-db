@@ -495,10 +495,6 @@ impl Worker for SpaceLinkWorker {
         self.config.clone()
     }
 
-    fn skip_first_tick(&self) -> bool {
-        true
-    }
-
     fn safety_interval(&self) -> Option<std::time::Duration> {
         Some(std::time::Duration::from_secs(60))
     }

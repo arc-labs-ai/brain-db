@@ -52,7 +52,7 @@ use brain_server::config;
 
 mod support_harness;
 
-use support_harness::{start, start_with_real_keystore};
+use support_harness::{install_multi_namespace_bounds, start_with_real_keystore};
 
 const FLAG_EOS: u8 = 1 << 7;
 
@@ -264,8 +264,14 @@ async fn create_space_as(client: &mut TcpStream, stream_id: u32, namespace: &str
     );
 }
 
+async fn start(n_shards: usize) -> support_harness::Server {
+    install_multi_namespace_bounds();
+    support_harness::start(n_shards).await
+}
+
 /// A server with the real keystore, which is what lets SPACE_CREATE publish.
 async fn start_real() -> (support_harness::Server, tempfile::TempDir) {
+    install_multi_namespace_bounds();
     let data_dir = tempfile::tempdir().unwrap();
     let server = start_with_real_keystore(data_dir.path()).await;
     (server, data_dir)
@@ -597,8 +603,7 @@ async fn act_as_outside_allowlist_is_denied() {
 async fn malformed_act_as_space_refuses_write_and_subscribe() {
     use brain_metadata::api_keys::bits;
 
-    let data_dir = tempfile::tempdir().unwrap();
-    let server = start_with_real_keystore(data_dir.path()).await;
+    let (server, _data_dir) = start_real().await;
     let namespace = "tenant_a";
     let token = server.mint_with_may_act(
         "svc",

@@ -2413,7 +2413,7 @@ async fn native_memory_routes_require_space() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_owner_materialize() {
-    use super::super::{spawn_shard, DispatchError, ShardSpawnConfig};
+    use super::super::{DispatchError, ShardSpawnConfig};
     use brain_ops::DispatchOutcome;
     use brain_protocol::{MaterializeProceduralRequest, RequestBody, ResponseBody};
 
@@ -2434,7 +2434,7 @@ async fn native_owner_materialize() {
         .with_generation_custody(Some(keys))
         .with_fixture_extractor_drain_disabled();
     config.rerank.enabled = false;
-    let (handle, joiner) = spawn_shard(0, config).unwrap();
+    let (handle, joiner) = spawn_two_namespace_shard(config);
     let DispatchOutcome::Single(ResponseBody::Encode(inserted)) = handle
         .dispatch_op(
             RequestBody::Encode(EncodeRequest {
@@ -2634,7 +2634,7 @@ async fn native_owner_materialize() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_owner_session() {
-    use super::super::{spawn_shard, ShardSpawnConfig};
+    use super::super::ShardSpawnConfig;
     use brain_metadata::api_keys::bits::{ENCODE, FORGET, RECALL};
     use brain_ops::DispatchOutcome;
     use brain_protocol::{RequestBody, ResponseBody};
@@ -2660,7 +2660,7 @@ async fn native_owner_session() {
         .with_generation_custody(Some(keys))
         .with_fixture_extractor_drain_disabled();
     config.rerank.enabled = false;
-    let (handle, joiner) = spawn_shard(0, config).unwrap();
+    let (handle, joiner) = spawn_two_namespace_shard(config);
     let dispatch = |request| handle.dispatch_op(request, caller.clone(), tracing::Span::none());
     let dispatch_keyed = |request, key| {
         handle.dispatch_operation(
@@ -2837,7 +2837,7 @@ async fn native_owner_session() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn space_delete_removes_sessions() {
-    use super::super::{spawn_shard, DispatchError, ShardSpawnConfig};
+    use super::super::{DispatchError, ShardSpawnConfig};
     use brain_ops::DispatchOutcome;
     use brain_protocol::{RequestBody, ResponseBody};
 
@@ -2865,7 +2865,7 @@ async fn space_delete_removes_sessions() {
         .with_generation_custody(Some(keys))
         .with_fixture_extractor_drain_disabled();
     config.rerank.enabled = false;
-    let (handle, joiner) = spawn_shard(0, config).unwrap();
+    let (handle, joiner) = spawn_two_namespace_shard(config);
     let dispatch = |request| handle.dispatch_op(request, caller.clone(), tracing::Span::none());
     let created = dispatch(RequestBody::SessionCreate(
         brain_protocol::SessionCreateRequest {
@@ -2915,7 +2915,7 @@ async fn space_delete_removes_sessions() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wal() {
-    use super::super::{spawn_shard, DispatchError, ShardSpawnConfig};
+    use super::super::{DispatchError, ShardSpawnConfig};
     use brain_embed::Dispatcher;
     use brain_ops::DispatchOutcome;
     use brain_protocol::{RequestBody, ResponseBody, StageKind};
@@ -2943,7 +2943,7 @@ async fn native_scoped_encode_dispatch_ack_uses_published_generation_and_real_wa
         .with_generation_custody(Some(keys))
         .with_fixture_extractor_drain_disabled();
     config.rerank.enabled = false;
-    let (handle, joiner) = spawn_shard(0, config).unwrap();
+    let (handle, joiner) = spawn_two_namespace_shard(config);
     let embeds_at_boot = embedder.calls.load(Ordering::Relaxed);
     let mut schema_admin = caller.clone();
     schema_admin.permissions |= brain_metadata::api_keys::bits::SCHEMA_UPLOAD;
