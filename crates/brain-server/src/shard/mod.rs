@@ -648,6 +648,71 @@ impl ShardRuntimeMemory {
     }
 }
 
+#[cfg(all(test, feature = "telemetry"))]
+mod runtime_memory_tests {
+    use super::{BusyTime, ShardRuntimeMemory};
+    use brain_core::{CacheConsumer, MemoryBudget};
+    use brain_telemetry::MemoryFootprint;
+
+    #[test]
+    fn executor_busy_time_excludes_idle_for_foreground_and_worker() {
+        use std::time::{Duration, Instant};
+        use tracing::Instrument as _;
+
+        glommio::LocalExecutorBuilder::default()
+            .make()
+            .expect("create shard executor")
+            .run(async {
+                let executor = glommio::executor();
+                let foreground = executor.current_task_queue();
+                let worker = executor.create_task_queue(
+                    glommio::Shares::Static(1),
+                    glommio::Latency::NotImportant,
+                    "test-worker",
+                );
+                for queue in [foreground, worker] {
+                    let mut total = Duration::ZERO;
+                    BusyTime::sample_queue(&mut total, queue);
+                    let before_idle = total;
+                    glommio::timer::sleep(Duration::from_millis(50)).await;
+                    BusyTime::sample_queue(&mut total, queue);
+                    assert!(total - before_idle < Duration::from_millis(10));
+                    let before_work = total;
+                    glommio::spawn_local_into(
+                        async {
+                            let started = Instant::now();
+                            while started.elapsed() < Duration::from_millis(20) {
+                                std::hint::spin_loop();
+                            }
+                        }
+                        .in_current_span(),
+                        queue,
+                    )
+                    .expect("spawn queue workload")
+                    .await;
+                    glommio::timer::sleep(Duration::from_millis(1)).await;
+                    BusyTime::sample_queue(&mut total, queue);
+                    let work = total - before_work;
+                    assert!(work >= Duration::from_millis(10), "{queue:?}: {work:?}");
+                }
+            });
+    }
+
+    #[test]
+    fn shard_runtime_footprint_tracks_live_reservations() {
+        let consumer = CacheConsumer::NamespaceMetadataPageCaches;
+        let budget = MemoryBudget::from_sensed(Some(4096));
+        let memory = ShardRuntimeMemory {
+            envelopes: vec![(consumer, budget.clone())],
+        };
+        assert_eq!(memory.memory_bytes(), 0);
+        let grant = budget.reserve(consumer, 1024).expect("within budget");
+        assert_eq!(memory.memory_bytes(), 1024);
+        drop(grant);
+        assert_eq!(memory.memory_bytes(), 0);
+    }
+}
+
 #[derive(Clone)]
 pub struct PublicationCache {
     budget: brain_core::MemoryBudget,

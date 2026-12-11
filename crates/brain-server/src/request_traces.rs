@@ -97,16 +97,7 @@ async fn export_shard(
             continue;
         }
         let spans: Vec<_> = buffer.drain(..).flat_map(wire_spans).collect();
-        let batch = json!({
-            "resourceSpans": [{
-                "resource": {"attributes": [
-                    {"key": "service.name", "value": {"stringValue": BRAIN_SERVICE_NAME}},
-                    {"key": "service.version", "value": {"stringValue": BRAIN_SERVICE_VERSION}},
-                    {"key": "vcs.revision", "value": {"stringValue": BRAIN_SERVICE_REVISION}},
-                ]},
-                "scopeSpans": [{"scope": {"name": "brain.request"}, "spans": spans}],
-            }],
-        });
+        let batch = wire_batch(&spans);
         let result = client
             .post(endpoint)
             .json(&batch)
@@ -120,6 +111,19 @@ async fn export_shard(
             tracing::warn!(%error, dropped = spans.len(), "request trace export failed");
         }
     }
+}
+
+fn wire_batch(spans: &[Value]) -> Value {
+    json!({
+        "resourceSpans": [{
+            "resource": {"attributes": [
+                {"key": "service.name", "value": {"stringValue": BRAIN_SERVICE_NAME}},
+                {"key": "service.version", "value": {"stringValue": BRAIN_SERVICE_VERSION}},
+                {"key": "vcs.revision", "value": {"stringValue": BRAIN_SERVICE_REVISION}},
+            ]},
+            "scopeSpans": [{"scope": {"name": "brain.request"}, "spans": spans}],
+        }],
+    })
 }
 
 fn wire_spans(record: SpanRecord) -> Vec<Value> {
@@ -176,4 +180,23 @@ fn hex(bytes: &[u8]) -> String {
         write!(&mut result, "{byte:02x}").expect("formatting into String is infallible");
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_otlp_batch_carries_service_and_build_identity() {
+        let batch = wire_batch(&[]);
+        let attributes = &batch["resourceSpans"][0]["resource"]["attributes"];
+        assert_eq!(
+            attributes,
+            &json!([
+                {"key": "service.name", "value": {"stringValue": "brain-server"}},
+                {"key": "service.version", "value": {"stringValue": env!("CARGO_PKG_VERSION")}},
+                {"key": "vcs.revision", "value": {"stringValue": env!("BRAIN_BUILD_COMMIT")}},
+            ])
+        );
+    }
 }

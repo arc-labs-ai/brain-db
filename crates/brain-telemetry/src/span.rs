@@ -91,3 +91,43 @@ impl SpanRecord {
         }
     }
 }
+
+#[cfg(all(test, not(feature = "telemetry")))]
+mod tests {
+    use brain_protocol::{receipt::ReceiptOutcome, Opcode};
+
+    use super::*;
+    use crate::{Recorder, SpanRing};
+
+    #[test]
+    fn disabled_telemetry_discards_receipts_and_spans() {
+        let mut recorder = Recorder::with_capacity(1);
+        recorder.set_enabled(true);
+        let mut ring = SpanRing::with_capacity(1);
+        let receipt = brain_protocol::receipt::Receipt::new(
+            Opcode::EncodeReq.as_u16(),
+            ServerRequestId(1),
+            ReceiptOutcome::Ok,
+        );
+        let span = SpanRecord {
+            trace_id: [1; 16],
+            parent_span_id: None,
+            server_request_id: receipt.server_request_id,
+            op: receipt.op,
+            start_unix_ns: 0,
+            stages_us: [None; Stage::COUNT],
+            total_us: 0,
+        };
+        for _ in 0..2 {
+            recorder.fold(&receipt);
+            ring.push(span);
+        }
+
+        assert_eq!(recorder.snapshot().operations().count(), 0);
+        assert_eq!(ring.sampled(), 0);
+        assert_eq!(ring.dropped(), 0);
+        let mut drained = Vec::with_capacity(2);
+        ring.drain_into(&mut drained);
+        assert!(drained.is_empty());
+    }
+}

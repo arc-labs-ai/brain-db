@@ -323,6 +323,37 @@ mod tests {
         Rc::new(OperationReceipts::new(Arc::new(store)))
     }
 
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn pending_receipt_footprint_tracks_owned_boxes() {
+        use brain_telemetry::MemoryFootprint;
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = open_ledger(&dir);
+        let scope = ReceiptScope {
+            namespace: [1; 16],
+            space: [2; 16],
+        };
+        LocalExecutorBuilder::default()
+            .make()
+            .expect("create receipt executor")
+            .run(async move {
+                let id = ServerRequestId(1);
+                let baseline = ledger.memory_bytes();
+                let Admission::New(flight) = ledger.admit(scope, [3; 16], id).await.unwrap() else {
+                    panic!("expected new receipt flight");
+                };
+                assert_eq!(ledger.memory_bytes(), baseline);
+                flight.complete(Receipt::new(1, id, ReceiptOutcome::Ok));
+                assert_eq!(
+                    ledger.memory_bytes() - baseline,
+                    std::mem::size_of::<Receipt>() as u64
+                );
+                ledger.flush().await;
+                assert_eq!(ledger.entries(), 1);
+                assert_eq!(ledger.memory_bytes(), baseline);
+            });
+    }
+
     #[test]
     fn idle_shard_does_not_wake_on_a_timer() {
         let dir = tempfile::tempdir().unwrap();

@@ -348,6 +348,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_request_log_has_matching_trace_and_span_ids() {
+        use brain_protocol::envelope::{ServerRequestId, TraceContext};
+
+        let request = ServerRequestId(42);
+        let context = TraceContext {
+            traceparent: *b"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+            tracestate: None,
+        };
+        let events = capture_json(|| {
+            otel::request_span(
+                request,
+                brain_protocol::Opcode::EncodeReq,
+                Some(&context),
+                true,
+            )
+            .in_scope(|| tracing::info!("native request log"));
+        });
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["trace_id"], "0af7651916cd43dd8448eb211c80319c");
+        assert_eq!(
+            events[0]["span_id"],
+            otel::request_span_id(request).to_string()
+        );
+    }
+
+    #[test]
     fn stable_json_encodes_lists_as_strings_and_optional_numbers_when_present() {
         let events = capture_json(|| {
             let worker_names = ["checkpoint", "compaction"];

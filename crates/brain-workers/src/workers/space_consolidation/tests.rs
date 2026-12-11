@@ -658,3 +658,67 @@ fn load_answering_another_space_is_refused() {
     assert_eq!(report.faults, 1);
     assert!(owner.0.commits.borrow().is_empty());
 }
+
+#[test]
+fn consolidation_faults_back_off_and_log_only_transitions() {
+    use std::sync::{Arc, Mutex};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Level, Metadata, Subscriber};
+
+    struct HealthEvents(Arc<Mutex<Vec<Level>>>);
+
+    impl Subscriber for HealthEvents {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.is_event()
+                && metadata.target() == "brain_workers::space_consolidation"
+                && *metadata.level() <= Level::INFO
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            self.0.lock().unwrap().push(*event.metadata().level());
+        }
+    }
+
+    let owner = FakeOwner::with(&[1, 2], pairs());
+    let fail_next_commit = || {
+        owner
+            .fail_commit
+            .set(Some(SpaceDerivationPortError::Unavailable(
+                "test provider".into(),
+            )));
+    };
+    let retry = RefCell::new(SpaceBackoff::default());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let _subscriber = tracing::subscriber::set_default(HealthEvents(events.clone()));
+    let mut failing = FailingSpaces::default();
+    let mut run_at = |now| {
+        let report = block_on(run_consolidation_pass(&owner, &retry, 64, now, &|| false));
+        for (target, health) in report.health {
+            failing.observe(target, health);
+        }
+        (report.faults, report.backing_off)
+    };
+    let base = u64::from(FAULT_BACKOFF_BASE_MS) * MS;
+
+    fail_next_commit();
+    assert_eq!(run_at(NOW), (1, 0));
+    assert_eq!(run_at(NOW + base - 1), (0, 1));
+    fail_next_commit();
+    assert_eq!(run_at(NOW + base), (1, 0));
+    assert_eq!(run_at(NOW + 3 * base - 1), (0, 1));
+    assert_eq!(*events.lock().unwrap(), [Level::WARN]);
+
+    assert_eq!(run_at(NOW + 3 * base), (0, 0));
+    failing.observe(target(), SpaceHealth::Recovered);
+    assert_eq!(*events.lock().unwrap(), [Level::WARN, Level::INFO]);
+    assert!(owner.pending.borrow().is_empty());
+}
