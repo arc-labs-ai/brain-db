@@ -471,11 +471,19 @@ A `RECALL` is answered in **one** response frame carrying EOS; it does not strea
 
 ```
 {
-  "answer_kind":       <u8 enum: Single | Many | None>,
+  "shape":             <u8 AnswerShapeWire>,
+  "shape_disposition": <u8 ShapeDispositionWire>,
+  "empty_reason":      <u8 EmptyReasonWire, when present>,
+  "emptied_by_state":  <u8 ClaimStateWire, when present>,
+  "cell":              <ResolvedCell map, when present>,
+  "claims":            <array of ClaimView maps>,
+  "claims_next_cursor": <array of u8>,
+  "evidence_complete": <bool>,
   "memories": [
     {
-      "memory_id":        <16-byte string>,
+      "memory_id":        <u128>,
       "text":             <text string; empty unless include_text was set>,
+      "matched_statements": <array of MatchedStatement maps>,
       "similarity_score": <f32>,
       "confidence":       <f32>,
       "salience":         <f32>,
@@ -488,7 +496,8 @@ A `RECALL` is answered in **one** response frame carrying EOS; it does not strea
   ],
   "is_final":          <bool: matches the EOS flag, redundantly>,
   "cumulative_count":  <u32>,
-  "estimated_remaining": <u32, or the key omitted>
+  "estimated_remaining": <u32 or null>,
+  "trace":             <RecallTrace map, when requested>
 }
 ```
 

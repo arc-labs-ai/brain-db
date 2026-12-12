@@ -63,7 +63,12 @@ The opcode is a big-endian `u16` in the frame header (bytes 5–6). The high byt
 | 0x0032 | `GET_CAPABILITIES_REQ` | C → S | Query the shard's enabled features (rerank, extractor tiers, schema namespaces, vector dim) |
 | 0x00B2 | `GET_CAPABILITIES_RESP` | S → C | Capability descriptor |
 
-`GET_CAPABILITIES` is available to every authenticated client — not admin-only. Clients call it after `WELCOME` to avoid issuing requests the shard can't serve (e.g. `request.rerank = true` against a shard with `rerank.enabled = false`). The response carries explicit booleans per capability plus the set of currently-active schema namespaces; there is no "feature flag" fallback — capabilities that are disabled by config or unavailable on this shard are surfaced concretely.
+Every authenticated client can call `GET_CAPABILITIES` after the handshake.
+`capabilities.rerank` reports whether the shard loaded the cross-encoder.
+The shard applies it automatically to RECALL and QUERY when loaded, and
+returns RRF ordering when it is disabled. The snapshot also reports the
+extractor tiers, the caller's active user schema namespace (if any), and
+the embedding vector dimension.
 
 ### 1.4 Transactions
 
@@ -488,10 +493,10 @@ C → S: RECALL_REQ(stream_id=3, EOS)
        payload: cbor({}) + cbor({cue_text: "what about budgets", max_results: 0, ...})
 
 S → C: RECALL_RESP(stream_id=3, EOS)
-       payload: cbor(ResponseEnvelope) + cbor({answer_kind: Many, memories: [r1..r5], is_final: true, ...})
+       payload: cbor(ResponseEnvelope) + cbor({shape: 5, shape_disposition: 0, memories: [r1..r5], is_final: true, ...})
 ```
 
-One request frame, one response frame. The membership band that decides `answer_kind` has to see the whole filtered candidate pool before it can say whether the answer is `Single`, `Many` or `None`, so there is no partial result to emit early. A client that wants incremental frames wants `PLAN` or `REASON`.
+A successful RECALL returns one response frame with EOS. The example shows a Passages response. See [RECALL_RESP](05_frame_layouts.md#39-recall_resp-0xa1) for the answer shapes and evidence fields.
 
 ### 7.3 PING/PONG
 

@@ -144,7 +144,7 @@ There is likewise **no read "mode"**. A nonblank `subject_name` seeds subject st
 Fields:
 
 - `scope` — `Space` is the wire default and reads one exact space generation. `Namespace` is refused. See [`../05_operations/03_read_pipeline.md`](../05_operations/03_read_pipeline.md) §"Recall scope".
-- `max_results` — a **safety cap on returned items**, not a ranking knob. The answer's shape comes from the data and the answer kind, never from a caller-supplied count. `0` means the server default.
+- `max_results` — a **safety cap on returned items**, not a ranking knob. A caller-supplied count does not determine the answer's shape. `0` means the server default.
 - `confidence_threshold` — results with confidence below this are filtered out. Default: 0.0.
 - `session_filter` — restrict to specific sessions. `None` means every session in the caller's space.
 - `age_bound_unix_nanos` — only return memories whose event time is after this.
@@ -796,31 +796,63 @@ Same structure as `ENCODE_RESP`. The server doesn't distinguish: a successful di
 
 ### 39. RECALL_RESP (0xA1)
 
-**One frame per query, carrying EOS.** `RECALL` does not stream: the membership band that sets `answer_kind` has to see the whole filtered candidate pool before it can decide between `Single`, `Many` and `None`, so there is no partial answer to emit early. `is_final` is therefore always `true` on the one frame a client receives.
+A successful RECALL returns one frame with EOS and `is_final = true`.
 
 ```rust
 struct RecallResponseFrame {
-    answer_kind: AnswerKind,                 // the shape of the answer
+    shape: AnswerShapeWire,
+    shape_disposition: ShapeDispositionWire,
+    empty_reason: Option<EmptyReasonWire>,
+    emptied_by_state: Option<ClaimStateWire>,
+    cell: Option<ResolvedCell>,
+    claims: Vec<ClaimView>,
+    claims_next_cursor: Vec<u8>,
+    evidence_complete: bool,
     memories: Vec<MemoryResult>,
-    is_final: bool,                          // matches the EOS flag, redundantly
-    cumulative_count: u32,                   // total results emitted so far
-    estimated_remaining: Option<u32>,         // server's estimate; may be None
-    trace: Option<RecallTrace>,              // populated on the FINAL frame when the request set trace = true
+    is_final: bool,
+    cumulative_count: u32,
+    estimated_remaining: Option<u32>,
+    trace: Option<RecallTrace>,
 }
 
-enum AnswerKind {
-    Single,                                  // one memory is the answer; `memories` has exactly one entry
-    Many,                                    // several memories together are the answer; 2+ entries
-    None,                                    // the substrate has no memory that answers the cue; `memories` is empty
+struct ResolvedCell { subject: [u8; 16], predicate: String } // subject is a CBOR byte string
+
+struct ClaimView {
+    statement_id: [u8; 16],                 // CBOR byte string
+    object_label: String,
+    object_entity_id: Option<[u8; 16]>,     // CBOR byte string or null
+    state: ClaimStateWire,
+    tier: u8,
+    confidence: f32,
+    valid_from_unix_nanos: u64,
+    valid_to_unix_nanos: u64,
+    evidence: Vec<MemoryId>,
 }
 ```
 
-`answer_kind` is **pure cardinality**, decided by the server's router from the stored data. There is deliberately no retrieval-mechanism vocabulary in it — no "episodic", no "grounded" — because how the router found the memories is an internal concern the caller never sees. `None` is a first-class answer: absence is reported explicitly, never as a fabricated guess or an arbitrary low-scoring hit.
+| Field | Wire values and meaning |
+|---|---|
+| `shape` | Singular=0 (one current claim in force), Set=1 (current claims, paged), Contested=2 (all contesting claims), Scalar=3 (over the filter set), Empty=4 (an empty cell resolution), Passages=5 (ranked memories), Unknown=255. |
+| `shape_disposition` | NotDeclared=0, Honoured=1, Displaced=2, Unknown=255. |
+| `empty_reason` | Present for Empty. NoCell=0, NoCurrentClaim=1, NotInForce=2, Unknown=255. |
+| `emptied_by_state` | Present for NoCurrentClaim. Claim states are Current=0, Superseded=1, Contested=2, Stale=3, Unsupported=4, Retracted=5, Voided=6, Unspecified=255. A contested cell resolves as Contested. |
+| `cell` | The resolved subject and predicate, omitted when no cell was declared. |
+| `claims` | One row for Singular, one page for Set, all contesting claims for Contested, and an empty array for other shapes. |
+| `claims_next_cursor` | Keyset cursor for Set, encoded as an array of unsigned bytes. Empty on the last page or when there is no next page. |
+| `evidence_complete` | Whether all cited memories are present in `memories`. For Passages, dropping any candidate makes it false. For Scalar and Empty it is true. A gap in evidence leaves the answer shape intact. |
+| `trace` | Omitted unless requested. |
+
+When omitted, `shape` decodes as Passages, `shape_disposition` as
+NotDeclared, `claims` and `claims_next_cursor` as empty arrays, and
+`evidence_complete` as false. The `estimated_remaining` value may be null.
+For Passages, `memories` are the answer. For claim shapes they carry the
+answer's evidence.
 
 ```rust
 struct MemoryResult {
     memory_id: MemoryId,
     text: String,                            // empty unless include_text = true
+    matched_statements: Vec<MatchedStatement>,
     similarity_score: f32,                   // raw cosine similarity
     confidence: f32,                         // calibrated confidence in [0, 1]
     salience: f32,                           // current salience
@@ -832,7 +864,7 @@ struct MemoryResult {
     edges: Option<Vec<EdgeView>>,            // None unless include_edges = true
     contributing_retrievers: Vec<RetrieverName>,  // which lanes surfaced this item
     fused_score: f32,                        // the post-fusion score it was ranked on
-    rerank_score: Option<f32>,               // None when rerank is disabled (the default)
+    rerank_score: Option<f32>,               // None when rerank is disabled
     salience_initial: f32,
     access_count: u32,
     lsn: u64,
@@ -844,6 +876,12 @@ struct MemoryResult {
     graph: Option<GraphEnrichment>,          // typed-graph enrichment; exact-space RECALL leaves it None (include_graph controls memory-edge expansion)
 }
 
+struct MatchedStatement {
+    text: String,                           // rendered subject, predicate and object
+    subject: String,                        // subject spelling cited by the recalled memory
+    event_at_unix_nanos: Option<u64>,        // absolute statement event time or CBOR null
+}
+
 struct EdgeView { target: MemoryId, kind: EdgeKind, weight: f32 }
 
 struct GraphEnrichment {
@@ -853,6 +891,11 @@ struct GraphEnrichment {
 }
 ```
 
+Every hit carries `matched_statements` immediately after `text` in the
+encoded map. The array is empty when there is no statement evidence. The
+exact-space path projects at most four distinct matched statements per memory
+and can return fewer when its text allowance runs out.
+
 Results never carry raw vectors: there is no `include_vectors` flag, no `vector_offset` / `vector_dim`, and no raw section on a `RECALL_RESP` frame.
 
 #### 39.1 `RecallTrace`
@@ -861,20 +904,62 @@ Returned on the final frame when the request set `trace = true`. It is the read-
 
 ```rust
 struct RecallTrace {
-    retrievers: Vec<RecallTraceRetriever>, // Semantic, Lexical, or Graph lanes; Graph appears only with include_graph
+    retrievers: Vec<RecallTraceRetriever>,
+    space_reads: Vec<RecallTraceSpaceRead>,
     filter_chain: RecallTraceFilterChain,
     rerank: Option<RecallTraceRerank>,
     total_latency_ms: f64,
     fusion: Option<RecallTraceFusion>,
+    assembly: RecallTraceAssembly,
+    resolution: RecallTraceResolution,
+    embed: RecallTraceEmbed,
 }
 
 struct RecallTraceRetriever {
-    name: RetrieverName,                     // Semantic, Lexical, or Graph; Graph appears only when include_graph is set
+    name: RetrieverName, is set
     status: RecallTraceRetrieverStatus,      // Success | Skipped | Timeout | Failure
     status_detail: String,                   // why it was skipped or how it failed
     latency_ms: f64,
     candidate_count: u32,
     candidates: Vec<RecallTraceCandidate>,   // { item_id, kind, text, score }; at most 64 per lane, text cut to 256 bytes
+}
+
+struct RecallTraceSpaceRead {
+    space: [u8; 16],
+    tip: Option<RecallTraceSpaceTip>,
+    coverage: RecallTraceCoverage,
+    strategy: RecallTraceReadStrategy,
+    frames_opened: Option<u64>,
+    rows_scored: Option<u64>,
+    rows_dropped_dead: Option<u64>,
+    hits: u64,
+    latency_micros: u64,
+}
+struct RecallTraceSpaceTip { frames: u64, rows: u64 }
+
+struct RecallTraceAssembly {
+    graph_only_demoted: Vec<MemoryId>,
+    statement_sourced: Vec<RecallTraceStatementSource>,
+    projector_dropped: Vec<RecallTraceProjectorDrop>,
+    order_into_resolution: Vec<MemoryId>,
+}
+struct RecallTraceStatementSource {
+    memory_id: MemoryId,
+    statement_id: [u8; 16],                 // CBOR byte string
+    fused_rank: u32,                        // zero-based statement position inherited by the memory
+    fused_score: f32,
+}
+struct RecallTraceProjectorDrop { item: RecallTraceDroppedId, cause: RecallTraceProjectorDropCause }
+struct RecallTraceDroppedId { kind: RankedItemKindWire, id: u128 }
+struct RecallTraceResolution { outcome: RecallTraceResolutionOutcome, gaps: Vec<RecallTraceGap> }
+struct RecallTraceGap { item: RecallTraceDroppedId, reason: Option<RecallTraceDropReason> }
+
+struct RecallTraceEmbed {
+    cue_latency_ms: f64,
+    query_latency_ms: f64,
+    query_reused_cue: bool,
+    query_hedge_fired: bool,
+    query_hedge_won: bool,
 }
 
 struct RecallTraceFilterChain {
@@ -893,6 +978,28 @@ struct RecallTraceFilterChain {
 struct RecallTraceFusion { items: Vec<RecallTraceFusionItem> }  // { memory_id, rrf_score, lane_scores }
 struct RecallTraceRerank { applied: bool, candidates: u32, latency_ms: f64, before_order: Vec<MemoryId>, after_order: Vec<MemoryId> }
 ```
+
+Retriever names are Semantic=0, Lexical=1, Graph=2, Statement=3, and
+Unknown=255. The same enum is used in hit contributions and fusion lane
+scores. Graph appears only when `include_graph` is set. Candidate kinds and
+ranked item kinds are Memory=0, Statement=1, Entity=2, Relation=3, and
+Unknown=255. Candidate text is empty for non-memory kinds.
+
+`space_reads` reports semantic read work in first-read order and defaults
+to an empty array when omitted. `assembly.statement_sourced` records the
+statement hit whose fused position the projected memory inherited.
+`resolution.gaps` records evidence the caller did not receive. Each embed
+hedge flag is omitted when false and defaults to false on decode.
+`query_hedge_won` requires `query_hedge_fired`.
+
+| Trace enum | Wire values |
+|---|---|
+| Retriever status | Success=0, Skipped=1, Timeout=2, Failure=3, Unknown=255. |
+| Space-read coverage | Empty=0, Covered=1, Behind=2, Diverged=3, Unknown=255. |
+| Space-read strategy | Rescore=0, CodesThenRescore=1, ResidentHnsw=2, SharedHnsw=3, Mixed=4, Unknown=255. |
+| Projector drop cause | NotMemoryBacked=0, StatementHasNoEvidenceMemory=1, DuplicateMemory=2, MemoryRowMissing=3, MemoryTombstoned=4, OutOfCallerScope=5, Unknown=255. |
+| Resolution outcome | NotDeclared=0, Honoured=1, DisplacedContested=2, DisplacedEmptyNoCell=3, DisplacedEmptyNoCurrentClaim=4, DisplacedEmptyNotInForce=5, DisplacedOneCurrentClaim=6, DisplacedMultiValued=7, Unknown=255. |
+| Evidence gap reason | Filter=0, Exclude=1, Budget=2, Diversity=3, LaneDeclined=4, Unknown=255. |
 
 The filter chain reports both survivor counts **and** the ids dropped at each stage, so "why is this memory not in my results?" is answerable from one response instead of a bisect.
 
@@ -1307,7 +1414,7 @@ struct GetCapabilitiesResponse {
 }
 
 struct Capabilities {
-    rerank: bool,                            // false by default — rerank ships disabled
+    rerank: bool,                            // true when the shard loaded the cross-encoder
     llm_extractor: bool,
     classifier_extractor: bool,
     pattern_extractor: bool,
