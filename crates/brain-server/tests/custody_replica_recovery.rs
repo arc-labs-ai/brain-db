@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 #[cfg(feature = "wal-crash-test-hooks")]
 use tracing::Instrument;
@@ -14,6 +14,7 @@ use brain_core::{SpaceId, SubjectId};
 use brain_crypto::{FileReplica, KeyId, SignedRecord, WriteOnceReplica};
 use brain_metadata::api_keys::bits;
 use brain_metadata::erasure_receipt::{ReceiptLog, ERASURE_RECEIPTS_FILE};
+use brain_planner::executor::context::{NamespaceKeyError, NamespaceKeySources, NamespaceKeys};
 use brain_protocol::connection::handshake::{
     AuthCredentials, AuthMethod, AuthPayload, HelloCapabilities, HelloPayload,
 };
@@ -23,13 +24,16 @@ use brain_protocol::{
     EncodeRequest, ErrorCategoryWire, ErrorCodeWire, Frame, Opcode, RecallRequest, WaitMode,
 };
 use brain_server::config::{self, KeystoreConfig};
-use brain_server::shard::keys::{self, CustodyReplica};
+use brain_server::shard::keys::{self, CustodyReplica, KeystoreKeySources};
 use brain_server::shard::quarantine::HeldRecords;
+use brain_server::shard::{ShardHandle, WorkerAction};
 use brain_storage::wal::{Wal, WalReader};
 use brain_storage::{load_catalog, NamespacePaths, NamespaceUuid, ShardPaths};
+use brain_workers::WorkerKind;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 
 mod support_derived;
 mod support_harness;
@@ -100,18 +104,18 @@ impl Native {
         );
     }
 
-    async fn call_under_pressure(&mut self, request: fn() -> RequestBody) -> ResponseBody {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    async fn call_under_pressure(&mut self, request: impl Fn() -> RequestBody) -> ResponseBody {
+        tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let reply = self.call(request()).await;
                 if !matches!(&reply, ResponseBody::Error(error) if error.code == ErrorCodeWire::Overloaded as u16) {
                     return reply;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
-        .expect("namespace-store admission stayed saturated during eviction setup")
+        .expect("namespace-store admission stayed saturated under pressure")
     }
 }
 
@@ -167,17 +171,33 @@ fn recall_text(text: &str, trace: bool) -> RequestBody {
 }
 
 async fn assert_write_and_recall(client: &mut Native) {
-    assert_write_and_recall_text(client, TEXT).await;
+    assert_write_and_recall_text(client, TEXT, false).await;
 }
 
-async fn assert_write_and_recall_text(client: &mut Native, text: &str) {
-    let reply = client.call(encode_text(text)).await;
-    let ResponseBody::Encode(encoded) = reply else {
-        panic!("ENCODE failed after re-anchor: {reply:?}");
+async fn assert_write_and_recall_text(client: &mut Native, text: &str, under_pressure: bool) {
+    let reply = if under_pressure {
+        client.call_under_pressure(|| encode_text(text)).await
+    } else {
+        client.call(encode_text(text)).await
     };
-    let reply = client.call(recall_text(text, false)).await;
+    let ResponseBody::Encode(encoded) = reply else {
+        panic!(
+            "ENCODE failed after re-anchor: {reply:?}; {:?}",
+            operation_failures(&reply)
+        );
+    };
+    let reply = if under_pressure {
+        client
+            .call_under_pressure(|| recall_text(text, false))
+            .await
+    } else {
+        client.call(recall_text(text, false)).await
+    };
     let ResponseBody::Recall(recalled) = reply else {
-        panic!("RECALL failed after re-anchor: {reply:?}");
+        panic!(
+            "RECALL failed after re-anchor: {reply:?}; {:?}",
+            operation_failures(&reply)
+        );
     };
     assert!(
         recalled
@@ -221,6 +241,73 @@ impl Fixture {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColdLossState {
+    Waiting,
+    Armed,
+    Fired,
+}
+
+struct ColdReplicaLoss {
+    address: NamespaceUuid,
+    path: PathBuf,
+    state: Mutex<ColdLossState>,
+}
+
+impl ColdReplicaLoss {
+    async fn start(fixture: &Fixture, replica: CustodyReplica) -> (Server, Arc<Self>) {
+        let loss = Arc::new(Self {
+            address: fixture.paths.uuid(),
+            path: fixture.replica(replica),
+            state: Mutex::new(ColdLossState::Waiting),
+        });
+        let server =
+            support_harness::start_with_wrapped_real_key_sources(fixture.data.path(), |real| {
+                Arc::new(ColdOpenKeys {
+                    real,
+                    loss: loss.clone(),
+                })
+            })
+            .await;
+        (server, loss)
+    }
+
+    async fn warm_and_arm(&self, client: &mut Native) {
+        assert_empty_recall(client).await;
+        assert!(self.path.is_dir(), "{:?}", self.path);
+        let mut state = self.state.lock().unwrap();
+        assert_eq!(*state, ColdLossState::Waiting);
+        *state = ColdLossState::Armed;
+    }
+
+    fn assert_fired(&self) {
+        assert_eq!(*self.state.lock().unwrap(), ColdLossState::Fired);
+        assert!(!self.path.try_exists().unwrap(), "{:?}", self.path);
+    }
+}
+
+struct ColdOpenKeys {
+    real: Arc<KeystoreKeySources>,
+    loss: Arc<ColdReplicaLoss>,
+}
+
+impl NamespaceKeySources for ColdOpenKeys {
+    fn key_sources(&self, paths: &NamespacePaths) -> Result<NamespaceKeys, NamespaceKeyError> {
+        if paths.uuid() == self.loss.address {
+            let mut state = self.loss.state.lock().unwrap();
+            if *state == ColdLossState::Armed {
+                fs::remove_dir_all(&self.loss.path).unwrap();
+                *state = ColdLossState::Fired;
+            }
+        }
+        self.real.key_sources(paths)
+    }
+
+    fn release(&self, address: NamespaceUuid) {
+        self.real.release(address);
+    }
+}
+
 fn namespace_paths(data: &Path, namespace: &str) -> NamespacePaths {
     let shard = data.join("0");
     let entry = load_catalog(&shard)
@@ -260,13 +347,14 @@ fn replica_bytes(path: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 
 #[track_caller]
 fn assert_lost(reply: ResponseBody, namespace: NamespaceUuid) {
-    let ResponseBody::Error(error) = reply else {
-        panic!("expected custody refusal: {reply:?}");
+    let ResponseBody::Error(ref error) = reply else {
+        panic!("expected custody refusal for {namespace}: {reply:?}");
     };
     assert_eq!(
         error.code,
         ErrorCodeWire::UnrecoverableInternal as u16,
-        "{error:?}"
+        "{namespace}: {error:?}; {:?}",
+        operation_failures(&reply)
     );
     assert_eq!(error.code, 0x00A1);
     assert_eq!(
@@ -417,21 +505,27 @@ async fn missing_custody_replicas_fail_closed() {
         server.stop().await;
 
         let runtime = Fixture::new().await;
-        let server = runtime.start().await;
-        if replica == CustodyReplica::Entity {
+        let path = runtime.replica(replica);
+        let (server, loss) = if replica == CustodyReplica::Entity {
+            let (server, loss) = ColdReplicaLoss::start(&runtime, replica).await;
             let mut warmed = runtime.connect(&server).await;
-            assert_write_and_recall_text(&mut warmed, "Warm the entity namespace before eviction")
-                .await;
+            loss.warm_and_arm(&mut warmed).await;
             drop(warmed);
             evict_generation(&server, "custody-entity-pressure").await;
-        }
-        let path = runtime.replica(replica);
-        fs::remove_dir_all(&path).unwrap();
+            (server, Some(loss))
+        } else {
+            let server = runtime.start().await;
+            fs::remove_dir_all(&path).unwrap();
+            (server, None)
+        };
         let mut client = runtime.connect(&server).await;
         let address = runtime.paths.uuid();
-        assert_lost(client.call(encode()).await, address);
-        if replica == CustodyReplica::Entity {
+        if let Some(loss) = loss {
+            assert_lost(client.call_under_pressure(encode).await, address);
+            loss.assert_fired();
             wait_for_runtime_quarantine_warning(address).await;
+        } else {
+            assert_lost(client.call(encode()).await, address);
         }
         assert_runtime_quarantined(address);
         let stores = [runtime.paths.metadata_db(), runtime.paths.aids_cache()];
@@ -462,7 +556,7 @@ async fn missing_custody_replicas_fail_closed() {
         );
         assert!(!path.try_exists().unwrap());
         assert_runtime_reanchor(&server, address, replica.as_str()).await;
-        assert_write_and_recall(&mut client).await;
+        assert_write_and_recall_text(&mut client, TEXT, true).await;
         drop(client);
         server.stop().await;
         if replica == CustodyReplica::Entity {
@@ -511,9 +605,12 @@ async fn assert_runtime_delete_enters_quarantine() {
     let address = fixture.paths.uuid();
     let path = fixture.replica(CustodyReplica::Spaces);
     let stores = [fixture.paths.metadata_db(), fixture.paths.aids_cache()];
-    let before = stores.each_ref().map(|path| file_stamp(path));
     let shard = &server.handles[0];
-    let opens = shard.space_registry_sample().await.unwrap().cold_opens();
+    pause_completed_audit_sweeper(shard).await;
+    let registry = shard.space_registry_sample().await.unwrap();
+    let opens = registry.cold_opens();
+    assert_eq!(opens, 0, "{:?}", registry.slots());
+    let before = stores.each_ref().map(|path| file_stamp(path));
     fs::remove_dir_all(&path).unwrap();
 
     assert_lost(
@@ -536,14 +633,44 @@ async fn assert_runtime_delete_enters_quarantine() {
     server.stop().await;
 }
 
+async fn pause_completed_audit_sweeper(shard: &ShardHandle) {
+    let mut last = None;
+    let completed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snapshot = shard.scheduler_snapshot().await.unwrap();
+            let ready = snapshot.iter().any(|(_, kind, metrics)| {
+                *kind == WorkerKind::AuditLogSweeper
+                    && metrics.cycles_total >= 1
+                    && metrics.errors_total == 0
+                    && metrics.panics_total == 0
+            });
+            last = Some(snapshot);
+            if ready {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(completed.is_ok(), "audit sweeper boot cycle: {last:?}");
+    assert!(shard
+        .worker_control("audit_log_sweeper".into(), WorkerAction::Pause)
+        .await
+        .unwrap());
+}
+
 async fn wait_for_runtime_quarantine_warning(address: NamespaceUuid) {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while quarantine_events(address, "WARN", "namespace quarantined:").is_empty() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let changed = LOG_CHANGED.notified();
+            if !quarantine_events(address, "WARN", "namespace quarantined:").is_empty() {
+                break;
+            }
+            changed.await;
         }
     })
     .await
-    .expect("the quarantined namespace emits a WARN");
+    .unwrap_or_else(|_| panic!("namespace {address} did not emit a quarantine WARN"));
 }
 
 fn assert_runtime_quarantined(address: NamespaceUuid) {
@@ -578,17 +705,27 @@ async fn assert_runtime_reanchor(server: &Server, address: NamespaceUuid, replic
 
 async fn assert_runtime_loss_after_eviction() {
     let fixture = Fixture::new().await;
-    let server = fixture.start().await;
+    let (server, loss) = ColdReplicaLoss::start(&fixture, CustodyReplica::Spaces).await;
     let mut client = fixture.connect(&server).await;
-    assert_write_and_recall(&mut client).await;
-    evict_generation(&server, "custody-eviction-pressure").await;
-    fs::remove_dir_all(fixture.replica(CustodyReplica::Spaces)).unwrap();
+    loss.warm_and_arm(&mut client).await;
+    evict_generation(&server, "custody-spaces-pressure").await;
     let address = fixture.paths.uuid();
-    assert_lost(client.call(encode()).await, address);
+    assert_lost(client.call_under_pressure(encode).await, address);
+    loss.assert_fired();
+    wait_for_runtime_quarantine_warning(address).await;
     assert_runtime_quarantined(address);
     assert_runtime_reanchor(&server, address, "spaces").await;
     drop(client);
     server.stop().await;
+}
+
+async fn assert_empty_recall(client: &mut Native) {
+    let reply = client.call_under_pressure(recall).await;
+    assert!(
+        matches!(&reply, ResponseBody::Recall(result) if result.memories.is_empty()),
+        "{reply:?}; {:?}",
+        operation_failures(&reply)
+    );
 }
 
 async fn evict_generation(server: &Server, first_pressure_namespace: &str) {
@@ -609,10 +746,10 @@ async fn evict_generation(server: &Server, first_pressure_namespace: &str) {
         let reply = other.call_under_pressure(space_create).await;
         assert!(
             matches!(&reply, ResponseBody::SpaceCreate(r) if r.created),
-            "{reply:?}"
+            "{reply:?}; {:?}",
+            operation_failures(&reply)
         );
-        let reply = other.call_under_pressure(encode).await;
-        assert!(matches!(reply, ResponseBody::Encode(_)), "{reply:?}");
+        assert_empty_recall(&mut other).await;
     }
     assert_eq!(
         shard.space_registry_sample().await.unwrap().evictions(),
@@ -948,6 +1085,7 @@ async fn reanchor_preserves_existing_replica_and_survives_interruption() {
 struct LogCapture;
 
 static LOG: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
+static LOG_CHANGED: Notify = Notify::const_new();
 
 #[derive(Default)]
 struct LiftProbe {
@@ -960,6 +1098,7 @@ static LIFT_PROBE: OnceLock<Mutex<LiftProbe>> = OnceLock::new();
 impl std::io::Write for LogCapture {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         LOG.get().unwrap().lock().unwrap().extend_from_slice(bytes);
+        LOG_CHANGED.notify_waiters();
         let signature = b"namespace quarantine lifted:";
         if bytes.windows(signature.len()).any(|part| part == signature) {
             let event: Value = serde_json::from_slice(bytes).unwrap();
@@ -1015,6 +1154,24 @@ fn log_events(level: &str) -> Vec<Value> {
         .into_iter::<Value>()
         .map(Result::unwrap)
         .filter(|event| event["level"] == level)
+        .collect()
+}
+
+fn operation_failures(reply: &ResponseBody) -> Vec<Value> {
+    let ResponseBody::Error(error) = reply else {
+        return Vec::new();
+    };
+    if LOG.get().is_none() {
+        return Vec::new();
+    }
+    log_events("WARN")
+        .into_iter()
+        .filter(|event| {
+            let fields = &event["fields"];
+            fields["message"] == "operation failed"
+                && fields["code"] == u64::from(error.code)
+                && fields["error"] == error.message
+        })
         .collect()
 }
 

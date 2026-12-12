@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use brain_embed::{Dispatcher, VECTOR_DIM};
+use brain_planner::executor::context::NamespaceKeySources;
 use brain_protocol::connection::handshake::{AuthMethod, ServerCapabilities};
 use tempfile::TempDir;
 
@@ -36,6 +37,7 @@ use brain_server::network::connection::{
     Topology,
 };
 use brain_server::network::routing::RoutingTable;
+use brain_server::shard::keys::KeystoreKeySources;
 use brain_server::shard::{
     spawn_shard, LlmSpawnConfig, RerankSpawnConfig, ShardHandle, ShardJoiner, ShardSpawnConfig,
 };
@@ -303,6 +305,21 @@ pub async fn start_in(data_dir: &Path, n_shards: usize) -> Server {
 /// factory → the namespace store's attached key sources → a sealed mention.
 pub async fn start_with_real_keystore(data_dir: &Path) -> Server {
     start_with_real_keystore_and(data_dir, stub_dispatcher(), |config| config).await
+}
+
+pub async fn start_with_wrapped_real_key_sources(
+    data_dir: &Path,
+    wrap: impl FnOnce(Arc<KeystoreKeySources>) -> Arc<dyn NamespaceKeySources>,
+) -> Server {
+    let sources = real_key_sources(data_dir);
+    let wrapped = wrap(sources.clone());
+    let dispatcher = stub_dispatcher();
+    start_in_with_keys(data_dir, 1, Some(sources.clone()), move |dd| {
+        ShardSpawnConfig::new(dd, dispatcher.clone())
+            .with_key_sources(wrapped.clone())
+            .with_generation_custody(Some(sources.clone()))
+    })
+    .await
 }
 
 #[cfg(feature = "telemetry")]
