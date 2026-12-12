@@ -1,0 +1,449 @@
+//! Generation-local statement embedding work and frame pointers.
+//!
+//! The queue holds tokens and enqueue times. The pointer and placement tables
+//! link embedded statements to their frames, and the meta table holds the
+//! token counter and vector revision. Settlement may install only the token
+//! currently queued for the statement. Replay re-runs maintenance idempotently,
+//! keeping at most one queue row and one pointer per statement.
+
+use std::fmt;
+
+use brain_core::{MemoryId, StatementId, SubjectId};
+#[cfg(target_os = "linux")]
+use redb::TableHandle;
+use redb::{
+    ReadTransaction, ReadableTable, ReadableTableMetadata, StorageError, TableDefinition,
+    TableError, WriteTransaction,
+};
+use zeroize::Zeroize;
+
+use crate::space_entity_vectors::{SpaceEntityVectorsCorruption, SpaceEntityVectorsError};
+use crate::statement::{render_embed_text, LiveStatement, StatementEligibility};
+use crate::tables::entity_mention::EntityKeys;
+use crate::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
+use crate::tables::scope::RowScope;
+use crate::tables::statement::{statement_from_metadata, OpenStatementRows, StatementMetadata};
+use crate::tables::vector_pointer::mark_reclaim_identity_changed;
+#[cfg(target_os = "linux")]
+use crate::{db::SPACE_RECORDS_OWNER_TABLE, StatementChange, StatementIndexMaintainer};
+use crate::{SealedUnder, VectorPointer};
+
+pub const STATEMENT_EMBED_QUEUE: TableDefinition<[u8; 16], [u8; 16]> =
+    TableDefinition::new("__space_statement_embed_queue");
+pub const STATEMENT_VECTOR_POINTERS: TableDefinition<[u8; 16], [u8; STATEMENT_POINTER_ROW_LEN]> =
+    TableDefinition::new("__space_statement_vectors");
+type PlacementKey = (u32, [u8; 16], u64, u64, [u8; 16]);
+pub const STATEMENT_VECTOR_PLACEMENTS: TableDefinition<PlacementKey, ()> =
+    TableDefinition::new("__space_statement_vector_placements");
+pub const STATEMENT_VECTOR_META: TableDefinition<&str, u64> =
+    TableDefinition::new("__space_statement_vector_meta");
+
+const NEXT_TOKEN: &str = "next_token";
+const REVISION: &str = "revision";
+const STATEMENT_SEALED_SPACE: u8 = 0;
+const STATEMENT_SEALED_SUBJECT: u8 = 1;
+pub const STATEMENT_POINTER_ROW_LEN: usize = crate::VECTOR_POINTER_BYTES + 16 + 17 + 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatementVectorPointer {
+    pointer: VectorPointer,
+    model: [u8; 16],
+    sealed_under: Option<SubjectId>,
+    token: u64,
+}
+
+impl StatementVectorPointer {
+    pub fn new(
+        pointer: VectorPointer,
+        model: [u8; 16],
+        sealed_under: Option<SubjectId>,
+        token: u64,
+    ) -> Self {
+        Self {
+            pointer,
+            model,
+            sealed_under,
+            token,
+        }
+    }
+
+    pub fn pointer(&self) -> VectorPointer {
+        self.pointer
+    }
+
+    pub fn model(&self) -> [u8; 16] {
+        self.model
+    }
+
+    pub fn sealed_under(&self) -> Option<SubjectId> {
+        self.sealed_under
+    }
+
+    pub fn token(&self) -> u64 {
+        self.token
+    }
+
+    pub fn encode(&self) -> [u8; STATEMENT_POINTER_ROW_LEN] {
+        let mut bytes = [0; STATEMENT_POINTER_ROW_LEN];
+        let p = crate::VECTOR_POINTER_BYTES;
+        bytes[..p].copy_from_slice(&self.pointer.to_bytes());
+        bytes[p..p + 16].copy_from_slice(&self.model);
+        bytes[p + 16] = match self.sealed_under {
+            Some(subject) => {
+                bytes[p + 17..p + 33].copy_from_slice(&subject.to_bytes());
+                STATEMENT_SEALED_SUBJECT
+            }
+            None => STATEMENT_SEALED_SPACE,
+        };
+        bytes[p + 33..].copy_from_slice(&self.token.to_be_bytes());
+        bytes
+    }
+
+    pub fn decode(
+        bytes: &[u8; STATEMENT_POINTER_ROW_LEN],
+    ) -> Result<Self, SpaceEntityVectorsError> {
+        let p = crate::VECTOR_POINTER_BYTES;
+        let mut raw_pointer = [0; crate::VECTOR_POINTER_BYTES];
+        raw_pointer.copy_from_slice(&bytes[..p]);
+        let pointer = VectorPointer::from_bytes(raw_pointer)?;
+        let mut model = [0; 16];
+        model.copy_from_slice(&bytes[p..p + 16]);
+        let mut subject = [0; 16];
+        subject.copy_from_slice(&bytes[p + 17..p + 33]);
+        let sealed_under = match (bytes[p + 16], pointer.sealed_under, subject == [0; 16]) {
+            (STATEMENT_SEALED_SPACE, SealedUnder::Space, true) => None,
+            (STATEMENT_SEALED_SUBJECT, SealedUnder::Subject, false) => {
+                Some(SubjectId::from_bytes(subject))
+            }
+            _ => return Err(SpaceEntityVectorsCorruption::PointerEncoding.into()),
+        };
+        let mut token = [0; 8];
+        token.copy_from_slice(&bytes[p + 33..]);
+        Ok(Self::new(
+            pointer,
+            model,
+            sealed_under,
+            u64::from_be_bytes(token),
+        ))
+    }
+}
+
+pub fn materialize_space_statement_vector_tables(txn: &WriteTransaction) -> Result<(), TableError> {
+    txn.open_table(STATEMENT_EMBED_QUEUE)?;
+    txn.open_table(STATEMENT_VECTOR_POINTERS)?;
+    txn.open_table(STATEMENT_VECTOR_PLACEMENTS)?;
+    txn.open_table(STATEMENT_VECTOR_META)?;
+    Ok(())
+}
+
+pub fn statement_embed_enqueue(
+    txn: &WriteTransaction,
+    id: StatementId,
+    enqueued_at: u64,
+) -> Result<u64, SpaceEntityVectorsError> {
+    let token = increment_meta(txn, NEXT_TOKEN)?;
+    let mut row = [0; 16];
+    row[..8].copy_from_slice(&token.to_be_bytes());
+    row[8..].copy_from_slice(&enqueued_at.to_be_bytes());
+    txn.open_table(STATEMENT_EMBED_QUEUE)?
+        .insert(id.to_bytes(), row)?;
+    Ok(token)
+}
+
+fn queue_token(row: [u8; 16]) -> u64 {
+    let mut token = [0; 8];
+    token.copy_from_slice(&row[..8]);
+    u64::from_be_bytes(token)
+}
+
+pub fn statement_embed_token(
+    txn: &WriteTransaction,
+    id: StatementId,
+) -> Result<Option<u64>, SpaceEntityVectorsError> {
+    Ok(txn
+        .open_table(STATEMENT_EMBED_QUEUE)?
+        .get(id.to_bytes())?
+        .map(|row| queue_token(row.value())))
+}
+
+pub fn statement_embed_dequeue(
+    txn: &WriteTransaction,
+    id: StatementId,
+) -> Result<bool, SpaceEntityVectorsError> {
+    Ok(txn
+        .open_table(STATEMENT_EMBED_QUEUE)?
+        .remove(id.to_bytes())?
+        .is_some())
+}
+
+pub fn statement_embed_queue_len(txn: &ReadTransaction) -> Result<u64, SpaceEntityVectorsError> {
+    Ok(txn.open_table(STATEMENT_EMBED_QUEUE)?.len()?)
+}
+
+pub fn statement_vector_pointer_drop(
+    txn: &WriteTransaction,
+    scope: RowScope,
+    id: StatementId,
+) -> Result<bool, SpaceEntityVectorsError> {
+    let key = id.to_bytes();
+    let mut pointers = txn.open_table(STATEMENT_VECTOR_POINTERS)?;
+    let row = pointers
+        .get(key)?
+        .map(|row| StatementVectorPointer::decode(&row.value()))
+        .transpose()?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    pointers.remove(key)?;
+    drop(pointers);
+
+    let pointer = row.pointer();
+    let placement = (
+        scope.namespace_id,
+        scope.space_id_bytes,
+        pointer.segment,
+        pointer.frame_offset,
+        key,
+    );
+    if txn
+        .open_table(STATEMENT_VECTOR_PLACEMENTS)?
+        .remove(placement)?
+        .is_none()
+    {
+        return Err(SpaceEntityVectorsCorruption::PlacementIndex.into());
+    }
+    mark_reclaim_identity_changed(txn, scope)?;
+    Ok(true)
+}
+
+pub fn statement_vector_revision(txn: &ReadTransaction) -> Result<u64, SpaceEntityVectorsError> {
+    Ok(txn
+        .open_table(STATEMENT_VECTOR_META)?
+        .get(REVISION)?
+        .map_or(0, |row| row.value()))
+}
+
+pub fn statement_vector_revision_bump(
+    txn: &WriteTransaction,
+) -> Result<u64, SpaceEntityVectorsError> {
+    increment_meta(txn, REVISION)
+}
+
+fn increment_meta(txn: &WriteTransaction, key: &str) -> Result<u64, SpaceEntityVectorsError> {
+    let mut meta = txn.open_table(STATEMENT_VECTOR_META)?;
+    let before = meta.get(key)?.map_or(0, |row| row.value());
+    let next = before.checked_add(1).ok_or_else(|| {
+        StorageError::Corrupted(format!("statement vector counter overflow: {key}"))
+    })?;
+    meta.insert(key, next)?;
+    Ok(before)
+}
+
+pub fn statement_vector_count(txn: &ReadTransaction) -> Result<u64, SpaceEntityVectorsError> {
+    Ok(txn.open_table(STATEMENT_VECTOR_POINTERS)?.len()?)
+}
+
+#[derive(Debug)]
+pub enum StatementEmbedCandidate {
+    Embed(StatementEmbedRequest),
+    Withdrawn { id: StatementId, token: u64 },
+}
+
+pub struct StatementEmbedRequest {
+    id: StatementId,
+    token: u64,
+    text: String,
+    sealed_under: Option<SubjectId>,
+}
+
+impl StatementEmbedRequest {
+    pub fn id(&self) -> StatementId {
+        self.id
+    }
+
+    pub fn token(&self) -> u64 {
+        self.token
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn sealed_under(&self) -> Option<SubjectId> {
+        self.sealed_under
+    }
+}
+
+impl Drop for StatementEmbedRequest {
+    fn drop(&mut self) {
+        self.text.zeroize();
+    }
+}
+
+impl fmt::Debug for StatementEmbedRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StatementEmbedRequest")
+            .field("id", &self.id)
+            .field("token", &self.token)
+            .field("sealed_under", &self.sealed_under)
+            .finish_non_exhaustive()
+    }
+}
+
+pub fn statement_embed_queue(
+    txn: &ReadTransaction,
+    keys: &dyn EntityKeys,
+    scope: RowScope,
+    limit: usize,
+) -> Result<Vec<StatementEmbedCandidate>, SpaceEntityVectorsError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let queued = {
+        let queue = txn.open_table(STATEMENT_EMBED_QUEUE)?;
+        let mut queued = Vec::new();
+        for entry in queue.iter()?.take(limit) {
+            let (id, row) = entry?;
+            queued.push((StatementId::from(id.value()), queue_token(row.value())));
+        }
+        queued
+    };
+    let rows = txn.open_statement_rows()?;
+    let memories = txn.open_table(MEMORIES_TABLE)?;
+    let mut candidates = Vec::with_capacity(queued.len());
+    for (id, token) in queued {
+        let (text, sealed_under) = {
+            let Some(row) = rows.get(&id.to_bytes())?.map(|row| row.value()) else {
+                candidates.push(StatementEmbedCandidate::Withdrawn { id, token });
+                continue;
+            };
+            let Some(live) = LiveStatement::resolve(&row, scope, |memory| {
+                statement_source(&memories, scope, memory)
+            })?
+            else {
+                candidates.push(StatementEmbedCandidate::Withdrawn { id, token });
+                continue;
+            };
+            let Some(statement) = statement_from_metadata(live.statement()) else {
+                candidates.push(StatementEmbedCandidate::Withdrawn { id, token });
+                continue;
+            };
+            match render_embed_text(txn, keys, &statement) {
+                Ok(text) => (text, live.source().subject()),
+                Err(_) => {
+                    candidates.push(StatementEmbedCandidate::Withdrawn { id, token });
+                    continue;
+                }
+            }
+        };
+        candidates.push(StatementEmbedCandidate::Embed(StatementEmbedRequest {
+            id,
+            token,
+            text,
+            sealed_under,
+        }));
+    }
+    Ok(candidates)
+}
+
+pub fn statement_source(
+    memories: &impl ReadableTable<[u8; 16], MemoryMetadata>,
+    scope: RowScope,
+    id: MemoryId,
+) -> Result<Option<MemoryMetadata>, SpaceEntityVectorsError> {
+    if id.namespace().raw() != scope.namespace_id {
+        return Ok(None);
+    }
+    let key = id.to_be_bytes();
+    let Some(row) = memories.get(key)?.map(|row| row.value()) else {
+        return Ok(None);
+    };
+    if row.memory_id_bytes != key
+        || row.namespace_id != scope.namespace_id
+        || row.space_id_bytes != scope.space_id_bytes
+    {
+        return Err(SpaceEntityVectorsCorruption::WrongOwner.into());
+    }
+    Ok(Some(row))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatementEmbedInput {
+    kind: u8,
+    subject_kind: u8,
+    subject_entity_bytes: [u8; 16],
+    predicate_id: u32,
+    object_discriminant: u8,
+    object_blob: Vec<u8>,
+}
+
+impl StatementEmbedInput {
+    pub fn of(row: &StatementMetadata) -> Self {
+        Self {
+            kind: row.kind,
+            subject_kind: row.subject_kind,
+            subject_entity_bytes: row.subject_entity_bytes,
+            predicate_id: row.predicate_id,
+            object_discriminant: row.object_discriminant,
+            object_blob: row.object_blob.clone(),
+        }
+    }
+
+    pub fn needs_new_vector(
+        before: Option<&StatementMetadata>,
+        after: &StatementMetadata,
+        scope: RowScope,
+    ) -> bool {
+        StatementEligibility::of(after, scope).is_some()
+            && before.is_none_or(|before| {
+                StatementEligibility::of(before, scope).is_none()
+                    || Self::of(before) != Self::of(after)
+            })
+    }
+}
+
+pub struct StatementVectorMaintainer;
+
+#[cfg(target_os = "linux")]
+impl StatementIndexMaintainer for StatementVectorMaintainer {
+    fn maintain(
+        &self,
+        txn: &WriteTransaction,
+        change: &StatementChange,
+    ) -> Result<(), StorageError> {
+        if !txn
+            .list_tables()?
+            .any(|table| table.name() == SPACE_RECORDS_OWNER_TABLE.name())
+        {
+            return Ok(());
+        }
+        let after = change.after();
+        let Some(row) = after.or(change.before()) else {
+            return Ok(());
+        };
+        let id = StatementId::from(row.statement_id_bytes);
+        let scope = row.scope();
+        match after {
+            Some(after) if StatementEmbedInput::needs_new_vector(change.before(), after, scope) => {
+                statement_vector_pointer_drop(txn, scope, id).map_err(storage)?;
+                statement_embed_enqueue(txn, id, after.extracted_at_unix_nanos).map_err(storage)?;
+            }
+            Some(after) if StatementEligibility::of(after, scope).is_some() => {}
+            _ => {
+                statement_embed_dequeue(txn, id).map_err(storage)?;
+                statement_vector_pointer_drop(txn, scope, id).map_err(storage)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn storage(error: SpaceEntityVectorsError) -> StorageError {
+    match error {
+        SpaceEntityVectorsError::Storage(error)
+        | SpaceEntityVectorsError::Table(TableError::Storage(error)) => error,
+        error => StorageError::Corrupted(error.to_string()),
+    }
+}

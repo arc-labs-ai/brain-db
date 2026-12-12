@@ -25,14 +25,17 @@ pub enum SpaceWork {
     EntityVectors,
     /// Memories with a strong similarity edge, waiting for consolidation.
     Consolidation,
+    /// Statements waiting for an embedding of their text.
+    StatementVectors,
 }
 
 impl SpaceWork {
-    pub const ALL: [SpaceWork; 4] = [
+    pub const ALL: [SpaceWork; 5] = [
         SpaceWork::Derivation,
         SpaceWork::Links,
         SpaceWork::EntityVectors,
         SpaceWork::Consolidation,
+        SpaceWork::StatementVectors,
     ];
 
     const fn bit(self) -> u8 {
@@ -41,6 +44,7 @@ impl SpaceWork {
             SpaceWork::Links => 1 << 1,
             SpaceWork::EntityVectors => 1 << 2,
             SpaceWork::Consolidation => 1 << 3,
+            SpaceWork::StatementVectors => 1 << 4,
         }
     }
 
@@ -50,6 +54,7 @@ impl SpaceWork {
             SpaceWork::Links => 1,
             SpaceWork::EntityVectors => 2,
             SpaceWork::Consolidation => 3,
+            SpaceWork::StatementVectors => 4,
         }
     }
 }
@@ -57,7 +62,8 @@ impl SpaceWork {
 const KNOWN_BITS: u8 = SpaceWork::Derivation.bit()
     | SpaceWork::Links.bit()
     | SpaceWork::EntityVectors.bit()
-    | SpaceWork::Consolidation.bit();
+    | SpaceWork::Consolidation.bit()
+    | SpaceWork::StatementVectors.bit();
 const BACKLOG_AT: usize = 1 + 8 * KINDS;
 
 #[derive(Debug, thiserror::Error)]
@@ -638,7 +644,7 @@ mod tests {
         let (_dir, db) = db();
         let valid = SpaceWorkHint {
             pending: SpaceWork::Derivation.bit(),
-            since: [5, 0, 0, 0],
+            since: [5, 0, 0, 0, 0],
             derivation_backlog: 2,
         };
         let mut rows = vec![
@@ -647,21 +653,21 @@ mod tests {
             // A backlog without the derivation bit.
             SpaceWorkHint {
                 pending: SpaceWork::Links.bit(),
-                since: [0, 5, 0, 0],
+                since: [0, 5, 0, 0, 0],
                 derivation_backlog: 1,
             }
             .encode(),
             // A set bit with no instant.
             SpaceWorkHint {
                 pending: SpaceWork::Links.bit(),
-                since: [0, 0, 0, 0],
+                since: [0, 0, 0, 0, 0],
                 derivation_backlog: 0,
             }
             .encode(),
             // An instant for a clear bit.
             SpaceWorkHint {
                 pending: SpaceWork::Links.bit(),
-                since: [3, 5, 0, 0],
+                since: [3, 5, 0, 0, 0],
                 derivation_backlog: 0,
             }
             .encode(),
@@ -670,7 +676,7 @@ mod tests {
         rows.push(
             SpaceWorkHint {
                 pending: SpaceWork::Links.bit(),
-                since: [0, 5, 9, 0],
+                since: [0, 5, 9, 0, 0],
                 derivation_backlog: 0,
             }
             .encode(),
@@ -679,7 +685,7 @@ mod tests {
         rows.push(
             SpaceWorkHint {
                 pending: SpaceWork::EntityVectors.bit(),
-                since: [0, 0, 0, 0],
+                since: [0, 0, 0, 0, 0],
                 derivation_backlog: 0,
             }
             .encode(),
@@ -688,7 +694,7 @@ mod tests {
         rows.push(
             SpaceWorkHint {
                 pending: SpaceWork::Links.bit(),
-                since: [0, 5, 0, 9],
+                since: [0, 5, 0, 9, 0],
                 derivation_backlog: 0,
             }
             .encode(),
@@ -697,7 +703,7 @@ mod tests {
         rows.push(
             SpaceWorkHint {
                 pending: SpaceWork::Consolidation.bit(),
-                since: [0, 0, 0, 0],
+                since: [0, 0, 0, 0, 0],
                 derivation_backlog: 0,
             }
             .encode(),

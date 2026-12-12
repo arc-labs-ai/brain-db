@@ -57,6 +57,8 @@ use crate::tables::entity_mention::{EntityKeys, MentionKeyError};
 #[cfg(target_os = "linux")]
 #[path = "space_records.rs"]
 mod space_records;
+#[cfg(target_os = "linux")]
+pub use space_records::OWNER_TABLE as SPACE_RECORDS_OWNER_TABLE;
 
 #[cfg(target_os = "linux")]
 #[path = "space_registration.rs"]
