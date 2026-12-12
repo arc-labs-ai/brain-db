@@ -39,125 +39,148 @@ struct LabelAssignment {
     labels: BTreeSet<String>,
 }
 
+fn production_text(mut text: String) -> String {
+    const TEST_CFG: &str = "#[cfg(test)]";
+    const TEST_MODULE: &str = "mod tests;";
+
+    let mut offset = 0;
+    while let Some(start) = text[offset..].find(TEST_CFG) {
+        let start = offset + start;
+        let after_cfg = &text[start + TEST_CFG.len()..];
+        let next = after_cfg.trim_start();
+        if !next.starts_with(TEST_MODULE) {
+            text.truncate(start);
+            break;
+        }
+        let end = text.len() - next.len() + TEST_MODULE.len();
+        text.replace_range(start..end, "");
+        offset = start;
+    }
+    text
+}
+
 impl Catalog {
     pub fn parse() -> Catalog {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("src")
-            .join("metrics")
-            .join("format.rs");
-        let mut text = fs::read_to_string(path).expect("read metrics format.rs");
-        if let Some(end) = text.find("#[cfg(test)]") {
-            text.truncate(end);
-        }
+        const SOURCES: [&str; 2] = ["src/metrics/format.rs", "src/extraction_worker_client.rs"];
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let sources = SOURCES.map(|source| {
+            let text = fs::read_to_string(root.join(source))
+                .unwrap_or_else(|error| panic!("read metrics source {source}: {error}"));
+            production_text(text)
+        });
 
         let mut families = BTreeMap::new();
-        for call in calls(&text, "emit_header") {
-            let args = split_args(&text[call.1 + 1..call.2]);
-            if args.len() >= 4 {
-                if let (Some(name), Some(kind)) = (literal(&args[1]), literal(&args[3])) {
-                    let kind = match kind {
-                        "counter" => MetricKind::Counter,
-                        "gauge" => MetricKind::Gauge,
-                        "histogram" => MetricKind::Histogram,
-                        "summary" => MetricKind::Summary,
-                        _ => continue,
-                    };
-                    families.insert(
-                        name.to_string(),
-                        MetricFamily {
-                            name: name.to_string(),
-                            kind,
-                            labels: BTreeSet::new(),
-                            site_count: 0,
-                        },
-                    );
+        for text in &sources {
+            for call in calls(text, "emit_header") {
+                let args = split_args(&text[call.1 + 1..call.2]);
+                if args.len() >= 4 {
+                    if let (Some(name), Some(kind)) = (literal(&args[1]), literal(&args[3])) {
+                        let kind = match kind {
+                            "counter" => MetricKind::Counter,
+                            "gauge" => MetricKind::Gauge,
+                            "histogram" => MetricKind::Histogram,
+                            "summary" => MetricKind::Summary,
+                            _ => continue,
+                        };
+                        families.insert(
+                            name.to_string(),
+                            MetricFamily {
+                                name: name.to_string(),
+                                kind,
+                                labels: BTreeSet::new(),
+                                site_count: 0,
+                            },
+                        );
+                    }
                 }
             }
         }
 
-        let assignments = label_assignments(&text);
         let mut sites = BTreeSet::new();
         let mut unrecognized = Vec::new();
-        for (macro_name, start, end) in all_calls(&text) {
-            if macro_name == "emit_header" {
-                continue;
-            }
-            let args = split_args(&text[start + 1..end]);
-            let site = if macro_name == "writeln!" {
-                args.get(1)
-                    .and_then(|arg| writeln_site(arg, start, &assignments))
-            } else if matches!(
-                macro_name.as_str(),
-                "emit_counter" | "emit_gauge" | "emit_scalar"
-            ) {
-                args.get(1)
-                    .and_then(|arg| literal(arg))
-                    .map(|name| (name.to_string(), BTreeSet::new()))
-            } else if matches!(
-                macro_name.as_str(),
-                "emit_counter_labeled"
-                    | "emit_gauge_labeled"
-                    | "emit_info"
-                    | "emit_histogram"
-                    | "emit_worker_histogram"
-            ) {
-                let name = args.get(1).and_then(|arg| literal(arg));
-                let labels = args.get(2).and_then(|arg| {
-                    let arg = arg.trim();
-                    if let Some(value) = literal(arg) {
-                        Some(keys(value))
-                    } else {
-                        let ident = arg.strip_prefix('&').unwrap_or(arg).trim();
-                        if is_ident(ident) {
-                            resolve_assignment(&assignments, ident, start).map(|a| a.labels)
+        for text in &sources {
+            let assignments = label_assignments(text);
+            for (macro_name, start, end) in all_calls(text) {
+                if macro_name == "emit_header" {
+                    continue;
+                }
+                let args = split_args(&text[start + 1..end]);
+                let site = if macro_name == "writeln!" {
+                    args.get(1)
+                        .and_then(|arg| writeln_site(arg, start, &assignments))
+                } else if matches!(
+                    macro_name.as_str(),
+                    "emit_counter" | "emit_gauge" | "emit_scalar"
+                ) {
+                    args.get(1)
+                        .and_then(|arg| literal(arg))
+                        .map(|name| (name.to_string(), BTreeSet::new()))
+                } else if matches!(
+                    macro_name.as_str(),
+                    "emit_counter_labeled"
+                        | "emit_gauge_labeled"
+                        | "emit_info"
+                        | "emit_histogram"
+                        | "emit_worker_histogram"
+                ) {
+                    let name = args.get(1).and_then(|arg| literal(arg));
+                    let labels = args.get(2).and_then(|arg| {
+                        let arg = arg.trim();
+                        if let Some(value) = literal(arg) {
+                            Some(keys(value))
                         } else {
-                            None
+                            let ident = arg.strip_prefix('&').unwrap_or(arg).trim();
+                            if is_ident(ident) {
+                                resolve_assignment(&assignments, ident, start).map(|a| a.labels)
+                            } else {
+                                None
+                            }
+                        }
+                    });
+                    match (name, labels) {
+                        (Some(name), Some(labels)) => Some((name.to_string(), labels)),
+                        _ => None,
+                    }
+                } else {
+                    continue;
+                };
+
+                let line = text[..start].bytes().filter(|b| *b == b'\n').count() + 1;
+                if let Some((name, labels)) = site {
+                    let family_name = ["_bucket", "_sum", "_count"]
+                        .into_iter()
+                        .filter_map(|suffix| name.strip_suffix(suffix))
+                        .find(|base| {
+                            families
+                                .get(*base)
+                                .is_some_and(|family| family.kind == MetricKind::Histogram)
+                        })
+                        .unwrap_or(&name);
+                    if let Some(family) = families.get_mut(family_name) {
+                        family.site_count += 1;
+                        family.labels.extend(
+                            labels.into_iter().filter(|label| {
+                                label != "le" || family.kind != MetricKind::Histogram
+                            }),
+                        );
+                        sites.insert(family_name.to_owned());
+                    } else if name.starts_with("brain_") || name.starts_with("process_") {
+                        unrecognized.push((name, line));
+                    }
+                } else if macro_name == "writeln!" {
+                    if let Some(arg) = args.get(1) {
+                        if let Some(name) = writeln_metric_name(arg) {
+                            unrecognized.push((name.to_string(), line));
                         }
                     }
-                });
-                match (name, labels) {
-                    (Some(name), Some(labels)) => Some((name.to_string(), labels)),
-                    _ => None,
-                }
-            } else {
-                continue;
-            };
-
-            let line = text[..start].bytes().filter(|b| *b == b'\n').count() + 1;
-            if let Some((name, labels)) = site {
-                let family_name = ["_bucket", "_sum", "_count"]
-                    .into_iter()
-                    .filter_map(|suffix| name.strip_suffix(suffix))
-                    .find(|base| {
-                        families
-                            .get(*base)
-                            .is_some_and(|family| family.kind == MetricKind::Histogram)
-                    })
-                    .unwrap_or(&name);
-                if let Some(family) = families.get_mut(family_name) {
-                    family.site_count += 1;
-                    family.labels.extend(
-                        labels
-                            .into_iter()
-                            .filter(|label| label != "le" || family.kind != MetricKind::Histogram),
-                    );
-                    sites.insert(family_name.to_owned());
-                } else if name.starts_with("brain_") || name.starts_with("process_") {
+                } else if macro_name.starts_with("emit_") {
+                    let name = args
+                        .get(1)
+                        .and_then(|arg| literal(arg))
+                        .unwrap_or("<unresolved>")
+                        .to_string();
                     unrecognized.push((name, line));
                 }
-            } else if macro_name == "writeln!" {
-                if let Some(arg) = args.get(1) {
-                    if let Some(name) = writeln_metric_name(arg) {
-                        unrecognized.push((name.to_string(), line));
-                    }
-                }
-            } else if macro_name.starts_with("emit_") {
-                let name = args
-                    .get(1)
-                    .and_then(|arg| literal(arg))
-                    .unwrap_or("<unresolved>")
-                    .to_string();
-                unrecognized.push((name, line));
             }
         }
 

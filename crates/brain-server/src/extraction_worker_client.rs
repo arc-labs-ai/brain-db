@@ -218,83 +218,131 @@ impl ExtractionWorkerMetrics {
         } else {
             words[0]
         };
-        let gauge = "brain_extraction_worker_windows_in_flight";
-        emit_header(out, gauge, "Encoder windows currently running.", "gauge");
-        emit_scalar(out, gauge, in_flight);
-        let refusals = "brain_extraction_worker_window_refusals_total";
         emit_header(
             out,
-            refusals,
+            "brain_extraction_worker_windows_in_flight",
+            "Encoder windows currently running.",
+            "gauge",
+        );
+        emit_scalar(out, "brain_extraction_worker_windows_in_flight", in_flight);
+        emit_header(
+            out,
+            "brain_extraction_worker_window_refusals_total",
             "Windows too large to admit on their own.",
             "counter",
         );
-        emit_scalar(out, refusals, words[1]);
-        let wait = "brain_extraction_worker_admission_wait_ms";
+        emit_scalar(
+            out,
+            "brain_extraction_worker_window_refusals_total",
+            words[1],
+        );
         emit_header(
             out,
-            wait,
+            "brain_extraction_worker_admission_wait_ms",
             "Time a window waited for activation memory and a compute thread.",
             "histogram",
         );
         for (bound, count) in BOUNDS_MS.into_iter().zip(words[4..].iter()) {
-            writeln!(out, "{wait}_bucket{{le=\"{bound}\"}} {count}").expect("write to string");
+            writeln!(
+                out,
+                "brain_extraction_worker_admission_wait_ms_bucket{{le=\"{bound}\"}} {count}"
+            )
+            .expect("write to string");
         }
-        writeln!(out, "{wait}_bucket{{le=\"+Inf\"}} {}", words[2]).expect("write to string");
-        emit_scalar(out, &format!("{wait}_count"), words[2]);
-        writeln!(out, "{wait}_sum {}", words[3] as f64 / 1000.0).expect("write to string");
+        writeln!(
+            out,
+            "brain_extraction_worker_admission_wait_ms_bucket{{le=\"+Inf\"}} {}",
+            words[2]
+        )
+        .expect("write to string");
+        emit_scalar(
+            out,
+            "brain_extraction_worker_admission_wait_ms_count",
+            words[2],
+        );
+        writeln!(
+            out,
+            "brain_extraction_worker_admission_wait_ms_sum {}",
+            words[3] as f64 / 1000.0
+        )
+        .expect("write to string");
     }
 
     pub fn expose(&self, out: &mut String) {
         self.expose_admission(out);
-        for (name, help, kind, value) in [
-            (
-                "brain_extraction_worker_up",
-                "Whether the extraction worker has loaded its model and is serving.",
-                "gauge",
-                u64::from(self.up.load(Relaxed)),
-            ),
-            (
-                "brain_extraction_worker_cold_starts_total",
-                "Classifier worker process starts.",
-                "counter",
-                self.starts.get(),
-            ),
-            (
-                "brain_extraction_worker_restarts_total",
-                "Classifier worker process starts after a fault.",
-                "counter",
-                self.restarts.get(),
-            ),
-            (
-                "brain_extraction_worker_model_load_failures_total",
-                "Classifier batches rejected because the worker model could not load.",
-                "counter",
-                self.model_load_failures.get(),
-            ),
-            (
-                "brain_extraction_worker_progress_stalls_total",
-                "Classifier exchanges that exceeded the idle deadline.",
-                "counter",
-                self.progress_stalls.get(),
-            ),
-            (
-                "brain_extraction_worker_batch_splits_total",
-                "Timed-out classifier batches split before retry.",
-                "counter",
-                self.batch_splits.get(),
-            ),
-        ] {
-            emit_header(out, name, help, kind);
-            emit_scalar(out, name, value);
-        }
-        let name = "brain_extraction_worker_batch_ms";
         emit_header(
             out,
-            name,
+            "brain_extraction_worker_up",
+            "Whether the extraction worker has loaded its model and is serving.",
+            "gauge",
+        );
+        emit_scalar(
+            out,
+            "brain_extraction_worker_up",
+            u64::from(self.up.load(Relaxed)),
+        );
+        emit_header(
+            out,
+            "brain_extraction_worker_cold_starts_total",
+            "Classifier worker process starts.",
+            "counter",
+        );
+        emit_scalar(
+            out,
+            "brain_extraction_worker_cold_starts_total",
+            self.starts.get(),
+        );
+        emit_header(
+            out,
+            "brain_extraction_worker_restarts_total",
+            "Classifier worker process starts after a fault.",
+            "counter",
+        );
+        emit_scalar(
+            out,
+            "brain_extraction_worker_restarts_total",
+            self.restarts.get(),
+        );
+        emit_header(
+            out,
+            "brain_extraction_worker_model_load_failures_total",
+            "Classifier batches rejected because the worker model could not load.",
+            "counter",
+        );
+        emit_scalar(
+            out,
+            "brain_extraction_worker_model_load_failures_total",
+            self.model_load_failures.get(),
+        );
+        emit_header(
+            out,
+            "brain_extraction_worker_progress_stalls_total",
+            "Classifier exchanges that exceeded the idle deadline.",
+            "counter",
+        );
+        emit_scalar(
+            out,
+            "brain_extraction_worker_progress_stalls_total",
+            self.progress_stalls.get(),
+        );
+        emit_header(
+            out,
+            "brain_extraction_worker_batch_splits_total",
+            "Timed-out classifier batches split before retry.",
+            "counter",
+        );
+        emit_scalar(
+            out,
+            "brain_extraction_worker_batch_splits_total",
+            self.batch_splits.get(),
+        );
+        emit_header(
+            out,
+            "brain_extraction_worker_batch_ms",
             "Classifier batch latency in milliseconds.",
             "histogram",
         );
-        emit_histogram(out, name, "", &self.batches);
+        emit_histogram(out, "brain_extraction_worker_batch_ms", "", &self.batches);
     }
 }
 
