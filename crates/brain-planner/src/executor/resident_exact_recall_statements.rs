@@ -2,6 +2,7 @@ use brain_core::{StatementObject, StatementValue};
 use brain_index::{LexicalFilters, LexicalQuery, LexicalRetrieverConfig, LexicalScope};
 use brain_metadata::schema::predicate::predicate_get;
 use brain_metadata::statement::embed_text::{bound_embed_text, render_statement_value};
+use brain_metadata::statement::LiveStatement;
 use brain_metadata::tables::entity_mention::{
     citation_key_of_by_memory, mention_key_of_by_memory, MentionPayload,
     ENTITY_MENTIONS_BY_MEMORY_TABLE, ENTITY_MENTIONS_TABLE, ENTITY_MENTION_CITATIONS_TABLE,
@@ -20,22 +21,6 @@ pub struct StatementMatches {
 
 fn index_error(error: impl std::fmt::Display) -> ResidentSpaceRecordsError {
     ResidentSpaceRecordsError::SearchIndex(error.to_string())
-}
-
-fn live_source(statement: &StatementMetadata, scope: RowScope) -> Option<MemoryId> {
-    if statement.namespace_id != scope.namespace_id
-        || statement.space_id_bytes != scope.space_id_bytes
-        || statement.tombstoned != 0
-        || statement.superseded_by_bytes.is_some()
-        || withdrawn_by_operation(statement.currency)
-        || statement.evidence_overflow_id_bytes.is_some()
-    {
-        return None;
-    }
-    let [source] = statement.evidence_inline.as_slice() else {
-        return None;
-    };
-    Some(MemoryId::from_be_bytes(source.memory_id_bytes))
 }
 
 struct MentionReads {
@@ -112,17 +97,226 @@ impl MentionReads {
     }
 }
 
-pub struct StatementSearch<'a> {
+#[derive(Clone, Copy)]
+struct LexicalStatementScorer<'a> {
     pub retriever: &'a dyn LexicalRetriever,
     pub sessions: &'a [u64],
-    pub record_time: Option<u64>,
+}
+
+/// The snapshot and key access shared by all statement scorers in this recall.
+pub struct StatementScoreQuery<'a, 'snapshot> {
+    cue: &'a str,
+    scope: RowScope,
+    space: brain_core::SpaceId,
+    budget: OperatorBudget,
+    read: RecallRead<'snapshot>,
+    keys: &'a mut dyn StatementKeys,
+}
+
+impl StatementScoreQuery<'_, '_> {
+    pub fn cue(&self) -> &str {
+        self.cue
+    }
+    pub fn scope(&self) -> RowScope {
+        self.scope
+    }
+    pub fn budget(&self) -> OperatorBudget {
+        self.budget
+    }
+    pub fn snapshot(&self) -> &redb::ReadTransaction {
+        self.read.snapshot.txn
+    }
+    pub fn check(&self) -> Result<(), QueryExecutionError> {
+        self.read.context.check().map_err(Into::into)
+    }
+    pub fn keys(
+        &mut self,
+        subject: Option<SubjectId>,
+    ) -> Result<&dyn SubjectDataKeys, QueryExecutionError> {
+        self.keys.for_statement_subject(self.read.context, subject)
+    }
+}
+
+trait StatementKeys {
+    fn for_statement_subject(
+        &mut self,
+        context: &ExecutionContext<'_>,
+        subject: Option<SubjectId>,
+    ) -> RecallResult<&dyn SubjectDataKeys>;
+}
+
+impl<K, F> StatementKeys for RecallKeys<'_, K, F>
+where
+    K: SubjectDataKeys,
+    F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+{
+    fn for_statement_subject(
+        &mut self,
+        context: &ExecutionContext<'_>,
+        subject: Option<SubjectId>,
+    ) -> RecallResult<&dyn SubjectDataKeys> {
+        Ok(self.for_subject(context, subject)?)
+    }
+}
+
+pub trait StatementScorer {
+    fn score(
+        &self,
+        query: &mut StatementScoreQuery<'_, '_>,
+    ) -> Result<Vec<RankedItem>, QueryExecutionError>;
+}
+
+impl StatementScorer for LexicalStatementScorer<'_> {
+    fn score(&self, query: &mut StatementScoreQuery<'_, '_>) -> RecallResult<Vec<RankedItem>> {
+        let terms = lexical_terms(query.cue);
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let top_k = query.budget.candidates() as usize;
+        let candidates = self
+            .retriever
+            .retrieve(
+                brain_core::NamespaceId::from(query.scope.namespace_id),
+                &[query.space],
+                &LexicalQuery {
+                    terms,
+                    filters: LexicalFilters {
+                        session_ids: self.sessions.to_vec(),
+                        ..LexicalFilters::default()
+                    },
+                    ..LexicalQuery::default()
+                },
+                LexicalScope::StatementText,
+                &LexicalRetrieverConfig {
+                    top_k,
+                    ..LexicalRetrieverConfig::default()
+                },
+            )
+            .map_err(index_error)?;
+        query.check()?;
+        Ok(candidates)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Scorer<'a> {
+    Lexical(LexicalStatementScorer<'a>),
+    Custom(&'a dyn StatementScorer),
+}
+
+impl StatementScorer for Scorer<'_> {
+    fn score(&self, query: &mut StatementScoreQuery<'_, '_>) -> RecallResult<Vec<RankedItem>> {
+        match self {
+            Self::Lexical(scorer) => scorer.score(query),
+            Self::Custom(scorer) => scorer.score(query),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct StatementLane<'a> {
+    scorer: Scorer<'a>,
+    budget: OperatorBudget,
+    tag: &'static str,
+    record_time: Option<u64>,
+}
+
+impl<'a> StatementLane<'a> {
+    pub fn new(
+        scorer: &'a dyn StatementScorer,
+        budget: OperatorBudget,
+        tag: &'static str,
+        record_time: Option<u64>,
+    ) -> Self {
+        Self {
+            scorer: Scorer::Custom(scorer),
+            budget,
+            tag,
+            record_time,
+        }
+    }
+
+    pub fn lexical(
+        retriever: &'a dyn LexicalRetriever,
+        sessions: &'a [u64],
+        record_time: Option<u64>,
+    ) -> Self {
+        Self {
+            scorer: Scorer::Lexical(LexicalStatementScorer {
+                retriever,
+                sessions,
+            }),
+            budget: OperatorBudget::default(),
+            tag: "lexical",
+            record_time,
+        }
+    }
+
+    pub fn admit(self, ceiling: OperatorBudget) -> Result<Self, QueryExecutionError> {
+        if matches!(self.scorer, Scorer::Lexical(_)) {
+            return Ok(Self {
+                budget: ceiling,
+                ..self
+            });
+        }
+        if self.budget.candidates() == 0
+            || self.budget.candidates() > ceiling.candidates()
+            || self.budget.rows() > ceiling.rows()
+            || self.budget.bytes() > ceiling.bytes()
+            || self.budget.fanout() > ceiling.fanout()
+        {
+            return Err(QueryBudgetError::CeilingExceeded.into());
+        }
+        Ok(self)
+    }
+
+    pub fn budget(&self) -> OperatorBudget {
+        self.budget
+    }
+    pub fn tag(&self) -> &'static str {
+        self.tag
+    }
+}
+
+#[derive(Default)]
+pub struct StatementLanes<'a> {
+    lexical: Option<StatementLane<'a>>,
+    additional: [Option<StatementLane<'a>>; 2],
+}
+
+impl<'a> StatementLanes<'a> {
+    pub fn set_lexical(
+        &mut self,
+        retriever: &'a dyn LexicalRetriever,
+        sessions: &'a [u64],
+        record_time: Option<u64>,
+    ) {
+        self.lexical = Some(StatementLane::lexical(retriever, sessions, record_time));
+    }
+
+    pub fn add(&mut self, lane: StatementLane<'a>) -> RecallResult<()> {
+        if lane.tag() == "lexical" || self.iter().any(|existing| existing.tag() == lane.tag()) {
+            return Err(QueryExecutionError::InvalidRecallPlan);
+        }
+        let slot = self
+            .additional
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .ok_or(QueryExecutionError::InvalidRecallPlan)?;
+        *slot = Some(lane);
+        Ok(())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &StatementLane<'a>> {
+        self.lexical.iter().chain(self.additional.iter().flatten())
+    }
 }
 
 pub fn statement_matches<K, F>(
     space: &ResidentSpaceUse,
     read: RecallRead<'_>,
     inputs: &ExactRecallInputs<'_>,
-    budget: OperatorBudget,
+    lane: &StatementLane<'_>,
     accepts: &impl Fn(&MemoryMetadata) -> bool,
     keys: &mut RecallKeys<'_, K, F>,
 ) -> RecallResult<StatementMatches>
@@ -130,37 +324,17 @@ where
     K: SubjectDataKeys,
     F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
 {
-    let search = inputs
-        .statements
-        .as_ref()
-        .ok_or(QueryExecutionError::InvalidRecallPlan)?;
-    let terms = lexical_terms(inputs.cue);
-    if terms.is_empty() {
-        return Ok(StatementMatches::default());
-    }
     let scope = RowScope::new(space.records.namespace, space.identity().space());
-    let top_k = budget.candidates() as usize;
-    let candidates = search
-        .retriever
-        .retrieve(
-            space.records.namespace,
-            &[space.identity().space()],
-            &LexicalQuery {
-                terms,
-                filters: LexicalFilters {
-                    session_ids: search.sessions.to_vec(),
-                    ..LexicalFilters::default()
-                },
-                ..LexicalQuery::default()
-            },
-            LexicalScope::StatementText,
-            &LexicalRetrieverConfig {
-                top_k,
-                ..LexicalRetrieverConfig::default()
-            },
-        )
-        .map_err(index_error)?;
-    read.context.check()?;
+    let top_k = lane.budget.candidates() as usize;
+    let mut query = StatementScoreQuery {
+        cue: inputs.cue,
+        scope,
+        space: space.identity().space(),
+        budget: lane.budget,
+        read,
+        keys,
+    };
+    let candidates = lane.scorer.score(&mut query)?;
     let mut result = StatementMatches::default();
     if candidates.is_empty() {
         return Ok(result);
@@ -182,30 +356,32 @@ where
             continue;
         };
         let statement = statement.value();
-        if search
+        if lane
             .record_time
             .is_some_and(|at| statement.extracted_at_unix_nanos > at)
         {
             continue;
         }
-        let Some(memory) = live_source(&statement, scope) else {
+        let Some(live) = LiveStatement::resolve(&statement, scope, |memory| {
+            if inputs
+                .overlay
+                .as_ref()
+                .is_some_and(|overlay| overlay.is_tombstoned(memory))
+            {
+                return Ok(None);
+            }
+            space.read_memory_row_from(read.table, memory)
+        })?
+        else {
             continue;
         };
-        if inputs
-            .overlay
-            .as_ref()
-            .is_some_and(|overlay| overlay.is_tombstoned(memory))
-        {
-            continue;
-        }
-        let Some(row) = space.read_memory_from(read.table, memory)? else {
-            continue;
-        };
-        if !accepts(&row) {
+        let row = live.source();
+        let memory = MemoryId::from_be_bytes(row.memory_id_bytes);
+        if !accepts(row) {
             continue;
         }
         let row_keys = keys.for_subject(read.context, row.subject())?;
-        let Some(view) = render(txn, &mentions, scope, memory, &statement, row_keys)? else {
+        let Some(view) = render(txn, &mentions, scope, memory, live.statement(), row_keys)? else {
             continue;
         };
         let matches = result.by_memory.entry(memory).or_insert_with(|| {

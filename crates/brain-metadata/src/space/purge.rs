@@ -109,7 +109,6 @@ use crate::tables::statement::{
     STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_PREDICATE_ID_TABLE,
     STATEMENTS_BY_PREDICATE_TABLE, STATEMENTS_BY_SESSION_TABLE, STATEMENTS_BY_SUBJECT_ID_TABLE,
     STATEMENTS_BY_SUBJECT_TABLE, STATEMENTS_TABLE, STATEMENT_CHAIN_TABLE,
-    STATEMENT_EMBED_QUEUE_TABLE,
 };
 use crate::tables::text::TEXTS_TABLE;
 use crate::tables::vector_pointer::memory_vector_pointer_remove;
@@ -668,7 +667,6 @@ fn purge_statements(
 ) -> Result<u64, SpacePurgeError> {
     let mut erased = 0u64;
     for id in ids {
-        wtxn.open_table(STATEMENT_EMBED_QUEUE_TABLE)?.remove(id)?;
         let row = {
             let table = wtxn.open_table(STATEMENTS_TABLE)?;
             let hit = table.get(id)?;
@@ -2876,7 +2874,6 @@ mod tests {
             count!("statements_by_evidence", STATEMENTS_BY_EVIDENCE_TABLE),
             count!("statements_by_session", STATEMENTS_BY_SESSION_TABLE),
             count!("statement_chain", STATEMENT_CHAIN_TABLE),
-            count!("statement_embed_queue", STATEMENT_EMBED_QUEUE_TABLE),
             count_aid!(
                 "statement_question_vectors",
                 crate::aids::tables::STATEMENT_QUESTION_VECTORS_TABLE

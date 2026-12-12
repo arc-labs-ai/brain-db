@@ -55,7 +55,7 @@ use crate::tables::scope::RowScope;
 use crate::tables::statement::{
     evidence_overflow_key, tombstone_reason as stmt_tombstone_reason, EvidenceEntryRow,
     EvidenceOverflow, StatementMetadata, EVIDENCE_OVERFLOW_TABLE, STATEMENTS_BY_EVIDENCE_TABLE,
-    STATEMENTS_TABLE, STATEMENT_EMBED_QUEUE_TABLE,
+    STATEMENTS_TABLE,
 };
 
 /// Confidence threshold below which a statement that loses its only
@@ -1073,12 +1073,6 @@ fn revert_statement(
             new_conf,
             &dep_bytes,
         )?;
-        // Re-enqueue for Statement-HNSW embedding — tombstone dropped the
-        // queue row, so a restored row must re-embed to be findable.
-        {
-            let mut q = wtxn.open_table(STATEMENT_EMBED_QUEUE_TABLE)?;
-            q.insert(&dep_bytes, &now_unix_nanos)?;
-        }
         summary.statements_untombstoned += 1;
     } else if !was_tombstoned {
         // Row stayed live through the FORGET (evidence-dropped / kept-

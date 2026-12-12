@@ -17,15 +17,15 @@
 //! - `cell`: the write path into a cell — the verdict and the rows it
 //!   writes.
 //! - `row_write`: the row writes every statement mutation shares.
-//! - [`embed_queue`]: statements awaiting an embedding.
 //! - [`embed_text`]: the canonical text the Statement HNSW embeds.
 
 mod cell;
 pub mod crud;
-pub mod embed_queue;
 pub mod embed_text;
 pub mod evidence;
 pub mod list;
+mod live;
+pub use live::{withdrawn_by_operation, LiveStatement, StatementEligibility};
 pub mod resolve;
 mod row_write;
 pub mod supersede;
@@ -41,10 +41,6 @@ pub use crud::{
     flip_by_subject_to_current, rekey_predicate_index, remove_from_predicate_index,
     remove_from_session_index, statement_create, statement_create_resolved, statement_get,
     statement_schema_version, write_statement_rows,
-};
-pub use embed_queue::{
-    statement_embed_queue_len, statement_embed_queue_peek, statement_embed_queue_remove,
-    statement_embed_queue_remove_many, statement_embed_queue_seed_all_live,
 };
 pub use embed_text::{render_embed_text, render_statement_value};
 pub use evidence::{

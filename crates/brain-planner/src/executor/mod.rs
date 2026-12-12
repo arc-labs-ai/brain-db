@@ -33,6 +33,7 @@ pub use reasoning_read::ResidentReasoning;
 pub use resident_space_links::{
     plan_space_links, propose_space_links, PlannedSpaceLinks, SpaceLinkPlan, TEMPORAL_PROBE_ROWS,
 };
+pub use resident_space_records::statement_lanes;
 pub use resident_space_records::{
     ClaimOutcome, ClosedSpaceRecords, DrainingSpaceRecords, ExactRecallInputs, ExactRecallMetrics,
     ExactRecallOutput, ProcessLexicalAnalyzer, RecallLaneMetrics, RecordsFrontier,

@@ -16,7 +16,6 @@
 //! | overflow row | 9 entries | **absent** |
 //! | `statements_by_evidence` | 9 | **0** |
 //! | `statement_chain` | 1 | **0** |
-//! | `statement_embed_queue` | 1 | **0** |
 //!
 //! Not a dangling reference but a **half-committed statement**: the primary
 //! row went in at step 1 of `insert_new_statement`, step 7 failed on the
@@ -58,7 +57,6 @@ use brain_metadata::tables::memory::{memory_scope_index_put, MemoryMetadata, MEM
 use brain_metadata::tables::statement::{
     metadata_from_statement, StatementMetadata, EVIDENCE_OVERFLOW_TABLE,
     STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_TABLE, STATEMENT_CHAIN_TABLE,
-    STATEMENT_EMBED_QUEUE_TABLE,
 };
 use brain_metadata::{DeclScope, MetadataDb, RowScope};
 use brain_storage::recovery::{MetadataSink, MetadataSinkError};
@@ -265,11 +263,8 @@ fn resolved_evidence(db: &redb::Database, id: StatementId) -> Option<Vec<Evidenc
     }
 }
 
-/// `(overflow rows, by_evidence rows, chain rows, embed-queue rows)` — the
-/// four tables a statement's evidence reaches. Comparing all four is what
-/// catches the half-commit: the primary row looked healthy in every one of
-/// them that was empty.
-fn evidence_tables(db: &redb::Database) -> (usize, usize, usize, usize) {
+/// Counts the overflow, reverse-evidence and chain rows.
+fn evidence_tables(db: &redb::Database) -> (usize, usize, usize) {
     let rtxn = db.begin_read().unwrap();
     let count = |n: usize| n;
     (
@@ -289,13 +284,6 @@ fn evidence_tables(db: &redb::Database) -> (usize, usize, usize, usize) {
         ),
         count(
             rtxn.open_table(STATEMENT_CHAIN_TABLE)
-                .unwrap()
-                .iter()
-                .unwrap()
-                .count(),
-        ),
-        count(
-            rtxn.open_table(STATEMENT_EMBED_QUEUE_TABLE)
                 .unwrap()
                 .iter()
                 .unwrap()
@@ -487,13 +475,7 @@ fn a_clean_replay_leaves_no_statement_citing_a_missing_overflow_row() {
     assert_eq!(checked, 2, "the 9- and 40-entry claims spilled");
 }
 
-/// A replayed overflow create lands the same four evidence tables the live
-/// write did — not just the primary row.
-///
-/// This is the half-commit: before the fix the primary row was present and
-/// `statements_by_evidence`, `statement_chain` and the embed queue were all
-/// empty, because `insert_new_statement` failed at step 7 after step 1 had
-/// already run and recovery committed the transaction anyway.
+/// Replaying an overflow create rebuilds the same evidence indexes as a live write.
 #[test]
 fn a_replayed_overflow_create_rebuilds_every_index_the_live_write_wrote() {
     let subject = EntityId::new();
@@ -505,9 +487,8 @@ fn a_replayed_overflow_create_rebuilds_every_index_the_live_write_wrote() {
     let want = evidence_tables(live.db());
     assert_eq!(
         want,
-        (1, 9, 1, 1),
-        "the live write: one overflow row, nine by-evidence rows, one chain \
-         row, one embed-queue row"
+        (1, 9, 1),
+        "the live write: one overflow row, nine by-evidence rows, one chain row"
     );
 
     let (_dr, mut rep, _) = seeded(subject, &ev);

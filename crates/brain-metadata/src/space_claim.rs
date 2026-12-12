@@ -874,7 +874,6 @@ mod tests {
             STATEMENTS_BY_OBJECT_ENTITY_TABLE, STATEMENTS_BY_PREDICATE_ID_TABLE,
             STATEMENTS_BY_PREDICATE_TABLE, STATEMENTS_BY_SESSION_TABLE,
             STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENT_CHAIN_TABLE,
-            STATEMENT_EMBED_QUEUE_TABLE,
         };
         let objects = [
             (
@@ -903,7 +902,6 @@ mod tests {
             assert_eq!(table_len(&rtxn, STATEMENTS_BY_SESSION_TABLE), 1);
             assert_eq!(table_len(&rtxn, STATEMENTS_BY_EVIDENCE_TABLE), 1);
             assert_eq!(table_len(&rtxn, STATEMENT_CHAIN_TABLE), 1);
-            assert_eq!(table_len(&rtxn, STATEMENT_EMBED_QUEUE_TABLE), 1);
             assert_eq!(
                 table_len(&rtxn, STATEMENTS_BY_OBJECT_ENTITY_TABLE),
                 object_entity_rows

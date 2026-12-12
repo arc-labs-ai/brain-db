@@ -312,8 +312,8 @@ pub struct RealWriterHandle {
     /// space's lexical documents is published to them after its write
     /// commits, so a single-op write and a transaction batch index alike.
     lexical: crate::index::text_indexer::LexicalUpdates,
-    /// Per-shard question-bridge pool, shared with the retriever, the
-    /// StatementEmbedWorker and the rebuild path. A committed
+    /// Per-shard question-bridge pool, shared with the retriever and
+    /// rebuild path. A committed
     /// `Phase::Tombstone(Statement)` tombstones every question point the
     /// statement owns, so the pool stops spending probe slots on a
     /// retired statement before the next rebuild. `None` on a writer

@@ -12,7 +12,6 @@
 //! - [`STATEMENTS_BY_SESSION_TABLE`]        — session-anchored listing.
 //! - [`STATEMENT_CHAIN_TABLE`]              — supersession-chain traversal.
 //! - [`EVIDENCE_OVERFLOW_TABLE`]            — long evidence lists that don't fit inline.
-//! - [`STATEMENT_EMBED_QUEUE_TABLE`]        — statements awaiting an embedding.
 //!
 //! `StatementMetadata.evidence_inline` is a parallel structure
 //! carrying confidence + timestamp + extractor, and the typed
@@ -272,22 +271,6 @@ pub fn evidence_overflow_scope_bounds(
         evidence_overflow_key(scope, [0xff; 16]),
     )
 }
-
-/// Queue of statement ids awaiting Statement-HNSW embedding.
-///
-/// Populated by `insert_new_statement` (statement create + supersede paths)
-/// and drained by the per-shard `StatementEmbedWorker`. Tombstone removes
-/// the row so a forget cascade doesn't pull a doomed statement into the
-/// HNSW. The value is the enqueue timestamp in unix nanos — used only for
-/// observability (worker logs "oldest pending" age), not for ordering.
-///
-/// A redb table rather than an in-memory channel for two reasons:
-/// crash-safe — a shard that restarts after extractor commit but before
-/// the worker drains still has the queue rows; and naturally idempotent —
-/// re-running the worker on the same row does not double-insert because
-/// the worker removes the row only after a successful HNSW write.
-pub const STATEMENT_EMBED_QUEUE_TABLE: TableDefinition<'static, [u8; 16], u64> =
-    TableDefinition::new("statement_embed_queue");
 
 // ---------------------------------------------------------------------------
 // Tombstone-reason discriminant.

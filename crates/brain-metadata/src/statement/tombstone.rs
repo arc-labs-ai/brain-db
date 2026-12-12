@@ -8,7 +8,7 @@ use brain_core::StatementId;
 use brain_core::TombstoneReason;
 use redb::{ReadableTable, WriteTransaction};
 
-use crate::tables::statement::{StatementMetadata, STATEMENTS_TABLE, STATEMENT_EMBED_QUEUE_TABLE};
+use crate::tables::statement::{StatementMetadata, STATEMENTS_TABLE};
 
 use super::StatementOpError;
 
@@ -121,14 +121,6 @@ pub fn statement_tombstone(
             row.confidence,
             &row.statement_id_bytes,
         )?;
-    }
-    // Drop any pending embed-queue row — a tombstoned statement does
-    // not belong in the Statement HNSW. The worker filters tombstoned
-    // rows defensively too, but removing here keeps the queue small
-    // and avoids paying an embedding cost on a doomed row.
-    {
-        let mut q = wtxn.open_table(STATEMENT_EMBED_QUEUE_TABLE)?;
-        q.remove(&row.statement_id_bytes)?;
     }
     // A tombstoned statement stops being a probe target for the question
     // bridge, and its question vectors go with it — but not here and not in

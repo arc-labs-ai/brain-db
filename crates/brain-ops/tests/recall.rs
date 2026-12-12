@@ -940,3 +940,221 @@ fn statement_lane_filters_withdrawn_claims_and_bounds_executor_work() {
         )
     }
 }
+
+#[test]
+fn live_statement_rule_is_shared() {
+    use brain_core::{
+        EntityId, EvidenceEntry, EvidenceRef, ExtractorId, MemoryId, NamespaceId, Polarity,
+        SourceGroup, Statement, StatementId, StatementKind, StatementObject, StatementValue,
+        SubjectRef, WriterChannel,
+    };
+    use brain_index::{
+        LexicalError, LexicalQuery, LexicalRetriever, LexicalRetrieverConfig, LexicalScope,
+        RankedItem, RankedItemId,
+    };
+    use brain_metadata::schema::predicate::predicate_intern_or_get;
+    use brain_metadata::statement::resolve::currency_byte;
+    use brain_metadata::tables::entity_mention::{
+        put_mention_and_citation, EntityMentionRow, MentionAad, MentionCitation,
+        MentionCitationRow, MentionIdentity, MentionPayload, MentionSequence, SubjectDataKeys,
+    };
+    use brain_metadata::tables::scope::RowScope;
+    use brain_metadata::tables::statement::{metadata_from_statement, STATEMENTS_TABLE};
+    use brain_metadata::DeclScope;
+    use brain_planner::executor::ExactRecallInputs;
+    use brain_planner::query::{
+        BoundQuery, Fuse, Hydrate, LexicalTopK, Limit, LogicalPlan, PhysicalPlan, QueryScope,
+        RowPredicateSummary, SpacePlanContext, EXACT_RECALL_BUDGET,
+    };
+    use brain_planner::PlannerConfig;
+
+    struct Index {
+        candidates: Vec<RankedItem>,
+        calls: AtomicUsize,
+    }
+
+    impl LexicalRetriever for Index {
+        fn retrieve(
+            &self,
+            _: NamespaceId,
+            _: &[SpaceId],
+            query: &LexicalQuery,
+            scope: LexicalScope,
+            config: &LexicalRetrieverConfig,
+        ) -> Result<Vec<RankedItem>, LexicalError> {
+            assert_eq!(query.terms, ["planetarium"]);
+            assert_eq!(scope, LexicalScope::StatementText);
+            assert_eq!(config.top_k, 2);
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(self.candidates.clone())
+        }
+    }
+
+    run_in_glommio(|| async {
+        for case in [
+            "withdrawn",
+            "superseded",
+            "inactive source",
+            "foreign scope",
+            "tombstoned",
+        ] {
+            let fixture = build_fixture();
+            let source = MemoryId::from_raw(fixture.seed("He enjoyed the outing.").await);
+            let rejected = MemoryId::from_raw(fixture.seed("She read a book.").await);
+            let scope = RowScope::new(source.namespace(), fixture.space);
+            let db = redb::Database::open(fixture.paths.records()).unwrap();
+            let entity = EntityId::new();
+            let keys = InMemoryEntityKeys::new([8; 32]);
+            let mut candidates = Vec::new();
+            let txn = db.begin_write().unwrap();
+            let predicate = predicate_intern_or_get(
+                &txn,
+                DeclScope::space("brain", scope.space_id_bytes),
+                "traveled_to",
+                1,
+                1,
+            )
+            .unwrap();
+            for (index, memory) in [rejected, source].into_iter().enumerate() {
+                let id = StatementId::new();
+                let s = Statement::new_root(
+                    id,
+                    StatementKind::Fact,
+                    SubjectRef::Entity(entity),
+                    predicate,
+                    StatementObject::Value(StatementValue::Text("planetarium".into())),
+                    Polarity::Affirmed,
+                    TrustTier::Asserted,
+                    WriterChannel::first_party(1),
+                    0.99,
+                    EvidenceRef::inline_from_slice(&[EvidenceEntry::from_parts(
+                        memory,
+                        SourceGroup::from_group_id(1),
+                        0.99,
+                        1,
+                        ExtractorId::from(1),
+                    )]),
+                    ExtractorId::from(1),
+                    1,
+                    1,
+                );
+                let mut row = metadata_from_statement(&s, scope);
+                use brain_metadata::statement::{LiveStatement, StatementEligibility};
+                use brain_metadata::tables::memory::{flags, MEMORIES_TABLE};
+                let mut memories = txn.open_table(MEMORIES_TABLE).unwrap();
+                let mut source_row = memories.get(memory.to_be_bytes()).unwrap().unwrap().value();
+                if index == 0 {
+                    match case {
+                        "withdrawn" => row.currency = currency_byte::RETRACTED,
+                        "superseded" => {
+                            row.superseded_by_bytes = Some(StatementId::new().to_bytes())
+                        }
+                        "inactive source" => {
+                            source_row.set_flag(flags::ACTIVE, false);
+                            memories.insert(memory.to_be_bytes(), &source_row).unwrap();
+                            assert!(StatementEligibility::of(&row, scope).is_some());
+                        }
+                        "foreign scope" => row.space_id_bytes = *SpaceId::new().0.as_bytes(),
+                        "tombstoned" => row.tombstoned = 1,
+                        _ => unreachable!(),
+                    }
+                }
+                assert_eq!(
+                    LiveStatement::resolve(&row, scope, |_| Ok::<_, ()>(Some(source_row)))
+                        .unwrap()
+                        .is_some(),
+                    index == 1,
+                    "{case}",
+                );
+                txn.open_table(STATEMENTS_TABLE)
+                    .unwrap()
+                    .insert(id.to_bytes(), &row)
+                    .unwrap();
+                {
+                    let identity =
+                        MentionIdentity::new(scope, entity, 1, MentionSequence::FIRST, None);
+                    let aad = MentionAad::stable(scope, entity, None, 1, MentionSequence::FIRST);
+                    let sealed = keys
+                        .seal_mention(None, &aad, &MentionPayload::named("Frank Brown").encode())
+                        .unwrap();
+                    let spelling = EntityMentionRow::new(identity, sealed);
+                    let citation = MentionCitation::new(memory, SessionId::from(42), 1);
+                    let seal = keys
+                        .seal_mention(None, &citation_aad(scope, entity, memory), &[])
+                        .unwrap();
+                    let citation = MentionCitationRow::new(&spelling, citation, seal);
+                    put_mention_and_citation(&txn, scope, &spelling, &citation).unwrap();
+                }
+                candidates.push(RankedItem {
+                    id: RankedItemId::Statement(id),
+                    rank: index as u32 + 1,
+                    score: 1.0,
+                    snippet: None,
+                });
+            }
+            txn.commit().unwrap();
+            drop(db);
+            let index = Index {
+                candidates,
+                calls: AtomicUsize::new(0),
+            };
+            let resident = fixture.published.read(fixture.space);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let bound = BoundQuery::new(
+                QueryScope::from_authorized(resident.identity()),
+                Some("planetarium"),
+                None,
+                RowPredicateSummary::Unfiltered,
+                2,
+                deadline,
+            )
+            .unwrap();
+            let access = LogicalPlan::LexicalTopK(LexicalTopK::new(&bound, 2).unwrap());
+            let fused = LogicalPlan::Fuse(Fuse::new(vec![access]).unwrap());
+            let limit = LogicalPlan::Limit(Limit::new(fused, 2).unwrap());
+            let plan = LogicalPlan::Hydrate(Hydrate::new(limit, false).unwrap());
+            let stats = resident
+                .stats_for("planetarium", |_| Ok(InMemoryEntityKeys::new([8; 32])))
+                .unwrap();
+            let config = PlannerConfig::default();
+            let context = SpacePlanContext::new(&config, stats, EXACT_RECALL_BUDGET);
+            let plan =
+                PhysicalPlan::lower_exact_recall_planned(&bound, &plan, None, &context).unwrap();
+            let (mut hits, metrics) = resident
+                .execute_exact_recall(
+                    plan.plan(),
+                    QueryDeadline::new(deadline, Arc::default()),
+                    ExactRecallInputs::new("planetarium", None, 0.0).with_statement_search(
+                        &index,
+                        &[],
+                        None,
+                    ),
+                    |_| true,
+                    |_| Ok(InMemoryEntityKeys::new([8; 32])),
+                    true,
+                )
+                .unwrap()
+                .into_parts();
+            assert_eq!(index.calls.load(Ordering::Relaxed), 1);
+            let metrics = metrics.unwrap();
+            let (_, lane) = metrics
+                .lanes()
+                .find(|(kind, _)| *kind == brain_planner::retrieval::router::Retriever::Statement)
+                .unwrap();
+            assert_eq!(lane.rows_visited(), 2);
+            assert_eq!(hits.len(), 1, "{case}");
+            let mut hit = hits.pop().unwrap();
+            assert_eq!(hit.take_matched_statements()[0].subject, "Frank Brown");
+            let (row, text, _, _) = hit.into_parts();
+            assert_eq!(row.memory_id(), source);
+            assert_eq!(text, "He enjoyed the outing.");
+        }
+    });
+
+    fn citation_aad(scope: RowScope, entity: EntityId, memory: MemoryId) -> MentionAad {
+        MentionAad::citation(
+            MentionIdentity::new(scope, entity, 1, MentionSequence::FIRST, None),
+            MentionCitation::new(memory, SessionId::from(42), 1),
+        )
+    }
+}

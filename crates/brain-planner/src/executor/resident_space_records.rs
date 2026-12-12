@@ -3,6 +3,7 @@
 
 #[path = "resident_exact_recall.rs"]
 mod exact_recall;
+pub use exact_recall::statements as statement_lanes;
 pub use exact_recall::{
     ClaimOutcome, ExactRecallInputs, ExactRecallMetrics, ExactRecallOutput, RecallLaneMetrics,
 };

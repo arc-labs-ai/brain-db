@@ -185,7 +185,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
         STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
         STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE,
         STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENTS_TABLE,
-        STATEMENT_CHAIN_TABLE, STATEMENT_EMBED_QUEUE_TABLE,
+        STATEMENT_CHAIN_TABLE,
     };
     use text::TEXTS_TABLE;
     use vector_pointer::MEMORY_VECTOR_POINTERS_TABLE;
@@ -277,7 +277,6 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     let _ = wtxn.open_table(relation::RELATIONS_BY_SESSION_TABLE)?;
     let _ = wtxn.open_table(STATEMENT_CHAIN_TABLE)?;
     let _ = wtxn.open_table(EVIDENCE_OVERFLOW_TABLE)?;
-    let _ = wtxn.open_table(STATEMENT_EMBED_QUEUE_TABLE)?;
     let _ = wtxn.open_table(TEXTS_TABLE)?;
     let _ = wtxn.open_table(WORKER_CHECKPOINTS_TABLE)?;
     let _ = wtxn.open_table(COUNTER_RECONCILE_CURSOR_TABLE)?;

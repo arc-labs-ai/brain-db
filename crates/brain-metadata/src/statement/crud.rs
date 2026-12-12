@@ -18,7 +18,7 @@ use crate::tables::statement::{
     STATEMENTS_BY_EVIDENCE_TABLE, STATEMENTS_BY_OBJECT_ENTITY_TABLE,
     STATEMENTS_BY_PREDICATE_ID_TABLE, STATEMENTS_BY_PREDICATE_TABLE, STATEMENTS_BY_SESSION_TABLE,
     STATEMENTS_BY_SUBJECT_ID_TABLE, STATEMENTS_BY_SUBJECT_TABLE, STATEMENTS_TABLE,
-    STATEMENT_CHAIN_TABLE, STATEMENT_EMBED_QUEUE_TABLE,
+    STATEMENT_CHAIN_TABLE,
 };
 
 use super::resolve::CellEnding;
@@ -334,7 +334,7 @@ fn validate_against_predicate(
 
 /// Write a new statement's primary row and every secondary index: subject,
 /// subject-id, cell, predicate, predicate-id, session, object entity, event
-/// time, evidence, chain and the embed queue. The caller has already proved
+/// time, evidence and chain. The caller has already proved
 /// that every memory the statement names resides in `scope`.
 pub fn write_statement_rows(
     wtxn: &WriteTransaction,
@@ -487,18 +487,6 @@ pub fn write_statement_rows(
             &(ns, ag, m.chain_root_bytes, m.version),
             &m.statement_id_bytes,
         )?;
-    }
-
-    // 8. embed queue. The per-shard StatementEmbedWorker drains this
-    // table, embeds (subject + predicate + object) text, and writes
-    // the vector into StatementHnswIndex. Enqueuing here (rather than
-    // in an in-memory channel) means the worker survives crashes:
-    // an extractor commit followed by an immediate restart still has
-    // the queue row waiting. Tombstone removes the row so a doomed
-    // statement never reaches the HNSW.
-    {
-        let mut t = wtxn.open_table(STATEMENT_EMBED_QUEUE_TABLE)?;
-        t.insert(&m.statement_id_bytes, &s.extracted_at_unix_nanos)?;
     }
 
     // Defensive: tombstoned-status field. New rows aren't tombstoned;
@@ -2697,57 +2685,6 @@ mod tests {
             (got.confidence - 0.42).abs() < 1e-6,
             "got {}",
             got.confidence
-        );
-    }
-
-    #[test]
-    fn embed_queue_seed_all_live_reenqueues_live_statements() {
-        let (_dir, mut db) = open_db();
-        let subj = make_entity(&mut db, "Priya");
-        let obj1 = make_entity(&mut db, "Stripe");
-        let obj2 = make_entity(&mut db, "Plaid");
-        let pred = intern_fact_entity_pred(&mut db, "works_at");
-        let f1 = fresh_fact(subj, pred, obj1);
-        let f2 = fresh_fact(subj, pred, obj2);
-
-        let (id1, id2) = {
-            let wtxn = db.write_txn().unwrap();
-            let a = statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f1, 0)
-                .unwrap();
-            let b = statement_create(&wtxn, test_scope(), brain_core::SessionId::DEFAULT, &f2, 0)
-                .unwrap();
-            wtxn.commit().unwrap();
-            (a, b)
-        };
-
-        // `statement_create` auto-enqueues; simulate "embedded before a
-        // crash" by draining the queue, then assert it's empty.
-        {
-            let wtxn = db.write_txn().unwrap();
-            crate::statement::statement_embed_queue_remove_many(&wtxn, &[id1, id2]).unwrap();
-            wtxn.commit().unwrap();
-        }
-        {
-            let rtxn = db.read_txn().unwrap();
-            assert_eq!(
-                crate::statement::statement_embed_queue_len(&rtxn).unwrap(),
-                0
-            );
-        }
-
-        // Restart rebuild source: re-enqueue every live statement.
-        let seeded = {
-            let wtxn = db.write_txn().unwrap();
-            let n = crate::statement::statement_embed_queue_seed_all_live(&wtxn).unwrap();
-            wtxn.commit().unwrap();
-            n
-        };
-        assert_eq!(seeded, 2);
-
-        let rtxn = db.read_txn().unwrap();
-        assert_eq!(
-            crate::statement::statement_embed_queue_len(&rtxn).unwrap(),
-            2
         );
     }
 

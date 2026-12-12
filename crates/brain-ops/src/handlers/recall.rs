@@ -848,7 +848,7 @@ impl<'a> From<&'a RecallLaneMetrics> for ResidentTraceLane<'a> {
 
 struct ResidentTraceStages<'a> {
     lexical: Option<ResidentTraceLane<'a>>,
-    statements: Option<ResidentTraceLane<'a>>,
+    statements: Vec<ResidentTraceLane<'a>>,
     semantic: Option<ResidentTraceLane<'a>>,
     graph: Option<ResidentTraceLane<'a>>,
     graph_only: &'a [RankedItemId],
@@ -870,8 +870,9 @@ impl<'a> From<&'a ExactRecallMetrics> for ResidentTraceStages<'a> {
             lexical: metrics.lexical().map(ResidentTraceLane::from),
             statements: metrics
                 .lanes()
-                .find(|(retriever, _)| *retriever == Retriever::Statement)
-                .map(|(_, lane)| ResidentTraceLane::from(lane)),
+                .filter(|(retriever, _)| *retriever == Retriever::Statement)
+                .map(|(_, lane)| ResidentTraceLane::from(lane))
+                .collect(),
             semantic: metrics.semantic().map(ResidentTraceLane::from),
             graph,
             graph_only: metrics.graph_only(),
@@ -1019,7 +1020,7 @@ fn resident_recall_trace(
         lexical,
         resident_trace_retriever(Retriever::Semantic, stages.semantic.as_ref()),
     ];
-    if let Some(statements) = &stages.statements {
+    for statements in &stages.statements {
         retrievers.push(resident_trace_retriever(
             Retriever::Statement,
             Some(statements),
@@ -2112,7 +2113,7 @@ pub mod tests {
             snippet: None,
         }];
         let stages = ResidentTraceStages {
-            statements: None,
+            statements: Vec::new(),
             lexical: None,
             semantic: None,
             graph: Some(ResidentTraceLane {
@@ -2151,7 +2152,7 @@ pub mod tests {
         );
 
         let untraced_graph = ResidentTraceStages {
-            statements: None,
+            statements: Vec::new(),
             lexical: None,
             semantic: None,
             graph: None,
@@ -2209,7 +2210,7 @@ pub mod tests {
             .collect();
         let over_wire_count = u64::from(u32::MAX) + 1;
         let stages = ResidentTraceStages {
-            statements: None,
+            statements: Vec::new(),
             lexical: None,
             graph: None,
             graph_only: &[],
