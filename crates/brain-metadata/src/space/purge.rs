@@ -1587,6 +1587,11 @@ mod tests {
             .with_space_keys(std::sync::Arc::new(
                 crate::registry::keys::InMemorySpaceKeys::new(),
             ))
+            .with_statement_maintainers(std::sync::Arc::new(crate::StatementMaintainers::new(
+                vec![std::sync::Arc::new(crate::statement::SubjectPostingsMaintainer)],
+                Vec::new(),
+                0,
+            )))
             // The aid cache is a sibling file, attached by whoever opened the
             // store. A purge must reach it: the aid vectors are plaintext, and
             // a purge destroys the space key before releasing anything, so an
