@@ -48,7 +48,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use brain_core::CacheGrant;
-use redb::{Database, ReadTransaction, ReadableDatabase, WriteTransaction};
+use redb::{Database, ReadTransaction, WriteTransaction};
 
 use crate::db::{BudgetedOpen, StoreLifecycle, StoreRead};
 
@@ -353,6 +353,7 @@ impl AidWrite {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use redb::ReadableDatabase;
 
     /// Both the create path and the current-format reopen path hand redb the
     /// configured cache: a cache far below the workload evicts on each, and

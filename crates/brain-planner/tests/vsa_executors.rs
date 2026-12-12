@@ -32,11 +32,12 @@ use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::{MetadataDb, RowScope};
 use brain_planner::executor::analogical::{ANALOGICAL_FIT_MAX, ANALOGICAL_FIT_MIN};
 use brain_planner::executor::context::FixtureKeySources;
+use brain_planner::executor::infer;
 use brain_planner::plan::path::{EvidenceResponseStep, ScoringStep, TraversalStep};
 use brain_planner::plan::reason::AggregationStep as ReasonAggregation;
 use brain_planner::{
-    execute_path, execute_reason, ExecutorContext, InferenceKind, PathPlan, PlanStatus,
-    PlanTraceDirection, ReasonPlan, SharedMetadataDb, WriterHandle,
+    execute_path, ExecutorContext, InferenceKind, PathPlan, PlanStatus, PlanTraceDirection,
+    ReasonPlan, SharedMetadataDb, WriterHandle,
 };
 use brain_protocol::envelope::request::{ObservationInput, PlanBudget, PlanState, PlanStrategy};
 use uuid::Uuid;
@@ -627,7 +628,7 @@ async fn reason_singleton_base_does_not_damp_either_evidence_candidate() {
 
     let fix = build_fixture(3, &texts, &edges, dispatcher);
     let plan = reason_plan(fix.ids[0], 8);
-    let res = execute_reason(plan, &fix.ctx, false).await.unwrap();
+    let res = infer(plan, &fix.ctx, false).unwrap();
 
     let aligned_score = res
         .supporting
@@ -1020,7 +1021,7 @@ async fn reason_trace_disabled_by_default_leaves_trace_none() {
         .expect("mark_tombstoned must succeed in-test");
 
     let plan = reason_plan(fix.ids[0], 16);
-    let res = execute_reason(plan, &fix.ctx, false).await.unwrap();
+    let res = infer(plan, &fix.ctx, false).unwrap();
 
     assert!(
         res.trace.is_none(),
@@ -1040,7 +1041,7 @@ async fn reason_trace_records_considered_dropped_edges_and_score_breakdown() {
         .expect("mark_tombstoned must succeed in-test");
 
     let plan = reason_plan(fix.ids[0], 16);
-    let res = execute_reason(plan, &fix.ctx, true).await.unwrap();
+    let res = infer(plan, &fix.ctx, true).unwrap();
 
     let trace = res
         .trace
@@ -1193,7 +1194,7 @@ async fn reason_analogical_fit_bounded_nudge_favors_matching_predicate() {
     );
 
     let plan = reason_plan(fix.ids[0], 16);
-    let res = execute_reason(plan, &fix.ctx, true).await.unwrap();
+    let res = infer(plan, &fix.ctx, true).unwrap();
     let trace = res
         .trace
         .expect("trace = true must populate ReasonResult.trace");
@@ -1263,7 +1264,7 @@ async fn reason_analogical_fit_neutral_when_no_statement_resolves() {
         .expect("mark_tombstoned must succeed in-test");
 
     let plan = reason_plan(fix.ids[0], 16);
-    let res = execute_reason(plan, &fix.ctx, true).await.unwrap();
+    let res = infer(plan, &fix.ctx, true).unwrap();
     let trace = res
         .trace
         .expect("trace = true must populate ReasonResult.trace");
@@ -1308,7 +1309,7 @@ async fn reason_analogical_fit_never_resurrects_a_floor_dropped_item() {
 
     let mut plan = reason_plan(fix.ids[0], 16);
     plan.confidence_threshold = 0.4;
-    let res = execute_reason(plan, &fix.ctx, true).await.unwrap();
+    let res = infer(plan, &fix.ctx, true).unwrap();
 
     assert!(
         !res.supporting.iter().any(|e| e.memory_id == fix.ids[2]),
@@ -1365,7 +1366,7 @@ async fn reason_analogical_fit_retags_step_when_it_moves_confidence_materially()
     );
 
     let plan = reason_plan(fix.ids[0], 16);
-    let res = execute_reason(plan, &fix.ctx, false).await.unwrap();
+    let res = infer(plan, &fix.ctx, false).unwrap();
 
     assert_eq!(res.inference_kind, InferenceKind::AnalogicalInference);
 }

@@ -208,12 +208,14 @@ fn response_envelope(body: &ResponseBody) -> Option<ResponseEnvelope> {
     }
     let (op, outcome) = match body {
         ResponseBody::Error(error) => {
-            let outcome = if error.category == ErrorCategoryWire::Internal as u8
-                || error.category == ErrorCategoryWire::OperatorIntervention as u8
-            {
-                ReceiptOutcome::Failed { code: error.code }
+            let code = error.code as u16;
+            let outcome = if matches!(
+                error.category,
+                ErrorCategoryWire::Internal | ErrorCategoryWire::OperatorIntervention
+            ) {
+                ReceiptOutcome::Failed { code }
             } else {
-                ReceiptOutcome::Refused { code: error.code }
+                ReceiptOutcome::Refused { code }
             };
             (Opcode::EncodeReq.as_u16(), outcome)
         }

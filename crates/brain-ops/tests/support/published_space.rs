@@ -11,7 +11,10 @@ use brain_core::{
     EdgeKind, EdgeKindRef, MemoryId, MemoryKind, NamespaceId, NodeRef, SessionId, SpaceId,
     SubjectId, TrustTier,
 };
-use brain_crypto::{generate_kek, GenerationKeystore, KeyRing, LogSigner, MemoryReplica};
+use brain_crypto::{
+    generate_kek, GenerationBindingId, GenerationKeyNames, GenerationKeyReader, GenerationKeystore,
+    KeyRing, KeystoreError, LogSigner, MemoryReplica, NameTagMacKey,
+};
 use brain_embed::{Dispatcher, VECTOR_DIM};
 use brain_index::{
     IndexParams, RankedItem, SemanticError, SemanticQuery, SemanticRetriever,
@@ -25,9 +28,9 @@ use brain_metadata::{
         memory_payload::{seal, MemoryKeying, MemoryPayloadClass},
         text::TEXTS_TABLE,
     },
-    GenerationKeyState, GenerationRootKeys, InMemoryEntityKeys, MetadataDb, PublishedSpaceRecords,
-    RowScope, SpacePlacements, SpaceProvisionOutcome, SpacePublicationContinuation,
-    StagedSpaceRegistration, SubjectDataKeys,
+    GenerationKeyState, GenerationReadKeys, GenerationRootKeys, InMemoryEntityKeys, MetadataDb,
+    PublishedSpaceRecords, RowScope, SpacePlacements, SpaceProvisionOutcome,
+    SpacePublicationContinuation, StagedSpaceRegistration, SubjectDataKeys,
 };
 use brain_ops::{test_support, OpsContext, RequestCaller};
 use brain_planner::executor::{ResidentSpaceRead, ResidentSpaceRecords};
@@ -41,6 +44,9 @@ pub struct PublishedSpace {
     namespace: NamespaceId,
     spaces: Vec<FixtureSpace>,
     next_slot: Cell<u64>,
+    custody: Arc<FixtureCustody>,
+    ring: Arc<KeyRing>,
+    signer: LogSigner,
     _root: tempfile::TempDir,
 }
 
@@ -61,8 +67,45 @@ pub struct MemorySeed<'a> {
     pub file_text: bool,
 }
 
+struct FixtureCustody(RwLock<GenerationKeystore<Arc<MemoryReplica>>>);
+
+impl GenerationKeyReader for FixtureCustody {
+    fn payload_ring(
+        &self,
+        ring: &KeyRing,
+        names: &GenerationKeyNames,
+        binding: GenerationBindingId,
+        subject: Option<&str>,
+    ) -> Result<KeyRing, KeystoreError> {
+        self.0
+            .read()
+            .unwrap()
+            .payload_ring(ring, names, binding, subject)
+    }
+
+    fn name_tag_mac_key(
+        &self,
+        ring: &KeyRing,
+        names: &GenerationKeyNames,
+        binding: GenerationBindingId,
+    ) -> Result<NameTagMacKey, KeystoreError> {
+        self.0
+            .read()
+            .unwrap()
+            .name_tag_mac_key(ring, names, binding)
+    }
+}
+
 impl PublishedSpace {
     pub fn new(embedder: Arc<dyn Dispatcher>, spaces: &[&str]) -> Self {
+        Self::publish(embedder, spaces, false)
+    }
+
+    pub fn for_reasoning(embedder: Arc<dyn Dispatcher>, spaces: &[&str]) -> Self {
+        Self::publish(embedder, spaces, true)
+    }
+
+    fn publish(embedder: Arc<dyn Dispatcher>, spaces: &[&str], with_read_keys: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         let shard = Arc::new(MetadataDb::open(root.path().join("metadata.redb")).unwrap());
         let txn = shard.write_txn().unwrap();
@@ -82,14 +125,15 @@ impl PublishedSpace {
             .unwrap()
             .initialize()
             .unwrap();
-        let ring = KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap();
+        let ring = Arc::new(KeyRing::new(1, generate_kek().unwrap().as_ref()).unwrap());
         let signer = LogSigner::generate().unwrap();
-        let mut custody = GenerationKeystore::create(
+        let keystore = GenerationKeystore::create(
             &root.path().join("custody"),
             Arc::new(MemoryReplica::new()),
             signer.verifier(),
         )
         .unwrap();
+        let custody = Arc::new(FixtureCustody(RwLock::new(keystore)));
         let (lexical, _, graph) = test_support::retrievers_for_tests(
             executor.embedder.clone(),
             executor.index.clone(),
@@ -98,11 +142,12 @@ impl PublishedSpace {
         let mut published = Vec::with_capacity(spaces.len());
         for (position, &name) in spaces.iter().enumerate() {
             let space = SpaceId::derive_from_string(NAMESPACE_NAME, name);
+            let mut keystore = custody.0.write().unwrap();
             let mut publication = SpacePublicationContinuation::new(
                 &tenant,
                 catalog,
                 namespace,
-                &mut custody,
+                &mut keystore,
                 &ring,
                 cache,
                 limit,
@@ -129,7 +174,7 @@ impl PublishedSpace {
             let identity = placement.intent().identity();
             let paths = SpaceGenerationPaths::new(root.path(), &locator, identity).unwrap();
             let GenerationKeyState::Live(snapshot) =
-                GenerationRootKeys::new(identity, &mut custody, &ring)
+                GenerationRootKeys::new(identity, &mut keystore, &ring)
                     .unwrap()
                     .lookup_existing()
                     .unwrap()
@@ -137,7 +182,27 @@ impl PublishedSpace {
                 panic!("fixture generation must have a live root key");
             };
 
+            let binding = snapshot.binding();
+            if with_read_keys {
+                let mut root = GenerationRootKeys::new(identity, &mut keystore, &ring).unwrap();
+                root.admit_payload_key(binding, None).unwrap();
+                root.admit_payload_key(binding, Some(SubjectId::from_bytes(SUBJECT)))
+                    .unwrap();
+            }
             let pin = PublishedSpaceRecords::pin(&paths, placement, snapshot).unwrap();
+            drop(keystore);
+            let read_keys = with_read_keys.then(|| {
+                Arc::new(
+                    GenerationReadKeys::open(
+                        identity,
+                        binding,
+                        ring.clone(),
+                        custody.clone(),
+                        NonZeroUsize::new(4).unwrap(),
+                    )
+                    .unwrap(),
+                )
+            });
             let mut keys = InMemoryEntityKeys::new([8; 32]);
             keys.mint_subject(SubjectId::from_bytes(SUBJECT)).unwrap();
 
@@ -153,6 +218,7 @@ impl PublishedSpace {
             let semantic = Arc::new(GenerationRetriever {
                 read: LazyLock::new(open),
                 keys: RwLock::new(keys),
+                read_keys,
                 namespace,
                 searches: AtomicUsize::new(0),
             });
@@ -175,6 +241,9 @@ impl PublishedSpace {
             namespace,
             spaces: published,
             next_slot: Cell::new(1),
+            custody,
+            ring,
+            signer,
             _root: root,
         }
     }
@@ -189,6 +258,37 @@ impl PublishedSpace {
 
     pub fn read(&self, space: SpaceId) -> &ResidentSpaceRead {
         &self.entry(space).semantic.read
+    }
+
+    pub fn read_keys(&self, space: SpaceId) -> &Arc<GenerationReadKeys> {
+        self.entry(space).semantic.read_keys.as_ref().unwrap()
+    }
+
+    pub fn reasoning_db(&self, space: SpaceId) -> MetadataDb {
+        MetadataDb::open(self.entry(space).paths.records())
+            .unwrap()
+            .with_entity_keys(self.read_keys(space).clone())
+    }
+
+    pub fn payload_key_loader(
+        &self,
+        space: SpaceId,
+    ) -> impl FnMut(
+        Option<SubjectId>,
+    )
+        -> Result<brain_metadata::GenerationPayloadKey, brain_metadata::GenerationKeyError>
+           + Send
+           + 'static {
+        let keys = self.read_keys(space);
+        let identity = keys.identity();
+        let binding = keys.binding();
+        let custody = self.custody.clone();
+        let ring = self.ring.clone();
+        move |subject| {
+            let mut custody = custody.0.write().unwrap();
+            GenerationRootKeys::new(identity, &mut custody, &ring)?
+                .replay_payload_key(binding, subject)
+        }
     }
 
     pub fn caller(&self, space: SpaceId, permissions: u32) -> RequestCaller {
@@ -250,6 +350,15 @@ impl PublishedSpace {
         let entry = self.entry(space);
         let row = self.read(space).memory_get(memory).unwrap().unwrap();
         let subject = row.subject().unwrap();
+        if let Some(keys) = &entry.semantic.read_keys {
+            let mut custody = self.custody.0.write().unwrap();
+            GenerationRootKeys::new(keys.identity(), &mut custody, &self.ring)
+                .unwrap()
+                .destroy_subject_payload(&self.signer, keys.binding(), subject, 1)
+                .unwrap();
+            keys.forget_subject(subject);
+            return;
+        }
         assert!(entry
             .semantic
             .keys
@@ -264,8 +373,17 @@ impl PublishedSpace {
 
     pub fn seed_record(&self, space: SpaceId, seed: MemorySeed<'_>) -> MemoryId {
         let entry = self.entry(space);
+        self.seed_record_with_model(space, seed, entry.ctx.executor.embedder.fingerprint())
+    }
+
+    pub fn seed_record_with_model(
+        &self,
+        space: SpaceId,
+        seed: MemorySeed<'_>,
+        model: [u8; 16],
+    ) -> MemoryId {
+        let entry = self.entry(space);
         let id = self.allocate();
-        let model = entry.ctx.executor.embedder.fingerprint();
         let scope = RowScope::new(self.namespace, space);
         let row = row(
             id,
@@ -281,15 +399,19 @@ impl PublishedSpace {
             .unwrap()
             .insert(id.to_be_bytes(), &row)
             .unwrap();
-        let keys = entry.semantic.keys.read().unwrap();
+        let fixture_keys = entry.semantic.keys.read().unwrap();
+        let keys: &dyn SubjectDataKeys = match &entry.semantic.read_keys {
+            Some(keys) => keys.as_ref(),
+            None => &*fixture_keys,
+        };
         if let Some(vector) = seed.vector {
             let paths = SpacePaths {
                 root: entry.paths.root().to_path_buf(),
             };
-            append_memory_frame_at(&txn, &paths, scope, &*keys, id, vector).unwrap();
+            append_memory_frame_at(&txn, &paths, scope, keys, id, vector).unwrap();
         }
         if seed.file_text {
-            file_cue(&txn, scope, &row, &*keys, seed.text);
+            file_cue(&txn, scope, &row, keys, seed.text);
         }
         txn.commit().unwrap();
         id
@@ -392,6 +514,7 @@ pub struct GenerationRetriever {
     pub namespace: NamespaceId,
     pub searches: AtomicUsize,
     keys: RwLock<InMemoryEntityKeys>,
+    read_keys: Option<Arc<GenerationReadKeys>>,
 }
 
 impl SemanticRetriever for GenerationRetriever {
@@ -433,13 +556,17 @@ impl SemanticRetriever for GenerationRetriever {
                 {
                     return Ok(None);
                 }
-                let keys = self
+                let fixture_keys = self
                     .keys
                     .read()
                     .map_err(|error| SemanticError::Internal(error.to_string()))?;
+                let keys: &dyn SubjectDataKeys = match &self.read_keys {
+                    Some(keys) => keys.as_ref(),
+                    None => &*fixture_keys,
+                };
                 let (vector, _) = self.read.with_frame_reader(txn, 0, |reader| {
                     reader
-                        .read(&row, &*keys)
+                        .read(&row, keys)
                         .map_err(|_| SemanticError::PayloadUnreadable)
                 });
                 vector

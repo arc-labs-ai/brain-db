@@ -1731,6 +1731,8 @@ pub enum RecallTraceCoverage {
     Covered = 1,
     Behind = 2,
     Diverged = 3,
+    /// No resident coverage measurement was available for this read.
+    Unavailable = 255,
 }
 
 /// The search used to read a space.

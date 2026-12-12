@@ -1135,7 +1135,7 @@ fn resident_recall_trace(
             .map(|lane| RecallTraceSpaceRead {
                 space: *space.0.as_bytes(),
                 tip: None,
-                coverage: RecallTraceCoverage::Unknown,
+                coverage: RecallTraceCoverage::Unavailable,
                 strategy: RecallTraceReadStrategy::Rescore,
                 frames_opened: Some(lane.frame_opens),
                 rows_scored: Some(lane.rows_scored),
@@ -2408,7 +2408,7 @@ pub mod tests {
             vec![RecallTraceSpaceRead {
                 space: *space.0.as_bytes(),
                 tip: None,
-                coverage: RecallTraceCoverage::Unknown,
+                coverage: RecallTraceCoverage::Unavailable,
                 strategy: RecallTraceReadStrategy::Rescore,
                 frames_opened: Some(81),
                 rows_scored: Some(81),

@@ -1886,16 +1886,6 @@ mod tests {
         let txn = db.statement_write_txn().unwrap();
         unmerge_entity(&txn, merged.id, MergeActor::Space([2; 16]), LATER + 1).unwrap();
         assert_eq!(counts(&txn, id), (3, 0));
-        assert_eq!(
-            crate::schema::apply::flag_statements_outside_schema(
-                &txn,
-                "test",
-                &std::collections::HashSet::new(),
-            )
-            .unwrap(),
-            1
-        );
-        assert_eq!(counts(&txn, id), (4, 0));
         let forgotten = crate::cascade::cascade_forget_to_cited_statements(
             &txn,
             test_scope(),
@@ -1908,9 +1898,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(forgotten.kept_stale, 1);
-        assert_eq!(counts(&txn, id), (5, 0));
+        assert_eq!(counts(&txn, id), (4, 0));
         crate::cascade::cascade_revert_forget(&txn, test_scope(), source, LATER + 3, 1).unwrap();
-        assert_eq!(counts(&txn, id), (6, 0));
+        assert_eq!(counts(&txn, id), (5, 0));
         crate::statement::statement_retract(
             &txn,
             id,
@@ -1918,10 +1908,10 @@ mod tests {
             LATER + 4,
         )
         .unwrap();
-        assert_eq!(counts(&txn, id), (7, 0));
+        assert_eq!(counts(&txn, id), (6, 0));
         crate::extractor::sweep::reclaim_retracted_statements(&txn, 1, LATER + 5, 1, false)
             .unwrap();
-        assert_eq!(counts(&txn, id), (7, 1));
+        assert_eq!(counts(&txn, id), (6, 1));
         txn.commit().unwrap();
 
         let original = make_fact(&db, merged.id, predicate, other.id);

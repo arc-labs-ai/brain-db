@@ -647,6 +647,10 @@ mod tests {
         SpaceId(Uuid::from_bytes([seed; 16]))
     }
 
+    fn memory(slot: u64) -> MemoryId {
+        MemoryId::pack(ShardId::from(1u16).into(), slot, 1)
+    }
+
     fn mint(db: &redb::Database, keys: &InMemoryEntityKeys) -> LexicalTermKey {
         let w = db.begin_write().unwrap();
         let key = ensure_lexical_key(&w, Some(keys), NS, space(1)).unwrap();

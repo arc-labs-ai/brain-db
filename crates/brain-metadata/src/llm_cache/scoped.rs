@@ -79,10 +79,7 @@ use std::time::Duration;
 
 use brain_core::MemoryId;
 use brain_crypto::SealedSecret;
-use redb::{
-    ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
-    WriteTransaction,
-};
+use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
 use crate::row_aad::push_hex;
 use crate::tables::entity_mention::{
@@ -863,6 +860,7 @@ mod tests {
     use crate::row_aad::RowBinding;
     use brain_crypto::KeyRing;
     use redb::Database;
+    use redb::ReadableDatabase;
     use zeroize::Zeroizing;
 
     const NS: u32 = 7;

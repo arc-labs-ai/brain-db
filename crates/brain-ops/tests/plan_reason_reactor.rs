@@ -18,7 +18,7 @@ use brain_embed::{Dispatcher, EmbedError, VECTOR_DIM};
 use brain_index::SemanticError;
 use brain_ops::{
     embed_credential::{TenantEmbedderResolutionError, TenantEmbedderResolver},
-    handlers::{plan::handle_plan, reason::handle_reason},
+    handlers::plan::handle_plan,
     test_support::run_in_glommio,
     OpError,
 };
@@ -33,95 +33,11 @@ use brain_protocol::envelope::response::{
 
 use tracing::Instrument;
 
-mod published_space {
-    include!("support/published_space.rs");
-
-    struct AlignmentRetriever {
-        generation: Arc<GenerationRetriever>,
-        base: [MemoryId; 2],
-    }
-
-    impl SemanticRetriever for AlignmentRetriever {
-        fn retrieve(
-            &self,
-            query: &SemanticQuery,
-            scope: SemanticScope,
-            config: &SemanticRetrieverConfig,
-            vectors: Option<&dyn SpaceVectorSource>,
-        ) -> Result<Vec<RankedItem>, SemanticError> {
-            self.generation.retrieve(query, scope, config, vectors)?;
-            Ok(self
-                .base
-                .into_iter()
-                .map(|id| RankedItem {
-                    id: brain_index::RankedItemId::Memory(id),
-                    rank: 1,
-                    score: 1.0,
-                    snippet: None,
-                })
-                .collect())
-        }
-
-        fn vector_for(&self, id: MemoryId) -> Result<Option<[f32; VECTOR_DIM]>, SemanticError> {
-            self.generation.vector_for(id)
-        }
-    }
-
-    pub fn alignment_executor(
-        published: &PublishedSpace,
-        space: SpaceId,
-        evidence: MemoryId,
-        cue: &str,
-        vector: &[f32; VECTOR_DIM],
-    ) -> brain_planner::executor::ExecutorContext {
-        let seed = MemorySeed {
-            text: cue,
-            kind: MemoryKind::Episodic,
-            session: SessionId(1),
-            vector: Some(vector),
-            subject_keyed: false,
-            file_text: true,
-        };
-        let base = std::array::from_fn(|_| published.seed_record(space, MemorySeed { ..seed }));
-        let executor = &published.context_for(space).executor;
-        // REASON reads stance and graph data from the planner metadata store.
-        // Alignment vectors come from the published generation.
-        let tenant = executor.tenant_store().unwrap();
-        let txn = tenant.write_txn().unwrap();
-        let scope = RowScope::new(published.namespace(), space);
-        let model = executor.embedder.fingerprint();
-        for id in [base[0], base[1], evidence] {
-            let memory = row(id, published.namespace(), space, None, model, &seed);
-            txn.open_table(MEMORIES_TABLE)
-                .unwrap()
-                .insert(id.to_be_bytes(), &memory)
-                .unwrap();
-            file_cue(&txn, scope, &memory, tenant.subject_keys().unwrap(), cue);
-        }
-        link(
-            &mut txn.open_table(EDGES_TABLE).unwrap(),
-            &mut txn.open_table(EDGES_REVERSE_TABLE).unwrap(),
-            NodeRef::Memory(base[0]),
-            EdgeKindRef::Builtin(EdgeKind::Supports),
-            NodeRef::Memory(evidence),
-            zero_disambiguator(),
-            &client_edge_data(1.0, 0, 1),
-        )
-        .unwrap();
-        txn.commit().unwrap();
-
-        executor
-            .clone()
-            .with_semantic_retriever(Arc::new(AlignmentRetriever {
-                generation: published.semantic(space),
-                base,
-            }))
-    }
-}
+#[allow(dead_code)]
+#[path = "support/published_space.rs"]
+mod published_space;
 
 mod plan_reason_space {
-    use brain_metadata::InMemoryEntityKeys;
-
     use super::{published_space::NAMESPACE_NAME, FixtureCredential};
 
     include!("support/plan_reason_space.rs");
@@ -180,14 +96,11 @@ mod plan_reason_space {
                 .unwrap();
             let deadline =
                 QueryDeadline::new(Instant::now() + Duration::from_secs(2), Arc::default());
+            let load_keys = self.space().payload_key_loader(resident.identity().space());
             let span = Span::current();
             let result = glommio::executor()
                 .spawn_blocking(move || {
-                    span.in_scope(|| {
-                        recall.execute(&resident, deadline, None, |_| {
-                            Ok(InMemoryEntityKeys::new([8; 32]))
-                        })
-                    })
+                    span.in_scope(|| recall.execute(&resident, deadline, None, load_keys))
                 })
                 .await
                 .unwrap();
@@ -455,7 +368,7 @@ fn text_reason(wall_ms: u32) -> ReasonRequest {
         max_inferences: 5,
         budget_wall_time_ms: wall_ms,
         txn_id: None,
-        trace: false,
+        trace: true,
         act_as: None,
     }
 }
@@ -571,7 +484,8 @@ fn fixture_generation_binding_isolates_sibling_space() {
         assert_eq!(plan_status(plan), Some(WirePlanStatus::NoPathFound));
         let plan_searches = fixture.searches();
         assert!(plan_searches > 0);
-        let reason = handle_reason(text_reason(ROOMY_WALL_MS), ctx)
+        let reason = fixture
+            .reason(text_reason(ROOMY_WALL_MS), ctx)
             .await
             .unwrap();
         assert!(reason
@@ -581,8 +495,11 @@ fn fixture_generation_binding_isolates_sibling_space() {
                 inference.supporting_memories.is_empty()
                     && inference.contradicting_memories.is_empty()
             }));
+        let trace = reason.last().unwrap().trace.as_ref().unwrap();
+        assert!(trace.base.candidates.iter().all(|candidate| {
+            candidate.memory_id != fixture.sibling().raw() && candidate.memory_id != control.raw()
+        }));
         assert_eq!(reason_status(reason), Some(WireReasonStatus::Complete));
-        assert!(fixture.searches() > plan_searches);
     });
 }
 
@@ -621,7 +538,8 @@ fn text_reason_parked_embed_lets_a_sibling_task_run() {
         let sibling = start_recall_sibling(&fixture, &gate);
         gate.open_after_fallback();
 
-        let outcome = handle_reason(text_reason(ROOMY_WALL_MS), fixture.context())
+        let outcome = fixture
+            .reason(text_reason(ROOMY_WALL_MS), fixture.context())
             .await
             .unwrap();
         sibling.await;
@@ -673,7 +591,7 @@ fn cue_termination_dropping_reason_releases_provider() {
         let gate = Arc::new(Gate::default());
         let fixture = PlanReasonSpace::new(Arc::new(GatedDispatcher(Arc::clone(&gate))));
         cancel_parked_handler(
-            handle_reason(text_reason(ROOMY_WALL_MS), fixture.context()),
+            fixture.reason(text_reason(ROOMY_WALL_MS), fixture.context()),
             &gate,
         )
         .await;
@@ -719,7 +637,7 @@ fn cue_termination_reason_deadline() {
         let gate = Arc::new(Gate::default());
         let fixture = PlanReasonSpace::new(Arc::new(GatedDispatcher(Arc::clone(&gate))));
         let outcome =
-            assert_cue_deadline(handle_reason(text_reason(50), fixture.context()), &gate).await;
+            assert_cue_deadline(fixture.reason(text_reason(50), fixture.context()), &gate).await;
         assert_eq!(
             reason_status(outcome),
             Some(WireReasonStatus::BudgetExhausted)
@@ -778,7 +696,11 @@ fn cue_termination_provider_error() {
     run_in_glommio(|| async {
         let fixture = PlanReasonSpace::new(Arc::new(RefusingDispatcher));
         assert_provider_refusal(handle_plan(text_plan(ROOMY_WALL_MS), fixture.context()).await);
-        assert_provider_refusal(handle_reason(text_reason(ROOMY_WALL_MS), fixture.context()).await);
+        assert_provider_refusal(
+            fixture
+                .reason(text_reason(ROOMY_WALL_MS), fixture.context())
+                .await,
+        );
     });
 }
 
@@ -923,7 +845,8 @@ fn path_and_reason_use_namespace_credentials() {
             let path_searches = fixture.searches();
             assert!(path_searches > 0);
 
-            let reason = handle_reason(text_reason(ROOMY_WALL_MS), &ctx)
+            let reason = fixture
+                .reason(text_reason(ROOMY_WALL_MS), &ctx)
                 .await
                 .unwrap();
             assert!(reason
@@ -935,7 +858,8 @@ fn path_and_reason_use_namespace_credentials() {
                 }));
             assert_eq!(reason_status(reason), Some(WireReasonStatus::Complete));
             assert_eq!(counts(), if registered { (3, 0) } else { (0, 3) });
-            assert!(fixture.searches() > path_searches);
+            assert_eq!(fixture.searches(), path_searches);
+
             assert_eq!(
                 ctx.executor
                     .semantic_retriever()
@@ -949,23 +873,32 @@ fn path_and_reason_use_namespace_credentials() {
 }
 
 #[test]
-fn reason_refuses_erased_alignment_evidence_only_when_alignment_runs() {
+fn reason_refuses_erased_alignment_evidence() {
+    use brain_core::{EdgeKind, MemoryKind, SessionId};
+    use published_space::MemorySeed;
+
     run_in_glommio(|| async {
         let fixture = PlanReasonSpace::new(Arc::new(CountingDispatcher::new(1)));
         let published = fixture.space();
+        let space = published.space("reasoning");
         let evidence = fixture.evidence();
-        let executor = published_space::alignment_executor(
-            published,
-            published.space("reasoning"),
-            evidence,
-            REASON_CUE,
-            &VECTOR,
-        );
-        let mut ctx = fixture.context().clone();
-        ctx.executor = executor;
+        for _ in 0..2 {
+            let base = published.seed_record(
+                space,
+                MemorySeed {
+                    text: REASON_CUE,
+                    kind: MemoryKind::Episodic,
+                    session: SessionId(1),
+                    vector: Some(&VECTOR),
+                    subject_keyed: false,
+                    file_text: true,
+                },
+            );
+            published.seed_link(space, base, evidence, EdgeKind::Supports);
+        }
         let request = || text_reason(ROOMY_WALL_MS);
 
-        let frames = handle_reason(request(), &ctx).await.unwrap();
+        let frames = fixture.reason(request(), fixture.context()).await.unwrap();
         assert!(frames
             .iter()
             .flat_map(|frame| &frame.inferences)
@@ -973,11 +906,13 @@ fn reason_refuses_erased_alignment_evidence_only_when_alignment_runs() {
         assert_eq!(reason_status(frames), Some(WireReasonStatus::Complete));
 
         fixture.erase_evidence_key();
-        let frames = handle_reason(request(), &ctx).await.unwrap();
-        assert!(frames
-            .iter()
-            .flat_map(|frame| &frame.inferences)
-            .any(|inference| inference.supporting_memories.contains(&evidence.raw())));
-        assert_eq!(reason_status(frames), Some(WireReasonStatus::Complete));
+        let error = fixture
+            .reason(request(), fixture.context())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            OpError::ExecError(ExecError::MetadataReadFailed(_))
+        ));
     });
 }

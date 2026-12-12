@@ -81,9 +81,6 @@ pub struct IndexParams {
 }
 
 impl IndexParams {
-    /// Default graph parameters.
-    #[must_use]
-
     /// Validate fields lie in the accepted ranges. The validation runs once
     /// at [`HnswIndex::new`][crate::hnsw::HnswIndex::new]; downstream code
     /// can rely on the invariants.
@@ -167,8 +164,10 @@ mod tests {
     #[test]
     fn validate_rejects_out_of_range() {
         // M too small.
-        let mut p = IndexParams::default();
-        p.m = 3;
+        let mut p = IndexParams {
+            m: 3,
+            ..IndexParams::default()
+        };
         assert!(matches!(
             p.validate(),
             Err(IndexParamsError::MOutOfRange(3))

@@ -1016,7 +1016,8 @@ mod linux_main {
         // so that is what is advertised — a client is never refused a stream
         // the handshake promised it.
         let limits = ConnectionLimits::for_bounds(brain_core::bounds::active());
-        let mut caps = ServerCapabilities::streaming_only(NAME.to_owned(), vec![AuthMethod::Token]);
+        let mut caps =
+            ServerCapabilities::streaming_only(crate::NAME.to_owned(), vec![AuthMethod::Token]);
         caps.server_features.max_concurrent_streams = limits
             .max_concurrent_requests
             .min(limits.max_concurrent_subscriptions);

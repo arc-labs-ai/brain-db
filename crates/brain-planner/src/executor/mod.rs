@@ -31,8 +31,8 @@ pub use context::{
 pub use error::ExecError;
 pub use path::{execute_path, execute_path_stream, path_stream};
 pub use query_context::{ExecutionContext, QueryDeadline, QueryExecutionError, QueryInterrupted};
-pub use reason::{execute_reason, execute_reason_stream, reason_stream};
-pub use reasoning_read::ResidentReasoning;
+pub use reason::{execute_reason, execute_reason_stream, infer, infer_stream, reason_stream};
+pub use reasoning_read::{ReasoningContext, ReasoningRead, ResidentReasoning};
 pub use resident_space_links::{
     plan_space_links, propose_space_links, PlannedSpaceLinks, SpaceLinkPlan, TEMPORAL_PROBE_ROWS,
 };

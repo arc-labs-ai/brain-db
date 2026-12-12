@@ -753,13 +753,13 @@
     "name": "frame_hello",
     "opcode": "0x0001",
     "kind": "frame",
-    "payload_len": 74
+    "payload_len": 105
   },
   {
     "name": "frame_welcome",
     "opcode": "0x0081",
     "kind": "frame",
-    "payload_len": 198
+    "payload_len": 229
   },
   {
     "name": "frame_encode",

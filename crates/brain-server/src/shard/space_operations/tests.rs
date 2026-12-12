@@ -786,7 +786,7 @@ fn txn_owner_authority_pins_active_generation_before_admission() {
             .await
             .is_err());
         assert!(matches!(
-            store.validate_active(missing_txn, connection_id),
+            store.scoped_authority_for_connection(missing_txn, connection_id),
             Err(brain_ops::OpError::TxnNotFound)
         ));
 
@@ -815,7 +815,7 @@ fn txn_owner_authority_pins_active_generation_before_admission() {
             Err(brain_ops::OpError::Unauthorized(_))
         ));
         assert!(matches!(
-            store.validate_active(denied_txn, connection_id),
+            store.scoped_authority_for_connection(denied_txn, connection_id),
             Err(brain_ops::OpError::TxnNotFound)
         ));
         owner.close().await;

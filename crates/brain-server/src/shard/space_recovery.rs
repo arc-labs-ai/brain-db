@@ -1834,6 +1834,7 @@ fn schema_refusal(
     lsn: Lsn,
     error: brain_metadata::space_schema::SpaceSchemaError,
 ) -> MetadataSinkError {
+    use brain_metadata::schema::store::{EffectiveSchemaError, SchemaStoreError};
     use brain_metadata::space_schema::SpaceSchemaError;
     let detail = format!(
         "space schema at lsn {} refused by generation {}: {error}",
@@ -1844,7 +1845,13 @@ fn schema_refusal(
         SpaceSchemaError::Table(_) | SpaceSchemaError::Storage(_) | SpaceSchemaError::Commit(_) => {
             MetadataSinkError::Transient(detail)
         }
+        SpaceSchemaError::ActiveSchema(EffectiveSchemaError::Store(
+            SchemaStoreError::Storage(_)
+            | SchemaStoreError::Table(_)
+            | SchemaStoreError::Transaction(_),
+        )) => MetadataSinkError::Transient(detail),
         SpaceSchemaError::Refused(_)
+        | SpaceSchemaError::ActiveSchema(_)
         | SpaceSchemaError::Corruption(_)
         | SpaceSchemaError::UnknownPredicate(_)
         | SpaceSchemaError::Predicate(_)
@@ -2016,9 +2023,9 @@ mod tests {
             text::TEXTS_TABLE,
             vector_pointer::MEMORY_VECTOR_POINTERS_TABLE,
         },
-        ContentHitRequest, GenerationKeyScope, GenerationPayloadKey, LexicalAnalyzer, RowScope,
-        SpacePlacements, SpaceProvisionOutcome, SpacePublicationContinuation, SpaceRecordsError,
-        SpaceTxnReceipt, StagedSpaceRegistration, TextReader,
+        ContentHitRequest, GenerationKeyScope, GenerationPayloadKey, RowScope, SpacePlacements,
+        SpaceProvisionOutcome, SpacePublicationContinuation, SpaceRecordsError, SpaceTxnReceipt,
+        StagedSpaceRegistration, TextReader,
     };
     use brain_ops::write::{Phase, SpaceEncodeIntent, Write, WriteId};
     use brain_ops::{DispatchOutcome, OpError, RequestCaller};

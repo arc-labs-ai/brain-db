@@ -2467,23 +2467,38 @@ mod tests {
 
     #[test]
     fn payload_without_last_seen_mark_uses_row_time() {
+        let length_one = 1u64.to_be_bytes();
+        let length_zero = 0u64.to_be_bytes();
+        let carried_at = 5u64.to_be_bytes();
         for (bytes, expected) in [
-            (&b"\x00\x00\x00\x01A"[..], None),
-            (&b"\x00\x00\x00\x01A\x01"[..], Some((10, vec![1]))),
-            (&b"\x80\x00\x00\x01A"[..], Some((10, Vec::new()))),
+            (b"\x10\x00\x00\x01A".to_vec(), None),
             (
-                &b"\xc0\x00\x00\x01A\x00\x00\x00\x00\x00\x00\x00\x05\x01"[..],
+                [&b"\x80\x00\x00\x01A"[..], &length_one, &[1]].concat(),
+                Some((10, vec![1])),
+            ),
+            (
+                [&b"\x80\x00\x00\x01A"[..], &length_zero].concat(),
+                Some((10, Vec::new())),
+            ),
+            (
+                [&b"\xc0\x00\x00\x01A"[..], &carried_at, &length_one, &[1]].concat(),
                 Some((5, vec![1])),
             ),
         ] {
-            let payload = MentionPayload::decode(bytes).unwrap();
+            let payload = MentionPayload::decode(&bytes).unwrap();
             assert_eq!(payload.last_seen_at(10), 10);
             assert_eq!(payload.into_parts(10), ("A".to_owned(), expected));
         }
-        assert_eq!(
-            MentionPayload::decode(b"\x20\x00\x00\x01A"),
-            Err(MentionKeyError::Unreadable)
-        );
+        for malformed in [
+            &b"\x00\x00\x00\x01A"[..],
+            &b"\x80\x00\x00\x01A"[..],
+            &b"\x30\x00\x00\x01A"[..],
+        ] {
+            assert_eq!(
+                MentionPayload::decode(malformed),
+                Err(MentionKeyError::Unreadable)
+            );
+        }
     }
 
     #[test]

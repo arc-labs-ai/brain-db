@@ -43,4 +43,3 @@ pub use currency::{contest_in, require_currency_move_as, require_tier_over, Cont
 mod events;
 mod hype_vectors;
 pub use hype_vectors::{HypeCleanup, HypeWorkerError};
-mod writer_handle;

@@ -34,9 +34,10 @@ use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
 use brain_metadata::tables::text::TEXTS_TABLE;
 use brain_metadata::{MetadataDb, RowScope};
 use brain_planner::executor::context::{FixtureKeySources, QueryCue, QueryCues};
+use brain_planner::executor::{infer, infer_stream};
 use brain_planner::{
-    execute_path, execute_reason, execute_reason_stream, plan_path_inner, plan_reason_inner,
-    ExecutorContext, PlanStatus, PlannerContext, SharedMetadataDb, WriterHandle,
+    execute_path, plan_path_inner, plan_reason_inner, ExecutorContext, PlanStatus, PlannerContext,
+    SharedMetadataDb, WriterHandle,
 };
 use brain_protocol::envelope::request::{
     ObservationInput, PlanBudget, PlanRequest, PlanState, ReasonRequest,
@@ -486,7 +487,7 @@ async fn reason_routes_newer_refutation_to_contradicting() {
     let mut fix = blocker_fixture();
     with_observation_cue(&mut fix);
     let plan = plan_reason_inner(&reason_request(5), &PlannerContext::default()).unwrap();
-    let res = execute_reason(plan, &fix.ctx, false).await.unwrap();
+    let res = infer(plan, &fix.ctx, false).unwrap();
 
     let supporting: Vec<MemoryId> = res.supporting.iter().map(|e| e.memory_id).collect();
     let contradicting: Vec<MemoryId> = res.contradicting.iter().map(|e| e.memory_id).collect();
@@ -559,7 +560,7 @@ async fn reason_text_cue_uses_prepared_vector_without_embedding() {
     .with_semantic_retriever(Arc::new(FixtureSemantic(index)))
     .with_query_cues(cues);
     let plan = plan_reason_inner(&reason_request(5), &PlannerContext::default()).unwrap();
-    execute_reason(plan, &fix.ctx, false).await.unwrap();
+    infer(plan, &fix.ctx, false).unwrap();
 }
 
 #[tokio::test]
@@ -576,7 +577,7 @@ async fn reason_uncontested_text_support_is_not_certain() {
     );
     with_observation_cue(&mut fix);
     let plan = plan_reason_inner(&reason_request(5), &PlannerContext::default()).unwrap();
-    let res = execute_reason(plan, &fix.ctx, false).await.unwrap();
+    let res = infer(plan, &fix.ctx, false).unwrap();
     assert_eq!(res.supporting.len(), 1);
     assert!(res.contradicting.is_empty());
     assert!((res.confidence - 0.8).abs() < 1e-3, "{}", res.confidence);
@@ -606,7 +607,7 @@ async fn reason_draws_claims_outward_instead_of_echoing_the_observation() {
     );
 
     let plan = plan_reason_inner(&reason_request(5), &PlannerContext::default()).unwrap();
-    let stream = execute_reason_stream(plan, &fix.ctx, false).await.unwrap();
+    let stream = infer_stream(plan, &fix.ctx, false).unwrap();
 
     assert!(
         stream.steps.len() >= 2,
@@ -661,6 +662,6 @@ async fn reason_max_inferences_one_emits_only_the_verdict() {
         "linear-sandbox",
     );
     let plan = plan_reason_inner(&reason_request(1), &PlannerContext::default()).unwrap();
-    let stream = execute_reason_stream(plan, &fix.ctx, false).await.unwrap();
+    let stream = infer_stream(plan, &fix.ctx, false).unwrap();
     assert_eq!(stream.steps.len(), 1);
 }

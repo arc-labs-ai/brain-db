@@ -25,9 +25,7 @@ use brain_metadata::tables::edge::{
     client_edge_data, link, zero_disambiguator, EDGES_REVERSE_TABLE, EDGES_TABLE,
 };
 use brain_metadata::tables::memory::{MemoryMetadata, MEMORIES_TABLE};
-use brain_ops::handlers::{
-    limits::REASONING_TEXT_MAX_BYTES, plan::handle_plan, reason::handle_reason,
-};
+use brain_ops::handlers::{limits::REASONING_TEXT_MAX_BYTES, plan::handle_plan};
 use brain_ops::query_cues::{prepare_query_cues, CuePreparation};
 use brain_ops::test_support::run_in_glommio;
 use brain_ops::{ErrorCode, OpError, OpsContext, RequestCaller};
@@ -378,7 +376,11 @@ fn unknown_session_returns_no_plan_path_and_an_empty_reason_base() {
             trace: true,
             act_as: None,
         };
-        let frames = handle_reason(reason, fixture.context()).await.unwrap();
+        let frames = fixture
+            .space
+            .reason(reason, fixture.context())
+            .await
+            .unwrap();
         let terminal = frames.last().expect("expected the REASON terminal frame");
         assert!(terminal.is_final);
         assert_eq!(terminal.reason_status, Some(ReasonStatus::Complete));

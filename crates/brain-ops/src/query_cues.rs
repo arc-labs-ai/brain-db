@@ -28,7 +28,8 @@ pub async fn prepare_query_cues(
     texts: &[&str],
     wall_budget_ms: &mut u32,
 ) -> Result<CuePreparation, OpError> {
-    prepare(ctx, None, texts, wall_budget_ms).await
+    let deadline = Instant::now() + Duration::from_millis(u64::from(*wall_budget_ms));
+    prepare(ctx, None, texts, wall_budget_ms, deadline).await
 }
 
 pub async fn prepare_space_query_cues(
@@ -36,8 +37,9 @@ pub async fn prepare_space_query_cues(
     caller: &crate::RequestCaller,
     texts: &[&str],
     wall_budget_ms: &mut u32,
+    deadline: Instant,
 ) -> Result<CuePreparation, OpError> {
-    prepare(ctx, Some(caller), texts, wall_budget_ms).await
+    prepare(ctx, Some(caller), texts, wall_budget_ms, deadline).await
 }
 
 async fn prepare(
@@ -45,6 +47,7 @@ async fn prepare(
     caller: Option<&crate::RequestCaller>,
     texts: &[&str],
     wall_budget_ms: &mut u32,
+    deadline: Instant,
 ) -> Result<CuePreparation, OpError> {
     let mut distinct: Vec<&str> = Vec::with_capacity(texts.len());
     for &text in texts {
@@ -56,8 +59,9 @@ async fn prepare(
         return Ok(CuePreparation::Ready(QueryCues::new()));
     }
 
-    let wall_budget = Duration::from_millis(u64::from(*wall_budget_ms));
     let started = Instant::now();
+    let wall_budget = Duration::from_millis(u64::from(*wall_budget_ms))
+        .min(deadline.saturating_duration_since(started));
     let embedded = glommio::timer::timeout(wall_budget, async {
         let prepared = async {
             let resolved = match caller {

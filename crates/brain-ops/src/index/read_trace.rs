@@ -27,14 +27,16 @@ pub struct SpaceRead {
     pub micros: u64,
 }
 
-impl From<SpaceRead> for brain_protocol::envelope::response::RecallTraceSpaceRead {
-    fn from(read: SpaceRead) -> Self {
+impl TryFrom<SpaceRead> for brain_protocol::envelope::response::RecallTraceSpaceRead {
+    type Error = SpaceReadLabelError;
+
+    fn try_from(read: SpaceRead) -> Result<Self, Self::Error> {
         use brain_protocol::envelope::response::{
             RecallTraceCoverage as CoverageWire, RecallTraceReadStrategy as StrategyWire,
             RecallTraceSpaceTip,
         };
         let scanned = matches!(read.strategy, "rescore" | "codes_then_rescore");
-        Self {
+        Ok(Self {
             space: read.space,
             tip: (read.coverage != "tip_unavailable").then_some(RecallTraceSpaceTip {
                 frames: read.tip.frames,
@@ -45,7 +47,8 @@ impl From<SpaceRead> for brain_protocol::envelope::response::RecallTraceSpaceRea
                 "covered" => CoverageWire::Covered,
                 "behind" => CoverageWire::Behind,
                 "diverged" => CoverageWire::Diverged,
-                _ => CoverageWire::Unknown,
+                "tip_unavailable" => CoverageWire::Unavailable,
+                label => return Err(SpaceReadLabelError::Coverage(label)),
             },
             strategy: match read.strategy {
                 "rescore" => StrategyWire::Rescore,
@@ -53,15 +56,23 @@ impl From<SpaceRead> for brain_protocol::envelope::response::RecallTraceSpaceRea
                 "resident_hnsw" => StrategyWire::ResidentHnsw,
                 "shared_hnsw" => StrategyWire::SharedHnsw,
                 "mixed" => StrategyWire::Mixed,
-                _ => StrategyWire::Unknown,
+                label => return Err(SpaceReadLabelError::Strategy(label)),
             },
             frames_opened: scanned.then_some(read.frames_opened),
             rows_scored: scanned.then_some(read.rows_scored),
             rows_dropped_dead: scanned.then_some(read.rows_dropped_dead),
             hits: read.hits,
             latency_micros: read.micros,
-        }
+        })
     }
+}
+
+#[derive(Debug, Error)]
+pub enum SpaceReadLabelError {
+    #[error("invalid coverage label: {0}")]
+    Coverage(&'static str),
+    #[error("invalid strategy label: {0}")]
+    Strategy(&'static str),
 }
 
 /// What the read path did overall.
@@ -612,7 +623,8 @@ mod tests {
         let mut read = space_read(1, 2, 30, 10);
         read.coverage = "tip_unavailable";
         read.strategy = "shared_hnsw";
-        let wire = brain_protocol::envelope::response::RecallTraceSpaceRead::from(read);
+        let wire =
+            brain_protocol::envelope::response::RecallTraceSpaceRead::try_from(read).unwrap();
         assert!(wire.tip.is_none());
         assert!(wire.frames_opened.is_none());
         assert!(wire.rows_scored.is_none());

@@ -390,8 +390,8 @@ impl Fixture {
             assert_eq!(bytes[0], 3);
             match fault {
                 0 => bytes[1..17].copy_from_slice(&[99; 16]),
-                1 => bytes[77..93].copy_from_slice(&[99; 16]),
-                2 => bytes[101..109].copy_from_slice(&u64::MAX.to_be_bytes()),
+                1 => bytes[73..89].copy_from_slice(&[99; 16]),
+                2 => bytes[97..105].copy_from_slice(&u64::MAX.to_be_bytes()),
                 _ => unreachable!(),
             }
             table.insert(&key, bytes.as_slice()).unwrap();

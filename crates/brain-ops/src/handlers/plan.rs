@@ -104,15 +104,7 @@ impl PreparedPlan {
             .collect();
 
         let wall = &mut plan.budget.max_wall_time_ms;
-        *wall = (*wall).min(
-            u32::try_from(
-                deadline_at
-                    .saturating_duration_since(std::time::Instant::now())
-                    .as_millis(),
-            )
-            .unwrap_or(u32::MAX),
-        );
-        let cues = prepare_space_query_cues(ctx, caller, &texts, wall).await?;
+        let cues = prepare_space_query_cues(ctx, caller, &texts, wall, deadline_at).await?;
         Ok(Self { plan, trace, cues })
     }
 

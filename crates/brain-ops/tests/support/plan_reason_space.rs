@@ -22,7 +22,7 @@ pub struct PlanReasonSpace {
 
 impl PlanReasonSpace {
     pub fn new(embedder: Arc<dyn Dispatcher>) -> Self {
-        let published = PublishedSpace::new(embedder, &[SPACE_NAME, "sibling"]);
+        let published = PublishedSpace::for_reasoning(embedder, &[SPACE_NAME, "sibling"]);
         let reasoning = published.space(SPACE_NAME);
         let sibling_space = published.space("sibling");
         let seed = MemorySeed {
@@ -34,13 +34,14 @@ impl PlanReasonSpace {
             file_text: true,
         };
         let anchor = published.seed_record(reasoning, MemorySeed { ..seed });
-        let evidence = published.seed_record(
+        let evidence = published.seed_record_with_model(
             reasoning,
             MemorySeed {
                 subject_keyed: true,
                 file_text: false,
                 ..seed
             },
+            [0xf1; 16],
         );
         let row_only = || MemorySeed {
             vector: None,
@@ -68,6 +69,40 @@ impl PlanReasonSpace {
 
     pub fn space(&self) -> &PublishedSpace {
         &self.published
+    }
+
+    pub async fn reason(
+        &self,
+        request: brain_protocol::envelope::request::ReasonRequest,
+        ctx: &OpsContext,
+    ) -> Result<Vec<brain_protocol::envelope::response::ReasonResponseFrame>, brain_ops::OpError>
+    {
+        use std::time::{Duration, Instant};
+
+        use brain_ops::handlers::reason::PreparedReason;
+        use brain_planner::executor::QueryDeadline;
+        use tracing::Span;
+
+        let deadline_at =
+            Instant::now() + Duration::from_millis(request.budget_wall_time_ms.into());
+        let space = self.published.space(SPACE_NAME);
+        let caller = self.published.caller(space, u32::MAX);
+        let reader = match request.txn_id {
+            Some(id) => ctx
+                .transaction_space_reader(id)?
+                .ok_or(brain_ops::OpError::TxnNotFound)?,
+            None => self.published.read(space),
+        }
+        .clone();
+        let prepared = PreparedReason::prepare(&request, &caller, ctx, deadline_at).await?;
+        let keys = self.published.read_keys(space).clone();
+        let deadline = QueryDeadline::new(deadline_at, Arc::default());
+        let span = Span::current();
+        glommio::executor()
+            .spawn_blocking(move || {
+                span.in_scope(|| prepared.execute(&reader, &keys, None, &deadline))
+            })
+            .await
     }
 
     pub fn anchor(&self) -> MemoryId {

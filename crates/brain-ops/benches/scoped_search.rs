@@ -20,7 +20,7 @@ use brain_metadata::tables::memory::{
 use brain_metadata::{FrameCrypto, MetadataDb, RowScope, SealedUnder, VectorPointer};
 use brain_ops::index::semantic_retriever::{install_space_graph_budget, BrainSemanticRetriever};
 use brain_planner::executor::context::{FixtureKeySources, NamespaceStores, QueryCue, QueryCues};
-use brain_planner::executor::{execute_reason, ExecutorContext, WriterError, WriterHandle};
+use brain_planner::executor::{infer, ExecutorContext, WriterError, WriterHandle};
 use brain_planner::plan::common::SessionScope;
 use brain_planner::plan::path::{EvidenceResponseStep, TraversalStep};
 use brain_planner::plan::reason::{AggregationStep, ReasonPlan};
@@ -405,7 +405,7 @@ fn scoped_search(c: &mut Criterion) {
                     hits.len()
                 };
                 let reason = || {
-                    futures_lite::future::block_on(execute_reason(plan.clone(), &ctx, false))
+                    infer(plan.clone(), &ctx, false)
                         .unwrap()
                         .base_memories
                         .len()

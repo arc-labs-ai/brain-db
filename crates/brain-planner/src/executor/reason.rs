@@ -84,7 +84,15 @@ pub fn reason_stream(
     ctx: &ResidentReasoning<'_>,
     trace: bool,
 ) -> Result<InferenceStream, ExecError> {
-    let result = execute_reason_inner(plan, ctx, trace)?;
+    infer_stream(plan, ctx, trace)
+}
+
+pub fn infer_stream(
+    plan: ReasonPlan,
+    ctx: &dyn ReasoningContext,
+    trace: bool,
+) -> Result<InferenceStream, ExecError> {
+    let result = infer(plan, ctx, trace)?;
     let confidence = result.confidence;
     let status = result.status;
     let trace_out = result.trace;
@@ -131,10 +139,10 @@ pub async fn execute_reason(
     ctx: &ResidentReasoning<'_>,
     trace: bool,
 ) -> Result<ReasonResult, ExecError> {
-    execute_reason_inner(plan, ctx, trace)
+    infer(plan, ctx, trace)
 }
 
-fn execute_reason_inner(
+pub fn infer(
     plan: ReasonPlan,
     ctx: &dyn ReasoningContext,
     trace: bool,
@@ -1194,6 +1202,7 @@ mod session_scope_tests {
     use super::super::evidence;
     use super::super::path::{fixture, with_test_cue, Fixture};
     use super::*;
+    use crate::ExecutorContext;
     use brain_core::{
         EntityId, EntityType, EvidenceEntry, EvidenceRef, ExtractorId, SessionId, Statement,
         StatementId, StatementKind, StatementObject, StatementValue, SubjectRef,
@@ -1280,23 +1289,18 @@ mod session_scope_tests {
             snap.pending_links
                 .push((f.ids[0], EdgeKind::Supports, pending, 1.0));
             f.ctx = f.ctx.with_txn(std::sync::Arc::new(snap));
-            let unscoped = execute_reason_inner(plan(&f, None), &f.ctx, false).unwrap();
+            let unscoped = infer(plan(&f, None), &f.ctx, false).unwrap();
             assert!(unscoped.supporting.iter().any(|e| e.memory_id == pending));
-            let scoped = execute_reason_inner(plan(&f, Some(vec![7])), &f.ctx, false).unwrap();
+            let scoped = infer(plan(&f, Some(vec![7])), &f.ctx, false).unwrap();
             assert!(scoped.supporting.iter().all(|e| e.memory_id != pending));
             let mut p = plan(&f, Some(vec![8]));
             p.observation = ObservationInput::ByMemoryId(pending.raw());
             assert_eq!(
-                execute_reason_inner(p.clone(), &f.ctx, false)
-                    .unwrap()
-                    .base_memories,
+                infer(p.clone(), &f.ctx, false).unwrap().base_memories,
                 vec![pending]
             );
             p.session_scope = SessionScope(vec![7.into()]);
-            assert!(execute_reason_inner(p, &f.ctx, false)
-                .unwrap()
-                .base_memories
-                .is_empty());
+            assert!(infer(p, &f.ctx, false).unwrap().base_memories.is_empty());
         });
     }
 
@@ -1307,9 +1311,9 @@ mod session_scope_tests {
             let entity = name(&f, 7, "OAuth login flow");
             statement(&f, entity, 0, 7, 0.9, "Acme");
             statement(&f, entity, 1, 7, 0.9, "Stripe");
-            let unscoped = execute_reason_inner(plan(&f, None), &f.ctx, false).unwrap();
+            let unscoped = infer(plan(&f, None), &f.ctx, false).unwrap();
             assert!(unscoped.derived.iter().any(|d| d.claim.contains("Stripe")));
-            let scoped = execute_reason_inner(plan(&f, Some(vec![7])), &f.ctx, false).unwrap();
+            let scoped = infer(plan(&f, Some(vec![7])), &f.ctx, false).unwrap();
             assert!(scoped.derived.iter().any(|d| d.claim.contains("Acme")));
             assert!(scoped.derived.iter().all(|d| !d.claim.contains("Stripe")));
             assert!(scoped
@@ -1433,7 +1437,7 @@ mod session_scope_tests {
                     (0, EdgeKind::Contradicts, 4),
                 ],
             );
-            let scoped = execute_reason_inner(plan(&f, Some(vec![7])), &f.ctx, true).unwrap();
+            let scoped = infer(plan(&f, Some(vec![7])), &f.ctx, true).unwrap();
             assert_eq!(scoped.base_memories, vec![f.ids[0]]);
             assert_eq!(
                 scoped
@@ -1451,10 +1455,10 @@ mod session_scope_tests {
                     .collect::<Vec<_>>(),
                 vec![f.ids[3]]
             );
-            let unscoped = execute_reason_inner(plan(&f, None), &f.ctx, false).unwrap();
+            let unscoped = infer(plan(&f, None), &f.ctx, false).unwrap();
             assert_eq!(unscoped.supporting.len(), 3);
             assert_eq!(unscoped.contradicting.len(), 2);
-            let empty = execute_reason_inner(plan(&f, Some(vec![])), &f.ctx, false).unwrap();
+            let empty = infer(plan(&f, Some(vec![])), &f.ctx, false).unwrap();
             assert_eq!(empty.supporting.len(), unscoped.supporting.len());
             assert_eq!(empty.contradicting.len(), unscoped.contradicting.len());
             assert_eq!(empty.confidence, unscoped.confidence);
@@ -1468,7 +1472,7 @@ mod session_scope_tests {
             for sessions in [vec![8], vec![99]] {
                 let p = plan(&f, Some(sessions));
                 assert!(p.base_recall.is_none());
-                let result = execute_reason_inner(p, &f.ctx, true).unwrap();
+                let result = infer(p, &f.ctx, true).unwrap();
                 assert!(result.base_memories.is_empty());
                 assert!(result.supporting.is_empty());
                 assert!(result.contradicting.is_empty());
@@ -1484,7 +1488,7 @@ mod session_scope_tests {
             for (filter, expected) in [(None, 2), (Some(vec![7]), 1), (Some(vec![99]), 0)] {
                 let mut p = plan(&f, filter);
                 p.observation = ObservationInput::ByText("OAuth login flow is blocked".into());
-                let result = execute_reason_inner(p, &f.ctx, true).unwrap();
+                let result = infer(p, &f.ctx, true).unwrap();
                 assert_eq!(result.base_memories.len(), expected);
                 assert_eq!(result.supporting.len(), expected);
                 assert_eq!(result.trace.unwrap().base.candidates.len(), expected);
@@ -1511,7 +1515,7 @@ mod session_scope_tests {
             assert_eq!(unscoped.len(), 2);
             assert!(unscoped.iter().all(|(id, _)| f.ids[..2].contains(id)));
 
-            let result = execute_reason_inner(p, &f.ctx, true).unwrap();
+            let result = infer(p, &f.ctx, true).unwrap();
             assert_eq!(result.base_memories, vec![f.ids[2]]);
             let trace = result.trace.unwrap();
             assert_eq!(trace.base.candidates.len(), 1);
@@ -1548,7 +1552,7 @@ mod session_scope_tests {
             let entity = name(&f, 7, "OAuth login flow");
             statement(&f, entity, 0, 7, 0.9, "Acme");
             statement(&f, entity, 1, 8, 0.9, "Stripe");
-            let result = execute_reason_inner(plan(&f, Some(vec![7])), &f.ctx, true).unwrap();
+            let result = infer(plan(&f, Some(vec![7])), &f.ctx, true).unwrap();
             let candidate = result
                 .trace
                 .unwrap()
@@ -1559,7 +1563,7 @@ mod session_scope_tests {
             assert_eq!(candidate.analogical_fit, 1.0);
             assert!(result.derived.iter().all(|d| !d.claim.contains("Stripe")));
             assert!(result.derived.iter().any(|d| d.claim.contains("Acme")));
-            let unscoped = execute_reason_inner(plan(&f, None), &f.ctx, true).unwrap();
+            let unscoped = infer(plan(&f, None), &f.ctx, true).unwrap();
             assert!(unscoped.derived.iter().any(|d| d.claim.contains("Stripe")));
             let p = plan(&f, Some(vec![7]));
             let store = f.ctx.tenant_store().unwrap();

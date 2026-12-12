@@ -821,19 +821,15 @@ fn openai_requires_base_url() {
     assert!(err.to_string().contains("base_url"), "{err}");
 }
 
-/// A `kind` this engine does not serve is refused naming the one it does and
-/// what a deployment already holding data has to do instead. The operator who
-/// reads this has a data set bound to a vector space, so "expected openai" on
-/// its own leaves them nothing to act on.
+/// An unsupported embedder kind is refused with the allowed and supplied kinds.
 #[test]
 fn unknown_embedder_kind_is_rejected() {
     let err = toml::from_str::<config::EmbedderConfig>("kind = \"other\"\nmodel = \"m\"")
         .expect_err("unknown kind must be rejected")
         .to_string();
-    assert!(err.contains("kind = \"other\""), "{err}");
-    assert!(err.contains("kind = \"openai\""), "{err}");
-    assert!(err.contains("base_url"), "{err}");
-    assert!(err.contains("re-embed"), "{err}");
+    assert!(err.contains("`[embedder] kind`"), "{err}");
+    assert!(err.contains("must be \"openai\""), "{err}");
+    assert!(err.contains("got \"other\""), "{err}");
 }
 
 /// The embedder section refuses inline credentials and unrecognized fields.

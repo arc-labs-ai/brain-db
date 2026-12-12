@@ -66,10 +66,6 @@ pub struct EntityHnswParams {
 }
 
 impl EntityHnswParams {
-    /// The shipped entity-index defaults. Where they differ from the
-    /// memory HNSW, the difference is marked inline.
-    #[must_use]
-
     /// Validate fields lie in the ranges (entity HNSW
     /// inherits the same range envelope as memory HNSW).
     pub fn validate(&self) -> Result<(), IndexParamsError> {

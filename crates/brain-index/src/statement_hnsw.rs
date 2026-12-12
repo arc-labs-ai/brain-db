@@ -72,9 +72,6 @@ pub struct StatementHnswParams {
 }
 
 impl StatementHnswParams {
-    /// Differences vs entity HNSW are commented inline.
-    #[must_use]
-
     /// Validate fields lie in the ranges.
     pub fn validate(&self) -> Result<(), IndexParamsError> {
         if !(4..=64).contains(&self.m) {
@@ -755,8 +752,10 @@ mod tests {
 
     #[test]
     fn params_validate_rejects_out_of_range() {
-        let mut p = StatementHnswParams::default();
-        p.m = 3;
+        let mut p = StatementHnswParams {
+            m: 3,
+            ..StatementHnswParams::default()
+        };
         assert!(matches!(
             p.validate(),
             Err(IndexParamsError::MOutOfRange(3))
