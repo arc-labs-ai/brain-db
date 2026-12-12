@@ -194,6 +194,7 @@ impl<'a> EntityTagReindex<'a> {
             }
 
             drop_tags_of(wtxn, &row)?;
+            super::subject_names::unindex_subject_names(wtxn, self.scope, id)?;
             // A tombstoned or merged row resolves through no index — its
             // resolver entries were torn down when it stopped resolving —
             // so the reindex re-keys the row and reinstates nothing.
@@ -229,6 +230,13 @@ impl<'a> EntityTagReindex<'a> {
                             &(),
                         )?;
                     }
+                    super::subject_names::index_subject_name(
+                        wtxn,
+                        &under_new,
+                        self.scope,
+                        id,
+                        &payload.spelling,
+                    )?;
                 }
             }
 

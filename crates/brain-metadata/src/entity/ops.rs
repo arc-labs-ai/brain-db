@@ -196,7 +196,7 @@ pub fn normalize_name(s: &str) -> String {
 /// name. Returns the input unchanged when no determiner matches or
 /// when the residue would be empty (a bare `"the"` stays as
 /// `"the"` rather than collapsing to an empty key).
-fn strip_leading_determiner(s: &str) -> &str {
+pub fn strip_leading_determiner(s: &str) -> &str {
     const ARTICLES: &[&str] = &["the ", "a ", "an ", "this ", "that "];
     for art in ARTICLES {
         if let Some(rest) = s.strip_prefix(art) {
@@ -524,6 +524,7 @@ fn index_spelling(
         row.entity_id(),
         &trigrams,
     )?;
+    super::subject_names::index_subject_name(wtxn, keys, scope, row.entity_id(), spelling)?;
     Ok(())
 }
 
@@ -2584,6 +2585,7 @@ pub fn teardown_resolver_indexes(
             t.remove(&v)?;
         }
     }
+    super::subject_names::unindex_subject_names(wtxn, scope, row.entity_id())?;
     super::trigram::remove_all_entity_trigrams(wtxn, scope, row.entity_type(), row.entity_id())?;
     entity_vector_remove(wtxn, row.entity_id())?;
     let _ = keys;
