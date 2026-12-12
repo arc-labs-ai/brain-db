@@ -1686,6 +1686,9 @@ pub enum ShardError {
     #[error("shard has shut down or is unreachable")]
     ShardDisconnected,
 
+    #[error("custody quarantine lift failed: {0}")]
+    QuarantineLift(String),
+
     #[error("failed to launch Glommio executor: {0}")]
     Spawn(String),
 
@@ -2592,15 +2595,18 @@ impl ShardHandle {
     pub fn lift_quarantine(
         &self,
         namespace: brain_storage::NamespaceUuid,
-    ) -> Result<quarantine::LiftOutcome, String> {
+    ) -> Result<quarantine::LiftOutcome, ShardError> {
         let (reply_tx, reply_rx) = flume::bounded(1);
         self.tx
             .send(ShardRequest::LiftQuarantine {
                 namespace,
                 reply_tx,
             })
-            .map_err(|_| "shard is gone")?;
-        reply_rx.recv().map_err(|_| "shard dropped the lift")?
+            .map_err(|_| ShardError::ShardDisconnected)?;
+        reply_rx
+            .recv()
+            .map_err(|_| ShardError::ShardDisconnected)?
+            .map_err(ShardError::QuarantineLift)
     }
 
     /// Send a native request and its authenticated effective caller to the shard.
@@ -2845,7 +2851,8 @@ struct QuarantineLift {
 /// Crash-test pause point inside a quarantine lift: a request file in the namespace
 /// root holds the lift after its memory-index publish and before the quarantine
 /// lifts, until a resume file appears. A saturation request file makes the lift
-/// hold every other namespace's store across its first derived-index attempt.
+/// hold every other namespace's store across its first derived-index attempt
+/// or across all attempts when the request contains `all-attempts`.
 #[cfg(feature = "wal-crash-test-hooks")]
 pub mod lift_pause {
     use std::time::Duration;
@@ -2857,6 +2864,11 @@ pub mod lift_pause {
     pub const SATURATE_REQUEST: &str = "lift-saturate-request";
     pub const SATURATED: &str = "lift-saturated";
 
+    pub struct Saturation {
+        held: Vec<brain_planner::SharedMetadataDb>,
+        all_attempts: bool,
+    }
+
     /// Holds a live store handle for every other catalogued namespace, waiting
     /// while admission is saturated by transient handles, so the next sweep that
     /// needs another store is refused for capacity. Panics when a store cannot be pinned.
@@ -2864,15 +2876,17 @@ pub mod lift_pause {
         root: &std::path::Path,
         stores: &brain_planner::executor::context::NamespaceStores,
         lifting: brain_core::NamespaceId,
-    ) -> Vec<brain_planner::SharedMetadataDb> {
+    ) -> Option<Saturation> {
         use brain_metadata::{db::StoreAdmission, MetadataDbError};
 
         let request = root.join(SATURATE_REQUEST);
-        match std::fs::metadata(&request) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        let all_attempts = match std::fs::read(&request) {
+            Ok(content) if content.is_empty() => false,
+            Ok(content) if content == b"all-attempts" => true,
+            Ok(_) => panic!("invalid quarantine lift saturation request"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
             Err(error) => panic!("read quarantine lift saturation request: {error}"),
-        }
+        };
         std::fs::remove_file(&request).expect("consume quarantine lift saturation request");
         let mut held = Vec::new();
         'namespaces: for id in stores
@@ -2906,20 +2920,24 @@ pub mod lift_pause {
                 id.raw()
             );
         }
-        held
+        Some(Saturation { held, all_attempts })
     }
 
-    /// Records the refusal the saturated attempt met and releases the held handles.
-    pub fn release_saturation(
-        root: &std::path::Path,
-        held: &mut Vec<brain_planner::SharedMetadataDb>,
-        refusal: &str,
-    ) {
-        if held.is_empty() {
-            return;
+    impl Saturation {
+        /// Releases the pinned stores after the requested failure and records its reason.
+        pub fn record_failure(
+            &mut self,
+            root: &std::path::Path,
+            refusal: &str,
+            final_attempt: bool,
+        ) {
+            if self.held.is_empty() || (self.all_attempts && !final_attempt) {
+                return;
+            }
+            self.held.clear();
+            std::fs::write(root.join(SATURATED), refusal)
+                .expect("record quarantine lift saturation");
         }
-        held.clear();
-        std::fs::write(root.join(SATURATED), refusal).expect("record quarantine lift saturation");
     }
 
     pub async fn pause_if_requested(root: &std::path::Path) {
@@ -3095,7 +3113,13 @@ impl QuarantineLiftJob {
                     Ok(epoch) => return Ok(Some((held_replayed, epoch))),
                     Err(reason) => {
                         #[cfg(feature = "wal-crash-test-hooks")]
-                        lift_pause::release_saturation(&pause_root, &mut saturation, &reason);
+                        if let Some(saturation) = &mut saturation {
+                            saturation.record_failure(
+                                &pause_root,
+                                &reason,
+                                attempt == LIFT_INDEX_ATTEMPTS,
+                            );
+                        }
                         if attempt == LIFT_INDEX_ATTEMPTS {
                             return Err(format!("{reason} (after {attempt} attempts)"));
                         }

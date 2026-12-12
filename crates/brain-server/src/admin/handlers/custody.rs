@@ -4,7 +4,10 @@
 //! a signed attestation record, and the 200 response says "attested, not proven".
 //! The response also reports `quarantine` (`lifted` | `held` | `none`) and
 //! `held_replayed`. A `held` result means another replica is still lost or the
-//! lift failed and was logged. The next boot lifts an intact hold.
+//! lift failed and was logged. A present replica in a quarantined namespace
+//! retries the lift. That response contains only `namespace`, `replica`,
+//! `quarantine`, and `held_replayed`. A present replica in a healthy namespace
+//! returns a conflict.
 //!
 //! - 400 `custody.invalid_body` for an invalid request body.
 //! - 404 `custody.route_unknown`, `custody.namespace_unknown`, or `custody.keystore_absent`.
@@ -25,9 +28,9 @@ use serde_json::json;
 use crate::admin::util::json_response;
 use crate::shard::keys::CustodyReplica;
 
-/// Refuses unknown namespaces, absent keystores, existing replicas, mismatched heads, and repair faults.
+/// Recovers a missing replica or retries a quarantined namespace's lift.
 pub trait CustodyReanchor: Send + Sync {
-    /// Re-anchor one replica using blocking keystore and replica I/O.
+    /// Re-anchor or retry the lift using blocking keystore and replica I/O.
     fn reanchor(
         &self,
         namespace: NamespaceUuid,
@@ -36,20 +39,19 @@ pub trait CustodyReanchor: Send + Sync {
     ) -> Result<ReanchorOutcome, ReanchorError>;
 }
 
-/// The signed attestation boundary and carried state of a recovered replica.
-pub struct ReanchorOutcome {
-    /// The replica that was re-anchored.
-    pub replica: CustodyReplica,
-    /// The recorded keystore head attested by the operator.
-    pub attested_head: u64,
-    /// The sequence number of the first entry in the new log.
-    pub first_seq: u64,
-    /// The number of entries the lost replica held through the attested head.
-    pub records_lost: u64,
-    /// The number of pending destructions carried into the new log.
-    pub pending_carried: u64,
-    /// Whether the namespace's quarantine lifted with this re-anchor.
-    pub quarantine: crate::shard::quarantine::LiftOutcome,
+/// The outcome of a fresh re-anchor or a retried quarantine lift.
+pub enum ReanchorOutcome {
+    Reanchored {
+        attested_head: u64,
+        first_seq: u64,
+        records_lost: u64,
+        pending_carried: u64,
+        quarantine: crate::shard::quarantine::LiftOutcome,
+    },
+    QuarantineHeld,
+    QuarantineLifted {
+        held_replayed: u64,
+    },
 }
 
 /// A refusal or fault from the custody re-anchor operation.
@@ -152,21 +154,38 @@ pub async fn reanchor_with(
         }
     };
 
-    Ok(json_response(
-        StatusCode::OK,
-        json!({
+    let body = match outcome {
+        ReanchorOutcome::Reanchored {
+            attested_head,
+            first_seq,
+            records_lost,
+            pending_carried,
+            quarantine,
+        } => json!({
             "namespace": namespace.to_string(),
-            "replica": outcome.replica.as_str(),
-            "attested_head": outcome.attested_head,
-            "first_seq": outcome.first_seq,
-            "records_lost": outcome.records_lost,
-            "pending_carried": outcome.pending_carried,
-            "quarantine": outcome.quarantine.as_str(),
-            "held_replayed": outcome.quarantine.held_replayed(),
+            "replica": replica.as_str(),
+            "attested_head": attested_head,
+            "first_seq": first_seq,
+            "records_lost": records_lost,
+            "pending_carried": pending_carried,
+            "quarantine": quarantine.as_str(),
+            "held_replayed": quarantine.held_replayed(),
             "assurance": "attested, not proven",
-        })
-        .to_string(),
-    ))
+        }),
+        ReanchorOutcome::QuarantineHeld => json!({
+            "namespace": namespace.to_string(),
+            "replica": replica.as_str(),
+            "quarantine": "held",
+            "held_replayed": 0,
+        }),
+        ReanchorOutcome::QuarantineLifted { held_replayed } => json!({
+            "namespace": namespace.to_string(),
+            "replica": replica.as_str(),
+            "quarantine": "lifted",
+            "held_replayed": held_replayed,
+        }),
+    };
+    Ok(json_response(StatusCode::OK, body.to_string()))
 }
 
 fn invalid_body(detail: &str) -> Response<ResponseBody> {

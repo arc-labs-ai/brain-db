@@ -1345,6 +1345,119 @@ async fn quarantine_lift_retries_an_index_sweep_refused_for_store_capacity() {
 
 #[cfg(feature = "wal-crash-test-hooks")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reanchor_relifts_after_index_retries_are_exhausted() {
+    use std::time::Duration;
+
+    use brain_server::shard::lift_pause::{SATURATED, SATURATE_REQUEST};
+
+    install_log_capture();
+    let fixture = Fixture::new().await;
+    let server = fixture.start().await;
+    for namespace in ["custody-relift-a", "custody-relift-b"] {
+        let space = *uuid::Uuid::now_v7().as_bytes();
+        let mut other = Native::connect(&server, namespace, space).await;
+        let reply = other.call_under_pressure(space_create).await;
+        assert!(
+            matches!(&reply, ResponseBody::SpaceCreate(result) if result.created),
+            "{reply:?}"
+        );
+        let reply = other.call_under_pressure(encode).await;
+        assert!(matches!(reply, ResponseBody::Encode(_)), "{reply:?}");
+    }
+    server.stop().await;
+
+    let replica = fixture.replica(CustodyReplica::Spaces);
+    fs::remove_dir_all(&replica).unwrap();
+    let server = fixture.start().await;
+    let address = fixture.paths.uuid();
+    let mut client = fixture.connect(&server).await;
+    assert_lost(client.call(encode()).await, address);
+
+    let root = fixture.paths.root();
+    fs::write(root.join(SATURATE_REQUEST), b"all-attempts").unwrap();
+    let (status, body) = tokio::time::timeout(
+        Duration::from_secs(30),
+        reanchor(&server, address, "spaces", 0, true),
+    )
+    .await
+    .expect("first re-anchor did not complete");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "namespace": address.to_string(),
+            "replica": "spaces",
+            "attested_head": 0,
+            "first_seq": 1,
+            "records_lost": 0,
+            "pending_carried": 0,
+            "assurance": "attested, not proven",
+            "quarantine": "held",
+            "held_replayed": 0,
+        })
+    );
+    assert!(!root.join(SATURATE_REQUEST).try_exists().unwrap());
+    let refusal = fs::read_to_string(root.join(SATURATED)).unwrap();
+    assert!(
+        refusal.contains("namespace store capacity of 2 is saturated"),
+        "{refusal}"
+    );
+    let warnings = quarantine_events(address, "WARN", "namespace quarantine lift failed");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let reason = warnings[0]["fields"]["reason"].as_str().unwrap();
+    assert!(reason.contains("after 60 attempts"), "{reason}");
+    assert_lost(client.call(encode()).await, address);
+    let bytes = replica_bytes(&replica);
+    let published = records(&replica);
+    let [record] = published.as_slice() else {
+        panic!("expected one genesis attestation: {published:?}");
+    };
+    assert_eq!(record.record.seq, 1);
+    assert_eq!(record.record.prev, [0; 32]);
+    assert_eq!(
+        record.record.key_id,
+        KeyId::reanchor_attestation(0, &[0; 32])
+    );
+
+    let (status, body) = reanchor(&server, address, "spaces", u64::MAX, true).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "namespace": address.to_string(),
+            "replica": "spaces",
+            "quarantine": "lifted",
+            "held_replayed": 0,
+        })
+    );
+    assert_eq!(replica_bytes(&replica), bytes);
+    assert_write_and_recall(&mut client).await;
+
+    assert_problem(
+        reanchor(&server, address, "spaces", u64::MAX, true).await,
+        409,
+        "custody.replica_present",
+    );
+    assert_eq!(replica_bytes(&replica), bytes);
+    assert_eq!(
+        quarantine_events(
+            address,
+            "INFO",
+            "custody replica re-anchored by operator attestation"
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        quarantine_events(address, "INFO", "namespace quarantine lifted:").len(),
+        1
+    );
+    drop(client);
+    server.stop().await;
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn quarantine_lift_reseeds_after_a_rebuild_published_mid_lift() {
     use std::time::Duration;
 
@@ -1429,14 +1542,30 @@ async fn assert_partial_lift() {
     }
     let server = fixture.start().await;
     let mut client = fixture.connect(&server).await;
-    for (replica, quarantine) in [("spaces", "held"), ("entity", "lifted")] {
-        let (status, body) = reanchor(&server, address, replica, 0, true).await;
-        assert_eq!(status, 200, "{body}");
-        assert_eq!(body["quarantine"], quarantine, "{body}");
-        if quarantine == "held" {
-            assert_lost(client.call(encode()).await, address);
-        }
-    }
+    let (status, body) = reanchor(&server, address, "spaces", 0, true).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["quarantine"], "held", "{body}");
+    assert_lost(client.call(encode()).await, address);
+
+    let spaces = fixture.replica(CustodyReplica::Spaces);
+    let bytes = replica_bytes(&spaces);
+    let (status, body) = reanchor(&server, address, "spaces", 0, true).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "namespace": address.to_string(),
+            "replica": "spaces",
+            "quarantine": "held",
+            "held_replayed": 0,
+        })
+    );
+    assert_eq!(replica_bytes(&spaces), bytes);
+    assert_lost(client.call(encode()).await, address);
+
+    let (status, body) = reanchor(&server, address, "entity", 0, true).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["quarantine"], "lifted", "{body}");
     assert_write_and_recall(&mut client).await;
     drop(client);
     server.stop().await;
