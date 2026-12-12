@@ -79,11 +79,6 @@ impl MetadataSink for MetadataDb {
             WalPayload::Link(p) => self.apply_link(lsn, timestamp_ns, p),
             WalPayload::Unlink(p) => self.apply_unlink(lsn, timestamp_ns, p),
             WalPayload::Reclaim(p) => self.apply_reclaim(lsn, p),
-            WalPayload::Consolidate(_) | WalPayload::MigrateEmbedding(_) => {
-                Err(MetadataSinkError::Corruption(
-                    "unsupported memory WAL kind; rebuild the local store".into(),
-                ))
-            }
             WalPayload::UpdateKind(p) => self.apply_update_kind(lsn, timestamp_ns, p),
             WalPayload::UpdateSession(p) => self.apply_update_session(lsn, timestamp_ns, p),
             WalPayload::CheckpointBegin(p) => {

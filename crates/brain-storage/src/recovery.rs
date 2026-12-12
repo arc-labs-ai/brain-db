@@ -72,12 +72,6 @@
 //! occupancy, the slot version, the embedding-model fingerprint and the
 //! timestamps, and nothing else.
 //!
-//! The same holds for `Consolidate` and `MigrateEmbedding`, whose records do
-//! still carry plaintext vectors: the arena is one file inside one snapshot
-//! set, so one plaintext vector from any record kind would make the claim
-//! false. A replayed memory's embedding is read from the sealed by-id row in
-//! the metadata store, which is where every index rebuild reads it.
-//!
 //! Returns a [`RecoveryReport`] and the rebuilt [`SlotAllocator`].
 
 use std::collections::BTreeMap;
@@ -92,8 +86,8 @@ use crate::arena::file::{ArenaFile, ArenaGrowError};
 use crate::arena::slot::flags;
 use crate::wal::kinds::WalRecordKind;
 use crate::wal::payload::{
-    ConsolidatePayload, EncodePayload, ForgetMode, ForgetPayload, MigrateEmbeddingPayload,
-    PhaseBodyRecord, ReclaimPayload, WalPayload, WalPayloadError,
+    EncodePayload, ForgetMode, ForgetPayload, PhaseBodyRecord, ReclaimPayload, WalPayload,
+    WalPayloadError,
 };
 use crate::wal::reader::{DecodeFailure, WalReadError, WalReader};
 use crate::wal::record::{WalRecord, FLAG_SUBSCRIBE_EVENT};
@@ -1597,10 +1591,8 @@ fn home_of<'a>(lsn: u64, payload: &'a WalPayload) -> Result<Home<'a>, RecoveryEr
         // The id alone: these records carry no scope field, and the namespace
         // in the id is what makes the row they touch nameable at all.
         WalPayload::Reclaim(p) => Ok(Home::Namespace(p.memory_id.namespace())),
-        WalPayload::Consolidate(p) => Ok(Home::Namespace(p.new_memory_id.namespace())),
         WalPayload::UpdateKind(p) => Ok(Home::Namespace(p.memory_id.namespace())),
         WalPayload::UpdateSession(p) => Ok(Home::Namespace(p.memory_id.namespace())),
-        WalPayload::MigrateEmbedding(p) => Ok(Home::Namespace(p.memory_id.namespace())),
         // Shard-level state. A checkpoint's durable point covers every store on
         // the shard and a transaction bracket only moves the LSN watermark, so
         // neither belongs to a tenant.
@@ -1658,8 +1650,6 @@ fn apply_to_arena(
         WalPayload::Encode(p) => write_encoded_slot(arena, record, p),
         WalPayload::Forget(p) => mark_slot_tombstoned(arena, record, p),
         WalPayload::Reclaim(p) => reclaim_slot(arena, record, p),
-        WalPayload::Consolidate(p) => write_consolidated_slot(arena, record, p),
-        WalPayload::MigrateEmbedding(p) => update_slot_embedding_fingerprint(arena, record, p),
         // Metadata-only or no-op on the arena.
         WalPayload::Link(_)
         | WalPayload::Unlink(_)
@@ -1757,45 +1747,6 @@ fn reclaim_slot(
     }
     slot.metadata.slot_version = slot.metadata.slot_version.max(p.new_version);
     slot.metadata.flags = 0;
-    slot.metadata.last_modified_at_unix_nanos = record.timestamp_ns;
-    slot.refresh_crc();
-    Ok(())
-}
-
-fn write_consolidated_slot(
-    arena: &mut ArenaFile,
-    record: &WalRecord,
-    p: &ConsolidatePayload,
-) -> Result<(), RecoveryError> {
-    let lsn = record.lsn.raw();
-    let slot_idx = p.new_memory_id.slot();
-    ensure_slot_capacity(arena, slot_idx, lsn)?;
-
-    // Metadata only. The record's vector stays sealed in redb; there is no
-    // embedding region in an arena slot.
-    let slot = arena.slot_mut(slot_idx);
-    slot.metadata.slot_version = p.new_memory_id.version();
-    slot.metadata.flags = flags::OCCUPIED;
-    slot.metadata.embedding_model_fp_short = p.embedding_model_fp;
-    slot.metadata.created_at_unix_nanos = record.timestamp_ns;
-    slot.metadata.last_modified_at_unix_nanos = record.timestamp_ns;
-    slot.refresh_crc();
-    Ok(())
-}
-
-/// A re-embedding changes which model's vector space the slot names, and that
-/// fingerprint is metadata. The new vector itself is not copied here, for the
-/// same reason an ENCODE's is not.
-fn update_slot_embedding_fingerprint(
-    arena: &mut ArenaFile,
-    record: &WalRecord,
-    p: &MigrateEmbeddingPayload,
-) -> Result<(), RecoveryError> {
-    let lsn = record.lsn.raw();
-    let slot_idx = p.memory_id.slot();
-    ensure_slot_capacity(arena, slot_idx, lsn)?;
-    let slot = arena.slot_mut(slot_idx);
-    slot.metadata.embedding_model_fp_short = p.new_fingerprint;
     slot.metadata.last_modified_at_unix_nanos = record.timestamp_ns;
     slot.refresh_crc();
     Ok(())

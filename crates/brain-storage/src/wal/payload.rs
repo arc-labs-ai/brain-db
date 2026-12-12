@@ -8,27 +8,16 @@
 //! Encoding is little-endian for scalars; `MemoryId` keeps its big-endian
 //! wire layout so it round-trips through `to_be_bytes`.
 //!
-//! **Every record that carries a memory's text or a memory's embedding carries
-//! it SEALED, and this layer does not interpret it.** `Encode`, `Consolidate`
-//! and `MigrateEmbedding` are the three, and all three arrive as
-//! length-prefixed opaque blobs sealed by the producing path before the
-//! append; replay copies them into the row store rather than re-sealing. This
-//! crate therefore links no cryptographic implementation.
+//! `Encode` is the record kind that carries a memory's text or embedding.
+//! Both arrive as length-prefixed opaque blobs sealed before append. Replay
+//! copies them into the row store without re-sealing.
 //!
-//! Two things ride beside each blob because replay cannot read either off a
-//! ciphertext: the plaintext byte length, which the memory row carries in the
-//! clear anyway, and the embedding's element count. `vector_dims == 0` means
-//! the record carries no embedding, and it is legal only on `Encode`, whose
-//! optional-include mode excludes one.
+//! The record carries the plaintext byte length and the embedding's element
+//! count. `vector_dims == 0` means the record carries no embedding.
 //!
-//! **The binding travels in the record**, because a seal is bound to
-//! `space : memory : subject` plus the payload class. So each of the three
-//! carries its namespace and its space in the clear — replay reads them to
-//! choose a key tree at all — and `MigrateEmbedding` carries the subject its
-//! target row named when the migration was written. A consolidated memory
-//! names no subject by construction, so `Consolidate` carries no subject
-//! field: its payloads are under the space-level payload key, which is cover
-//! and not erasure.
+//! The seal is bound to `space : memory : subject` plus the payload class.
+//! `Encode` carries its namespace and its space in the clear so replay can
+//! choose the key tree.
 
 use brain_core::{
     EdgeKindRef, EdgeKindRefError, EdgeOrigin, MemoryId, MemoryKind, NamespaceId, NodeRef,
@@ -573,54 +562,6 @@ impl ReclaimPayload {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct ConsolidatePayload {
-    pub new_memory_id: MemoryId,
-    /// Owning tenant. Carried so replay rebuilds the summary under its real
-    /// namespace, and so the seal's binding can be rendered from the record.
-    /// Replay reads it in the clear because choosing a key tree requires it.
-    pub namespace_id: NamespaceId,
-    /// Space the consolidation ran under. A consolidation clusters within one
-    /// `(space, subject)`, so every source shares this space and the summary
-    /// belongs to it. Part of the sealed payloads' binding, and the scope the
-    /// space-membership index files the replayed row under — without it a
-    /// space purge, which is this class's only cover, would not reach the row.
-    pub space_id: SpaceId,
-    pub source_memory_ids: Vec<MemoryId>,
-    /// The summary's text, **sealed**. Opaque bytes to this crate: the
-    /// consolidation path seals it before the record is appended, under the
-    /// **space-level payload key**, and replay copies these bytes into the row
-    /// store without re-sealing.
-    ///
-    /// A summary names no contributing end user, so there is no subject data
-    /// key to seal under and no subject erasure reaches this ciphertext. A
-    /// space purge destroys the key it is under: cover, not erasure.
-    ///
-    /// Never empty. A record that could not be sealed is not appended.
-    pub sealed_text: Vec<u8>,
-    /// Byte length of the plaintext behind `sealed_text`, which replay stamps
-    /// on the row it rebuilds and cannot measure off a ciphertext.
-    pub text_len: u32,
-    /// The summary's embedding, **sealed**, as a flat little-endian `f32` run
-    /// before sealing. Never empty: a consolidation that produced no embedding
-    /// produces no record.
-    pub sealed_vector: Vec<u8>,
-    /// Element count of the plaintext behind `sealed_vector`. Never `0`.
-    pub vector_dims: u16,
-    pub embedding_model_fp: EmbeddingModelFp,
-    /// Provenance tier of the summary, as the stored tier byte: the `MIN`
-    /// over the tier of every source it summarises (§12a).
-    ///
-    /// Pinned here rather than re-derived at replay, for **I3**'s reason. A
-    /// source may be forgotten or its slot reclaimed between the write and
-    /// the replay, and a `MIN` over the sources that happen to remain is
-    /// higher than the `MIN` over the sources the summary was actually drawn
-    /// from — a raise performed by whichever rows survived. The summary
-    /// carries no subject: it has no single contributing end user, and §3c's
-    /// shared-row mechanism is not built.
-    pub tier: u8,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UpdateKindPayload {
     pub memory_id: MemoryId,
@@ -661,41 +602,6 @@ pub struct TxnCommitPayload {
 pub struct TxnAbortPayload {
     pub txn_id: TxnId,
     pub reason_code: u32,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct MigrateEmbeddingPayload {
-    pub memory_id: MemoryId,
-    /// Owning tenant. Replay reads it in the clear to choose a key tree, and
-    /// it bounds the record: a migration reaches only a row this scope owns.
-    pub namespace_id: NamespaceId,
-    /// Space the re-embedding ran under. Part of the sealed vector's binding,
-    /// and the second half of the tenant wall — a space id is unique only
-    /// inside its namespace.
-    pub space_id: SpaceId,
-    /// The subject the target row named when the migration was written.
-    ///
-    /// Pinned, never re-read at replay: the new vector is sealed under the key
-    /// this names, so a replay that took the subject off the live row would
-    /// check the ciphertext against a column erasure may since have
-    /// overwritten. `None` names no contributing end user, and the vector is
-    /// then under the space-level payload key. The all-zero id is the
-    /// knowledge base and is refused at decode.
-    pub subject: Option<[u8; 16]>,
-    pub old_fingerprint: EmbeddingModelFp,
-    pub new_fingerprint: EmbeddingModelFp,
-    /// The re-embedded vector, **sealed**, as a flat little-endian `f32` run
-    /// before sealing. Opaque bytes to this crate: the migration path seals it
-    /// before the append and replay copies it into the row store.
-    ///
-    /// Never empty. A migration with no new vector is not a migration, and
-    /// §14's physics is why it may not travel in the clear: a stored embedding
-    /// reconstructs an approximation of its source text, so a plaintext vector
-    /// in the log would outlive the destruction of the key every other copy of
-    /// that content is protected by.
-    pub sealed_vector: Vec<u8>,
-    /// Element count of the plaintext behind `sealed_vector`. Never `0`.
-    pub vector_dims: u16,
 }
 
 // ---------------------------------------------------------------------------
@@ -835,7 +741,6 @@ pub enum WalPayload {
     Link(LinkPayload),
     Unlink(UnlinkPayload),
     Reclaim(ReclaimPayload),
-    Consolidate(ConsolidatePayload),
     UpdateKind(UpdateKindPayload),
     UpdateSession(UpdateSessionPayload),
     CheckpointBegin(CheckpointBeginPayload),
@@ -843,7 +748,6 @@ pub enum WalPayload {
     TxnBegin(TxnBeginPayload),
     TxnCommit(TxnCommitPayload),
     TxnAbort(TxnAbortPayload),
-    MigrateEmbedding(MigrateEmbeddingPayload),
     /// Typed-relation create. These are first-class instead of
     /// being carried as an opaque `PhaseBody` body so recovery can
     /// rebuild the unified edge row + sidecar atomically.
@@ -872,7 +776,6 @@ impl WalPayload {
             Self::Link(_) => WalRecordKind::Link,
             Self::Unlink(_) => WalRecordKind::Unlink,
             Self::Reclaim(_) => WalRecordKind::Reclaim,
-            Self::Consolidate(_) => WalRecordKind::Consolidate,
             Self::UpdateKind(_) => WalRecordKind::UpdateKind,
             Self::UpdateSession(_) => WalRecordKind::UpdateSession,
             Self::CheckpointBegin(_) => WalRecordKind::CheckpointBegin,
@@ -880,7 +783,6 @@ impl WalPayload {
             Self::TxnBegin(_) => WalRecordKind::TxnBegin,
             Self::TxnCommit(_) => WalRecordKind::TxnCommit,
             Self::TxnAbort(_) => WalRecordKind::TxnAbort,
-            Self::MigrateEmbedding(_) => WalRecordKind::MigrateEmbedding,
             Self::RelationLink(_) => WalRecordKind::RelationCreate,
             Self::RelationSupersede(_) => WalRecordKind::RelationSupersede,
             Self::RelationTombstone(_) => WalRecordKind::RelationTombstone,
@@ -899,7 +801,6 @@ impl WalPayload {
             Self::Link(p) => encode_link(p, &mut out),
             Self::Unlink(p) => encode_unlink(p, &mut out),
             Self::Reclaim(p) => encode_reclaim(p, &mut out),
-            Self::Consolidate(p) => encode_consolidate(p, &mut out),
             Self::UpdateKind(p) => encode_update_kind(p, &mut out),
             Self::UpdateSession(p) => encode_update_session(p, &mut out),
             Self::CheckpointBegin(p) => encode_checkpoint_begin(p, &mut out),
@@ -907,7 +808,6 @@ impl WalPayload {
             Self::TxnBegin(p) => encode_txn_begin(p, &mut out),
             Self::TxnCommit(p) => encode_txn_commit(p, &mut out),
             Self::TxnAbort(p) => encode_txn_abort(p, &mut out),
-            Self::MigrateEmbedding(p) => encode_migrate_embedding(p, &mut out),
             Self::RelationLink(p) => encode_relation_link(p, &mut out),
             Self::RelationSupersede(p) => encode_relation_supersede(p, &mut out),
             Self::RelationTombstone(p) => encode_relation_tombstone(p, &mut out),
@@ -946,7 +846,6 @@ impl WalPayload {
             WalRecordKind::Link => Self::Link(decode_link(&mut r)?),
             WalRecordKind::Unlink => Self::Unlink(decode_unlink(&mut r)?),
             WalRecordKind::Reclaim => Self::Reclaim(decode_reclaim(&mut r)?),
-            WalRecordKind::Consolidate => Self::Consolidate(decode_consolidate(&mut r)?),
             WalRecordKind::UpdateKind => Self::UpdateKind(decode_update_kind(&mut r)?),
             WalRecordKind::UpdateSession => Self::UpdateSession(decode_update_session(&mut r)?),
             WalRecordKind::CheckpointBegin => {
@@ -956,9 +855,6 @@ impl WalPayload {
             WalRecordKind::TxnBegin => Self::TxnBegin(decode_txn_begin(&mut r)?),
             WalRecordKind::TxnCommit => Self::TxnCommit(decode_txn_commit(&mut r)?),
             WalRecordKind::TxnAbort => Self::TxnAbort(decode_txn_abort(&mut r)?),
-            WalRecordKind::MigrateEmbedding => {
-                Self::MigrateEmbedding(decode_migrate_embedding(&mut r)?)
-            }
             // Typed-relation kinds are first-class: they carry
             // a fully-typed payload rather than an opaque body, so
             // recovery can rebuild the unified edge row + sidecar in
@@ -1128,15 +1024,6 @@ pub enum WalPayloadError {
     /// corruption rather than a memory without text.
     #[error("the record carries no sealed text")]
     MissingSealedText,
-
-    /// The record carries no sealed embedding on a kind that always has one.
-    /// A consolidation with no summary vector and a re-embedding with no new
-    /// vector are both records no producer writes, so an empty one is
-    /// corruption. Separate from [`Self::SealedVectorDimsMismatch`], which is
-    /// the two halves of one vector disagreeing rather than the vector being
-    /// absent.
-    #[error("the record carries no sealed embedding")]
-    MissingSealedVector,
 }
 
 /// Cap on `response_payload` length (in bytes). 1 MiB is far past any
@@ -1703,77 +1590,6 @@ fn decode_reclaim(r: &mut Reader<'_>) -> Result<ReclaimPayload, WalPayloadError>
     })
 }
 
-fn encode_consolidate(p: &ConsolidatePayload, out: &mut Vec<u8>) {
-    put_memory_id(out, p.new_memory_id);
-    put_u32_le(out, p.namespace_id.raw());
-    put_uuid_bytes(out, p.space_id.into());
-    let src_count =
-        u32::try_from(p.source_memory_ids.len()).expect("invariant: source_memory_ids fits in u32");
-    put_u32_le(out, src_count);
-    for id in &p.source_memory_ids {
-        put_memory_id(out, *id);
-    }
-    put_sealed(out, &p.sealed_text);
-    put_u32_le(out, p.text_len);
-    put_sealed(out, &p.sealed_vector);
-    put_u16_le(out, p.vector_dims);
-    out.extend_from_slice(&p.embedding_model_fp);
-    out.push(p.tier);
-}
-
-fn decode_consolidate(r: &mut Reader<'_>) -> Result<ConsolidatePayload, WalPayloadError> {
-    let new_memory_id = r.memory_id()?;
-    let namespace_id = NamespaceId::from(r.u32_le()?);
-    let space_id: SpaceId = r.array16()?.into();
-    let src_count = r.u32_le()?;
-    if (src_count as usize).saturating_mul(16) > r.remaining() {
-        return Err(WalPayloadError::BadSourceCount(src_count));
-    }
-    let mut source_memory_ids = Vec::with_capacity(src_count as usize);
-    for _ in 0..src_count {
-        source_memory_ids.push(r.memory_id()?);
-    }
-    let sealed_text = read_sealed(r)?;
-    let text_len = r.u32_le()?;
-    let sealed_vector = read_sealed(r)?;
-    let vector_dims = r.u16_le()?;
-    // A summary always carries both classes. The consolidation path seals
-    // before it appends and writes no record it could not seal, so an absent
-    // half is corruption and not a summary that happens to lack one.
-    if sealed_text.is_empty() {
-        return Err(WalPayloadError::MissingSealedText);
-    }
-    if sealed_vector.is_empty() {
-        return Err(WalPayloadError::MissingSealedVector);
-    }
-    // Read as a pair: a dimension with no ciphertext claims an embedding this
-    // record does not carry, and ciphertext with no dimension leaves replay
-    // unable to stamp the row it rebuilds.
-    if vector_dims == 0 {
-        return Err(WalPayloadError::SealedVectorDimsMismatch(vector_dims));
-    }
-    if vector_dims > VECTOR_DIMS_MAX {
-        return Err(WalPayloadError::BadVectorDims(vector_dims));
-    }
-    let embedding_model_fp = r.array16()?;
-    let tier = r.u8()?;
-    if tier > 3 {
-        return Err(WalPayloadError::BadTrustTier(tier));
-    }
-    Ok(ConsolidatePayload {
-        new_memory_id,
-        namespace_id,
-        space_id,
-        source_memory_ids,
-        sealed_text,
-        text_len,
-        sealed_vector,
-        vector_dims,
-        embedding_model_fp,
-        tier,
-    })
-}
-
 fn encode_update_kind(p: &UpdateKindPayload, out: &mut Vec<u8>) {
     put_memory_id(out, p.memory_id);
     out.push(memory_kind_to_u8(p.new_kind));
@@ -1855,54 +1671,6 @@ fn decode_txn_abort(r: &mut Reader<'_>) -> Result<TxnAbortPayload, WalPayloadErr
     Ok(TxnAbortPayload {
         txn_id: r.array16()?.into(),
         reason_code: r.u32_le()?,
-    })
-}
-
-fn encode_migrate_embedding(p: &MigrateEmbeddingPayload, out: &mut Vec<u8>) {
-    put_memory_id(out, p.memory_id);
-    put_u32_le(out, p.namespace_id.raw());
-    put_uuid_bytes(out, p.space_id.into());
-    put_option_array16(out, p.subject);
-    out.extend_from_slice(&p.old_fingerprint);
-    out.extend_from_slice(&p.new_fingerprint);
-    put_sealed(out, &p.sealed_vector);
-    put_u16_le(out, p.vector_dims);
-}
-
-fn decode_migrate_embedding(
-    r: &mut Reader<'_>,
-) -> Result<MigrateEmbeddingPayload, WalPayloadError> {
-    let memory_id = r.memory_id()?;
-    let namespace_id = NamespaceId::from(r.u32_le()?);
-    let space_id: SpaceId = r.array16()?.into();
-    // The subject is read, never defaulted. It decides which key opened the
-    // ciphertext this record carries, so a replay that supplied its own would
-    // check the seal against an identity the write never named.
-    let subject = read_option_array16(r)?;
-    if subject == Some([0u8; 16]) {
-        return Err(WalPayloadError::KnowledgeBaseSubject);
-    }
-    let old_fingerprint = r.array16()?;
-    let new_fingerprint = r.array16()?;
-    let sealed_vector = read_sealed(r)?;
-    let vector_dims = r.u16_le()?;
-    // A migration is a new vector. There is no re-embedding without one, so an
-    // empty blob is corruption rather than a migration that moved no vector.
-    if sealed_vector.is_empty() || vector_dims == 0 {
-        return Err(WalPayloadError::MissingSealedVector);
-    }
-    if vector_dims > VECTOR_DIMS_MAX {
-        return Err(WalPayloadError::BadVectorDims(vector_dims));
-    }
-    Ok(MigrateEmbeddingPayload {
-        memory_id,
-        namespace_id,
-        space_id,
-        subject,
-        old_fingerprint,
-        new_fingerprint,
-        sealed_vector,
-        vector_dims,
     })
 }
 
@@ -2238,20 +2006,6 @@ mod tests {
                 memory_id: mid(0xDEAD_BEEF),
                 at_unix_nanos: 1_700_000_000_000_000_002,
             }),
-            WalPayload::Consolidate(ConsolidatePayload {
-                new_memory_id: mid(20),
-                namespace_id: NamespaceId::from(7),
-                space_id: aid(7),
-                source_memory_ids: vec![mid(1), mid(2), mid(3)],
-                // Opaque to this layer. The byte values stand in for a seal
-                // the crypto crate produces; this crate never interprets them.
-                sealed_text: vec![0xC1; 48],
-                text_len: 20,
-                sealed_vector: vec![0xC2; 64],
-                vector_dims: 4,
-                embedding_model_fp: fp(0xBB),
-                tier: brain_core::TrustTier::Observed as u8,
-            }),
             WalPayload::UpdateKind(UpdateKindPayload {
                 memory_id: mid(21),
                 new_kind: MemoryKind::Semantic,
@@ -2277,16 +2031,6 @@ mod tests {
             WalPayload::TxnAbort(TxnAbortPayload {
                 txn_id: tid(6),
                 reason_code: 42,
-            }),
-            WalPayload::MigrateEmbedding(MigrateEmbeddingPayload {
-                memory_id: mid(30),
-                namespace_id: NamespaceId::from(8),
-                space_id: aid(8),
-                subject: Some([0x5C; 16]),
-                old_fingerprint: fp(0xCC),
-                new_fingerprint: fp(0xDD),
-                sealed_vector: vec![0xC3; 72],
-                vector_dims: 6,
             }),
             WalPayload::RelationLink(sample_relation_link()),
             WalPayload::RelationSupersede(RelationSupersedePayload {
@@ -2333,11 +2077,11 @@ mod tests {
 
     #[test]
     fn one_variant_per_spec_kind() {
-        // 14 substrate kinds + 3 typed-relation kinds = 17 first-class
+        // 12 substrate kinds + 3 typed-relation kinds = 15 first-class
         // payload kinds. The fixture function must hit every one.
         let payloads = all_variants();
         let kinds: std::collections::HashSet<_> = payloads.iter().map(|p| p.kind()).collect();
-        assert_eq!(kinds.len(), 17);
+        assert_eq!(kinds.len(), 15);
     }
 
     #[test]
@@ -2504,175 +2248,6 @@ mod tests {
             WalPayload::decode(WalRecordKind::Link, &bytes),
             Err(WalPayloadError::BadEdgeOrigin(99))
         );
-    }
-
-    /// `vector_dims` is the last field of a `MigrateEmbedding` record, so the
-    /// dimension can be corrupted without disturbing the ciphertext beside it.
-    /// It is rejected at decode rather than carried into replay, where a
-    /// dimension nothing wrote would be stamped on the row.
-    #[test]
-    fn a_migrate_embeddings_oversize_vector_dims_is_refused_at_decode() {
-        let p = WalPayload::MigrateEmbedding(MigrateEmbeddingPayload {
-            memory_id: mid(1),
-            namespace_id: NamespaceId::from(3),
-            space_id: aid(3),
-            subject: Some([0x5C; 16]),
-            old_fingerprint: fp(0),
-            new_fingerprint: fp(0),
-            sealed_vector: vec![0xC3; 32],
-            vector_dims: 8,
-        });
-        let mut bytes = p.encode_to_bytes();
-        let dims_off = bytes.len() - 2;
-        let huge = (VECTOR_DIMS_MAX + 1).to_le_bytes();
-        bytes[dims_off..dims_off + 2].copy_from_slice(&huge);
-        match WalPayload::decode(WalRecordKind::MigrateEmbedding, &bytes) {
-            Err(WalPayloadError::BadVectorDims(d)) => {
-                assert_eq!(d, VECTOR_DIMS_MAX + 1)
-            }
-            other => panic!("expected BadVectorDims, got {other:?}"),
-        }
-    }
-
-    /// The two kinds that always carry an embedding refuse a record that does
-    /// not. A consolidation that produced no vector and a re-embedding that
-    /// moved none are records no producer writes, so an empty blob is
-    /// corruption — and accepting one would let a replay rebuild a row whose
-    /// embedding is absent rather than unreadable, which is the weaker of the
-    /// two answers.
-    #[test]
-    fn a_consolidate_or_migrate_record_with_no_sealed_embedding_is_refused() {
-        let consolidate = WalPayload::Consolidate(ConsolidatePayload {
-            new_memory_id: mid(20),
-            namespace_id: NamespaceId::from(7),
-            space_id: aid(7),
-            source_memory_ids: vec![mid(1)],
-            sealed_text: vec![0xC1; 48],
-            text_len: 20,
-            sealed_vector: Vec::new(),
-            vector_dims: 0,
-            embedding_model_fp: fp(0xBB),
-            tier: brain_core::TrustTier::Observed as u8,
-        });
-        assert_eq!(
-            WalPayload::decode(WalRecordKind::Consolidate, &consolidate.encode_to_bytes()),
-            Err(WalPayloadError::MissingSealedVector)
-        );
-
-        let migrate = WalPayload::MigrateEmbedding(MigrateEmbeddingPayload {
-            memory_id: mid(30),
-            namespace_id: NamespaceId::from(8),
-            space_id: aid(8),
-            subject: None,
-            old_fingerprint: fp(0xCC),
-            new_fingerprint: fp(0xDD),
-            sealed_vector: Vec::new(),
-            vector_dims: 0,
-        });
-        assert_eq!(
-            WalPayload::decode(WalRecordKind::MigrateEmbedding, &migrate.encode_to_bytes()),
-            Err(WalPayloadError::MissingSealedVector)
-        );
-    }
-
-    /// A consolidation's text is as load-bearing as an `Encode`'s: it is the
-    /// summary itself, and a record with none is one no producer writes.
-    #[test]
-    fn a_consolidate_record_with_no_sealed_text_is_refused() {
-        let p = WalPayload::Consolidate(ConsolidatePayload {
-            new_memory_id: mid(20),
-            namespace_id: NamespaceId::from(7),
-            space_id: aid(7),
-            source_memory_ids: vec![mid(1)],
-            sealed_text: Vec::new(),
-            text_len: 0,
-            sealed_vector: vec![0xC2; 64],
-            vector_dims: 4,
-            embedding_model_fp: fp(0xBB),
-            tier: brain_core::TrustTier::Observed as u8,
-        });
-        assert_eq!(
-            WalPayload::decode(WalRecordKind::Consolidate, &p.encode_to_bytes()),
-            Err(WalPayloadError::MissingSealedText)
-        );
-    }
-
-    /// The all-zero subject is the knowledge base: no contributing end user,
-    /// and no erasure reaches it. No write produces one, so a record naming it
-    /// is corruption, and replaying it would re-seal a vector beyond the reach
-    /// of every erasure.
-    #[test]
-    fn a_migrate_embedding_naming_the_knowledge_base_subject_is_refused() {
-        let p = WalPayload::MigrateEmbedding(MigrateEmbeddingPayload {
-            memory_id: mid(31),
-            namespace_id: NamespaceId::from(8),
-            space_id: aid(8),
-            subject: Some([0u8; 16]),
-            old_fingerprint: fp(0xCC),
-            new_fingerprint: fp(0xDD),
-            sealed_vector: vec![0xC3; 32],
-            vector_dims: 8,
-        });
-        assert_eq!(
-            WalPayload::decode(WalRecordKind::MigrateEmbedding, &p.encode_to_bytes()),
-            Err(WalPayloadError::KnowledgeBaseSubject)
-        );
-    }
-
-    /// The plaintext a consolidation and a re-embedding carry must not appear
-    /// in the encoded record. This is the property the whole change exists for:
-    /// the log sits above the subject and space keys, so a plaintext payload
-    /// there would outlive the destruction of the key every other copy is
-    /// protected by.
-    #[test]
-    fn neither_kind_leaves_its_plaintext_in_the_encoded_record() {
-        const SUMMARY: &str = "a consolidated summary nobody may read from the log";
-        let sealed_text: Vec<u8> = (0..64u16).map(|i| (i ^ 0x5A) as u8).collect();
-        let sealed_vector: Vec<u8> = (0..64u16).map(|i| (i ^ 0x3C) as u8).collect();
-
-        let consolidate = WalPayload::Consolidate(ConsolidatePayload {
-            new_memory_id: mid(20),
-            namespace_id: NamespaceId::from(7),
-            space_id: aid(7),
-            source_memory_ids: vec![mid(1)],
-            sealed_text: sealed_text.clone(),
-            text_len: SUMMARY.len() as u32,
-            sealed_vector: sealed_vector.clone(),
-            vector_dims: 16,
-            embedding_model_fp: fp(0xBB),
-            tier: brain_core::TrustTier::Observed as u8,
-        })
-        .encode_to_bytes();
-        assert!(
-            !consolidate
-                .windows(SUMMARY.len())
-                .any(|w| w == SUMMARY.as_bytes()),
-            "a Consolidate record must carry no plaintext summary"
-        );
-
-        let migrate = WalPayload::MigrateEmbedding(MigrateEmbeddingPayload {
-            memory_id: mid(30),
-            namespace_id: NamespaceId::from(8),
-            space_id: aid(8),
-            subject: Some([0x5C; 16]),
-            old_fingerprint: fp(0xCC),
-            new_fingerprint: fp(0xDD),
-            sealed_vector: sealed_vector.clone(),
-            vector_dims: 16,
-        })
-        .encode_to_bytes();
-        // A f32 run of 1.0 is the plaintext shape a vector seals from. Its
-        // little-endian bytes must not be findable in either record.
-        let one: [u8; 4] = 1.0f32.to_le_bytes();
-        let plaintext_run: Vec<u8> = (0..16).flat_map(|_| one).collect();
-        for record in [&consolidate, &migrate] {
-            assert!(
-                !record
-                    .windows(plaintext_run.len())
-                    .any(|w| w == plaintext_run.as_slice()),
-                "neither kind may carry a plaintext f32 run"
-            );
-        }
     }
 
     #[test]

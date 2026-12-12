@@ -17,12 +17,11 @@ pub mod wal;
 pub use group_commit::{AppendHandle, CommitError, GroupCommitConfig, GroupCommitter};
 pub use kinds::{WalRecordKind, ALL_KINDS};
 pub use payload::{
-    CheckpointBeginPayload, CheckpointEndPayload, ConsolidatePayload, EdgePayload,
-    EmbeddingModelFp, EncodePayload, ForgetMode, ForgetPayload, ForgetReason, LinkPayload,
-    MigrateEmbeddingPayload, ReclaimPayload, RelationLinkPayload, RelationSupersedePayload,
-    RelationTombstonePayload, SpaceEncodePayload, SpaceEncodePayloadError, TxnAbortPayload,
-    TxnBeginPayload, TxnCommitPayload, UnlinkPayload, UpdateKindPayload, UpdateSessionPayload,
-    WalPayload, WalPayloadError, VECTOR_DIMS_MAX,
+    CheckpointBeginPayload, CheckpointEndPayload, EdgePayload, EmbeddingModelFp, EncodePayload,
+    ForgetMode, ForgetPayload, ForgetReason, LinkPayload, ReclaimPayload, RelationLinkPayload,
+    RelationSupersedePayload, RelationTombstonePayload, SpaceEncodePayload,
+    SpaceEncodePayloadError, TxnAbortPayload, TxnBeginPayload, TxnCommitPayload, UnlinkPayload,
+    UpdateKindPayload, UpdateSessionPayload, WalPayload, WalPayloadError, VECTOR_DIMS_MAX,
 };
 pub use reader::{DecodeFailure, SegmentInfo, SurvivorScan, WalReadError, WalReader};
 pub use record::{

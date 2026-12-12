@@ -224,8 +224,8 @@ impl EventEnvelope {
     ///
     /// Returns an empty `Vec` for records that don't surface as
     /// subscribe events (CheckpointBegin/End, TxnBegin/Commit/Abort,
-    /// MigrateEmbedding, Reclaim, Consolidate, and every durable
-    /// typed-graph write record). The caller skips those LSNs silently.
+    /// Reclaim, and every durable typed-graph write record). The caller
+    /// skips those LSNs silently.
     #[must_use]
     pub fn from_wal_record(record: &brain_storage::wal::record::WalRecord) -> Vec<Self> {
         use brain_storage::wal::payload::WalPayload;
