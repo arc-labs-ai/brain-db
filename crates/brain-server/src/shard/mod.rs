@@ -111,6 +111,7 @@ use brain_metadata::tables::shard_model::{
 };
 use brain_metadata::MetadataDb;
 use brain_ops::error::OpError;
+use brain_ops::subject_recall::SubjectRecallLimits;
 use brain_ops::subscribe::EventEnvelope;
 use brain_ops::writer::WalSinkError;
 use brain_ops::{OpsContext, RealWriterHandle, RedbCommittedWatermark};
@@ -755,6 +756,7 @@ impl PublicationCache {
 #[derive(Clone)]
 pub struct ShardSpawnConfig {
     recall_diversity_threshold: f32,
+    recall_subject_limits: SubjectRecallLimits,
     runtime_memory: Option<ShardRuntimeMemory>,
     boot_nonce: BootNonce,
     receipt_config: crate::config::ReceiptConfig,
@@ -1253,6 +1255,9 @@ pub enum ShardSpawnConfigError {
     /// The edge sections do not form a space link policy.
     #[error(transparent)]
     SpaceLinkPolicy(#[from] crate::config::ConfigError),
+    /// A `[retrieval.subject_recall]` setting is out of range or inconsistent.
+    #[error("retrieval.subject_recall.{0}")]
+    SubjectRecall(brain_ops::subject_recall::SubjectRecallLimitError),
 }
 
 /// Bounds the number of queued requests in a shard's request channel.
@@ -1306,6 +1311,7 @@ impl ShardSpawnConfig {
             receipt_config: crate::config::ReceiptConfig::default(),
             recall_diversity_threshold: crate::config::RetrievalConfig::default()
                 .diversity_threshold,
+            recall_subject_limits: SubjectRecallLimits::default(),
             telemetry_switches: Arc::new(brain_telemetry::TelemetrySwitches::new(
                 true,
                 false,
@@ -1363,6 +1369,7 @@ impl ShardSpawnConfig {
         deps: ShardDeps,
     ) -> Result<Self, ShardSpawnConfigError> {
         let pending_capacity = Self::validate_pending_capacity(cfg.hnsw.pending_capacity)?;
+        let recall_subject_limits = Self::subject_recall_limits(&cfg.retrieval.subject_recall)?;
         let bounds = brain_core::bounds::active();
         let causal_whitelist: Vec<(String, String)> = cfg
             .workers
@@ -1387,6 +1394,7 @@ impl ShardSpawnConfig {
             boot_nonce: BootNonce::from_clock(),
             receipt_config: cfg.monitoring.receipts.clone(),
             recall_diversity_threshold: cfg.retrieval.diversity_threshold,
+            recall_subject_limits,
             telemetry_switches: Arc::new(brain_telemetry::TelemetrySwitches::new(
                 true,
                 false,
@@ -1533,6 +1541,19 @@ impl ShardSpawnConfig {
     pub fn with_live_worker_intervals(mut self, publisher: LiveWorkerIntervalPublisher) -> Self {
         self.live_worker_intervals = Some(publisher);
         self
+    }
+
+    fn subject_recall_limits(
+        settings: &crate::config::SubjectRecallSettings,
+    ) -> Result<SubjectRecallLimits, ShardSpawnConfigError> {
+        SubjectRecallLimits::new(
+            settings.max_subjects,
+            settings.max_cue_tokens,
+            settings.max_name_probes,
+            settings.per_subject_window,
+            settings.request_window,
+        )
+        .map_err(ShardSpawnConfigError::SubjectRecall)
     }
 
     fn validate_pending_capacity(
@@ -5335,6 +5356,7 @@ fn spawn_shard_with_bounds(
     let query_metrics_for_handle: Arc<brain_ops::QueryMetrics> =
         Arc::new(brain_ops::QueryMetrics::new());
     let recall_diversity_threshold = cfg.recall_diversity_threshold;
+    let recall_subject_limits = cfg.recall_subject_limits;
     let query_metrics_for_closure = query_metrics_for_handle.clone();
     // The write path's family is built out here for the same reason:
     // the writer itself lives inside the executor closure, so the
@@ -5933,6 +5955,7 @@ fn spawn_shard_with_bounds(
                     Arc::clone(&hype_cleanup_for_shard),
                 )
                 .with_recall_diversity_threshold(recall_diversity_threshold)
+                .with_recall_subject_limits(recall_subject_limits)
                 .with_event_bus(event_bus.clone())
                 .with_extractor_registry(extractor_registry)
                 .with_classifier_config(classifier_config)

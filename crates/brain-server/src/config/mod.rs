@@ -1432,6 +1432,9 @@ pub struct RetrievalConfig {
     /// Zero disables diversity.
     #[serde(default = "default_diversity_threshold")]
     pub diversity_threshold: f32,
+    /// Subject recall bounds under `[retrieval.subject_recall]`; validated when the shards are built.
+    #[serde(default)]
+    pub subject_recall: SubjectRecallSettings,
 }
 
 impl Default for RetrievalConfig {
@@ -1441,8 +1444,62 @@ impl Default for RetrievalConfig {
             lexical_language: default_lexical_language(),
             bm25: brain_core::Bm25Config::default(),
             diversity_threshold: default_diversity_threshold(),
+            subject_recall: SubjectRecallSettings::default(),
         }
     }
+}
+
+/// Bounds for the subject recall lane.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectRecallSettings {
+    /// Maximum subjects selected for a recall request.
+    #[serde(default = "default_subject_max_subjects")]
+    pub max_subjects: usize,
+    /// Maximum cue tokens used for subject detection.
+    #[serde(default = "default_subject_max_cue_tokens")]
+    pub max_cue_tokens: usize,
+    /// Maximum name probes per recall request.
+    #[serde(default = "default_subject_max_name_probes")]
+    pub max_name_probes: usize,
+    /// Maximum statements scored per subject.
+    #[serde(default = "default_subject_per_subject_window")]
+    pub per_subject_window: usize,
+    /// Maximum statements scored per recall request.
+    #[serde(default = "default_subject_request_window")]
+    pub request_window: usize,
+}
+
+impl Default for SubjectRecallSettings {
+    fn default() -> Self {
+        Self {
+            max_subjects: default_subject_max_subjects(),
+            max_cue_tokens: default_subject_max_cue_tokens(),
+            max_name_probes: default_subject_max_name_probes(),
+            per_subject_window: default_subject_per_subject_window(),
+            request_window: default_subject_request_window(),
+        }
+    }
+}
+
+fn default_subject_max_subjects() -> usize {
+    4
+}
+
+fn default_subject_max_cue_tokens() -> usize {
+    32
+}
+
+fn default_subject_max_name_probes() -> usize {
+    256
+}
+
+fn default_subject_per_subject_window() -> usize {
+    64
+}
+
+fn default_subject_request_window() -> usize {
+    128
 }
 
 fn default_diversity_threshold() -> f32 {
