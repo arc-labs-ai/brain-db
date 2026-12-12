@@ -107,6 +107,7 @@ impl CrossEncoderSlot {
 
 #[derive(Clone)]
 pub struct OpsContext {
+    recall_diversity_threshold: f32,
     hype_cleanup: Arc<HypeCleanup>,
     /// Inner executor context — embedder, index, metadata, writer.
     /// Handlers borrow this to call brain-planner's `execute_*`.
@@ -319,6 +320,16 @@ pub struct OpsContext {
 }
 
 impl OpsContext {
+    #[must_use]
+    pub fn with_recall_diversity_threshold(mut self, threshold: f32) -> Self {
+        self.recall_diversity_threshold = threshold;
+        self
+    }
+
+    pub fn recall_diversity_threshold(&self) -> f32 {
+        self.recall_diversity_threshold
+    }
+
     /// Bind the authenticated namespace ID and name together for this request.
     #[must_use]
     pub fn with_named_caller_namespace(mut self, id: brain_core::NamespaceId, name: &str) -> Self {
@@ -500,6 +511,7 @@ impl OpsContext {
         Self {
             executor,
             hype_cleanup,
+            recall_diversity_threshold: 0.0,
             caller_namespace_name: None,
             caller_connection_id: [0u8; 16],
             caller_trust_tier: brain_core::TrustTier::Observed,

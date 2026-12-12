@@ -1421,6 +1421,10 @@ pub struct RetrievalConfig {
     /// the text indexer rebuilds it. Default `"english"`.
     #[serde(default = "default_lexical_language")]
     pub lexical_language: String,
+    /// Cosine similarity at which exact recall defers near duplicates.
+    /// Zero disables diversity.
+    #[serde(default = "default_diversity_threshold")]
+    pub diversity_threshold: f32,
 }
 
 impl Default for RetrievalConfig {
@@ -1428,8 +1432,13 @@ impl Default for RetrievalConfig {
         Self {
             ef_occupancy_scaling: false,
             lexical_language: default_lexical_language(),
+            diversity_threshold: default_diversity_threshold(),
         }
     }
+}
+
+fn default_diversity_threshold() -> f32 {
+    0.95
 }
 
 fn default_lexical_language() -> String {
@@ -2436,6 +2445,11 @@ impl Config {
         // A range that is not a block, or one with no reason, stops the boot
         // rather than silently widening nothing.
         self.egress.policy()?;
+        if !(0.0..=1.0).contains(&self.retrieval.diversity_threshold) {
+            return Err(ConfigError::Invariant(
+                "retrieval.diversity_threshold must be in [0, 1]".into(),
+            ));
+        }
         if self.storage.shard_count == Some(0) {
             return Err(ConfigError::Invariant(
                 "storage.shard_count must be >= 1".into(),
@@ -3695,6 +3709,20 @@ mod tests {
             failed.to_string().contains("must state a reason"),
             "{failed}"
         );
+    }
+
+    #[test]
+    fn invalid_diversity_threshold_stops_boot() {
+        let mut cfg = Config::for_tests();
+        for value in [0.0, 1.0] {
+            cfg.retrieval.diversity_threshold = value;
+            assert!(cfg.validate_post().is_ok());
+        }
+        for value in [-0.01, 1.01, f32::NAN] {
+            cfg.retrieval.diversity_threshold = value;
+            let error = cfg.validate_post().expect_err("invalid cosine threshold");
+            assert!(error.to_string().contains("retrieval.diversity_threshold"));
+        }
     }
 
     /// A range the boot cannot act on stops the boot, rather than loading a

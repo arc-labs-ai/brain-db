@@ -1,27 +1,14 @@
-//! The consolidated collapse of a recall's candidates.
-//!
-//! A `Consolidated` memory summarises its sources: the memories it holds a
-//! `DerivedFrom` edge to. A source is already consolidated when an active
-//! `Consolidated` memory of the space holds such an edge to it. When a
-//! recall's weighed candidates hold an active `Consolidated` memory and some
-//! of its sources, those sources leave the candidates and the `Consolidated`
-//! memory ranks at the best weighed score among itself and them, so the limit
-//! keeps the summary in place of what it summarises. Sources stay in the
-//! space; an edge read still shows them.
-
-use std::collections::HashMap;
+use std::collections::HashSet;
 
 use brain_core::{EdgeKind, EdgeKindRef, MemoryId, NodeRef};
 use brain_index::RankedItemId;
-use brain_metadata::tables::edge::{
-    range_bounds, EdgeData, EdgeKey, EdgeOpError, EDGES_REVERSE_TABLE, EDGES_TABLE,
-};
+use brain_metadata::tables::edge::{range_bounds, EdgeData, EdgeKey, EdgeOpError, EDGES_TABLE};
 use redb::ReadableTable;
 
 use crate::recall_limits::CONSOLIDATED_SOURCES;
 use crate::retrieval::fusion::FusedItem;
 
-use super::{order_weighted, RecallResult, RecallTxnOverlay, ResidentSpaceRecordsError};
+use super::{RecallResult, RecallTxnOverlay, ResidentSpaceRecordsError};
 
 type EdgeTable = redb::ReadOnlyTable<&'static [u8], EdgeData>;
 
@@ -39,92 +26,61 @@ impl ConsolidatedHits {
         self.summaries.push((summary, sources));
     }
 
-    /// Each noted memory that `score` scores, at the best score among itself
-    /// and the sources `score` scores: the least it ranks at once collapsed,
-    /// unless another noted memory absorbs it.
-    pub fn raised<'a>(
-        &'a self,
-        score: impl Fn(MemoryId) -> Option<f64> + 'a,
-    ) -> impl Iterator<Item = (MemoryId, f64)> + 'a {
-        self.summaries.iter().filter_map(move |(summary, sources)| {
-            let own = score(*summary)?;
-            let best = sources
-                .iter()
-                .filter(|source| *source != summary)
-                .filter_map(|source| score(*source))
-                .fold(own, f64::max);
-            Some((*summary, best))
-        })
-    }
-
-    /// Removes from `ranks` every source of a noted memory that `ranks`
-    /// also holds, raises that memory to the best score among itself and its
-    /// removed sources, and reorders `ranks` by score. A noted memory that
-    /// `ranks` does not hold removes nothing. Returns the number of sources
-    /// removed.
-    pub fn collapse(
+    /// Remove summaries whose sources are all represented in the candidate set.
+    pub fn retain_novel(
         &self,
         ranks: &mut Vec<FusedItem>,
+        ranked: impl Fn(MemoryId) -> bool,
         mut checkpoint: impl FnMut() -> RecallResult<()>,
     ) -> RecallResult<usize> {
-        if self.summaries.is_empty() {
-            return Ok(0);
-        }
-        let positions: HashMap<MemoryId, usize> = ranks
-            .iter()
-            .enumerate()
-            .filter_map(|(index, item)| match item.id {
-                RankedItemId::Memory(id) => Some((id, index)),
-                _ => None,
-            })
-            .collect();
-        let mut collapsed = vec![false; ranks.len()];
-        let mut raised = Vec::with_capacity(self.summaries.len());
-        for (canonical, sources) in &self.summaries {
+        let mut redundant = HashSet::new();
+        for (summary, sources) in &self.summaries {
             checkpoint()?;
-            let Some(&at) = positions.get(canonical) else {
-                continue;
-            };
-            let mut best = ranks[at].fused_score;
-            for source in sources {
-                if source == canonical {
-                    continue;
-                }
-                if let Some(&index) = positions.get(source) {
-                    collapsed[index] = true;
-                    best = best.max(ranks[index].fused_score);
-                }
+            if SummaryCoverage::of(*summary, sources, &ranked) == SummaryCoverage::Represented {
+                redundant.insert(RankedItemId::Memory(*summary));
             }
-            raised.push((at, best));
         }
-        let removed = collapsed.iter().filter(|gone| **gone).count();
-        if removed == 0 {
+        if redundant.is_empty() {
             return Ok(0);
         }
-        for (at, score) in raised {
-            if !collapsed[at] {
-                ranks[at].fused_score = score;
+        let before = ranks.len();
+        ranks.retain(|item| !redundant.contains(&item.id));
+        Ok(before - ranks.len())
+    }
+}
+
+/// Coverage is measured against the fused candidate set, before weighing
+/// or page limits. Empty, self-only and unreadable coverage confer no claim.
+#[derive(PartialEq, Eq)]
+enum SummaryCoverage {
+    Unknown,
+    RepresentsMissingSource,
+    Represented,
+}
+
+impl SummaryCoverage {
+    fn of(summary: MemoryId, sources: &[MemoryId], ranked: &impl Fn(MemoryId) -> bool) -> Self {
+        let mut coverage = Self::Unknown;
+        for &source in sources {
+            if source == summary {
+                continue;
             }
+            if !ranked(source) {
+                return Self::RepresentsMissingSource;
+            }
+            coverage = Self::Represented;
         }
-        let mut index = 0;
-        ranks.retain(|_| {
-            let keep = !collapsed[index];
-            index += 1;
-            keep
-        });
-        order_weighted(ranks);
-        Ok(removed)
+        coverage
     }
 }
 
 /// The `DerivedFrom` edges one recall reads in its snapshot, with the
-/// transaction's pending links and unlinks laid over them. Each edge table is
+/// transaction's pending links and unlinks laid over them. The forward edge table is
 /// opened on first use.
 pub struct DerivedFromReads<'t> {
     txn: &'t redb::ReadTransaction,
     overlay: Option<&'t RecallTxnOverlay>,
     forward: Option<EdgeTable>,
-    reverse: Option<EdgeTable>,
 }
 
 impl<'t> DerivedFromReads<'t> {
@@ -133,7 +89,6 @@ impl<'t> DerivedFromReads<'t> {
             txn,
             overlay,
             forward: None,
-            reverse: None,
         }
     }
 
@@ -143,7 +98,7 @@ impl<'t> DerivedFromReads<'t> {
     /// edges.
     pub fn sources(&mut self, canonical: MemoryId) -> RecallResult<Option<Vec<MemoryId>>> {
         let overlay = self.overlay;
-        let edges = open(self.txn, &mut self.forward, false)?;
+        let edges = open(self.txn, &mut self.forward)?;
         let anchor = NodeRef::Memory(canonical);
         let (lo, hi) = range_bounds(anchor, Some(EdgeKindRef::Builtin(EdgeKind::DerivedFrom)));
         let range = edges
@@ -180,57 +135,16 @@ impl<'t> DerivedFromReads<'t> {
         }
         Ok((sources.len() <= CONSOLIDATED_SOURCES).then_some(sources))
     }
-
-    /// Every memory holding a `DerivedFrom` edge to `source` in the snapshot
-    /// or through a pending link: each memory that may summarise it. A
-    /// pending unlink keeps its holder listed.
-    pub fn holders(&mut self, source: MemoryId) -> RecallResult<Vec<MemoryId>> {
-        let overlay = self.overlay;
-        let edges = open(self.txn, &mut self.reverse, true)?;
-        let anchor = NodeRef::Memory(source);
-        let (lo, hi) = range_bounds(anchor, Some(EdgeKindRef::Builtin(EdgeKind::DerivedFrom)));
-        let range = edges
-            .range(lo.as_slice()..=hi.as_slice())
-            .map_err(ResidentSpaceRecordsError::from)?;
-        let mut holders = Vec::new();
-        for entry in range {
-            let (key, _) = entry.map_err(ResidentSpaceRecordsError::from)?;
-            let key = EdgeKey::decode(key.value())
-                .map_err(|error| ResidentSpaceRecordsError::from(EdgeOpError::from(error)))?;
-            if let (true, NodeRef::Memory(holder)) = (key.from == anchor, key.to) {
-                holders.push(holder);
-            }
-        }
-        if let Some(overlay) = overlay {
-            for edge in overlay.edges_at(source) {
-                if edge.kind == EdgeKind::DerivedFrom
-                    && edge.to == source
-                    && !holders.contains(&edge.from)
-                {
-                    holders.push(edge.from);
-                }
-            }
-        }
-        Ok(holders)
-    }
 }
 
-/// The edge table in `slot`, opened in `txn` on first use: the reverse
-/// table when `reverse`, the forward table otherwise.
 fn open<'s>(
     txn: &redb::ReadTransaction,
     slot: &'s mut Option<EdgeTable>,
-    reverse: bool,
 ) -> RecallResult<&'s EdgeTable> {
-    let definition = if reverse {
-        EDGES_REVERSE_TABLE
-    } else {
-        EDGES_TABLE
-    };
     Ok(match slot {
         Some(table) => table,
         None => slot.insert(
-            txn.open_table(definition)
+            txn.open_table(EDGES_TABLE)
                 .map_err(ResidentSpaceRecordsError::from)?,
         ),
     })
@@ -314,8 +228,8 @@ mod tests {
             wtxn.commit().unwrap();
         }
 
-        /// Notes every row, collapses `ranks` in one snapshot and applies `limit`.
-        fn collapse(
+        /// Notes every row, filter_summariess `ranks` in one snapshot and applies `limit`.
+        fn filter_summaries(
             &self,
             rows: &[&MemoryMetadata],
             overlay: Option<&RecallTxnOverlay>,
@@ -333,7 +247,14 @@ mod tests {
                     hits.note(row.memory_id(), sources);
                 }
             }
-            let removed = hits.collapse(ranks, || Ok(())).unwrap();
+            let candidates: HashSet<_> = ranks.iter().map(|item| item.id).collect();
+            let removed = hits
+                .retain_novel(
+                    ranks,
+                    |id| candidates.contains(&RankedItemId::Memory(id)),
+                    || Ok(()),
+                )
+                .unwrap();
             ranks.truncate(limit);
             removed
         }
@@ -360,12 +281,11 @@ mod tests {
     }
 
     #[test]
-    fn consolidated_hides_sources_in_page() {
+    fn consolidated_summary_preserves_matching_sources() {
         let space = Space::new();
-        let [first, second, third, other] =
-            [1, 2, 3, 4].map(|slot| space.memory(slot, MemoryKind::Episodic));
+        let [first, second, other] = [1, 2, 4].map(|slot| space.memory(slot, MemoryKind::Episodic));
         let summary = space.memory(5, MemoryKind::Consolidated);
-        space.derive(&summary, &[&first, &second, &third]);
+        space.derive(&summary, &[&first, &second]);
 
         let mut ranks = vec![
             fused(&first, 0.9),
@@ -374,18 +294,18 @@ mod tests {
             fused(&summary, 0.2),
         ];
         let rows = [&first, &other, &second, &summary];
-        assert_eq!(space.collapse(&rows, None, &mut ranks, 2), 2);
-        assert_eq!(page(&ranks), [at(&summary, 0.9), at(&other, 0.8)]);
+        assert_eq!(space.filter_summaries(&rows, None, &mut ranks, 2), 1);
+        assert_eq!(page(&ranks), [at(&first, 0.9), at(&other, 0.8)]);
     }
 
     #[test]
-    fn only_a_consolidated_memory_collapses_what_it_derives_from() {
+    fn summary_with_unranked_sources_keeps_its_own_score() {
         let space = Space::new();
         let [source, episodic, other] =
             [1, 2, 3].map(|slot| space.memory(slot, MemoryKind::Episodic));
         space.derive(&episodic, &[&source]);
         let summary = space.memory(4, MemoryKind::Consolidated);
-        space.derive(&summary, &[&other]);
+        space.derive(&summary, &[&source, &other]);
 
         let mut ranks = vec![
             fused(&source, 0.9),
@@ -393,7 +313,7 @@ mod tests {
             fused(&summary, 0.4),
         ];
         let rows = [&source, &episodic, &summary];
-        assert_eq!(space.collapse(&rows, None, &mut ranks, 10), 0);
+        assert_eq!(space.filter_summaries(&rows, None, &mut ranks, 10), 0);
         assert_eq!(
             page(&ranks),
             [at(&source, 0.9), at(&episodic, 0.5), at(&summary, 0.4)]
@@ -408,12 +328,15 @@ mod tests {
         space.derive(&summary, &[&first, &second]);
 
         let mut ranks = vec![fused(&first, 0.9), fused(&second, 0.7)];
-        assert_eq!(space.collapse(&[&first, &second], None, &mut ranks, 10), 0);
+        assert_eq!(
+            space.filter_summaries(&[&first, &second], None, &mut ranks, 10),
+            0
+        );
         assert_eq!(page(&ranks), [at(&first, 0.9), at(&second, 0.7)]);
     }
 
     #[test]
-    fn a_summary_over_the_source_cap_collapses_none() {
+    fn a_summary_over_the_source_cap_keeps_its_own_rank() {
         let space = Space::new();
         let sources: Vec<_> = (1..=CONSOLIDATED_SOURCES as u64 + 1)
             .map(|slot| space.memory(slot, MemoryKind::Episodic))
@@ -423,7 +346,7 @@ mod tests {
 
         let mut ranks = vec![fused(&sources[0], 0.9), fused(&summary, 0.5)];
         let rows = [&sources[0], &summary];
-        assert_eq!(space.collapse(&rows, None, &mut ranks, 10), 0);
+        assert_eq!(space.filter_summaries(&rows, None, &mut ranks, 10), 0);
         assert_eq!(page(&ranks), [at(&sources[0], 0.9), at(&summary, 0.5)]);
     }
 
@@ -449,12 +372,12 @@ mod tests {
         let mut ranks = vec![fused(&sources[0], 0.9), fused(&summary, 0.5)];
         let rows = [&sources[0], &summary];
         let overlay = inputs.overlay.as_ref();
-        assert_eq!(space.collapse(&rows, overlay, &mut ranks, 10), 0);
+        assert_eq!(space.filter_summaries(&rows, overlay, &mut ranks, 10), 0);
         assert_eq!(page(&ranks), [at(&sources[0], 0.9), at(&summary, 0.5)]);
     }
 
     #[test]
-    fn pending_links_and_unlinks_apply_to_the_collapse() {
+    fn pending_links_and_unlinks_apply_to_summary_coverage() {
         let space = Space::new();
         let [kept, unlinked, linked] =
             [1, 2, 3].map(|slot| space.memory(slot, MemoryKind::Episodic));
@@ -479,37 +402,10 @@ mod tests {
         ];
         let rows = [&kept, &unlinked, &linked, &summary];
         let overlay = inputs.overlay.as_ref();
-        assert_eq!(space.collapse(&rows, overlay, &mut ranks, 10), 2);
-        assert_eq!(page(&ranks), [at(&summary, 0.9), at(&unlinked, 0.8)]);
-    }
-
-    #[test]
-    fn holders_list_committed_and_pending_summaries() {
-        let space = Space::new();
-        let [source, other] = [1, 2].map(|slot| space.memory(slot, MemoryKind::Episodic));
-        let [committed, pending] = [3, 4].map(|slot| space.memory(slot, MemoryKind::Consolidated));
-        space.derive(&committed, &[&source]);
-        space.derive(&pending, &[&other]);
-        let mut inputs = ExactRecallInputs::new("cue", None, 0.0);
-        inputs
-            .overlay_link(
-                pending.memory_id(),
-                EdgeKind::DerivedFrom,
-                source.memory_id(),
-                1.0,
-            )
-            .unwrap();
-
-        let txn = space.db.read_txn().unwrap();
-        let mut edges = DerivedFromReads::new(&txn, inputs.overlay.as_ref());
+        assert_eq!(space.filter_summaries(&rows, overlay, &mut ranks, 10), 1);
         assert_eq!(
-            edges.holders(source.memory_id()).unwrap(),
-            [committed.memory_id(), pending.memory_id()]
+            page(&ranks),
+            [at(&kept, 0.9), at(&unlinked, 0.8), at(&linked, 0.7)]
         );
-        assert_eq!(
-            edges.holders(other.memory_id()).unwrap(),
-            [pending.memory_id()]
-        );
-        assert!(edges.holders(committed.memory_id()).unwrap().is_empty());
     }
 }

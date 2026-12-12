@@ -17,7 +17,7 @@ struct Memory {
     weight: Option<RecallWeight>,
     kind: MemoryKind,
     stale: bool,
-    /// Whether it holds more `DerivedFrom` edges than the collapse reads.
+    /// Whether it holds more `DerivedFrom` edges than recall reads.
     over_cap: bool,
 }
 
@@ -81,15 +81,6 @@ impl CandidateReads for Snapshot {
         Ok(self.sources_of(summary))
     }
 
-    fn holders(&mut self, memory: MemoryId) -> RecallResult<Vec<MemoryId>> {
-        Ok(self
-            .derived
-            .iter()
-            .filter(|(_, source)| *source == memory)
-            .map(|(holder, _)| *holder)
-            .collect())
-    }
-
     fn check(&mut self) -> RecallResult<()> {
         Ok(())
     }
@@ -151,7 +142,7 @@ fn page(ranks: &[FusedItem], limit: usize) -> Page {
         .collect()
 }
 
-/// Weighs every candidate, orders, collapses and takes `limit`: the recall
+/// Weighs every candidate, orders, filters redundant summaries and takes `limit`: the recall
 /// without a bound. Returns the page and the graph seeds.
 fn unbounded(
     snapshot: &Snapshot,
@@ -194,7 +185,14 @@ fn unbounded(
         let lowest = ranks.last().map_or(0.0, |item| item.fused_score);
         ranks.extend(weigh_all(graph_ranks(graph, lowest)));
     }
-    summaries.collapse(&mut ranks, || Ok(())).unwrap();
+    let candidates: std::collections::HashSet<_> = direct
+        .iter()
+        .map(|(id, _)| *id)
+        .chain(graph.into_iter().flatten().map(|(id, _)| *id))
+        .collect();
+    summaries
+        .retain_novel(&mut ranks, |id| candidates.contains(&id), || Ok(()))
+        .unwrap();
     (page(&ranks, limit), seeds)
 }
 
@@ -215,9 +213,8 @@ fn bounded(
     weighing.weigh_direct(snapshot, ranks).unwrap();
     let seeds = weighing.seeds(GRAPH_SEEDS);
     if let Some(graph) = graph {
-        let ids: Vec<MemoryId> = graph.iter().map(|(id, _)| *id).collect();
         weighing
-            .weigh_graph(snapshot, &ids, |lowest| graph_ranks(graph, lowest))
+            .weigh_graph(snapshot, |lowest| graph_ranks(graph, lowest))
             .unwrap();
     }
     let (ranks, weights) = weighing.finish(|| Ok(())).unwrap();
@@ -276,7 +273,7 @@ fn a_hit_under_the_bar_before_its_evidence_keeps_its_claims_unread() {
 }
 
 #[test]
-fn a_summary_ranked_last_takes_the_place_of_its_top_source() {
+fn a_summary_ranked_last_cannot_inherit_its_top_source_score() {
     let mut snapshot = Snapshot::default();
     let (source, other, summary) = (id(1), id(2), id(99));
     snapshot.add(source, memory(1.0, false));
@@ -297,14 +294,14 @@ fn a_summary_ranked_last_takes_the_place_of_its_top_source() {
     direct.push((summary, 0.001));
 
     let (page, _, weights) = bounded(&mut snapshot, &direct, None, 1);
-    assert_eq!(page, [(summary, 1.0)]);
-    assert!(weights.contains_key(&summary));
+    assert_eq!(page, [(source, 1.0)]);
+    assert!(!weights.contains_key(&summary));
     assert!(!snapshot.weighs.contains(&id(3)));
     assert_eq!(page, unbounded(&snapshot, &direct, None, 1).0);
 }
 
 #[test]
-fn a_summary_absorbing_two_page_hits_opens_a_slot_below_the_bar() {
+fn a_redundant_summary_cannot_displace_two_page_hits() {
     let mut snapshot = Snapshot::default();
     let (first, second, third, summary) = (id(1), id(2), id(3), id(4));
     for source in [first, second, third] {
@@ -322,12 +319,12 @@ fn a_summary_absorbing_two_page_hits_opens_a_slot_below_the_bar() {
     let direct = [(first, 1.0), (second, 0.9), (third, 0.5), (summary, 0.1)];
 
     let (page, _, _) = bounded(&mut snapshot, &direct, None, 2);
-    assert_eq!(page, [(summary, 1.0), (third, 0.5)]);
+    assert_eq!(page, [(first, 1.0), (second, 0.9)]);
     assert_eq!(page, unbounded(&snapshot, &direct, None, 2).0);
 }
 
 #[test]
-fn a_graph_only_summary_of_a_page_hit_is_weighed() {
+fn a_graph_only_summary_cannot_inherit_a_page_hit_score() {
     let mut snapshot = Snapshot::default();
     let (source, other, summary) = (id(1), id(2), id(99));
     snapshot.add(source, memory(1.0, false));
@@ -351,7 +348,7 @@ fn a_graph_only_summary_of_a_page_hit_is_weighed() {
     let (expected, expected_seeds) = unbounded(&snapshot, &direct, Some(&graph), 3);
     assert_eq!(page, expected);
     assert_eq!(seeds, expected_seeds);
-    assert_eq!(page[0], (summary, 1.0));
+    assert_eq!(page[0], (source, 1.0));
 }
 
 #[test]

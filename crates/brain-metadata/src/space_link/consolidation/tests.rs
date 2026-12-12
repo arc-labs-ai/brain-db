@@ -270,6 +270,74 @@ fn consolidation_refuses_invalid_steps_and_bodies() {
 }
 
 #[test]
+fn consolidation_rejects_a_wal_time_that_differs_from_the_sources() {
+    let (_dir, db) = open();
+    seed(&db, &[1, 2]);
+    replace(
+        &db,
+        row(2, MemoryKind::Episodic, ALICE, TrustTier::Observed).with_occurred_at(Some(AT)),
+    );
+    let step = consolidate(7, &[1, 2], &[], Some(30));
+    let calls = std::cell::Cell::new(0);
+    let result =
+        commit_space_consolidation(db.write_txn().unwrap(), &step, Lsn(40), write_row(&calls));
+    assert!(matches!(
+        result,
+        Err(SpaceConsolidationError::SourceTimeMismatch)
+    ));
+    assert_eq!(calls.get(), 0);
+    assert_eq!(queued(&db), [mem(1), mem(2)]);
+}
+
+#[test]
+fn dated_consolidation_requires_the_summary_row_before_linking() {
+    let (_dir, db) = open();
+    seed(&db, &[1, 2]);
+    replace(
+        &db,
+        row(2, MemoryKind::Episodic, ALICE, TrustTier::Observed).with_occurred_at(Some(AT)),
+    );
+    let encoded = memory_payload(30, 7);
+    let mut body = encoded.body_for(identity(), NAMESPACE).unwrap().clone();
+    body.occurred_at_unix_nanos = Some(AT);
+    let payload = SpaceEncodePayload::new(identity(), request(7), body).unwrap();
+    let step = SpaceConsolidation::consolidate(
+        identity(),
+        NAMESPACE,
+        request(7),
+        AT + 50,
+        vec![mem(1), mem(2)],
+        Vec::new(),
+        Some(payload),
+    )
+    .unwrap();
+    let txn = db.write_txn().unwrap();
+    let result = commit_space_consolidation(txn, &step, Lsn(40), |_, _| Ok(MemoryWrite::Written));
+    assert!(matches!(
+        result,
+        Err(SpaceConsolidationError::MissingSummaryRow)
+    ));
+    assert_eq!(queued(&db), [mem(1), mem(2)]);
+    assert_eq!(
+        consolidation_applied_through(&db.read_txn().unwrap()).unwrap(),
+        None
+    );
+
+    let calls = std::cell::Cell::new(0);
+    commit(&db, &step, 40, &calls);
+    let txn = db.read_txn().unwrap();
+    let memories = txn.open_table(MEMORIES_TABLE).unwrap();
+    let summary = memories
+        .get(&mem(30).to_be_bytes())
+        .unwrap()
+        .unwrap()
+        .value();
+    assert_eq!(summary.occurred_at_unix_nanos, Some(AT));
+    let span = summary.source_time_span().unwrap();
+    assert_eq!((span.earliest(), span.latest()), (AT, AT));
+}
+
+#[test]
 fn consolidation_fresh_sources_write_the_memory_and_leave_the_queue() {
     let (_dir, db) = open();
     seed(&db, &[1, 2, 3, 4]);
@@ -289,6 +357,7 @@ fn consolidation_fresh_sources_write_the_memory_and_leave_the_queue() {
             ConsolidationSources::Fresh {
                 subject: Some(ALICE),
                 tier: TrustTier::Reported,
+                time_span: None,
             }
         );
     }

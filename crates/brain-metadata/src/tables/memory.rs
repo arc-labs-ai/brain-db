@@ -613,6 +613,7 @@ pub struct MemoryMetadata {
     /// time). `None` when the client didn't supply one. Echoed back on
     /// recall via `MemoryResult.occurred_at_unix_nanos`.
     pub occurred_at_unix_nanos: Option<u64>,
+    source_time_span: Option<SourceTimeSpan>,
 
     // -- Salience --
     pub salience: f32,
@@ -654,7 +655,47 @@ pub struct MemoryMetadata {
     pub encoded_at_lsn: u64,
 }
 
+/// Inclusive span of the known occurrence times of a summary's sources.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceTimeSpan {
+    earliest: u64,
+    latest: u64,
+}
+
+impl SourceTimeSpan {
+    pub fn include(span: Option<Self>, time: u64) -> Self {
+        span.map_or(
+            Self {
+                earliest: time,
+                latest: time,
+            },
+            |span| Self {
+                earliest: span.earliest.min(time),
+                latest: span.latest.max(time),
+            },
+        )
+    }
+
+    pub fn earliest(self) -> u64 {
+        self.earliest
+    }
+
+    pub fn latest(self) -> u64 {
+        self.latest
+    }
+}
+
 impl MemoryMetadata {
+    pub fn with_source_time_span(mut self, span: SourceTimeSpan) -> Self {
+        self.occurred_at_unix_nanos = Some(span.latest());
+        self.source_time_span = Some(span);
+        self
+    }
+
+    pub fn source_time_span(&self) -> Option<SourceTimeSpan> {
+        self.source_time_span
+    }
+
     /// Construct a fresh active memory row.
     ///
     /// Sets `flags = ACTIVE`; all temporal optionals are `None`; salience
@@ -701,6 +742,7 @@ impl MemoryMetadata {
             tombstoned_at_unix_nanos: None,
             consolidated_at_unix_nanos: None,
             occurred_at_unix_nanos: None,
+            source_time_span: None,
             salience: salience_initial,
             salience_initial,
             access_count: 0,
@@ -853,8 +895,6 @@ impl redb::Value for MemoryMetadata {
         Self: 'a,
         Self: 'b,
     {
-        // 256-byte scratch is roomy for the ~140-byte struct; rkyv grows
-        // if needed.
         rkyv::to_bytes::<rkyv::rancor::Error>(value)
             .expect("MemoryMetadata is rkyv-serializable")
             .into_vec()
@@ -862,7 +902,7 @@ impl redb::Value for MemoryMetadata {
 
     fn type_name() -> redb::TypeName {
         // Embed schema version so type-confused mismatches surface early.
-        redb::TypeName::new("brain_metadata::MemoryMetadata")
+        redb::TypeName::new("brain_metadata::MemoryMetadata:v2")
     }
 }
 
