@@ -1,0 +1,83 @@
+{
+  "envelope": {
+    "server_request_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ],
+    "receipt": {
+      "op": 125,
+      "server_request_id": [
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17
+      ],
+      "replayed": false,
+      "stages_us": {},
+      "total_us": 0,
+      "outcome": {
+        "kind": "ok"
+      }
+    },
+    "trace_id": [
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17,
+      17
+    ]
+  },
+  "body": {
+    "counts": {
+      "state": "unknown",
+      "reason": "unavailable"
+    },
+    "stored_bytes": {
+      "state": "exact",
+      "value": {
+        "records": 4096,
+        "vectors": 8192,
+        "lexical": 1024,
+        "graph": 512
+      }
+    },
+    "stats_epoch": 10
+  }
+}

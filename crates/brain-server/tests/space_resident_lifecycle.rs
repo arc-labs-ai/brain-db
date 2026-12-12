@@ -3678,9 +3678,20 @@ fn assert_exact_recall_trace_detail(unrelated_rows: u64) {
             assert_eq!(lexical.predicate_rejections(), 1);
             assert_eq!(lexical.posting_entries(), 81);
             assert_eq!(lexical.candidates().len(), 64);
+            assert!(
+                lexical
+                    .candidates()
+                    .iter()
+                    .all(|candidate| candidate.snippet.as_deref() == Some("orchard")),
+                "every lexical candidate, returned or not, carries its text"
+            );
             let semantic = metrics.semantic().unwrap();
             assert_eq!(semantic.predicate_rejections(), 1);
             assert_eq!(semantic.confidence_rejections(), 1);
+            assert!(semantic
+                .candidates()
+                .iter()
+                .all(|candidate| candidate.snippet.as_deref() == Some("orchard")));
             assert_eq!(metrics.fusion().unwrap().counts().candidates(), 80);
             assert_eq!(metrics.limit().unwrap().counts().candidates(), 4);
             assert_eq!(metrics.dropped_by_limit(), &expected[query.limit..]);

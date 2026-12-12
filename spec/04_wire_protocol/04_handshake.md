@@ -203,6 +203,7 @@ The server's acknowledgment of successful authentication. Its payload carries th
 ```rust
 struct AuthOkPayload {
     space_id: [u8; 16],                      // the key-bound space, resolved from the credential
+    space_name: Option<String>,              // the name space_id derives from; None for a key minted by storage id
     bound_shard_id: u16,                     // runtime shard ID for this space
     permissions: SpacePermissions,
     namespace: String,                       // resolved from the credential (tenant boundary)
@@ -227,11 +228,15 @@ Frame layout:
 - `flags = EOS`
 - `payload`: CBOR-encoded `AuthOkPayload`
 
-### 5.1 bound_shard_id
+### 5.1 space_name
+
+The name the key binds its space by: the string `space_id` derives from in `namespace`, and the same string a delegated request names as `act_as.space` for that space. It is read from the key row AUTH already resolves, so learning it costs no further lookup. `None` for a key minted by storage id, whose space has no name.
+
+### 5.2 bound_shard_id
 
 The shard ID this space is bound to. The client uses it for routing optimizations (knowing which shard owner serves the connection).
 
-### 5.2 permissions
+### 5.3 permissions
 
 The key's permitted operations. Typically all data-plane operations are allowed; admin operations require elevated permissions.
 
@@ -239,7 +244,7 @@ If the caller attempts an operation outside its permissions (e.g., calling `ADMI
 
 `can_act_as` is a distinct grant: it does not widen what the connection's own space may do, it authorizes the connection to run an op *on behalf of another identity* via the per-request `act_as` field (§10a "Per-request identity (`act_as`)"). It is backed by the permission bit `ACT_AS = 1 << 6` in the minted-key bitfield and is held only by a trusted service principal (an edge or gateway); an ordinary tenant key never carries it. The bit is granted at key-mint over the admin HTTP surface, together with a `may_act` namespace allowlist that bounds which namespaces the principal may act for (both defined in [`../17_observability/04_admin_ops.md`](../17_observability/04_admin_ops.md)); no data-plane opcode mints or elevates it.
 
-### 5.3 server_time_unix_nanos
+### 5.4 server_time_unix_nanos
 
 The server's current time, for the client to check clock skew. If the client's clock differs from the server's by more than a configurable threshold (default: 1 second), the client SHOULD warn (some operations are time-sensitive).
 

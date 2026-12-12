@@ -1142,6 +1142,7 @@ mod tests {
         });
         let auth_ok = ResponseBody::AuthOk(AuthOkPayload {
             space_id: sample_uuid(21),
+            space_name: Some("support".to_string()),
             bound_shard_id: 5,
             permissions: SpacePermissions {
                 can_encode: true,

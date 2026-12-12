@@ -874,7 +874,7 @@ struct RecallTraceRetriever {
     status_detail: String,                   // why it was skipped or how it failed
     latency_ms: f64,
     candidate_count: u32,
-    candidates: Vec<RecallTraceCandidate>,   // { item_id, kind, text, score }
+    candidates: Vec<RecallTraceCandidate>,   // { item_id, kind, text, score }; at most 64 per lane, text cut to 256 bytes
 }
 
 struct RecallTraceFilterChain {

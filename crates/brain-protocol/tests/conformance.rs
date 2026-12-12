@@ -62,6 +62,12 @@ use brain_protocol::ops::query::{
     FusionConfigWire, QueryExplainRequest, QueryExplainResponse, QueryRequest, QueryTraceRequest,
     QueryTraceResponse, RetrieverSelectionWire, RetrieverWire, TimeRangeWire,
 };
+use brain_protocol::ops::receipt_lookup::{
+    ReceiptLookupBy, ReceiptLookupRequest, ReceiptLookupResponse,
+};
+use brain_protocol::ops::space_state::{
+    Known, SpaceCounts, SpaceStateRequest, SpaceStateResponse, StoreClassBytes, UnknownReason,
+};
 use brain_protocol::receipt::{Receipt, ReceiptOutcome};
 use brain_protocol::{
     ActAs, AnswerShapeWire, ByeRequest, CancelStreamAck, CancelStreamRequest, CancellationReason,
@@ -1592,8 +1598,11 @@ fn corpus() -> Vec<Case> {
         ResponseBody::Welcome(sample_welcome()),
         &sample_welcome(),
     ));
+    // A key bound by name carries that name; the service principal below is
+    // minted by storage id, so its space has none and the field is null.
     let auth_ok = AuthOkPayload {
         space_id: SPACE,
+        space_name: Some("support".to_string()),
         bound_shard_id: 5,
         permissions: SpacePermissions {
             can_encode: true,
@@ -1617,6 +1626,7 @@ fn corpus() -> Vec<Case> {
     // the edge/gateway identity that fronts many tenants.
     let auth_ok_act_as = AuthOkPayload {
         space_id: SPACE,
+        space_name: None,
         bound_shard_id: 5,
         permissions: SpacePermissions {
             can_encode: true,
@@ -2165,6 +2175,99 @@ fn corpus() -> Vec<Case> {
         ResponseBody::SpaceDelete(space_delete_resp.clone()),
         &space_delete_resp,
     ));
+    // SPACE_STATE pins both arms of `Known`: exact counts beside store sizes
+    // the engine cannot report while it rebuilds.
+    let space_state_req = SpaceStateRequest { act_as: None };
+    cases.push(req_case(
+        "req_space_state",
+        RequestBody::SpaceState(space_state_req.clone()),
+        &space_state_req,
+    ));
+    let space_state_resp = SpaceStateResponse {
+        counts: Known::Exact {
+            value: SpaceCounts {
+                memories: 42,
+                entities: 7,
+                relations: 3,
+                sessions: 2,
+            },
+        },
+        stored_bytes: Known::Unknown {
+            reason: UnknownReason::Rebuilding,
+        },
+        stats_epoch: 9,
+    };
+    cases.push(resp_case(
+        "resp_space_state",
+        ResponseBody::SpaceState(space_state_resp.clone()),
+        &space_state_resp,
+    ));
+    let space_state_bytes = SpaceStateResponse {
+        counts: Known::Unknown {
+            reason: UnknownReason::Unavailable,
+        },
+        stored_bytes: Known::Exact {
+            value: StoreClassBytes {
+                records: 4096,
+                vectors: 8192,
+                lexical: 1024,
+                graph: 512,
+            },
+        },
+        stats_epoch: 10,
+    };
+    cases.push(resp_case(
+        "resp_space_state_bytes",
+        ResponseBody::SpaceState(space_state_bytes.clone()),
+        &space_state_bytes,
+    ));
+    // RECEIPT_LOOKUP pins both selectors and every answer.
+    let receipt_lookup_req = ReceiptLookupRequest {
+        by: ReceiptLookupBy::IdempotencyKey([0x33; 16]),
+        act_as: None,
+    };
+    cases.push(req_case(
+        "req_receipt_lookup",
+        RequestBody::ReceiptLookup(receipt_lookup_req.clone()),
+        &receipt_lookup_req,
+    ));
+    let receipt_lookup_by_id = ReceiptLookupRequest {
+        by: ReceiptLookupBy::ServerRequestId(ServerRequestId(u128::from_be_bytes(RID))),
+        act_as: None,
+    };
+    cases.push(req_case(
+        "req_receipt_lookup_by_request_id",
+        RequestBody::ReceiptLookup(receipt_lookup_by_id.clone()),
+        &receipt_lookup_by_id,
+    ));
+    let receipt_found = ReceiptLookupResponse::Found {
+        receipt: Box::new(Receipt::new(
+            Opcode::EncodeReq.as_u16(),
+            ServerRequestId(u128::from_be_bytes([0x44; 16])),
+            ReceiptOutcome::Ok,
+        )),
+    };
+    cases.push(resp_case(
+        "resp_receipt_lookup_found",
+        ResponseBody::ReceiptLookup(receipt_found.clone()),
+        &receipt_found,
+    ));
+    for (name, answer) in [
+        (
+            "resp_receipt_lookup_in_flight",
+            ReceiptLookupResponse::InFlight,
+        ),
+        (
+            "resp_receipt_lookup_not_found",
+            ReceiptLookupResponse::NotFound,
+        ),
+    ] {
+        cases.push(resp_case(
+            name,
+            ResponseBody::ReceiptLookup(answer.clone()),
+            &answer,
+        ));
+    }
     let session_create_req = SessionCreateRequest {
         session_id: 7,
         title: Some("project alpha".into()),

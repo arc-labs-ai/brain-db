@@ -952,6 +952,9 @@ fn on_auth(frame: Frame, state: &mut ConnState, topology: &Topology) -> Action {
         // The space is resolved entirely from the key — the client never
         // claims one. This is how the client learns its identity.
         space_id: *space.0.as_bytes(),
+        // The key row's name for its space, read with the row above: the
+        // client learns its space's name without a second lookup.
+        space_name: scope.space_name.clone(),
         bound_shard_id: bound_shard,
         permissions,
         // Surface the tenant the connection resolved to (the key's
@@ -2023,6 +2026,65 @@ mod tests {
         );
         assert!(matches!(state.phase, ConnPhase::Established { .. }));
         state
+    }
+
+    /// The AUTH_OK a key's secret earns.
+    fn auth_ok_for(topo: &Topology, secret: Vec<u8>) -> AuthOkPayload {
+        let mut state = ConnState::new(true);
+        let _ = dispatch_frame(build_hello_frame(), &mut state, topo);
+        let auth = AuthPayload {
+            method: AuthMethod::Token,
+            credentials: AuthCredentials::Token(secret),
+        };
+        let frame = Frame::new(Opcode::Auth.as_u16(), FLAG_EOS, 0, auth.encode());
+        let Action::Inline(reply) = dispatch_frame(frame, &mut state, topo) else {
+            panic!("AUTH should be accepted");
+        };
+        match ResponseBody::decode(Opcode::AuthOk, &reply.payload).expect("AUTH_OK decodes") {
+            ResponseBody::AuthOk(auth_ok) => auth_ok,
+            other => panic!("expected AUTH_OK, got {other:?}"),
+        }
+    }
+
+    /// A key bound by name tells its connection that name at AUTH_OK; a key
+    /// bound by storage id reports none.
+    #[test]
+    fn auth_ok_names_the_space_the_key_binds() {
+        let topo = test_topology();
+        let name = "01a26961-64f5-7c00-bb01-0def32cfc36b";
+        let named_space = *SpaceId::derive_from_string("acme", name).0.as_bytes();
+        let named = topo
+            .auth_store
+            .mint_with_space_name(
+                space_id_bytes(2),
+                space_id_bytes(3),
+                "acme".into(),
+                named_space,
+                Some(name.to_owned()),
+                bits::STANDARD_SPACE,
+                Vec::new(),
+                1,
+            )
+            .unwrap();
+        let auth_ok = auth_ok_for(&topo, named.secret_bytes.to_vec());
+        assert_eq!(auth_ok.space_id, named_space);
+        assert_eq!(auth_ok.space_name.as_deref(), Some(name));
+
+        let opaque = topo
+            .auth_store
+            .mint(
+                space_id_bytes(2),
+                space_id_bytes(3),
+                "acme".into(),
+                space_id_bytes(7),
+                bits::STANDARD_SPACE,
+                Vec::new(),
+                1,
+            )
+            .unwrap();
+        let auth_ok = auth_ok_for(&topo, opaque.secret_bytes.to_vec());
+        assert_eq!(auth_ok.space_id, space_id_bytes(7));
+        assert_eq!(auth_ok.space_name, None);
     }
 
     /// A key revoked mid-connection loses access on the next op once the

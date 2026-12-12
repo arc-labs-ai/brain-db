@@ -51,6 +51,8 @@ use weighing::{weigh_at_salience_floor, BoundedWeighing, CandidateReads};
 
 const CHECKPOINT_INTERVAL: usize = 64;
 const TRACE_SAMPLE: usize = 64;
+/// Longest text, in bytes, a traced RECALL gives one lane candidate.
+const TRACE_TEXT_BYTES: usize = 256;
 /// Decoded vector frames one RECALL may keep for reuse. The plaintext lives only
 /// for that RECALL; frames beyond the bound are decoded again on demand.
 const RECALL_FRAME_CACHE_BYTES: usize = 8 * 1024 * 1024;
@@ -2441,19 +2443,109 @@ impl ResidentSpaceUse {
             }
             hits.push(hit);
         }
-        if let (Some(metrics), Some(start)) = (metrics, started) {
-            let measured = observation(
-                hits.len() as u64,
-                count,
-                hydrated_bytes,
-                edge_limit - edge_allowance,
-                start.elapsed(),
-            );
-            metrics.record(ObservedOperator::Hydrate, measured);
-            metrics.hydration = Some(measured);
+        if let Some(metrics) = metrics {
+            if let Some(start) = started {
+                let measured = observation(
+                    hits.len() as u64,
+                    count,
+                    hydrated_bytes,
+                    edge_limit - edge_allowance,
+                    start.elapsed(),
+                );
+                metrics.record(ObservedOperator::Hydrate, measured);
+                metrics.hydration = Some(measured);
+            }
+            self.label_trace_candidates(read, overlay, keys, &hits, metrics)?;
         }
         Ok(hits)
     }
+
+    /// Give each memory a lane surfaced its text, cut to [`TRACE_TEXT_BYTES`]:
+    /// a returned memory's hydrated text, otherwise one row read in this
+    /// recall's snapshot. A memory no longer active, or tombstoned by the
+    /// transaction, keeps an empty text. At most [`TRACE_SAMPLE`] candidates
+    /// per lane are read, whatever the space holds, and each memory once.
+    fn label_trace_candidates<K, F>(
+        &self,
+        read: RecallRead<'_>,
+        overlay: Option<&RecallTxnOverlay>,
+        keys: &mut RecallKeys<'_, K, F>,
+        hits: &[ResidentMemoryHit],
+        metrics: &mut ExactRecallMetrics,
+    ) -> RecallResult<()>
+    where
+        K: SubjectDataKeys,
+        F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    {
+        let returned: HashMap<MemoryId, &str> = hits
+            .iter()
+            .map(|hit| (hit.row.memory_id(), hit.text.as_str()))
+            .collect();
+        let mut labelled: HashMap<MemoryId, Option<String>> = HashMap::new();
+        let lanes = [
+            metrics.lexical.as_mut(),
+            metrics.semantic.as_mut(),
+            metrics.graph.as_mut(),
+        ];
+        for lane in lanes.into_iter().flatten() {
+            for candidate in &mut lane.candidates {
+                let RankedItemId::Memory(id) = candidate.id else {
+                    continue;
+                };
+                let text = match labelled.get(&id) {
+                    Some(text) => text.clone(),
+                    None => {
+                        let text = match returned.get(&id) {
+                            Some(text) => Some(trace_text(text)),
+                            None => self.read_trace_text(read, overlay, keys, id)?,
+                        };
+                        labelled.insert(id, text.clone());
+                        text
+                    }
+                };
+                candidate.snippet = text;
+            }
+        }
+        Ok(())
+    }
+
+    /// The text of a memory no hit returned, cut to [`TRACE_TEXT_BYTES`];
+    /// `None` when the memory is no longer active.
+    fn read_trace_text<K, F>(
+        &self,
+        read: RecallRead<'_>,
+        overlay: Option<&RecallTxnOverlay>,
+        keys: &mut RecallKeys<'_, K, F>,
+        id: MemoryId,
+    ) -> RecallResult<Option<String>>
+    where
+        K: SubjectDataKeys,
+        F: FnMut(Option<SubjectId>) -> Result<K, GenerationKeyError>,
+    {
+        read.context.check()?;
+        if overlay.is_some_and(|overlay| overlay.is_tombstoned(id)) {
+            return Ok(None);
+        }
+        if let Some((_, text)) = overlay.and_then(|overlay| overlay.pending(id)) {
+            return Ok(Some(trace_text(text)));
+        }
+        let Some(row) = self.read_memory_from(read.table, id)? else {
+            return Ok(None);
+        };
+        let row_keys = keys.for_subject(read.context, row.subject())?;
+        Ok(self
+            .read_text(read.snapshot.txn, &row, row_keys)?
+            .map(|text| trace_text(&text)))
+    }
+}
+
+/// `text` cut to at most [`TRACE_TEXT_BYTES`], on a character boundary.
+fn trace_text(text: &str) -> String {
+    let mut end = text.len().min(TRACE_TEXT_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
 }
 
 /// The candidate reads of one recall phase: rows from its memory table or
@@ -2586,6 +2678,17 @@ mod tests {
     use brain_core::{EntityId, MemoryId, SpaceId};
     use brain_storage::{NamespaceUuid, SpaceIdentity};
     use std::num::{NonZeroU32, NonZeroUsize};
+
+    /// A trace candidate's text keeps whole characters and never exceeds the bound.
+    #[test]
+    fn trace_text_cuts_on_a_character_boundary() {
+        assert_eq!(trace_text("orchard"), "orchard");
+        let ascii = "a".repeat(TRACE_TEXT_BYTES + 10);
+        assert_eq!(trace_text(&ascii).len(), TRACE_TEXT_BYTES);
+        let wide = format!("{}é", "a".repeat(TRACE_TEXT_BYTES - 1));
+        let cut = trace_text(&wide);
+        assert_eq!(cut, "a".repeat(TRACE_TEXT_BYTES - 1));
+    }
 
     fn physical_scope() -> (crate::query::BoundQuery, crate::query::QueryScope) {
         let namespace = NamespaceUuid::allocate();
