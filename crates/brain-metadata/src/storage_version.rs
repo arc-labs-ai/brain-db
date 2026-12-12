@@ -513,6 +513,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn schema_six_store_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, path) = fresh_db(&dir);
+        let txn = db.begin_write().unwrap();
+        txn.open_table(SCHEMA_META_TABLE)
+            .unwrap()
+            .insert(SCHEMA_VERSION_KEY, &6)
+            .unwrap();
+        txn.commit().unwrap();
+        drop(db);
+
+        let result = crate::MetadataDb::open(&path);
+        assert!(
+            matches!(
+                result,
+                Err(crate::MetadataDbError::Schema(SchemaError::SchemaTooOld {
+                    found: 6,
+                    current: 7,
+                }))
+            ),
+            "expected schema 6 to be refused by schema 7, got {result:?}"
+        );
+    }
+
     // -----------------------------------------------------------------
     // The sealed-payload format.
     // -----------------------------------------------------------------
