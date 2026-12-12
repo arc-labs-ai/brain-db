@@ -1293,7 +1293,7 @@ fn settle(
 fn replay_exact_space(
     sinks: &dyn RecoverySinks,
     record: &WalRecord,
-    in_legacy_txn: bool,
+    in_txn: bool,
     held: HeldAnswer,
 ) -> Result<Option<Settled>, RecoveryError> {
     let lsn = record.lsn.raw();
@@ -1301,7 +1301,7 @@ fn replay_exact_space(
         WalRecordKind::SpaceEncode => {
             use crate::wal::payload::SpaceEncodePayload;
 
-            if in_legacy_txn || record.flags != 0 {
+            if in_txn || record.flags != 0 {
                 return Err(RecoveryError::InvalidSpaceEncodeEnvelope { lsn });
             }
             let payload = SpaceEncodePayload::decode(&record.payload)
@@ -1314,7 +1314,7 @@ fn replay_exact_space(
         WalRecordKind::SpaceTransaction => {
             use crate::wal::payload::SpaceTransactionPayload;
 
-            if in_legacy_txn || record.flags != 0 {
+            if in_txn || record.flags != 0 {
                 return Err(RecoveryError::InvalidSpaceTransactionEnvelope { lsn });
             }
             let payload = SpaceTransactionPayload::decode(&record.payload)
@@ -1327,7 +1327,7 @@ fn replay_exact_space(
         WalRecordKind::SpaceClaim => {
             use crate::wal::payload::SpaceClaimPayload;
 
-            if in_legacy_txn || record.flags != 0 {
+            if in_txn || record.flags != 0 {
                 return Err(RecoveryError::InvalidSpaceClaimEnvelope { lsn });
             }
             let payload = SpaceClaimPayload::decode(&record.payload)
@@ -1340,7 +1340,7 @@ fn replay_exact_space(
         WalRecordKind::SpaceDerivation => {
             use crate::wal::payload::SpaceDerivationPayload;
 
-            if in_legacy_txn || record.flags != 0 {
+            if in_txn || record.flags != 0 {
                 return Err(RecoveryError::InvalidSpaceDerivationEnvelope { lsn });
             }
             let payload = SpaceDerivationPayload::decode(&record.payload)
@@ -1351,10 +1351,10 @@ fn replay_exact_space(
             sinks.apply_space_derivation(record.lsn, &payload)
         }
         _ => {
-            if let Some(settled) = replay_space_request(sinks, record, in_legacy_txn, held)? {
+            if let Some(settled) = replay_space_request(sinks, record, in_txn, held)? {
                 return Ok(Some(settled));
             }
-            return replay_space_index(sinks, record, in_legacy_txn, held);
+            return replay_space_index(sinks, record, in_txn, held);
         }
     };
     settle(sinks, record, applied, held).map(Some)
@@ -1362,33 +1362,33 @@ fn replay_exact_space(
 
 /// Applies a space edit, schema, usage, consolidation, retirement or subject erasure record through
 /// its exact generation owner,
-/// and returns `None` for any other kind. A record inside a legacy transaction, a flagged record
+/// and returns `None` for any other kind. A record inside a TxnBegin envelope, a flagged record
 /// and a frame whose space differs from its payload are refused before any sink is called.
 fn replay_space_request(
     sinks: &dyn RecoverySinks,
     record: &WalRecord,
-    in_legacy_txn: bool,
+    in_txn: bool,
     held: HeldAnswer,
 ) -> Result<Option<Settled>, RecoveryError> {
     let applied = match record.kind {
         WalRecordKind::SpaceEdit => {
-            sinks.apply_space_edit(record.lsn, &exact_space_request(record, in_legacy_txn)?)
+            sinks.apply_space_edit(record.lsn, &exact_space_request(record, in_txn)?)
         }
         WalRecordKind::SpaceSchema => {
-            sinks.apply_space_schema(record.lsn, &exact_space_request(record, in_legacy_txn)?)
+            sinks.apply_space_schema(record.lsn, &exact_space_request(record, in_txn)?)
         }
         WalRecordKind::SpaceUsage => {
-            sinks.apply_space_usage(record.lsn, &exact_space_request(record, in_legacy_txn)?)
+            sinks.apply_space_usage(record.lsn, &exact_space_request(record, in_txn)?)
         }
-        WalRecordKind::SpaceConsolidation => sinks
-            .apply_space_consolidation(record.lsn, &exact_space_request(record, in_legacy_txn)?),
+        WalRecordKind::SpaceConsolidation => {
+            sinks.apply_space_consolidation(record.lsn, &exact_space_request(record, in_txn)?)
+        }
         WalRecordKind::SpaceRetire => {
-            sinks.apply_space_retire(record.lsn, &exact_space_retire(record, in_legacy_txn)?)
+            sinks.apply_space_retire(record.lsn, &exact_space_retire(record, in_txn)?)
         }
-        WalRecordKind::SpaceSubjectErase => sinks.apply_space_subject_erase(
-            record.lsn,
-            &exact_space_subject_erase(record, in_legacy_txn)?,
-        ),
+        WalRecordKind::SpaceSubjectErase => {
+            sinks.apply_space_subject_erase(record.lsn, &exact_space_subject_erase(record, in_txn)?)
+        }
         _ => return Ok(None),
     };
     settle(sinks, record, applied, held).map(Some)
@@ -1396,13 +1396,13 @@ fn replay_space_request(
 
 fn exact_space_request<R: crate::wal::payload::SpaceRequestRecord>(
     record: &WalRecord,
-    in_legacy_txn: bool,
+    in_txn: bool,
 ) -> Result<crate::wal::payload::SpaceRequestPayload<R>, RecoveryError> {
     use crate::wal::payload::{SpaceRequestPayload, SpaceRequestPayloadError as E};
 
     let lsn = record.lsn.raw();
     let kind = record.kind.as_u8();
-    if in_legacy_txn || record.flags != 0 {
+    if in_txn || record.flags != 0 {
         return Err(RecoveryError::InvalidSpaceRequestEnvelope { lsn, kind });
     }
     SpaceRequestPayload::from_wal_record(record).map_err(|source| match source {
@@ -1415,13 +1415,13 @@ fn exact_space_request<R: crate::wal::payload::SpaceRequestRecord>(
 
 fn exact_space_retire(
     record: &WalRecord,
-    in_legacy_txn: bool,
+    in_txn: bool,
 ) -> Result<crate::wal::payload::SpaceRetirePayload, RecoveryError> {
     use crate::wal::payload::{SpaceRetirePayload, SpaceRetirePayloadError as E};
 
     let lsn = record.lsn.raw();
     let kind = record.kind.as_u8();
-    if in_legacy_txn || record.flags != 0 {
+    if in_txn || record.flags != 0 {
         return Err(RecoveryError::InvalidSpaceRequestEnvelope { lsn, kind });
     }
     SpaceRetirePayload::from_wal_record(record).map_err(|source| match source {
@@ -1434,13 +1434,13 @@ fn exact_space_retire(
 
 fn exact_space_subject_erase(
     record: &WalRecord,
-    in_legacy_txn: bool,
+    in_txn: bool,
 ) -> Result<crate::wal::payload::SpaceSubjectErasePayload, RecoveryError> {
     use crate::wal::payload::{SpaceSubjectErasePayload, SpaceSubjectErasePayloadError as E};
 
     let lsn = record.lsn.raw();
     let kind = record.kind.as_u8();
-    if in_legacy_txn || record.flags != 0 {
+    if in_txn || record.flags != 0 {
         return Err(RecoveryError::InvalidSpaceRequestEnvelope { lsn, kind });
     }
     SpaceSubjectErasePayload::from_wal_record(record).map_err(|source| match source {
@@ -1452,12 +1452,12 @@ fn exact_space_subject_erase(
 }
 
 /// Applies a space link or space entity vectors record through its exact generation owner, and
-/// returns `None` for any other kind. A record inside a legacy transaction, a flagged record and
+/// returns `None` for any other kind. A record inside a TxnBegin envelope, a flagged record and
 /// a frame whose space differs from its payload are refused before any sink is called.
 fn replay_space_index(
     sinks: &dyn RecoverySinks,
     record: &WalRecord,
-    in_legacy_txn: bool,
+    in_txn: bool,
     held: HeldAnswer,
 ) -> Result<Option<Settled>, RecoveryError> {
     use crate::wal::payload::{
@@ -1470,7 +1470,7 @@ fn replay_space_index(
     let envelope = || RecoveryError::InvalidSpaceIndexEnvelope { lsn, kind };
     let applied = match record.kind {
         WalRecordKind::SpaceLink => {
-            if in_legacy_txn {
+            if in_txn {
                 return Err(envelope());
             }
             let payload =
@@ -1484,7 +1484,7 @@ fn replay_space_index(
             sinks.apply_space_link(record.lsn, &payload)
         }
         WalRecordKind::SpaceEntityVectors => {
-            if in_legacy_txn {
+            if in_txn {
                 return Err(envelope());
             }
             let payload =
@@ -2357,7 +2357,7 @@ mod tests {
     }
 
     #[test]
-    fn space_derivation_recovery_rejects_legacy_txn_member() {
+    fn space_derivation_recovery_rejects_txn_member() {
         let dir = tempfile::tempdir().unwrap();
         let wal = fresh_wal_dir(&dir);
         let mut arena = fresh_arena(&dir, 2);
@@ -2578,7 +2578,7 @@ mod tests {
     }
 
     #[test]
-    fn space_request_recovery_rejects_legacy_txn_member() {
+    fn space_request_recovery_rejects_txn_member() {
         for kind in SPACE_REQUEST_KINDS {
             let dir = tempfile::tempdir().unwrap();
             let wal = fresh_wal_dir(&dir);
@@ -2867,7 +2867,7 @@ mod tests {
         assert_space_index_envelope_refused(kind, 1, &[record]);
     }
 
-    fn assert_space_index_legacy_txn_member_refused(kind: WalRecordKind) {
+    fn assert_space_index_txn_member_refused(kind: WalRecordKind) {
         let begin = WalRecord::from_typed(
             Lsn(1),
             0,
@@ -2942,8 +2942,8 @@ mod tests {
     }
 
     #[test]
-    fn space_link_recovery_rejects_legacy_txn_member() {
-        assert_space_index_legacy_txn_member_refused(WalRecordKind::SpaceLink);
+    fn space_link_recovery_rejects_txn_member() {
+        assert_space_index_txn_member_refused(WalRecordKind::SpaceLink);
     }
 
     #[test]
@@ -2972,8 +2972,8 @@ mod tests {
     }
 
     #[test]
-    fn space_entity_vectors_recovery_rejects_legacy_txn_member() {
-        assert_space_index_legacy_txn_member_refused(WalRecordKind::SpaceEntityVectors);
+    fn space_entity_vectors_recovery_rejects_txn_member() {
+        assert_space_index_txn_member_refused(WalRecordKind::SpaceEntityVectors);
     }
 
     #[test]
@@ -3032,7 +3032,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_rejects_space_claim_inside_legacy_txn() {
+    fn recovery_rejects_space_claim_inside_txn() {
         let dir = tempfile::tempdir().unwrap();
         let wal = fresh_wal_dir(&dir);
         let mut arena = fresh_arena(&dir, 2);
