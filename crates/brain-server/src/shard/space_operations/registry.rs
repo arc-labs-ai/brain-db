@@ -822,6 +822,7 @@ impl<J: LaneWork> SpaceRegistry<J> {
 
     /// The slot of `key` and its published read, opening it from cold if no
     /// caller is.
+    /// Under crash-test hooks, a request waits until its deadline to withdraw a marked generation once its lane is idle.
     async fn resolve(
         self: &Arc<Self>,
         key: SlotKey,
@@ -837,10 +838,18 @@ impl<J: LaneWork> SpaceRegistry<J> {
                         return Err(OpError::TxnNotFound);
                     }
                     #[cfg(feature = "wal-crash-test-hooks")]
-                    if fixtures::reopens(self.source.stores(), key, published.identity())
-                        && self.withdraw_for_reopen(key, &slot)
-                    {
+                    if fixtures::reopens(self.source.stores(), key, published.identity()) {
+                        let seen = self.signal.epoch();
                         acquisition = ReadAcquisition::Reopened;
+                        if self.withdraw_for_reopen(key, &slot) {
+                            continue;
+                        }
+                        drop(slot);
+                        if !self.wait_for_room(seen, deadline).await {
+                            return Err(unavailable(
+                                "a crash-test reopen waited past its deadline for the space's lane",
+                            ));
+                        }
                         continue;
                     }
                     return Ok((slot, published, acquisition));

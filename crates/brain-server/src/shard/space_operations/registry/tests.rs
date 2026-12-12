@@ -1337,3 +1337,74 @@ fn stats_generation_hooks_slots_bound_by_residency() {
         });
     }
 }
+
+#[cfg(feature = "wal-crash-test-hooks")]
+fn move_reopen_records(fixture: &Fixture) -> std::path::PathBuf {
+    let catalog = fixture.stores.catalog();
+    let paths = catalog.lookup(fixture.namespace).unwrap();
+    let records =
+        brain_storage::SpaceGenerationPaths::new(catalog.shard_root(), &paths, fixture.spaces[0])
+            .unwrap()
+            .records()
+            .to_path_buf();
+    std::fs::rename(&records, records.with_extension("held")).unwrap();
+    records
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+#[test]
+fn a_reopen_marker_waits_for_a_busy_lane() {
+    let fixture = Fixture::new(1);
+    run_on_shard(move || async move {
+        let key = fixture.key(0);
+        let registry = fixture.registry(bounds(GIB, 15));
+        let long = Duration::from_secs(10);
+        drop(registry.published(key, within(long)).await.unwrap());
+        hold_write(&registry, key);
+        let records = move_reopen_records(&fixture);
+
+        let mut call = Box::pin(registry.published(key, within(long)));
+        assert!(
+            futures_lite::future::poll_once(&mut call).await.is_none(),
+            "a marked generation on a busy lane was served stale"
+        );
+        finish_writes(&registry, key).await;
+        assert!(call.await.is_err());
+        assert!(!records.exists());
+    });
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+#[test]
+fn a_reopen_marker_on_a_lane_busy_past_the_deadline_is_refused() {
+    let fixture = Fixture::new(1);
+    run_on_shard(move || async move {
+        let key = fixture.key(0);
+        let registry = fixture.registry(bounds(GIB, 15));
+        drop(
+            registry
+                .published(key, within(Duration::from_secs(10)))
+                .await
+                .unwrap(),
+        );
+        hold_write(&registry, key);
+        move_reopen_records(&fixture);
+
+        let error = futures_lite::future::or(
+            async {
+                refusal(
+                    registry
+                        .published(key, within(Duration::from_millis(1)))
+                        .await,
+                )
+            },
+            async {
+                glommio::timer::sleep(Duration::from_secs(2)).await;
+                panic!("busy-lane reopen failed to return its deadline refusal within 2 s");
+            },
+        )
+        .await;
+        assert!(matches!(error, OpError::NamespaceStorageUnavailable { .. }));
+        finish_writes(&registry, key).await;
+    });
+}
