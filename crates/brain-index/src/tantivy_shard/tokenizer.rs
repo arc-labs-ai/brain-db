@@ -462,5 +462,21 @@ pub fn lexical_terms(text: &str) -> Vec<String> {
     out
 }
 
+/// The index analyzer's terms with stemming disabled, lowercased, sorted, and distinct.
+/// Protected tokens such as URLs, ticket IDs, and dotted or underscore identifiers
+/// stay whole. All other punctuation separates words.
+#[must_use]
+pub fn lexical_query_terms(text: &str) -> Vec<String> {
+    let mut tokenizer = BrainTokenizer::for_language("none");
+    let mut stream = tokenizer.token_stream(text);
+    let mut terms = Vec::new();
+    while stream.advance() {
+        terms.push(stream.token().text.clone());
+    }
+    terms.sort_unstable();
+    terms.dedup();
+    terms
+}
+
 #[cfg(test)]
 mod tests;

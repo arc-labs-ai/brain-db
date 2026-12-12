@@ -47,8 +47,11 @@ pub trait LexicalRetriever: Send + Sync {
 
 #[derive(Debug, Clone, Default)]
 pub struct LexicalQuery {
-    /// Free-text terms — combined with OR semantics by tantivy's
-    /// `QueryParser`; BM25 ranks by overall match.
+    /// Pass unstemmed surface terms from `tokenizer::lexical_query_terms`.
+    /// The field analyzer stems each term. Terms are combined with OR,
+    /// and BM25 ranks by overall match.
+    /// `LexicalScope::StatementText` treats each term as literal text.
+    /// `LexicalScope::MemoryText` escapes query syntax and splits words at apostrophes.
     pub terms: Vec<String>,
     /// Each clause is an exact-adjacency phrase; AND-ed against
     /// the `terms` set.
@@ -404,7 +407,11 @@ fn build_query(
     };
 
     let qp = QueryParser::for_index(&handle.index, text_fields);
-    let text_input = compose_text_input(&query.terms, &query.phrase_clauses);
+    let text_input = compose_text_input(
+        &query.terms,
+        &query.phrase_clauses,
+        matches!(scope, LexicalScope::StatementText),
+    );
     if !text_input.is_empty() {
         let parsed = qp
             .parse_query(&text_input)
@@ -533,12 +540,19 @@ fn range_query_u64(field: tantivy::schema::Field, range: &RangeInclusive<u64>) -
     ))
 }
 
-fn compose_text_input(terms: &[String], phrases: &[Vec<String>]) -> String {
+fn compose_text_input(terms: &[String], phrases: &[Vec<String>], quote_terms: bool) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(terms.len() + phrases.len());
     for t in terms {
         let trimmed = t.trim();
         if !trimmed.is_empty() {
-            parts.push(escape_query_token(trimmed));
+            if quote_terms {
+                parts.push(format!(
+                    "\"{}\"",
+                    trimmed.replace('\\', "\\\\").replace('"', "\\\"")
+                ));
+            } else {
+                parts.push(escape_query_token(trimmed));
+            }
         }
     }
     for ph in phrases {

@@ -169,7 +169,7 @@ pub trait StatementScorer: Send + Sync {
 
 impl StatementScorer for LexicalStatementScorer<'_> {
     fn score(&self, query: &mut StatementScoreQuery<'_, '_>) -> RecallResult<Vec<RankedItem>> {
-        let terms = lexical_terms(query.cue);
+        let terms = brain_index::tantivy_shard::tokenizer::lexical_query_terms(query.cue);
         if terms.is_empty() {
             return Ok(Vec::new());
         }

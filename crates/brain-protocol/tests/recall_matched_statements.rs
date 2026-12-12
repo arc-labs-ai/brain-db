@@ -1,0 +1,163 @@
+use brain_protocol::codec::opcode::Opcode;
+use brain_protocol::envelope::response::ResponseBody;
+use brain_protocol::{
+    AnswerShapeWire, MatchedStatement, MemoryKindWire, MemoryResult, RecallResponseFrame,
+    RetrieverNameWire, ShapeDispositionWire,
+};
+use ciborium::Value;
+use serde_repr::Deserialize_repr;
+
+fn hit(memory_id: u128) -> MemoryResult {
+    MemoryResult {
+        memory_id,
+        text: "Ana likes coffee.".into(),
+        similarity_score: 0.5,
+        confidence: 0.5,
+        salience: 0.5,
+        kind: MemoryKindWire::Episodic,
+        space_id: [0x22; 16],
+        session_id: 1,
+        created_at_unix_nanos: 1_700_000_000_000_000_000,
+        last_accessed_at_unix_nanos: 1_700_000_000_000_000_000,
+        edges: None,
+        contributing_retrievers: vec![RetrieverNameWire::Lexical],
+        matched_statements: Vec::new(),
+        fused_score: 0.0,
+        rerank_score: None,
+        salience_initial: 0.5,
+        access_count: 0,
+        lsn: 1,
+        flags: 0x1,
+        consolidated_at_unix_nanos: None,
+        occurred_at_unix_nanos: None,
+        edges_out_count: 0,
+        edges_in_count: 0,
+        graph: None,
+    }
+}
+
+fn frame(memories: Vec<MemoryResult>) -> RecallResponseFrame {
+    RecallResponseFrame {
+        shape: AnswerShapeWire::Passages,
+        shape_disposition: ShapeDispositionWire::NotDeclared,
+        empty_reason: None,
+        emptied_by_state: None,
+        cell: None,
+        claims: Vec::new(),
+        claims_next_cursor: Vec::new(),
+        evidence_complete: true,
+        is_final: true,
+        cumulative_count: memories.len() as u32,
+        memories,
+        estimated_remaining: None,
+        trace: None,
+    }
+}
+
+fn decode_frame(bytes: &[u8]) -> RecallResponseFrame {
+    match ResponseBody::decode(Opcode::RecallResp, bytes).expect("recall frame decodes") {
+        ResponseBody::Recall(frame) => frame,
+        other => panic!("expected a recall response, got {other:?}"),
+    }
+}
+
+#[test]
+fn recall_round_trips_populated_and_empty_statement_matches() {
+    let expected = frame(vec![
+        MemoryResult {
+            contributing_retrievers: vec![RetrieverNameWire::Lexical, RetrieverNameWire::Statement],
+            matched_statements: vec![
+                MatchedStatement {
+                    text: "Ana tried espresso.".into(),
+                    subject: "Ana".into(),
+                    event_at_unix_nanos: Some(1_700_000_000_000_000_001),
+                },
+                MatchedStatement {
+                    text: "Ana likes coffee.".into(),
+                    subject: "Ana".into(),
+                    event_at_unix_nanos: None,
+                },
+            ],
+            ..hit(7)
+        },
+        hit(8),
+    ]);
+    let bytes = ResponseBody::Recall(expected.clone()).encode();
+
+    assert_eq!(decode_frame(&bytes), expected);
+}
+
+#[test]
+fn recall_rejects_an_omitted_matched_statements_key() {
+    let expected = frame(vec![hit(7)]);
+    let bytes = ResponseBody::Recall(expected).encode();
+    decode_frame(&bytes);
+    let mut payload: Value = ciborium::from_reader(bytes.as_slice()).expect("read CBOR frame");
+    let (_, memories) = payload
+        .as_map_mut()
+        .expect("frame map")
+        .iter_mut()
+        .find(|(key, _)| key.as_text() == Some("memories"))
+        .expect("memories key");
+    let hit_map = memories.as_array_mut().expect("memories array")[0]
+        .as_map_mut()
+        .expect("hit map");
+    let field_index = hit_map
+        .iter()
+        .position(|(key, _)| key.as_text() == Some("matched_statements"))
+        .expect("matched_statements key before omission");
+    let (_, matches) = hit_map.remove(field_index);
+    assert!(matches
+        .as_array()
+        .expect("matched_statements array")
+        .is_empty());
+
+    let mut bytes_without_key = Vec::new();
+    ciborium::into_writer(&payload, &mut bytes_without_key).expect("write CBOR without the key");
+
+    let error = ResponseBody::decode(Opcode::RecallResp, &bytes_without_key)
+        .expect_err("matched_statements is required");
+    assert!(error.to_string().contains("matched_statements"), "{error}");
+}
+
+#[test]
+fn retriever_numeric_values_are_stable() {
+    for (variant, expected_bytes) in [
+        (RetrieverNameWire::Semantic, &[0x00][..]),
+        (RetrieverNameWire::Lexical, &[0x01]),
+        (RetrieverNameWire::Graph, &[0x02]),
+        (RetrieverNameWire::Statement, &[0x03]),
+        (RetrieverNameWire::Unknown, &[0x18, 0xff]),
+    ] {
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&variant, &mut bytes).expect("encode retriever");
+        assert_eq!(bytes, expected_bytes, "wire value for {variant:?}");
+
+        let decoded: RetrieverNameWire =
+            ciborium::from_reader(bytes.as_slice()).expect("decode retriever");
+        assert_eq!(decoded, variant);
+    }
+}
+
+#[test]
+fn old_reader_decodes_statement_as_unknown() {
+    #[derive(Debug, PartialEq, Deserialize_repr)]
+    #[repr(u8)]
+    enum OldRetriever {
+        Semantic = 0,
+        Lexical = 1,
+        Graph = 2,
+        #[serde(other)]
+        Unknown = 255,
+    }
+
+    let decoded: OldRetriever = ciborium::from_reader(&[0x03][..]).expect("old reader decodes 3");
+    assert_eq!(decoded, OldRetriever::Unknown);
+}
+
+#[test]
+fn current_reader_decodes_unfamiliar_retriever_as_unknown() {
+    let decoded: RetrieverNameWire =
+        ciborium::from_reader(&[0x18, 0xfe][..]).expect("current reader decodes 254");
+    assert_eq!(decoded, RetrieverNameWire::Unknown);
+}
