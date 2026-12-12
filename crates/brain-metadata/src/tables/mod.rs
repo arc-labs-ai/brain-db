@@ -295,6 +295,7 @@ pub fn materialize_all_tables(wtxn: &::redb::WriteTransaction) -> Result<(), ::r
     crate::space_repair_journal::materialize_space_repair_intent(wtxn)?;
     crate::space_session_index::materialize_space_session_index(wtxn)?;
     crate::space_entity_vectors::materialize_space_entity_vector_tables(wtxn)?;
+    crate::space_statement_vectors::materialize_space_statement_vector_tables(wtxn)?;
     Ok(())
 }
 

@@ -111,6 +111,10 @@ impl SpaceRecordsOwnerStamp {
 /// before the database is returned to callers; incompatible files require a
 /// fresh data directory.
 /// Version 7 adds `subject_postings`, `subject_names` and `subject_names_by_entity`.
+/// Version 7 also includes the four statement-vector tables (`__space_statement_embed_queue`,
+/// `__space_statement_vectors`, `__space_statement_vector_placements` and
+/// `__space_statement_vector_meta`), the statement WAL body tag, the
+/// `statement_embedding` frame class, and the five-kind work-hint row.
 pub const CURRENT_SCHEMA_VERSION: u32 = 7;
 
 /// Singleton key inside [`SCHEMA_META_TABLE`].
