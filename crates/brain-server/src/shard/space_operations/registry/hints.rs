@@ -197,6 +197,7 @@ pub struct SpaceWorkHints {
     link_input: flume::Receiver<()>,
     entity_vectors: KindHints,
     consolidation: KindHints,
+    statement_vectors: KindHints,
 }
 
 impl SpaceWorkHints {
@@ -217,6 +218,7 @@ impl SpaceWorkHints {
             links: KindHints::new(),
             entity_vectors: KindHints::new(),
             consolidation: KindHints::new(),
+            statement_vectors: KindHints::new(),
         }
     }
 
@@ -252,6 +254,7 @@ impl SpaceWorkHints {
             SpaceWork::Links => &self.links,
             SpaceWork::EntityVectors => &self.entity_vectors,
             SpaceWork::Consolidation => &self.consolidation,
+            SpaceWork::StatementVectors => &self.statement_vectors,
         }
     }
 
