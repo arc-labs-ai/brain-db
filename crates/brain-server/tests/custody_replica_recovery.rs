@@ -1300,6 +1300,51 @@ async fn quarantine_isolates_namespace_and_replays_held_records() {
 
 #[cfg(feature = "wal-crash-test-hooks")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quarantine_lift_retries_an_index_sweep_refused_for_store_capacity() {
+    use brain_server::shard::lift_pause::{SATURATED, SATURATE_REQUEST};
+
+    install_log_capture();
+    let fixture = Fixture::new().await;
+    let server = fixture.start().await;
+    for namespace in ["custody-saturate-a", "custody-saturate-b"] {
+        let space = *uuid::Uuid::now_v7().as_bytes();
+        let mut other = Native::connect(&server, namespace, space).await;
+        let reply = other.call_under_pressure(space_create).await;
+        assert!(
+            matches!(&reply, ResponseBody::SpaceCreate(result) if result.created),
+            "{reply:?}"
+        );
+        let reply = other.call_under_pressure(encode).await;
+        assert!(matches!(reply, ResponseBody::Encode(_)), "{reply:?}");
+    }
+
+    fs::remove_dir_all(fixture.replica(CustodyReplica::Spaces)).unwrap();
+    let mut client = fixture.connect(&server).await;
+    let address = fixture.paths.uuid();
+    assert_lost(client.call_under_pressure(encode).await, address);
+    assert_runtime_quarantined(address);
+
+    let root = fixture.paths.root();
+    fs::write(root.join(SATURATE_REQUEST), b"").unwrap();
+    assert_runtime_reanchor(&server, address, "spaces").await;
+    assert!(!root.join(SATURATE_REQUEST).try_exists().unwrap());
+    let refusal = fs::read_to_string(root.join(SATURATED)).unwrap();
+    assert!(
+        refusal.contains("namespace store capacity of 2 is saturated"),
+        "{refusal}"
+    );
+    assert!(quarantine_events(address, "WARN", "namespace quarantine lift failed").is_empty());
+    assert_eq!(
+        quarantine_events(address, "INFO", "namespace quarantine lifted:").len(),
+        1
+    );
+    assert_write_and_recall(&mut client).await;
+    drop(client);
+    server.stop().await;
+}
+
+#[cfg(feature = "wal-crash-test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn quarantine_lift_reseeds_after_a_rebuild_published_mid_lift() {
     use std::time::Duration;
 

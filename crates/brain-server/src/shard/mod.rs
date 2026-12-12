@@ -2844,7 +2844,8 @@ struct QuarantineLift {
 
 /// Crash-test pause point inside a quarantine lift: a request file in the namespace
 /// root holds the lift after its memory-index publish and before the quarantine
-/// lifts, until a resume file appears.
+/// lifts, until a resume file appears. A saturation request file makes the lift
+/// hold every other namespace's store across its first derived-index attempt.
 #[cfg(feature = "wal-crash-test-hooks")]
 pub mod lift_pause {
     use std::time::Duration;
@@ -2852,6 +2853,74 @@ pub mod lift_pause {
     pub const REQUEST: &str = "lift-pause-request";
     pub const PAUSED: &str = "lift-paused";
     pub const RESUME: &str = "lift-resume";
+
+    pub const SATURATE_REQUEST: &str = "lift-saturate-request";
+    pub const SATURATED: &str = "lift-saturated";
+
+    /// Holds a live store handle for every other catalogued namespace, waiting
+    /// while admission is saturated by transient handles, so the next sweep that
+    /// needs another store is refused for capacity. Panics when a store cannot be pinned.
+    pub fn saturate_if_requested(
+        root: &std::path::Path,
+        stores: &brain_planner::executor::context::NamespaceStores,
+        lifting: brain_core::NamespaceId,
+    ) -> Vec<brain_planner::SharedMetadataDb> {
+        use brain_metadata::{db::StoreAdmission, MetadataDbError};
+
+        let request = root.join(SATURATE_REQUEST);
+        match std::fs::metadata(&request) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(error) => panic!("read quarantine lift saturation request: {error}"),
+        }
+        std::fs::remove_file(&request).expect("consume quarantine lift saturation request");
+        let mut held = Vec::new();
+        'namespaces: for id in stores
+            .catalog()
+            .snapshot()
+            .keys()
+            .copied()
+            .filter(|&id| id != lifting)
+        {
+            for attempt in 1..=300 {
+                match stores.get(id) {
+                    Ok(store) => {
+                        held.push(store);
+                        continue 'namespaces;
+                    }
+                    Err(MetadataDbError::Admission(StoreAdmission::Saturated { .. })) => {
+                        if attempt < 300 {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                    Err(error) => {
+                        panic!(
+                            "quarantine lift saturation could not pin namespace {}'s store: {error}",
+                            id.raw()
+                        );
+                    }
+                }
+            }
+            panic!(
+                "quarantine lift saturation could not pin namespace {}'s store: every slot stayed held by live handles",
+                id.raw()
+            );
+        }
+        held
+    }
+
+    /// Records the refusal the saturated attempt met and releases the held handles.
+    pub fn release_saturation(
+        root: &std::path::Path,
+        held: &mut Vec<brain_planner::SharedMetadataDb>,
+        refusal: &str,
+    ) {
+        if held.is_empty() {
+            return;
+        }
+        held.clear();
+        std::fs::write(root.join(SATURATED), refusal).expect("record quarantine lift saturation");
+    }
 
     pub async fn pause_if_requested(root: &std::path::Path) {
         let request = root.join(REQUEST);
@@ -2900,6 +2969,7 @@ impl QuarantineLiftJob {
 
         const LIFT_RESEED_RETRY: Duration = Duration::from_millis(50);
         const LIFT_RESEED_ATTEMPTS: usize = 20;
+        const LIFT_INDEX_ATTEMPTS: usize = 60;
 
         let QuarantineLift {
             quarantine,
@@ -2935,9 +3005,8 @@ impl QuarantineLiftJob {
                 self.shard_root.clone(),
             ));
         let result: Result<Option<(u64, u64)>, String> = async {
-            let shard_root = self.shard_root.clone();
-            let entity_hnsw = self.entity_hnsw;
-            let embedder = self.embedder;
+            let restore_root = self.shard_root.clone();
+            let restore_stores = stores.clone();
             let lexical_indexes = self.lexical_indexes;
             let span = tracing::Span::current();
             let replayed = glommio::executor()
@@ -2951,23 +3020,18 @@ impl QuarantineLiftJob {
                             Err(error) => return Err(error.to_string()),
                         }
                         let held_replayed = space_recovery::replay_held_namespace(
-                            &stores,
+                            &restore_stores,
                             custody,
-                            &ShardPaths::at(&shard_root),
+                            &ShardPaths::at(&restore_root),
                             shard_uuid,
                             id,
                             address,
                             resident,
                         )
                         .map_err(|error| error.to_string())?;
-                        rebuild::rebuild_entity_hnsw(
-                            &entity_hnsw,
-                            &rebuild::NamespaceSweep::complete(&stores, &shard_root)?,
-                            embedder.as_ref(),
-                        )?;
-                        let store = stores.get(id).map_err(|error| error.to_string())?;
+                        let store = restore_stores.get(id).map_err(|error| error.to_string())?;
                         let dirs = brain_ops::index::text_indexer::ShardLexicalDirs::from_catalog(
-                            stores.catalog().clone(),
+                            restore_stores.catalog().clone(),
                         );
                         let summary = tantivy_recovery::recover_tantivy_on_open(
                             &lexical_indexes,
@@ -2986,17 +3050,67 @@ impl QuarantineLiftJob {
                 return Ok(None);
             };
 
-            let published_epoch = match rebuild_memory_index(&self.hnsw_shared, source.clone())
-                .await
-                .map_err(|error| error.to_string())?
-            {
-                RebuildOutcome::Published { report, .. } => report.new_epoch,
-                RebuildOutcome::Busy => {
-                    return Err("memory index rebuild already in progress".into())
-                }
-                RebuildOutcome::Stale => return Err("memory index changed during rebuild".into()),
+            #[cfg(feature = "wal-crash-test-hooks")]
+            let mut saturation = {
+                let (root, stores) = (pause_root.clone(), stores.clone());
+                let span = tracing::Span::current();
+                glommio::executor()
+                    .spawn_blocking(move || {
+                        span.in_scope(|| lift_pause::saturate_if_requested(&root, &stores, id))
+                    })
+                    .await
             };
-            Ok(Some((held_replayed, published_epoch)))
+
+            for attempt in 1..=LIFT_INDEX_ATTEMPTS {
+                let entity_hnsw = self.entity_hnsw.clone();
+                let embedder = self.embedder.clone();
+                let stores = stores.clone();
+                let shard_root = self.shard_root.clone();
+                let span = tracing::Span::current();
+                let entity_result = glommio::executor()
+                    .spawn_blocking(move || {
+                        span.in_scope(|| {
+                            rebuild::rebuild_entity_hnsw(
+                                &entity_hnsw,
+                                &rebuild::NamespaceSweep::complete(&stores, &shard_root)?,
+                                embedder.as_ref(),
+                            )
+                        })
+                    })
+                    .await;
+                let result = match entity_result {
+                    Ok(_) => match rebuild_memory_index(&self.hnsw_shared, source.clone()).await {
+                        Ok(RebuildOutcome::Published { report, .. }) => Ok(report.new_epoch),
+                        Ok(RebuildOutcome::Busy) => {
+                            Err("memory index rebuild already in progress".into())
+                        }
+                        Ok(RebuildOutcome::Stale) => {
+                            Err("memory index changed during rebuild".into())
+                        }
+                        Err(error) => Err(error.to_string()),
+                    },
+                    Err(reason) => Err(reason),
+                };
+                match result {
+                    Ok(epoch) => return Ok(Some((held_replayed, epoch))),
+                    Err(reason) => {
+                        #[cfg(feature = "wal-crash-test-hooks")]
+                        lift_pause::release_saturation(&pause_root, &mut saturation, &reason);
+                        if attempt == LIFT_INDEX_ATTEMPTS {
+                            return Err(format!("{reason} (after {attempt} attempts)"));
+                        }
+                        tracing::debug!(
+                            target: "brain_server::shard",
+                            namespace = %address,
+                            attempt,
+                            reason = %reason,
+                            "quarantine lift index rebuild refused; retrying"
+                        );
+                        glommio::timer::sleep(LIFT_RESEED_RETRY).await;
+                    }
+                }
+            }
+            unreachable!("the final index rebuild attempt returns a result")
         }
         .await;
         match result {
