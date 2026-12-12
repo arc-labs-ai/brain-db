@@ -17417,7 +17417,8 @@ define kind audit_entry {
                         port.take_calls();
                         assert_eq!(
                             env.runs.load(Ordering::SeqCst),
-                            count as usize * (round + 1).min(budget) as usize
+                            count as usize,
+                            "the pattern tier runs once per memory; retries reuse its result"
                         );
 
                         let space_due = now + (1u64 << round).min(60) * SECOND_NS;
@@ -17771,7 +17772,8 @@ define kind audit_entry {
                             assert_eq!(port.batches(), vec![expected]);
                             assert_eq!(
                                 env.runs.load(Ordering::SeqCst),
-                                free as usize * (round + 1).min(budget) as usize,
+                                free as usize,
+                                "the pattern tier runs once per memory; retries reuse its result"
                             );
                             port.take_calls();
                         }
