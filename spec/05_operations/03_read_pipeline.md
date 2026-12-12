@@ -36,8 +36,8 @@ RECALL → validate → embed cue → lexical + ANN retrieval
 
 Exact-space RECALL runs lexical and ANN lanes by default. The memory-to-memory
 edge graph lane runs only when `include_graph` is true. Claim lookup uses the
-caller-declared `resolved_cell`; the engine does not infer subjects or cells
-from cue text. A request using `scope = Namespace` is refused: exact-space
+caller-declared `resolved_cell`. Subject statement ranking may use known names
+detected in cue text. A request using `scope = Namespace` is refused: exact-space
 RECALL is pinned to one `(namespace, space, generation)` snapshot.
 
 Graph-reached memories that no direct lane found rank after direct hits; their
@@ -312,9 +312,11 @@ opts into.
 
 #### subject_name
 
-An optional explicit subject hint. It does not select or resolve a claim cell;
-claim lookup uses only the caller-declared `resolved_cell`. The server never
-mines subjects from the cue.
+An optional subject ranking hint matched against canonical names and aliases in
+the authorized space. A blank hint enables bounded name detection in the cue.
+An unknown explicit name leaves ordinary recall in effect. Subject ranking needs
+a cue. A hint without a cue is accepted and does not change the answer. Claim
+lookup uses only the caller-declared `resolved_cell`.
 
 #### include_text
 
