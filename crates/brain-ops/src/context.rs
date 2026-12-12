@@ -252,6 +252,8 @@ pub struct OpsContext {
     /// What to do with a write whose tenant has registered no embedding
     /// credential. The operator's call, because it decides who pays.
     pub no_embed_credential_policy: NoEmbedCredentialPolicy,
+    /// When a recall's query-cue embed sends its one hedge.
+    query_embed_hedge: crate::QueryEmbedHedge,
     /// The shard's lexical indexers, the destination of every committed
     /// change to a space's lexical documents.
     pub lexical: LexicalUpdates,
@@ -525,6 +527,7 @@ impl OpsContext {
             tenant_embedder_resolver: None,
             cue_cache: Arc::new(brain_embed::CueCache::disabled()),
             no_embed_credential_policy: NoEmbedCredentialPolicy::FallbackToOperator,
+            query_embed_hedge: crate::QueryEmbedHedge::default(),
             llm_credentials: None,
             lexical: LexicalUpdates::default(),
             lexical_retriever,
@@ -702,6 +705,19 @@ impl OpsContext {
     pub fn with_no_embed_credential_policy(mut self, policy: NoEmbedCredentialPolicy) -> Self {
         self.no_embed_credential_policy = policy;
         self
+    }
+
+    /// Set when a recall's query-cue embed sends its one hedge.
+    #[must_use]
+    pub fn with_query_embed_hedge(mut self, hedge: crate::QueryEmbedHedge) -> Self {
+        self.query_embed_hedge = hedge;
+        self
+    }
+
+    /// When a recall's query-cue embed sends its one hedge.
+    #[must_use]
+    pub fn query_embed_hedge(&self) -> crate::QueryEmbedHedge {
+        self.query_embed_hedge
     }
 
     /// Install (or clear) the credential store the LLM_CREDENTIAL ops write

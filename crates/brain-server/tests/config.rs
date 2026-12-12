@@ -313,6 +313,51 @@ fn hnsw_ef_construction_below_m_errors() {
     assert!(matches!(err, ConfigError::Invariant(_)), "got: {err:?}");
 }
 
+#[test]
+fn query_embed_hedge_defaults_to_450_ms_and_zero_turns_it_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_tmp(&dir, MINIMAL_CONFIG);
+    let (cfg, _) = Config::load_with_env(&path, &HashMap::new()).expect("minimal config loads");
+    assert_eq!(cfg.retrieval.query_embed_hedge_ms, 450);
+    assert_eq!(
+        cfg.retrieval.query_embed_hedge().unwrap(),
+        brain_ops::QueryEmbedHedge::After(std::time::Duration::from_millis(450))
+    );
+
+    let env = HashMap::from([(
+        "BRAIN__RETRIEVAL__QUERY_EMBED_HEDGE_MS".to_owned(),
+        "0".to_owned(),
+    )]);
+    let (cfg, _) = Config::load_with_env(&path, &env).expect("a zero delay loads");
+    assert_eq!(
+        cfg.retrieval.query_embed_hedge().unwrap(),
+        brain_ops::QueryEmbedHedge::Off
+    );
+
+    for shipped in [dev_toml_path(), docker_toml_path()] {
+        let (cfg, _) =
+            Config::load_with_env(&shipped, &HashMap::new()).expect("shipped toml loads");
+        assert_eq!(
+            cfg.retrieval.query_embed_hedge_ms,
+            450,
+            "{}",
+            shipped.display()
+        );
+    }
+}
+
+#[test]
+fn query_embed_hedge_above_the_limit_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad = format!("{MINIMAL_CONFIG}\n[retrieval]\nquery_embed_hedge_ms = 60001\n");
+    let path = write_tmp(&dir, &bad);
+    let err = Config::load_with_env(&path, &HashMap::new()).unwrap_err();
+    assert!(
+        matches!(err, ConfigError::Invariant(ref m) if m.contains("query_embed_hedge_ms")),
+        "got: {err:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 9-11. Env overrides
 // ---------------------------------------------------------------------------

@@ -1810,6 +1810,16 @@ pub struct RecallTraceEmbed {
     /// Whether the query side reused the cue's vector. True for a provider
     /// that embeds both sides alike, in which case one embed answers for both.
     pub query_reused_cue: bool,
+    /// Whether the query-side embed was still open at the deployment's hedge
+    /// delay and sent its one duplicate request. `query_latency_ms` covers
+    /// both requests. Absent from the wire when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub query_hedge_fired: bool,
+    /// Whether the query vector came from the hedge rather than the first
+    /// request. Never true unless `query_hedge_fired` is. Absent from the
+    /// wire when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub query_hedge_won: bool,
 }
 
 /// What happened to the candidate order between the post-fusion capture

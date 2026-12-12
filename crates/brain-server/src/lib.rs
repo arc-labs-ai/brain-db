@@ -159,7 +159,11 @@ pub fn run() -> ExitCode {
         "configuration loaded"
     );
 
-    tracing::info!(rerank = cfg.rerank.enabled, "retrieval configured");
+    tracing::info!(
+        rerank = cfg.rerank.enabled,
+        query_embed_hedge_ms = cfg.retrieval.query_embed_hedge_ms,
+        "retrieval configured"
+    );
 
     // Install the process-wide retrieval tuning from the parsed `[retrieval]`
     // section before any shard or read path runs. This replaces the former

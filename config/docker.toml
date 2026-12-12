@@ -378,6 +378,10 @@ ef_occupancy_scaling = false
 # Stemming language for the lexical lane's word tokens, or "none" for no
 # stemming. Unsegmented scripts are always character bigrams, never stemmed.
 lexical_language = "english"
+# A recall's query embed still open after this many milliseconds sends one
+# identical request through the same embedder; the first vector back is used.
+# 0 sends no hedge. About the hosted embedder's p90 answer time.
+query_embed_hedge_ms = 450
 
 [rerank]
 # Cross-encoder rerank is NOT part of this release. Off, and stated explicitly

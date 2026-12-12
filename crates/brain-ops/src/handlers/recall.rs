@@ -287,7 +287,15 @@ pub struct ResidentRecall {
     request: RecallRequest,
     claim: Option<ClaimRequest>,
     query_vector: Option<([u8; 16], [f32; brain_embed::VECTOR_DIM])>,
-    embed_ms: f64,
+    cue_embed: CueEmbedReport,
+}
+
+/// How a recall's query-cue embed went, as its trace reports it.
+#[derive(Clone, Copy, Debug, Default)]
+struct CueEmbedReport {
+    /// Wall time of the embed, hedge included; zero on an untraced recall.
+    ms: f64,
+    hedge: crate::HedgeOutcome,
 }
 
 #[derive(Clone, Copy)]
@@ -459,7 +467,7 @@ impl ResidentRecall {
         ctx: &OpsContext,
     ) -> Result<Self, OpError> {
         let claim = refuse_unsupported_resident_recall(&mut req)?;
-        let (query_vector, embed_ms) = if !req.cue_text.is_empty() {
+        let (query_vector, cue_embed) = if !req.cue_text.is_empty() {
             let embedder = crate::handlers::embed_credential::embedder_for(
                 ctx,
                 &caller.namespace,
@@ -468,18 +476,30 @@ impl ResidentRecall {
             )
             .await?;
             let embed_started = req.trace.then(Instant::now);
-            let query_vector = embed_query_or_report(&embedder, &req.cue_text)
-                .await
-                .map(|vector| (embedder.fingerprint(), vector));
-            (query_vector, elapsed_ms(embed_started))
+            let embed =
+                crate::embed_query_hedged(&embedder, &req.cue_text, ctx.query_embed_hedge()).await;
+            ctx.query_metrics.record_embed_hedge(embed.outcome);
+            tracing::debug!(
+                target: "brain_ops::recall",
+                hedge = embed.outcome.label(),
+                hedge_delay_ms = ctx.query_embed_hedge().millis(),
+                "query cue embedded"
+            );
+            let query_vector =
+                query_vector_or_report(embed.result).map(|vector| (embedder.fingerprint(), vector));
+            let report = CueEmbedReport {
+                ms: elapsed_ms(embed_started),
+                hedge: embed.outcome,
+            };
+            (query_vector, report)
         } else {
-            (None, 0.0)
+            (None, CueEmbedReport::default())
         };
         Ok(Self {
             request: req,
             claim,
             query_vector,
-            embed_ms,
+            cue_embed,
         })
     }
 
@@ -696,7 +716,7 @@ impl ResidentRecall {
         let trace = resident_recall_trace(
             metrics.as_ref().map(ResidentTraceStages::from),
             identity.space(),
-            self.embed_ms,
+            self.cue_embed,
             &ids,
             &answer,
         );
@@ -967,7 +987,7 @@ fn resident_trace_retriever(
 fn resident_recall_trace(
     stages: Option<ResidentTraceStages<'_>>,
     space: brain_core::SpaceId,
-    embed_ms: f64,
+    cue_embed: CueEmbedReport,
     ids: &[RankedItemId],
     answer: &brain_planner::resolution::Answer,
 ) -> Option<Box<RecallTrace>> {
@@ -1053,7 +1073,7 @@ fn resident_recall_trace(
             before_order: Vec::new(),
             after_order: Vec::new(),
         }),
-        total_latency_ms: stages.elapsed.as_secs_f64() * 1000.0 + embed_ms,
+        total_latency_ms: stages.elapsed.as_secs_f64() * 1000.0 + cue_embed.ms,
         fusion,
         assembly: RecallTraceAssembly {
             graph_only_demoted: memory_ids_wire(stages.graph_only),
@@ -1067,8 +1087,10 @@ fn resident_recall_trace(
         },
         embed: RecallTraceEmbed {
             cue_latency_ms: 0.0,
-            query_latency_ms: embed_ms,
+            query_latency_ms: cue_embed.ms,
             query_reused_cue: false,
+            query_hedge_fired: cue_embed.hedge.fired(),
+            query_hedge_won: cue_embed.hedge.hedge_won(),
         },
     }))
 }
@@ -1079,7 +1101,7 @@ fn elapsed_ms(started: Option<Instant>) -> f64 {
     started.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0)
 }
 
-/// Embed the recall query, recording a provider refusal.
+/// The recall query's vector, recording a provider refusal.
 ///
 /// A cue the embedder refuses leaves the vector lanes with no probe, so the
 /// recall is answered by the term lanes alone — a narrower candidate set than
@@ -1088,11 +1110,10 @@ fn elapsed_ms(started: Option<Instant>) -> f64 {
 /// because nothing in the response separates an answer assembled without the
 /// vector lanes from one whose vector lanes ran and matched nothing: the
 /// shape, the memories and `evidence_complete` read the same either way.
-async fn embed_query_or_report(
-    embedder: &std::sync::Arc<dyn brain_embed::Dispatcher>,
-    text: &str,
+fn query_vector_or_report(
+    embedded: Result<[f32; brain_embed::VECTOR_DIM], brain_embed::EmbedError>,
 ) -> Option<[f32; brain_embed::VECTOR_DIM]> {
-    match crate::embedding::embed_query_reactor_safe(embedder, text).await {
+    match embedded {
         Ok(vector) => Some(vector),
         Err(e) => {
             tracing::warn!(
@@ -2122,7 +2143,14 @@ pub mod tests {
             operators: String::new(),
             elapsed: Duration::from_millis(4),
         };
-        let trace = resident_recall_trace(Some(stages), space, 0.0, &ids, &answer).unwrap();
+        let trace = resident_recall_trace(
+            Some(stages),
+            space,
+            CueEmbedReport::default(),
+            &ids,
+            &answer,
+        )
+        .unwrap();
         let [_, _, graph] = trace.retrievers.as_slice() else {
             panic!("expected lexical, semantic and graph retrievers");
         };
@@ -2148,7 +2176,14 @@ pub mod tests {
             operators: String::new(),
             elapsed: Duration::ZERO,
         };
-        let trace = resident_recall_trace(Some(untraced_graph), space, 0.0, &ids, &answer).unwrap();
+        let trace = resident_recall_trace(
+            Some(untraced_graph),
+            space,
+            CueEmbedReport::default(),
+            &ids,
+            &answer,
+        )
+        .unwrap();
         assert_eq!(trace.retrievers.len(), 2);
         assert!(trace.assembly.graph_only_demoted.is_empty());
     }
@@ -2239,7 +2274,11 @@ pub mod tests {
 
         use brain_protocol::ResponseBody;
 
-        let untraced = resident_recall_trace(None, space, 2.0, ids, &answer);
+        let cue_embed = CueEmbedReport {
+            ms: 2.0,
+            hedge: crate::HedgeOutcome::HedgeWon,
+        };
+        let untraced = resident_recall_trace(None, space, cue_embed, ids, &answer);
         assert!(untraced.is_none());
         let payload =
             ResponseBody::Recall(recall_frame(Vec::new(), &answer, None, untraced)).encode();
@@ -2250,7 +2289,7 @@ pub mod tests {
             .iter()
             .all(|(key, _)| key.as_text() != Some("trace")));
 
-        let trace = resident_recall_trace(Some(stages), space, 2.0, ids, &answer);
+        let trace = resident_recall_trace(Some(stages), space, cue_embed, ids, &answer);
         let payload = ResponseBody::Recall(recall_frame(Vec::new(), &answer, None, trace)).encode();
         let ResponseBody::Recall(decoded) =
             ResponseBody::decode(brain_protocol::Opcode::RecallResp, &payload).unwrap()
@@ -2334,6 +2373,8 @@ pub mod tests {
         }
         assert_eq!(trace.embed.cue_latency_ms, 0.0);
         assert_eq!(trace.embed.query_latency_ms, 2.0);
+        assert!(trace.embed.query_hedge_fired);
+        assert!(trace.embed.query_hedge_won);
         assert_eq!(trace.total_latency_ms, 12.0);
     }
 
@@ -2684,7 +2725,7 @@ pub mod tests {
             request,
             claim,
             query_vector: Some(([1; 16], [0.5; brain_embed::VECTOR_DIM])),
-            embed_ms: 0.0,
+            cue_embed: CueEmbedReport::default(),
         };
         let deadline = QueryDeadline::new(
             Instant::now() + Duration::from_secs(30),
@@ -2748,7 +2789,7 @@ pub mod tests {
             request,
             claim,
             query_vector: None,
-            embed_ms: 0.0,
+            cue_embed: CueEmbedReport::default(),
         }
     }
 

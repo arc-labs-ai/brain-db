@@ -1642,6 +1642,25 @@ fn emit_query_metrics(out: &mut String, shards: &[ShardHandle]) {
 
     emit_header(
         out,
+        "brain_query_embed_hedge_total",
+        "Recall query-cue embeds by what their hedge did (not_sent / primary_won / hedge_won / \
+         both_failed).",
+        "counter",
+    );
+    for shard in shards {
+        let snap = shard.query_metrics().snapshot();
+        for (idx, outcome) in brain_ops::HEDGE_OUTCOME_LABELS.iter().enumerate() {
+            let labels = format!("{{shard=\"{}\",outcome=\"{outcome}\"}}", shard.shard_id());
+            let _ = writeln!(
+                out,
+                "brain_query_embed_hedge_total{labels} {}",
+                snap.embed_hedge_total[idx]
+            );
+        }
+    }
+
+    emit_header(
+        out,
         "brain_query_latency_ms",
         "End-to-end recall latency histogram (milliseconds).",
         "histogram",
