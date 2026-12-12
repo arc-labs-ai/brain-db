@@ -38,6 +38,9 @@ flume.workspace = true
 tokio = { version = "1", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
+arc-swap.workspace = true
+brain-crypto = { path = "../brain-crypto" }
+brain-server = { path = "../brain-server" }
 brain-embed = { path = "../brain-embed" }
 brain-index = { path = "../brain-index" }
 brain-metadata = { path = "../brain-metadata" }
@@ -48,6 +51,6 @@ redb.workspace = true
 smallvec.workspace = true
 tempfile.workspace = true
 uuid.workspace = true
-tokio = { version = "1", features = ["sync", "time", "rt", "rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["sync", "time", "rt", "rt-multi-thread", "macros", "io-util", "net"] }
 flume.workspace = true
 serde_json.workspace = true

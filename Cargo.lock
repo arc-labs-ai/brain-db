@@ -725,8 +725,10 @@ dependencies = [
 name = "brain-workers"
 version = "0.4.3"
 dependencies = [
+ "arc-swap",
  "blake3",
  "brain-core",
+ "brain-crypto",
  "brain-embed",
  "brain-extractors",
  "brain-index",
@@ -735,6 +737,7 @@ dependencies = [
  "brain-ops",
  "brain-planner",
  "brain-protocol",
+ "brain-server",
  "brain-storage",
  "flume",
  "futures-lite",

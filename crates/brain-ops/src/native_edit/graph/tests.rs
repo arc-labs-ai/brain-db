@@ -356,13 +356,15 @@ fn native_edit_graph_refuses_malformed_requests_as_invalid() {
         unreachable!()
     };
     with_properties.new_relation.properties_blob = vec![1];
-    invalid(
-        (
+    assert!(matches!(
+        prepare((
             with_properties_key,
             RequestBody::RelationSupersede(with_properties),
-        ),
-        "properties",
-    );
+        )),
+        Err(OpError::ExactSpaceUnsupported(refusal))
+            if refusal.operation() == "RELATION_SUPERSEDE"
+                && refusal.reason() == crate::ExactSpaceRefusalReason::RelationProperties
+    ));
 }
 
 /// An update records every alias, a rename keeps the old spelling, and both

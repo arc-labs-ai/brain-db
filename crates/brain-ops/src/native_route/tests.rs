@@ -289,6 +289,7 @@ fn forms(body: RequestBody) -> Vec<(String, RequestBody)> {
 /// Every request of the wire conformance corpus, decoded, and one of each
 /// request kind the corpus holds none of.
 fn corpus_requests() -> Vec<RequestBody> {
+    use brain_protocol::envelope::{carries_envelope, RequestEnvelope};
     use brain_protocol::ops::receipt_lookup::{ReceiptLookupBy, ReceiptLookupRequest};
     #[derive(serde::Deserialize)]
     struct Case {
@@ -307,8 +308,15 @@ fn corpus_requests() -> Vec<RequestBody> {
             let code = u16::from_str_radix(case.opcode.trim_start_matches("0x"), 16).unwrap();
             let opcode = Opcode::from_u16(code).unwrap();
             let bytes = std::fs::read(corpus.join(format!("{}.bin", case.name))).unwrap();
-            RequestBody::decode(opcode, &bytes)
-                .unwrap_or_else(|error| panic!("{}: {error:?}", case.name))
+            let decode = || {
+                let body = if carries_envelope(opcode) {
+                    RequestEnvelope::decode_prefix(&bytes)?.1
+                } else {
+                    &bytes
+                };
+                RequestBody::decode(opcode, body)
+            };
+            decode().unwrap_or_else(|error| panic!("{}: {error:?}", case.name))
         })
         .chain([RequestBody::MemoryFeedback(
             MemoryFeedbackRequest::new(

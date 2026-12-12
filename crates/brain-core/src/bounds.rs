@@ -1214,9 +1214,6 @@ pub const MIN_WARM_VECTOR_ROWS: usize = 512;
 /// entities.
 const WARM_VECTOR_INDEXES_PER_SLOT: u64 = 2;
 
-/// Bytes of metadata and indexing overhead per resident statement vector.
-pub const STATEMENT_VECTOR_ROW_OVERHEAD_BYTES: u64 = 44;
-
 /// Divisor that determines the statement vector budget from the slot cache.
 pub const STATEMENT_VECTOR_SLOT_DIVISOR: u64 = 2;
 
@@ -1542,10 +1539,24 @@ fn warm_vector_rows(slot_cache_bytes: u64) -> NonZeroUsize {
     NonZeroUsize::new(rows).unwrap_or(NonZeroUsize::MIN)
 }
 
-/// Heap bytes charged to one quantized statement vector row at the given width.
-#[must_use]
-pub fn statement_vector_row_bytes(width: u16) -> u64 {
-    u64::from(width) + STATEMENT_VECTOR_ROW_OVERHEAD_BYTES
+/// Control bytes reserved after the last bucket of a statement vector index.
+pub const STATEMENT_VECTOR_INDEX_PADDING: usize = 16;
+
+/// Heap bytes for the statement vector index's buckets and control bytes.
+pub fn statement_vector_index_bytes(buckets: usize) -> usize {
+    if buckets == 0 {
+        return 0;
+    }
+    buckets * (std::mem::size_of::<(crate::StatementId, u32)>() + 1)
+        + STATEMENT_VECTOR_INDEX_PADDING
+}
+
+fn statement_vector_allocation(rows: usize, width: u16) -> u64 {
+    let buckets = (rows * 8).div_ceil(7).next_power_of_two();
+    let row_bytes = u64::from(width)
+        + std::mem::size_of::<f32>() as u64
+        + std::mem::size_of::<crate::StatementId>() as u64;
+    rows as u64 * row_bytes + statement_vector_index_bytes(buckets) as u64
 }
 
 /// Bytes budgeted for resident statement vectors in one slot.
@@ -1557,11 +1568,17 @@ pub fn statement_vector_bytes(slot_cache_bytes: u64) -> u64 {
 /// Statement vector row limit for the budget and quantized width.
 #[must_use]
 pub fn statement_vector_rows(bytes: u64, width: u16) -> NonZeroUsize {
-    let rows = bytes / statement_vector_row_bytes(width);
-    let rows = usize::try_from(rows)
-        .unwrap_or(usize::MAX)
-        .clamp(MIN_STATEMENT_VECTOR_ROWS, MAX_STATEMENT_VECTOR_ROWS);
-    NonZeroUsize::new(rows).unwrap_or(NonZeroUsize::MIN)
+    let mut low = MIN_STATEMENT_VECTOR_ROWS;
+    let mut high = MAX_STATEMENT_VECTOR_ROWS;
+    while low < high {
+        let rows = low + (high - low).div_ceil(2);
+        if statement_vector_allocation(rows, width) <= bytes {
+            low = rows;
+        } else {
+            high = rows - 1;
+        }
+    }
+    NonZeroUsize::new(low).unwrap_or(NonZeroUsize::MIN)
 }
 
 impl Default for SlotStoreBounds {
@@ -1737,13 +1754,22 @@ mod tests {
 
     #[test]
     fn statement_vector_rows_clamp_to_bounds() {
-        for (width, row_bytes) in [(64, 108), (256, 300), (1024, 1068)] {
-            assert_eq!(statement_vector_row_bytes(width), row_bytes);
+        for width in [64, 256, 1024] {
             let bytes = statement_vector_bytes(8 * MIB);
             assert_eq!(bytes, 4 * MIB);
+            let rows = statement_vector_rows(bytes, width).get();
+            assert!(statement_vector_allocation(rows, width) <= bytes);
+            assert!(statement_vector_allocation(rows + 1, width) > bytes);
+
+            let before_jump = 1024 * 7 / 8;
+            let jump_budget = statement_vector_allocation(before_jump + 1, width);
             assert_eq!(
-                statement_vector_rows(bytes, width).get() as u64,
-                bytes / row_bytes
+                statement_vector_rows(jump_budget - 1, width).get(),
+                before_jump
+            );
+            assert_eq!(
+                statement_vector_rows(jump_budget, width).get(),
+                before_jump + 1
             );
             assert_eq!(
                 statement_vector_rows(0, width).get(),
@@ -1755,10 +1781,6 @@ mod tests {
             );
         }
         assert_eq!(statement_vector_bytes(u64::MAX), u64::MAX / 2);
-        assert_eq!(
-            statement_vector_row_bytes(u16::MAX),
-            u64::from(u16::MAX) + 44
-        );
     }
 
     #[test]

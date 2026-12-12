@@ -536,7 +536,7 @@ mod tests {
         );
         assert_eq!(list(&db, Some(SpaceWork::Consolidation)), vec![s]);
         let encoded = hint.encode();
-        assert_eq!(encoded.len(), 1 + 8 * 4 + 8);
+        assert_eq!(encoded.len(), 1 + 8 * 5 + 8);
         assert_eq!(encoded[0], (1 << 2) | (1 << 3));
         assert_eq!(&encoded[1 + 8 * 3..1 + 8 * 4], &6u64.to_be_bytes());
         assert_eq!(SpaceWorkHint::decode(s, encoded).unwrap(), hint);

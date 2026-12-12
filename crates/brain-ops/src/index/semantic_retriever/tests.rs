@@ -25,7 +25,7 @@ use brain_metadata::tables::memory::{
 };
 use brain_metadata::tables::space::{space_key, SpaceMetadata, SPACES_TABLE};
 use brain_metadata::MetadataDb;
-use brain_planner::executor::context::NamespaceStores;
+use brain_planner::executor::context::{NamespaceStorePartition, NamespaceStores};
 use tempfile::TempDir;
 
 use super::BrainSemanticRetriever;
@@ -102,9 +102,17 @@ fn fresh_metadata() -> (TempDir, NamespaceStores, Arc<MetadataDb>) {
         ));
     // Every per-memory payload is sealed, including the embedding this file
     // plants, so the resolver has to hand each namespace store a key source.
-    let stores = NamespaceStores::new(Arc::new(shard), dir.path().to_path_buf()).with_key_sources(
-        Arc::new(brain_planner::executor::context::FixtureKeySources),
-    );
+    let bounds = brain_core::bounds::MachineBounds {
+        open_namespace_stores_per_shard: 3,
+        ..Default::default()
+    };
+    let partition =
+        NamespaceStorePartition::new(brain_core::MemoryBudget::from_sensed(None), &bounds);
+    let stores = NamespaceStores::new(Arc::new(shard), dir.path().to_path_buf())
+        .with_admission(partition)
+        .with_key_sources(Arc::new(
+            brain_planner::executor::context::FixtureKeySources,
+        ));
     let tenant = stores
         .get(brain_core::NamespaceId::SYSTEM)
         .expect("open the system namespace store");
@@ -120,21 +128,9 @@ fn store_for(stores: &NamespaceStores, namespace: u32) -> Arc<MetadataDb> {
         .expect("open namespace store")
 }
 
-/// Intern `name` in the shard registry and return the id allocated to it.
-///
-/// Key material is addressed by the namespace NAME, so a namespace with no
-/// registry row opens keyless and no sealed payload in it opens. Call it before
-/// `store_for`: the resolver caches each database it opens, and a store opened
-/// keyless stays keyless.
-///
-/// One name is one namespace. Two tenants need two names.
-fn intern_namespace(stores: &NamespaceStores, name: &str) -> u32 {
-    let wtxn = stores.shared().write_txn().expect("registry txn");
-    let id = brain_metadata::namespace::namespace_intern_or_get(&wtxn, name, 1)
-        .expect("intern namespace")
-        .raw();
-    wtxn.commit().expect("registry commit");
-    id
+/// Admit the namespace in the registry and durable catalog before opening its store.
+fn admit_namespace(stores: &NamespaceStores, name: &str) -> u32 {
+    stores.admit_namespace(name).expect("admit namespace").raw()
 }
 
 /// Empty `SpaceVectorSource`: the single-space lanes resolve vectors from the
@@ -3713,7 +3709,7 @@ fn vector_for_resolves_the_store_from_the_ids_own_namespace() {
     // file. A different vector is planted for the SAME id in the shard store;
     // reading that one would be a cross-store answer with no error.
     let (_dir, stores, _system) = fresh_metadata();
-    let namespace = intern_namespace(&stores, "vector-owner");
+    let namespace = admit_namespace(&stores, "vector-owner");
     let id = MemoryId::pack(namespace, 1, 0);
     let owner = store_for(&stores, namespace);
     {
@@ -3758,8 +3754,8 @@ fn the_warm_pass_folds_each_graphs_own_namespaces_rows() {
     // other's.
     let (_dir, stores, _system) = fresh_metadata();
     let space = SpaceId::new();
-    let left = intern_namespace(&stores, "left-tenant");
-    let right = intern_namespace(&stores, "right-tenant");
+    let left = admit_namespace(&stores, "left-tenant");
+    let right = admit_namespace(&stores, "right-tenant");
     assert_ne!(
         left, right,
         "two tenants, or one namespace folds both graphs into one and the wall proves nothing",

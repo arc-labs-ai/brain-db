@@ -126,6 +126,7 @@ pub struct SpaceOperations {
     hints: SpaceWorkHints,
     statement_vectors: Option<Arc<StatementVectorShard>>,
     derivation_backlog: SpaceDerivationBacklog,
+    recall_accesses: usage::RecallAccesses,
     #[cfg(feature = "wal-crash-test-hooks")]
     wal_sync_marker: Option<PathBuf>,
 }
@@ -283,6 +284,7 @@ impl SpaceOperations {
             hints: SpaceWorkHints::new(),
             statement_vectors: None,
             derivation_backlog: SpaceDerivationBacklog::default(),
+            recall_accesses: usage::RecallAccesses::default(),
             #[cfg(feature = "wal-crash-test-hooks")]
             wal_sync_marker: None,
         })

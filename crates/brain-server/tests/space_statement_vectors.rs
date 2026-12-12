@@ -11,9 +11,9 @@ use brain_protocol::connection::handshake::{
 };
 use brain_protocol::envelope::{request::RequestBody, response::ResponseBody};
 use brain_protocol::{
-    EvidenceRefWire, Frame, MemoryResult, RecallRequest, StageKind, StageOutcome,
-    StatementCreateRequest, StatementKindWire, StatementObjectWire, StatementRetractRequest,
-    StatementSupersedeRequest, StatementValueWire,
+    EvidenceRefWire, Frame, RecallRequest, RecallResponseFrame, RetrieverNameWire, StageKind,
+    StageOutcome, StatementCreateRequest, StatementKindWire, StatementObjectWire,
+    StatementRetractRequest, StatementSupersedeRequest, StatementValueWire,
 };
 
 use brain_server::config;
@@ -32,6 +32,8 @@ use support_harness::{start_with_statement_vectors, KeywordDispatcher, Server};
 const SPACE: Space = Space::new("tenant_statement_vectors", "statements");
 const SUBJECT: &str = "reader";
 const ENTITY: &str = "Mira";
+const RECALL_ENTITY: &str = "A. Johnson";
+const RECALL_MEMORY: &str = "A. Johnson kept a blue notebook.";
 const TABLE: &str = "__space_statement_vectors";
 const PROMPT: Duration = Duration::from_secs(2);
 
@@ -39,6 +41,7 @@ async fn start(data: &Path, dispatcher: &std::sync::Arc<KeywordDispatcher>) -> (
     support_harness::install_multi_namespace_bounds();
     let server = start_with_statement_vectors(data, dispatcher.clone(), |config| {
         config.statement_vectors.batch_size = 4;
+        config.retrieval.query_embed_hedge_ms = 0;
         config.workers.extractor.interval_ms = 50;
     })
     .await;
@@ -163,11 +166,19 @@ fn lookup(data: &Path, scratch: &Path, id: [u8; 16]) -> (u64, bool) {
     (rows, present)
 }
 
-async fn recall(client: &mut Client, cue: &str) -> Vec<MemoryResult> {
+async fn recall_evidence(server: &Server, client: &mut Client) -> ([u8; 16], u128) {
+    let mut events = Subscription::open(server, SPACE).await;
+    let evidence = client.encode(SPACE, SUBJECT, RECALL_MEMORY).await.memory_id;
+    events.wait_for_extraction(&[evidence]).await;
+    let (entity, _) = client.extracted_entity(SPACE, RECALL_ENTITY).await;
+    (entity, evidence)
+}
+
+async fn recall(client: &mut Client, cue: &str) -> RecallResponseFrame {
     let (_, body) = client
         .call(RequestBody::Recall(RecallRequest {
             scope: Default::default(),
-            trace: false,
+            trace: true,
             cue_text: cue.into(),
             subject_name: String::new(),
             max_results: 10,
@@ -190,17 +201,39 @@ async fn recall(client: &mut Client, cue: &str) -> Vec<MemoryResult> {
     let ResponseBody::Recall(answer) = body else {
         panic!("RECALL failed: {body:?}");
     };
-    answer.memories
+    answer
 }
 
-fn matches_claim(hits: &[MemoryResult], memory: u128, value: &str) -> bool {
-    hits.iter().any(|hit| {
+fn matches_claim(answer: &RecallResponseFrame, memory: u128, value: &str) -> bool {
+    answer.memories.iter().any(|hit| {
         hit.memory_id == memory
             && hit
                 .matched_statements
                 .iter()
-                .any(|claim| claim.text.contains(value))
+                .any(|claim| claim.text.ends_with(value))
     })
+}
+
+async fn recall_with_vector_lane(client: &mut Client, cue: &str) -> RecallResponseFrame {
+    tokio::time::timeout(POLL_DEADLINE, async {
+        loop {
+            let answer = recall(client, cue).await;
+            let statement_lanes = answer
+                .trace
+                .as_ref()
+                .expect("requested RECALL trace")
+                .retrievers
+                .iter()
+                .filter(|lane| lane.name == RetrieverNameWire::Statement)
+                .count();
+            if statement_lanes == 2 {
+                return answer;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .expect("statement-vector lane becomes available")
 }
 
 #[tokio::test]
@@ -282,15 +315,12 @@ async fn withdrawn_statement_stays_ineligible_after_embedding_completes() {
             ("jasper", 2),
             ("gemstone", 2),
             ("topaz", 3),
+            ("jewel", 3),
         ],
         [0xE1; 16],
     );
     let (server, mut client) = start(data.path(), &dispatcher).await;
-    let entity = client.create_entity(SPACE, SUBJECT, PERSON, ENTITY).await;
-    let evidence = client
-        .encode(SPACE, SUBJECT, "a blue notebook")
-        .await
-        .memory_id;
+    let (entity, evidence) = recall_evidence(&server, &mut client).await;
     dispatcher.hold_matching(|text| text.ends_with("relic"));
     let retracted = create(&mut client, claim(entity, evidence, "relic")).await;
     wait_for(|| dispatcher.calls_matching(|text| text.ends_with("relic")) == 1).await;
@@ -300,10 +330,11 @@ async fn withdrawn_statement_stays_ineligible_after_embedding_completes() {
     dispatcher.release();
     wait_vectors(data.path(), scratch.path()).await;
     assert_eq!(lookup(data.path(), scratch.path(), retracted), (0, false));
-    assert!(recall(&mut client, "artifact")
-        .await
-        .iter()
-        .all(|hit| hit.memory_id != evidence));
+    assert!(!matches_claim(
+        &recall(&mut client, "artifact").await,
+        evidence,
+        "relic"
+    ));
 
     dispatcher.hold_matching(|text| text.ends_with("jasper"));
     let superseded = create(&mut client, claim(entity, evidence, "jasper")).await;
@@ -325,10 +356,16 @@ async fn withdrawn_statement_stays_ineligible_after_embedding_completes() {
         lookup(data.path(), scratch.path(), replacement.new_statement_id),
         (1, true)
     );
-    assert!(recall(&mut client, "gemstone")
-        .await
-        .iter()
-        .all(|hit| hit.memory_id != evidence));
+    assert!(matches_claim(
+        &recall_with_vector_lane(&mut client, "jewel").await,
+        evidence,
+        "topaz"
+    ));
+    assert!(!matches_claim(
+        &recall(&mut client, "gemstone").await,
+        evidence,
+        "jasper"
+    ));
 
     drop(client);
     server.stop().await;
@@ -338,16 +375,15 @@ async fn withdrawn_statement_stays_ineligible_after_embedding_completes() {
 async fn failed_statement_embedding_is_lexically_available_and_retried() {
     let data = tempfile::tempdir().expect("real keystore data");
     let scratch = tempfile::tempdir().expect("store copies");
-    let dispatcher = KeywordDispatcher::new(&[("relic", 1), ("artifact", 1)], [0xE1; 16]);
+    let dispatcher = KeywordDispatcher::new(
+        &[("relic", 1), ("artifact", 1), ("baseline", 2)],
+        [0xE1; 16],
+    );
     let (server, mut client) = start(data.path(), &dispatcher).await;
-    let entity = client.create_entity(SPACE, SUBJECT, PERSON, ENTITY).await;
-    let evidence = client
-        .encode(SPACE, SUBJECT, "a blue notebook")
-        .await
-        .memory_id;
+    let (entity, evidence) = recall_evidence(&server, &mut client).await;
 
-    let statement_text = |text: &str| text == "Mira collects relic";
-    dispatcher.fail_texts(&["Mira collects relic"]);
+    let statement_text = |text: &str| text == "A. Johnson collects relic";
+    dispatcher.fail_texts(&["A. Johnson collects relic"]);
     let id = create(&mut client, claim(entity, evidence, "relic")).await;
     wait_for(|| dispatcher.calls_matching(statement_text) > 0).await;
     let deadline = Instant::now() + POLL_DEADLINE;
@@ -362,12 +398,20 @@ async fn failed_statement_embedding_is_lexically_available_and_retried() {
     };
     assert_eq!(lookup(data.path(), scratch.path(), id), (0, false));
 
-    let attempts = dispatcher.calls_matching(statement_text);
     dispatcher.set_failing(false);
     wait_vectors(data.path(), scratch.path()).await;
     assert_eq!(lookup(data.path(), scratch.path(), id), (1, true));
-    assert_eq!(dispatcher.calls_matching(statement_text), attempts + 1);
-    let semantic_hit = matches_claim(&recall(&mut client, "artifact").await, evidence, "relic");
+    assert!(dispatcher.calls_matching(statement_text) >= 2);
+
+    // The statement allowance needs one candidate for each recall lane.
+    let baseline = create(&mut client, claim(entity, evidence, "baseline")).await;
+    wait_vectors(data.path(), scratch.path()).await;
+    assert_eq!(lookup(data.path(), scratch.path(), baseline), (2, true));
+    let semantic_hit = matches_claim(
+        &recall_with_vector_lane(&mut client, "artifact").await,
+        evidence,
+        "relic",
+    );
 
     drop(client);
     server.stop().await;

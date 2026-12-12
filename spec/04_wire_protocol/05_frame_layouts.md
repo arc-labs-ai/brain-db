@@ -2,8 +2,9 @@
 
 The payload layout for every request and response frame. Frame headers are documented in [`02_wire_format.md`](02_wire_format.md); payload encoding (CBOR + little-endian f32) is in the same file. This file focuses on the structured fields per opcode.
 
-The layouts below describe bodies. Operation requests and first responses
-prefix their bodies with the [metadata envelope](02_wire_format.md#9-operation-metadata).
+The layouts below describe bodies. Operation requests and each ordinary
+operation response frame prefix their bodies with the
+[metadata envelope](02_wire_format.md#9-operation-metadata).
 
 ## Request Frames
 
@@ -1092,7 +1093,9 @@ struct ForgetResponse {
 
 ### 43. SUBSCRIBE_EVENT (0xB0)
 
-A push event matching the subscription. May arrive at any time after `SUBSCRIBE_REQ`.
+The opening frame of a successful subscription carries only the response
+envelope. Subsequent frames carry a push event matching the subscription,
+encoded as the body below.
 
 ```rust
 struct SubscriptionEvent {

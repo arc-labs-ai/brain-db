@@ -18,6 +18,7 @@ use brain_metadata::{
 };
 use brain_metadata::{GenerationRootKeys, SpaceClaim as GenerationClaim};
 use brain_ops::handlers::statement::validate_statement_create_request;
+use brain_ops::index::text_indexer::{statement::space_statement_document, LexicalChange};
 use brain_ops::writer::WalSinkError;
 use brain_ops::{ExactSpaceRefusal, OpError, RequestCaller};
 use brain_planner::executor::ResidentSpaceRead;
@@ -650,7 +651,7 @@ impl PendingClaim {
             Ok(receipt) => (
                 Effect::Applied {
                     lsn: receipt.lsn(),
-                    lexical: Vec::new(),
+                    lexical: statement_lexical_effect(ctx, receipt.stored_statement_id()),
                 },
                 Ok(response),
             ),
@@ -658,6 +659,25 @@ impl PendingClaim {
                 tracing::error!(wal_lsn = lsn.raw(), error = %error, "synced space claim needs replay reconciliation");
                 apply_failed(request_id, lsn)
             }
+        }
+    }
+}
+
+/// Deliver a committed statement to the lexical writer under its stored id.
+pub fn statement_lexical_effect(ctx: &LaneCtx<'_>, id: StatementId) -> Vec<LexicalChange> {
+    let document = ctx.records().with_scoped_snapshot(
+        |error| error.to_string(),
+        |txn, scope| space_statement_document(txn, scope, ctx.keys(), id),
+    );
+    match document {
+        Ok(Some(document)) => vec![LexicalChange::StatementIndexed {
+            namespace: ctx.namespace(),
+            document,
+        }],
+        Ok(None) => Vec::new(),
+        Err(error) => {
+            tracing::warn!(statement_id = %uuid::Uuid::from_bytes(id.to_bytes()), %error, "committed statement document could not be rendered");
+            Vec::new()
         }
     }
 }

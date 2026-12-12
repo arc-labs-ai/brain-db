@@ -216,7 +216,7 @@ opcode           0x00A1 (RECALL_RESP)
 flags            0x80  (EOS)
 header_crc32c    <computed>
 stream_id        7
-payload_len      0  (or final batch of results)
+payload_len      <size of response envelope and final response body>
 reserved         0
 payload_crc32c   <computed>
 reserved         0..0
@@ -242,12 +242,16 @@ Within payloads, encodings (CBOR maps and little-endian f32 vectors) have their 
 ### 9. Operation metadata
 
 An operation request carries a request envelope, including an empty map
-when no metadata is supplied. The first response carries the response
-envelope even when that response is an operation error. Later frames of
-the same response stream carry only their per-frame bodies. This includes
-the change events after the first SUBSCRIBE response. An ERROR on stream
-0, CLIENT_PONG and CANCEL_STREAM_ACK are connection or stream-control
-frames without operation envelopes.
+when no metadata is supplied. Each ordinary operation response frame
+starts with a response envelope containing a receipt, including
+intermediate frames, the final EOS frame, and operation errors.
+
+A successful SUBSCRIBE opens with a SUBSCRIBE_EVENT frame containing
+only the response envelope, with EOS clear. Subsequent change-event
+frames carry only their event bodies.
+
+An ERROR on stream 0, CLIENT_PONG and CANCEL_STREAM_ACK are connection
+or stream-control frames without operation envelopes.
 
 **CBOR rules.** Every struct below is a CBOR map with text-string keys equal to the field names, emitted in the
 order listed, definite lengths, preferred (minimal-length) integer encoding. Decoders accept any key order and refuse

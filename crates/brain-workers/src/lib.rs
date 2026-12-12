@@ -59,7 +59,7 @@ pub use workers::{
 pub use workers::ambiguity_resolver::{AmbiguityResolverConfig, AmbiguityResolverWorker};
 
 pub use workers::access_boost::{
-    boosted_salience, AccessBoostWorker, DEFAULT_BOOST_FACTOR, MAX_SALIENCE,
+    boosted_salience, AccessBoostWorker, SpaceAccessSource, DEFAULT_BOOST_FACTOR, MAX_SALIENCE,
 };
 pub use workers::auto_edge::{
     AutoEdgeKnobs, AutoEdgeWorker, DEFAULT_AUTO_EDGE_SIMILARITY_THRESHOLD, DEFAULT_EF_SEARCH,

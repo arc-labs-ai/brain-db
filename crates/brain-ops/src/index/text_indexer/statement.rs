@@ -656,6 +656,55 @@ pub fn statement_document(
     Ok(statement.and_then(|statement| upsert_op_from_statement(namespace, &statement, metadata)))
 }
 
+/// Render the document from the generation that owns the committed statement.
+pub fn space_statement_document(
+    rtxn: &redb::ReadTransaction,
+    scope: brain_metadata::tables::scope::RowScope,
+    keys: &dyn brain_metadata::EntityKeys,
+    id: StatementId,
+) -> Result<Option<brain_metadata::SpaceStatementDocument>, String> {
+    use brain_metadata::tables::statement::{statement_from_metadata, OpenStatementRows};
+
+    let table = rtxn
+        .open_statement_rows()
+        .map_err(|error| error.to_string())?;
+    let Some(row) = table
+        .get(&id.to_bytes())
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    let row = row.value();
+    if !scope.owns(row.namespace_id, row.space_id_bytes) {
+        return Ok(None);
+    }
+    let statement = statement_from_metadata(&row).ok_or("statement row could not be decoded")?;
+    let SubjectRef::Entity(subject) = statement.subject else {
+        return Ok(None);
+    };
+    let Some(subject_name) = brain_metadata::entity::ops::entity_get(rtxn, keys, subject)
+        .map_err(|error| error.to_string())?
+        .and_then(|entity| entity.canonical_name)
+    else {
+        return Ok(None);
+    };
+    let predicate = brain_metadata::schema::predicate::predicate_get(rtxn, statement.predicate)
+        .map_err(|error| error.to_string())?
+        .ok_or("statement predicate is missing")?;
+    Ok(Some(brain_metadata::SpaceStatementDocument {
+        space: SpaceId::from(row.space_id_bytes),
+        id,
+        subject_name,
+        predicate_id: u64::from(predicate.id.raw()),
+        predicate_name: predicate.name,
+        object_text: object_text_for_index(&statement.object, rtxn, keys),
+        kind: statement.kind,
+        confidence: statement.confidence,
+        extracted_at_unix_ms: statement.extracted_at_unix_nanos / 1_000_000,
+        session_id: row.session_id,
+    }))
+}
+
 /// Project a `StatementObject` to the text representation indexed
 /// in a space's statement-text index:
 ///

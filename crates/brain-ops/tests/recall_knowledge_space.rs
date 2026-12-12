@@ -119,7 +119,7 @@ fn an_ordinary_write_is_bound_to_its_application_space() {
             wait: WaitMode::Ack,
             allow_duplicates: true,
         };
-        let caller = fix.caller(writer, bits::FULL);
+        let caller = fix.caller(writer, bits::FULL).with_operation_key([1; 16]);
         let ctx = fix.context_for(writer);
         let identity = fix.read(writer).identity();
         let prepared = ValidatedNativeEncode::new(request.clone(), &caller, &ctx.planner_ctx)

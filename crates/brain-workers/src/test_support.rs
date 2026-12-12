@@ -25,11 +25,14 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use brain_core::{bounds::MachineBounds, MemoryBudget};
 use brain_embed::Dispatcher;
 use brain_index::{IndexParams, SharedHnsw};
 use brain_metadata::MetadataDb;
 use brain_ops::RealWriterHandle;
-use brain_planner::executor::context::{FixtureKeySources, NamespaceStores};
+use brain_planner::executor::context::{
+    FixtureKeySources, NamespaceStorePartition, NamespaceStores,
+};
 use brain_planner::{ExecutorContext, SharedMetadataDb, WriterHandle};
 
 /// The pieces a fixture needs before its writer exists, for a test that has to
@@ -48,6 +51,22 @@ pub struct ShardParts {
     pub hnsw_writer: brain_index::Writer,
     /// Shard-level state: the namespace name→id registry, worker checkpoints.
     pub shard: SharedMetadataDb,
+}
+
+impl ShardParts {
+    /// Size the resident store partition before opening or sharing any store.
+    #[must_use]
+    pub fn with_open_stores(mut self, capacity: usize) -> Self {
+        let bounds = MachineBounds {
+            open_namespace_stores_per_shard: capacity,
+            ..MachineBounds::default()
+        };
+        self.stores = self.stores.with_admission(NamespaceStorePartition::new(
+            MemoryBudget::from_sensed(None),
+            &bounds,
+        ));
+        self
+    }
 }
 
 /// Open a keyed shard root at `shard_root` and mint the HNSW pair.
@@ -205,12 +224,26 @@ pub fn shard_fixture_admitting(
 /// [`executor_over`] instead.
 #[must_use]
 pub fn shard_fixture(shard_root: &Path, embedder: Arc<dyn Dispatcher>) -> ShardFixture {
+    fixture_from_parts(shard_parts(shard_root), embedder)
+}
+
+/// Build a fixture with room for the caller store and other resident stores.
+#[must_use]
+pub fn shard_fixture_with_open_stores(
+    shard_root: &Path,
+    embedder: Arc<dyn Dispatcher>,
+    capacity: usize,
+) -> ShardFixture {
+    fixture_from_parts(shard_parts(shard_root).with_open_stores(capacity), embedder)
+}
+
+fn fixture_from_parts(parts: ShardParts, embedder: Arc<dyn Dispatcher>) -> ShardFixture {
     let ShardParts {
         stores,
         index,
         hnsw_writer,
         shard,
-    } = shard_parts(shard_root);
+    } = parts;
     let writer = Arc::new(RealWriterHandle::new(stores.clone(), hnsw_writer));
     let executor = executor_over(
         &stores,

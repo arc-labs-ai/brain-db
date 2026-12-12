@@ -717,7 +717,9 @@ mod tests {
     #[test]
     fn discovery_bounds_and_completes_a_stable_rotation() {
         let dir = tempfile::tempdir().unwrap();
-        let stores = crate::test_support::shard_parts(dir.path()).stores;
+        let stores = crate::test_support::shard_parts(dir.path())
+            .with_open_stores(7)
+            .stores;
         for namespace in 1..=5 {
             seed_discovery_namespace(&stores, namespace, &[1]);
         }
@@ -764,7 +766,9 @@ mod tests {
     #[test]
     fn discovery_resumes_across_namespace_addition_and_removal() {
         let dir = tempfile::tempdir().unwrap();
-        let stores = crate::test_support::shard_parts(dir.path()).stores;
+        let stores = crate::test_support::shard_parts(dir.path())
+            .with_open_stores(5)
+            .stores;
         for namespace in [2, 4, 6] {
             seed_discovery_namespace(&stores, namespace, &[1]);
         }

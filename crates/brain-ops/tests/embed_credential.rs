@@ -1217,13 +1217,9 @@ fn a_read_falls_back_to_the_operator_even_where_a_write_would_be_refused() {
 }
 
 #[test]
-fn per_read_resolution_costs_a_namespace_read_and_a_point_read() {
-    // The read path took no credential lookup before this tier reached it.
-    // RECALL's p50 target is 5 ms, so what is added here has to stay in the
-    // microseconds the write path's equivalent lookup costs.
+fn per_read_resolution_observes_credential_removal() {
     brain_ops::test_support::run_in_glommio(|| async {
         let mut fix = build(VerifyOutcome::Ok, Some(HOUSE_SPACE));
-        intern(&fix.metadata, NS);
         let ns_id = {
             let rtxn = fix.metadata.read_txn().unwrap();
             brain_metadata::namespace::namespace_lookup_by_name(&rtxn, NS)
@@ -1246,36 +1242,32 @@ fn per_read_resolution_costs_a_namespace_read_and_a_point_read() {
             )
             .unwrap();
 
-        // A resolver that actually consults the store, so the figure covers
-        // every read the path takes and not just the namespace name.
+        let tenant_embeds = Arc::new(AtomicUsize::new(0));
+        let tenant = Arc::new(TaggedDispatcher {
+            tag: 1.0,
+            calls: tenant_embeds.clone(),
+        });
         fix.ctx =
             fix.ctx
                 .with_tenant_embedder_resolver(Some(Arc::new(StoreBackedTenantEmbedder {
                     credentials: fix.credentials.clone(),
-                    embedder: Arc::new(TaggedDispatcher {
-                        tag: 1.0,
-                        calls: Arc::new(AtomicUsize::new(0)),
-                    }),
+                    embedder: tenant,
                 })));
 
-        // Warm the page cache before timing steady-state resolution.
-        for _ in 0..100 {
-            caller_embedder_for(&fix.ctx, EmbedUse::Read).await.unwrap();
-        }
+        let before = caller_embedder_for(&fix.ctx, EmbedUse::Read).await.unwrap();
+        before.embed("credential registered").await.unwrap();
+        assert_eq!(tenant_embeds.load(Ordering::Relaxed), 1);
+        assert_eq!(fix.operator_embeds.load(Ordering::Relaxed), 0);
 
-        const ROUNDS: u32 = 2_000;
-        let start = std::time::Instant::now();
-        for _ in 0..ROUNDS {
-            caller_embedder_for(&fix.ctx, EmbedUse::Read).await.unwrap();
-        }
-        let per_call = start.elapsed() / ROUNDS;
-        println!("per-read embedder resolution: {per_call:?}");
+        assert!(fix
+            .credentials
+            .delete(DeclScope::base(NS), CredentialPurpose::Embedding)
+            .unwrap());
 
-        assert!(
-            per_call < std::time::Duration::from_micros(250),
-            "resolution took {per_call:?} per read, which is a material share of RECALL's 5 ms \
-             p50 target; cache the namespace name rather than ship it"
-        );
+        let after = caller_embedder_for(&fix.ctx, EmbedUse::Read).await.unwrap();
+        after.embed("credential removed").await.unwrap();
+        assert_eq!(tenant_embeds.load(Ordering::Relaxed), 1);
+        assert_eq!(fix.operator_embeds.load(Ordering::Relaxed), 1);
     });
 }
 

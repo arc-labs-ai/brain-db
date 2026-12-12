@@ -164,15 +164,24 @@ impl<'a> EntityTagReindex<'a> {
             }
 
             let mentions = entity_mentions_inside_wtxn(wtxn, id)?;
+            let mut spellings = Vec::with_capacity(mentions.len());
             for mention in &mentions {
-                let stable_plain =
-                    under_new.open_mention(mention.subject(), &mention.aad(), mention.sealed())?;
+                let stable_plain = match under_new.open_mention(
+                    mention.subject(),
+                    &mention.aad(),
+                    mention.sealed(),
+                ) {
+                    Ok(plain) => plain,
+                    Err(MentionKeyError::NoSubjectKey) => continue,
+                    Err(error) => return Err(error.into()),
+                };
                 let stable_payload = MentionPayload::decode(&stable_plain)
                     .map_err(|_| EntityOpError::MentionIndexCorrupt)?;
                 if stable_payload.spelling().is_empty() {
                     return Err(EntityOpError::MentionIndexCorrupt);
                 }
                 verify_citation_payloads(wtxn, &under_new, mention)?;
+                spellings.push(stable_payload.spelling);
             }
             let views = entity_mention_views_inside_wtxn(wtxn, &under_new, id)?;
             let Some(name) = rendered_name_from(
@@ -211,12 +220,8 @@ impl<'a> EntityTagReindex<'a> {
             }
 
             if resolving {
-                for m in &mentions {
-                    let plain = under_new.open_mention(m.subject(), &m.aad(), m.sealed())?;
-                    let payload = MentionPayload::decode(&plain)
-                        .map_err(|_| EntityOpError::MentionIndexCorrupt)?;
-                    let alias =
-                        under_new.name_tag(entity_type, &normalize_name(&payload.spelling))?;
+                for spelling in spellings {
+                    let alias = under_new.name_tag(entity_type, &normalize_name(&spelling))?;
                     if alias != new_tag {
                         let mut t = wtxn.open_table(ENTITY_ALIAS_TAGS_TABLE)?;
                         t.insert(
@@ -231,11 +236,7 @@ impl<'a> EntityTagReindex<'a> {
                         )?;
                     }
                     super::subject_names::index_subject_name(
-                        wtxn,
-                        &under_new,
-                        self.scope,
-                        id,
-                        &payload.spelling,
+                        wtxn, &under_new, self.scope, id, &spelling,
                     )?;
                 }
             }

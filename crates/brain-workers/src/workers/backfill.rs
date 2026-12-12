@@ -575,9 +575,10 @@ mod tests {
 
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
-        let fx = crate::test_support::shard_fixture(
+        let fx = crate::test_support::shard_fixture_with_open_stores(
             dir.path(),
             Arc::new(NoopDispatcher) as Arc<dyn Dispatcher>,
+            3,
         );
         let stores = fx.executor.stores.clone();
         let shard = fx.shard.clone();

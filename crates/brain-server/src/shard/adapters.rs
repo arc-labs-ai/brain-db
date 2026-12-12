@@ -1429,17 +1429,13 @@ mod tests {
                 .unwrap()
         };
 
+        drop(metadata);
+
         // A live copy in a later tenant store must not contribute a second outcome.
-        let duplicate_namespace = {
-            let write = shard_store.write_txn().unwrap();
-            let namespace =
-                brain_metadata::namespace::namespace_intern_or_get(&write, "duplicate", 1).unwrap();
-            write.commit().unwrap();
-            namespace
-        };
+        let duplicate_namespace = source.stores.admit_namespace("duplicate").unwrap();
         assert_ne!(duplicate_namespace, NamespaceId::SYSTEM);
-        let duplicate_store = source.stores.get(duplicate_namespace).unwrap();
         {
+            let duplicate_store = source.stores.get(duplicate_namespace).unwrap();
             let write = duplicate_store.write_txn().unwrap();
             let duplicate = row(duplicate_namespace, 1);
             write

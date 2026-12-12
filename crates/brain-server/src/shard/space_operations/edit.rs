@@ -22,7 +22,7 @@ mod record;
 use std::sync::Arc;
 
 use brain_metadata::space_edit::{
-    read_space_edit_receipt, SpaceEdit, SpaceEditOp, SpaceEditOutcome,
+    read_space_edit_receipt, SpaceEdit, SpaceEditAnswer, SpaceEditOp, SpaceEditOutcome,
 };
 use brain_ops::handlers::entity::entity_get_in;
 use brain_ops::writer::WalSinkError;
@@ -38,7 +38,7 @@ pub use record::{
     edit_of_record, edit_record, edit_record_header, EditRecordError, EditRecordHeader,
 };
 
-use super::derivation::admit_payload_key;
+use super::derivation::{admit_payload_key, statement_lexical_effect};
 use super::errors::{unavailable, use_refusal};
 use super::registry::JobClass;
 use super::writes::{apply_failed, unresolved, Effect, LaneCtx, Stage, StageError};
@@ -185,13 +185,13 @@ impl PendingEdit {
                 if let (SpaceEditOutcome::Applied(applied), Ok(response)) = (&committed, &answer) {
                     events.publish(applied, response, committed.at_unix_nanos(&edit));
                 }
-                (
-                    Effect::Applied {
-                        lsn,
-                        lexical: Vec::new(),
-                    },
-                    answer,
-                )
+                let lexical = match committed {
+                    SpaceEditOutcome::Applied(SpaceEditAnswer::Superseded { new, .. }) => {
+                        statement_lexical_effect(ctx, new)
+                    }
+                    _ => Vec::new(),
+                };
+                (Effect::Applied { lsn, lexical }, answer)
             }
             Err(error) => {
                 tracing::error!(wal_lsn = lsn.raw(), error = %error, "synced space edit needs replay reconciliation");

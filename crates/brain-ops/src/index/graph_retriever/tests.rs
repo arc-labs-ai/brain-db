@@ -13,7 +13,7 @@ use brain_metadata::entity::types::entity_type_intern;
 use brain_metadata::relation::ops::relation_create;
 use brain_metadata::relation::types::relation_type_intern;
 use brain_metadata::MetadataDb;
-use brain_planner::executor::context::NamespaceStores;
+use brain_planner::executor::context::{NamespaceStorePartition, NamespaceStores};
 use tempfile::TempDir;
 
 use super::BrainGraphRetriever;
@@ -70,7 +70,13 @@ fn fresh_with_metadata() -> (TempDir, NamespaceStores, Arc<MetadataDb>) {
     let dir = TempDir::new().expect("tempdir");
     let shard: Arc<MetadataDb> =
         Arc::new(MetadataDb::open(dir.path().join("metadata.redb")).expect("shard open"));
-    let stores = NamespaceStores::new(shard, dir.path().to_path_buf());
+    let bounds = brain_core::bounds::MachineBounds {
+        open_namespace_stores_per_shard: 2,
+        ..Default::default()
+    };
+    let partition =
+        NamespaceStorePartition::new(brain_core::MemoryBudget::from_sensed(None), &bounds);
+    let stores = NamespaceStores::new(shard, dir.path().to_path_buf()).with_admission(partition);
     let metadata = store_for(&stores, CALLER_NAMESPACE);
     ensure_person_type(&metadata);
     (dir, stores, metadata)
@@ -3161,6 +3167,7 @@ mod store_resolution {
         put_memory_in(&tenant, own, CALLER_NAMESPACE, CALLER_SPACE);
         link_in(&tenant, anchor, own);
 
+        let other_namespace = stores.admit_namespace("other-tenant").unwrap();
         let retriever = make_retriever(stores);
         assert_eq!(
             memory_hits(
@@ -3171,7 +3178,7 @@ mod store_resolution {
             HashSet::from([own])
         );
 
-        let other = GraphRetrieverConfig::for_scope(777, CALLER_SPACE);
+        let other = GraphRetrieverConfig::for_scope(other_namespace.raw(), CALLER_SPACE);
         assert!(
             matches!(
                 retriever.retrieve(&memory_star(anchor), &other),

@@ -15,6 +15,7 @@ use brain_metadata::schema::predicate::predicate_intern_or_get;
 use brain_metadata::statement::statement_create;
 use brain_metadata::tables::entity_mention::{fixture_entity_keys, FIXTURE_SUBJECT};
 use brain_metadata::{InMemorySpaceKeys, MetadataDb};
+use brain_storage::layout::{MEMORY_TEXT_TANTIVY_DIR, STATEMENTS_TANTIVY_DIR};
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -462,7 +463,7 @@ fn sweep_leaves_an_active_space_index_untouched() {
     let summary = shard.recover();
 
     assert_eq!(summary.sweep.orphans_removed(), 0);
-    for index in ["memory_text.tantivy", "statements.tantivy"] {
+    for index in [MEMORY_TEXT_TANTIVY_DIR, STATEMENTS_TANTIVY_DIR] {
         assert_eq!(
             fs::read(derived.join(index).join("meta.json")).expect("index kept"),
             b"{}"
@@ -484,11 +485,11 @@ fn sweep_keeps_a_pending_placement_space() {
 
     assert_eq!(summary.sweep.orphans_removed(), 0);
     assert!(derived
-        .join("memory_text.tantivy")
+        .join(MEMORY_TEXT_TANTIVY_DIR)
         .join("meta.json")
         .is_file());
     assert!(derived
-        .join("statements.tantivy")
+        .join(STATEMENTS_TANTIVY_DIR)
         .join("meta.json")
         .is_file());
     assert!(staging.is_dir());
@@ -525,7 +526,7 @@ fn sweep_is_idempotent_and_finishes_an_interrupted_removal() {
     let tombstone = shard
         .space_root(interrupted)
         .join(crate::shard::derived_sweep::DERIVED_TOMBSTONE);
-    fs::create_dir_all(tombstone.join("memory_text.tantivy")).expect("tombstone");
+    fs::create_dir_all(tombstone.join(MEMORY_TEXT_TANTIVY_DIR)).expect("tombstone");
 
     let first = shard.recover();
     assert_eq!(first.sweep.orphans_removed(), 2);

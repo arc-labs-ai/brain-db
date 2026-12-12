@@ -326,6 +326,7 @@ impl SpaceOperations {
                 .await?;
             (published, read.records().clone())
         };
+        let identity = published.identity();
         let subject_limits = ctx.recall_subject_limits();
         let span = tracing::Span::current();
         let register_subject =
@@ -407,6 +408,9 @@ impl SpaceOperations {
         for (stage, end) in stages.ends() {
             clock.mark_at(stage, end);
         }
-        result
+        let response = result?;
+        self.recall_accesses
+            .record(key, identity, &response.memories);
+        Ok(response)
     }
 }

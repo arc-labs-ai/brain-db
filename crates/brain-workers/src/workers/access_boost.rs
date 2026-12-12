@@ -8,6 +8,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Instant;
 
 use brain_metadata::tables::memory::MEMORIES_TABLE;
@@ -32,9 +33,19 @@ pub fn boosted_salience(current: f32, boost_factor: f32) -> f32 {
     raw.clamp(0.0, MAX_SALIENCE)
 }
 
+/// Background access feedback for exact-space recall.
+pub trait SpaceAccessSource {
+    fn apply_accesses(
+        self: Arc<Self>,
+        limit: usize,
+        deadline: Instant,
+    ) -> Pin<Box<dyn Future<Output = Result<usize, WorkerError>>>>;
+}
+
 pub struct AccessBoostWorker {
     config: WorkerConfig,
     boost_factor: f32,
+    space_source: Option<Arc<dyn SpaceAccessSource>>,
 }
 
 impl AccessBoostWorker {
@@ -43,7 +54,14 @@ impl AccessBoostWorker {
         Self {
             config: WorkerConfig::defaults_for(WorkerKind::AccessBoost),
             boost_factor: DEFAULT_BOOST_FACTOR,
+            space_source: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_space_source(mut self, source: Arc<dyn SpaceAccessSource>) -> Self {
+        self.space_source = Some(source);
+        self
     }
 
     /// Override the default config. Tests use this to tighten the
@@ -90,6 +108,12 @@ impl Worker for AccessBoostWorker {
         &'a self,
         ctx: &'a WorkerContext,
     ) -> Pin<Box<dyn Future<Output = Result<usize, WorkerError>> + 'a>> {
+        if let Some(source) = &self.space_source {
+            return Arc::clone(source).apply_accesses(
+                self.config.batch_size,
+                Instant::now() + self.config.max_runtime,
+            );
+        }
         Box::pin(do_boost_cycle(self, ctx))
     }
 }
@@ -260,7 +284,7 @@ mod tests {
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let dispatcher: Arc<dyn Dispatcher> = Arc::new(NoopDispatcher);
-        let fx = crate::test_support::shard_fixture(dir.path(), dispatcher);
+        let fx = crate::test_support::shard_fixture_with_open_stores(dir.path(), dispatcher, 3);
         let metadata = fx.tenant.clone();
         let shard = fx.shard.clone();
         let stores = fx.executor.stores.clone();

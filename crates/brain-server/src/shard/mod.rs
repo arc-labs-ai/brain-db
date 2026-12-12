@@ -4121,6 +4121,7 @@ fn register_phase8_workers(
     wal_retention_source: Arc<dyn WalRetentionSource>,
     snapshot_source: Rc<dyn SnapshotSource>,
     cache_eviction_source: Arc<dyn CacheEvictionSource>,
+    access_boost: AccessBoostWorker,
 ) -> Result<(), brain_workers::WorkerError> {
     // Register a worker on the cadence `[workers]` declares for the kind the
     // worker itself reports. Reading the kind off the instance is what keeps a
@@ -4142,7 +4143,7 @@ fn register_phase8_workers(
         }};
     }
 
-    register_tuned!(AccessBoostWorker::new());
+    register_tuned!(access_boost);
     register_tuned!(DecayWorker::new());
     let hnsw_worker =
         HnswMaintenanceWorker::new(rebuild_source).with_pending_count(&ops.executor.index);
@@ -6358,6 +6359,7 @@ fn spawn_shard_with_bounds(
                 wal_retention_source,
                 snapshot_source.clone(),
                 cache_eviction_source,
+                AccessBoostWorker::new().with_space_source(space_operations.clone()),
             )
             .expect("register Phase-8 workers");
 
@@ -9769,6 +9771,7 @@ mod tests {
                     Arc::new(brain_workers::DisabledWalRetentionSource),
                     Rc::new(brain_workers::DisabledSnapshotSource),
                     Arc::new(DisabledCacheEvictionSource),
+                    AccessBoostWorker::new(),
                 )
                 .expect("registration");
                 let names: Vec<String> =

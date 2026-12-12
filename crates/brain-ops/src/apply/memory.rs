@@ -1544,6 +1544,22 @@ mod tests {
 
     const STATS_DAY: u64 = 86_400 * 1_000_000_000;
 
+    fn open_indexed_stats_db() -> (TempDir, MetadataDb) {
+        use brain_metadata::space_stats::{SpaceStatsHeader, SPACE_STATS_TABLE};
+
+        let (dir, db) = open_db();
+        let scope = stats_scope();
+        let key = (scope.namespace_id, scope.space_id_bytes, 0xff, 0, 0);
+        let ready = SpaceStatsHeader::ready(Default::default());
+        let wtxn = db.write_txn().unwrap();
+        wtxn.open_table(SPACE_STATS_TABLE)
+            .unwrap()
+            .insert(key, ready.encode_for(&key).as_slice())
+            .unwrap();
+        wtxn.commit().unwrap();
+        (dir, db)
+    }
+
     fn stats_write() -> Write {
         write_in(ns_a(), real_space())
     }
@@ -1633,17 +1649,47 @@ mod tests {
 
     /// The stored index equals a recount of the space's memory rows.
     fn assert_stats_match_recount(db: &MetadataDb, context: &str) {
-        use brain_metadata::space_stats::{reconcile_space_stats, StatsReconcile};
-        let wtxn = db.write_txn().unwrap();
-        let outcome = reconcile_space_stats(&wtxn, &StatsBudget::PER_SPACE, stats_scope()).unwrap();
-        wtxn.abort().unwrap();
-        assert_eq!(outcome, StatsReconcile::Exact, "{context}");
+        use brain_metadata::space_stats::{
+            RedbSpaceStats, StatsAnswer, StatsDimension, StatsProvider,
+        };
+        use StatsDimension::{Day, Kind, Session, Tombstoned};
+
+        let rtxn = db.read_txn().unwrap();
+        let table = rtxn.open_table(MEMORIES_TABLE).unwrap();
+        let rows: Vec<_> = table
+            .iter()
+            .unwrap()
+            .map(|entry| StatsImage::of(&entry.unwrap().1.value()))
+            .collect();
+        let dimensions = (0..=2)
+            .map(Kind)
+            .chain((0..=8).map(Session))
+            .chain((0..=4).map(Day))
+            .chain([Tombstoned])
+            .chain(rows.iter().flat_map(|row| row.entries().iter()))
+            .collect::<std::collections::HashSet<_>>();
+        let index = RedbSpaceStats::new(&rtxn, stats_scope());
+        for dimension in dimensions {
+            let expected: std::collections::BTreeSet<_> = rows
+                .iter()
+                .filter(|row| row.entries().iter().any(|entry| entry == dimension))
+                .map(StatsImage::slot)
+                .collect();
+            let StatsAnswer::Exact(members) = index.members(dimension).unwrap() else {
+                panic!("{context}: {dimension:?} must be indexed");
+            };
+            assert_eq!(
+                members.iter().collect::<std::collections::BTreeSet<_>>(),
+                expected,
+                "{context}: {dimension:?}"
+            );
+        }
     }
 
     #[test]
     fn stats_follow_upsert_kind_session_and_tombstone() {
         use brain_metadata::space_stats::StatsDimension::{Day, Kind, Session, Tombstoned};
-        let (_dir, db) = open_db();
+        let (_dir, db) = open_indexed_stats_db();
         let keys = brain_metadata::registry::keys::InMemorySpaceKeys::new();
         let slot = 3;
 
@@ -1700,7 +1746,7 @@ mod tests {
             MemoryKind::Consolidated,
         ];
         for seed in [0x9E37_79B9_7F4A_7C15_u64, 0xD1B5_4A32_D192_ED03] {
-            let (_dir, db) = open_db();
+            let (_dir, db) = open_indexed_stats_db();
             let keys = brain_metadata::registry::keys::InMemorySpaceKeys::new();
             let mut state = seed;
             let mut next = move || {

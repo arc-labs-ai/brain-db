@@ -294,9 +294,13 @@ fn link_to_forgotten_memory_refused_in_txn() {
         let ctx = fix.begin(txn_id);
         let mut request = fix.link(fix.target.raw(), EdgeKindWire::Caused, 0.5);
         request.txn_id = Some(txn_id);
-        let err = dispatch(RequestBody::Link(request), fix.caller(), &ctx)
-            .await
-            .unwrap_err();
+        let err = dispatch(
+            RequestBody::Link(request),
+            fix.caller().with_operation_key([10; 16]),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.error_code(), ErrorCode::InvalidRequest);
         assert!(err.to_string().contains("endpoint is forgotten"));
         fix.assert_no_link();

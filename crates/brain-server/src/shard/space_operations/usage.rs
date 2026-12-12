@@ -1,5 +1,5 @@
-//! MEMORY_FEEDBACK as a write of a space: the caller's verdicts on memories of
-//! its own space, counted once per request in the space's exact generation.
+//! Explicit memory feedback and asynchronous recall hits are counted in the
+//! space's exact generation.
 //!
 //! The space's lane checks the feedback, appends one `SpaceUsage` record, counts the
 //! batch that record carries and then answers. A repeat of a recorded request
@@ -12,30 +12,42 @@
 //! order; [`usage_batch_of_record`] rebuilds the batch the record counts, on
 //! the lane after the append and on replay alike.
 
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Instant;
 
 use brain_core::MemoryId;
 use brain_metadata::space_usage::{
-    read_space_usage_receipt, SpaceUsageBatch, SpaceUsageInvalid, UsageFeedback, UsageTarget,
-    UsageVerdict,
+    commit_space_usage, read_space_usage_receipt, RecallHit, SpaceUsageBatch, SpaceUsageInvalid,
+    SpaceUsageOutcome, UsageFeedback, UsageTarget, UsageVerdict, MAX_RECALL_HIT_MEMORIES,
 };
 use brain_ops::writer::WalSinkError;
 use brain_ops::{
     check_feedback, commit_feedback, FeedbackCommit, NativeFeedback, OpError, RequestCaller,
+    DEFAULT_ACCESS_BUFFER_CAPACITY,
 };
 use brain_protocol::envelope::request::MemoryFeedbackRequest;
 use brain_protocol::envelope::response::MemoryFeedbackResponse;
 use brain_storage::wal::payload::SpaceUsagePayload;
 use brain_storage::wal::Lsn;
+use brain_storage::SpaceIdentity;
+use brain_workers::{SpaceAccessSource, WorkerError};
+use parking_lot::Mutex;
 
 use super::errors::{unavailable, use_refusal};
-use super::registry::JobClass;
-use super::writes::{apply_failed, unresolved, Effect, LaneCtx, Stage, StageError};
+use super::registry::{JobClass, SlotKey};
+use super::writes::{
+    apply_failed, unresolved, Effect, LaneCtx, LaneReply, SlotJob, SlotWrite, Stage, StageError,
+};
 use super::{now_unix_nanos, require_scope, SpaceOperations};
 
-/// The body layout of a `SpaceUsage` record:
-/// `schema u8 | digest (32) | count u8 | count × (memory (16, big-endian) | verdict u8)`.
+/// Explicit feedback body:
+/// `kind u8 | digest (32) | count u8 | count × (memory (16, big-endian) | verdict u8)`.
 const BODY_SCHEMA: u8 = 1;
+/// Recall-hit body: `kind u8 | batch (8, big-endian) | memory (16, big-endian)*`.
+const RECALL_HITS: u8 = 0;
 const BODY_HEADER_LEN: usize = 1 + 32 + 1;
 const BODY_ITEM_LEN: usize = 16 + 1;
 
@@ -54,6 +66,8 @@ pub enum UsageRecordError {
     Verdict(u8),
     #[error("usage record body has trailing bytes")]
     TrailingBytes,
+    #[error("recall hits request id does not match its batch")]
+    RecallRequestId,
     #[error("usage record batch: {0}")]
     Batch(#[from] SpaceUsageInvalid),
 }
@@ -64,6 +78,9 @@ pub fn usage_batch_of_record(
     record: &SpaceUsagePayload,
 ) -> Result<SpaceUsageBatch, UsageRecordError> {
     let body = record.body();
+    if let Some((&RECALL_HITS, payload)) = body.split_first() {
+        return recall_hits_of_record(record, payload);
+    }
     let header = body
         .get(..BODY_HEADER_LEN)
         .ok_or(UsageRecordError::Truncated)?;
@@ -104,6 +121,206 @@ pub fn usage_batch_of_record(
         digest,
         &items,
     )?)
+}
+
+/// Recall-hit records count one access per distinct memory in the batch.
+fn recall_hits_of_record(
+    record: &SpaceUsagePayload,
+    payload: &[u8],
+) -> Result<SpaceUsageBatch, UsageRecordError> {
+    let (sequence, memories) = payload
+        .split_first_chunk::<8>()
+        .ok_or(UsageRecordError::Truncated)?;
+    let (memories, tail) = memories.as_chunks::<16>();
+    if !tail.is_empty() {
+        return Err(UsageRecordError::TrailingBytes);
+    }
+    if memories.len() > MAX_RECALL_HIT_MEMORIES {
+        return Err(SpaceUsageInvalid::TooMany {
+            limit: MAX_RECALL_HIT_MEMORIES,
+        }
+        .into());
+    }
+    let hits: Vec<_> = memories
+        .iter()
+        .map(|memory| RecallHit {
+            memory: MemoryId::from_raw(u128::from_be_bytes(*memory)),
+            recalls: 1,
+        })
+        .collect();
+    let target = UsageTarget {
+        identity: record.identity(),
+        namespace: record.local_namespace(),
+        at_unix_nanos: record.at_unix_nanos(),
+    };
+    let batch = SpaceUsageBatch::recall_hits(target, u64::from_be_bytes(*sequence), &hits)?;
+    if batch.request_id() != record.request_id() {
+        return Err(UsageRecordError::RecallRequestId);
+    }
+    Ok(batch)
+}
+
+#[derive(Default)]
+pub struct RecallAccesses {
+    pending: Mutex<HashSet<(SlotKey, SpaceIdentity, MemoryId)>>,
+}
+
+impl RecallAccesses {
+    pub fn record(
+        &self,
+        key: SlotKey,
+        identity: SpaceIdentity,
+        memories: &[brain_protocol::ops::memory::MemoryResult],
+    ) {
+        let mut pending = self.pending.lock();
+        for memory in memories {
+            if pending.len() >= DEFAULT_ACCESS_BUFFER_CAPACITY {
+                break;
+            }
+            pending.insert((key, identity, MemoryId::from_raw(memory.memory_id)));
+        }
+    }
+}
+
+impl SpaceAccessSource for SpaceOperations {
+    fn apply_accesses(
+        self: Arc<Self>,
+        limit: usize,
+        deadline: Instant,
+    ) -> Pin<Box<dyn Future<Output = Result<usize, WorkerError>>>> {
+        Box::pin(async move {
+            let mut spaces = HashMap::<_, Vec<_>>::new();
+            {
+                let mut pending = self.recall_accesses.pending.lock();
+                for (key, identity, memory) in pending.extract_if(|_| true).take(limit) {
+                    spaces.entry((key, identity)).or_default().push(memory);
+                }
+            }
+            let mut applied = 0;
+            let mut failure = None;
+            for ((key, identity), memories) in spaces {
+                for chunk in memories.chunks(MAX_RECALL_HIT_MEMORIES) {
+                    if Instant::now() >= deadline {
+                        let mut pending = self.recall_accesses.pending.lock();
+                        let remaining = DEFAULT_ACCESS_BUFFER_CAPACITY - pending.len();
+                        pending.extend(chunk.iter().take(remaining).map(|&id| (key, identity, id)));
+                        continue;
+                    }
+                    let write = RecallUsageWrite {
+                        identity,
+                        memories: chunk.to_vec(),
+                    };
+                    match self
+                        .submit(key, write, JobClass::Background, Some(deadline))
+                        .await
+                    {
+                        Ok(count) => applied += count,
+                        Err(error) => {
+                            failure.get_or_insert_with(|| WorkerError::Ops(error.to_string()));
+                        }
+                    }
+                }
+            }
+            failure.map_or(Ok(applied), Err)
+        })
+    }
+}
+
+pub struct RecallUsageWrite {
+    identity: SpaceIdentity,
+    memories: Vec<MemoryId>,
+}
+
+impl SlotJob for RecallUsageWrite {
+    type Output = usize;
+
+    fn into_write(self, reply: LaneReply<usize>) -> SlotWrite {
+        SlotWrite::RecallUsage(self, reply)
+    }
+}
+
+impl RecallUsageWrite {
+    pub fn stage(self, ctx: &LaneCtx<'_>) -> Stage<usize, PendingRecallUsage> {
+        self.try_stage(ctx).into()
+    }
+
+    fn try_stage(self, ctx: &LaneCtx<'_>) -> Result<Stage<usize, PendingRecallUsage>, StageError> {
+        if self.identity != ctx.identity() {
+            return Ok(Stage::Answer(Ok(0)));
+        }
+        let target = UsageTarget {
+            identity: self.identity,
+            namespace: ctx.namespace(),
+            at_unix_nanos: now_unix_nanos()?,
+        };
+        let random = uuid::Uuid::new_v4().as_u128();
+        let sequence = ((random >> 64) ^ random) as u64;
+        let hits: Vec<_> = self
+            .memories
+            .into_iter()
+            .map(|memory| RecallHit { memory, recalls: 1 })
+            .collect();
+        let batch = SpaceUsageBatch::recall_hits(target, sequence, &hits)
+            .map_err(|error| OpError::Internal(error.to_string()))?;
+        let mut body = Vec::with_capacity(9 + 16 * hits.len());
+        body.push(RECALL_HITS);
+        body.extend_from_slice(&sequence.to_be_bytes());
+        for hit in hits {
+            body.extend_from_slice(&hit.memory.to_be_bytes());
+        }
+        let record = SpaceUsagePayload::new(
+            target.identity,
+            target.namespace,
+            batch.request_id(),
+            target.at_unix_nanos,
+            body,
+        )
+        .map_err(|error| OpError::Internal(error.to_string()))?;
+        Ok(Stage::Append {
+            record: record.wal_record(),
+            pending: PendingRecallUsage(batch),
+        })
+    }
+}
+
+pub struct PendingRecallUsage(SpaceUsageBatch);
+
+impl PendingRecallUsage {
+    pub fn finish(
+        self,
+        ctx: &LaneCtx<'_>,
+        outcome: Result<Lsn, WalSinkError>,
+    ) -> (Effect, Result<usize, OpError>) {
+        let request_id = self.0.request_id();
+        let lsn = match outcome {
+            Ok(lsn) => lsn,
+            Err(error) => return unresolved("space recall usage", request_id, error),
+        };
+        let committed = ctx
+            .records()
+            .commit_usage(ctx.placement(), use_refusal, |txn| {
+                commit_space_usage(txn, &self.0, lsn).map_err(unavailable)
+            });
+        match committed {
+            Ok(outcome) => {
+                let applied = match outcome {
+                    SpaceUsageOutcome::Applied(answer) => answer.recorded() as usize,
+                    SpaceUsageOutcome::ExactRepeat(_) => 0,
+                };
+                (
+                    Effect::Applied {
+                        lsn,
+                        lexical: Vec::new(),
+                    },
+                    Ok(applied),
+                )
+            }
+            Err(error) => {
+                tracing::error!(wal_lsn = lsn.raw(), %error, "synced space recall usage needs replay reconciliation");
+                apply_failed(request_id, lsn)
+            }
+        }
+    }
 }
 
 /// The `SpaceUsage` record that counts `feedback` for `target`.

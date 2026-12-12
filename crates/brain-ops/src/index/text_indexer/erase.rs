@@ -47,7 +47,9 @@ mod tests {
     use super::*;
 
     fn index_dir(root: &Path) -> PathBuf {
-        let dir = root.join("derived").join("memory_text.tantivy");
+        let dir = root
+            .join("derived")
+            .join(brain_storage::layout::MEMORY_TEXT_TANTIVY_DIR);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("meta.json"), b"{}").unwrap();
         std::fs::write(dir.join("segment.idx"), b"plaintext").unwrap();
@@ -82,7 +84,13 @@ mod tests {
     #[test]
     fn erasing_an_absent_index_succeeds() {
         let root = tempfile::tempdir().unwrap();
-        erase_index_dir(&root.path().join("derived").join("statements.tantivy")).unwrap();
+        erase_index_dir(
+            &root
+                .path()
+                .join("derived")
+                .join(brain_storage::layout::STATEMENTS_TANTIVY_DIR),
+        )
+        .unwrap();
     }
 
     #[test]

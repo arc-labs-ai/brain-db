@@ -55,7 +55,7 @@ use super::session::{
     SessionForgetWrite,
 };
 use super::transaction::{PendingTransaction, SettledTransaction, SingleWrite, TransactionWrite};
-use super::usage::{PendingUsage, UsageWrite};
+use super::usage::{PendingRecallUsage, PendingUsage, RecallUsageWrite, UsageWrite};
 use super::SpaceRequeueOutcome;
 use super::{PendingStatementVectors, StatementVectorsWrite};
 use brain_protocol::SessionCreateResponse;
@@ -107,6 +107,7 @@ pub enum SlotWrite {
     ClearHint(HintClear, LaneReply<bool>),
     /// MEMORY_FEEDBACK: one usage record counting the caller's verdicts.
     Usage(UsageWrite, LaneReply<MemoryFeedbackResponse>),
+    RecallUsage(RecallUsageWrite, LaneReply<usize>),
     /// SCHEMA_UPLOAD, SCHEMA_REPLACE or SCHEMA_DROP at `scope = space`: one
     /// schema record creating the space's next schema version.
     Schema(SchemaWrite, LaneReply<ResponseBody>),
@@ -296,6 +297,7 @@ impl SlotWrite {
             Self::Derivations(_, reply) => Reply::Derivations(reply, Err(refusal)),
             Self::ClearHint(_, reply) => Reply::ClearHint(reply, Err(refusal)),
             Self::Usage(_, reply) => Reply::Usage(reply, Err(refusal)),
+            Self::RecallUsage(_, reply) => Reply::RecallUsage(reply, Err(refusal)),
             Self::Schema(_, reply) => Reply::Schema(reply, Err(refusal)),
             Self::Restore(_, reply) => Reply::Restore(reply, Err(refusal)),
             Self::SubjectErase(_, reply) => Reply::SubjectErase(reply, Err(refusal)),
@@ -657,6 +659,7 @@ enum Reply {
     Edit(LaneReply<ResponseBody>, Result<Box<ResponseBody>, OpError>),
     Derivations(LaneReply<BatchAnswer>, Result<BatchAnswer, OpError>),
     ClearHint(LaneReply<bool>, Result<bool, OpError>),
+    RecallUsage(LaneReply<usize>, Result<usize, OpError>),
     Usage(
         LaneReply<MemoryFeedbackResponse>,
         Result<MemoryFeedbackResponse, OpError>,
@@ -719,6 +722,7 @@ impl Answer {
             Reply::Derivations(reply, result) => reply.send(result),
             Reply::ClearHint(reply, result) => reply.send(result),
             Reply::Usage(reply, result) => reply.send(result),
+            Reply::RecallUsage(reply, result) => reply.send(result),
             Reply::Schema(reply, result) => reply.send(result.map(|body| *body)),
             Reply::Restore(reply, result) => reply.send(result),
             Reply::SubjectErase(reply, result) => reply.send(result),
@@ -757,6 +761,7 @@ pub enum PendingWrite {
     Edit(Box<PendingEdit>, LaneReply<ResponseBody>),
     Derivations(PendingDerivations, LaneReply<BatchAnswer>),
     Usage(Box<PendingUsage>, LaneReply<MemoryFeedbackResponse>),
+    RecallUsage(PendingRecallUsage, LaneReply<usize>),
     Schema(Box<PendingSchema>, LaneReply<ResponseBody>),
     Restore(Box<PendingRestore>, LaneReply<AdminRestoreOutcome>),
     SubjectErase(Box<PendingSubjectErase>, LaneReply<SpaceSubjectErasure>),
@@ -826,6 +831,7 @@ fn marks_statement_vectors(write: &SlotWrite) -> bool {
         | SlotWrite::ContentHit(..)
         | SlotWrite::ClearHint(..)
         | SlotWrite::Usage(..)
+        | SlotWrite::RecallUsage(..)
         | SlotWrite::Schema(..)
         | SlotWrite::SessionCreate(..)
         | SlotWrite::Links(..)
@@ -903,6 +909,12 @@ pub fn stage(ctx: &mut LaneCtx<'_>, write: SlotWrite) -> Staged {
                 PendingWrite::Usage(Box::new(pending), reply)
             })
         }
+        SlotWrite::RecallUsage(job, reply) => attach(
+            job.stage(ctx),
+            reply,
+            Reply::RecallUsage,
+            PendingWrite::RecallUsage,
+        ),
         SlotWrite::Schema(job, reply) => attach(
             job.stage(ctx),
             reply,
@@ -1040,6 +1052,13 @@ pub fn finish(
             Finished {
                 effect,
                 answer: Answer(Reply::Usage(reply, result)),
+            }
+        }
+        PendingWrite::RecallUsage(pending, reply) => {
+            let (effect, result) = pending.finish(ctx, outcome);
+            Finished {
+                effect,
+                answer: Answer(Reply::RecallUsage(reply, result)),
             }
         }
         PendingWrite::Schema(pending, reply) => {

@@ -9,7 +9,7 @@ use std::mem::size_of;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-use brain_core::StatementId;
+use brain_core::{bounds::statement_vector_index_bytes, StatementId};
 use parking_lot::RwLock;
 
 use super::super::statement_vector_codec::{score, QuantizedVector, StatementVectorWidth};
@@ -97,11 +97,14 @@ struct StatementRows {
     scales: Vec<f32>,
     ids: Vec<StatementId>,
     index: HashMap<StatementId, u32>,
+    index_buckets: usize,
     skipped_models: u64,
 }
 
 impl StatementRows {
     fn new(width: StatementVectorWidth, cap: NonZeroUsize, reserved: usize) -> Self {
+        let index = HashMap::with_capacity(reserved);
+        let index_buckets = index_buckets(index.capacity());
         Self {
             width,
             cap,
@@ -109,7 +112,8 @@ impl StatementRows {
             values: Vec::with_capacity(reserved * usize::from(width.get())),
             scales: Vec::with_capacity(reserved),
             ids: Vec::with_capacity(reserved),
-            index: HashMap::with_capacity(reserved),
+            index,
+            index_buckets,
             skipped_models: 0,
         }
     }
@@ -132,7 +136,21 @@ impl StatementRows {
             if self.ids.len() == self.cap.get() {
                 return false;
             }
+            if self.ids.len() == self.ids.capacity() {
+                let target = (self.ids.len() * 2).clamp(1, self.cap.get());
+                self.ids.reserve_exact(target - self.ids.len());
+                self.scales.reserve_exact(target - self.scales.len());
+                self.values
+                    .reserve_exact(target * width - self.values.len());
+            }
             let slot = u32::try_from(self.ids.len()).expect("statement row index fits in u32");
+            if self.index.len() == self.index.capacity() {
+                let target = (self.index.len() * 2).clamp(1, self.cap.get());
+                let mut index = HashMap::with_capacity(target.max(self.index.len() + 1));
+                index.extend(self.index.drain());
+                self.index_buckets = index_buckets(index.capacity());
+                self.index = index;
+            }
             self.index.insert(row.id, slot);
             self.ids.push(row.id);
             self.scales.push(row.vector.scale());
@@ -163,16 +181,18 @@ impl StatementRows {
     }
 
     fn bytes(&self) -> usize {
-        let capacity = self.index.capacity();
-        let buckets = if capacity == 0 {
-            0
-        } else {
-            (capacity * 8 / 7).next_power_of_two()
-        };
         self.values.capacity()
             + self.scales.capacity() * size_of::<f32>()
             + self.ids.capacity() * size_of::<StatementId>()
-            + buckets * (size_of::<(StatementId, u32)>() + 1)
+            + statement_vector_index_bytes(self.index_buckets)
+    }
+}
+
+fn index_buckets(capacity: usize) -> usize {
+    if capacity == 0 {
+        0
+    } else {
+        (capacity + 1).next_power_of_two()
     }
 }
 
@@ -536,6 +556,7 @@ mod tests {
                     + rows.scales.capacity() * size_of::<f32>()
                     + rows.ids.capacity() * size_of::<StatementId>()
                     + buckets * (size_of::<(StatementId, u32)>() + 1)
+                    + 16
             };
             assert_eq!(set.bytes(), actual, "{share} GiB share");
             if actual as u64 > bounds.statement_vector_bytes() {
@@ -549,15 +570,15 @@ mod tests {
     }
 
     #[test]
-    fn warm_reserves_min_of_count_and_cap() {
+    fn warm_reserves_pointer_count_within_cap() {
         let cap = NonZeroUsize::new(8).unwrap();
-        for count in [3, 8, 9] {
+        for count in [3, 8] {
             let set = ResidentStatementVectors::cold();
             let step = set.begin_warm(cap, WIDTH, count);
             assert_eq!(step, StatementWarmStep::Continue, "pointer count {count}");
             let guard = set.set.read();
             let rows = guard.rows().unwrap();
-            let reserved = (count as usize).min(cap.get());
+            let reserved = count as usize;
             assert_eq!(rows.ids.capacity(), reserved);
             assert_eq!(rows.scales.capacity(), reserved);
             assert_eq!(rows.values.capacity(), reserved * usize::from(WIDTH.get()));
@@ -566,5 +587,12 @@ mod tests {
                 HashMap::<StatementId, u32>::with_capacity(reserved).capacity()
             );
         }
+
+        let set = ResidentStatementVectors::cold();
+        assert_eq!(
+            set.begin_warm(cap, WIDTH, cap.get() as u64 + 1),
+            StatementWarmStep::OverCapacity
+        );
+        assert_eq!(set.bytes(), 0);
     }
 }

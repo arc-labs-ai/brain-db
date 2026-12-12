@@ -699,7 +699,7 @@ mod tests {
 
         let dispatcher: Arc<dyn Dispatcher> = Arc::new(NoopDispatcher);
 
-        let fx = crate::test_support::shard_fixture(dir.path(), dispatcher);
+        let fx = crate::test_support::shard_fixture_with_open_stores(dir.path(), dispatcher, 3);
         // The store the sweep reaches, not the shard store.
         let metadata = fx.tenant.clone();
         let executor = fx.executor;
